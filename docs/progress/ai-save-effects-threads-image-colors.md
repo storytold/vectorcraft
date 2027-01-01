@@ -8,7 +8,7 @@ Tests: `symbol_instances_and_clipping_groups_keep_their_live_effects`, `gradient
 
 ## Frames of a threaded story
 
-A file that holds only some of a story's frames keeps the text they show as type, with its lines where they are in the document. This applies to each artboard's own file (`separateArtboards`), Export Selection, `selectedOnly`, `assets.export` and Export for Screens, in every format. The editing data of an artboard's `.ai` file held the outlines of such a frame, and a paragraph that goes on into the frame got its first-line indent and its list number again when the file was opened.
+When an export holds only some of a story's frames, formats that support type keep each frame as type, with its lines where they are in the document. Other formats draw it as the document shows it. This applies to each artboard's own file (`separateArtboards`), Export Selection, `selectedOnly`, `assets.export` and Export for Screens. The editing data of an `.ai` file leaves out list attributes with a warning, as it does for other type.
 
 - Frames that follow each other in the story stay threaded, unless they need different indents for a paragraph that they share.
 - A paragraph that goes on from a frame that the file doesn't hold gets the indents of its later lines and no list marker.
@@ -25,8 +25,8 @@ Tests: `frames_taken_out_of_a_story_show_what_they_showed`, `a_frame_taken_out_o
 
 ## Image colors
 
-The editing data holds the samples of a gray image without a profile, and they are read as sRGB. An image of gray pixels that is tagged with the document's own RGB profile, such as ProPhoto RGB, is now converted to sRGB like one with any other profile. Its samples were written unchanged, so the image opened darker or lighter than the document showed it.
+The editing data holds gray samples in sRGB without a profile, including for images tagged with the document's own RGB profile. An image whose equal numbers show a color in its profile uses RGB samples.
 
 The preview of a linked image, which the file shows while the linked file is missing, is written with straight alpha, as other files of the format hold it. Its translucent pixels were written with their colors multiplied by the alpha, which other programs draw too dark. The header comment `%%VectorCraftPlacedPreviews: StraightAlpha` marks such data. Data that VectorCraft wrote without the comment is still read with multiplied colors.
 
-Tests: `tagged_images_are_written_in_the_colors_they_show`, `a_gray_image_in_the_documents_wide_profile_opens_showing_the_same`, `a_linked_images_preview_has_straight_alpha_and_earlier_data_keeps_its_colors` and `a_smaller_preview_takes_no_color_from_clear_pixels` in `crates/eps/src/ai_editing/tests.rs`, `a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels` in `crates/eps-read/src/import/ai/tests.rs`.
+Tests: `tagged_images_are_written_in_the_colors_they_show`, `a_gray_image_in_the_documents_wide_profile_opens_showing_the_same`, `equal_rgb_samples_keep_their_tint_in_images_and_linked_previews`, `a_linked_images_preview_has_straight_alpha_and_earlier_data_keeps_its_colors` and `a_smaller_preview_takes_no_color_from_clear_pixels` in `crates/eps/src/ai_editing/tests.rs`, `a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels` in `crates/eps-read/src/import/ai/tests.rs`.

@@ -3972,8 +3972,6 @@ impl<'a> Writer<'a> {
         // word spacing too (the text document's `block_spaced`). It is laid out below, once it is known
         // that the text document can hold it but for those sizes, and that there is room for it.
         let unfitted = texts::before_fitting(t);
-        // A symbol definition is read as self-contained, single-frame stories.
-        let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         // The reader fills the type of the masks on the layers' objects, each text object a story of
         // its own. It leaves out a symbol whose masks hold type, and compares an envelope with its
@@ -3989,6 +3987,8 @@ impl<'a> Writer<'a> {
             && !self.in_symbol
             && self.texts.canvas_scale == 1.0
             && !self.defining.last().is_some_and(|pattern| self.distorted_patterns.contains(pattern));
+        // Each text object in a symbol or a tile is a story of its own.
+        let thread = if self.in_symbol || in_tile { None } else { self.thread_of(n.id) };
         let apart = in_mask || in_tile;
         // A tile's art may hold an object with the id of a wrap object on the layers. Drawn art, such as
         // an instance written as its symbol's art, has no wrap options.

@@ -109,12 +109,14 @@
 //!   channel; flags 0 gray, 1 RGB, 2 CMYK, 16 more with an alpha channel), `%%BeginData:` counting
 //!   `XI`, its line end and the color samples, `XI`, the samples in binary (8 bits, rows from the
 //!   top, CMYK images with their ink amounts, RGB images as numbers in the document's RGB profile
-//!   when the data holds one, and those of gray pixels alone as the levels they show in sRGB)
+//!   when the data holds one, and gray samples as the levels they show in sRGB)
 //!   followed by the alpha channel, `%%EndData`, `XH`,
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards; in a pattern's tile, it is in the canvas's space
 //!   turned y up about art space's origin, as the reader takes it. In a part on `%_` lines, `XI`
 //!   and the samples are not, and `%_%%EndData` ends them.
+//!   An image with equal RGB samples in every pixel uses gray samples when its profile keeps the
+//!   levels neutral within one step of rounding. If the profile gives them a tint, it uses RGB samples.
 //!   An image colorized with a spot ink or Registration is in that ink's Separation space
 //!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
 //!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the

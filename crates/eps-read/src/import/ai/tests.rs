@@ -8079,6 +8079,7 @@ fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
         ("%%Creator: test", multiplied),
         (own.as_str(), multiplied),
         (format!("{own}\n%{STRAIGHT_PREVIEWS}").as_str(), straight),
+        (format!("%{STRAIGHT_PREVIEWS}\n{own}").as_str(), straight),
     ] {
         let mut data = data.clone();
         data.splice(at..at + 15, creator.bytes());

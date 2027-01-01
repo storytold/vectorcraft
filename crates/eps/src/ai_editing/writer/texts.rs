@@ -1422,8 +1422,9 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
 
 /// `doc` with the type that is written as a story of its own, and that holds what a frame of a thread has from the
 /// frames before it ([`vectorcraft_text::thread::holds_frame_state`]), as type that shows the same without them
-/// ([`vectorcraft_text::thread::alone`]). That is type in the art of symbols, and the type elsewhere that no
-/// thread lists, such as a pattern's tile or an opacity mask made of a frame. `None` when there is none.
+/// ([`vectorcraft_text::thread::alone`]). This includes type in symbols and pattern tiles regardless of its
+/// id, and type elsewhere that no thread lists, such as an opacity mask made from a frame. It returns
+/// `None` when there is no such type.
 pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
     use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
     use vectorcraft_text::thread::{alone, holds_frame_state};
@@ -1432,8 +1433,8 @@ pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Documen
     let frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if holds_frame_state(t));
     let unlisted = |n: &Node| frame(n) && !threaded.contains(&n.id);
     let mut any = doc.any_node(unlisted);
-    for s in &doc.symbols {
-        walk_with_masks(&s.art, &mut |n| any |= frame(n));
+    for art in doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| any |= frame(n));
     }
     if !any {
         return None;
@@ -1446,8 +1447,8 @@ pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Documen
         }
     };
     let mut out = doc.clone();
-    for s in &mut out.symbols {
-        edit_branches_where(&mut s.art, &frame, &mut apart);
+    for art in out.symbols.iter_mut().map(|s| &mut s.art).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+        edit_branches_where(art, &frame, &mut apart);
     }
     out.edit_nodes_where(unlisted, apart);
     Some(out)

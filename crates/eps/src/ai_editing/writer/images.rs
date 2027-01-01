@@ -324,12 +324,24 @@ fn darkness(pixel: &[u8]) -> f32 {
     (255.0 - luma).clamp(0.0, 255.0)
 }
 
-/// The sRGB color of each gray level, 0 to 255, given as equal numbers in `profile`. An RGB profile can give
-/// equal numbers a color that is not gray. The levels stay as they are when the profile can't be converted.
+/// The sRGB color of each level from 0 to 255, given as equal samples in `profile`. The resulting
+/// channels can differ. If the profile cannot be converted, each level keeps its original value.
 fn gray_levels(profile: &IccProfile) -> Vec<[u8; 3]> {
     let mut levels: Vec<[u8; 4]> = (0..=255u8).map(|g| [g, g, g, 255]).collect();
     let _ = rgba_in_srgb(&mut levels, profile, profile.kind == ProfileKind::Gray, &mut Scratch::default());
     levels.into_iter().map(|[r, g, b, _]| [r, g, b]).collect()
+}
+
+/// The source profile for gray samples, or `Some(None)` when the samples need no conversion.
+/// Returns `None` if the pixels have unequal RGB samples or the profile gives any level a tint
+/// beyond one step of rounding.
+fn gray_sample_profile(rgba: &image::RgbaImage, icc: Option<&[u8]>, has_color: bool) -> Option<Option<IccProfile>> {
+    if !rgba.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]) {
+        return None;
+    }
+    let profile = source_profile(icc, has_color);
+    let neutral = profile.as_ref().is_none_or(|profile| gray_levels(profile).into_iter().all(|[r, g, b]| r.max(g).max(b) - r.min(g).min(b) <= 1));
+    neutral.then_some(profile)
 }
 
 /// The display RGB of a CMYK pixel, worked out once for each color that `memo` has room for.
@@ -360,8 +372,9 @@ fn color_samples(color: Color, in_profile: bool) -> (&'static str, u8, Vec<u8>) 
 }
 
 impl Samples {
-    /// The pixels of `blob`: a CMYK image's ink amounts, else gray samples when every pixel is gray
-    /// or RGB samples, with an alpha channel when they need one, and what they lost. RGB samples are the
+    /// The pixels of `blob` and what they lost, with an alpha channel when needed. CMYK images keep
+    /// their ink amounts. Gray samples require equal channels in every pixel and neutral levels in
+    /// the source profile ([`gray_sample_profile`]). Other images use RGB samples, which are the
     /// image's own numbers, or with `in_profile` numbers in the document's RGB profile, the active RGB
     /// space ([`SampleProfile::convert_to_working_rgb`]). Gray samples are read without a profile, so they
     /// are written in sRGB also where the image's own profile is the document's. `None` when the pixels
@@ -402,23 +415,22 @@ impl Samples {
                 | image::ColorType::Rgba32F
         );
         let rgba = img.to_rgba8();
-        // Gray when every pixel is, whatever the file's color type (an image read back from the data
-        // is RGBA): the same pixels are written the same way.
-        let gray = rgba.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]);
         let (width, height) = rgba.dimensions();
         if width == 0 || height == 0 {
             return None;
         }
+        let icc = super::icc_profile(&blob.bytes);
+        let has_color = img.color().has_color();
+        let gray_profile = gray_sample_profile(&rgba, icc.as_deref(), has_color);
+        let gray = gray_profile.is_some();
         let opaque = rgba.pixels().all(|p| p.0[3] == 255);
         let alpha = (!opaque).then(|| rgba.pixels().map(|p| p.0[3]).collect());
         let mut color: Vec<u8> =
             if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
-        let icc = super::icc_profile(&blob.bytes);
-        let has_color = img.color().has_color();
-        let (profile, working) = if gray {
+        let (profile, working) = if let Some(profile) = gray_profile {
             // The data holds gray samples without a profile, beside the document's RGB profile too.
-            (source_profile(icc.as_deref(), has_color), None)
+            (profile, None)
         } else {
             let own = SampleProfile::resolve(icc.as_deref(), has_color);
             if in_profile {
@@ -503,9 +515,9 @@ impl Samples {
         self.in_srgb(self.profile.as_deref())
     }
 
-    /// The color samples converted from `profile` to sRGB. They stay as they are without one, and when
-    /// it can't convert them, as the canvas draws them. Gray samples take the mean of what their level
-    /// shows ([`gray_levels`]).
+    /// The color samples converted from `profile` to sRGB. They stay as they are without a usable
+    /// profile, as on the canvas. Gray samples average the channels of each converted level to
+    /// round it to one value ([`gray_levels`]).
     fn in_srgb(&self, profile: Option<&IccProfile>) -> Cow<'_, [u8]> {
         const RUN: usize = 4096;
         let Some(profile) = profile else { return (&self.color).into() };

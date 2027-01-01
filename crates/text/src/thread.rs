@@ -660,8 +660,8 @@ pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool 
 /// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
 /// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
 /// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
-/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). Type that starts a story has none
-/// of them.
+/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). Type that starts a story can
+/// carry the polytonic Greek marks alone.
 pub fn holds_frame_state(t: &TextObject) -> bool {
     t.first_para_continues
         || t.first_para_lead.is_some()

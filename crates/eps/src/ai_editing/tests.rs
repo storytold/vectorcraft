@@ -365,6 +365,38 @@ fn a_gray_image_in_the_documents_wide_profile_opens_showing_the_same() {
     }
 }
 
+/// Equal RGB samples that show a tint keep their color in embedded images and linked previews.
+#[test]
+fn equal_rgb_samples_keep_their_tint_in_images_and_linked_previews() {
+    use vectorcraft_color::cms::{self, PROPHOTO_RGB};
+
+    let mut icc = cms::icc_bytes(PROPHOTO_RGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let entry = (0..tags).map(|i| 132 + i * 12).find(|at| icc[*at..].starts_with(b"bXYZ")).unwrap();
+    let blue = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize;
+    for number in icc[blue + 8..blue + 20].as_chunks_mut::<4>().0 {
+        *number = (i32::from_be_bytes(*number) / 2).to_be_bytes();
+    }
+    let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, vec![109; 18]).unwrap().with_icc(Some(icc));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    let blob = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap());
+    let (width, height, shown) = blob.rgba().unwrap();
+    assert!(shown[0] != shown[1] || shown[1] != shown[2], "the profile must show a tint: {shown:?}");
+
+    for linked in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let link = linked.then(|| vectorcraft_doc::LinkInfo::new("/tmp/vectorcraft-missing-tinted-samples.png"));
+        let im = image_node(&mut doc, blob.clone(), (width, height), Affine::scale(10.0), link);
+        put(&mut doc, im);
+        let back = read_back(&doc);
+        let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+        assert_eq!(im.link.is_some(), linked);
+        let (w, h, got) = back.images[&im.key].rgba().unwrap();
+        assert_eq!((w, h), (width, height), "linked {linked}");
+        assert!(got.len() == shown.len() && got.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1), "linked {linked}: {got:?}");
+    }
+}
+
 /// `doc` written, then read back from the private data alone.
 fn read_back(doc: &Document) -> Document {
     let (p, _) = private_data(doc, &opts()).unwrap();
@@ -16948,7 +16980,7 @@ fn masked_type_in_a_symbols_art_stays_type() {
 
 /// Type made of a frame in the middle of a thread, in a symbol's art, a pattern's tile or an opacity mask, comes
 /// back with its lines where they were: the paragraph that goes on from the frame before has no first-line
-/// indent. So does a symbol's type with the id of a frame that is still in a thread.
+/// indent. Type in a symbol or a tile can have the id of a frame that is still in a thread.
 #[test]
 fn type_made_of_a_frame_of_a_thread_keeps_its_lines() {
     use vectorcraft_doc::{ParaStyle, TextKind, TextObject};
@@ -16962,7 +16994,7 @@ fn type_made_of_a_frame_of_a_thread_keeps_its_lines() {
         let one = instance(doc, "Story", Affine::translate((20.0, 42.0)));
         put(doc, one);
     };
-    for place in ["a symbol", "a symbol with a frame's id", "a pattern's tile", "an opacity mask"] {
+    for place in ["a symbol", "a symbol with a frame's id", "a pattern's tile", "a pattern's tile with a frame's id", "an opacity mask"] {
         let mut doc = Document::new(200.0, 100.0);
         match place {
             "a symbol" => {
@@ -16977,6 +17009,15 @@ fn type_made_of_a_frame_of_a_thread_keeps_its_lines() {
                 as_symbol(&mut doc, art);
             }
             "a pattern's tile" => doc = typed_pattern(|doc| vec![text_node(doc, frame.clone())]),
+            "a pattern's tile with a frame's id" => {
+                doc = typed_pattern(|doc| {
+                    let [first, second] = threaded_frames(doc);
+                    let art = Node::new(second.id, NodeKind::Text(Box::new(frame.clone())));
+                    put(doc, first);
+                    put(doc, second);
+                    vec![art]
+                });
+            }
             _ => {
                 let art = text_node(&mut doc, frame.clone());
                 let n = masked_square(&mut doc, art);

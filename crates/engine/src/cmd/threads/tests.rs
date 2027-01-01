@@ -2702,9 +2702,9 @@ fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
     assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
 }
 
-/// A copy of a document without the second of four frames of a story threads the last two ([`keep_held_frames`]).
-/// Each frame that is left has its text, and draws it where it did also after the copy is opened as a file. A copy
-/// with every frame stays as it is.
+/// When the second of four frames is missing or becomes point type or a group, the last two stay
+/// threaded and the remaining frames keep their text and glyph positions. A copy with all frames
+/// keeps the whole thread. A copy with no frames has no threads.
 #[test]
 fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
     let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(4), 60.0);
@@ -2720,15 +2720,32 @@ fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
     };
     assert!(!text(&s, d).is_empty() && [b, c, d].iter().all(|id| text_of(&doc, NodeId(*id)).unwrap().first_para_continues));
 
-    let mut copy = (*doc).clone();
-    copy.remove(NodeId(b)).unwrap();
-    keep_held_frames(&mut copy);
-    assert_eq!(copy.text_threads, [[NodeId(c), NodeId(d)]]);
-    restart_all_unthreaded_counts(&mut copy);
-    mark_continued(&mut copy);
-    for id in [a, c, d] {
-        assert_eq!(look(&copy, id), look(&doc, id), "frame {id}");
+    let mut point = text_of(&doc, NodeId(b)).unwrap().clone();
+    point.kind = TextKind::Point;
+    let replacements =
+        [("missing", None), ("point type", Some(NodeKind::Text(Box::new(point)))), ("group", Some(Node::group(NodeId(b), vec![]).kind))];
+    for (case, replacement) in replacements {
+        let mut copy = (*doc).clone();
+        if let Some(kind) = replacement {
+            copy.node_mut(NodeId(b)).unwrap().kind = kind;
+        } else {
+            copy.remove(NodeId(b)).unwrap();
+        }
+        keep_held_frames(&mut copy);
+        assert_eq!(copy.text_threads, [[NodeId(c), NodeId(d)]], "{case}");
+        restart_all_unthreaded_counts(&mut copy);
+        mark_continued(&mut copy);
+        for id in [a, c, d] {
+            assert_eq!(look(&copy, id), look(&doc, id), "{case}, frame {id}");
+        }
     }
+
+    let mut empty = (*doc).clone();
+    for id in [a, b, c, d] {
+        empty.remove(NodeId(id)).unwrap();
+    }
+    keep_held_frames(&mut empty);
+    assert!(empty.text_threads.is_empty());
 
     let mut whole = (*doc).clone();
     keep_held_frames(&mut whole);

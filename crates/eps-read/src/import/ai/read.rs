@@ -793,7 +793,7 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
             r.page_art = page_art;
             // A creator line of the editing data's own replaces these as it is read.
             r.crops_are_artboards = header.crops_are_artboards;
-            r.straight_previews = header.straight_previews;
+            r.straight_previews = header.previews_have_straight_alpha();
             // The program's custom colors have swatches of their names, which no gradient or pattern takes.
             for n in &header.custom_colors {
                 r.global_names.reserve(&n.name);
@@ -1685,9 +1685,11 @@ struct Reader<'a> {
     symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
-    /// The previews of placed files have straight alpha, as Illustrator writes them and VectorCraft
-    /// under [`crate::ai_editing::STRAIGHT_PREVIEWS`], not colors multiplied by it ([`preview_png`]).
+    /// The previews of placed files have straight alpha by the header's `%%Creator`, as Illustrator writes them,
+    /// or by the program that holds this data ([`Self::previews_have_straight_alpha`]).
     straight_previews: bool,
+    /// The header has [`crate::ai_editing::STRAIGHT_PREVIEWS`].
+    straight_previews_marked: bool,
     /// [`Structure::says_hidden`].
     says_hidden: bool,
     /// The header's `%%Creator` names a version whose crop areas are its artboards.
@@ -2130,6 +2132,7 @@ impl<'a> Reader<'a> {
             symbol_guides: vec![],
             illustrator_creator: false,
             straight_previews: false,
+            straight_previews_marked: false,
             says_hidden: true,
             crops_are_artboards: false,
             pattern_raster_canvas: false,
@@ -2194,8 +2197,9 @@ impl<'a> Reader<'a> {
                 Tok::Comment(c) => self.comment(c, hidden)?,
                 Tok::Data(d) => self.image(d, hidden)?,
                 Tok::Preview(d) => {
+                    let straight = self.previews_have_straight_alpha();
                     if let Some(p) = self.place.as_mut() {
-                        p.preview = preview_png(d, self.straight_previews);
+                        p.preview = preview_png(d, straight);
                     }
                 }
                 // A placed file's document, included whole: its art isn't read here, its bytes are
