@@ -1281,6 +1281,8 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// The images of the placed PDFs outside symbols in this read.
+    placed_images: art::PlacedPdfImages,
     /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
     /// them: what a placed PDF paints with a pattern is unpainted, and the colors of its spot inks
     /// aren't linked.
@@ -1934,6 +1936,7 @@ impl<'a> Reader<'a> {
             reshaped_points: containers::MAX_RESHAPED_POINTS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::in_chunks(node_room.chunks),
+            placed_images: art::PlacedPdfImages::default(),
             placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,

@@ -10,7 +10,7 @@ use super::{
     Arc, Document, DrawMode, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd,
     deselect_hidden, doc_sane, objects_in_range,
 };
-use crate::doc_state::{DocState, kept_from, objects_only};
+use crate::doc_state::{DocState, EditStep, kept_from, objects_only};
 use crate::interaction::TextPlace;
 use vectorcraft_doc::hit::HeldKeys;
 use vectorcraft_doc::{Node, NodeId};
@@ -830,7 +830,8 @@ impl Session {
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
-    /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
+    /// undo step labelled `label`, or none when `f` leaves the document as it was; inside one it just
+    /// mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
         self.edit_validated(label, f, |_| Ok(()))
     }
@@ -1159,6 +1160,7 @@ impl Session {
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
+        st.unchanged_step = None;
         let uid = st.uid;
         let mut swatch_edits = vec![];
         let before = st.doc.clone();
@@ -1230,6 +1232,8 @@ impl Session {
                 if st.doc.has_clipping_records() {
                     Arc::make_mut(&mut st.doc).clear_clipping_records();
                 }
+                // An edit that leaves the document as it was records no undo step. What it selected stays selected.
+                let unchanged = st.settle_unchanged(&before);
                 st.selection.prune(&st.doc);
                 // An edit that selects what it unlocks, shows or pastes leaves locked guides out,
                 // and one that selects the slices it makes leaves them out while they are locked
@@ -1276,14 +1280,11 @@ impl Session {
                         Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
-                    let baseline = Arc::as_ptr(&before);
-                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks), suppress_subject);
-                    if let Some(e) = st.history.undo.last_mut()
-                        && Arc::as_ptr(&e.doc) == baseline
-                        && e.appearance_item.is_none()
-                    {
-                        e.appearance_item = Some(appearance_item);
-                    }
+                    st.record_edit(
+                        EditStep { label: label.to_string(), selection, gradient_marks, suppress_subject, appearance_item },
+                        before,
+                        unchanged,
+                    );
                 }
                 st.record_swatch_edits(&swatch_edits);
                 Ok(())
@@ -2891,12 +2892,14 @@ impl Session {
             ("Group by Row" | "Group by Column", "addon.arrange.groupRows", _) => {
                 it.label = if preview.1["direction"] == "column" { "Group by Column" } else { "Group by Row" }.into();
             }
+            ("Rotate", "object.rotateBoundingBox", _) => it.label = "Rotate Bounding Box".into(),
             _ => {}
         }
-        // A preview that left the document as it was records no Transform Again either (as
-        // `keep_interaction` records no undo step): the last real transformation stands. When one
-        // still sets it without an undo step, the history state keeps what it repeated.
-        let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+        // The preview can set repeat values even if settling drops its undo step.
+        // History keeps its previous Transform Again value when no step is recorded.
+        let preview_replaced_doc = !Arc::ptr_eq(&it.doc, &st.doc);
+        st.settle_unchanged_interaction(&it);
+        let edited = !Arc::ptr_eq(&it.doc, &st.doc);
         let art_before = [(crate::action_art::document_of(st), it.doc.peek_next_id())];
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
         let moved = craft_geom::Vec2::new(
@@ -2913,10 +2916,10 @@ impl Session {
             vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
             st.revision += 1;
         }
-        let transform = if preview.0 == "object.transform" && changed {
+        let transform = if preview.0 == "object.transform" && preview_replaced_doc {
             committed_matrix_transform(&preview.1)
         } else if preview.0 == "path.moveAnchors"
-            && changed
+            && preview_replaced_doc
             && (moved.x != 0.0 || moved.y != 0.0)
             && preview.1.get("meshPoints").and_then(Value::as_array).is_none_or(Vec::is_empty)
         {
@@ -2934,16 +2937,16 @@ impl Session {
             // The drag of a shape took points of its neighbors along, and so does Transform Again.
             cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
-        } else if preview.0 == "object.transformEach" && changed {
+        } else if preview.0 == "object.transformEach" && preview_replaced_doc {
             Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
         } else {
             None
         };
         let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
-            crate::history::TransformAgain::record(st, changed, transform, perspective_again);
+            crate::history::TransformAgain::record(st, edited, transform, perspective_again);
         }
-        if changed && repeater_last.is_some() {
+        if preview_replaced_doc && repeater_last.is_some() {
             self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
@@ -2972,7 +2975,7 @@ impl Session {
             self.notify_deselection();
         }
         self.keep_crop_box_for_selected();
-        if self.tool_hears_commits() || (changed && field_preview) {
+        if self.tool_hears_commits() || (edited && field_preview) {
             self.after_command(None);
         }
         Ok(())

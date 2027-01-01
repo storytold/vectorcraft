@@ -2328,7 +2328,9 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
-    let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
+    let unnamed = || super::default_name(&super::title_file_stem(&doc.title, false), extension);
+    let file_name = path.or_else(|| p.get("_fileName").and_then(Value::as_str)).map_or_else(unnamed, str::to_string);
+    let name = super::file_stem(&file_name);
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
     let input = vectorcraft_format::json_part(&file);

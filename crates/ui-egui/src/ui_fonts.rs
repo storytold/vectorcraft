@@ -270,7 +270,7 @@ mod tests {
             .iter()
             .filter(|f| {
                 (f.family == "BIZ UDPGothic" && f.style == "Regular")
-                    || vectorcraft_text::WEB_FONTS.iter().any(|w| (w.startup || w.demand) && w.family == f.family && w.style == f.style)
+                    || vectorcraft_text::WEB_FONTS.iter().any(|w| w.interface && w.family == f.family && w.style == f.style)
             })
             .map(with_bytes)
             .collect();
@@ -297,7 +297,7 @@ mod tests {
         let in_folder: Vec<EmbeddedFace> =
             vectorcraft_text::FOLDER_FONTS.iter().filter(|f| f.family == "BIZ UDPGothic" && f.style == "Regular").copied().collect();
         assert!(in_folder.len() + packed.len() <= 1, "the build has at most one copy of the web's face");
-        let served = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).filter_map(|w| {
+        let served = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.interface).filter_map(|w| {
             let face = faces.iter().find(|f| f.family == w.family && f.style == w.style).map(with_bytes)?;
             Some(ServedFace {
                 family: face.family,

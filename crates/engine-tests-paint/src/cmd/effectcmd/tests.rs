@@ -909,6 +909,19 @@ fn pathfinder_effect_on_loose_objects_groups_them_first() {
     assert_eq!(node(&s, a).appearance.effects.len(), 1);
 }
 
+/// On a clipping path and the art it clips, a Pathfinder effect combines them all: their group does not clip.
+#[test]
+fn pathfinder_effect_on_all_members_of_a_clip_group_makes_a_plain_group() {
+    let (mut s, a) = session_with_rect();
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.clippingMask.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let r = s.execute("effect.apply", &json!({"effect": "pathfinder.add"})).unwrap();
+    let g = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    assert_eq!(g.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [a, b]);
+    assert!(!g.clips() && vectorcraft_render::effects::has_pathfinder(&g));
+}
+
 #[test]
 fn pathfinder_effect_on_a_group_with_type_cuts_the_glyphs_out() {
     let (mut s, a) = session_with_rect();

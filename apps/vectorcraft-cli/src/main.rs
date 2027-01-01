@@ -76,9 +76,10 @@ mod system_fonts;
 mod windows_cores;
 
 use craft::automation::agents::WhenAppClosed;
-use mcp_args::{Files, McpArgs, Mode};
+use mcp_args::{McpArgs, Mode};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
+use vectorcraft_engine::session_files::SessionFiles;
 use vectorcraft_mcp::agents::{AnyFileSession, LiveBackend, LiveConfig};
 use vectorcraft_mcp::{Backend, Headless, Remote, Server};
 
@@ -401,12 +402,6 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
     h
 }
 
-/// Whether “Let agents use files outside their folders” is on now in the desktop app's settings folder. A run without
-/// preferences reads none.
-fn files_outside_folders() -> bool {
-    std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() && prefs_dir::prefs_dir().is_some_and(|dir| agent_settings::files_outside_folders(&dir))
-}
-
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
@@ -421,14 +416,14 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     if help_requested(args, &mcp_args::VALUED) {
         return help();
     }
-    let McpArgs { mode, files } = mcp_args::parse(args, safe_mode, files_outside_folders)?;
-    let any_file = matches!(files, Files::Any);
+    let McpArgs { mode, files } = mcp_args::parse(args, safe_mode, agent_settings::any_file_is_on)?;
+    let any_file = matches!(files, SessionFiles::Any);
     let connects = matches!(mode, Mode::Connect(_));
     let roots = match files {
-        Files::Folders(roots) => roots,
+        SessionFiles::Folders(roots) => roots,
         // The app opens and saves the files: this process needs none.
-        Files::Any if connects => AutomationRoots::none(),
-        Files::Any => AutomationRoots::any_file(files_outside_folders),
+        SessionFiles::Any if connects => AutomationRoots::none(),
+        SessionFiles::Any => AutomationRoots::any_file(agent_settings::any_file_is_on),
     };
     // Every thread of this process, not only the server's: nothing reaches past the roots.
     file_access::confine_process(Arc::clone(&roots));

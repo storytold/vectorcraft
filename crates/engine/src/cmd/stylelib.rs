@@ -476,7 +476,7 @@ fn library_of(d: &Document, names: &[String], name: String, cmd: &str) -> Result
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.saveLibrary";
     let st = s.doc()?;
-    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| st.save_stem(), str::to_string);
     let names = names_param(p, C)?;
     let (lib, left_out) = library_of(&st.doc, &names, name, C)?;
     if let Some(brush) = left_out.first()

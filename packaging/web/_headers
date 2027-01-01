@@ -14,12 +14,11 @@
 /vectorcraft-plugin-worker*
   Cache-Control: no-cache
 
-# The fonts for documents: fonts/<sha16>/<file>. This path does not match the deeper fonts/ui/<family>/<file>.
+# The fonts for documents and the interface: fonts/<sha16>/<file>.
 /fonts/:hash/:file
   Content-Type: font/ttf
   Cache-Control: public, max-age=31536000, immutable
 
-# The fonts of the interface. These names stay the same when a font changes.
-/fonts/ui/*
-  Content-Type: font/ttf
+# The list of a site's own fonts keeps its name.
+/fonts/manifest.txt
   Cache-Control: no-cache

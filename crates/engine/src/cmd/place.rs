@@ -999,21 +999,11 @@ pub fn pdf_page_bytes(name: &str, file: &fileio::OpenFile, page: usize, opts: &L
 }
 
 /// Page `page` of the PDF, `.ai` or `.ait` file `src`, embedded.
-fn pdf_page(name: String, format: &'static Format, src: PlacedFile<'_>, page: usize, mut opts: LoadOptions, cmd: &str) -> Result<Loaded> {
+fn pdf_page(name: String, format: &'static Format, src: PlacedFile<'_>, page: usize, opts: LoadOptions, cmd: &str) -> Result<Loaded> {
     let mut excerpt = None;
     let file = page_bytes(src.name, format, src.file, page, &opts, &mut excerpt, cmd)?;
-    // Without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that carries neither
-    // an editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]); the file
-    // read for that check is the one the page is read from.
-    let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as)
-        && (format.id == "pdf" || (format.id == "ai" && opts.text_as_default_for_ai)))
-        .then(|| file.open_pdf(opts.password.as_deref()).ok())
-        .flatten();
-    if let Some(o) = &opened {
-        opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
-    }
     let bounding = opts.crop == CropTo::Bounding;
-    let a = pdf_art(src.name, (file, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, bounding, cmd)?;
+    let a = pdf_art(src.name, (file, None, PdfArtUse::Editable), Some(super::links::LinkBase::file(src.path)), page, opts, bounding, cmd)?;
     Ok(editable_copy(name, format, a))
 }
 
@@ -1409,17 +1399,28 @@ fn psd_objects(layers: &[Arc<Node>]) -> Vec<Node> {
         .collect()
 }
 
+/// What [`pdf_art`] reads a page for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfArtUse {
+    /// Objects of the document, whose type can be edited.
+    Editable,
+    /// A page that is only drawn.
+    Preview,
+    /// Pages that are only drawn, of a file whose editing attachment was already checked.
+    LinkedPages,
+}
+
 /// Page `page` (1-based) of the PDF/.ai/.ait file `src` (`file`) as art to place: clipped to the box `opts.crop` names, or (`bounding`) the bounds of its
 /// art; read with `opts.password`. Only the page placed is read. A .ai saved without PDF
 /// compatibility is read from its editing data, as it opens, and placed as an EPS is: the art on
 /// artboard `page`, its linked images found from its folder. So is page 1 of a .ai or PDF whose
 /// PDF part can't be read. A shared `file` is read without a copy of it. `opened`, when given, is
 /// the PDF `file` already read ([`fileio::FileBytes::open_pdf`] with `opts`' password): its pages are
-/// read without reading the file again. `check_attachment` is false when the linked-pages importer already checked it once.
+/// read without reading the file again. Editable copies recover type sizes from the editing data.
 /// When `base` is absent, output recovery verifies and resolves the editing data's stored links.
-pub(crate) fn pdf_art(
+fn pdf_art(
     src: &str,
-    (file, opened, check_attachment): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
+    (file, opened, usage): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, PdfArtUse),
     base: Option<super::links::LinkBase<'_>>,
     page: usize,
     opts: fileio::LoadOptions,
@@ -1428,12 +1429,19 @@ pub(crate) fn pdf_art(
 ) -> Result<document::DocumentArt> {
     let name = fileio::file_name(src);
     let index = page.checked_sub(1).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
-    let o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
+    let mut o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
     let bytes = file.bytes();
-    // Reuse the same PDF for the page and the native editing attachment check.
+    // Reuse the parsed PDF for the page, the editing attachment check, and text size recovery.
     vectorcraft_doc::cancel::check()?;
     let parsed = opened.is_none().then(|| file.open_pdf(o.password.as_deref()).ok()).flatten();
     let opened = opened.or(parsed.as_ref());
+    if usage == PdfArtUse::Editable
+        && o.text_as_default.is_some_and(|t| t != o.text_as)
+        && let Some(opened) = opened
+        && let Some(format) = fileio::detect(src, bytes)
+    {
+        o.text_as = o.text_as_for(format.id, fileio::carries_copy(opened));
+    }
     let page_document = |i: usize| {
         vectorcraft_doc::cancel::quiet(|| match (opened, file) {
             (Some(opened), _) => fileio::opened_page_document(bytes, opened, i, &o),
@@ -1453,7 +1461,8 @@ pub(crate) fn pdf_art(
         read = Err(e);
     }
     vectorcraft_doc::cancel::check()?;
-    let read = vectorcraft_doc::cancel::quiet(|| fileio::page_or_editing_data(src, file, opened.filter(|_| check_attachment), &o, index, read));
+    let editing = opened.filter(|_| usage != PdfArtUse::LinkedPages);
+    let read = vectorcraft_doc::cancel::quiet(|| fileio::page_or_editing_data(src, file, editing, &o, index, read));
     vectorcraft_doc::cancel::check()?;
     let (mut doc, mut warnings, alone) = read.map_err(|e| if matches!(e, EngineError::Cancelled) { e } else { bad(cmd, format!("{name}: {e}")) })?;
     // A PDF-compatible AI page can carry an editor's copy but still be imported from the page.
@@ -1470,6 +1479,15 @@ pub(crate) fn pdf_art(
         doc = page_doc;
         warnings = page_warnings;
     }
+    let recovered_type_sizes = if !alone
+        && usage == PdfArtUse::Editable
+        && let Some(opened) = opened
+    {
+        let options = LoadOptions { pages: Some(page.to_string()), ..o };
+        fileio::recover_type_sizes(opened, &options, &mut doc)?.is_some()
+    } else {
+        false
+    };
     // Linked images show their files, found from its folder. Its placed documents can place this
     // file again: one already being read further up, or past the most nested reads, keeps its links
     // as stored, as a VectorCraft document's do.
@@ -1505,7 +1523,7 @@ pub(crate) fn pdf_art(
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     let source_layers = if alone && base.is_none() { layers } else { vec![] };
-    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers, flows_between_layers })
+    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, recovered_type_sizes, source_layers, flows_between_layers })
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.
@@ -1522,7 +1540,7 @@ pub fn pdf_preview_document<'a>(
     let page_number = page.checked_add(1).ok_or_else(|| bad(C, "page must be a whole number from 1"))?;
     let art = pdf_art(
         name,
-        (file.into(), None, true),
+        (file.into(), None, PdfArtUse::Preview),
         Some(super::links::LinkBase::file(path)),
         page_number,
         opts.clone(),
@@ -2832,8 +2850,10 @@ fn placed_in(
     if !matches!(vector, Some("vectorcraft" | "template" | "pdf" | "ai" | "ait" | "eps" | "ps")) {
         return Ok(placed(node, m));
     }
-    let (node, strokes_kept) = vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m)?;
+    let (made, inks) = vectorcraft_flatten::gradient_inks::noting_inks(|| vectorcraft_flatten::placed::place_new_art(d, (parent, clips), node, m));
+    let (node, strokes_kept) = made?;
     vectorcraft_flatten::placed::note_strokes_kept(warnings, strokes_kept);
+    inks.add_to(warnings);
     Ok(node)
 }
 

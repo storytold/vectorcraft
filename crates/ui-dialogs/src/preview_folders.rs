@@ -8,11 +8,13 @@ pub(crate) const PREVIEW_KEEP: std::time::Duration = std::time::Duration::from_s
 /// The folder Save for Web's browser previews go to inside the system's temporary folder.
 pub const ROOT: &str = "VectorCraft Save for Web";
 
-/// The preview page's name from the document's title `stem`: one file name in the preview folder.
-/// `file_stem` gives back a title it can't take a stem of ("../.."), so one with a separator or of
-/// dots only is "Untitled".
-pub fn preview_name(stem: &str) -> &str {
-    if stem.trim().is_empty() || stem.contains(['/', '\\']) || stem.chars().all(|c| c == '.') { "Untitled" } else { stem }
+/// The preview page's name from the document's title `stem`: one file name in the preview folder,
+/// valid on every system and short enough for an extension ([`written_stem`]). A `stem` with a
+/// separator or of dots only is "Untitled".
+///
+/// [`written_stem`]: vectorcraft_engine::cmd::fileio::written_stem
+pub fn preview_name(stem: &str) -> String {
+    if stem.contains(['/', '\\']) { "Untitled".into() } else { vectorcraft_engine::cmd::fileio::written_stem(stem) }
 }
 
 /// A new folder for a browser preview in the system's temporary folder, under the folder named

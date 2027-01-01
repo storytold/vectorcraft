@@ -343,6 +343,10 @@ fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
     {
         assert_eq!(preview_folders::preview_name(title), name, "{title}");
     }
+    // A name some system does not allow is made valid, and a valid one with a dot stays whole.
+    for (title, name) in [("project.v2", "project.v2"), ("project.v2?", "project.v2-"), ("nul", "nul-"), ("project. ", "project")] {
+        assert_eq!(preview_folders::preview_name(title), name, "{title}");
+    }
     let dir = vectorcraft_testkit::temp_dir("sfw-browser-automation");
     let (mut app, _) = app(&dir, false);
     app.ui.answering_control = true;

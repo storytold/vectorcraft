@@ -27,7 +27,7 @@ impl OwnTarget {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn unasked_for_test(file: OwnFile) -> Self {
         let target = Self { unasked: true, ..Self::default() };
-        target.file.set(Some(file));
+        target.file.set(file);
         target
     }
 
@@ -151,15 +151,10 @@ impl OwnTarget {
     /// Notes the version that the writer put in place, also when it failed after that.
     pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
         let (out, placed) = fileio::comparing_own_file(self.compared_at(path), path, write);
-        if placed.is_some() {
+        if let Some(placed) = placed {
             self.file.set(placed);
         }
         out
-    }
-
-    /// This file once a person answered the question about replacing it.
-    pub(super) fn answered(self) -> Self {
-        Self { unasked: false, ..self }
     }
 
     /// Notes that a person just agreed to replace the file at `path`: the version there now may be replaced, a
@@ -172,21 +167,25 @@ impl OwnTarget {
             return;
         }
         let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
-        if let Some(at) = reached {
-            self.reached.remove(at);
-            self.reached.extend(now.clone().map(|now| (path.to_string(), now)));
+        // When no file is there any more, one that comes later is still compared with the version from before.
+        if let Some(at) = reached
+            && let Some(now) = &now
+        {
+            self.reached[at] = (path.to_string(), now.clone());
         }
         if own.is_some() {
             self.approved = now;
         }
     }
 
-    /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`.
+    /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`. When the file is gone by
+    /// now, the version known before stays: a file that another program puts there later is compared with it.
     fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
         if let Some(file) = self.file_at(path)
             && let Some(digest) = digest()
+            && let Some(written) = OwnFile::just_written(file.path(), digest)
         {
-            self.file.set(OwnFile::just_written(file.path(), digest));
+            self.file.set(written);
         }
     }
 
@@ -481,6 +480,77 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, "another program's new file").unwrap();
         assert!(refused(&target), "another file in the link's place");
+    }
+
+    /// The hard link is gone when the person agrees to replace its file: the export may write there, but not over a
+    /// file that another program puts in the link's place after that.
+    #[test]
+    fn an_approval_of_a_link_that_is_gone_allows_no_later_file() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-gone-link");
+        let (own, link) = (folder.join("own.svg"), folder.join("link.svg"));
+        let path = link.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own.to_string_lossy()})).unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let mut target = crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        target.approve(&path);
+        assert!(target.check(&path).is_ok(), "no file is there");
+        std::fs::write(&link, "another program's new file").unwrap();
+        assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
+    }
+
+    /// Another program removes the file as soon as an export has written it, and puts its own there later: the next
+    /// automated write is refused.
+    #[test]
+    fn a_file_gone_right_after_its_write_is_still_compared() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-gone");
+        let own = folder.join("own.svg").to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let mut target = || crate::file_asks::as_automated(&mut app, true, |app| OwnTarget::of(app, uid, &own, false));
+        let writing = target().unwrap();
+        std::fs::remove_file(&own).unwrap();
+        writing.written_after(&own, true, || Some([7; 32]));
+        assert!(target().is_ok(), "no file is there");
+        std::fs::write(&own, "another program's version").unwrap();
+        assert!(target().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
+    }
+
+    /// An automated copy with a file for each artboard, the last of them the document's file, which another program
+    /// changed: the copy writes none of its files.
+    #[test]
+    fn a_copy_refused_for_its_last_file_writes_none() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-copy");
+        let services = crate::Services {
+            write_shared: Some(std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(std::path::Path::new(p), b).map_err(|e| e.to_string()))),
+            ..crate::Services::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        let copies = json!({"path": folder.join("logo.eps").to_string_lossy(), "options": {"useArtboards": true}});
+        app.session.execute("file.new", &json!({"width": 50, "height": 50, "artboards": 2})).unwrap();
+        let copied = app.session.execute("file.saveCopy", &copies).unwrap();
+        let files: Vec<String> = serde_json::from_value(copied["files"].clone()).unwrap();
+        assert_eq!(files.len(), 3, "the central file and one for each artboard");
+        app.session.execute("document.save", &json!({"path": files[2]})).unwrap();
+        let contents = || files.iter().map(|file| std::fs::read(file).unwrap()).collect::<Vec<_>>();
+        let mut copy = |x: i32| {
+            app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
+            // A copy written in the background tells of a refusal later.
+            let _ = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveCopy", copies.clone()));
+            crate::background::wait_all(&mut app);
+        };
+        let saved = contents();
+        copy(5);
+        assert_ne!(contents()[0], saved[0], "a copy over the document's own version is written");
+        std::fs::write(&files[2], "another program's version").unwrap();
+        let before = contents();
+        copy(20);
+        assert_eq!(contents(), before);
     }
 
     /// The OK of the question about replacing files counts for the version that was there then, also when a later

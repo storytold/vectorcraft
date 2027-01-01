@@ -540,19 +540,28 @@ fn switching_file_access_waits_for_queued_input() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-// An app started with `--control` keeps the folders it was started with, or none, for a session without folders too,
-// and serves it only while the setting is on.
+// An app started with `--control` keeps the folders it was started with for a session without folders too, and serves it
+// only while the setting is on. One started without folders has any file while the setting is on, for every request, and
+// none once it is off.
 #[test]
 fn an_app_started_with_control_keeps_its_own_folders() {
     let base = folders("any-file-control");
     let own = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap();
-    for (roots, opens) in [(None, true), (own, false)] {
+    for (own, opens) in [(None, true), (own, false)] {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots);
         let save: super::SaveFn = Box::new(|_, _| Ok(()));
         let agents = Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, true), AgentSettings::default(), save);
-        app = crate::testing::windowed(app.with_agents(agents.launched_with_control(Some(1))));
+        let app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+        let app = app.with_agents(agents.launched_with_control(Some(1)));
+        let roots = own.unwrap_or_else(|| app.any_file_roots());
+        let mut app = crate::testing::windowed(app.with_automation_roots(Some(roots)));
         let ctx = app.ui_ctx.clone().unwrap_or_default();
+        let plain = |app: &mut VectorcraftApp| {
+            let (req, reply) = craft::automation::ControlRequest::new("agent.folders", json!({}));
+            tx.send(req).unwrap();
+            app.run_control(&ctx);
+            reply.try_recv().unwrap()["result"].take()
+        };
         let request = |app: &mut VectorcraftApp| {
             let params = json!({"method": "agent.folders", "params": {}});
             let (req, reply) = craft::automation::ControlRequest::new(file_access::ANY_FILE_METHOD, params);
@@ -565,15 +574,16 @@ fn an_app_started_with_control_keeps_its_own_folders() {
         let answer = request(&mut app);
         assert_eq!(answer["result"]["unrestricted"] == true, opens, "{answer}");
         assert_eq!(answer["result"]["read_folder"].is_null(), opens, "{answer}");
+        assert_eq!(plain(&mut app)["unrestricted"] == true, opens);
+        assert_eq!(request(&mut app)["ok"], true);
         // Work it started ends with the setting, and another request has the folders of the launch options again.
         let running = file_access::confine(app.automation_roots.as_ref(), file_access::ScopeHandle::capture);
         super::set_files_outside_folders(&mut app, false).unwrap();
         let refused = Err(file_access::ANY_FILE_TURNED_OFF.into());
         assert_eq!(running.run(|| file_access::check_read(&s(base.join("in/a.svg")))), refused);
-        let (req, reply) = craft::automation::ControlRequest::new("agent.folders", json!({}));
-        tx.send(req).unwrap();
-        app.run_control(&ctx);
-        assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"] == true, opens);
+        let after = plain(&mut app);
+        assert_ne!(after["unrestricted"], true, "{after}");
+        assert_eq!(after["read_folder"].is_null(), opens, "{after}");
     }
     let _ = std::fs::remove_dir_all(&base);
 }

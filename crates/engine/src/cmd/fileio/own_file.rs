@@ -36,6 +36,26 @@ fn current(path: &str) -> Option<SourceStamp> {
     crate::file_access::unconfined(|| source_stamp(path))
 }
 
+/// The SHA-256 of what `bytes` gives; `None` when it fails. The open reports its own reads, so these report none.
+fn sha256_of(mut bytes: impl std::io::Read) -> Option<[u8; 32]> {
+    let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+    let mut hashed = Hashed { inner: &mut std::io::sink(), hash: &mut hash };
+    vectorcraft_doc::cancel::quiet(|| std::io::copy(&mut bytes, &mut hashed)).ok()?;
+    Some(sha2::Digest::finalize(hash).into())
+}
+
+/// The contents of a file on disk before a document is decoded from it ([`OwnFile::before_decoding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// Their SHA-256.
+    Read([u8; 32]),
+    /// They could not be read.
+    Unread,
+    /// Nobody read them: the file is in memory, too large to compare, or of a format that no document keeps as
+    /// its own file.
+    NotTaken,
+}
+
 impl OwnFile {
     /// The version at `path` now, whose contents aren't read. `None` when no file is there.
     pub fn now(path: &str) -> Option<Self> {
@@ -68,30 +88,49 @@ impl OwnFile {
         Self { path: path.to_string(), stamp: Some(stamp), digest, unverified: false }
     }
 
-    /// The version at `path` that `input` holds, the bytes a document was read from. They tell the version:
-    /// the file can be a newer one by the time `stamp` was taken, or now when there is no `stamp`.
-    pub(crate) fn given(path: &str, stamp: Option<SourceStamp>, input: Source<'_>) -> Option<Self> {
-        let digest_of = |input: Source<'_>| {
-            let mut hash = <sha2::Sha256 as sha2::Digest>::new();
-            let mut hashed = Hashed { inner: &mut std::io::sink(), hash: &mut hash };
-            // The open reported its own reads.
-            vectorcraft_doc::cancel::quiet(|| std::io::copy(&mut input.reader(0), &mut hashed)).ok()?;
-            Some(<[u8; 32]>::from(sha2::Digest::finalize(hash)))
+    /// The SHA-256 of the file on disk `input`, which [`Self::given`] takes. It is taken before a document is
+    /// decoded from the file: a version that another program writes meanwhile, also with the same size and time,
+    /// is another one.
+    pub(crate) fn before_decoding(stamp: Option<SourceStamp>, input: Source<'_>) -> Before {
+        use std::io::Read as _;
+
+        let Source::File(file) = input else { return Before::NotTaken };
+        if stamp.is_some() && file.len() > MAX_COMPARED {
+            return Before::NotTaken;
+        }
+        // The reader takes the bytes held from an earlier read, and the first ones as they were at the open.
+        let digest = if file.is_held_whole() {
+            input.whole().ok().and_then(|held| sha256_of(held.reader(0)))
+        } else {
+            let head = file.head();
+            // The rest comes from the open file: another one can be at its path by now.
+            let rest = file.again_without_path();
+            sha256_of(head.chain(Source::File(&rest).reader(head.len() as u64)))
         };
-        if let (Source::File(file), Some(stamp)) = (input, stamp) {
-            if stamp.size > MAX_COMPARED {
-                return Some(Self::read_as(path, stamp, None));
-            }
-            // The stamp is older than the bytes. They are read from the open file again: another one at
-            // `path` by now can have the same size and time.
-            let digest = digest_of(Source::File(&file.again_without_path()));
-            return Some(digest.map_or_else(|| Self::changed_during_read(path), |digest| Self::read_as(path, stamp, Some(digest))));
+        digest.map_or(Before::Unread, Before::Read)
+    }
+
+    /// The version at `path` that `input` holds, the bytes a document was read from. They tell the version:
+    /// the file can be a newer one by the time `stamp` was taken, or now when there is no `stamp`. `before` is
+    /// what [`Self::before_decoding`] gave.
+    pub(crate) fn given(path: &str, stamp: Option<SourceStamp>, input: Source<'_>, before: Before) -> Option<Self> {
+        if matches!(input, Source::File(_)) {
+            return Some(match (before, stamp) {
+                (Before::Read(digest), Some(stamp)) => Self::read_as(path, stamp, Some(digest)),
+                // The stamp of now can be that of a newer version, so only the contents tell.
+                (Before::Read(digest), None) => {
+                    let read = current(path).map(|now| Self { unverified: true, ..Self::read_as(path, now, Some(digest)) });
+                    read.unwrap_or_else(|| Self::changed_during_read(path))
+                }
+                (Before::NotTaken, Some(stamp)) => Self::read_as(path, stamp, None),
+                (Before::NotTaken, None) | (Before::Unread, _) => Self::changed_during_read(path),
+            });
         }
         let file = Self::read(path, Some(stamp.or_else(|| current(path))?))?;
         if file.stamp.is_none() {
             return Some(file);
         }
-        let Some(digest) = digest_of(input).filter(|digest| file.digest.is_none_or(|there| there == *digest)) else {
+        let Some(digest) = sha256_of(input.reader(0)).filter(|digest| file.digest.is_none_or(|there| there == *digest)) else {
             return Some(Self::changed_during_read(path));
         };
         Some(Self { unverified: file.digest.is_none(), digest: Some(digest), ..file })
@@ -215,11 +254,11 @@ impl OwnFileCell {
     }
 
     /// Records the version that was written, for the document and for each copy and write that shares it.
-    pub fn set(&self, file: Option<OwnFile>) {
+    pub fn set(&self, file: OwnFile) {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         written.newest += 1;
         written.at = written.newest;
-        written.file = file;
+        written.file = Some(file);
     }
 
     /// Records the version that the document's art was read from, for this document alone.
@@ -257,7 +296,7 @@ impl Session {
         if st.own_file.get().is_some_and(|file| file.path != own) {
             st.own_file = OwnFileCell::default();
         }
-        st.own_file.set(Some(OwnFile { path: own, ..written }));
+        st.own_file.set(OwnFile { path: own, ..written });
     }
 }
 
@@ -573,9 +612,73 @@ mod tests {
         std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified).unwrap();
         std::fs::rename(&newer, &path).unwrap();
         // Where a file has no id, the stamp of the newer version is the one of the version read.
-        let read = OwnFile::given(&path, current(&path), Source::File(&file)).unwrap();
+        let stamp = current(&path);
+        let before = OwnFile::before_decoding(stamp, Source::File(&file));
+        let read = OwnFile::given(&path, stamp, Source::File(&file), before).unwrap();
         assert!(digest.is_some());
         assert_eq!(read.digest, digest);
+    }
+
+    /// Writes `bytes` into the file at `path`, which keeps its modification time.
+    fn edit_in_place(path: &str, bytes: &[u8]) {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    }
+
+    /// Another program edits a file in place while it is decoded, past the first bytes that the open holds, and
+    /// keeps its size and time: the document's version is the one before the edit.
+    #[test]
+    fn an_edit_in_place_during_the_decoding_is_another_version() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-edited");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        let older = vec![b'a'; vectorcraft_doc::source::HEAD + 9];
+        let newer = [&older[..older.len() - 1], b"b"].concat();
+        for stamped in [true, false] {
+            std::fs::write(&path, &older).unwrap();
+            let stamp = current(&path).filter(|_| stamped);
+            let file = super::super::reader::OpenFile::open(std::path::Path::new(&path)).unwrap();
+            let before = OwnFile::before_decoding(stamp, Source::File(&file));
+            assert_eq!(before, Before::Read(file_sha256(&path).unwrap()), "the whole file counts");
+            let given = |before| OwnFile::given(&path, stamp, Source::File(&file), before).unwrap();
+            assert!(!given(before).changed(), "stamped: {stamped}");
+            assert!(given(Before::Unread).changed(), "stamped: {stamped}");
+            assert_eq!(given(Before::NotTaken).changed(), !stamped, "the stamp tells, when there is one");
+            edit_in_place(&path, &newer);
+            assert!(given(before).changed(), "stamped: {stamped}");
+        }
+    }
+
+    /// Another program edits an SVG in place once File › Open has read it, and keeps its size and time: the
+    /// document that opens does not take the newer contents for its own.
+    #[test]
+    fn a_file_edited_while_it_opens_is_changed() {
+        use super::super::{ReadFrom, open_read, read_open_file_for_open};
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-opening");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        let older = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
+        let newer = older.replace("width=\"20\"", "width=\"30\"");
+        for stamped in [true, false] {
+            std::fs::write(&path, older).unwrap();
+            let stamp = current(&path).filter(|_| stamped);
+            let file = super::super::reader::OpenFile::open(std::path::Path::new(&path)).unwrap();
+            let edited = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (seen, edits, to) = (edited.clone(), path.clone(), newer.clone());
+            let sink: crate::cancel::ProgressSink = std::rc::Rc::new(move |_, _, what| {
+                if what == vectorcraft_doc::source::READ_STEP && !seen.replace(true) {
+                    edit_in_place(&edits, to.as_bytes());
+                }
+            });
+            let from = ReadFrom { path: Some(path.clone()), stamp };
+            let read = crate::cancel::scope(&crate::cancel::CancelToken::new(), Some(sink), || {
+                read_open_file_for_open("own.svg", &file, from, &json!({}), false, false, false)
+            });
+            let mut session = Session::new();
+            open_read(&mut session, read.unwrap()).unwrap();
+            assert!(edited.get(), "the file is edited as it is read");
+            assert!(session.active().unwrap().own_file().unwrap().changed(), "stamped: {stamped}");
+        }
     }
 
     /// Another program writes the file while its contents are read for the comparison, which stops the read:
@@ -957,7 +1060,7 @@ mod tests {
         std::fs::write(&path, b"newer").unwrap();
         let given = |bytes: &[u8]| {
             let none = crate::file_access::AutomationRoots::none();
-            crate::file_access::confine(Some(&none), || OwnFile::given(&path, current(&path), Source::Borrowed(bytes))).unwrap()
+            crate::file_access::confine(Some(&none), || OwnFile::given(&path, current(&path), Source::Borrowed(bytes), Before::NotTaken)).unwrap()
         };
         assert!(given(b"older").changed());
         assert!(!given(b"newer").changed());

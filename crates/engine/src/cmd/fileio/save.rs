@@ -1729,12 +1729,15 @@ impl SaveJob {
             super::export_names::portal_grants_only(path, files.iter().map(|(p, _)| p.as_str()))
                 .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })?;
         }
-        // An existing destination that is a read-only file is refused before any file is written too.
-        // The writer of a save refuses the only file of a save itself.
+        // An existing destination that is a read-only file is refused before any file is written too, and so
+        // is another program's version of the document's own file. The writer of a save refuses the only
+        // file of a save itself.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (_, (p, _)) in &writes {
-                super::access::refuse_read_only(p).map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
+                super::access::refuse_read_only(p)
+                    .and_then(|()| super::own_file::may_replace(p).map(drop))
+                    .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
             }
         }
         for (n, &(i, (p, bytes))) in writes.iter().enumerate() {
@@ -2194,7 +2197,10 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let stamp = super::source_stamp(&path);
     let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
-    let (loaded, own_file) = input.read(|input| load_source_with(&path, input, &opts).map(|loaded| (loaded, OwnFile::given(&path, stamp, input))))?;
+    let (loaded, own_file) = input.read(|input| {
+        let before = OwnFile::before_decoding(stamp, input);
+        load_source_with(&path, input, &opts).map(|loaded| (loaded, OwnFile::given(&path, stamp, input, before)))
+    })?;
     let Loaded {
         mut doc, native_pdf_compatible, native_has_preview, format, restored, svg_physical_size, editing_data, editor_copy, warnings, ..
     } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
@@ -2414,6 +2420,27 @@ mod tests_own_file {
         let saved = save_unless(&mut s, SaveMode::Template, &params, |_, _, _| None, &mut before_write);
         assert!(matches!(saved, Err(EngineError::ChangedOnDisk)), "{saved:?}");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "another program's version");
+    }
+
+    /// Another program changed the document's file, which a copy with a file for each artboard writes last: the
+    /// refused copy leaves the files before it as they are too.
+    #[test]
+    fn a_copy_refused_for_its_last_file_writes_none() {
+        let folder = vectorcraft_testkit::TempDir::new("copy-refused");
+        let copies = json!({"path": folder.join("logo.eps").to_string_lossy(), "options": {"useArtboards": true}});
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 50, "height": 50, "artboards": 2})).unwrap();
+        let copied = s.execute("file.saveCopy", &copies).unwrap();
+        let files: Vec<String> = serde_json::from_value(copied["files"].clone()).unwrap();
+        assert_eq!(files.len(), 3, "the central file and one for each artboard");
+        s.execute("document.save", &json!({"path": files[2]})).unwrap();
+        let contents = || files.iter().map(|file| std::fs::read(file).unwrap()).collect::<Vec<_>>();
+        std::fs::write(&files[2], "another program's version").unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let before = contents();
+        let refused = s.execute("file.saveCopy", &copies).unwrap_err().to_string();
+        assert!(refused.contains(crate::CHANGED_ON_DISK), "{refused}");
+        assert_eq!(contents(), before);
     }
 }
 
