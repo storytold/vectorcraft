@@ -356,6 +356,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
+        assert!(protected(&path), "the saved file takes nothing from the folder either");
     }
 
     /// The saved document stays unmarked when its zone mark is removed during the save.

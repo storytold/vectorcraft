@@ -44,6 +44,7 @@ use crate::{
 mod baked;
 mod design_art;
 mod graph_designs;
+pub mod nested_reads;
 use baked::BakedArt;
 use graph_designs::PlacedDesigns;
 
@@ -2069,6 +2070,7 @@ pub(crate) struct ReadScopes {
     most_baked: Option<usize>,
     largest_baked_use: Option<Option<usize>>,
     placed_composite_fonts: Option<bool>,
+    nested: nested_reads::NestedReads,
 }
 
 /// The read scopes of this thread ([`ReadScopes`]).
@@ -2081,6 +2083,7 @@ pub(crate) fn read_scopes() -> ReadScopes {
         most_baked: MOST_BAKED.get(),
         largest_baked_use: LARGEST_BAKED_USE.get(),
         placed_composite_fonts: PLACED_COMPOSITE_FONTS.get(),
+        nested: nested_reads::nested_reads(),
     }
 }
 
@@ -2093,6 +2096,7 @@ pub(crate) fn set_read_scopes(scopes: &ReadScopes) {
     MOST_BAKED.set(scopes.most_baked);
     LARGEST_BAKED_USE.set(scopes.largest_baked_use);
     PLACED_COMPOSITE_FONTS.set(scopes.placed_composite_fonts);
+    nested_reads::set_nested_reads(&scopes.nested);
 }
 
 /// Whether this thread has output reads prepared by [`Document::use_prepared_placed_reads`] in scope.

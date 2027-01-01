@@ -1,9 +1,9 @@
 //! What the baking of an operation counts on a thread, carried to another thread that does part of the
 //! operation's work ([`vectorcraft_doc::depth::with_deep_stack`]): the counts that an export compares
-//! before and after it bakes, the scopes that say which of the art is being baked, and the allowance of
-//! the image work that is left.
+//! before and after it bakes, the scopes that say which of the art is being baked, what is told of each
+//! image that is recolored, and the allowance of the image work that is left.
 
-use crate::{bake, geometry, live, render_allowance, reshape};
+use crate::{adjust, bake, geometry, live, render_allowance, reshape};
 
 /// The counts and scopes of this thread that [`carried`] reads and [`Carried::set`] puts on another one.
 #[derive(Clone)]
@@ -13,6 +13,7 @@ pub struct Carried {
     unbaked: u64,
     inlines: reshape::InlineCounts,
     scopes: bake::Scopes,
+    recolored: Option<adjust::RecoloredImage>,
     allowance: Option<render_allowance::Allowance>,
 }
 
@@ -24,6 +25,7 @@ pub fn carried() -> Carried {
         unbaked: live::files_shown_unbaked(),
         inlines: reshape::inline_counts(),
         scopes: bake::scopes(),
+        recolored: adjust::recolored_images(),
         allowance: render_allowance::current(),
     }
 }
@@ -36,6 +38,7 @@ impl Carried {
         live::set_files_shown_unbaked(self.unbaked);
         reshape::set_inline_counts(self.inlines);
         bake::set_scopes(self.scopes);
+        adjust::set_recolored_images(self.recolored);
         render_allowance::set_current(self.allowance);
     }
 }
@@ -54,5 +57,19 @@ mod tests {
         .join()
         .unwrap();
         assert!(kept);
+    }
+
+    /// The images that the work recolors on the other thread are told of there, as they are on this one.
+    #[test]
+    fn recolored_images_are_told_of_on_the_thread_the_work_moves_to() {
+        let told = |carried: super::Carried| {
+            let there = move || {
+                carried.set();
+                crate::adjust::recolored_images().is_some()
+            };
+            std::thread::spawn(there).join().unwrap()
+        };
+        assert!(told(crate::with_recolored_images(|_, _| (), super::carried)));
+        assert!(!told(super::carried()));
     }
 }

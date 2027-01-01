@@ -8922,9 +8922,10 @@ proptest! {
 
 use vectorcraft_doc::MAX_DEPTH;
 
-/// `f` on a thread with a 1 MB stack.
+/// `f` on a thread with a 1 MB stack on Windows, and with less on the other systems
+/// ([`vectorcraft_testkit::with_stack`]).
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(1 << 20).spawn(f).unwrap().join().unwrap();
+    vectorcraft_testkit::with_stack(1 << 20, f);
 }
 
 /// Open `bytes` as the file `name`: an error, or a document within the cap that renders and
@@ -9984,11 +9985,10 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
     });
 }
 
-/// Art as deep as it may be is exported from a thread with a 640 KB stack. A document that draws deeper
-/// than a small stack is sized for is exported on a thread of its own with room for its recursion (the
-/// engine's `on_deep_stack`), so this test guards that hop: exporting such a document on the caller's
-/// stack overflows here. It does not measure the frames of the PDF writer, which run on that 16 MB thread
-/// for these documents.
+/// Art as deep as it may be is exported from a thread with a 640 KB stack
+/// ([`vectorcraft_testkit::with_stack`]). The engine exports a document that draws this deep on a thread of
+/// its own with room for its recursion (`on_deep_stack`), so the writers of PDF and of editable art are
+/// called here by themselves too, which keeps what they need for each level of the art small.
 #[test]
 fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     use vectorcraft_color::{Color, Paint};
@@ -10063,10 +10063,14 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         ("patterns", patterns),
     ] {
         assert!(!doc.clone().limit_depth(), "{what}: within the caps");
-        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
-        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
-        let pdf = String::from_utf8_lossy(&pdf);
-        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+        let opts = vectorcraft_pdf::PdfOptions::uncompressed();
+        let exported = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_engine::export_pdf(&doc, &opts).unwrap());
+        let written = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_pdf::export(&doc, &opts).unwrap());
+        for pdf in [exported, written] {
+            assert!(String::from_utf8_lossy(&pdf).contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+        }
+        let editable = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_eps::export_ai_editing(&doc, &Default::default()).unwrap());
+        assert!(!editable.program.is_empty(), "{what}: written as editable art");
     }
 }
 
