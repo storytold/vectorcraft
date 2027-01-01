@@ -3,6 +3,7 @@ use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, No
 use crate::import::graphics::{self, LINE_OUTLINE, STROKED_FILL};
 use std::collections::HashMap;
 use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
+use vectorcraft_pdf::ArtPages;
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
 pub(super) const TEXT_LEFT_OUT: &str = "text objects whose type couldn't be read from the file's text document or its page are left out";
@@ -321,9 +322,17 @@ fn baseline(n: &Node) -> Option<f64> {
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for
 /// each fill and stroke it has, with the paths of its strokes), in painting order: those that
 /// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
-/// and nodes that don't are never one text object. The outlines of lines in `lines` are their
-/// strokes there, in the objects too, so that a stretched line is matched as an even one is.
-pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
+/// and nodes that don't are never one text object, and neither are nodes that `art_pages` gives to
+/// different pages. The outlines of lines in `lines` are their strokes there, in the objects too, so that
+/// a stretched line is matched as an even one is.
+pub(super) fn text_objects(
+    nodes: &[Arc<Node>],
+    on: bool,
+    lines: &LineStrokes,
+    art_pages: Option<&ArtPages>,
+    shown: &mut Vec<Vec<Arc<Node>>>,
+    hidden: &mut Vec<Vec<Arc<Node>>>,
+) {
     let with_strokes: Vec<Arc<Node>>;
     let nodes = if nodes.iter().any(|n| lines.contains_key(&n.id)) {
         with_strokes = nodes.iter().map(|n| lines.get(&n.id).unwrap_or(n).clone()).collect();
@@ -337,18 +346,21 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, s
     while let Some(n) = nodes.get(i) {
         if !is_text(n) {
             if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
-                text_objects(c, on && n.visible, lines, shown, hidden);
+                text_objects(c, on && n.visible, lines, art_pages, shown, hidden);
                 free = i + 1;
             }
             i += 1;
             continue;
         }
         let mut bounds = n.visual_bounds().unwrap_or_default();
+        let mut page = art_pages.and_then(|pages| pages.page_of(n));
+        let mut on_same_page = |node: &Node| art_pages.and_then(|pages| pages.page_of(node)).is_none_or(|next| *page.get_or_insert(next) == next);
         let (mut start, mut end) = (i, i);
         while start > free
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
             && outlines(nodes, start - 1, bounds)
+            && on_same_page(p)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -362,6 +374,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, s
                     .zip(nodes.get(start..=end).unwrap_or_default().iter().find_map(|m| baseline(m)))
                     .is_some_and(|(x, y)| (x - y).abs() <= SAME_LINE)
                 || outlines(nodes, end + 1, bounds))
+            && on_same_page(next)
         {
             end += 1;
             bounds = bounds.union(b);
@@ -1418,24 +1431,27 @@ mod tests {
         }
     }
 
-    /// Text in the same place, with a stroke before and after it, is one text object where all of it
-    /// shows. Where some of it is hidden, only what shows alike is.
-    #[test]
-    fn hidden_type_is_no_part_of_a_text_object_that_shows() {
+    /// The ids of the nodes of each text object that shows and of each that doesn't, of two texts in the same
+    /// place with a stroke before and after them (1 to 4), on a layer that shows (`on`) or not.
+    fn text_object_ids(on: bool, visible: [bool; 4], art_pages: Option<&ArtPages>) -> [Vec<Vec<u64>>; 2] {
         use vectorcraft_doc::{Appearance, TextObject};
         let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
         let mark = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
         let stroke = |id: u64| Node::path(NodeId(id), mark.clone(), Appearance::default_art());
-        // The ids of the nodes of each object that shows and of each that doesn't.
-        let found = |on: bool, visible: [bool; 4]| {
-            let mut nodes = [stroke(1), text(2), text(3), stroke(4)];
-            for (n, visible) in nodes.iter_mut().zip(visible) {
-                n.visible = visible;
-            }
-            let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(&nodes.map(Arc::new), on, &LineStrokes::new(), &mut shown, &mut hidden);
-            [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
-        };
+        let mut nodes = [stroke(1), text(2), text(3), stroke(4)];
+        for (n, visible) in nodes.iter_mut().zip(visible) {
+            n.visible = visible;
+        }
+        let (mut shown, mut hidden) = (vec![], vec![]);
+        text_objects(&nodes.map(Arc::new), on, &LineStrokes::new(), art_pages, &mut shown, &mut hidden);
+        [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
+    }
+
+    /// Text in the same place, with a stroke before and after it, is one text object where all of it
+    /// shows. Where some of it is hidden, only what shows alike is.
+    #[test]
+    fn hidden_type_is_no_part_of_a_text_object_that_shows() {
+        let found = |on, visible| text_object_ids(on, visible, None);
         assert_eq!(found(true, [true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
         assert_eq!(found(true, [false; 4]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(true, [true, true, false, false]), [vec![vec![1, 2]], vec![vec![3, 4]]]);
@@ -1443,6 +1459,22 @@ mod tests {
         // On a hidden layer, none of them shows.
         assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+    }
+
+    /// Text and strokes that different pages drew are not one text object, also where they lie in the same
+    /// place. A node whose page isn't known joins as if there were no pages.
+    #[test]
+    fn text_objects_keep_text_and_strokes_of_different_pages_apart() {
+        let found = |pages: Option<&ArtPages>| text_object_ids(true, [true; 4], pages);
+        let two = ArtPages::new(vec![NodeId(1), NodeId(3)], NodeId(5));
+        assert_eq!(found(Some(&two)), [vec![vec![1, 2], vec![3, 4]], vec![]]);
+        let strokes_apart = ArtPages::new(vec![NodeId(1), NodeId(2), NodeId(4)], NodeId(5));
+        assert_eq!(found(Some(&strokes_apart)), [vec![vec![2, 3]], vec![]]);
+        let one = ArtPages::new(vec![NodeId(1)], NodeId(5));
+        let partial = ArtPages::new(vec![NodeId(1)], NodeId(3));
+        for pages in [Some(&one), Some(&partial), None] {
+            assert_eq!(found(pages), [vec![vec![1, 2, 3, 4]], vec![]]);
+        }
     }
 
     /// The outline of a line round glyphs the page kept as outlines is part of the text object, as a
@@ -1457,7 +1489,7 @@ mod tests {
             let mut glyphs = Node::path(NodeId(2), shape, look);
             glyphs.name = Some(name.into());
             let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &LineStrokes::new(), None, &mut shown, &mut hidden);
             shown.iter().map(Vec::len).collect::<Vec<_>>()
         };
         assert_eq!(found("<Text Stroke Outlines>"), [2]);
@@ -1483,7 +1515,7 @@ mod tests {
             let (fill, line) = (filled(2, STROKED_FILL, shape), filled(3, LINE_OUTLINE, line));
             [[text.clone(), fill.clone(), line.clone()], [fill, line, text.clone()]].map(|nodes| {
                 let (mut shown, mut hidden) = (vec![], vec![]);
-                text_objects(&nodes.map(Arc::new), true, &LineStrokes::new(), &mut shown, &mut hidden);
+                text_objects(&nodes.map(Arc::new), true, &LineStrokes::new(), None, &mut shown, &mut hidden);
                 shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
             })
         };
@@ -1511,7 +1543,7 @@ mod tests {
         };
         let found = |nodes: &[Arc<Node>], line: Rect| {
             let (mut shown, mut hidden) = (vec![], vec![]);
-            text_objects(nodes, true, &LineStrokes::from([(NodeId(3), art(3, LINE_OUTLINE, line))]), &mut shown, &mut hidden);
+            text_objects(nodes, true, &LineStrokes::from([(NodeId(3), art(3, LINE_OUTLINE, line))]), None, &mut shown, &mut hidden);
             // The object holds the stroke, as wide as an even one, for what matches it later.
             for n in shown.iter().flatten().filter(|n| n.id == NodeId(3)) {
                 assert_eq!(n.visual_bounds(), Some(line));
