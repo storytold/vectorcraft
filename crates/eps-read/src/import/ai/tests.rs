@@ -31911,10 +31911,12 @@ fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
     let group_tags = [tag("Role", "group"), tag("Source", "original")];
     for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
         let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_U\n", &format!("%_U\n{of_group}"));
-        for (own, after, name, kept) in [(0, 0, "group", 2), (62, 0, "path", 2), (63, 0, "path", 1), (0, 1, "group", 2), (62, 1, "path", 1)] {
+        for (own, after, name, kept) in [(0, 0, "group", 2), (62, 0, "path", 2), (63, 0, "path", 1), (0, 2, "group", 2), (62, 2, "path", 0)] {
             let what = format!("{what}, {own} and {after}");
             let of_path = if own == 0 { String::new() } else { state("path", &"%_/Role (path) XT\n".repeat(own)) };
-            let path = path.replace("%_S\n", &format!("%_S\n{of_path}")) + &"/Role (after) XT\n".repeat(after);
+            let after: Vec<String> = (0..after).map(|i| format!("after {i}")).collect();
+            let after_record: String = after.iter().map(|value| format!("/Role ({value}) XT\n")).collect();
+            let path = path.replace("%_S\n", &format!("%_S\n{of_path}")) + &after_record;
             let r = read_ok(&format!("{def}{}", layer(&path)));
             let a = art(&r.doc);
             let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
@@ -31923,7 +31925,7 @@ fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
             let (url, tags) = tags(object);
             assert_eq!(url, format!("https://example.com/{name}"), "{what}");
             let mut expected = vec![tag("Role", "path"); own];
-            expected.extend(vec![tag("Role", "after"); after]);
+            expected.extend(after.iter().map(|value| tag("Role", value)));
             expected.extend(group_tags.iter().take(kept).cloned());
             assert_eq!(tags, expected, "{what}");
             assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}: {:?}", r.warnings);
