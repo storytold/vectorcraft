@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
+mod placed_effects;
+
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
@@ -3716,7 +3718,7 @@ fn a_tile_counts_its_deepest_use_that_is_drawn() {
         pattern("Deep1", patterned(803, "Deep2"));
         pattern("Deep2", patterned(804, "Deep3"));
         pattern("Deep3", in_groups(2000, 30, patterned(2100, "Outer")));
-        drawn_levels(&d, true).get(&(true, "Child")).copied()
+        drawn_levels(&d, &FilesArt::new(), true).get(&(true, "Child")).copied()
     };
     assert_eq!(level(&[2]), None);
     assert!(level(&[1]).is_some() && level(&[1]) < level(&[0]));
@@ -3742,7 +3744,8 @@ fn a_tile_counts_where_a_less_deep_instance_draws_it() {
         }
         add_symbol(&mut d, "S", patterned(800, "Tile"));
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(810))]));
-        let levels = drawn_levels(&d, true);
+        let files = FilesArt::new();
+        let levels = drawn_levels(&d, &files, true);
         [levels.get(&(false, "S")).copied(), levels.get(&(true, "Tile")).copied()]
     };
     assert_eq!(levels(&[&deep]), [Some(MAX_DRAWN_DEPTH), None]);
@@ -5574,7 +5577,9 @@ fn exported_copies(xf: Affine) -> Vec<Rect> {
 #[test]
 fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
     let turned = Affine::translate((30.0, 40.0)) * Affine::rotate(0.5) * Affine::scale_non_uniform(2.0, 0.5);
-    for (xf, wrap) in [(Affine::IDENTITY, "a layer"), (turned, "a layer"), (turned, "a symbol"), (turned, "a mask"), (turned, "an envelope")] {
+    for (xf, wrap) in
+        [(Affine::IDENTITY, "a layer"), (turned, "a layer"), (turned, "a symbol"), (turned, "a mask"), (turned, "a tile"), (turned, "an envelope")]
+    {
         let mut d = doc_with(Node::group(NodeId(700), vec![]));
         let n = placed_repeater(&mut d, "repeater-baked-in-file", 701, xf);
         let layer = d.layers[0].id;
@@ -5590,6 +5595,10 @@ fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
                 art.visible = false;
                 masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
                 masked
+            }
+            "a tile" => {
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Placed", vec![Arc::new(n.clone())]));
+                patterned(702, "Placed")
             }
             "an envelope" => envelope(n.clone(), false),
             _ => n.clone(),
@@ -5960,7 +5969,7 @@ fn placed_documents_in_inline_graphics_are_as_deep_as_the_art_of_the_graphic() {
     let levels = [inline, outlined].map(|n| {
         let mut d = d.clone();
         d.insert(Some(layer), 0, n).unwrap();
-        shown_files(&d.with_placed_art(), None, false, true)
+        shown_files(&d.with_placed_art(), None, false, true, true)
     });
     assert_eq!(levels[0].len(), 1, "{levels:?}");
     assert_eq!(levels[0], levels[1]);
@@ -5979,15 +5988,46 @@ fn drawn_files_are_those_that_the_export_writes() {
     let masking = placed_repeater(&mut d, "baked-first-mask", 704, Affine::IDENTITY);
     let mut masked = Node::path(NodeId(705), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
     masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(masking, true)));
+    let tiled = placed_repeater(&mut d, "baked-first-tile", 706, Affine::IDENTITY);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Placed", vec![Arc::new(tiled)]));
     let layer = d.layers[0].id;
-    for (at, n) in [empty, low, hidden, masked].into_iter().enumerate() {
+    for (at, n) in [empty, low, hidden, masked, patterned(707, "Placed")].into_iter().enumerate() {
         d.insert(Some(layer), at, n).unwrap();
     }
     let files = |written| drawn_files(&d, written);
-    let [low, hidden, mask] = ["low", "hidden", "mask"].map(|name| format!("baked-first-{name}"));
+    let [low, hidden, mask, tile] = ["low", "hidden", "mask", "tile"].map(|name| format!("baked-first-{name}"));
     assert_eq!(files(WrittenLayers::default()), HashSet::from([low.clone()]));
+    assert_eq!(files(WrittenLayers { tiles: true, ..Default::default() }), HashSet::from([low.clone(), tile]));
     assert_eq!(files(WrittenLayers { masks: true, ..Default::default() }), HashSet::from([low.clone(), mask.clone()]));
     assert_eq!(files(WrittenLayers { masks: true, hidden_objects: true, ..Default::default() }), HashSet::from([low, hidden, mask]));
+}
+
+/// An export draws tiles nested in one another down to [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]. A file
+/// that only a deeper tile shows is not among the files that draw.
+#[test]
+fn files_in_tiles_nested_too_deep_to_draw_are_not_drawn_files() {
+    let deepest = u64::from(vectorcraft_doc::pattern::MAX_TILE_DEPTH);
+    let keys = ["deepest", "deeper"].map(|name| format!("baked-first-{name}-tile"));
+    let mut d = doc_with(patterned(700, "Tile 1"));
+    // Each tile paints with the next pattern, and the last two show a file too.
+    for at in 1..=deepest + 1 {
+        let id = 710 + 10 * at;
+        let mut art = vec![Arc::new(patterned(id, &format!("Tile {}", at + 1)))];
+        if at >= deepest {
+            art.push(Arc::new(placed_repeater(&mut d, &keys[usize::from(at > deepest)], id + 1, Affine::IDENTITY)));
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new(&format!("Tile {at}"), art));
+    }
+    let found = |d: &Document, clear| {
+        let files = shown_files(&d.with_placed_art(), None, clear, true, true);
+        files.into_iter().map(|(key, _)| key).collect::<HashSet<_>>()
+    };
+    assert_eq!(found(&d, false), HashSet::from([keys[0].clone()]));
+    assert_eq!(found(&d, true), HashSet::from(keys.clone()), "with the files that do not draw");
+    // Another object shows the last tile one tile less deep.
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, patterned(701, "Tile 2")).unwrap();
+    assert_eq!(found(&d, false), HashSet::from(keys));
 }
 
 /// Some writers draw inline graphics more than [`vectorcraft_doc::MAX_INLINE_DEPTH`] deep in one another,
@@ -6294,12 +6334,12 @@ fn only_the_kept_file_attempt_reports_incomplete_effects() {
     };
     let before = group_effects_left_out();
     let (art, fallback) =
-        with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |art| paths_as_wide_as(art, 3.0) == 1)));
+        with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(|| false, expand, |art| paths_as_wide_as(art, 3.0) == 1)));
     assert_eq!(paths_as_wide_as(&art.unwrap(), 3.0), 1);
     assert!(!fallback);
     assert_eq!(group_effects_left_out(), before);
     for (kept, fits) in [true, false].into_iter().enumerate() {
-        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(expand, |_| fits)));
+        let (art, fallback) = with_lobe_fallback(|| crate::try_whole_effects(|| crate::live::files_that_fit(|| false, expand, |_| fits)));
         assert!(art.is_err());
         assert!(fallback);
         assert_eq!(group_effects_left_out(), before + kept as u64 + 1);
@@ -6326,7 +6366,7 @@ fn a_retry_that_fits_wins_even_with_a_refusal() {
     };
 
     let before = generation_refusals();
-    let art = with_generation_budget(room, || crate::live::files_that_fit(expand, fits));
+    let art = with_generation_budget(room, || crate::live::files_that_fit(|| false, expand, fits));
     assert_eq!(paths_as_wide_as(&art, 3.0), 1);
     assert_eq!(generation_refusals().wrapping_sub(before), 1);
 }
@@ -6571,13 +6611,13 @@ fn placed_art_left_out_for_its_size_gives_the_allowance_back_once() {
         d.insert(Some(layer), 0, n).unwrap();
     }
     let mut d = d.with_placed_art().into_owned();
-    let mut files = PlacedFiles::of(&d, None, true);
+    let mut files = PlacedFiles::of(&d, None, FileBake { masks: true, effects: true });
     files.too_many = 1;
     let (mut drawn, before) = (std::mem::take(&mut files.drawn), left());
     let second = drawn.split_off(1);
-    assert!(!files.bake(&mut d, drawn, None));
+    assert!(!files.bake(&mut d, drawn, FilePass::Repeaters, None).0);
     assert_eq!(left(), before, "given back");
-    assert!(!files.bake(&mut d, second, None));
+    assert!(!files.bake(&mut d, second, FilePass::Repeaters, None).0);
     assert!(left() < before, "not given back again");
     assert!(d.baked_placed_art("repeater-left-out-1").is_none() && d.baked_placed_art("repeater-left-out-2").is_none());
     drop(budget);
@@ -11647,7 +11687,7 @@ fn repeats_in_clipping_paths_keep_to_the_limit() {
     let one = resources_left_incomplete(&cut, ALL).clip_repeats;
     let mut probe = BakeProbe { replacement: Some((cut.layers, ALL)), ..Default::default() };
     let every: LayersOf = &|_| ALL;
-    let baked = bake_with(&d, Some((true, u64::MAX, every)), Some(ALL.masks), &[], None, Some(&mut probe));
+    let baked = bake_with(&d, Some((true, u64::MAX, every)), Some(FileBake::of(ALL)), &[], None, Some(&mut probe));
     made::LIMIT.set(before);
     assert!(both.made && both.passed);
     assert!(one.made && !one.passed);

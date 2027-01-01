@@ -13,7 +13,7 @@ use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
 
-fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
+pub(super) fn wedge(origin: Point, mitered: bool) -> Arc<Node> {
     let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
     let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
     Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(wedge_type(origin, style).unwrap()))))
@@ -64,7 +64,7 @@ fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
 }
 
 /// Unstroked type that shows the symbol named `symbol` as an inline graphic at its natural size.
-fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
+pub(super) fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
     let size = d.inline_art_bounds(symbol).unwrap().height();
     let mut t = TextObject::point(Point::new(40.0, 100.0), "", CharStyle::default());
     t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle { size, ..Default::default() })];

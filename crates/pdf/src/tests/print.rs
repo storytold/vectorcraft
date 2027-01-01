@@ -597,6 +597,36 @@ fn artboard_range_skip_blank_and_ignore() {
     assert!(preview(&doc(100.0, 100.0, &[]), &settings(json!({"artboards": "ignore"}))).is_err(), "no art");
 }
 
+/// Art that an effect in a placed file moves off the box of the file prints where it is, in a symbol too. Of
+/// the artboards, the one that it is on prints, and the one that the box is on is as blank as the others. The
+/// page for all the art holds the box and the art and no more.
+#[test]
+fn art_moved_off_the_box_of_a_placed_file_prints() {
+    let mut d = doc(100.0, 100.0, &[]);
+    d.artboards.extend([artboard(2, 200.0), artboard(3, 400.0), artboard(4, -100.0)]);
+    let file = super::file_moving_its_art(&mut d, "print-art-on-an-artboard");
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "File".into(), art: Arc::new(file.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "File".into(), xf: craft_geom::Affine::IDENTITY });
+    let (blank, ignore) = (json!({"skipBlank": true}), json!({"artboards": "ignore"}));
+    for (what, shown) in [("an instance", instance), ("the file", file.clone())] {
+        let mut d = d.clone();
+        d.insert(d.default_layer(), 0, shown).unwrap();
+        let artboards: Vec<_> = preview(&d, &settings(blank.clone())).unwrap().sheets.iter().map(|s| s.artboard).collect();
+        assert_eq!(artboards, [Some(1)], "{what}");
+        let all = crate::print::print_regions(&d, &settings(ignore.clone())).unwrap();
+        let held = Rect::new(-60.0, 40.0, super::MOVED_ART.x1, 60.0);
+        assert!(matches!(all[..], [(None, r)] if near(r, held)), "{what}: {all:?}");
+        let printed = crate::print::printed_document(&d, &settings(json!({})));
+        assert!(crate::print::prints_art_in(&printed, d.artboards[1].rect), "{what}");
+        assert!(!crate::print::prints_art_in(&printed, d.artboards[3].rect), "{what}");
+    }
+    d.insert(d.default_layer(), 0, file).unwrap();
+    for picked in [blank, ignore] {
+        let paths: Vec<_> = pages(&job(&d, picked.clone()).bytes).iter().map(|(_, paths)| paths.len()).collect();
+        assert_eq!(paths, [1], "{picked}");
+    }
+}
+
 #[test]
 fn print_includes_glyph_ink_that_reaches_past_an_area_text_frame() {
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};

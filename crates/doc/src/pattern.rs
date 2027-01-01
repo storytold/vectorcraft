@@ -278,6 +278,10 @@ pub struct PatternDef {
     /// (the tile, or the period of a brick or hex tiling), dashed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_swatch_bounds: bool,
+    /// Where the files placed in the tile paint, in the art's coordinates, when their art passes the boxes that
+    /// they are placed by. An export measures it in the document that it writes. It is not saved.
+    #[serde(skip)]
+    pub file_art: Option<Rect>,
 }
 
 /// `tile` with a side that has no length, as a level or upright line gives it, made 1 pt long around
@@ -323,6 +327,7 @@ impl PatternDef {
             dim_copies: 70.0,
             show_tile_edge: true,
             show_swatch_bounds: false,
+            file_art: None,
         }
     }
     pub fn width(&self) -> f64 {
@@ -450,8 +455,14 @@ impl PatternDef {
     }
     /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
     /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
-    /// `None` where it places nothing.
+    /// `None` where it places nothing. Art of placed files ([`Self::file_art`]) that reaches over more
+    /// positions than a fill places adds none.
     fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        let with_files = self.file_art.and_then(|art| self.ranges_reaching(region, Some(art)));
+        with_files.or_else(|| self.ranges_reaching(region, None))
+    }
+    /// [`Self::covering_ranges`] with `file_art` for the art of placed files.
+    fn ranges_reaching(&self, region: Rect, file_art: Option<Rect>) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
         let (w, h) = (self.width(), self.height());
         let origin = self.tile.origin().to_vec2();
         // An instance is counted where the box round its art and its tile reaches the region: the
@@ -461,18 +472,19 @@ impl PatternDef {
         // files come in thousands of points away) is counted where its own box or the tile
         // reaches the region, each apart: the box round both would count every position in
         // between, thousands of instances whose art lies far outside the region. There, what
-        // paints outside both boxes isn't counted.
+        // paints outside both boxes isn't counted. The art of placed files is tested in its own box.
         let tile = self.tile - origin;
-        let boxes = match self.art_bounds().map(|b| b - origin) {
+        let mut boxes = match self.art_bounds().map(|b| b - origin) {
             Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
             Some(art) => vec![art, tile],
             None => vec![tile],
         };
+        boxes.extend(file_art.map(|b| b - origin));
         let (sx, sy) = self.tile_type.steps(w, h);
         // Shifts of brick/hex rows or columns are < one tile.
         // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
         // one with no positions, or whose walk would visit more than 250,000 positions for any box
-        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // or for all boxes together (positions shared by the ranges count once). Ranges are
         // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
         let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
         let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
@@ -493,7 +505,12 @@ impl PatternDef {
             if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
                 return None;
             }
-            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
+            let shared_with = |r: IndexRange| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)));
+            let shared = match ranges.as_slice() {
+                [a, b] => shared_with(*a) + shared_with(*b) - shared_with((a.0.max(b.0), a.1.min(b.1), a.2.max(b.2), a.3.min(b.3))),
+                [a] => shared_with(*a),
+                _ => 0,
+            };
             total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
             ranges.push((i0, i1, j0, j1));
         }
@@ -3429,10 +3446,11 @@ impl RepeatSpec {
         use std::ops::ControlFlow::{Break, Continue};
         let holds = |n: &Node, test: &dyn Fn(&Node) -> bool| n.try_walk(&mut |n| if test(n) { Break(()) } else { Continue(()) }).is_break();
         // Whether paint in a source can reach past it: only type does, also in symbol art and as the
-        // outlines that print made of it, and an envelope can bend the type of the instances in it.
+        // outlines that print made of it, and the art of placed files, and an envelope can bend the type
+        // of the instances in it.
         let can_reach = |n: &Node| match n.kind {
             NodeKind::Text(_) | NodeKind::Envelope { .. } => true,
-            NodeKind::SymbolInstance { .. } => reach(n) > 0.0,
+            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => reach(n) > 0.0,
             _ => n.extras().laid_out_as.is_some(),
         };
         // Each source, whether it shows guides, and its reach as it is. `None` for one with guides that
@@ -8071,6 +8089,21 @@ mod tests {
         let mut d2 = def.clone();
         d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
         assert!(close(*d2.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0)).last().unwrap(), Vec2::new(20.0, 10.0)));
+    }
+
+    /// Art of a placed file past the tile brings in the instances that it reaches from, in paint order. When it
+    /// reaches over too many positions, the fill keeps the instances that it has without it.
+    #[test]
+    fn covering_offsets_include_outlying_file_art_in_paint_order() {
+        let mut def = PatternDef::new("p", vec![sq(40.0, 30.0, 10.0)]);
+        let cell = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let (next, far) = (Rect::new(60.0, 30.0, 70.0, 40.0), Rect::new(-1e5, -1e5, 1e5, 1e5));
+        for (file_art, before) in [(None, None), (Some(next), Some(Vec2::new(-20.0, 0.0))), (Some(far), None)] {
+            def.file_art = file_art;
+            let want: Vec<Vec2> = std::iter::once(Vec2::ZERO).chain(before).collect();
+            assert_eq!(def.offsets_covering(cell), want, "{file_art:?}");
+            assert!(!def.exceeds_tile_limit(Affine::IDENTITY, cell), "{file_art:?}");
+        }
     }
 
     /// Art far from its tile is placed only where it touches the region: the positions between

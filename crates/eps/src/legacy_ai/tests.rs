@@ -143,7 +143,7 @@ fn a_step_that_is_a_group_with_a_fill_of_its_own_is_painted() {
 }
 
 /// A placed file whose baked art makes more objects than an expansion may is written as the file has
-/// it, with a warning.
+/// it, and counts as art left out.
 #[test]
 fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
     use vectorcraft_doc::NodeId;
@@ -175,15 +175,16 @@ fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
     baked.bake_placed_art(&key, squares(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 200));
     let written = |d: &Document, room| {
         vectorcraft_doc::live::with_generation_budget(room, || {
+            let before = vectorcraft_effects::art_left_out();
             let mut w = Writer::new(d, Affine::IDENTITY, &LegacyAiOptions::default());
             assert!(w.layer(&d.layers[0]));
-            (w.body, w.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED))
+            (w.body, vectorcraft_effects::art_left_out() != before)
         })
     };
-    let (plain, warned) = written(&own, 1_000);
-    assert!(!warned);
-    let (all, warned) = written(&baked, 1_000);
-    assert!(all.len() > plain.len() && !warned);
+    let (plain, counted) = written(&own, 1_000);
+    assert!(!counted);
+    let (all, counted) = written(&baked, 1_000);
+    assert!(all.len() > plain.len() && !counted);
     assert_eq!(written(&baked, 150), (plain, true));
 }
 

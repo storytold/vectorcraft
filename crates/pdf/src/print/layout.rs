@@ -80,8 +80,9 @@ pub struct TileGrid {
     pub edges: [f64; 4],
 }
 
-/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
-/// with the room for that art.
+/// Most objects and anchors made to measure the brush art of one job, and most made for the art that placed
+/// files paint past their boxes ([`measured_document`]). The objects past it are measured with the room for
+/// that art.
 const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
 
 /// The warning for a page sized to its art, with Ignore Artboards, that holds brush art whose live effects can't
@@ -235,9 +236,16 @@ fn has_own_effects_but(n: &Node, skipped: &dyn Fn(&Effect) -> bool) -> bool {
     counts(&n.appearance) || frame.is_some_and(counts)
 }
 
+/// `doc` for finding the art in a region. A placed file whose art can paint past the box that it is placed by
+/// counts where that art is, and not in the box.
+fn measured_document(doc: &Document) -> Cow<'_, Document> {
+    vectorcraft_effects::with_outlying_files_as_art(doc, MAX_BRUSH_ART)
+}
+
 /// Is there art that prints in `r`, the art brushes draw included?
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let measure = Measure::new(doc);
+    let doc = measured_document(doc);
+    let measure = Measure::new(&doc);
     doc.layers.iter().any(|l| covers(&measure, l, r))
 }
 
@@ -246,10 +254,13 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 pub(super) fn any_prints(doc: &Document, set: &PrintSettings, nodes: &[&Node]) -> bool {
     let Ok(areas) = regions(doc, set) else { return true };
     let [top, bottom, left, right] = crate::page_bleed(&set.bleed, doc);
+    let mut picked = doc.clone();
+    picked.layers = nodes.iter().map(|&n| Arc::new(n.clone())).collect();
+    let picked = measured_document(&picked);
     let measure = Measure::new(doc);
     areas.iter().any(|(_, r)| {
         let r = Rect::new(r.x0 - left, r.y0 - top, r.x1 + right, r.y1 + bottom);
-        nodes.iter().any(|n| covers(&measure, n, r))
+        picked.layers.iter().any(|n| covers(&measure, n, r))
     })
 }
 
@@ -732,6 +743,16 @@ fn art_bounds(measure: &Measure) -> Option<(Rect, bool)> {
     all.map(|all| (all, cut))
 }
 
+/// [`art_bounds`] of `doc`, with the boxes that files are placed by and the art that they paint past those boxes.
+fn all_art_bounds(doc: &Document) -> Option<(Rect, bool)> {
+    let boxes = art_bounds(&Measure::new(doc));
+    let Cow::Owned(shown) = measured_document(doc) else { return boxes };
+    match (boxes, art_bounds(&Measure::new(&shown))) {
+        (Some((a, cut)), Some((b, also))) => Some((a.union(b), cut || also)),
+        (boxes, art) => boxes.or(art),
+    }
+}
+
 /// The regions that print: `(artboard, rect)`.
 pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option<usize>, Rect)>, PdfError> {
     regions_warning(doc, set, &mut vec![])
@@ -742,8 +763,7 @@ fn regions_warning(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Strin
     let count = doc.artboards.len();
     let picked: Vec<usize> = match set.artboards {
         PrintArtboards::Ignore => {
-            let (r, cut) =
-                art_bounds(&Measure::new(doc)).ok_or_else(|| PdfError::BadSetting("nothing to print: the document has no art that prints".into()))?;
+            let (r, cut) = all_art_bounds(doc).ok_or_else(|| PdfError::BadSetting("nothing to print: the document has no art that prints".into()))?;
             if cut {
                 warnings.push(BRUSH_EFFECTS_CUT.into());
             }
@@ -755,7 +775,8 @@ fn regions_warning(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Strin
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        let mut blanks = Blanks::new(doc);
+        let shown = measured_document(doc);
+        let mut blanks = Blanks::new(&shown);
         out.retain(|(_, r)| !blanks.is_blank(*r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));

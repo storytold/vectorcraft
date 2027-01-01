@@ -98,7 +98,7 @@ pub(crate) fn with_placed_file(key: &str, baked: Option<usize>) -> Document {
     let p = vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new("lines.vectorcraft"),
         key: key.into(),
-        bounding: false,
+        bounding: true,
         page_box: Default::default(),
         width: 100.0,
         height: 100.0,
@@ -120,19 +120,36 @@ pub(crate) fn with_placed_file(key: &str, baked: Option<usize>) -> Document {
 }
 
 /// A placed file whose baked art makes more objects than an expansion may is written as the file has
-/// it, with a warning.
+/// it, and counts as art left out.
 #[test]
 fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
     let written = |baked, room| {
         let d = with_placed_file("dxf-baked-too-large", baked);
+        let before = vectorcraft_effects::art_left_out();
         let out = vectorcraft_doc::live::with_generation_budget(room, || crate::scene::Scene::new(&d, &opts(&d)).run());
-        (kinds(&out), out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED))
+        (kinds(&out), vectorcraft_effects::art_left_out() != before)
     };
-    let (own, warned) = written(None, 1_000);
-    assert!(!own.is_empty() && !warned);
-    let (all, warned) = written(Some(200), 1_000);
-    assert!(all.len() > own.len() && !warned);
+    let (own, counted) = written(None, 1_000);
+    assert!(!own.is_empty() && !counted);
+    let (all, counted) = written(Some(200), 1_000);
+    assert!(all.len() > own.len() && !counted);
     assert_eq!(written(Some(200), 150), (own, true));
+}
+
+/// A drawing cropped to a region off the box that a file is placed by holds the art that baking moved onto
+/// that region.
+#[test]
+fn a_crop_off_the_box_of_a_placed_file_holds_its_baked_art() {
+    let key = "dxf-baked-off-the-box";
+    let mut d = with_placed_file(key, None);
+    let mut baked = d.placed_file_art(key).unwrap();
+    baked.transform(Affine::translate((110.0, 0.0)), false);
+    d.bake_placed_art(key, baked);
+    let o = DxfOptions { region: Rect::new(130.0, 0.0, 150.0, 5.0), crop: true, ..opts(&d) };
+    let written = || kinds(&crate::scene::Scene::new(&d, &o).run()).len();
+    assert_eq!(written(), 1);
+    let _source = vectorcraft_doc::placed_document::SourceArt::show();
+    assert_eq!(written(), 0, "the file has its art in its box");
 }
 
 /// The options with the first artboard as the region, in points.
