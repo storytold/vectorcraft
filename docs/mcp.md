@@ -29258,7 +29258,8 @@ filter inside them, is an error. A `text` action replaces the text that the cond
 runs that meet the style conditions, or the whole text for an object that other conditions match. A query with only
 text conditions applies a style replacement to the whole text object. An `and` group that has both text and style
 conditions applies a style replacement only to the runs its accepted text hits touch. `shape`
-takes a template node id and fits a copy into each matched object's bounds; the template itself is left
+takes a template node id and fits a copy into each matched object's bounds; for a horizontal or vertical line, the copy
+is centered on the line and as long as it, and a line template across it is skipped. The template itself is left
 unchanged, and matches inside or containing the template are skipped and counted. Targets that are clipping paths,
 graphs, graph-owned marks, or groups with graphs or locked or hidden descendants are skipped and counted. Children of
 a compound path are skipped when the template is not a plain path. A request whose estimated copies exceed 250,000

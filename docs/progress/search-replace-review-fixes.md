@@ -12,8 +12,8 @@ empty string, compiles to more than 2 MiB or runs for more than 2 seconds is an 
 
 Shape replacement skips clipping paths, graph-owned art, groups with protected descendants, and targets inside or above the
 template, and it skips descendant matches after replacing an ancestor. It counts copied objects against a hard cap and
-measures symbol instances by their art. Copies keep their internal connector, trace, clipping, mask, blend and fitted-type
-references. A captured shape is dropped when another document becomes active and at File > Revert.
+measures symbol instances by their art. A copy that replaces a horizontal or vertical line is as long as the line. Copies
+keep their internal connector, trace, clipping, mask, blend and fitted-type references. A captured shape is dropped when another document becomes active and at File > Revert.
 
 The panel replaces the Advanced Find & Replace Art panel. A saved workspace that has the old panel opens without it.
 `art.find`, `art.replace` and `art.used` stay as commands. They search by caps, joins, overprint, blend mode, graphic
