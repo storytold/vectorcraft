@@ -1007,10 +1007,8 @@ impl Renderer {
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
-        let knockout = !f.opts.outline && matches!(a.kind, NodeKind::Blend { .. }) && a.knockout.resolve(self.knockout) && {
-            let symbols = if self.separates_art(f, a, true) { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
-            vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(symbols, a, true))
-        };
+        let knockout =
+            !f.opts.outline && matches!(a.kind, NodeKind::Blend { .. }) && a.knockout.resolve(self.knockout) && self.steps_show_knockout(f, a);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.object_blends(f.symbols, a);
@@ -1023,6 +1021,13 @@ impl Renderer {
         }
         self.knockout = enclosing;
         self.stats.drawn += 1;
+    }
+
+    /// Whether the steps of blend object `a`, as the live cache keeps them, show that they knock each
+    /// other out. Opaque steps can't.
+    pub(crate) fn steps_show_knockout(&mut self, f: &Frame, a: &Arc<Node>) -> bool {
+        let symbols = if self.separates_art(f, a, true) { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(symbols, a, true))
     }
 
     /// Evaluate live art and separate it after evaluation when it needs its source colors.
@@ -1073,8 +1078,9 @@ impl Renderer {
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {
                     r.drawing_made_art(|r| {
-                        // The flag holds while this blend is drawn (see `draw_live`).
-                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                        // The flag holds while this blend is drawn (see `draw_live`). A blend without a
+                        // kept evaluation has it with opaque steps too (see `can_show_knockout`).
+                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) && vectorcraft_doc::live::steps_knockout_shows(&items) {
                             r.draw_knockout(ctx, f, &items);
                             if !kept {
                                 items.iter().for_each(|c| r.forget_made(c));

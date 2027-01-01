@@ -87,6 +87,61 @@ fn square() -> PathData {
     shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))
 }
 
+#[test]
+fn joining_effects_reshape_two_copies_differently_from_the_same_subpaths_apart() {
+    let squares = [0.0, 35.0].map(|x| shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)));
+    let path = PathData::new(squares.iter().flat_map(|square| square.subpaths.iter().cloned()).collect());
+    let bounds = path.bounds().unwrap();
+    let cases = [
+        ("addon.path.addAnchors", json!({"count": 2})),
+        ("addon.path.close", json!({})),
+        ("addon.path.dashes", json!({"dash1": 12, "gap1": 6})),
+        ("addon.path.extend", json!({"distance": 5})),
+        ("addon.path.retract", json!({})),
+        ("addon.path.reverse", json!({})),
+        ("addon.path.simplify", json!({"tolerance": 8})),
+        ("addon.path.smooth", json!({})),
+        ("addon.path.split", json!({"anchors": "corner"})),
+        ("convertToShape.ellipse", json!({"relative": true, "extraW": 6, "extraH": 8})),
+        ("convertToShape.rectangle", json!({"relative": true, "extraW": -12, "extraH": 8})),
+        ("convertToShape.roundedRectangle", json!({"relative": true, "extraW": 6, "extraH": 8, "radius": 4})),
+        ("distort.freeDistort", json!({"corners": [[0, 0], [1.3, 0], [1, 1], [0, 1]]})),
+        ("distort.puckerBloat", json!({"amount": 20})),
+        ("distort.roughen", json!({"size": 12, "detail": 15})),
+        ("distort.transform", json!({"rotate": 30})),
+        ("distort.tweak", json!({"h": 14, "v": 12})),
+        ("distort.twist", json!({"angle": 45})),
+        ("distort.zigZag", json!({"size": 3, "ridges": 3})),
+        ("path.offsetPath", json!({"offset": -6})),
+        ("path.outlineObject", json!({})),
+        ("path.outlineStroke", json!({"width": 8})),
+        ("stylize.roundCorners", json!({"radius": 6})),
+        ("stylize.scribble", json!({})),
+        ("warp.arc", json!({"bend": 35})),
+        ("warp.arcLower", json!({"bend": 35})),
+        ("warp.arcUpper", json!({"bend": 35})),
+        ("warp.arch", json!({"bend": 35})),
+        ("warp.bulge", json!({"bend": 35})),
+        ("warp.fish", json!({"bend": 35})),
+        ("warp.fisheye", json!({"bend": 35})),
+        ("warp.flag", json!({"bend": 35})),
+        ("warp.inflate", json!({"bend": 35})),
+        ("warp.rise", json!({"bend": 35})),
+        ("warp.shellLower", json!({"bend": 35})),
+        ("warp.shellUpper", json!({"bend": 35})),
+        ("warp.squeeze", json!({"bend": 35})),
+        ("warp.twist", json!({"bend": 35})),
+        ("warp.wave", json!({"bend": 35})),
+    ];
+    for (id, params) in cases {
+        let effect = fx(id, params);
+        let apply = |path: &PathData| apply_geometry(std::slice::from_ref(&effect), path, bounds);
+        let together = apply(&path);
+        let apart = PathData::new(squares.iter().flat_map(|square| apply(square).subpaths).collect());
+        assert_eq!(crate::geometry::joins_copies([&effect]), together != apart, "{id}");
+    }
+}
+
 fn run(id: &str, params: Value, p: &PathData) -> PathData {
     apply_geometry(&[fx(id, params)], p, p.bounds().unwrap())
 }

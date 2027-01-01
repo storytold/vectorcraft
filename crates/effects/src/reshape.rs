@@ -148,10 +148,39 @@ pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
             }))
 }
 
-/// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
-/// Appearance makes each copy an object of its own ([`expand_outlined`]).
+/// Is `n` a path or compound path with a visible Transform effect that makes copies?
 pub fn has_transform_copies(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && geometry_makes_copies(&n.appearance.effects)
+}
+
+/// Does a fill or stroke of `n` that draws have a visible geometry effect of its own, which reshapes all
+/// copies on a path in their common box? The effect by which a fill leaves out open subpaths
+/// ([`open_fills::is_part_effect`]) does not count.
+pub(crate) fn row_geometry_takes_copies(n: &Node) -> bool {
+    n.appearance
+        .items
+        .iter()
+        .any(|i| crate::draws(i) && i.effects().iter().any(|e| e.visible && is_geometry(&e.id) && !open_fills::is_part_effect(&e.id)))
+}
+
+/// Does a fill or stroke of `n`, or something around `n`, take all the copies that the Transform effects of
+/// `n` make of it together?
+fn takes_copies_together(n: &Node) -> bool {
+    crate::JoinedCopies::on() || row_geometry_takes_copies(n)
+}
+
+/// Does Expand Appearance make each copy that the last copying Transform effect makes of `n`, a path or
+/// compound path, an object of its own? The copies stay on one path when something after them takes them
+/// together.
+pub fn expands_to_copies(n: &Node) -> bool {
+    if !has_transform_copies(n) || takes_copies_together(n) {
+        return false;
+    }
+    let effects = &n.appearance.effects;
+    effects
+        .iter()
+        .rposition(|e| geometry_makes_copies(std::slice::from_ref(e)))
+        .is_some_and(|last| !crate::geometry::joins_copies(effects.iter().skip(last + 1)))
 }
 
 /// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
@@ -8378,7 +8407,7 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
 /// effects of its active fill or stroke ([`has_item_geometry`]), in the same form, without the
 /// visible Pathfinder effects of `n`. `None` when it has none of these or when inline
 /// artwork or its geometry effects are incomplete ([`INLINES_DROPPED`]): the object then stays as
-/// it is.
+/// it is. Transform copies become separate objects where later effects leave them separate.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     expand_outlined_with_type_row_raster(doc, n, symbol_art, has_type_row_raster(n))
 }
@@ -8409,13 +8438,11 @@ fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     art.ok()?.filter(|_| !dropped)
 }
 
-/// [`expand_outlined`] whatever happened to the inline graphics, or without `apart`
-/// [`expand_outlined_on_one_path`].
+/// [`expand_outlined`] before checking the inline graphics. With `apart`, a path's Transform copies
+/// form groups that can nest, except where later effects reshape the copies together. Without it,
+/// see [`expand_outlined_on_one_path`].
 fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, paint: OutlinePaint, apart: bool) -> Option<Node> {
     let _painted = PaintedType::enter(n);
-    // With `apart`, a path whose Transform effect copies it, or scales its strokes or moves its
-    // patterns: each copy an object of its own with the path's fills and strokes, the copies of each
-    // Transform effect in a group of their own (copies of copies nest) (#5612).
     let mut art = if has_transform_art(n) || has_transform_copies(n) {
         as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (apart, None, paint))?
     } else {
@@ -8694,6 +8721,7 @@ fn art_carrying(
         live_members_as_drawn(symbols, paint_doc, nodes, &mut art);
     }
     drop(total);
+    let apart = apart && !takes_copies_together(n);
     let carry = reshape_leaves_checked(
         &mut art,
         &fx,
@@ -8883,8 +8911,8 @@ fn drop_idle_bevel(art: &mut Node, n: &Node) {
 /// copies have `n`'s attributes and slice options ([`with_attributes`]). Type is copied with its type
 /// path as that path's own effects draw it ([`crate::marks::draw_type_paths`]). The copies stop where
 /// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before
-/// `t` make each copy of a path an object of its own ([`copy_leaf`]) unless a painted fill or stroke
-/// has geometry effects of its own. Type, an image, a symbol
+/// `t` make each copy of a path an object of its own ([`copy_leaf`]) unless later effects reshape
+/// those copies together. Type, an image, a symbol
 /// instance or a live object becomes its art through `outlined` ([`as_art_carrying`]) before it is
 /// copied: type as its outlines, an image in its frame, an instance as its symbol's art, and a live
 /// object as what it evaluates to, once for all the copies. The members of the last two take their
@@ -8905,9 +8933,7 @@ fn copied_raster_art(
     outlined: &dyn Fn(&Node) -> Option<(Node, crate::Carry)>,
     mut check: Option<(Budget, &mut bool)>,
 ) -> Option<(Node, crate::Carry)> {
-    let reshaped_rows = n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
-    // Fill and stroke geometry effects reshape the earlier copies together.
-    let apart = apart && !reshaped_rows;
+    let apart = apart && !takes_copies_together(n) && !crate::geometry::joins_copies(n.appearance.effects.iter().skip(t + 1));
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
     // The effects from `t` on reshape the members of the source too.
     let _instances = ReshapedInstances::enter(&n.appearance.effects);
@@ -9031,7 +9057,7 @@ fn copied_raster_art(
         whole.set(whole.get() && ok);
         carry
     };
-    let copied = (reshaped_rows && !places.is_empty()).then(|| art.clone());
+    let copied = (!places.is_empty() && n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))).then(|| art.clone());
     let mut carry = run(&mut art, &places, &ran);
     if let Some(copied) = copied.filter(|_| !live_effects_fit(&art, max)) {
         whole.set(false);
@@ -11431,7 +11457,7 @@ fn hoist_copies(art: &mut Node) {
 
 /// [`reshape_leaves_carrying`] whose paths keep to `budget` together, or to what they cost; with
 /// `apart`, a Transform effect's copies of each path are objects
-/// of their own ([`copy_leaf`]) whatever paints them, as Expand Appearance makes them. With `rows`,
+/// of their own ([`copy_leaf`]) unless later geometry effects reshape them together. With `rows`,
 /// so are the copies of a path with a fill or stroke whose raster effects follow a Transform effect
 /// ([`crate::raster::follows`]), and each copy's fills and strokes carry those raster effects moved,
 /// turned, reflected and scaled with it ([`follow_copies`]). A live-effect
@@ -11876,7 +11902,8 @@ fn reshape_linked_leaves(
     let mut applied = Cow::Borrowed(owner);
     for (i, e) in fx.iter().enumerate() {
         // The raster effects that follow this effect then follow the Transform effects after it.
-        let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(fx.get(i + 1..).unwrap_or_default(), seed));
+        let later = fx.get(i + 1..).unwrap_or_default();
+        let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(later, seed));
         warped.refuse_unmeasured(art);
         let measure = |art: &Node| {
             let letters = if of == ArtOf::Type { letter_bounds(art, |letters| warped.bounds(doc, letters)) } else { None };
@@ -11903,7 +11930,7 @@ fn reshape_linked_leaves(
             bounds,
             seed,
             effect,
-            apart,
+            apart: apart && !crate::geometry::joins_copies(later.iter().copied()),
             rows,
             of: of_step,
             pieces,
@@ -12168,6 +12195,7 @@ struct Step<'a> {
     bounds: Rect,
     seed: u64,
     effect: Option<usize>,
+    /// Whether expansion asks for separate copies at this step.
     apart: bool,
     rows: bool,
     /// What the art is made of. An effect that copies it whole adds a level.

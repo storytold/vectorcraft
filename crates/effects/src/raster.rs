@@ -1,6 +1,7 @@
 //! Raster (painted) effects: descriptions for the renderer.
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -9,7 +10,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeKind, RasterColorModel};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeId, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 
@@ -2145,6 +2146,8 @@ thread_local! {
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
     /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
     static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the effects around the object being expanded take its copies together.
+    static JOINED_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
@@ -2201,6 +2204,45 @@ impl Drop for LaterGroups {
     fn drop(&mut self) {
         LATER_GROUPS.with(|l| l.set(self.was));
         LATER_OFFSET.with(|l| l.set(self.offset));
+    }
+}
+
+/// Until it is dropped, the copies that a Transform effect makes of a path expanded on this thread stay on
+/// one path when something around the path takes them together.
+#[must_use = "it counts only while it is held"]
+pub struct JoinedCopies {
+    was: bool,
+    offset: bool,
+    _thread: PhantomData<*const ()>,
+}
+
+impl JoinedCopies {
+    /// Keep the copies of `id` in `doc` on one path when an effect of a group or layer around it reshapes them
+    /// together ([`crate::geometry::joins_copies`]), or when a fill or stroke of one does
+    /// ([`crate::reshape::row_geometry_takes_copies`]). An Offset Path around it counts for the copies as it
+    /// does on the canvas ([`LATER_OFFSET`]).
+    pub fn under_ancestors_of(doc: &Document, id: NodeId) -> Self {
+        let ancestry = doc.ancestry(id).unwrap_or_default();
+        let mut around = ancestry.iter().copied().filter(|&a| a != id).filter_map(|a| doc.node(a));
+        let joins = around.clone().any(|n| crate::geometry::joins_copies(&n.appearance.effects) || crate::reshape::row_geometry_takes_copies(n));
+        let offsets = around.any(|n| crate::offset::offsets(&n.appearance.effects));
+        let was = JOINED_COPIES.get();
+        let offset = LATER_OFFSET.get();
+        JOINED_COPIES.set(was || joins);
+        LATER_OFFSET.set(offset || offsets);
+        Self { was, offset, _thread: PhantomData }
+    }
+
+    /// Do the copies of a path stay on one path for what is around it?
+    pub(crate) fn on() -> bool {
+        JOINED_COPIES.get()
+    }
+}
+
+impl Drop for JoinedCopies {
+    fn drop(&mut self) {
+        JOINED_COPIES.set(self.was);
+        LATER_OFFSET.set(self.offset);
     }
 }
 
