@@ -5349,7 +5349,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
-  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). A CMYK PSD or PSB file
+  stored without a profile, for one read without the profile its file has (`.pcraft`, BMP), and for one whose file
+  names sRGB without a profile (below). A PNG file whose `cICP` chunk names another space and a BMP file with
+  `LCS_CALIBRATED_RGB` show their numbers as sRGB, so they can be given a profile. A CMYK PSD or PSB file
   read with its layers can hold both kinds: when an opaque layer keeps its inks, the choice is about the file's CMYK
   profile, and a CMYK profile that it assigns also converts the inks of the layers with transparency. `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
@@ -5466,10 +5468,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
   or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
-  of any other file counts as RGB), a bitmap from the clipboard, and a PNG file whose `sRGB` or
-  `cICP` chunk names its color space keep their colors. So do BMP files with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the
-  V4 or V5 header's color-space field, and files of the formats above that are converted to sRGB
-  when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
+  of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
+  that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
+  names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
+  with `gAMA` and `cHRM` chunks that hold the values of sRGB, each within 0.001, and no `iCCP` chunk. A PNG chunk with a
+  wrong checksum counts as missing. A BMP file names it with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the V4 or V5
+  header's color-space field. A JPEG, TIFF or WebP file names it with 1 (sRGB) in the ColorSpace tag of its EXIF data.
+  Another value, such as 0xFFFF (uncalibrated), and damaged EXIF data name nothing. The image of a `.pcraft` document
+  without a profile keeps its colors when the PNG it is read from names sRGB. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
   place, with a warning. Linked images that share a saved preview each recover the colors their link specifies.
@@ -5495,8 +5501,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   app's File › Open asks before a document opens when the profile of its color mode is not the working space (use
   the embedded profile, convert the colors to the working space, or discard the profile); with `askMissingOpen` on,
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
-  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
-  a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
+  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model. A
+  gray image and a file that names sRGB without a profile (above) ask nothing. A name longer than 120 characters is cut, and control characters are left out of it.
   Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
   space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
