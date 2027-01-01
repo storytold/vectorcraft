@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use super::command_params::block_start;
 use super::double_borrow::{holds_fields, is_labeled, last_word, statement};
-use super::flow::{Callable, Span, arguments, binding, callables, called, holder, is_declared, is_method, locals, receiver, unnamed};
+use super::flow::{Callable, Span, arguments, binding, callables, called, holder, is_declared, is_method, locals, plain_let, receiver, unnamed};
 use super::name_scopes::binders;
 use super::{File, block_like_close, enclosing_open, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws, words};
 
@@ -171,7 +171,9 @@ impl Search<'_> {
         if let Some(name) = constant(m, from, at) {
             found.extend(self.uses(&name, function).into_iter().filter(|span| self.bound(&name, span.0).is_none()));
         } else {
-            let names: BTreeSet<String> = locals(m, code.statement).into_iter().map(|(_, name)| name).collect();
+            // `locals` leaves out a name before its type: `let text: &str = …`.
+            let typed = words(m, b"let", from, at).into_iter().filter_map(|own| plain_let(m, own)).map(|(name, _)| name);
+            let names: BTreeSet<String> = locals(m, code.statement).into_iter().map(|(_, name)| name).chain(typed).collect();
             for name in names {
                 let own = self.bound(&name, at);
                 let is_given = |span: &Span| self.bound(&name, span.0).is_some_and(|by| Some(by) != own && gives(m, code, place.span, by));

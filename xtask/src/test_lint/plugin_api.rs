@@ -209,10 +209,12 @@ impl Manifest {
         Some(String::from_utf8_lossy(&found).into_owned())
     }
 
-    /// The items of the list (`[`) or the object (`{`) that the value is, and none for a value that other code makes.
+    /// The items of the list (`[`) or the object (`{`) that the value is, also with the `?` of a `{more}` after it. None for
+    /// a value that other code makes, such as `["files.read"].iter().filter(allowed)`.
     fn items(&self, value: Span, open: u8) -> Vec<Span> {
-        let (from, _) = unborrowed(&self.m, value);
-        let close = matching(&self.m, from).filter(|_| self.m[from] == open);
+        let (from, to) = unborrowed(&self.m, value);
+        let is_all = |&close: &usize| matches!(self.m[close + 1..to].trim_ascii(), b"" | b"?");
+        let close = matching(&self.m, from).filter(|_| self.m[from] == open).filter(is_all);
         close.map_or_else(Vec::new, |close| split_args(&self.m, from + 1, close))
     }
 
@@ -369,6 +371,9 @@ mod tests {
             r#"json!({"id": "a", "kind": kind.unwrap_or("tool"), "api": 7})"#,
             r#"json!({"id": "a", "kind": "filter", "api": 7, "permissions": granted.unwrap_or(vec!["files.read"])})"#,
             r#"json!({"id": "a", "kind": "filter", "api": 7, "permissions": [if files { "files.read" } else { "doc.read" }]})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 7, "permissions": ["files.read"].iter().filter(allowed).collect::<Vec<_>>()})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 1, "inputs": &[first, second][..0]})"#,
+            r#"json!({"id": "a", "kind": "filter", "api": 6, "commands": [{"id": "c", "inputScope": "document"}][1..]})"#,
             // Another object, and a part of a manifest.
             r#"json!({"id": "a", "permissions": ["settings"], "of": "kind"})"#,
             r##"concat!(r#"{"id":"a","kind":"tool","#, r#""api":8}"#)"##,
@@ -432,6 +437,9 @@ mod tests {
             ("", "if let Some(old) = Some(OLD) { assert!(install(old).is_err()); }"),
             ("", "match Some(OLD) { Some(old) => assert!(install(old).is_err()), None => {} }"),
             ("", "let old = OLD; assert!(install(&format!(\"{old}\")).is_err());"),
+            // The name has its type with it.
+            ("", "let old: &str = OLD; install(old).unwrap_err();"),
+            ("", "let mut done: Installed = install(OLD); assert!(done.is_err());"),
             // It is the value of a block.
             ("", "let old = if long { OLD } else { SHORT }; assert!(install(old).is_err());"),
             ("", "let old = match count { 1 => OLD, _ => SHORT }; assert!(install(old).is_err());"),

@@ -25,8 +25,8 @@ use super::catalog_rows::{I18N_TESTS, Source, Value, doubled, template};
 use super::flow::{self, Callable, Span, arguments, bare, binding, callables, receiver, unborrowed, whole_call};
 use super::loops::is_word;
 use super::{
-    calls_at, closure_body_start, closure_params_end, contains, in_regions, is_ident, is_test_file, loop_body, matching, name_byte, norm, parallel,
-    read_all, skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, unescape, words,
+    block_tail, calls_at, closure_body_start, closure_params_end, contains, in_regions, is_ident, is_test_file, loop_body, matching, name_byte, norm,
+    parallel, read_all, skip_turbofish, skip_ws, split_args, statement_end, test_regions, tests_in, unescape, words,
 };
 
 /// The other tests of the interface's catalogs.
@@ -121,11 +121,17 @@ fn asked(m: &[u8], all: &[Callable], part: Span) -> Option<(usize, Vec<Span>, bo
     }
     // `engine.iter().any(|m| m.contains(part))`
     let scan = scan(m, all, iterated(m, of).filter(|_| name == "any")?)?;
-    let pipe = skip_ws(m, argument.0);
+    let from = skip_ws(m, argument.0);
+    let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
     let params = closure_params_end(m, pipe, argument.1).filter(|_| m[pipe] == b'|')?;
-    let message = m[pipe + 1..params].trim_ascii();
-    let body = parts(m, (closure_body_start(m, params, argument.1), argument.1));
-    let asked = body.into_iter().filter_map(|part| whole_method(m, part)).filter(|(name, of, _)| name == "contains" && m[of.0..of.1] == *message);
+    let body = closure_body_start(m, params, argument.1);
+    // The last expression of a block does not tell what a `return` before it gives.
+    if !words(m, b"return", body, argument.1).is_empty() {
+        return None;
+    }
+    let is_message = |span: Span| bound(m, all, span).is_some_and(|(by, _)| by == pipe);
+    let called = parts(m, block_tail(m, body, argument.1)).into_iter().filter_map(|part| whole_method(m, part));
+    let asked = called.filter(|(name, of, _)| name == "contains" && is_message(*of));
     Some((scan, asked.map(|(_, _, text)| text).collect(), false))
 }
 
@@ -595,6 +601,8 @@ mod pdf {
             r#"assert!(js.contains("one") || js.contains("the other"));"#,
             r#"assert!(js.iter().any(|m| m.contains("one") || m.contains("the other")));"#,
             r#"assert!(js.iter().any(|m| shown.contains("another list")));"#,
+            r#"assert!(js.iter().any(|m| { let m = shown(m); m.contains("a translation") }));"#,
+            r#"assert!(js.iter().any(|m| { if m.is_empty() { return true; } m.contains("absent") }));"#,
             r#"assert!(js.iter().map(translated).any(|m| m.contains("a translation")));"#,
             r#"assert!(js.iter().all(|m| m.contains("any")) == js.is_empty());"#,
             r#"if js.contains("absent") { panic!("{js:?}"); }"#,
@@ -604,6 +612,8 @@ mod pdf {
         for (statement, texts) in [
             (r#"assert!((js.contains("one") && (js).contains("two")));"#, ["js: one", "js: two"]),
             (r#"assert!(js.into_iter().any(|m| (m.contains("one") && m.contains("two"))), "{js:?}");"#, ["js: one", "js: two"]),
+            (r#"assert!(js.iter().any(|m: &String| { let two = "two"; m.contains("one") && m.contains(two) }));"#, ["js: one", "js: two"]),
+            (r#"assert!(js.iter().any(move |m| m.contains("one")) && js.contains("two"));"#, ["js: one", "js: two"]),
             (
                 r#"assert!(
         js.contains("one")
