@@ -169,7 +169,7 @@ fn a_panel_is_given_the_type_images_and_symbol_instances_it_asks_for() {
     s.execute("file.place", &json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [200, 100]})).unwrap();
     let placed = s.doc().unwrap().selection.objects[0].0;
     let asking = |inputs: &str| {
-        format!(r#"{{"id":"test.reads","name":"Reads","kind":"panel","api":10,"permissions":["ui.panel","doc.read"],"inputs":{inputs}}}"#)
+        format!(r#"{{"id":"test.reads","name":"Reads","kind":"panel","api":11,"permissions":["ui.panel","doc.read"],"inputs":{inputs}}}"#)
     };
     let grant = r#"["ui.panel","doc.read"]"#;
     for (kind, id) in [("type", text), ("image", placed), ("symbolInstance", symbol)] {

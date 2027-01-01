@@ -288,7 +288,7 @@ impl Kind {
 }
 
 /// A kind of object a filter or a panel may ask to be given besides paths and compound paths (its
-/// manifest's `inputs`, plug-in API level 2, or 10 for a panel). A filter reads these objects and
+/// manifest's `inputs`, plug-in API level 2, or 11 for a panel). A filter reads these objects and
 /// returns each one as it was given: it can't change or delete them
 /// ([`crate::objects::decode_output_with`]). A panel only reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2644,9 +2644,9 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"permissions":["doc.write"],"inputs":["type"]}"#, "needs the permission `doc.read`"),
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"inputs":["type"]}"#, "`inputs` needs the permission `doc.read`"),
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"permissions":[],"inputs":["image"]}"#, "`inputs` needs the permission `doc.read`"),
-            (r#"{"id":"a","name":"x","kind":"panel","api":9,"permissions":["ui.panel","doc.read"],"inputs":["type"]}"#, "`inputs` needs `api` 10"),
+            (r#"{"id":"a","name":"x","kind":"panel","api":10,"permissions":["ui.panel","doc.read"],"inputs":["type"]}"#, "`inputs` needs `api` 11"),
             (
-                r#"{"id":"a","name":"x","kind":"panel","api":10,"permissions":["ui.panel"],"inputs":["type"]}"#,
+                r#"{"id":"a","name":"x","kind":"panel","api":11,"permissions":["ui.panel"],"inputs":["type"]}"#,
                 "`inputs` needs the permission `doc.read`",
             ),
             (r#"{"id":"a","name":"x","kind":"effect","api":2,"inputs":["type"]}"#, "only a filter or a panel declares `inputs`"),

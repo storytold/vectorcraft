@@ -369,7 +369,7 @@ does outside a script. These are VectorCraft's own rules:
 ### Panels
 
 A panel plug-in (`"kind": "panel"`) answers each event of its panel through `plugin.panelEvent`. With `doc.read` it is
-given the selected paths and compound paths as a filter is, at `api` 10 also the selected [type, images and symbol
+given the selected paths and compound paths as a filter is, at `api` 11 also the selected [type, images and symbol
 instances](#reading-type-images-and-symbols) its manifest's `inputs` lists, and with `state` the `documentData` kept with the document
 under its id. A panel reads that data and does not change it: its output has no `documentData`, and its own `state` is
 not saved with the document. Every event also hands it the event, what it kept at its last event and the panel's field values. It returns what the
@@ -1041,10 +1041,10 @@ capability model proposed for PhotoCraft plug-ins
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
-  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds a
+  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); `10`, which adds a
   tool's [hover events](#hover-events-api-level-10), its [transform of the
-  selection](#transforming-the-selection-api-level-10) and [its own icon](#a-tools-own-icon), an importer's
-  [`readsParts`](#reading-a-file-in-parts-api-level-10) and a [panel's](#panels) `inputs`. A higher level is
+  selection](#transforming-the-selection-api-level-10) and [its own icon](#a-tools-own-icon), and an importer's
+  [`readsParts`](#reading-a-file-in-parts-api-level-10); and `11`, which adds a [panel's](#panels) `inputs`. A higher level is
   refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter or panel that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1534,10 +1534,10 @@ or the document's contents.
   filter gets a light run's budget. Hosts from before heavy exporters refuse `"heavy"` on an exporter at install.
 - `api`: the plug-in API level, `1` when left out. `permissions`: what the plug-in may do, a list of names
   ([permissions](#permissions)); without it, what its kind implies.
-- `inputs` (filters at `api` 2 or later, [panels](#panels) at `api` 10): the kinds of object besides paths and compound paths the plug-in reads, any of
+- `inputs` (filters at `api` 2 or later, [panels](#panels) at `api` 11): the kinds of object besides paths and compound paths the plug-in reads, any of
   `"type"`, `"image"` and `"symbolInstance"`, each at most once (`"inputs": ["type", "image"]`). Left out or `[]`, the
   plug-in gets paths and compound paths alone, as before. An unknown, repeated or wrongly typed entry, `inputs` on
-  another kind, below `api` 2 (10 on a panel), or without a `permissions` list that holds `doc.read`, is refused when
+  another kind, below `api` 2 (11 on a panel), or without a `permissions` list that holds `doc.read`, is refused when
   the plug-in is installed, and so is an `api` the host is from before.
 - `writes` (filters at `api` 3 only): the kinds among `inputs` the filter may change ([writing type, images and
   symbols](#writing-type-images-and-symbols)), each at most once (`"writes": ["type"]`). Left out or `[]`, everything
@@ -1859,7 +1859,7 @@ out, and a new object with one of these types are refused, and the document and 
 object was left out`. The field is named with control and bidirectional characters escaped (`\u{202E}`), cut to 64
 characters. New objects listed after one of them go just above it.
 
-A [panel](#panels) at `api` 10 whose manifest lists `inputs` gets the same objects in the `objects` of each event. Its
+A [panel](#panels) at `api` 11 whose manifest lists `inputs` gets the same objects in the `objects` of each event. Its
 output has no `objects`, so it lists none of them back; it can change them only through the commands it may run.
 
 Every object in the input counts toward the half of the memory cap that the input and the parameters share, in paint
