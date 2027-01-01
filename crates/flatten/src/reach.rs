@@ -882,8 +882,9 @@ impl Areas {
                 extended = true;
                 continue;
             }
-            // An edge that no area covers is a wall, so there is no room beside the others.
-            let roomy = covered && outline.roomy(c, &walls, work);
+            // An edge that no area covers is a wall, so there is no room beside the others. Room is of no use
+            // to edges that are only parts of their lines.
+            let roomy = covered && edges.iter().any(|e| outline.is_whole_line(e)) && outline.roomy(c, &walls, work);
             let mut pieces = vec![];
             for (e, gap) in edges.iter().zip(gaps) {
                 if shared(e) {
@@ -1370,12 +1371,16 @@ fn keep(pieces: &mut Vec<Piece>, curve: usize, t: (f64, f64)) {
 }
 
 impl Outline {
+    /// Whether edge `e` takes up all of its line.
+    fn is_whole_line(&self, e: &Edge) -> bool {
+        self.lines.get(e.line).is_some_and(|l| l.t == e.t)
+    }
+
     /// Adds edge `e` to `pieces`: a strip where it can go under the areas beyond it, which are `gap`
     /// away from it, and as it is where it can't. When its contour is [`Self::roomy`] and it takes up all of
     /// its line, nothing is ahead of it and nothing is looked up.
     fn strips(&self, e: &Edge, gap: f64, walls: &Walls, roomy: bool, work: &mut usize, pieces: &mut Vec<Piece>) {
-        let free = roomy && self.lines.get(e.line).is_some_and(|l| l.t == e.t);
-        let (outer, own) = if free {
+        let (outer, own) = if roomy && self.is_whole_line(e) {
             (vec![], vec![])
         } else {
             (walls.near(Rect::from_points(e.a, e.b), work), self.own(e.contour, e.line, self.ahead_of(e), work))
