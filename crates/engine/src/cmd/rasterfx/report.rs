@@ -197,6 +197,8 @@ pub(super) struct LiveRasterBudget {
     pub placements: usize,
     /// [`FlattenReport::clips`].
     pub clips: bool,
+    /// [`FlattenReport::mixing`].
+    pub mixing: Mixing,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
     /// Does the file have opacity masks ([`Which::writes_masks`]), whose art gets images of its own?
@@ -412,6 +414,7 @@ impl FlattenReport {
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
                 clips: true,
+                mixing: Mixing::Kept,
                 inks: which == Which::All,
                 masks: which.writes_masks(),
             },

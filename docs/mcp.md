@@ -26258,8 +26258,9 @@ artboard. A clipping path in the art has to clip all of it: a group of two clipp
 A path, compound path or type with a raster effect is one image in an EMF, WMF or PICT, in the colors of the canvas, when
 one of its fills or strokes mixes with the object's own art below it. Such a fill or stroke has a blending mode, partial
 opacity, or a colored shadow or outer glow with a blending mode. WMF and PICT write images over white, so there any raster
-effect of a fill or stroke over other art of the object makes it one image, except the shadow of a fill that covers that
-art. A warning says when a blending mode does not reach the art behind the object.
+effect of a fill or stroke over other art of the object makes it one image, except the shadow of an opaque fill that
+covers that art. An object whose only raster effects are shadows and outer glows under all of its art keeps its fills and
+strokes, which are written as above. A warning says when a blending mode does not reach the art behind the object.
 
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances

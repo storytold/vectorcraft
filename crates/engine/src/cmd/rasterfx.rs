@@ -1738,14 +1738,14 @@ fn rows_mix(n: &Node, mixing: Mixing) -> bool {
     })
 }
 
-/// Does fill `at` of `n` cover all that the object paints under it, so that its shadow falls on none of that? The
+/// Does fill `at` of `n` hide all that the object paints under it, so that its shadow shows on none of that? The
 /// fills of a path have one area, which an effect that is not a raster effect may change.
 fn covers_own_art(n: &Node, at: usize) -> bool {
     let shown = |i: &AppearanceItem| i.effects().iter().filter(|e| e.visible).count();
     let (under, rest) = n.appearance.items.split_at(at);
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && under.iter().filter(|i| effects::draws(i)).all(|i| i.is_fill() && shown(i) == 0)
-        && rest.first().is_some_and(|i| i.is_fill() && shown(i) == effects::raster_effects(i.effects()).len())
+        && rest.first().is_some_and(|i| i.is_fill() && !translucent(i) && shown(i) == effects::raster_effects(i.effects()).len())
 }
 
 fn loses_row_or_shadow_blend(n: &Node) -> bool {
@@ -2615,6 +2615,7 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: Option<&BTre
         let below = below_only(n);
         if !below
             && !matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)))
+            && !rows_mix(n, budget.mixing)
             && let Some(group) = split_items(d, n)
         {
             return reserve_images(d, &group.with_mask(None), which, plates, budget);
@@ -3939,7 +3940,8 @@ fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages)
         let mut report = FlattenReport::new(Which::All, doc);
         (report.stored.inks, report.live_raster.inks) = (false, false);
         (report.clips, report.live_raster.clips) = (clips, clips);
-        report.mixing = if clips { Mixing::Translucent } else { Mixing::Opaque };
+        let mixing = if clips { Mixing::Translucent } else { Mixing::Opaque };
+        (report.mixing, report.live_raster.mixing) = (mixing, mixing);
         flatten_noting(doc, &mut report)
     })
 }
@@ -7373,11 +7375,37 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true, masks: true };
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, ..full };
         let before = budget.pixels;
         super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
         assert!(drawn > 0);
         assert_eq!((budget.images, before - budget.pixels), (0, drawn));
+    }
+
+    /// Two feathered fills, of which the upper one multiplies, take an image each where the file has blend modes,
+    /// and one image together in a metafile.
+    #[test]
+    fn a_member_whose_fills_mix_reserves_one_image_for_a_metafile() {
+        use super::Mixing;
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node};
+
+        let mut d = Document::new(400.0, 400.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(108, 81, 36)), Paint::None, 0.0));
+        let lower = n.appearance.fill_mut().unwrap();
+        lower.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        let mut upper = lower.clone();
+        upper.blend = BlendMode::Multiply;
+        n.appearance.items.push(AppearanceItem::Fill(upper));
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+            let mut budget = super::LiveRasterBudget { mixing, ..full };
+            super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [2, 1, 1]);
     }
 
     /// A see-through Rasterize image of ink amounts takes a second image for its opacity mask, and one in a
