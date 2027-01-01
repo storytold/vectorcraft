@@ -1345,8 +1345,8 @@ struct Meta {
     svg_open_physical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     svg_save_options: Option<serde_json::Map<String, Value>>,
-    /// The files that the save for which the copy is kept wrote into folders that were not flushed ([`kept`]).
-    /// While they are on disk as they were saved, the copy has nothing to recover.
+    /// The files of the save for which the copy is kept, in folders that were not flushed ([`kept`]). While
+    /// they are on disk as they were saved, the copy has nothing to recover.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     saved_files: Vec<FileVersion>,
 }

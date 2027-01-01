@@ -2,9 +2,9 @@
 //! the folder it writes into for a bounded time only, and until that folder has been flushed a power
 //! failure can bring back the file that the save replaced. The copy of a document that such a save leaves
 //! without unsaved work stays until then, also when the document is closed or the app quits. Its details
-//! name the files that the save wrote into such folders ([`Meta::saved_files`]). A power failure does not
-//! undo its other files. While the files named are on disk as they were saved, the copy has nothing to
-//! recover, so it is not offered as one that a crash left.
+//! name the files of the save in such folders ([`Meta::saved_files`]), with the linked images that the save
+//! left as they were. A power failure does not undo the save's other files. While the files named are on
+//! disk as they were saved, the copy has nothing to recover, so it is not offered as one that a crash left.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -88,10 +88,11 @@ fn within<T: Send + 'static>(wait: &mut Duration, look: impl FnOnce() -> Option<
     found
 }
 
-/// A file that a save wrote into a folder that was not known to be flushed when the write returned.
+/// A file of a save whose folder was not known to be flushed: one that the save wrote, or a linked image that
+/// it left as it was.
 #[derive(Clone, Debug)]
 pub(crate) struct UnflushedFile {
-    /// The version written; `None` when it is not known.
+    /// Its version; `None` when it is not known.
     pub(crate) version: Option<FileVersion>,
     /// What tells when its folder has been flushed.
     pub(crate) writes: Vec<Unflushed>,
@@ -106,7 +107,7 @@ pub(super) struct UnflushedSave {
     /// The document saved, while it was not saved anywhere else since.
     uid: Option<u64>,
     writes: Vec<Unflushed>,
-    /// The versions of the files written; `None` when one is not known.
+    /// The versions of its files in such folders; `None` when one is not known.
     files: Option<Vec<FileVersion>>,
     /// The copy kept for this save.
     copy: Option<Kept>,
@@ -163,8 +164,8 @@ impl Kept {
 }
 
 /// Document `uid` was saved to the file at `path`, for a library as its item `item`. `unflushed` are the
-/// files of that save whose folder was not known to be flushed when they were written. When there are
-/// none, the copies kept for earlier saves of that file go.
+/// files of that save whose folder was not known to be flushed. When there are none, the copies kept for
+/// earlier saves of that file go.
 pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedItem>, unflushed: Vec<UnflushedFile>) {
     let writes: Vec<Unflushed> = unflushed.iter().flat_map(|file| file.writes.iter().cloned()).collect();
     let files: Option<Vec<FileVersion>> = unflushed.into_iter().map(|file| file.version).collect();

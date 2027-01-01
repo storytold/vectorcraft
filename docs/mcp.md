@@ -25857,16 +25857,16 @@ dialog previews its values, the copy holds the document without the preview, and
 change. A copy goes when its document is saved, reverted or closed, so copies still there after the app quits were left
 by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
 the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
-document is closed or the app quits. The save does not make a copy: a document saved before its first copy has none to
-keep. Changes made after such a save go into another copy beside the kept one. A document that was changed while the save
-ran still needs its copy, and later changes go into that copy. `file.recovery.list` leaves a kept copy out, and restoring
-or discarding every copy does not include it. After a restart, each of these commands first looks at the files that the
-save wrote into such folders, for two seconds at most for all the copies together. They are not looked at while one of
-them has still not answered an earlier command. A copy whose files could not be read, or are not as they were saved, is
-listed like one that a crash left, for example when a power failure brought an older file back. A copy is also listed
-when the app could not note the saved files in it before it quit, whatever the files hold. A command that finds the files
-as they were saved starts the flush of their folders again, and a later command removes the copy once the flush has
-worked.
+document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
+first copy has none to keep. Changes made after such a save go into another copy beside the kept one. A document that
+was changed while the save ran still needs its copy, and later changes go into that copy. `file.recovery.list` leaves a
+kept copy out, and restoring or discarding every copy does not include it. After a restart, each of these commands first
+looks at the files of the save in such folders, including linked images that the save left as they were, for two seconds
+at most for all the copies together. They are not looked at while one of them has still not answered an earlier command.
+A copy whose files could not be read, or are not as they were saved, is listed like one that a crash left, for example
+when a power failure brought an older file back. A copy is also listed when the app could not note the saved files in it
+before it quit, whatever the files hold. A command that finds the files as they were saved starts the flush of their
+folders again, and a later command removes the copy once the flush has worked.
 The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
