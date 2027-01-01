@@ -137,6 +137,7 @@ const STATUS_ROWS: &[&str] = &[
     "The drawing was reverted while its export options were open",
     "The drawing was reverted while its file dialog was open",
     "The effect layer changed while the Color Picker was open",
+    "The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.",
     "The gradient changed while the Color Picker was open. Reopen this dialog to continue.",
     "The lights changed while the Color Picker was open. Open it again to continue.",
     "The material changed while the Color Picker was open. Open it again to continue.",

@@ -838,7 +838,7 @@ impl AppliedEffect {
 }
 
 /// What a dialog says when the effects it read have changed.
-const EFFECTS_CHANGED: &str = "The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.";
+const EFFECTS_CHANGED: &str = tl_later!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.");
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's
 /// effect, with the rows whose value differs from the opening values.
