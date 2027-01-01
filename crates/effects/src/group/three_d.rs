@@ -603,11 +603,13 @@ pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) 
 
 /// Do the geometry effects around `n`, as if it were visible, have it drawn with the shaded faces of an object
 /// that `renders`: `n` itself, a member, one in the art that a symbol instance without geometry effects of its
-/// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Each symbol is
-/// looked through once, without the overrides of its instances, which change paints and not effects.
+/// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Members, symbol
+/// art and mask art at 0% opacity draw nothing and do not count, except in the art of an instance that overrides
+/// an opacity, which can show them. Each symbol is looked through once for the instances that do and once for the
+/// others. Their other overrides do not change effects.
 pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
-    let (mut symbols, mut left) = (HashSet::new(), vec![n]);
-    while let Some(n) = left.pop() {
+    let (mut symbols, mut left) = (HashSet::new(), vec![(n, false)]);
+    while let Some((n, clear)) = left.pop() {
         if stays_shown(n) {
             continue;
         }
@@ -617,19 +619,21 @@ pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool,
                 return true;
             }
         } else if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let clear = n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
             if !crate::reshape::has_own_effects_art(n)
                 && !super::has_placed_mask(n)
-                && symbols.insert(symbol)
+                && symbols.insert((symbol, clear))
                 && let Some(symbol) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && (clear || symbol.art.opacity > 0.0)
                 && !super::keeps_plain_instances(doc, symbol)
                 && !crate::reshape::holds_placed_mask(&symbol.art)
             {
-                left.push(&symbol.art);
+                left.push((&*symbol.art, clear));
             }
         } else if masked() {
             return true;
         } else if reshapes_three_d_members(n) {
-            left.extend(art_members(n).filter(|c| c.visible).map(|c| &**c));
+            left.extend(art_members(n).filter(|c| c.visible && (clear || c.opacity > 0.0)).map(|c| (&**c, clear)));
         }
     }
     false
@@ -643,13 +647,15 @@ pub(crate) fn mask_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> b
     mask_draws_faces(doc, n, renders) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
 }
 
-/// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`?
+/// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`? Not when
+/// the art of the mask is at 0% opacity, which draws nothing.
 fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    drawn_mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && draws_faces(doc, &m.art, renders))
+    let faces = |m: &vectorcraft_doc::OpacityMask| !m.disabled && m.art.opacity > 0.0 && draws_faces(doc, &m.art, renders);
+    drawn_mask_follows(n) && n.extras().mask.as_deref().is_some_and(faces)
 }
 
-/// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. An object whose 3D effect makes
-/// no art keeps its own mask as it is too.
+/// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. Members at 0% opacity do not count.
+/// An object whose 3D effect makes no art keeps its own mask as it is too.
 fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
     if stays_shown(n) {
         return false;
@@ -657,7 +663,7 @@ fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
     if has_three_d(n) {
         return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
     }
-    let mut members = art_members(n).filter(|c| c.visible);
+    let mut members = art_members(n).filter(|c| c.visible && c.opacity > 0.0);
     mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
 }
 

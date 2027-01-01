@@ -575,6 +575,24 @@ fn hidden_rendered_members_give_no_warning() {
     }
 }
 
+/// A rendered member at 0% opacity, or in a group at 0%, draws nothing, so the group around it has no warning for
+/// its faces.
+#[test]
+fn rendered_members_at_0_opacity_give_their_group_no_warning() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    for (what, nested_opacity, member_opacity, warning) in
+        [("shown", 1.0, 1.0, Some(crate::rendered::PATHS_ONLY)), ("a group at 0%", 0.0, 1.0, None), ("a member at 0%", 1.0, 0.0, None)]
+    {
+        let member = Node { opacity: member_opacity, ..square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]) };
+        let nested = Node { opacity: nested_opacity, ..Node::group(NodeId(5), vec![Arc::new(member)]) };
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10())).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
+    }
+}
+
 /// The rendered 3D effect of an object in a member's linked opacity mask shows its faces under every geometry
 /// effect of the group, a Transform included, so the group has the warning for them. A mask that is not
 /// linked keeps its image, and a disabled one, or that of a hidden member, shows nothing.
@@ -654,8 +672,9 @@ fn a_rendered_member_with_crop_marks_keeps_its_image() {
 /// The warning for an object in a linked opacity mask follows what is drawn: the mask of a symbol instance
 /// that draws the art of a 3D effect of its own shows the faces, a disabled mask inside a mask shows
 /// nothing, and the group's effects do not reach the mask of its clipping path or of a member whose 3D
-/// effect makes no art. The hidden root of an enabled mask shows its faces. A rendered 3D effect in a mask
-/// that makes no art shows none, and the mask of its object stays as it is.
+/// effect makes no art. The hidden root of an enabled mask shows its faces, and the root or a member of a mask at
+/// 0% opacity shows nothing. A rendered 3D effect in a mask that makes no art shows none, and the mask of its
+/// object stays as it is.
 #[test]
 fn the_warning_for_masks_follows_what_the_group_draws() {
     let params =
@@ -676,7 +695,11 @@ fn the_warning_for_masks_follows_what_the_group_draws() {
     let refused = Node::group(NodeId(10), vec![Arc::new(masked_by(refused, rendered(), true))]);
     let masked = |mask: Node| Node::group(NodeId(10), vec![Arc::new(masked_by(square_with(3, vec![]), mask, true))]);
     let no_art = with_effect(Node::group(NodeId(5), vec![Arc::new(image_node(7))]), effect(crate::solids::EXTRUDE, params.clone()));
+    let member_of_mask = |opacity: f32| masked(Node::group(NodeId(5), vec![Arc::new(Node { opacity, ..rendered() })]));
     for (what, group, warning) in [
+        ("a member of a mask", member_of_mask(1.0), Some(crate::rendered::PATHS_ONLY)),
+        ("a member of a mask at 0%", member_of_mask(0.0), None),
+        ("the root of a mask at 0%", masked(Node { opacity: 0.0, ..rendered() }), None),
         ("the hidden root of a mask", masked(Node { visible: false, ..rendered() }), Some(crate::rendered::PATHS_ONLY)),
         ("a rendered group of an image in a mask", masked(no_art.clone()), None),
         ("a mask on a rendered group of an image in a mask", masked(masked_by(no_art, rendered(), true)), None),
@@ -734,6 +757,43 @@ fn a_rendered_object_in_the_symbol_of_an_instance_gives_its_group_the_warning() 
                 let warning = crate::rendered::members_rendered_warning_in(&d, group, masks);
                 assert_eq!(warning.as_deref(), want, "{symbol}, {} of its own, {} around, masks: {masks}", own.len(), around.id);
             }
+        }
+    }
+}
+
+/// A rendered object at 0% opacity in a symbol, and the art of a symbol at 0%, give a group the warning when an
+/// instance of that symbol in it changes an opacity, which can show them. An instance without changes gives none,
+/// also inside an instance of another symbol that has a change. Here the group places them in a second symbol.
+#[test]
+fn a_rendered_object_at_0_opacity_in_a_symbol_gives_the_warning_where_an_instance_changes_an_opacity() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = || square_with(1, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let holding = |members: Vec<Node>| Node::group(NodeId(21), members.into_iter().map(Arc::new).collect());
+    for (symbol, path) in [("member", vec![0]), ("root", vec![])] {
+        let instance = |id: u64, symbol: &str, changed: bool| {
+            let mut n = instance_of(id, symbol);
+            let change = || vectorcraft_doc::SymbolOverride { path: path.clone(), opacity: Some(1.0), ..Default::default() };
+            n.extras_mut().symbol_overrides.extend(changed.then(change));
+            n
+        };
+        for (what, holder_changed, changed, warning) in [
+            ("an instance without changes", false, vec![false], None),
+            ("an instance with a change", false, vec![true], Some(crate::rendered::PATHS_ONLY)),
+            ("the one with a change below the other", false, vec![true, false], Some(crate::rendered::PATHS_ONLY)),
+            ("the one with a change above the other", false, vec![false, true], Some(crate::rendered::PATHS_ONLY)),
+            ("an instance without changes in one with a change", true, vec![false], None),
+        ] {
+            let instances = changed.into_iter().zip(6..).map(|(changed, id)| instance(id, symbol, changed)).collect();
+            let mut d = doc_with_symbols(vec![
+                ("member", holding(vec![Node { opacity: 0.0, ..rendered() }])),
+                ("root", Node { opacity: 0.0, ..holding(vec![rendered()]) }),
+                ("holder", holding(instances)),
+            ]);
+            let layer = d.layers[0].id;
+            let group = Node::group(NodeId(10), vec![Arc::new(instance(9, "holder", holder_changed))]);
+            d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+            assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{symbol}, {what}");
         }
     }
 }

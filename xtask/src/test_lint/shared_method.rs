@@ -161,7 +161,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "without_unused_resources_in",
+                function: "without_unused_resources",
                 why: "the copy is searched for the names of symbols and patterns",
             },
             Keep {

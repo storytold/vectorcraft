@@ -94,10 +94,10 @@ fn reshaped_by_groups(doc: &Document, n: &Node) -> Option<String> {
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
-/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
-/// object in a symbol instance counts when a path-only effect reshapes the placed art. An object in the
-/// linked opacity mask of a member counts for every geometry effect around the member. So does one in the
-/// mask of `n` itself for the groups and layers around `n`.
+/// none does. A member that is hidden or at 0% opacity, and one in such a group or layer, draws nothing and
+/// does not count. An object in a symbol instance counts when a path-only effect reshapes the placed art. An
+/// object in the linked opacity mask of a member counts for every geometry effect around the member. So does one
+/// in the mask of `n` itself for the groups and layers around `n`.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     members_rendered_warning_in(doc, n, true)
 }
@@ -105,7 +105,7 @@ pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Op
 /// [`members_rendered_warning`] for a file that holds opacity mask art only when `masks` is true.
 pub fn members_rendered_warning_in(doc: &Document, n: &Node, masks: bool) -> Option<String> {
     fn draws_faces(doc: &Document, n: &Node, masks: bool) -> bool {
-        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
+        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0);
         shown.any(|c| {
             renders(c) && crate::group::has_paths_only_effects_around(doc, c)
                 || crate::group::instance_shows_faces(doc, c, renders, masks)

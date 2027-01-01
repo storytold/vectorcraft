@@ -13625,9 +13625,14 @@ material can't be read, the warning tells of the texture. Each reason is also on
 job that holds such faces, those in symbols, pattern tiles and opacity masks included, and of `print.preview`,
 `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a
 symbol counts with
-the paints and the size that an instance gives it. The editing copy of a `.ai` or
-`.eps` file holds those of hidden objects, of objects on template layers and of objects off the artboards too. A PSD file
-with `hiddenLayers` holds those of the hidden layers and objects that it has as layers. A PDF without `includeNonPrinting`
+the paints, the opacity and the size that an instance gives it, and a symbol or a pattern that no object shows gives no
+reason. The editing copy of a `.ai` or
+`.eps` file holds those of hidden objects, of objects on template layers and of objects off the artboards too. An object
+that is at 0% opacity, or is in a group, a layer or a symbol instance at 0%, draws nothing and gives no reason, except in
+a file that holds every hidden object, such as that editing copy or an SVG with `hiddenLayers`. The objects of a blend
+count at 0% too, since its steps can show them. A PSD file
+with `hiddenLayers` holds those of the hidden layers and objects that it has as layers. A PSD with layers also has the
+pixels of a layer at 0% opacity, so the objects on that layer count. A PDF without `includeNonPrinting`
 and `createLayers`, and an HP-GL plot, do not count the objects on layers that do not print. Those in symbols and pattern
 tiles do count when an object in the file has a raster effect, whose image can show them. A print job that does not print as
 a bitmap counts the objects within 1 pt of the area that a page prints. A native

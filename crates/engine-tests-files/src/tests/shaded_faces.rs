@@ -678,3 +678,175 @@ fn a_psd_tells_of_the_shaded_faces_on_the_hidden_layers_it_keeps() {
         assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
     }
 }
+
+/// An object at 0% opacity, or in a group or a layer at 0%, draws nothing and gives no reason. A file that holds every
+/// hidden object gives one for it too, and so does a PSD with layers for a layer at 0%, which has its pixels there.
+#[test]
+fn an_export_tells_of_the_shaded_faces_at_0_opacity_only_where_it_holds_them() {
+    let (mut s, [object, ..]) = squares();
+    let [group, layer] = s
+        .edit("Set Up", |d, _| {
+            let layer = d.layers[0].id;
+            let mut art = d.remove(object).unwrap();
+            Arc::make_mut(&mut art).appearance.effects = with_graphic();
+            let group = d.alloc_id();
+            d.insert(Some(layer), 0, Node::group(group, vec![art])).unwrap();
+            Ok([group, layer])
+        })
+        .unwrap();
+    // Each row has the counts with nothing, the object, the group and the layer at 0%.
+    let exports = [
+        (json!({"format": "svg"}), [1, 0, 0, 0]),
+        (json!({"format": "png", "artboard": 0}), [1, 0, 0, 0]),
+        (json!({"format": "ai", "editingData": false}), [1, 0, 0, 0]),
+        (json!({"format": "psd", "layers": false}), [1, 0, 0, 0]),
+        (json!({"format": "psd"}), [1, 0, 0, 1]),
+        (json!({"format": "svg", "hiddenLayers": true}), [1, 1, 1, 1]),
+        (json!({"format": "ai"}), [1, 1, 1, 1]),
+    ];
+    let parts = [("nothing", None), ("the object", Some(object)), ("the group", Some(group)), ("the layer", Some(layer))];
+    for (i, (part, clear)) in parts.into_iter().enumerate() {
+        s.edit("Set Up", |d, _| {
+            for id in [object, group, layer] {
+                d.node_mut(id).unwrap().opacity = if clear == Some(id) { 0.0 } else { 1.0 };
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (params, want) in &exports {
+            let got = reasons(&s.execute("document.export", params).unwrap());
+            assert_eq!(got, [want[i], 0], "{params}, at 0%: {part}");
+        }
+    }
+}
+
+/// The object in a symbol gives no reason where it draws nothing: when the object, an instance around it or the art of a
+/// symbol around it is at 0% opacity. A change of an instance to an object in its art can hide or show it. An editing
+/// copy holds the object in each case.
+#[test]
+fn an_export_tells_of_the_shaded_faces_in_symbols_as_their_opacities_show_them() {
+    for (clear, change, want) in [
+        ("nothing", None, 1),
+        ("the layer", None, 0),
+        ("the group", None, 0),
+        ("the instance in the group", None, 0),
+        ("the art of its symbol", None, 0),
+        ("the instance in that art", None, 0),
+        ("the object", None, 0),
+        ("nothing", Some(0.0), 0),
+        ("the instance in that art", Some(1.0), 1),
+    ] {
+        let (mut s, [first, ..]) = squares();
+        s.edit("Set Up", |d, _| {
+            let opacity = |part: &str| if part == clear { 0.0 } else { 1.0 };
+            let mut object = d.remove(first).unwrap();
+            let n = Arc::make_mut(&mut object);
+            n.appearance.effects = with_graphic();
+            n.opacity = opacity("the object");
+            d.symbols.push(Symbol { name: "Raised Square".into(), art: object, dynamic: false });
+            let mut inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY });
+            inner.opacity = opacity("the instance in that art");
+            let mut art = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            art.opacity = opacity("the art of its symbol");
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: true });
+            let mut outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+            outer.opacity = opacity("the instance in the group");
+            outer.extras_mut().symbol_overrides.extend(change.map(|to| SymbolOverride { path: vec![0], opacity: Some(to), ..Default::default() }));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(outer)]);
+            group.opacity = opacity("the group");
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.node_mut(layer).unwrap().opacity = opacity("the layer");
+            Ok(())
+        })
+        .unwrap();
+        for (params, want) in [(json!({"format": "svg"}), want), (json!({"format": "png", "artboard": 0}), want), (json!({"format": "ai"}), 1)] {
+            let got = reasons(&s.execute("document.export", &params).unwrap());
+            assert_eq!(got, [want, 0], "{params}, at 0%: {clear}, the change of the instance: {change:?}");
+        }
+    }
+}
+
+/// An object in an opacity mask gives no reason when it or the art of the mask is at 0% opacity, also when a symbol has
+/// the object. An editing copy holds the object in each case.
+#[test]
+fn an_export_does_not_tell_of_the_shaded_faces_at_0_opacity_in_a_mask() {
+    for (case, root, member, want) in [("nothing", 1.0, 1.0, 1), ("the art of the mask", 0.0, 1.0, 0), ("the object in it", 1.0, 0.0, 0)] {
+        for in_symbol in [false, true] {
+            let (mut s, [first, second, _]) = squares();
+            s.edit("Set Up", |d, _| {
+                let mut object = d.remove(first).unwrap();
+                let n = Arc::make_mut(&mut object);
+                n.appearance.effects = with_graphic();
+                // Over the object that gets the mask.
+                n.transform(Affine::translate((90.0, 0.0)), false);
+                if in_symbol {
+                    d.symbols.push(Symbol { name: "Raised Square".into(), art: object, dynamic: false });
+                    object = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY }));
+                }
+                Arc::make_mut(&mut object).opacity = member;
+                let mut art = Node::group(d.alloc_id(), vec![object]);
+                art.opacity = root;
+                d.node_mut(second).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                Ok(())
+            })
+            .unwrap();
+            for (params, want) in [(json!({"format": "svg"}), want), (json!({"format": "ai"}), 1)] {
+                let got = reasons(&s.execute("document.export", &params).unwrap());
+                assert_eq!(got, [want, 0], "{params}, at 0%: {case}, in a symbol: {in_symbol}");
+            }
+        }
+    }
+}
+
+/// The steps of a blend can show a key that is at 0% opacity, so the key gives its reason. The same object in a group
+/// gives none.
+#[test]
+fn an_export_tells_of_the_shaded_faces_of_the_key_of_a_blend_at_0_opacity() {
+    for (blends, want) in [(true, 1), (false, 0)] {
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut keys = [first, second].map(|id| d.remove(id).unwrap());
+            let key = Arc::make_mut(&mut keys[0]);
+            key.appearance.effects = with_graphic();
+            key.opacity = 0.0;
+            let (id, children) = (d.alloc_id(), Vec::from(keys));
+            let both = if blends { Node::new(id, NodeKind::Blend { children, spec: Box::default() }) } else { Node::group(id, children) };
+            d.insert(Some(d.layers[0].id), 0, both).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for params in [json!({"format": "svg"}), json!({"format": "png", "artboard": 0})] {
+            assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), [want, 0], "{params}, in a blend: {blends}");
+        }
+    }
+}
+
+/// A symbol gives the reasons of its objects when an instance shows it. An object and a document that have the name of the
+/// symbol do not show it.
+#[test]
+fn an_export_does_not_tell_of_a_symbol_for_its_name_alone() {
+    let (mut s, [first, second, _]) = squares();
+    s.edit("Set Up", |d, _| {
+        let mut art = d.remove(first).unwrap();
+        Arc::make_mut(&mut art).appearance.effects = with_graphic();
+        d.symbols.push(Symbol { name: "Raised Square".into(), art, dynamic: false });
+        d.node_mut(second).unwrap().name = Some("Raised Square".into());
+        d.title = "Raised Square".into();
+        Ok(())
+    })
+    .unwrap();
+    for (shown, want) in [(false, [0, 0]), (true, [1, 0])] {
+        if shown {
+            s.edit("Set Up", |d, _| {
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY });
+                d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
+        for params in [json!({"format": "svg"}), json!({"format": "png", "artboard": 0})] {
+            assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}, with an instance: {shown}");
+        }
+    }
+}

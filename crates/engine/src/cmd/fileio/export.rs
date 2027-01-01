@@ -759,27 +759,24 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
-    without_unused_resources_in(doc, HeldArt::with_hidden(hidden))
-}
-
-/// [`without_unused_resources`] for a file that holds `held`. A name in an opacity mask or in a pattern tile
-/// counts only when the file holds that art. The masks stay in the document.
-fn without_unused_resources_in(doc: &Document, held: HeldArt) -> Option<Document> {
     if doc.symbols.is_empty() && doc.patterns.is_empty() {
         return None;
     }
+    // Compact JSON puts a colon straight after the name of a field, and never after a value.
+    let names = |text: &str, name: &str| {
+        let quoted = serde_json::to_string(name).unwrap_or_default();
+        text.match_indices(&quoted).any(|(at, found)| text.get(at + found.len()..).is_none_or(|rest| !rest.starts_with(':')))
+    };
     let mut rest = doc.clone();
     rest.symbols = vec![];
     rest.patterns = vec![];
-    let mut references = without_masks(doc, !held.masks).unwrap_or_else(|| doc.clone());
+    // The references are looked for without the disabled masks, which draw nothing.
+    let mut references = without_disabled_masks(doc).unwrap_or_else(|| doc.clone());
     let mut symbols: Vec<_> = std::mem::take(&mut references.symbols);
     let mut patterns: Vec<_> = std::mem::take(&mut references.patterns);
-    if !held.tiles {
-        patterns.iter_mut().for_each(|p| p.art.clear());
-    }
     // Pixels name no symbol or pattern.
     references.images.clear();
-    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, held.hidden)).collect();
+    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
     let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
     references.swatches.retain(is_not_pattern);
     for group in references.swatch_groups.iter_mut() {
@@ -789,11 +786,8 @@ fn without_unused_resources_in(doc: &Document, held: HeldArt) -> Option<Document
     let mut kept = HashSet::new();
     // Each round looks for the names left in what the previous round kept.
     loop {
-        let ((named_symbols, other_symbols), (named_patterns, other_patterns)): ((Vec<_>, Vec<_>), (Vec<_>, Vec<_>)) = {
-            let values = string_values(&text);
-            let named = |name: &str| serde_json::to_string(name).is_ok_and(|quoted| values.contains(quoted.as_str()));
-            (symbols.into_iter().partition(|s| named(&s.name)), patterns.into_iter().partition(|p| named(&p.name)))
-        };
+        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| names(&text, &s.name));
+        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| names(&text, &p.name));
         (symbols, patterns) = (other_symbols, other_patterns);
         if named_symbols.is_empty() && named_patterns.is_empty() {
             break;
@@ -807,24 +801,6 @@ fn without_unused_resources_in(doc: &Document, held: HeldArt) -> Option<Document
     rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
     rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
     Some(rest)
-}
-
-/// The string values in `json`, compact JSON, with the quotes and escapes that they have there. A string with a
-/// colon straight after it is the name of a field.
-fn string_values(json: &str) -> HashSet<&str> {
-    let mut values: HashSet<&str> = HashSet::new();
-    let (mut start, mut escaped) = (None, false);
-    for (at, byte) in json.bytes().enumerate() {
-        if byte == b'"' && !escaped {
-            match start.take() {
-                None => start = Some(at),
-                Some(start) if json.as_bytes().get(at + 1) != Some(&b':') => values.extend(json.get(start..=at)),
-                Some(_) => {}
-            }
-        }
-        escaped = byte == b'\\' && !escaped;
-    }
-    values
 }
 
 /// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
@@ -848,37 +824,31 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
 /// `doc` without the disabled opacity masks in its layers, symbols and patterns, which draw nothing.
 /// `None` when it has none.
 fn without_disabled_masks(doc: &Document) -> Option<Document> {
-    without_masks(doc, false)
-}
-
-/// [`without_disabled_masks`], or with `all` without any opacity mask.
-fn without_masks(doc: &Document, all: bool) -> Option<Document> {
-    fn has_any(n: &Node, all: bool) -> bool {
-        n.extras().mask.as_ref().is_some_and(|m| all || m.disabled || has_any(&m.art, all))
-            || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c, all)))
+    fn has_any(n: &Node) -> bool {
+        n.extras().mask.as_ref().is_some_and(|m| m.disabled || has_any(&m.art)) || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c)))
     }
-    fn strip(n: &mut Arc<Node>, all: bool) {
-        if !has_any(n, all) {
+    fn strip(n: &mut Arc<Node>) {
+        if !has_any(n) {
             return;
         }
         let n = Arc::make_mut(n);
         if n.extras().mask.is_some() {
             let mask = &mut n.extras_mut().mask;
-            mask.take_if(|m| all || m.disabled);
+            mask.take_if(|m| m.disabled);
             if let Some(m) = mask {
-                strip(&mut m.art, all);
+                strip(&mut m.art);
             }
         }
-        n.children_mut().into_iter().flatten().for_each(|c| strip(c, all));
+        n.children_mut().into_iter().flatten().for_each(strip);
     }
     let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    if !parts.into_iter().any(|n| has_any(n, all)) {
+    if !parts.into_iter().any(|n| has_any(n)) {
         return None;
     }
     let mut drawn = doc.clone();
-    drawn.layers.iter_mut().for_each(|n| strip(n, all));
-    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art, all));
-    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(|n| strip(n, all));
+    drawn.layers.iter_mut().for_each(strip);
+    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art));
+    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(strip);
     Some(drawn)
 }
 
@@ -1151,8 +1121,9 @@ fn is_plain_container(n: &Node) -> bool {
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
 /// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
 /// only partly over an area. Template layers, also those in symbols and pattern tiles, give no reason, and neither
-/// do symbols and patterns that nothing in the file names ([`without_unused_resources_in`]), the fills that Don't
-/// Fill Open Paths leaves out and the art of placed files.
+/// do symbols and patterns that the art does not draw ([`with_drawn_definitions`]), the fills that Don't Fill Open
+/// Paths leaves out and the art of placed files. Objects at 0% opacity give one only for a file that holds every
+/// hidden object.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
@@ -1192,31 +1163,63 @@ fn empty_non_printing_layers(doc: &mut Document) {
     }
 }
 
+/// `doc` with only the symbols and patterns that its layers draw ([`drawn_definitions`]) in a file that holds
+/// `held`. What objects at 0% opacity use counts only when the file holds every hidden object, and what placed
+/// files use does not count.
+fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return doc;
+    }
+    let mut art = doc.clone();
+    art.edit_nodes_where(|n| matches!(n.kind, NodeKind::PlacedDocument(_)), |n| n.kind = NodeKind::Group { children: vec![], clip: false });
+    if !held.masks {
+        art.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
+    }
+    if !held.tiles {
+        art.patterns.iter_mut().for_each(|p| p.art.clear());
+    }
+    if held.hidden == HiddenArtwork::Included {
+        art.edit_nodes_where(|n| n.opacity <= 0.0, |n| n.opacity = 1.0);
+    } else {
+        // `drawn_definitions` counts what the art of a symbol or a mask uses also when that art is at 0% opacity,
+        // where it draws nothing.
+        art.symbols.iter_mut().filter(|s| s.art.opacity <= 0.0).for_each(|s| s.art = Arc::new(Node::group(NodeId(0), vec![])));
+        art.edit_nodes_where(|n| n.extras().mask.as_ref().is_some_and(|m| m.art.opacity <= 0.0), |n| n.extras_mut().mask = None);
+    }
+    let (mut used, _) = drawn_definitions(&art);
+    // The first of a name is the one drawn.
+    doc.symbols.retain(|s| used.remove(&(false, s.name.clone())));
+    doc.patterns.retain(|p| used.remove(&(true, p.name.clone())));
+    doc
+}
+
 /// [`shaded_faces_warnings`] of all the art of `shown`, template layers included.
 fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
+    use vectorcraft_doc::live::shows_hidden_members;
     use vectorcraft_render::effects::three_d_document;
 
-    let drawn = with_art_of_instances(&shown.with_open_fills_hidden(), renders);
-    let used = without_unused_resources_in(&drawn, held);
-    let shown = used.as_ref().unwrap_or(&drawn);
+    let shown = with_drawn_definitions(with_art_of_instances(&shown.with_open_fills_hidden(), renders), held);
+    let counts = |n: &Node| held.hidden == HiddenArtwork::Included || n.opacity > 0.0;
     let symbols = shown.symbols.iter().map(|s| std::slice::from_ref(&s.art));
     let tiles = shown.patterns.iter().filter(|_| held.tiles).map(|p| p.art.as_slice());
     let mut trees: Vec<_> = symbols.chain(tiles).collect();
     trees.push(&shown.layers);
     let (mut warnings, mut masks) = (vec![], HashSet::new());
     let mut tree = shown.clone();
-    while let Some(roots) = trees.pop() {
-        let mut found = vec![];
-        let mut placed = vec![];
-        let mut left: Vec<&Node> = roots.iter().map(Arc::as_ref).collect();
-        while let Some(n) = left.pop() {
+    while let Some(art) = trees.pop() {
+        let (mut found, mut placed) = (vec![], vec![]);
+        let roots: Vec<&Node> = art.iter().map(|n| &**n).filter(|n| counts(n)).collect();
+        let mut left: Vec<(&Node, bool)> = roots.iter().map(|n| (*n, false)).collect();
+        while let Some((n, in_blend)) = left.pop() {
             if renders(n) {
                 found.push(n);
             }
             if matches!(n.kind, NodeKind::SymbolInstance { .. }) || held.masks && n.extras().mask.is_some() {
                 placed.push(n);
             }
-            left.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+            // The steps of a blend can show a member at 0% opacity.
+            let members = shows_hidden_members(n, in_blend);
+            left.extend(n.children().into_iter().flatten().map(|c| &**c).filter(|c| members || counts(c)).map(|c| (c, members)));
             // Objects can share a mask.
             if held.masks
                 && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
@@ -1225,17 +1228,17 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
                 trees.push(std::slice::from_ref(&mask.art));
             }
         }
-        if !std::ptr::eq(roots, shown.layers.as_slice())
+        if !std::ptr::eq(art, shown.layers.as_slice())
             && found.is_empty()
-            && !placed.into_iter().any(|n| places_rendered_members(shown, n, held.masks))
+            && !placed.into_iter().any(|n| places_rendered_members(&shown, n, held.masks))
         {
             continue;
         }
         // Ids are local to the tree. Start its lookups with an index of its own.
-        tree.layers = roots.to_vec();
+        tree.layers = art.to_vec();
         tree.drop_lookup_cache();
         let within = three_d_document(&tree, found.iter().copied());
-        let members = roots.iter().filter_map(|root| members_rendered_warning_in(&within, root, held.masks));
+        let members = roots.into_iter().filter_map(|root| members_rendered_warning_in(&within, root, held.masks));
         add_each(&mut warnings, found.iter().flat_map(|n| rendered_warnings(&within, n)).chain(members));
     }
     warnings
@@ -3258,15 +3261,6 @@ mod tests {
             assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
             assert_eq!(used.layers, doc.layers, "the artwork stays");
         }
-    }
-
-    /// A string value counts whole and as it is written. The name of a field does not count, and neither does what
-    /// stands between two strings.
-    #[test]
-    fn string_values_are_whole_and_leave_out_the_names_of_fields() {
-        let mut values: Vec<&str> = string_values(r#"{"names":["title:","\u00001"],"title":"a \"b\" \\"}"#).into_iter().collect();
-        values.sort_unstable();
-        assert_eq!(values, [r#""\u00001""#, r#""a \"b\" \\""#, r#""title:""#]);
     }
 
     /// A prepared selection may not be written after all, so preparing it lets no earlier journal
