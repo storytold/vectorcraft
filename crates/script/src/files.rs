@@ -2146,6 +2146,20 @@ fn xmp_utf8_packet(text: &str) -> Result<Vec<u8>, &'static str> {
     }
 }
 
+/// After a replacement by the temporary file `temp` failed with `e`: the script's message when `e` names
+/// the file that has the new content, which can be `temp`. Otherwise `temp` is removed.
+fn not_replaced(e: &std::io::Error, temp: &Path) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if vectorcraft_format::names_kept_content(e) {
+        return Some(format!("{WRITE_FAILED}: {e}"));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = e;
+    // Best effort: the temporary file is all there is to clean up.
+    let _ = std::fs::remove_file(temp);
+    None
+}
+
 /// `xmpWrite(path, packet, safely)`: the `.xmp` file at `path` replaced by `packet` in UTF-8, under
 /// the rules for writing. The packet goes to a temporary file in the same folder that then takes the
 /// file's name, when the run may write there; otherwise to the file itself, unless `safely`, which
@@ -2233,17 +2247,23 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         drop(out);
         // The replacement keeps the sidecar's permission bits, group and (Linux) access ACL, or is
         // readable by its owner alone, as a saved document is (`vectorcraft_format::keep_permissions`).
-        // On Windows the only permission is the read-only attribute, and a read-only temporary file
-        // could not be removed after a failed rename. The web build has no such files. Keeping them
-        // is best effort, as for a saved document: a volume without Unix permissions (SMB, FAT) refuses them, and the
-        // update still goes through.
-        #[cfg(not(target_arch = "wasm32"))]
+        // The web build has no such files. On Unix keeping them is best effort, as for a saved document: a
+        // volume without Unix permissions (SMB, FAT) refuses them, and the update still goes through.
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
         if r.is_ok() {
             let _ = vectorcraft_format::keep_permissions(&target, &temp);
         }
-        let r = r.and_then(|()| std::fs::rename(&temp, &target)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        });
+        // On Windows the sidecar's access control list, attributes and streams. A sidecar that denies
+        // writing stays as it is.
+        #[cfg(windows)]
+        let r = r.and_then(|()| vectorcraft_format::replace_keeping_permissions(&temp, &target));
+        #[cfg(not(windows))]
+        let r = r.and_then(|()| std::fs::rename(&temp, &target));
+        if let Some(message) = r.as_ref().err().and_then(|e| not_replaced(e, &temp)) {
+            // The sidecar itself may be under another name now.
+            Disk::forget_name(&target);
+            return Ok(error(&message));
+        }
         let changed = r.is_ok();
         (r, changed)
     } else {
@@ -2939,6 +2959,20 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The temporary file of a failed replacement stays when the error names the file with the new
+    /// content, and the script's message has that name. After another error it is removed.
+    #[test]
+    fn a_temporary_file_that_an_error_names_is_kept() {
+        let temp = std::env::temp_dir().join(format!("vectorcraft-script-kept-{}.tmp", std::process::id()));
+        std::fs::write(&temp, b"new").unwrap();
+        let named = std::io::Error::other(vectorcraft_format::OverwriteError(format!("the new content is kept in {}", temp.display())));
+        let message = not_replaced(&named, &temp).unwrap();
+        assert_eq!(message, format!("{WRITE_FAILED}: the new content is kept in {}", temp.display()));
+        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
+        assert_eq!(not_replaced(&std::io::Error::other("refused"), &temp), None);
+        assert!(!temp.exists());
+    }
 
     #[test]
     fn callee_code_does_not_fill_the_callers_record() {

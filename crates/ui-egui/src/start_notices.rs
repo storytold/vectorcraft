@@ -53,6 +53,27 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
     }
 }
 
+/// Replaces `old` by `new` in the notices and in the status text, and says whether one of them held it. The notices stay
+/// where they are, also before a later message.
+pub fn reword(app: &mut VectorcraftApp, old: &str, new: &str) -> bool {
+    let mut held = app.ui.status.contains(old);
+    let before = (app.ui.status.clone(), app.ui.status_sets);
+    if held {
+        let parts: Vec<String> = app.status_parts().iter().map(|part| part.replace(old, new)).collect();
+        app.status_with_command_warnings(&parts.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    let after = (app.ui.status.clone(), app.ui.status_sets);
+    let Some(kept) = &mut app.ui.start_notices else { return held };
+    for noted in [Some(&mut kept.taken), kept.settled.as_mut()].into_iter().flatten().filter(|noted| **noted == before) {
+        *noted = after.clone();
+    }
+    for notice in kept.notices.iter_mut().filter(|notice| notice.contains(old)) {
+        *notice = notice.replace(old, new);
+        held = true;
+    }
+    held
+}
+
 /// Whether the status bar still holds the text and has the write count of an earlier moment. A command's error changes
 /// the text alone.
 fn matches_status((text, sets): &(String, u64), ui: &UiState) -> bool {

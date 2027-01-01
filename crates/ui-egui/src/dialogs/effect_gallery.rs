@@ -811,6 +811,7 @@ fn preview_space(w: usize, h: usize, px: f64) -> PixelSpace {
         px,
         center: Point::new(wf / 2.0, hf / 2.0),
         size: craft_geom::Vec2::new(wf, hf),
+        painted: None,
         channels: vectorcraft_effects::pixel::Channels::Rgb,
         line: 1.0,
         extent: 0.5 * wf.hypot(hf),
