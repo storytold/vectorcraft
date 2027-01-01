@@ -448,6 +448,9 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     if surface.as_ref().is_some_and(|surface| surface.maps.values().any(|map| !doc.images.contains_key(&map.key))) {
         return Err(bad(C, "the material is missing a texture"));
     }
+    if let Some(warning) = surface.as_ref().and_then(|surface| effects::rendered::unread_surface_texture(doc, surface)) {
+        return Err(bad(C, warning));
+    }
     let rendered = surface.as_ref().is_some_and(|s| s.base_color.is_some() || !s.maps.is_empty() || s.unlit || s.emissive != [0.0; 3]);
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
@@ -485,8 +488,8 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        // The shaded faces show the material too, so only a texture that can't be read or a solid that can't
-        // be built stops it. The effects of a group around the object do not: it has its material outside them.
+        // The shaded faces show the material too, and a message about a texture is here one about the material of
+        // another fill or stroke. Only a solid that can't be built stops the edit.
         if rendered
             && let Some(warning) = effects::own_rendered_warning(&within, &candidate)
             && !effects::rendered::shows_shaded_faces(&warning)

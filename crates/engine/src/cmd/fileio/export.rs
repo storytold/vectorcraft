@@ -1149,9 +1149,10 @@ fn is_plain_container(n: &Node) -> bool {
 /// Why 3D effects in Rendered mode draw their shaded faces and not their image in the art of `doc` over
 /// `areas` that `held` lets the file hold ([`vectorcraft_render::effects::rendered::rendered_warnings`]), each
 /// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
-/// symbol counts as each instance draws it ([`with_art_of_instances`]). Template layers give no reason, and
-/// neither do symbols and patterns that nothing in the file names ([`without_unused_resources_in`]), the fills
-/// that Don't Fill Open Paths leaves out and the art of placed files.
+/// symbol counts as each instance draws it ([`with_art_of_instances`]), and all of it for an instance that is
+/// only partly over an area. Template layers give no reason, and neither do symbols and patterns that nothing in
+/// the file names ([`without_unused_resources_in`]), the fills that Don't Fill Open Paths leaves out and the art
+/// of placed files.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
@@ -1465,7 +1466,7 @@ fn with_art_of_instances(doc: &Document, wants: impl Fn(&Node) -> bool) -> Docum
 
     let holds = |art: &Node| {
         let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= wants(n));
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || wants(n));
         found
     };
     let users = ArtUsers::of(doc, holds);

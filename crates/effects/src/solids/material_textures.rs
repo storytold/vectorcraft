@@ -11,7 +11,7 @@ const MAP_SIDE: u32 = 1024;
 const MAX_MAP_BYTES: u64 = 256 << 20;
 const MAX_TEXELS: usize = 8 << 20;
 
-const INVALID: &str = "A material texture is missing, invalid or over the texture limits";
+pub(super) const INVALID: &str = "A material texture is missing, invalid or over the texture limits";
 
 #[derive(Clone, Copy)]
 struct Slots {

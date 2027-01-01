@@ -10,7 +10,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, SurfaceMaterial,
+};
 use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
@@ -32,11 +34,10 @@ pub const GROUP_OPAQUE_ONLY: &str = "Revolve on a group renders opaque members i
 /// The message for a later geometry effect that reshapes paths but leaves images unchanged.
 pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; showing the shaded faces instead";
 
-/// Does `warning` ([`rendered_warning`]) say that an image would not show the object as it is, so that its
-/// shaded faces are drawn? The other warnings are about a texture that can't be read or a solid that
-/// can't be built.
+/// Does `warning` ([`rendered_warning`]) say that the effect draws shaded faces in place of its image,
+/// including when a texture can't be read? The other warnings are about a solid that can't be built.
 pub fn shows_shaded_faces(warning: &str) -> bool {
-    [TOO_LARGE, OPAQUE_ONLY, GROUP_OPAQUE_ONLY, PATHS_ONLY].contains(&warning)
+    [TOO_LARGE, OPAQUE_ONLY, GROUP_OPAQUE_ONLY, PATHS_ONLY, material_textures::INVALID].contains(&warning)
 }
 
 /// Do any visible effects reshape paths without also reshaping images in `reshape_leaves`?
@@ -251,6 +252,11 @@ fn recolored_source(doc: Option<&Document>, n: &Node, revolves: bool) -> Option<
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.
 pub fn own_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
     unread_texture(doc, n).or_else(|| check_warning(doc, n))
+}
+
+/// The message for a texture of the library surface `surface` that can't be read from the images of `doc`.
+pub fn unread_surface_texture(doc: &Document, surface: &SurfaceMaterial) -> Option<String> {
+    material_textures::unread(Some(doc), surface)
 }
 
 /// The first unread texture of the Rendered effects that draw `n`.

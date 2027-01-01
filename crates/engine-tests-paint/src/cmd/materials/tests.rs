@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_doc::MaterialAlpha;
 use vectorcraft_doc::MaterialMapRole as Role;
-use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_doc::{Appearance, Document, MaterialMap, NodeId, SurfaceMaterial};
 
 use crate::Session;
 
@@ -110,7 +110,7 @@ fn an_object_with_a_mapped_graphic_has_the_color_of_its_material() {
     assert_eq!(colors[0], colors[1]);
 }
 
-/// A texture that can't be read stops its material, also on an object that has its shaded faces for another reason.
+/// A texture that can't be read stops its material, even when the effect draws shaded faces or is hidden.
 /// The object stays as it is.
 #[test]
 fn a_material_with_a_texture_that_is_no_image_is_refused() {
@@ -128,6 +128,7 @@ fn a_material_with_a_texture_that_is_no_image_is_refused() {
         ("an image", Some(("effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"shade":false}})))),
         ("a mapped graphic", Some(("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [id]})))),
         ("a later effect too", Some(("effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}})))),
+        ("a hidden 3D effect", Some(("effect.setParams", json!({"ids": [id], "index": 0, "item": null, "visible": false})))),
     ] {
         if let Some((step, params)) = step {
             command(&mut s, step, params);
@@ -145,6 +146,43 @@ fn a_material_with_a_texture_that_is_no_image_is_refused() {
             assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{state}, {kind}");
         }
     }
+}
+
+/// The fill's 3D effect takes a material although a texture of the stroke's own 3D effect can't be read. The reply
+/// tells of that texture, and the stroke stays as it is.
+#[test]
+fn applying_a_material_warns_about_an_unread_texture_on_the_stroke() {
+    use vectorcraft_render::effects;
+
+    let mut s = set_up();
+    let name = import(&mut s);
+    let id = NodeId(command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap());
+    let broken =
+        SurfaceMaterial { maps: [(Role::BaseColor, MaterialMap { key: "Missing".into(), linear: false })].into(), ..SurfaceMaterial::default() };
+    let fill = effects::new_effect(effects::ROTATE, &json!({"render":{"mode":"rendered"},"shade":false})).unwrap();
+    let mut stroke = fill.clone();
+    stroke.params[effects::MATERIAL] = json!(broken);
+    s.edit("Set Up", |doc, _| {
+        let node = doc.node_mut(id).unwrap();
+        node.appearance = Appearance::default_art().into();
+        node.appearance.items[0].effects_mut().push(fill);
+        node.appearance.items[1].effects_mut().push(stroke.clone());
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap();
+    let warning = effects::rendered::unread_surface_texture(&before.doc, &broken).unwrap();
+    let key = before.doc.material(&name).unwrap().surface.maps[&Role::BaseColor].key.clone();
+    let undo = before.history.undo.len();
+
+    let reply = command(&mut s, "material.apply", json!({"name": name, "ids": [id.0]}));
+    assert_eq!(reply["ids"], json!([id.0]));
+    assert_eq!(reply["warning"], json!(warning));
+    let after = s.doc().unwrap();
+    assert_eq!(after.history.undo.len(), undo + 1);
+    let appearance = &after.doc.node(id).unwrap().appearance;
+    assert_eq!(appearance.items[0].effects()[0].params[effects::MATERIAL]["maps"]["baseColor"]["key"], json!(key));
+    assert_eq!(appearance.items[1].effects().as_slice(), &[stroke]);
 }
 
 #[test]

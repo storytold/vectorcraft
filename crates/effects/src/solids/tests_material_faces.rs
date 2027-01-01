@@ -184,7 +184,7 @@ fn a_texture_that_cannot_be_read_is_told_in_place_of_the_reason_for_the_faces() 
         assert_eq!(warning("Red", &bare), None, "{what}: an image");
         assert_eq!(warning("Red", &mapped).as_deref(), Some(rendered::OPAQUE_ONLY), "{what}: faces with the texture");
         let told = warning("Missing", &bare).unwrap();
-        assert!(!rendered::shows_shaded_faces(&told), "{what}: {told}");
+        assert_eq!(told, material_textures::INVALID, "{what}");
         assert_eq!(warning("Missing", &mapped).as_ref(), Some(&told), "{what}: faces without the image");
         for role in ["baseColor", "roughness", "normal"] {
             for graphics in [&bare, &mapped] {
@@ -220,7 +220,7 @@ fn a_texture_that_cannot_be_read_is_told_for_the_faces_that_a_group_reshapes() {
     };
     assert_eq!(told("Red"), rendered::PATHS_ONLY);
     let missing = told("Missing");
-    assert!(!rendered::shows_shaded_faces(&missing), "{missing}");
+    assert_eq!(missing, material_textures::INVALID);
     assert_eq!(told("Cut"), missing);
 }
 
