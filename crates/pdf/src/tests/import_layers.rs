@@ -1535,6 +1535,77 @@ fn thousands_of_layers_hidden_ones_included_all_come_in() {
     assert!(d.layers.iter().enumerate().all(|(i, l)| l.visible == (i % 2 == 1) && l.children().is_some_and(|c| c.len() == 1)));
 }
 
+/// Import `bytes` with the limit on groups that get a layer of their own lowered to `n`.
+fn import_with_max_groups(bytes: &[u8], n: usize) -> ImportReport {
+    let old = crate::import_scan::TEST_MAX_GROUPS.replace(n);
+    // (On this thread: the limit is this thread's.)
+    let r = crate::import::read(bytes, &ImportOptions::default());
+    crate::import_scan::TEST_MAX_GROUPS.set(old);
+    r.unwrap()
+}
+
+/// Whether the art of `d` in `color` shows, and whether it prints.
+fn shows_and_prints(d: &Document, color: Color) -> (bool, bool) {
+    let mut shown = vec![];
+    colors_where(&d.layers, |n| n.visible, true, &mut shown);
+    let of = |art: &[(Color, bool)]| art.iter().find(|(c, _)| *c == color).unwrap().1;
+    (of(&shown), of(&colors_by_print(d)))
+}
+
+/// Art shows and prints as its group does when a membership dictionary before it takes the last layers that
+/// groups get of their own.
+#[test]
+fn art_of_groups_past_the_limit_shows_and_prints_as_its_group_does() {
+    let state_off = |category: &str| ocg("Late", &format!("/Usage << /{category} << /{category}State /OFF >> >>"));
+    let (plain, unprinted, unseen) = (ocg("Late", ""), state_off("Print"), state_off("View"));
+    let object = |n: usize| format!("{} 0 R", first_extra(1) + n);
+    let catalog = format!("/OCProperties << /OCGs [{}] /D << >> >> ", object(0));
+    let members = |ids: &[usize]| format!("<< /Type /OCMD /OCGs [{}] >>", ids.iter().map(|&n| object(n)).collect::<Vec<_>>().join(" "));
+    let form = stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /OC {}", object(4)), "0 0 1 rg 40 40 20 20 re f");
+    let [red, green, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+    let tagged = |name: &str| format!("/OC /{name} BDC 0 0 1 rg 40 40 20 20 re f EMC");
+    for (case, draw, late, expected) in [
+        ("a group that doesn't print", tagged("Late"), [&unprinted, &plain], (true, false)),
+        ("a hidden group", tagged("Late"), [&unseen, &plain], (false, false)),
+        ("a group that shows and prints", tagged("Late"), [&plain, &plain], (true, true)),
+        ("two groups that don't print", tagged("Both"), [&unprinted, &unprinted], (true, false)),
+        ("two groups of which one prints", tagged("Both"), [&unprinted, &plain], (true, true)),
+        ("a form of a group that doesn't print", "/Form Do".into(), [&unprinted, &plain], (true, false)),
+    ] {
+        let page = PdfPage {
+            resources: format!("/Properties << /All {} /Late {} /Both {} >> /XObject << /Form {} >>", object(3), object(4), object(6), object(7)),
+            ..PdfPage::new(100.0, 100.0, &format!("/OC /All BDC 1 0 0 rg 10 10 20 20 re f EMC {draw} 0 1 0 rg 70 70 20 20 re f"))
+        };
+        let objs = [&ocg("A", ""), &ocg("B", ""), &ocg("C", ""), &members(&[0, 1, 2]), late[0], late[1], &members(&[4, 5]), &form];
+        let bytes = pdf_with_catalog(&[page], &objs.map(String::as_str), &catalog, None);
+        let d = import_with_max_groups(&bytes, 3).document;
+        assert_eq!([red, green, blue].map(|c| shows_and_prints(&d, c)), [(true, true), (true, true), expected], "{case}");
+        let withheld = d.layers.iter().filter(|l| !l.visible || !printable(l)).count();
+        assert_eq!(withheld, usize::from(expected != (true, true)), "{case}: groups past the limit share a layer");
+    }
+}
+
+/// Hidden art in a hidden group past the limit opens on a hidden layer, so the hidden layers of the file can
+/// be read with their art.
+#[test]
+fn hidden_art_of_a_hidden_group_past_the_limit_opens_on_a_hidden_layer() {
+    let object = |n: usize| format!("{} 0 R", first_extra(1) + n);
+    let catalog = format!("/OCProperties << /OCGs [{0}] /D << /OFF [{0}] >> >> ", object(0));
+    let form = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Properties << /Late {} >> >>", object(1)),
+        "/OC /Late BDC 0 0 1 rg 40 40 20 20 re f EMC",
+    );
+    let page = PdfPage {
+        resources: format!("/Properties << /Off {} >> /XObject << /Form {} >>", object(0), object(2)),
+        ..PdfPage::new(100.0, 100.0, "1 0 0 rg 10 10 20 20 re f /OC /Off BDC /Form Do EMC")
+    };
+    let objs = [&ocg("Off", ""), &ocg("Late", "/Usage << /View << /ViewState /OFF >> >>"), &form];
+    let report = import_with_max_groups(&pdf_with_catalog(&[page], &objs.map(String::as_str), &catalog, None), 1);
+    let [red, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+    assert_eq!([red, blue].map(|c| shows_and_prints(&report.document, c)), [(true, true), (false, false)]);
+    assert!(!report.warnings.iter().any(|w| w.contains("hidden layers")), "{:?}", report.warnings);
+}
+
 /// Import `bytes` with the scan's operator limit for a small page lowered to `n`.
 fn import_with_max_ops(bytes: &[u8], n: usize) -> Result<ImportReport, PdfError> {
     let old = crate::import_scan::TEST_MAX_OPS.replace(n);
