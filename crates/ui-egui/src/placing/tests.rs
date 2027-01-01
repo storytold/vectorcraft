@@ -632,27 +632,28 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_file_was_read() {
     type Update = fn(&mut VectorcraftApp, &[u64]);
     let ways: [Update; 2] =
         [|app, _| crate::menus::invoke(app, "links.update", json!({})), |app, ids| crate::panels::links::update(app, ids.to_vec())];
+    // Each file that changes gets another length, as a link tells a change by it when both have the same time.
     for (n, update) in ways.into_iter().enumerate() {
         let (mut app, first, _) = updating_app("update-relinked", true);
         let path = saved("update-relinked", "second.png", &picture(Png, 8, 8));
         let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
-        saved("update-relinked", "second.png", &picture(Png, 9, 9));
+        saved("update-relinked", "second.png", &picture(Png, 40, 40));
         update(&mut app, &[first, second]);
         assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Updating 2 files…"), "way {n}");
         let other = saved("update-relinked", "other.png", &picture(Png, 5, 5));
         app.run("links.relink", json!({"ids": [first], "path": other})).unwrap();
-        saved("update-relinked", "other.png", &picture(Png, 6, 6));
+        saved("update-relinked", "other.png", &picture(Png, 50, 50));
         settled(&mut app);
-        assert_eq!([first, second].map(|id| pixel_width(&app, id)), [5, 9], "way {n}: {}", app.ui.status);
+        assert_eq!([first, second].map(|id| pixel_width(&app, id)), [5, 40], "way {n}: {}", app.ui.status);
         assert!(!app.ui.status.starts_with("Updating"), "way {n}: {}", app.ui.status);
 
         let (mut app, only, _) = updating_app("update-relinked", true);
         update(&mut app, &[only]);
         app.run("links.relink", json!({"ids": [only], "path": other})).unwrap();
-        saved("update-relinked", "other.png", &picture(Png, 7, 7));
+        saved("update-relinked", "other.png", &picture(Png, 90, 90));
         let relinked = state(&app);
         settled(&mut app);
-        assert!(state(&app) == relinked && pixel_width(&app, only) == 6, "way {n}: {}", app.ui.status);
+        assert!(state(&app) == relinked && pixel_width(&app, only) == 50, "way {n}: {}", app.ui.status);
         assert!(!app.ui.status.starts_with("Updating"), "way {n}: {}", app.ui.status);
     }
 }

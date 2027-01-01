@@ -2069,16 +2069,17 @@ mod tests {
         let magenta = Some([0.0, 0.2, 0.0, 0.0]);
         let mixed = |tint: f32| linked("Pale", Color::cmyk(0.5 * tint, 0.2, 0.1 * tint, 0.0), tint, magenta);
         let light = || linked("Light", rgb, 1.0, None);
+        let beside = |name: &str| linked(name, Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta);
         let under_cyan = linked("Pale", Color::cmyk(1.0, 0.0, 0.1, 0.0), 1.0, Some([1.0, 0.0, 0.0, 0.0]));
         let cases = [
             ("the ink alone, and a tint with magenta", [linked("Pale", ink, 1.0, None), mixed(0.25)]),
             ("the ink with magenta", [mixed(1.0), mixed(0.25)]),
             ("tints with magenta", [mixed(0.5), mixed(0.25)]),
             ("the ink under solid cyan, and a tint that shows its cyan", [under_cyan, mixed(0.5)]),
-            ("an ink of an RGB color", [light(), linked("Light", Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta)]),
+            ("an ink of an RGB color", [light(), beside("Light")]),
             ("none of one ink, and another ink", [mixed(0.0), light()]),
-            ("tints of an RGB color", [0.25, 0.5].map(|tint| linked("Light", rgb.tinted(tint), tint, None))),
-            ("tints of a Lab color", [0.5, 0.25].map(|tint| linked("Deep", lab.tinted(tint), tint, None))),
+            ("a tint of an RGB color", [linked("Light", rgb.tinted(0.25), 0.25, None), beside("Light")]),
+            ("a tint of a Lab color", [linked("Deep", lab.tinted(0.5), 0.5, None), beside("Deep")]),
         ];
         for (what, mut stops) in cases {
             stops[1].offset = 1.0;
