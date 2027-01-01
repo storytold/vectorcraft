@@ -177,15 +177,21 @@ fn clip_brush_parts(clip: &Node) -> [Option<Node>; 2] {
     [paint.background, paint.stroke]
 }
 
-/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
-/// effects around its whole art ([`effects::outer_effects`]).
-pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// `n`, shown even where it is hidden, without the raster effects around its whole art
+/// ([`effects::outer_effects`]).
+pub(super) fn before_raster(n: &Node) -> Node {
     let at = n.appearance.effects.len() - effects::outer_effects(n).len();
     let mut bare = n.clone();
     bare.visible = true;
     let outer = bare.appearance.effects.split_off(at);
     bare.appearance.effects.extend(outer.into_iter().filter(|e| !effects::is_raster(&e.id)));
-    brush_art_bounds(symbols, &bare)
+    bare
+}
+
+/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
+/// effects around its whole art ([`before_raster`]).
+pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    brush_art_bounds(symbols, &before_raster(n))
 }
 
 /// The bounds of the brush art that the painted brushed strokes of path or compound path `n` draw

@@ -15,6 +15,7 @@ fn space(w: usize, h: usize, px: f64, line: f64) -> PixelSpace {
         px,
         center: Point::new(wd / 2.0, hd / 2.0),
         size: craft_geom::Vec2::new(wd, hd),
+        painted: None,
         channels: Channels::Rgb,
         line,
         extent: 0.5 * wd.hypot(hd),

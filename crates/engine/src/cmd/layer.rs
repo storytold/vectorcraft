@@ -2153,6 +2153,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delete_empty_artboards_keeps_a_board_reached_only_by_the_live_effects_in_brush_art() {
+        for (offset, reached) in [(60.0, true), (1.0, false)] {
+            for owner in ["path", "group", "symbol"] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                s.execute("artboard.new", &json!({"x": 300, "y": 90, "width": 10, "height": 10})).unwrap();
+                s.edit("Artwork with an offset brush", |d, _| {
+                    let mut art = Node::path(
+                        NodeId(12),
+                        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                        Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0),
+                    );
+                    art.appearance.effects =
+                        vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": offset}), visible: true }];
+                    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+                    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Offset".into(), kind }]);
+                    let mut stroke = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+                    stroke.brush = Some("Offset".into());
+                    let path = craft_geom::shapes::line((250.0, 80.0).into(), (250.0, 110.0).into());
+                    let line = Node::path(d.alloc_id(), path, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() });
+                    let n = match owner {
+                        "path" => line,
+                        "group" => Node::group(d.alloc_id(), vec![Arc::new(line)]),
+                        _ => {
+                            d.symbols.push(Symbol { name: "Brushed line".into(), dynamic: false, art: Arc::new(line) });
+                            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed line".into(), xf: Affine::IDENTITY })
+                        }
+                    };
+                    let parent = d.layers[0].id;
+                    d.insert(Some(parent), 0, n)?;
+                    Ok(())
+                })
+                .unwrap();
+                let kept = !empty_artboards(&s.doc().unwrap().doc).contains(&1);
+                assert_eq!(kept, reached, "{owner}, {offset} pt");
+            }
+        }
+    }
+
     /// On documents made from a fixed seed (one to five artboards placed anywhere, overlapping
     /// some of the time, some locked; rectangles, long curved paths and symbol instances, some
     /// with wide strokes reaching past their shape, some grouped or clipped), the menu's check
