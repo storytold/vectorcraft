@@ -1069,6 +1069,7 @@ The rule does not report a list inside a `format!`, which is a part of one sente
 | `d.reid(node)` in the commands of the engine and in `crates/addons`, `crates/effects`, `crates/flatten` and `crates/graph` | `d.reid_with_connectors(node)`, `d.reid_connector_parts(parts)` for objects copied together or `d.reid_drawn(art)` for drawn art, which attach the connectors in the copy to the objects copied with them. Copies of one path, image or type object are in `keeps` |
 | `LinkBase::default()`, and the encoders of `fileio` without a base: `encode`, `encode_all`, `encode_with_notes`, `encode_with_warnings` and `pdf::encode` | `encode_all_with_base` and the others that take a base, with `LinkBase::of(st)`, or with `LinkBase::file(path)` for a file that is not open. Without a base, a linked file is not looked for beside the document, and the output gets its preview |
 | `craft_pathops::area` in shipped code; tests may use it | `craft_pathops::try_area`, which gives an error for a path it cannot measure, where `area` gives 0. Decide what the error means at the call: a check that must not lose art takes the path to have an area |
+| `craft_pathops::trap_band` in shipped code; tests may use it | `craft_pathops::try_trap_band`, which gives an error for shapes it cannot combine, where `trap_band` gives an empty strip. Decide what the error means at the call: a trap that cannot be made is not an edge that needs none |
 | `n.extras().clip_intersect` and `n.clips_by_overlap()` of a clipping path | `n.holds_clip_overlap()`, which also finds an overlap in a group inside the clipping path, or `n.clip_area(…)` for the area it clips to |
 | A read of `doc.page_knockout` | `doc.in_knockout_page(id)`, or `doc.layers_in_knockout_page()` to ask about each top-level layer. Both leave out the art of an opacity mask or a pattern that is being edited, since it is drawn apart from the page. A setting of the page itself, and a document that has no such layer, are in `keeps` |
 | `vectorcraft_render::encode::held_placed_keys` in the engine | `placed_links(part)`, which also gives the links of equal files placed from other folders. Their keys have a copy number |
@@ -1614,6 +1615,44 @@ Verified cached files need no network access. The corpus remains gitignored and 
 The original site's plain HTTP archive is no longer fetched or extracted. To refresh the suite,
 review the mirror commit, original-file list, redistribution license, sizes and hashes together;
 do not replace expected hashes automatically in response to a download mismatch.
+
+## JavaScript conformance tests
+
+`cargo xtask test262` downloads [test262](https://github.com/tc39/test262), the ECMAScript conformance
+suite, at a pinned commit, checks the archive's SHA-256 and unpacks it into `corpus/test262/`. It then runs
+the tests in `crates/js/tests/test262.rs`, which parse the suite's files and run them in the script
+interpreter. It also downloads `json2.js` and runs the test in `crates/js/tests/json2.rs`.
+`js-conformance.yml` runs the command when the interpreter, the command or the dependencies change. In a
+checkout in which the command has not run, the files are not there, and these tests print `SKIPPED` and pass.
+After it has run, `cargo test -p vectorcraft-js` runs the suite too. It writes the reports described below to
+the suite's folder in `corpus/test262/` and does not check their numbers.
+
+Each group of the `test262.rs` tests writes a report, with a line for each run that fails, to a new folder in
+`target/test262/`. The table in `xtask/test262-failures.txt` has the number of runs of each report, and the
+number of runs that fail in each folder of the suite. The command fails when its run gives other numbers:
+
+- More runs fail in a folder. Your change broke a test, or it runs a test that was skipped. The error names
+  up to 10 such folders of each report and gives the number of the others. For each folder that it names, it
+  lists up to 20 failing runs more than the table has, so at least one of them is new.
+- A report has fewer runs. Your change skips tests that ran, for example because the interpreter no longer
+  reads their source.
+- Fewer runs fail, or a report has more runs. `cargo xtask test262 --update` writes the numbers of its run to
+  the table. Commit the table with your change.
+
+`--update` writes all the numbers of its run, including those that are worse. Fix what your change broke before
+you run it. When a test in `test262.rs` fails, for example because the interpreter panicked, `--update` does not
+write the table, and the error says so.
+
+The numbers in the table are those of a run on Linux, which is where the workflow runs. `Math.sin`, `Math.exp`
+and similar functions of the interpreter use the math library of the platform, so a run on Windows or macOS can
+give other numbers. When the workflow's numbers differ from yours, the table has to have those of the workflow.
+
+To see which of the runs are new, run the command on `main` as well and compare the reports of the two runs. The
+command prints the path of each report. The reports are in `target/test262/` of the checkout where the command
+runs or, for a commit without `xtask/test262-failures.txt`, in the folder of the suite in `corpus/test262/`.
+
+The table does not name the tests that fail. When a change fixes one run of a folder and breaks another run of
+the same folder, the numbers stay the same and the command passes.
 
 ## Highlighted-text Eyedropper (2026-10-21)
 

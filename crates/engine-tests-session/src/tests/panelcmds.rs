@@ -488,6 +488,34 @@ fn paste_centers_copied_artboards_on_artboards_at() {
     assert_eq!(d.artboards[3].rect.x0 - d.artboards[2].rect.x0, 1000.0, "as they lay");
 }
 
+/// A paste of copied artboards takes neither `center` nor `dx` and `dy`. The artboards and their art go right of the last
+/// artboard, or are centered on `artboardsAt`.
+#[test]
+fn a_paste_of_copied_artboards_ignores_the_center_and_the_offset() {
+    let mut s = session();
+    let art = rect(&mut s);
+    let board = |s: &Session, i: usize| s.doc().unwrap().doc.artboards[i].rect;
+    s.execute("artboard.copy", &json!({"index": 0, "art": true})).unwrap();
+    let (src, from) = (board(&s, 0), node(&s, art).geometric_bounds().unwrap());
+    let beside = craft_geom::Vec2::new(src.width() + 20.0, 0.0);
+    let on_point = craft_geom::Point::new(5000.0, 7000.0) - src.center();
+    for (params, moved) in [
+        (json!({}), beside),
+        (json!({"center": [700, 900]}), beside),
+        (json!({"dx": 300, "dy": 200}), beside),
+        (json!({"center": [700, 900], "artboardsAt": [5000, 7000]}), on_point),
+    ] {
+        let reply = s.execute("edit.paste", &params).unwrap();
+        assert_eq!((&reply["artboards"], &reply["warnings"]), (&json!([1]), &json!([])), "{params}");
+        assert_eq!(board(&s, 1), src + moved, "{params}");
+        let copies = ids(&reply["ids"]);
+        assert_eq!(copies.len(), 1, "{params}");
+        let off = node(&s, NodeId(copies[0])).geometric_bounds().unwrap().origin() - (from + moved).origin();
+        assert!(off.hypot() < 1e-6, "{params}: {off:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// The artboards' left edges and names.
 fn boards(s: &Session) -> Vec<(f64, String)> {
     s.doc().unwrap().doc.artboards.iter().map(|a| (a.rect.x0, a.name.clone())).collect()
