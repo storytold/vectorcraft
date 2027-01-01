@@ -828,6 +828,61 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
     );
 }
 
+/// The open Size list shows the whole keyword of each PPD size with a shared name in a window of 800 points, the smallest
+/// main window, also when the dialog opens at 1400 points and the window then narrows. One of the names has only wide
+/// letters.
+#[test]
+fn the_size_list_shows_each_full_ppd_keyword_at_the_minimum_window_width() {
+    let dir = vectorcraft_testkit::TempDir::new("vc-print-ppd-long-keywords");
+    let path = dir.join("card.ppd");
+    let keywords = ["HeavyCardFullBleedPrintA", "HeavyCardFullBleedPrintB", "WideA", "WideB"];
+    let [first, second, third, fourth] = keywords;
+    let (name, wide_name) = ("Heavy card stock for full bleed printing", "M".repeat(60));
+    let ppd = format!(
+        "*PPD-Adobe: \"4.3\"\n*DefaultPageSize: {first}\n\
+         *PageSize {first}/{name}: \"/PageSize[153 243]\"\n\
+         *PageSize {second}/{name}: \"/PageSize[243 153]\"\n\
+         *PageSize {third}/{wide_name}: \"/PageSize[200 300]\"\n\
+         *PageSize {fourth}/{wide_name}: \"/PageSize[300 200]\"\n"
+    );
+    std::fs::write(&path, ppd).unwrap();
+
+    // The window is tall enough to show the Size row without scrolling.
+    let size = egui::vec2(800.0, 1300.0);
+    for width in [800.0, 1400.0] {
+        let (mut app, _) = app();
+        let initial_size = egui::vec2(width, size.y);
+        window_texts_in(&mut app, initial_size);
+        app.run("file.print", json!({})).unwrap();
+        set(&mut app, "ppd.path", json!(path.to_string_lossy()));
+        window_texts_in(&mut app, initial_size);
+        window_texts_in(&mut app, size);
+        press_control(&mut app, json!({"name": "Size", "role": "ComboBox"}));
+        // These frames let the open list fade in.
+        window_texts_in(&mut app, size);
+        let ctx = ctx(&app);
+        let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+        let shapes = crate::tests_labels::painted_shapes(&out.shapes);
+        for keyword in keywords {
+            let suffix = format!(" ({keyword})");
+            let runs: Vec<_> = shapes
+                .iter()
+                .filter_map(|(shape, transform, clip)| match shape {
+                    egui::Shape::Text(text) if text.galley.text().ends_with(&suffix) => {
+                        Some((text.galley.elided, *transform * text.visual_bounding_rect(), *clip))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!runs.is_empty(), "Size paints a row for {keyword} after opening at {width} points");
+            assert!(
+                runs.iter().any(|(elided, bounds, clip)| !elided && clip.expand(1.0).contains_rect(*bounds)),
+                "Size paints the full row for {keyword} after opening at {width} points: {runs:?}"
+            );
+        }
+    }
+}
+
 /// A paper size as craft-print lists it for a Windows driver, in micrometers.
 fn driver_size(name: &str, width: u32, height: u32) -> craft::print::WindowsPaperSize {
     let mut size = craft::print::WindowsPaperSize::default();
@@ -2718,6 +2773,58 @@ fn printer_option_names(app: &mut VectorcraftApp) -> Vec<String> {
     nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
 }
 
+/// Two driver options of one name show their keys at each width of the window. The name is whole in a window of 1400
+/// points, and it is shortened when the window narrows to 800 points while the dialog is open.
+#[test]
+fn the_printer_options_follow_the_window_width() {
+    const NAME: &str = "Heavy card stock for full bleed printing on coated paper";
+    const KEYS: [&str; 2] = ["StockA", "StockB"];
+
+    /// A print service with one printer, whose driver offers the two options.
+    struct SharedNames;
+
+    impl PrintService for SharedNames {
+        fn printers(&mut self) -> Vec<Printer> {
+            vec![Printer::new("Office")]
+        }
+
+        fn print(&mut self, _job: &PrintJob) -> Result<String, String> {
+            Err("This printer supplies driver options only.".into())
+        }
+
+        fn printer_options(&mut self, printer: &str) -> Vec<crate::print::PrinterOption> {
+            if printer != "Office" {
+                return Vec::new();
+            }
+            KEYS.into_iter()
+                .map(|key| crate::print::PrinterOption {
+                    key: key.into(),
+                    label: NAME.into(),
+                    group: "General".into(),
+                    choices: vec![("Plain".into(), "Plain Paper".into())],
+                    default: "Plain".into(),
+                })
+                .collect()
+        }
+    }
+
+    let (mut app, _) = driver_app();
+    app.services.print = Some(Box::new(SharedNames));
+    window_texts_in(&mut app, egui::vec2(1400.0, 1300.0));
+    app.run("file.print", json!({})).unwrap();
+    set(&mut app, "printer", json!("Office"));
+    let wide = printer_option_names(&mut app);
+    window_texts_in(&mut app, egui::vec2(800.0, 1300.0));
+    let narrow = printer_option_names(&mut app);
+    for key in KEYS {
+        let whole = format!("{NAME} ({key})");
+        let cut = format!("… ({key})");
+        assert!(wide.contains(&whole), "{whole} at 1400 points: {wide:?}");
+        assert!(narrow.iter().any(|name| name.ends_with(&cut)), "a shortened name with {key} at 800 points: {narrow:?}");
+        assert!(!narrow.contains(&whole), "{whole} at 800 points: {narrow:?}");
+    }
+}
+
 #[test]
 fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with_the_choice() {
     let (mut app, jobs) = driver_app();
@@ -2753,6 +2860,36 @@ fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2");
+}
+
+/// The title of the Printer Options section and the choice that leaves an option to the printer follow the interface
+/// language while the dialog is open. The section stays shown when the language and then the width of the window change.
+#[test]
+fn the_printer_options_follow_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    // The interface language is process-wide.
+    if !crate::testing::in_own_process("dialogs::tests_print::the_printer_options_follow_the_interface_language") {
+        return;
+    }
+    let language = crate::i18n::Lang::from_code("ru").expect("ru registered");
+    let [section, russian] = ["Printer Options", "Printer Default"].map(|text| {
+        let translated = crate::i18n::tr(language, text);
+        assert_ne!(translated, text, "ru translates {text}");
+        translated
+    });
+    let (mut app, _jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|n| n == "Paper Source"), "Office's tray in {names:?}");
+    app.run("prefs.set", json!({"key": "interfaceLanguage", "value": "ru"})).unwrap();
+    pump(&mut app);
+    window_texts_in(&mut app, egui::vec2(900.0, 1300.0));
+    assert_eq!(fields(&app)["section"], section, "the shown section");
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, russian);
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "", "{}", fields(&app));
 }
 
 #[test]

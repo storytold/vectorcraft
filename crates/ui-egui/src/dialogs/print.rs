@@ -156,8 +156,9 @@ struct Open {
     driver: DriverControls,
     /// The printer Setup… ran for with its answer (`print.printerSetup`), until the rows show it.
     setup_sheet: Option<(String, Value)>,
-    /// The printer whose driver options the Printer Options section lists (`None`: none yet).
-    listed: Option<String>,
+    /// The printer, the interface language and the columns of a row ([`row_columns`]) for which the Printer Options section
+    /// lists the driver options (`None`: none yet).
+    listed: Option<(String, crate::i18n::Lang, usize)>,
     options_pending: Option<String>,
     /// The driver options read so far, by printer: reading them runs the system's tools.
     offered: std::collections::HashMap<String, Vec<PrinterOption>>,
@@ -168,6 +169,10 @@ struct Open {
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
     media: Vec<String>,
+    /// The columns of a row in an open list ([`row_columns`]), as the dialog was last given its lists.
+    row: usize,
+    /// The interface language of the section titles, as the dialog was last given its sections.
+    language: crate::i18n::Lang,
     /// The unit the lengths show in, as the Units row beside Size last chose it ([`paper_unit`] when it opens).
     unit: Unit,
     /// The unit the Summary's lengths were last written in (`None`: not written yet). It falls behind `unit` while
@@ -353,28 +358,35 @@ struct Lists {
     flatteners: Vec<String>,
     /// The Size choices: the printer's paper sizes, or the dialog's own papers when it offers none.
     media: Vec<(String, String)>,
+    /// The columns of a row in an open list ([`row_columns`]).
+    row: usize,
     /// `print.ppd` of the PPD the settings name, or why it can't be read; none without a PPD.
     ppd: Option<Result<Value, String>>,
 }
 
 impl Lists {
-    fn of(app: &VectorcraftApp, papers: &[Paper], media: &str, ppd: Option<&Result<Value, String>>) -> Self {
+    fn of(app: &VectorcraftApp, papers: &[Paper], media: &str, ppd: Option<&Result<Value, String>>, row: usize) -> Self {
         Self {
             profiles: vectorcraft_color::cms::profiles().iter().map(|p| p.name.clone()).collect(),
             flatteners: app.session.flattener_presets().iter().map(|p| p.name.clone()).collect(),
-            media: media_choices(papers, media),
+            media: media_choices(papers, media, row),
+            row,
             ppd: ppd.cloned(),
         }
     }
 
-    /// The PPD's page sizes as (keyword, label); empty without a PPD that could be read.
+    /// The PPD's page sizes as (keyword, label); empty without a PPD that could be read. Sizes that share a label also
+    /// show their keyword.
     fn ppd_sizes(&self) -> Vec<(String, String)> {
         let sizes = match &self.ppd {
             Some(Ok(info)) => info["pageSizes"].as_array().cloned().unwrap_or_default(),
             _ => Vec::new(),
         };
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        sizes.iter().map(|s| (text(&s["name"]), text(&s["label"]))).filter(|(name, _)| !name.is_empty()).collect()
+        let mut sizes: Vec<(String, String)> =
+            sizes.iter().map(|s| (text(&s["name"]), text(&s["label"]))).filter(|(name, _)| !name.is_empty()).collect();
+        tell_apart(&mut sizes, self.row, |name| Some(name.to_string()));
+        sizes
     }
 
     /// Whether the PPD's printer reads PostScript below Level 3, so a PostScript file prints at Level 2.
@@ -416,9 +428,9 @@ fn own_media() -> Vec<(String, String)> {
 /// The Size choices for a printer whose driver offers `papers`, with `current` (the row's choice) kept when it is one of
 /// the dialog's own papers. A paper the dialog has itself, by size, keeps the dialog's id (so `letter` stays `letter`)
 /// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers of the driver's: the
-/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom. A driver's paper with the
-/// name of another choice also shows its keyword.
-fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
+/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom. A driver's paper or a
+/// saved size with the name of another choice also shows its keyword.
+fn media_choices(papers: &[Paper], current: &str, row: usize) -> Vec<(String, String)> {
     let custom = Media::Custom.id();
     // The keyword of each choice that is a paper of the driver's or a saved one, also under one of the dialog's own ids.
     let mut keywords: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
@@ -427,7 +439,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         let at = out.iter().position(|(i, _)| i == custom).unwrap_or(out.len());
         for (i, p) in papers.iter().enumerate() {
             let id = format!("{PRINTER_PAPER}{}", p.key);
-            keywords.insert(id.clone(), &p.key);
+            keywords.insert(id.clone(), p.saved_keyword().unwrap_or(&p.key));
             out.insert(at + i, (id, p.label.clone()));
         }
         out
@@ -436,7 +448,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         for p in papers {
             let id = own_media_choice(p, papers).map_or_else(|| format!("{PRINTER_PAPER}{}", p.key), |m| m.id().to_string());
             if out.iter().all(|(i, _)| *i != id) {
-                keywords.insert(id.clone(), &p.key);
+                keywords.insert(id.clone(), p.saved_keyword().unwrap_or(&p.key));
                 out.push((id, p.label.clone()));
             }
         }
@@ -448,24 +460,76 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         let label = Media::from_name(current).map_or_else(|| current.trim_start_matches(PRINTER_PAPER).to_string(), |m| tl!(m.label()).to_string());
         out.push((current.to_string(), label));
     }
-    // Two choices of one name can't be told apart in the list: the driver's also show their keyword.
-    let mut named: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (_, label) in &out {
-        *named.entry(label.clone()).or_default() += 1;
+    tell_apart(&mut out, row, |id| keywords.get(id).map(|key| (*key).to_string()));
+    out
+}
+
+/// The columns of the widest row that an open list shows whole in a window `width` points wide. The list is at most half
+/// as wide as the window, and it cuts the end of a wider row. The paddings and the check mark of a row take about 52
+/// points. A column is 9.2 points, as wide as the letter O in the text of a row.
+fn row_columns(width: f32) -> usize {
+    ((width * 0.5 - 52.0) / 9.2).clamp(12.0, 96.0) as usize
+}
+
+/// The columns that `c` takes in such a row: two for a letter that is wider than an O, such as M and W, and for every
+/// character outside ASCII, such as a Chinese one.
+fn char_columns(c: char) -> usize {
+    if c.is_ascii() && !matches!(c, 'M' | 'W' | 'm' | 'w' | '@' | '%') { 1 } else { 2 }
+}
+
+/// The columns that `text` takes.
+fn columns(text: &str) -> usize {
+    text.chars().map(char_columns).sum()
+}
+
+/// The longest start of `text` that takes at most `room` columns.
+fn fitting_start(text: &str, mut room: usize) -> &str {
+    for (at, c) in text.char_indices() {
+        let Some(rest) = room.checked_sub(char_columns(c)) else { return &text[..at] };
+        room = rest;
     }
-    let shared_key = |id: &str, label: &str| keywords.get(id).filter(|_| named.get(label).is_some_and(|n| *n > 1));
+    text
+}
+
+/// Adds the keyword to the label of each choice that shares its label with another choice, as in `A5 (A5R)`. The result
+/// takes at most `row` columns: a label that has no room beside its keyword is cut with an ellipsis. The choice's place in
+/// the list replaces a keyword that leaves less than a quarter of the row for such a label. A choice without a keyword
+/// keeps its label.
+fn tell_apart(choices: &mut [(String, String)], row: usize, keyword: impl Fn(&str) -> Option<String>) {
+    let keys: Vec<Option<String>> = {
+        let mut named: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (_, label) in choices.iter() {
+            *named.entry(label).or_default() += 1;
+        }
+        let shared = |label: &str| named.get(label).is_some_and(|n| *n > 1);
+        choices.iter().map(|(id, label)| if shared(label) { keyword(id) } else { None }).collect()
+    };
+    if keys.iter().all(Option::is_none) {
+        return;
+    }
     let mut taken: std::collections::HashSet<String> =
-        out.iter().filter(|(id, label)| shared_key(id, label).is_none()).map(|(_, label)| label.clone()).collect();
-    for (id, label) in &mut out {
-        if let Some(key) = shared_key(id, label) {
-            *label = format!("{label} ({key})");
-            // Another paper can have this very name: the keyword is added until the name is this paper's own.
-            while !taken.insert(label.clone()) {
-                *label = format!("{label} ({key})");
+        choices.iter().zip(&keys).filter(|(_, key)| key.is_none()).map(|((_, label), _)| label.clone()).collect();
+    for (place, ((_, label), key)) in (1usize..).zip(choices.iter_mut().zip(keys)) {
+        let Some(key) = key else { continue };
+        let width = columns(label);
+        let own = format!(" ({key})");
+        // Another choice can have the very name that the keyword makes. The keyword is then repeated while the row has room
+        // for it, and after that the choice's place in the list replaces it.
+        let repeats = (row - width.min(row / 4)) / columns(&own);
+        let suffixes = (1..=repeats).map(|n| own.repeat(n)).chain((place..).map(|n| format!(" ({n})")));
+        for suffix in suffixes {
+            let room = row.saturating_sub(columns(&suffix));
+            let name = if width <= room {
+                format!("{label}{suffix}")
+            } else {
+                format!("{}…{suffix}", fitting_start(label, room.saturating_sub(columns("…"))).trim_end())
+            };
+            if taken.insert(name.clone()) {
+                *label = name;
+                break;
             }
         }
     }
-    out
 }
 
 /// The dialog's own paper of the size of `p`, either way up, to within half a point. None for a size the user saved in
@@ -774,7 +838,8 @@ fn start(
     let ppd_stamp = ppd_watch.stamp(&ppd_path);
     let ppd = ppd_of(app, &ppd_path);
     normalize_ppd(&mut fields, ppd.as_ref());
-    let lists = Lists::of(app, &papers, &media, ppd.as_ref());
+    let row = row_columns(ctx.content_rect().width());
+    let lists = Lists::of(app, &papers, &media, ppd.as_ref(), row);
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
     let unit = paper_unit(app);
@@ -802,6 +867,8 @@ fn start(
     let id = dialogs.with(|h| h.open(hosted));
     app.print_dialog.open = Some(Open {
         id,
+        row,
+        language: crate::i18n::current(),
         unit,
         summary_unit: None,
         defaults,
@@ -1045,6 +1112,18 @@ fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
     p.set_settings_valid(mode != PrintMode::Print || !(pending || p.state().discovering()) || !physical);
 }
 
+/// Gives the dialog `new` sections and keeps the shown one. The dialog finds the shown section by its title. The titles of
+/// the sections that it has so far are in the language `before`.
+fn replace_sections(ctx: &egui::Context, p: &mut HostedPrint, new: Vec<PrintSection>, before: crate::i18n::Lang) {
+    let fields = p.json_fields().unwrap_or_default();
+    let shown = SECTIONS.into_iter().find(|title| fields["section"] == crate::i18n::tr(before, title));
+    p.set_sections(new);
+    if let Some(title) = shown {
+        // One of the new sections has this title, so the dialog takes it.
+        let _ = p.set_json_field(ctx, "section", json!(tl!(title)));
+    }
+}
+
 /// One pass of the pump over the open dialog; false once it has closed.
 fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, now: crate::print::PpdInstant) -> bool {
     // Setup… looks the printers up again on some systems, so the row shows it once the discovery has ended.
@@ -1155,13 +1234,19 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     // Another unit chosen beside Size: every length shows in it, with its own arrow step.
     let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
+    let row = row_columns(ctx.content_rect().width());
+    let language = crate::i18n::current();
     let unit_changed = unit != open.unit;
+    let row_changed = row != open.row;
+    let language_changed = language != open.language;
     open.unit = unit;
-    if papers_changed || ppd_changed || unit_changed || (!media.is_empty() && !open.media.contains(&media)) {
-        let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
+    open.row = row;
+    if papers_changed || ppd_changed || unit_changed || row_changed || language_changed || (!media.is_empty() && !open.media.contains(&media)) {
+        let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref(), row);
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
         let units = crate::canvas::rulers::lengths(app, unit);
-        on(dialogs, |p| p.set_sections(sections(&lists, units, unit)));
+        let before = std::mem::replace(&mut open.language, language);
+        on(dialogs, |p| replace_sections(ctx, p, sections(&lists, units, unit), before));
         ctx.request_repaint();
     }
     let level2 = hold_level2(dialogs, open, &mut d.settings);
@@ -1189,7 +1274,6 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             .ok()
             .is_some_and(|s| app.session.print_preset_settings(&open.preset).is_some_and(|preset| same_settings(&preset, &s)));
         let held = same.then_some(open.preset.as_str());
-        let language = crate::i18n::current();
         let presets = &app.session.prefs.print_presets;
         let listed = open.preset_rows.as_ref().is_some_and(|(lang, name, names)| {
             *lang == language && name.as_deref() == held && names.iter().map(String::as_str).eq(presets.iter().map(|p| p.name.as_str()))
@@ -1256,10 +1340,13 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             });
         }
     }
-    if open.listed.as_ref() != Some(&d.printer) {
+    if open.listed != Some((d.printer.clone(), language, row)) {
         list_printer_options(app, dialogs, open, &d.printer);
         if open.options_pending.as_ref() == Some(&d.printer) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            // The rows were drawn before this pass, so the next frame shows the listed options.
+            ctx.request_repaint();
         }
     }
     if let Some(printer) = &d.setup {
@@ -1675,6 +1762,26 @@ fn browse_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, id: DialogId) {
     });
 }
 
+/// The driver options `offered` as the Printer Options section lists them. An option that the driver repeats is listed
+/// once, as its first entry gives it. Options that share a name also show their key, and choices of one option that share
+/// a name also show their keyword.
+fn listed_options(offered: &[PrinterOption], row: usize) -> Vec<Value> {
+    let mut keys = std::collections::HashSet::new();
+    let mut listed: Vec<PrinterOption> = offered.iter().filter(|o| keys.insert(o.key.as_str())).cloned().collect();
+    let mut names: Vec<(String, String)> = listed.iter().map(|o| (o.key.clone(), o.label.clone())).collect();
+    tell_apart(&mut names, row, |key| Some(key.to_string()));
+    for (option, (_, name)) in listed.iter_mut().zip(names) {
+        option.label = name;
+        // The first choice, empty, leaves the option to the printer again (not sent with the job). An option
+        // with an empty choice of its own, such as macOS's Auto Select tray, already has it.
+        if option.choices.iter().all(|(choice, _)| !choice.is_empty()) {
+            option.choices.insert(0, (String::new(), tl!("Printer Default").to_string()));
+        }
+        tell_apart(&mut option.choices, row, |choice| (!choice.is_empty()).then(|| choice.to_string()));
+    }
+    listed.iter().map(crate::print::option_json).collect()
+}
+
 /// List the driver options of `printer` ("" for PDF File: none) in the Printer Options section, and
 /// take back the choices it doesn't have from the options it offers. Options it doesn't offer keep
 /// their choices, for the printer they were made for (a preset's).
@@ -1702,8 +1809,8 @@ fn list_printer_options(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open:
         }
     };
     open.options_pending = None;
-    open.listed = Some(printer.to_string());
-    let list: Vec<Value> = offered.iter().map(crate::print::option_json).collect();
+    open.listed = Some((printer.to_string(), crate::i18n::current(), open.row));
+    let list = listed_options(&offered, open.row);
     on(dialogs, |p| {
         let mut chosen = match p.fields_mut().get(PRINTER_OPTIONS) {
             Some(FieldValue::Json(Value::Object(m))) => m.clone(),
@@ -1755,14 +1862,8 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
                 }
                 group = g;
                 let choices = option["choices"].as_array().map(Vec::as_slice).unwrap_or_default();
-                // The first entry, empty, leaves the option to the printer again (not sent with the job). An option
-                // with an empty choice of its own, such as macOS's Auto Select tray, already has it.
-                let own_default = choices.iter().any(|c| c["choice"].as_str() == Some(""));
-                let entries: Vec<Entry<String>> = (!own_default)
-                    .then(|| Entry::new(String::new(), tl!("Printer Default").to_string()))
-                    .into_iter()
-                    .chain(choices.iter().filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))))
-                    .collect();
+                let entries: Vec<Entry<String>> =
+                    choices.iter().filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))).collect();
                 let current = chosen.get(key).and_then(Value::as_str).or(option["default"].as_str()).unwrap_or_default().to_string();
                 let picked = Field::new(label.to_string())
                     .show(ui, |ui, _| {
@@ -2817,7 +2918,7 @@ mod plate_cache_tests {
         for (driver, first) in [("", Media::LABELS[0]), ("*PaperDimension CR80/CR80 Card: \"153 243\"\n", "CR80 Card")] {
             let mut papers = crate::print::ppd_papers(driver);
             crate::print::add_saved_papers(&mut papers, [("Jar".to_string(), 144.5, 72.0)]);
-            let labels: Vec<String> = super::media_choices(&papers, "").into_iter().map(|(_, label)| label).collect();
+            let labels: Vec<String> = super::media_choices(&papers, "", row_columns(800.0)).into_iter().map(|(_, label)| label).collect();
             assert_eq!(labels.first().map(String::as_str), Some(first), "{labels:?}");
             assert_eq!(labels[labels.len() - 2..], ["Jar", Media::Custom.label()], "{labels:?}");
         }
@@ -2828,12 +2929,12 @@ mod plate_cache_tests {
     fn papers_of_one_name_show_their_keyword() {
         let papers =
             crate::print::ppd_papers("*PaperDimension A5/A5: \"420 595\"\n*PaperDimension A5R/A5: \"595 420\"\n*PaperDimension B9/B9: \"124 176\"\n");
-        let choices = super::media_choices(&papers, Media::A5.id());
+        let choices = super::media_choices(&papers, Media::A5.id(), row_columns(800.0));
         let labels: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, ["A5 (A5)", "A5 (A5R)", "B9", Media::Custom.label(), Media::A5.label()]);
         // Papers that take the dialog's own ids are told apart too.
         let papers = crate::print::ppd_papers("*PaperDimension Letter/Plain: \"612 792\"\n*PaperDimension A4/Plain: \"595 842\"\n");
-        let choices = super::media_choices(&papers, Media::Letter.id());
+        let choices = super::media_choices(&papers, Media::Letter.id(), row_columns(800.0));
         let shown: Vec<(&str, &str)> = choices.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect();
         let custom = (Media::Custom.id(), Media::Custom.label());
         assert_eq!(shown, [(Media::Letter.id(), "Plain (Letter)"), (Media::A4.id(), "Plain (A4)"), custom]);
@@ -2845,11 +2946,153 @@ mod plate_cache_tests {
         let card = "*PaperDimension Card/Card: \"153 243\"\n*PaperDimension CardR/Card: \"243 153\"\n";
         let special = "*PaperDimension Special/Card (Card): \"200 300\"\n";
         let labels = |driver: String| -> Vec<String> {
-            super::media_choices(&crate::print::ppd_papers(&driver), "").into_iter().map(|(_, label)| label).collect()
+            super::media_choices(&crate::print::ppd_papers(&driver), "", row_columns(800.0)).into_iter().map(|(_, label)| label).collect()
         };
         let custom = Media::Custom.label();
         assert_eq!(labels(format!("{card}{special}")), ["Card (Card) (Card)", "Card (CardR)", "Card (Card)", custom]);
         assert_eq!(labels(format!("{special}{card}")), ["Card (Card)", "Card (Card) (Card)", "Card (CardR)", custom]);
+    }
+
+    /// Two sizes saved in macOS under one name show CUPS's keyword, without the saved name that is also in their key.
+    #[test]
+    fn saved_sizes_of_one_name_show_their_keyword() {
+        let mut papers = vec![];
+        crate::print::add_saved_papers(
+            &mut papers,
+            [("Jar", 144.0), ("Jar", 216.0), ("Lid", 90.0)].map(|(name, width)| (name.to_string(), width, 72.0)),
+        );
+        let labels: Vec<String> = super::media_choices(&papers, "", row_columns(800.0)).into_iter().map(|(_, label)| label).collect();
+        assert_eq!(labels[labels.len() - 4..], ["Jar (Custom.144x72)", "Jar (Custom.216x72)", "Lid", Media::Custom.label()], "{labels:?}");
+    }
+
+    /// A shared name is shown whole when it fits in the row beside its keyword, and it is cut with an ellipsis when it does
+    /// not. A wide letter takes two columns. The choice's place in the list replaces a keyword that leaves less than a
+    /// quarter of the row for a name that does not fit beside it. It also replaces a keyword that another choice has and
+    /// that the row has no room to repeat.
+    #[test]
+    fn a_long_name_or_keyword_leaves_two_choices_of_one_name_apart() {
+        let row = 48;
+        let key = "K".repeat(33);
+        let long_key = format!("{key}k");
+        let longer_key = format!("{long_key}k");
+        let name = "U".repeat(12);
+        let long_name = format!("{name}U");
+        let lone_name = "o".repeat(row + 1);
+        let cut = format!("{}…", "U".repeat(10));
+        let widest_name = "U".repeat(44);
+        let overwide_name = format!("{widest_name}U");
+        let overwide_cut = format!("{}…", "U".repeat(42));
+        let wide_letters = "MWmw@%紙".repeat(4);
+        let wide_letters_cut = format!("{}…", "MWmw@%紙".repeat(3));
+        let card_key = "K".repeat(41);
+        let longer_card_key = format!("{card_key}K");
+        // The keyword, the name and the name in the list.
+        let rows = [
+            (key.as_str(), name.as_str(), format!("{name} ({key})")),
+            ("B", name.as_str(), format!("{name} (B)")),
+            (key.as_str(), long_name.as_str(), format!("{cut} ({key})")),
+            (long_key.as_str(), long_name.as_str(), format!("{long_name} (4)")),
+            (longer_key.as_str(), long_name.as_str(), format!("{long_name} (5)")),
+            ("5", long_name.as_str(), format!("{long_name} (5) (5)")),
+            ("D", lone_name.as_str(), lone_name.clone()),
+            ("E", widest_name.as_str(), format!("{widest_name} (E)")),
+            ("F", widest_name.as_str(), format!("{widest_name} (F)")),
+            ("G", overwide_name.as_str(), format!("{overwide_cut} (G)")),
+            ("H", overwide_name.as_str(), format!("{overwide_cut} (H)")),
+            (key.as_str(), long_name.as_str(), format!("{long_name} (12)")),
+            ("I", wide_letters.as_str(), format!("{wide_letters_cut} (I)")),
+            ("J", wide_letters.as_str(), format!("{wide_letters_cut} (J)")),
+            (card_key.as_str(), "Card", format!("Card ({card_key})")),
+            (longer_card_key.as_str(), "Card", "Card (16)".to_string()),
+        ];
+        let mut choices: Vec<(String, String)> = rows.iter().map(|(key, name, _)| (key.to_string(), name.to_string())).collect();
+        tell_apart(&mut choices, row, |key| Some(key.to_string()));
+        assert_eq!(choices, rows.map(|(key, _, shown)| (key.to_string(), shown)));
+    }
+
+    /// Two papers of one name fit in the row at each width of the window: with their places in the list in a window of 400
+    /// points, with their keywords at 800 points, and with the whole name and the keywords at 1600 points.
+    #[test]
+    fn driver_papers_of_one_name_fit_at_each_window_width() {
+        let name = "Heavy card stock for full bleed printing";
+        let keys = ["HeavyCardFullBleedPrintA", "HeavyCardFullBleedPrintB"];
+        let [first, second] = keys;
+        let papers =
+            crate::print::ppd_papers(&format!("*PaperDimension {first}/{name}: \"153 243\"\n*PaperDimension {second}/{name}: \"243 153\"\n"));
+        // The width of the window, and how the two rows end.
+        let cases = [
+            (400.0, ["card… (1)".to_string(), "card… (2)".to_string()]),
+            (800.0, keys.map(|key| format!("… ({key})"))),
+            (1600.0, keys.map(|key| format!("{name} ({key})"))),
+        ];
+        for (width, ends) in cases {
+            let row = row_columns(width);
+            let choices = super::media_choices(&papers, "", row);
+            assert_eq!(choices.len(), 3, "the two papers and Custom: {choices:?}");
+            for ((_, label), end) in choices.iter().zip(&ends) {
+                assert!(columns(label) <= row && label.ends_with(end.as_str()), "{label} at {width} points");
+            }
+        }
+    }
+
+    /// Page sizes of a PPD that share a name show their keyword, and each keeps the keyword that chooses it.
+    #[test]
+    fn page_sizes_of_one_name_show_their_keyword() {
+        // Keyword, name in the PPD (without one, the keyword is the name) and name in the list.
+        let rows = [
+            ("Card", "", "Card (Card) (Card)"),
+            ("CardR", "/Card", "Card (CardR)"),
+            ("Special", "/Card (Card)", "Card (Card)"),
+            ("Letter", "/US Letter", "US Letter"),
+        ];
+        let mut ppd = String::from("*PPD-Adobe: \"4.3\"\n");
+        for (keyword, name, _) in rows {
+            ppd += &format!("*PageSize {keyword}{name}: \"/PageSize[153 243]\"\n");
+        }
+        let dir = vectorcraft_testkit::TempDir::new("vc-ppd-size-names");
+        let path = dir.join("names.ppd");
+        std::fs::write(&path, ppd).unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let lists = Lists { ppd: ppd_of(&mut app, &path.to_string_lossy()), row: row_columns(800.0), ..Lists::default() };
+        let sizes = lists.ppd_sizes();
+        let shown: Vec<(&str, &str)> = sizes.iter().map(|(keyword, label)| (keyword.as_str(), label.as_str())).collect();
+        assert_eq!(shown, rows.map(|(keyword, _, label)| (keyword, label)));
+    }
+
+    /// Driver options that share a name show their key, and choices of one option that share a name show their keyword. The
+    /// choice that leaves the option to the printer keeps its name. An option that the driver repeats is listed once, as
+    /// its first entry gives it, and its key shows only when another option has its name.
+    #[test]
+    fn printer_options_of_one_name_show_their_keyword() {
+        let choices =
+            |rows: &[(&str, &str)]| -> Vec<(String, String)> { rows.iter().map(|(keyword, name)| (keyword.to_string(), name.to_string())).collect() };
+        let option = |key: &str, label: &str, rows: &[(&str, &str)]| PrinterOption {
+            key: key.into(),
+            label: label.into(),
+            group: "Paper".into(),
+            choices: choices(rows),
+            default: String::new(),
+        };
+        let offered = [
+            option("InputSlot", "Source", &[("", "Auto Select"), ("Tray1", "Cassette"), ("Tray2", "Cassette"), ("Auto", "Auto Select")]),
+            option("CoverSlot", "Source", &[("Tray2", "Cassette"), ("Default", "Printer Default")]),
+            option("InputSlot", "Source", &[("Tray3", "Drawer")]),
+            option("Staple", "Finish", &[("None", "Off")]),
+            option("Staple", "Finish", &[("Left", "On")]),
+        ];
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        let shown: Vec<(String, Vec<(String, String)>)> = listed_options(&offered, row_columns(800.0))
+            .iter()
+            .map(|option| {
+                let choices = option["choices"].as_array().unwrap();
+                (text(&option["label"]), choices.iter().map(|c| (text(&c["choice"]), text(&c["label"]))).collect())
+            })
+            .collect();
+        let sources = choices(&[("", "Auto Select"), ("Tray1", "Cassette (Tray1)"), ("Tray2", "Cassette (Tray2)"), ("Auto", "Auto Select (Auto)")]);
+        let covers = choices(&[("", "Printer Default"), ("Tray2", "Cassette"), ("Default", "Printer Default (Default)")]);
+        let finish = choices(&[("", "Printer Default"), ("None", "Off")]);
+        let options = [("Source (InputSlot)", sources), ("Source (CoverSlot)", covers), ("Finish", finish)];
+        assert_eq!(shown, options.map(|(label, choices)| (label.to_string(), choices)));
     }
 
     #[test]
