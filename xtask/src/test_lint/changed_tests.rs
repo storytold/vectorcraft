@@ -111,7 +111,7 @@ impl<'a> Helper<'a> {
 /// the names of the types and the traits in its header that this code declares.
 fn helpers<'a>(file: &File, mut found: Vec<Helper<'a>>) -> Vec<Helper<'a>> {
     // The region of an item with its own `cfg(test)` starts inside that attribute.
-    found.retain(|h| in_regions(&file.regions, h.header.0) &&!file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
+    found.retain(|h| in_regions(&file.regions, h.header.0) && !file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
     let declared: HashSet<&[u8]> = found.iter().filter(|h| h.kind != "impl").flat_map(Helper::names).collect();
     for helper in &mut found {
         helper.names.retain(|name| declared.contains(name));
