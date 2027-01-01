@@ -625,19 +625,20 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
 /// that show their preview are read there first, and the images Color Settings' policies change are
 /// converted there. `run` then runs in the document they were embedded in, for the same objects
 /// ([`vectorcraft_engine::Session::prepare_embed`]) → `{background: true, status}` then, and null when
-/// it ran at once.
-pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) -> Value {
+/// it ran at once. The status bar shows a deferred error. An error when the command ran at once and
+/// failed.
+pub(crate) fn embed(
+    app: &mut VectorcraftApp,
+    p: Value,
+    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
+) -> Result<Value, String> {
     if !available(app) {
-        run(app, p);
-        return Value::Null;
+        return run(app, p).map(|()| Value::Null);
     }
     // The objects selected are those after the edit the tool computes on another thread.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    let Some(job) = app.session.prepare_embed(&p) else {
-        run(app, p);
-        return Value::Null;
-    };
+    let Some(job) = app.session.prepare_embed(&p) else { return run(app, p).map(|()| Value::Null) };
     let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().clone());
     let (label, converts) = (format!("Embedding {name}"), job.converts());
     let read = move || {
@@ -652,22 +653,17 @@ pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut Ve
                 return;
             }
             let same = left.len() == links.count() && app.session.embed_targets(&p).as_ref() == Some(&ids);
-            run(app, if same { p } else { json!({ "ids": left }) });
+            if let Err(e) = run(app, if same { p } else { json!({ "ids": left }) }) {
+                app.status(e);
+            }
         };
         Ok(Read::Embed(Box::new(read), Box::new(run)))
     };
-    match spawn_labeled(app, name, label, false, None, read) {
-        Ok(reply) => {
-            if let Some(started) = app.placing.pending.last_mut() {
-                (started.embed, started.converts) = (true, converts);
-            }
-            reply
-        }
-        Err(e) => {
-            app.status(e);
-            Value::Null
-        }
+    let reply = spawn_labeled(app, name, label, false, None, read)?;
+    if let Some(started) = app.placing.pending.last_mut() {
+        (started.embed, started.converts) = (true, converts);
     }
+    Ok(reply)
 }
 
 /// Runs `run`, which runs `links.relink` with each of `calls`, the commands' params, in order. Where
@@ -749,14 +745,15 @@ pub(crate) fn relink_one(
 /// ([`vectorcraft_engine::Session::prepare_update`]). `run` then runs in the document it was given in,
 /// for the objects of `p` that were neither deleted nor linked to other files meanwhile, and not at all
 /// when none is left. The status bar shows a deferred error. With `keeps_notes` it shows its message with
-/// notes again once the read is canceled, or done without a message of its own. An error when the
-/// command ran at once and failed.
+/// notes again once the read is canceled, or done without a message of its own. Returns
+/// `{background: true, status}` while the files are read, and the reply of `run` when the command ran
+/// at once. An error when it ran at once and failed.
 pub(crate) fn update(
     app: &mut VectorcraftApp,
     p: Value,
     keeps_notes: bool,
-    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
-) -> Result<(), String> {
+    run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<Value, String> + Send + 'static,
+) -> Result<Value, String> {
     if !available(app) {
         return run(app, p);
     }
@@ -785,12 +782,12 @@ pub(crate) fn update(
         };
         Ok(Read::Update(Box::new(read), Box::new(run)))
     };
-    spawn_labeled(app, name, label, false, None, read)?;
+    let reply = spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
         started.update = true;
         started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel, sets)));
     }
-    Ok(())
+    Ok(reply)
 }
 
 /// Reads the linked files of `changed` again, which changed on disk, for the active document. Where placed

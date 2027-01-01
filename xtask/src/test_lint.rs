@@ -532,6 +532,7 @@ mod default_extras;
 mod default_swatch;
 mod dev_dependency;
 mod direct_files;
+mod doc_command;
 mod document_date;
 mod double_borrow;
 mod drawing_write;
