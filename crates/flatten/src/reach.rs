@@ -54,7 +54,8 @@ pub(super) const MAX_LINES: usize = 1 << 21;
 const FEW: usize = 64;
 
 /// The most comparisons it takes, for each line of a narrow hole, to look for islands and walls near
-/// the hole. That is a small part of the work of extending its edges.
+/// the hole. That is a small part of the work of extending its edges. A hole with few lines gets a
+/// [`FEW`] for each of the two, which is enough where they are not looked up in [`Cells`].
 const HOLE_LOOKS: usize = 16;
 
 /// The bounds of areas in columns or rows of the area they take up, each listed in every column it
@@ -526,11 +527,9 @@ impl Outline {
         }
     }
 
-    /// Whether `contour` goes around a place that isn't in the area.
+    /// Whether `contour` goes around a hole.
     fn is_hole(&self, contour: usize) -> bool {
-        let lines = self.contours.get(contour).and_then(|lines| self.lines.get(lines.clone())).unwrap_or_default();
-        let Some(from) = lines.first().map(|l| l.a) else { return false };
-        lines.iter().map(|l| (l.a - from).cross(l.b - from)).sum::<f64>() * self.outward < 0.0
+        self.holes.get(contour).is_some_and(|hole| *hole)
     }
 
     /// The point of `curve` at `t` and the direction out of the area there.
@@ -543,11 +542,12 @@ impl Outline {
     /// How much of the straight way from `a` to `b`, between 0 and 1, comes before the first line of the
     /// outline that meets it or all but meets it. The outline goes around all of the places on that part
     /// equally often. Less when it takes more than `most` of `work` to find the line, and 0 for an outline
-    /// without cells, which takes little work to look at step by step.
+    /// that takes less work to look at step by step: one without cells, or with cells no longer than two
+    /// [`STEP`]s.
     fn clear(&self, a: Point, b: Point, most: usize, work: &mut usize) -> f64 {
         /// How near a line can come to the way, in points: more than rounding can move either.
         const TOUCH: f64 = 1e-6;
-        let Some(cells) = &self.cells else { return 0.0 };
+        let Some(cells) = self.cells.as_ref().filter(|cells| cells.size > 2.0 * STEP) else { return 0.0 };
         // The way is followed in parts no longer than a cell, so only the cells along it are looked at.
         let parts = (a.distance(b) / cells.size).ceil().max(1.0) as usize;
         let place = |i: usize| a.lerp(b, i as f64 / parts as f64);
@@ -563,9 +563,8 @@ impl Outline {
     /// line, so that no place in it is as far as the reach from its edges. `false` when one of `walls`
     /// or an island of the area comes near the hole: an island can lie in it and have a hole of its own.
     fn narrow_hole(&self, contour: usize, walls: &Walls, work: &mut usize) -> bool {
-        let is_hole = |contour: usize| self.holes.get(contour).is_some_and(|hole| *hole);
         let lines = self.contours.get(contour).and_then(|lines| self.lines.get(lines.clone())).unwrap_or_default();
-        if lines.is_empty() || !is_hole(contour) || !spend(work, lines.len()) {
+        if lines.is_empty() || !self.is_hole(contour) || !spend(work, lines.len()) {
             return false;
         }
         let longest = lines.iter().map(|l| l.b - l.a).max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
@@ -575,8 +574,9 @@ impl Outline {
             return false;
         }
         let bounds = lines.iter().map(|l| Rect::from_points(l.a, l.b)).reduce(|a, b| a.union(b)).unwrap_or_default();
-        let island = |line: usize| !is_hole(self.contours.partition_point(|lines| lines.end <= line));
-        with_most(lines.len() * HOLE_LOOKS, work, |left| !self.any_near(bounds, left, |i, _| island(i)) && walls.leave(bounds, left) && *left > 0)
+        let island = |line: usize| !self.is_hole(self.contours.partition_point(|lines| lines.end <= line));
+        let most = (lines.len() * HOLE_LOOKS).max(2 * FEW);
+        with_most(most, work, |left| !self.any_near(bounds, left, |i, _| island(i)) && walls.leave(bounds, left) && *left > 0)
     }
 }
 
@@ -894,8 +894,8 @@ impl Areas {
                 likely = now.or(likely);
                 let (mut start, mut a) = (l.t.0, l.a);
                 // The area beyond the first step of a straight line also lies beyond the next ones, up to
-                // where its outline comes in the way. Looking for that place takes at most half of the
-                // work of looking at the steps.
+                // where its outline comes in the way. Looking for that place takes at most half of what
+                // looking at those steps takes when each takes as much as the first.
                 let straight = outline.curves.get(l.curve).is_some_and(|c| c.straight);
                 let there = now.filter(|_| steps > 2 && straight).and_then(|i| self.outlines.get(i));
                 let most = look.saturating_mul(steps - 1) / 2;
@@ -1575,7 +1575,7 @@ fn simplified(points: &[Spot], work: &mut usize) -> Vec<Point> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::shapes;
+    use craft_geom::{Affine, Anchor, shapes};
 
     use super::*;
 
@@ -1819,17 +1819,42 @@ mod tests {
         assert!(2 * less < more, "{more} comparisons step by step and {less} from cell to cell");
     }
 
-    /// A long slanted line takes at most half as much work again as a look at each place on it, also where
-    /// the box around it holds thousands of other lines.
+    /// A curved line is looked at step by step. Its places lie further out in the middle than the straight
+    /// way from the first one to the last, and only they lie in a slot that ends between the two.
+    #[test]
+    fn a_slot_beside_a_curved_line_has_an_edge_of_its_own() {
+        // The upper side of the bar is a little less than `FLAT` from its chord, so one line stands for it.
+        let [left, right] = [(2.0 / 3.0, -0.0066), (4.0 / 3.0, -0.0066)].map(Point::from);
+        let [a, b, c, d] = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)].map(Point::from);
+        let corners = vec![Anchor::with_handles(a, a, left), Anchor::with_handles(b, right, b), Anchor::corner(c), Anchor::corner(d)];
+        let bar = PathData::single(SubPath::new(corners, true));
+        let dots = (0..16).map(|i| -9.0 + 1.25 * f64::from(i)).map(|x| Rect::new(x, 4.0, x + 1.0, 5.0));
+        let slot = Rect::new(0.7, -1.0, 1.3, -0.0428);
+        let holes = [bar.clone()].into_iter().chain(dots.chain([slot]).map(shapes::rectangle)).map(|mut hole| {
+            hole.reverse();
+            hole
+        });
+        let around = [shapes::rectangle(Rect::new(-10.0, -10.0, 12.0, 11.0))].into_iter().chain(holes);
+        let around = PathData::new(around.flat_map(|path| path.subpaths).collect());
+        let mut areas = Areas::new([(&around, 0), (&bar, 0)].into_iter(), 1, 0.25);
+        assert!(areas.outlines[0].cells.is_some() && areas.outlines[1].lines.len() == 4);
+        assert!(areas.find_edges(1, usize::MAX, &mut { usize::MAX }));
+        let free: Vec<_> = areas.edges_of(1).iter().filter(|e| e.beyond.is_none()).map(|e| (e.a.x, e.b.x)).collect();
+        let [(from, to)] = free[..] else { panic!("one edge with nothing beyond it, not {free:?}") };
+        assert!((from - 0.7).abs() < 2.0 * FINE && (to - 1.3).abs() < 2.0 * FINE, "{from} to {to}");
+    }
+
+    /// A long slanted line takes about half as much work again as a look at each place on it at most, also
+    /// where the way along it passes a cell with more than a thousand lines that holds none of the places.
     #[test]
     fn a_slanted_line_among_many_others_takes_about_the_work_of_its_places() {
         let quad = |corners: [(f64, f64); 4]| SubPath::polyline(&corners.map(Point::from), true);
-        // A bar from one corner of a square to the other, and dots cut out on both sides of it.
+        // A bar from one corner of a square to the other, and a cluster of tiny dots cut out beside it.
         let bar = PathData::new(vec![quad([(0.0, 0.0), (20.0, 20.0), (20.0, 21.0), (0.0, 1.0)])]);
         let mut hole = bar.clone();
         hole.reverse();
-        let places = (0..60 * 60).map(|i| (f64::from(i % 60) / 3.0, f64::from(i / 60) / 3.0));
-        let dots = places.filter(|(x, y)| (x - y).abs() > 2.0).map(|(x, y)| quad([(x, y), (x, y + 0.1), (x + 0.1, y + 0.1), (x + 0.1, y)]));
+        let places = (0..20 * 20).map(|i| (9.2 + 0.01 * f64::from(i % 20), 8.3 + 0.01 * f64::from(i / 20)));
+        let dots = places.map(|(x, y)| quad([(x, y), (x, y + 0.005), (x + 0.005, y + 0.005), (x + 0.005, y)]));
         let around = shapes::rectangle(Rect::new(-10.0, -10.0, 30.0, 30.0));
         let around = PathData::new(around.subpaths.into_iter().chain(hole.subpaths).chain(dots).collect());
         let mut areas = Areas::new([(&around, 0), (&bar, 0)].into_iter(), 1, 0.25);
@@ -1874,6 +1899,25 @@ mod tests {
         assert!(!outline.narrow_hole(1, &walls, &mut work));
         // One more than the looks are given shows that they need more.
         assert!(given - work <= lines * (1 + HOLE_LOOKS) + 1, "{} comparisons for {lines} lines", given - work);
+    }
+
+    /// A hole with three lines gets enough work for a look at each line of an outline and each wall where
+    /// those are not looked up in cells.
+    #[test]
+    fn a_narrow_hole_with_few_lines_is_compared_with_all_that_have_no_cells() {
+        let triangle = |i: u32| {
+            let x = 3.0 * f64::from(i);
+            SubPath::polyline(&[(x, 0.0), (x, 1.0), (x + 1.0, 0.0)].map(Point::from), true)
+        };
+        let mut around = shapes::rectangle(Rect::new(-2.0, -2.0, 62.0, 3.0));
+        around.subpaths.extend((0..20).map(triangle));
+        let outline = Outline::new(&around, MAX_LINES).unwrap();
+        let walls = Walls::new(vec![(Point::new(-2.0, 9.0), Point::new(62.0, 9.0)); FEW], 0.25);
+        assert_eq!((outline.lines.len(), outline.cells.is_none(), walls.cells.is_none()), (FEW, true, true));
+        let given = 1_000_000;
+        let mut work = given;
+        assert!(outline.narrow_hole(1, &walls, &mut work));
+        assert_eq!(given - work, 3 + 2 * FEW);
     }
 
     /// Strips along the longer side of the area they take up are found by their place across it. Ones
@@ -1943,7 +1987,8 @@ mod tests {
     }
 
     /// A way that no line meets is clear as a whole with just as many comparisons as it takes, and not
-    /// with one fewer. In an outline without cells none of it counts as clear, and that takes no work.
+    /// with one fewer. In an outline without cells, or with cells no longer than two steps, none of it
+    /// counts as clear, and that takes no work.
     #[test]
     fn a_clear_way_needs_all_of_its_comparisons() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -1968,6 +2013,31 @@ mod tests {
         assert!(plain.cells.is_none());
         work = given;
         assert_eq!((plain.clear(a, b, given, &mut work), work), (0.0, given));
+
+        let small = Affine::scale(0.05);
+        let fine = Outline::new(&path.transformed(small), MAX_LINES).unwrap();
+        assert!(fine.cells.as_ref().is_some_and(|cells| cells.size <= 2.0 * STEP));
+        work = given;
+        assert_eq!((fine.clear(small * a, small * b, given, &mut work), work), (0.0, given));
+    }
+
+    /// A way ends where a line all but touches it, so that rounding doesn't decide which side of the way
+    /// the line is on. A line a thousandth of a point away leaves it clear.
+    #[test]
+    fn a_way_ends_at_a_line_that_all_but_touches_it() {
+        for (gap, clear) in [(0.0, false), (1e-9, false), (1e-3, true)] {
+            let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0));
+            for i in 0..16 {
+                let x = 4.0 + 2.0 * f64::from(i);
+                let mut slot = shapes::rectangle(Rect::new(x, 5.0 + gap, x + 1.0, 8.0));
+                slot.reverse();
+                path.subpaths.extend(slot.subpaths);
+            }
+            let outline = Outline::new(&path, MAX_LINES).unwrap();
+            assert!(outline.cells.is_some());
+            let part = outline.clear(Point::new(1.0, 5.0), Point::new(39.0, 5.0), 10_000, &mut 10_000);
+            assert_eq!(part == 1.0, clear, "{part} of the way is clear with slots {gap} pt from it");
+        }
     }
 
     /// Whether a point lies in an area doesn't depend on whether its lines are looked up in cells,

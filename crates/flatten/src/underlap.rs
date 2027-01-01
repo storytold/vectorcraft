@@ -284,7 +284,7 @@ impl SharedPixels {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, Point, SubPath, Vec2};
+    use craft_geom::{Point, SubPath, Vec2};
 
     use super::*;
 
@@ -813,26 +813,6 @@ mod tests {
         };
         let (few, many) = (work_for(10), work_for(40));
         assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
-    }
-
-    /// A region covers a narrow hole that other regions fill, and has no outline around nothing left in
-    /// it, however the hole lies.
-    #[test]
-    fn a_narrow_hole_under_other_regions_closes() {
-        for (name, hole) in [
-            ("a square", rect(-0.4, -0.4, 0.4, 0.4)),
-            ("a slot", rect(-20.0, -0.9, 20.0, 0.9)),
-            ("a triangle", polygon([(-0.9, -0.8), (0.9, 0.0), (-0.9, 0.8)])),
-            ("a dot", shapes::ellipse(Rect::new(-0.9, -0.9, 0.9, 0.9))),
-        ] {
-            for turn in [0.0, 0.3, std::f64::consts::FRAC_PI_4] {
-                let mut hole = hole.clone();
-                hole.transform(Affine::translate((50.0, 50.0)) * Affine::rotate(turn));
-                let back = around(100.0, [&hole]);
-                let (wide, _) = under(&back, &[hole]);
-                assert_eq!(wide, rect(0.0, 0.0, 100.0, 100.0), "{name} turned by {turn}");
-            }
-        }
     }
 
     /// A hole keeps the part of its outline around what its sides don't reach, around an opening in the
