@@ -1470,7 +1470,7 @@ antiAlias	Sharp	シャープ
 	Clipboard as Text	クリップボードをテキストとして取得
 	Close Library	ライブラリを閉じる
 	Close Path	パスを閉じる
-	Close paths when ends are within:	端点が次の距離以内のとき、パスを閉じる：
+	Close paths when ends are within	端点が次の距離以内のとき、パスを閉じる
 	Collate	部単位で印刷
 	Collect in New Layer	新規レイヤーに集める
 	Color Burn	焼き込みカラー
@@ -1834,7 +1834,9 @@ page-box	Trim	仕上がり
 	Edit Symbol	シンボルを編集
 	Exit Symbol Editing Mode	シンボル編集モードを終了
 	Edit Theme	テーマを編集
-	Edit selected paths within:	選択したパスを次の距離以内で編集：
+	Edit selected paths	選択したパスを編集
+	Edit selected paths within	選択したパスを次の距離以内で編集
+	Within:	次の距離以内：
 	Edit or Apply Color Group	カラーグループを編集または適用
 	Edit or Apply Color Group…	カラーグループを編集または適用…
 	Edit or Apply Colors	カラーを編集／適用
@@ -4670,10 +4672,10 @@ file-filter	Templates	テンプレート
 	Installed plug-in {}	プラグイン {} をインストールしました
 	Internal CSS	内部 CSS
 	Justify all lines	両端揃え (最終行も均等配置)
-	Align Top	上揃え
-	Align Center	上下中央揃え
-	Align Bottom	下揃え
-	Justify Vertically	縦方向に均等配置
+	Align Text to Top	上揃え
+	Center Text Vertically	上下中央揃え
+	Align Text to Bottom	下揃え
+	Justify Text Vertically	縦方向に均等配置
 	Justify with last line aligned center	両端揃え (最終行中央揃え)
 	Justify with last line aligned left	両端揃え (最終行左揃え)
 	Justify with last line aligned right	両端揃え (最終行右揃え)

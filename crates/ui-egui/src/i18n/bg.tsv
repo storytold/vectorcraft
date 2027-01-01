@@ -536,7 +536,7 @@ font-technology	Variable	Променливи
 	Close All	Затваряне на всички
 	Close Library	Затваряне на библиотеката
 	Close Path	Затваряне на пътя
-	Close paths when ends are within:	Затваряне на пътищата, когато краищата са в рамките на:
+	Close paths when ends are within	Затваряне на пътищата, когато краищата са в рамките на
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK цвят
@@ -1071,7 +1071,9 @@ page-box	Trim	Краен формат
 	Edit Pattern	Редактиране на мостра
 	Edit PDF Preset	Редактиране на предварителна настройка за PDF
 	Edit Print Preset	Редактиране на предварителна настройка за печат
-	Edit selected paths within:	Редактиране на избраните пътища в:
+	Edit selected paths	Редактиране на избраните пътища
+	Edit selected paths within	Редактиране на избраните пътища в
+	Within:	В рамките на:
 	Edit Selection	Редактиране на селекцията
 	Edit Selection…	Редактиране на селекцията…
 	Edit Symbol	Редактиране на символ
@@ -2258,10 +2260,10 @@ page-box	Trim	Краен формат
 	Join Tool	Инструмент „Свързване“
 	Justification…	Подравняване…
 	Justify all lines	Двустранно подравняване на всички редове
-	Align Top	Подравняване горе
-	Align Center	Подравняване в средата
-	Align Bottom	Подравняване долу
-	Justify Vertically	Двустранно вертикално подравняване
+	Align Text to Top	Подравняване горе
+	Center Text Vertically	Подравняване в средата
+	Align Text to Bottom	Подравняване долу
+	Justify Text Vertically	Двустранно вертикално подравняване
 	Justify with last line aligned center	Двустранно подравняване с центриран последен ред
 	Justify with last line aligned left	Двустранно подравняване с ляво подравнен последен ред
 	Justify with last line aligned right	Двустранно подравняване с дясно подравнен последен ред

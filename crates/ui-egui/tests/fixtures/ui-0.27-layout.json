@@ -1,0 +1,60 @@
+{
+  "dock": {
+    "hidden": [
+      ["libraries", { "anchor": "properties", "group": { "column": { "iconic": false, "side": "End" }, "minimized": false }, "placement": { "Tab": {} }, "sibling": [] }],
+      ["brushes", { "anchor": "swatches", "group": { "column": { "iconic": true, "side": "End" }, "minimized": false }, "placement": { "Tab": { "before": "symbols" } }, "sibling": [] }],
+      ["symbols", { "anchor": "swatches", "group": { "column": { "iconic": true, "side": "End" }, "minimized": false }, "placement": { "Tab": { "before": "patternOptions" } }, "sibling": [] }],
+      ["variables", { "anchor": "history", "group": { "column": { "iconic": true, "side": "End" }, "minimized": false }, "placement": { "Group": { "below": true } }, "sibling": [] }]
+    ],
+    "version": 4,
+    "layout": {
+      "floating": [],
+      "root": {
+        "Split": {
+          "axis": "X",
+          "first": {
+            "Dock": {
+              "columns": [{ "groups": [{ "active": 0, "minimized": false, "panels": ["tools"] }], "iconic": false, "steps": 1 }],
+              "side": "Start"
+            }
+          },
+          "second": {
+            "Split": {
+              "axis": "X",
+              "first": { "Tabs": { "active": 0, "panels": ["canvas"] } },
+              "second": {
+                "Dock": {
+                  "columns": [
+                    {
+                      "groups": [
+                        { "active": 0, "minimized": false, "panels": ["properties", "swatches"] },
+                        { "active": 0, "minimized": false, "panels": ["layers"] }
+                      ],
+                      "iconic": false
+                    },
+                    {
+                      "groups": [
+                        { "active": 0, "minimized": false, "panels": ["color", "colorGuide"] },
+                        { "active": 0, "minimized": false, "panels": ["patternOptions"] },
+                        { "active": 0, "minimized": false, "panels": ["stroke", "gradient", "transparency"] },
+                        { "active": 0, "minimized": false, "panels": ["appearance", "graphicStyles"] },
+                        { "active": 0, "minimized": false, "panels": ["artboards"] },
+                        { "active": 0, "minimized": false, "panels": ["transform", "align", "pathfinder"] },
+                        { "active": 0, "minimized": false, "panels": ["character", "paragraph", "glyphs"] },
+                        { "active": 0, "minimized": false, "panels": ["history", "actions", "info", "navigator"] }
+                      ],
+                      "iconic": true
+                    }
+                  ],
+                  "side": "End"
+                }
+              },
+              "size": { "Ratio": 0.5 }
+            }
+          },
+          "size": { "Ratio": 0.5 }
+        }
+      }
+    }
+  }
+}
