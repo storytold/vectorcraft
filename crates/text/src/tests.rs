@@ -2656,13 +2656,17 @@ fn a_right_to_left_list_paragraph_mirrors_its_hanging_indent() {
     assert!(lay.markers.is_empty() && lay.lines.len() > 2);
     assert!(close(ends(&t, &lay, 0), (0.0, 195.0)), "the first line: {:?}", ends(&t, &lay, 0));
     assert!(close(ends(&t, &lay, 1), (18.0, 195.0)), "a wrapped line: {:?}", ends(&t, &lay, 1));
-    // A left-to-right list: the bullet at the left, every line's text at the left indent.
-    let t = para(LOREM, Justify::JustifyLeft, true);
-    let lay = layout(db(), &t);
-    assert!(lay.lines.len() > 2);
-    assert!(lay.glyphs[lay.markers[0].glyphs.start].origin.x.abs() < 1e-6, "the bullet starts the first line");
-    assert!(close(ends(&t, &lay, 0), (0.0, 195.0)), "the first line: {:?}", ends(&t, &lay, 0));
-    assert!(close(ends(&t, &lay, 1), (18.0, 195.0)), "a wrapped line: {:?}", ends(&t, &lay, 1));
+    // A left-to-right list, and a right-to-left one whose lines a Standard composer sets in typed
+    // order: the bullet at the left, every line's text at the left indent.
+    for (text, composer) in [(LOREM, Composer::EveryLine), (hebrew.as_str(), Composer::StandardEveryLine)] {
+        let mut t = para(text, Justify::JustifyLeft, true);
+        t.para.composer = composer;
+        let lay = layout(db(), &t);
+        assert!(lay.lines.len() > 2, "{composer:?}");
+        assert!(lay.glyphs[lay.markers[0].glyphs.start].origin.x.abs() < 1e-6, "{composer:?}: the bullet starts the first line");
+        assert!(close(ends(&t, &lay, 0), (0.0, 195.0)), "{composer:?}, the first line: {:?}", ends(&t, &lay, 0));
+        assert!(close(ends(&t, &lay, 1), (18.0, 195.0)), "{composer:?}, a wrapped line: {:?}", ends(&t, &lay, 1));
+    }
 }
 
 /// Bullets: area type in a frame that isn't a rectangle, centered vertically, flows again until it
@@ -2898,7 +2902,8 @@ fn numbered_list_paragraphs_are_numbered_in_order() {
 }
 
 /// Numbered lists: a right-to-left list paragraph's number ends its first line at the right and
-/// reads left to right, with its period at its left and the gap before the text left of that.
+/// reads left to right, with its period at its left and the gap before the text left of that. In
+/// vertical type it reads down the column.
 #[test]
 fn a_right_to_left_numbered_paragraph_has_its_period_left_of_its_number() {
     use vectorcraft_doc::text::{NumberStyle, ParaList};
@@ -2921,6 +2926,13 @@ fn a_right_to_left_numbered_paragraph_has_its_period_left_of_its_number() {
     assert!(drawn.windows(2).all(|w| w[0].origin.x < w[1].origin.x), "{drawn:?}");
     let last = drawn.last().unwrap();
     assert!((last.origin.x + last.advance - 200.0).abs() < 1e-6, "the number ends the line at the right: {last:?}");
+    // Down a column the number comes first and its digits in order, then its period.
+    rtl.vertical = true;
+    let lay = layout(db(), &rtl);
+    let m = &lay.markers[0];
+    let drawn = &lay.glyphs[m.glyphs.start..m.tab];
+    assert_eq!(drawn.iter().map(|g| g.gid).collect::<Vec<_>>(), gids, "drawn from the top: 1, 2, the period");
+    assert!(drawn.windows(2).all(|w| w[0].origin.y < w[1].origin.y), "{drawn:?}");
 }
 
 /// Bullets and Numbering › Alignment: Left puts a list paragraph's marker at the first line's

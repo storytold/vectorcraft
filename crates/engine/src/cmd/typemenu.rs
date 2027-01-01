@@ -1111,9 +1111,10 @@ fn start_interval(t: &TextObject, anchors: &Anchors) -> Option<f64> {
 }
 
 /// Whether paragraph `para` of `t`, right to left when `rtl`, has its indents mirrored
-/// ([`line_indents`]).
+/// ([`line_indents`]). A Standard composer sets its lines from left to right, so it has not.
 fn mirrors_indents(t: &TextObject, para: usize, rtl: bool) -> bool {
-    rtl && !t.vertical && t.para_at(para).list.is_some()
+    let style = t.para_at(para);
+    rtl && !t.vertical && style.list.is_some() && style.composer.shapes_complex_scripts()
 }
 
 /// Where the origin of point type made of area type `t` goes when its lines, which have room from

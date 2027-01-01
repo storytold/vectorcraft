@@ -1,9 +1,34 @@
 use super::{BidiInfo, CharStyle, Level, ParaDirection, Range, SGlyph, TextKind, TextObject, char_directions};
 
+/// How a paragraph's characters are ordered, and the side it is aligned to ([`super::Ctx::para_order`]).
+pub(super) struct ParaOrder<'a> {
+    /// The bidirectional resolution that orders each of its lines. `None` when its lines are in typed
+    /// order from left to right.
+    pub bidi: Option<BidiInfo<'a>>,
+    /// Its lines run right to left.
+    pub rtl: bool,
+    /// Its direction is right to left ([`is_rtl`]), which aligns an Auto paragraph to the right. With a
+    /// Standard composer its lines run left to right all the same.
+    pub para_rtl: bool,
+}
+
+/// Whether the bidirectional algorithm sets any characters of `text` right to left with a
+/// left-to-right base direction. An isolated Arabic-Indic number keeps its digit order, but
+/// spaces and signs between two such numbers can be set right to left.
+pub fn reader_sets_rtl(text: &str) -> bool {
+    text.chars().any(starts_bidi) && BidiInfo::new(text, Some(Level::ltr())).has_rtl()
+}
+
+/// Whether a reader can put a part of `t` in another order than a Standard composer does
+/// ([`reader_sets_rtl`]): a paragraph has a Standard composer, and the text has a right-to-left letter,
+/// an Arabic number, or a right-to-left embedding, override or isolate.
+pub fn typed_order_can_change(t: &TextObject) -> bool {
+    t.para_styles().any(|para| !para.composer.shapes_complex_scripts()) && t.runs.iter().any(|run| run.text.chars().any(starts_bidi))
+}
+
 /// The bytes of a type object's text where a bracket is drawn as the one that mirrors it: those set right
-/// to left, except in a paragraph whose composer sets complex scripts letter by letter
-/// ([`crate::OtFeatures::unshaped_complex`]). A font needs a glyph for either bracket of the pair there
-/// ([`crate::FontFace::draws_char`]).
+/// to left. A Standard composer sets no character of its paragraphs right to left. A font needs a glyph for
+/// either bracket of the pair there ([`crate::FontFace::draws_char`]).
 #[derive(Clone, Debug, Default)]
 pub struct MirroredBytes(Vec<Range<usize>>);
 

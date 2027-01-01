@@ -696,21 +696,24 @@ fn text_that_goes_back_over_a_closed_paths_start_is_outlined() {
 
 /// A `<textPath>` writes a paragraph break as a space, for which type on a path leaves no room, so
 /// type of two paragraphs once round a closed path is outlined, with an end bracket or without one.
-/// A break that ends the text moves a centered or right-aligned line only.
+/// A break that ends the text moves a centered or right-aligned line only, and a line that Auto aligns
+/// right when a Standard composer sets it in a right-to-left paragraph.
 #[test]
 fn text_of_two_paragraphs_once_round_a_closed_path_is_outlined() {
-    use vectorcraft_doc::Justify;
-    for (text, justify, live) in [
-        ("To Go", Justify::Left, true),
-        ("To\n", Justify::Left, true),
-        ("To\nGo", Justify::Left, false),
-        ("To Go", Justify::Center, true),
-        ("To\n", Justify::Center, false),
-        ("To\n", Justify::Right, false),
+    use vectorcraft_doc::{Composer, Justify, ParaDirection};
+    for (text, justify, direction, live) in [
+        ("To Go", Justify::Left, None, true),
+        ("To\n", Justify::Left, None, true),
+        ("To\nGo", Justify::Left, None, false),
+        ("To Go", Justify::Center, None, true),
+        ("To\n", Justify::Center, None, false),
+        ("To\n", Justify::Right, None, false),
+        ("To\n", Justify::Auto, None, true),
+        ("To\n", Justify::Auto, Some(ParaDirection::RightToLeft), false),
     ] {
         for end in [None, Some(0.0), Some(1.0)] {
             let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
-            t.para.justify = justify;
+            (t.para.composer, t.para.justify, t.para.direction) = (Composer::StandardEveryLine, justify, direction);
             t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.0, end };
             let id = Document::new(200.0, 200.0).alloc_id();
             let (svg, warnings) =
