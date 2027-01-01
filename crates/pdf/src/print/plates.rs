@@ -2023,13 +2023,6 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
         // A stroke without paint keeps the name of its brush.
         let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none() && !marked_art.get());
         let Some(brush) = name.and_then(|name| brushes.named(file, name)) else { return vec![] };
-        // Pattern brushes place tiles along the whole path regardless of the stored dash.
-        let undashed = (stroke.dash.is_some() && matches!(brush.kind, vectorcraft_brush::BrushKind::Pattern(_))).then(|| {
-            let mut stroke = stroke.clone();
-            stroke.dash = None;
-            stroke
-        });
-        let stroke = undashed.as_ref().unwrap_or(stroke);
         let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
         let colors = colors.map(|colors| (format!("{colors:?}"), colors));
         let overprints = stroke.overprint && stroke.width > 0.0 && stroke.opacity > 0.0 && mode_overprints(stroke.blend);
@@ -3449,55 +3442,75 @@ mod mask_tests {
                 assert_eq!(pixels.over_white(70, 30)[0] > 192, discard_white, "{name}, {paint:?}: the white");
             }
             doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
-            let pixels = render_artboard(&super::super::printed_document(&doc, &settings));
-            assert!(pixels.over_white(30, 30)[0] < 64, "half opaque, {paint:?}: the yellow leaves the black");
-            assert_eq!(pixels.over_white(70, 30)[0] > 96, discard_white, "half opaque, {paint:?}: the white");
+            for (name, printed) in [("prepared", super::super::printed_document(&doc, &settings)), ("file", printed_plate(&doc, settings.clone()))] {
+                let pixels = render_artboard(&printed);
+                assert!(pixels.over_white(30, 30)[0] < 64, "{name}, half opaque, {paint:?}: the yellow leaves the black");
+                assert_eq!(pixels.over_white(70, 30)[0] > 96, discard_white, "{name}, half opaque, {paint:?}: the white");
+            }
         }
     }
 
-    /// In simulated overprints, an inline graphic of type in a brush leaves the ink below it beside a white letter,
-    /// which covers that ink. Without an overprint the graphic covers it too.
+    /// In simulated overprints, an inline graphic or a color glyph of type in a brush leaves the ink below it beside a
+    /// white letter, which covers that ink. Without an overprint the picture covers it too.
     #[test]
-    fn simulated_overprints_leave_the_ink_below_an_inline_graphic_in_a_brush() {
+    fn simulated_overprints_leave_the_ink_below_pictures_in_brush_type() {
         use craft_geom::{Affine, Point, Rect, shapes};
         use vectorcraft_brush::{Brush, BrushKind, Scatter};
         use vectorcraft_doc::{CharStyle, InlineArt, NodeId, TextObject, TextRun};
         use vectorcraft_testkit::raster::render_artboard;
+        use vectorcraft_text::FontDb;
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, COLOUR_PPEM, colour_bitmap_font_as, colr_alpha_font, solid_png};
 
         let filled = |id: NodeId, side: f64, color: Color| {
             Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
         };
         let [white, yellow, black] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(y, k)| Color::cmyk(0.0, 0.0, y, k));
-        let style = CharStyle { font_family: "Source Sans 3".into(), size: 8.0, fill: Paint::solid(white), ..Default::default() };
-        let mut text = TextObject::point(Point::new(0.0, 8.0), "H", style.clone());
-        text.runs.insert(0, TextRun::inline(InlineArt::new("Dot"), style));
-        text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
-        let art = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
-        // So far apart, one copy shows, in the middle of the page.
-        let brush = Brush { name: "Type".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (400.0, 400.0), ..Default::default() }) };
+        let fonts = FontDb::global();
+        let colr = "PDF Brush Overprint COLR";
+        let bitmap = "PDF Brush Overprint Bitmap";
+        assert!(fonts.add_font(colr_alpha_font(colr, 1.0).unwrap()) > 0);
+        let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+        assert!(fonts.add_font(colour_bitmap_font_as(bitmap, true, &png).unwrap()) > 0);
         let settings: PrintSettings = serde_json::from_value(serde_json::json!({
             "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
         }))
         .unwrap();
-        for overprint in [true, false] {
+        for (picture, family, inline) in [("inline graphic", "Source Sans 3", true), ("COLR glyph", colr, false), ("bitmap glyph", bitmap, false)] {
+            let style = CharStyle { font_family: family.into(), size: 8.0, fill: Paint::solid(white), ..Default::default() };
+            // The bitmap is wider than its character, so spaces keep it clear of the letter.
+            let characters = if inline { "H".to_string() } else { format!("{COLOUR_CHAR}  H") };
+            let mut text = TextObject::point(Point::new(0.0, 8.0), &characters, style.clone());
+            if inline {
+                text.runs.insert(0, TextRun::inline(InlineArt::new("Dot"), style));
+            }
             let mut doc = Document::new(100.0, 100.0);
             doc.color_mode = ColorMode::Cmyk;
             doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(filled(NodeId(0), 10.0, yellow)), dynamic: false });
+            let art = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            let mut scatter = Scatter { art, ..Default::default() };
+            let mut line = brush_line(doc.alloc_id(), Paint::solid(white), "Type");
+            line.transform(Affine::translate((0.0, 20.0)), false);
+            let width = vectorcraft_brush::scatter_art_width_in(&doc, &scatter).unwrap() * line.appearance.stroke().unwrap().width;
+            // Copies 80 pt apart put one on the line, in the middle of the page.
+            let spacing = 8_000.0 / width;
+            scatter.spacing = (spacing, spacing);
+            let brush = Brush { name: "Type".into(), kind: BrushKind::Scatter(scatter) };
             vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
             let below = filled(doc.alloc_id(), 100.0, black);
             doc.insert(doc.default_layer(), 0, below).unwrap();
-            let mut line = brush_line(doc.alloc_id(), Paint::solid(white), "Type");
-            line.transform(Affine::translate((40.0, 20.0)), false);
-            line.appearance.stroke_mut().unwrap().overprint = overprint;
+            let line_id = line.id;
             doc.insert(doc.default_layer(), 1, line).unwrap();
-            for (name, printed) in [("prepared", super::super::printed_document(&doc, &settings)), ("file", printed_plate(&doc, settings.clone()))] {
-                let pixels = render_artboard(&printed);
-                let inside = || (20..80).flat_map(|y| (20..80).map(move |x| (x, y)));
-                let count = |shows: &dyn Fn([u8; 3]) -> bool| inside().filter(|&(x, y)| shows(pixels.over_white(x, y))).count();
-                let letter = count(&|[r, g, b]| r.min(g).min(b) > 200);
-                let graphic = count(&|[r, g, b]| r.min(g) > 200 && b < 100);
-                assert!((20..1000).contains(&letter), "{name}, overprint: {overprint}: the white letter on {letter} pixels");
-                assert_eq!(graphic > 20, !overprint, "{name}, overprint: {overprint}: the yellow graphic on {graphic} pixels");
+            for overprint in [true, false] {
+                doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().overprint = overprint;
+                let prepared = super::super::printed_document(&doc, &settings);
+                for (name, printed) in [("prepared", prepared), ("file", printed_plate(&doc, settings.clone()))] {
+                    let pixels = render_artboard(&printed);
+                    let colors = || (20..80).flat_map(|y| (20..80).map(move |x| (x, y))).map(|(x, y)| pixels.over_white(x, y));
+                    let letter = colors().filter(|&[r, g, b]| r.min(g).min(b) > 200).count();
+                    let saturated = colors().filter(|&[r, g, b]| r.max(g).max(b) - r.min(g).min(b) > 100).count();
+                    assert!((20..1000).contains(&letter), "{picture}, {name}, overprint={overprint}: the white letter on {letter} pixels");
+                    assert_eq!(saturated > 20, !overprint, "{picture}, {name}, overprint={overprint}: the picture on {saturated} pixels");
+                }
             }
         }
     }

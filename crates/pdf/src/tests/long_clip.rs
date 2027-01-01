@@ -468,6 +468,24 @@ fn opaque_art_in_a_filled_clipping_path_is_drawn_part_by_part_in_a_file_without_
     assert!(draws(&pdf) > 1, "the image is drawn part by part");
 }
 
+/// Art that can't be drawn over itself keeps a long clipping path with a fill whole in a file without masks. The
+/// fill is painted once, below the art.
+#[test]
+fn a_filled_clipping_path_kept_whole_in_a_file_without_masks_paints_its_fill_once() {
+    let mut d = shaded_squares(|shade| shade.appearance.set_fill(pattern_paint("Tile")));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile())]));
+    let clip = d.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    d.node_mut(clip).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.too_long(), 1, "{found:?}");
+    assert_eq!(draws(&pdf), 1, "the image is drawn once");
+    let below = outlines(&pdf[..pdf.find(" Do\n").unwrap()]);
+    let length = below.fills.iter().sum::<f64>();
+    assert!((360_000.0..720_000.0).contains(&length), "the fill is painted once below the image: {below:?}");
+}
+
 /// The fill of clipping type can show outside its letters, as an underline does, so it is drawn in the whole
 /// outline. The image in the type is still drawn part by part.
 #[test]

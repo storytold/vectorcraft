@@ -852,12 +852,12 @@ impl Brush {
 
     /// The numbered brush tiles that `stroke` of `n` can draw. For a Pattern brush, `path` supplies
     /// the outline when the stroke's path is drawn as stored. Closed paths use no start or end tiles,
-    /// and paths without corners use no corner tiles. All tiles count when no path is supplied,
-    /// the stroke follows a mounted path or has dashes, or the object or stroke has effects.
+    /// and paths without corners use no corner tiles. A Pattern brush does not draw the dashes of its
+    /// stroke, so they change nothing here. All tiles count when no path is supplied, the stroke
+    /// follows a mounted path, or the object or stroke has effects.
     pub fn drawn_art(&self, n: &Node, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> Vec<(usize, &Node)> {
         let BrushKind::Pattern(p) = &self.kind else { return self.numbered_art() };
-        let follows_path =
-            n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
+        let follows_path = n.appearance.effects.is_empty() && stroke.effects.is_empty() && n.extras().mounted_stroke_path.is_none();
         let path = if follows_path { path() } else { None };
         let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path_in_file(stroke, &path)));
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()

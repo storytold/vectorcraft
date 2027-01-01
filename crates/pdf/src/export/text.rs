@@ -367,9 +367,10 @@ impl Exporter<'_> {
     /// Whether the fill of run `run` in `style` fills the outlines of its characters (`glyphs`: the glyphs by
     /// run), over which they are written as invisible text: an area paint ([`Self::area_paint`]), a see-through
     /// fill on characters with bars, with color glyphs or that meet across text objects ([`fill_spans_overlap`]),
-    /// or in a run with color glyphs a gradient without ink drawn through a soft mask ([`Self::without_ink`]).
+    /// or in a run with color glyphs a gradient without ink drawn through a soft mask ([`Self::without_ink`]) and
+    /// any fill where those glyphs darken as pictures ([`CharStyle::outlines_darken`]).
     /// Color glyphs paint themselves, whatever the fill, so they are drawn after the outlines and not as text
-    /// with that opacity or in that mask.
+    /// with that opacity, in that mask or without that blend mode.
     /// [`Self::may_fill_outlines`] is the part of this that does not depend on the art around the type.
     fn fills_outlines(
         &mut self,
@@ -393,7 +394,11 @@ impl Exporter<'_> {
         if !self.may_fill_outlines(style, colored, joined) {
             return false;
         }
-        if !joined && style.fill_opacity >= 1.0 && !matches!(fill, Paint::Gradient(g) if self.inkless_blend(g) == Some(true)) {
+        if !joined
+            && style.fill_opacity >= 1.0
+            && !style.outlines_darken
+            && !matches!(fill, Paint::Gradient(g) if self.inkless_blend(g) == Some(true))
+        {
             return false;
         }
         // Invisible text skips color glyphs.
@@ -411,7 +416,7 @@ impl Exporter<'_> {
         let masks = colored && self.holds_groups() && self.file_images_keep_inks();
         self.area_paint(fill, true)
             || joined
-            || (colored && opacity < 1.0 && !fill.is_none())
+            || (colored && (opacity < 1.0 || style.outlines_darken) && !fill.is_none())
             || (masks && matches!(fill, Paint::Gradient(g) if self.gradient_without_ink(g) == Some(true)))
     }
 

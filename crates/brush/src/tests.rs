@@ -4913,9 +4913,9 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
     let doc = Document::new(100.0, 100.0);
     let white = Paint::solid(Color::gray(0.0));
     let stroke = StrokeLayer::new(white.clone(), 1.0);
-    let marks_overprint = |brush: &Brush, path: &BezPath| {
+    let marks_overprint = |brush: &Brush, path: &BezPath, stroke: &StrokeLayer| {
         let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
-        brush.marks_overprint(&doc, &n, &stroke, &mut |p| *p == white)
+        brush.marks_overprint(&doc, &n, stroke, &mut |p| *p == white)
     };
     let straight = line(0.0, 0.0, 100.0, 0.0);
     let black = |colorization: Colorization, brightness_jitter: f64| {
@@ -4928,7 +4928,7 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
         ("tints that can get darker", black(Colorization::Tints, 25.0), true),
         ("a pen", calli(0.0, 1.0, 4.0), false),
     ] {
-        assert_eq!(marks_overprint(&brush, &straight), want, "{name}");
+        assert_eq!(marks_overprint(&brush, &straight, &stroke), want, "{name}");
     }
     let mut side = rect_art(4.0, 4.0);
     side.appearance.fill_mut().unwrap().paint = white.clone();
@@ -4942,8 +4942,11 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
         }),
     };
     let corner = BezPath::from_svg("M0 50 L50 50 L50 0").unwrap();
-    assert!(!marks_overprint(&pattern, &straight));
-    assert!(marks_overprint(&pattern, &corner));
+    assert!(!marks_overprint(&pattern, &straight, &stroke));
+    let dash = vectorcraft_doc::Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false };
+    let dashed = StrokeLayer { dash: Some(dash), ..stroke.clone() };
+    assert!(!marks_overprint(&pattern, &straight, &dashed));
+    assert!(marks_overprint(&pattern, &corner, &stroke));
 }
 
 #[test]
@@ -7582,7 +7585,8 @@ fn tapered_stroke_scales_proportionally_at_100_50_and_10_percent() {
 }
 
 /// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
-/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+/// tile has a color of its own here. Dashes in the stroke change neither. All tiles count without a path or for a
+/// stroke with an effect.
 #[test]
 fn drawn_art_is_the_tiles_that_the_path_takes() {
     let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
@@ -7629,6 +7633,11 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            let dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
+            let dashed = StrokeLayer { dash, ..stroke(1.0) };
+            let shown: Vec<usize> = brush.drawn_art(&n, &dashed, || n.stroke_path()).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(shown, seen, "{what}, with dashes");
+            assert_eq!(art_colors(&stroke_pieces(&doc, &brush, path, &dashed)), pieces, "{what}, with dashes");
             // The path as a placed file that is reflected shows it, where its turns go the other way.
             let flip = Affine::scale_non_uniform(-1.0, 1.0);
             let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
