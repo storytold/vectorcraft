@@ -1888,6 +1888,23 @@ fn a_mask_stops_counting_once_its_image_has_it() {
     }
 }
 
+/// The samples of an image without transfer functions stop counting before its mask's data is read, so the
+/// two fit where the image fits alone.
+#[test]
+fn the_samples_of_an_image_stop_counting_before_its_mask_is_read() {
+    const PIXELS: usize = 512 * 512;
+    let program = "/DeviceRGB setcolorspace gsave 80 80 scale << /ImageType 3 /InterleaveType 3 \
+         /DataDict << /ImageType 1 /Width 512 /Height 512 /BitsPerComponent 16 /Decode [0 1 0 1 0 1] /ImageMatrix [512 0 0 -512 0 512] \
+         /DataSource <ffff00000000> >> \
+         /MaskDict << /ImageType 1 /Width 512 /Height 512 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [512 0 0 -512 0 512] \
+         /DataSource <00> >> >> image grestore ";
+    // A pixel takes 6 bytes of samples and 4 of RGBA. The mask's sample, one byte more, doesn't fit besides them.
+    let (used, image, warnings) = run_with_memory(program, 10 * PIXELS + PIXELS / 2);
+    assert_eq!(image.mime, "image/png");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((4 * PIXELS..4 * PIXELS + PIXELS / 2).contains(&used), "{used} bytes");
+}
+
 /// An image that fails while it is read stops counting the buffers it was read into, so the
 /// program goes on with the memory it had.
 #[test]
@@ -1905,15 +1922,20 @@ fn an_image_that_fails_stops_counting_its_buffers() {
         format!("1000 1000 8 {M} {{ stop }} image"),
         masked(1, "{ stop }", "<00>"),
         masked(2, "{ stop }", "<00>"),
-        // The mask's own source fails once the image is read.
+        // The mask's own source fails once the image is read, or once its samples are when it has transfer
+        // functions, which wait for the mask's data.
         masked(3, "<c0>", "{ stop }"),
+        format!("{{1 exch sub}} settransfer {}", masked(3, "<c0>", "{ stop }")),
         // The tint transform fails once the pixels are counted.
         format!(
             "[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def \
              << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1 0 1] /ImageMatrix {M} /DataSource <c0> >> image"
         ),
-        // The same once the samples of the image's mask are counted too.
-        format!("[/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def {}", masked(3, "<c0>", "<00>")),
+        // The same with transfer functions, once the samples of the image's mask are counted too.
+        format!(
+            "{{1 exch sub}} settransfer [/DeviceN [/A /B] /DeviceGray {{ bad {{ stop }} if pop }}] setcolorspace /bad true def {}",
+            masked(3, "<c0>", "<00>")
+        ),
         // The same once the image's ink amounts are counted too: no ink at all fails, each ink alone
         // doesn't.
         format!(

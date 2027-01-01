@@ -1131,12 +1131,18 @@ impl Interp<'_> {
         Ok(Some(img))
     }
 
-    /// The pixels of an image whose samples are read, and those of its `mask`, unless that is too large to
-    /// read. The mask's data is read before the image's colors are made, as its procedures can paint other art
-    /// too ([`Tones::for_images`]). Nothing stays counted when one of them fails.
-    fn masked_pixels(&mut self, image: Samples, mask: Spec) -> Res<(Pixels, Option<Pixels>)> {
-        let mask = self.read_image(mask).inspect_err(|_| self.unalloc(image.bytes))?;
-        let image = self.image_pixels(image).inspect_err(|_| self.unalloc(mask.as_ref().map_or(0, |mask| mask.bytes)))?;
+    /// The pixels of an image whose `samples` are read, and those of its `mask`, unless that is too large to
+    /// read. Nothing stays counted when one of them fails.
+    fn masked_pixels(&mut self, samples: Samples, mask: Spec) -> Res<(Pixels, Option<Pixels>)> {
+        if samples.image.tones.is_none() {
+            let image = self.image_pixels(samples)?;
+            let mask = self.decode_image(mask).inspect_err(|_| self.unalloc(image.bytes()))?;
+            return Ok((image, mask));
+        }
+        // The procedures that give the mask's data can paint other art before the image, whose functions are
+        // those of the page then ([`Tones::for_images`]): its colors wait for that data, with both samples held.
+        let mask = self.read_image(mask).inspect_err(|_| self.unalloc(samples.bytes))?;
+        let image = self.image_pixels(samples).inspect_err(|_| self.unalloc(mask.as_ref().map_or(0, |mask| mask.bytes)))?;
         let mask = mask.map(|mask| self.image_pixels(mask)).transpose().inspect_err(|_| self.unalloc(image.bytes()))?;
         Ok((image, mask))
     }
