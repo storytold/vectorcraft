@@ -21,6 +21,7 @@
 
 use vectorcraft_doc::appearance::AppearanceItem;
 
+use super::containers::{merge_group_attributes, remove_group};
 use super::legacy_object::last_kept;
 use super::ops::{remove_inherited_look_locks, show_look_members, stand_for};
 use super::{Node, NodeId, NodeKind, Paint, Reader, V};
@@ -34,6 +35,8 @@ pub(super) const TAG: &str = "Adobe_Brushed_Path"; // brand-ok: the tag's name i
 const MAX_RECORD: usize = 4096;
 /// The name the path's brush goes by while [`Reader::style_marker`] reads it as an art style.
 const STYLE: &str = "brushed path of a version 8 file";
+/// The note for a path that takes the place of its group when they have more tags than one object can.
+pub(crate) const GROUP_TAGS: &str = "some brushed paths are in groups with more object tags than they can take on: the last ones are left out";
 
 /// A brushed path whose `XP` was read, its record being read from the `%` lines after it.
 #[derive(Debug)]
@@ -155,7 +158,8 @@ impl Reader<'_> {
                 self.keep_brushed_look(&object);
             }
         }
-        // The tags that follow are the brushed path's.
+        // The tags and the state block that follow are the brushed path's.
+        self.plugin_group = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.set_after_object(true);
     }
 
@@ -171,7 +175,8 @@ impl Reader<'_> {
     }
 
     /// Take out the path on `%_` lines before what its brush drew, the last object, which is on `%_`
-    /// lines too when `hidden` and is the group `drawn_ended`. `None`, with nothing taken out, when the
+    /// lines too when `hidden` and is the group `drawn_ended`. A path alone in its group has the group's
+    /// state, and its name and attributes where it has none. `None`, with nothing taken out, when the
     /// last two objects aren't those.
     fn take_brushed_source(&mut self, hidden: bool, drawn_ended: Option<NodeId>) -> Option<Node> {
         let children = &self.frames.last()?.children;
@@ -189,7 +194,7 @@ impl Reader<'_> {
         let frame = self.frames.last_mut()?;
         // Text of an older format version with no art after the drawn art goes, as in `plugin_group_ended`.
         frame.children.truncate(drawn + 1);
-        let mut source = super::containers::remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
+        let mut source = remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         show_look_members(&mut source, &self.own_states, &self.joined_hidden);
         // A group of several objects isn't a brushed path; it goes all the same.
         let NodeKind::Group { children, .. } = &source.kind else { return Some(source) };
@@ -200,6 +205,10 @@ impl Reader<'_> {
             self.lock_origins.replace(object.id, &source);
         }
         object.locked |= source.locked;
+        object.name = object.name.take().or_else(|| source.name.clone());
+        if source.extras().attrs.as_deref().is_some_and(|attrs| !merge_group_attributes(&mut object, attrs)) {
+            self.warn(GROUP_TAGS);
+        }
         if self.partly_read.contains(&source.id) {
             self.partly_read.insert(object.id);
         }

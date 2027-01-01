@@ -209,6 +209,8 @@ mod types;
 
 pub(crate) use art::{IN_PLACED_EPS, join_and, linked_content_key};
 use art::{included_document, preview_png};
+#[cfg(test)]
+pub(crate) use brushed_path::GROUP_TAGS;
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT, WRAPAROUND_TRANSPARENCY};
@@ -268,11 +270,12 @@ mod legacy_text;
 
 /// What the notes of this reader start with that say something of the file is left out or opens changed, besides
 /// those that [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 37] = [
+pub(crate) const READ_LOSSES: [&str; 38] = [
     art::IMAGE_CUT_SHORT,
     art::IMAGE_REDUCED,
     art::MESH_LINKS_LIMIT,
     assets::CUT,
+    brushed_path::GROUP_TAGS,
     containers::GROUP_EFFECTS_NOT_COPIED,
     containers::GROUP_NOT_CLIPPED,
     containers::GROUPED_TYPE_TAGS,

@@ -2629,18 +2629,11 @@ impl<'a> Reader<'a> {
         Some(slot)
     }
 
-    /// Give type its group's attributes where it has none of its own. Keep the type's tags first, then as many of the
-    /// group's as fit. The first tag with a given name counts where the name is written once, as in SVG.
+    /// [`merge_group_attributes`] for type, with a note on the tags that don't fit.
     fn merge_type_attributes(&mut self, slot: &mut Node, attrs: &ObjectAttributes) {
-        let own = slot.clone();
-        let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
-        if attrs.data.len() > room {
+        if !merge_group_attributes(slot, attrs) {
             self.warn(GROUPED_TYPE_TAGS);
         }
-        slot.extras_mut().attrs = Some(Box::new(attrs.clone()));
-        slot.edit_attrs(|a| a.data.truncate(room));
-        take_attributes(slot, &own);
-        slot.edit_attrs(|a| a.data.rotate_left(attrs.data.len().min(room)));
     }
 
     /// Make the XML ids and the asset members that name a group whose type took its place
@@ -6013,6 +6006,19 @@ pub(super) struct PathStates {
     looked: usize,
     /// Did they get it back after another took its place ([`Reader::restore_paths_transparency`])?
     restored: bool,
+}
+
+/// Give `object` the attributes `attrs` of the group whose place it takes where it has none of its own. Keep its own tags
+/// first, then as many of the group's as fit. The first tag with a given name counts where the name is written once, as in
+/// SVG. Returns whether all of the group's fit.
+pub(super) fn merge_group_attributes(object: &mut Node, attrs: &ObjectAttributes) -> bool {
+    let own = object.clone();
+    let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
+    object.extras_mut().attrs = Some(Box::new(attrs.clone()));
+    object.edit_attrs(|a| a.data.truncate(room));
+    take_attributes(object, &own);
+    object.edit_attrs(|a| a.data.rotate_left(attrs.data.len().min(room)));
+    attrs.data.len() <= room
 }
 
 /// Remove a group and the lifted masks immediately before it, adjusting the places of the remaining clipping paths and wrap

@@ -31872,6 +31872,62 @@ fn a_version_8_brush_fallback_keeps_the_paths_state() {
     assert!(drawn.visible && !drawn.locked, "{a:#?}");
 }
 
+/// A version 8 path that comes out of its group has the group's tags after its own, and the group's name and
+/// URL where it has none, also as its drawn look. A note tells of the tags that don't fit.
+#[test]
+fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let state = |name: &str, tags: &str| {
+        format!("%_/ArtDictionary :\n%_({name}) /String (AIArtName) ,\n%_;\n%_\n%_/AdobeURL (https://example.com/{name}) XT\n{tags}")
+    };
+    let of_group = state("group", "%_/Role (group) XT\n%_/Source (original) XT\n");
+    let group_tags = [tag("Role", "group"), tag("Source", "original")];
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_U\n", &format!("%_U\n{of_group}"));
+        for (own, name, kept) in [(0, "group", 2), (62, "path", 2), (63, "path", 1)] {
+            let of_path = if own == 0 { String::new() } else { state("path", &"%_/Role (path) XT\n".repeat(own)) };
+            let r = read_ok(&format!("{def}{}", layer(&path.replace("%_S\n", &format!("%_S\n{of_path}")))));
+            let a = art(&r.doc);
+            let [object] = a.as_slice() else { panic!("{what}, {own}: {a:#?}") };
+            assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}, {own}: {a:#?}");
+            assert_eq!(object.name.as_deref(), Some(name), "{what}, {own}");
+            let (url, tags) = tags(object);
+            assert_eq!(url, format!("https://example.com/{name}"), "{what}, {own}");
+            let mut expected = vec![tag("Role", "path"); own];
+            expected.extend(group_tags.iter().take(kept).cloned());
+            assert_eq!(tags, expected, "{what}, {own}");
+            assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}, {own}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A state block after the record of a version 8 brushed path, before or after its tag, is the path's, live and
+/// as its drawn look. One that ends as a layer's does is the layer's.
+#[test]
+fn a_state_block_after_a_version_8_brush_record_is_the_paths() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let tag = "/Adobe_Brushed_Path () XT\n";
+    let (set, plain) = ((0.5, BlendMode::Multiply, true, Knockout::On, true), (1.0, BlendMode::Normal, false, Knockout::Off, false));
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
+        for (end, of_path, of_layer) in [(6, set, plain), (7, plain, set)] {
+            let state = format!("1 0.5 1 1 1 Xy\n0 0 Xd\n{end} () XW\n");
+            for after in [format!("{state}{tag}"), format!("{tag}{state}")] {
+                let doc = read_ok(&format!("{def}{}", layer(&path.replace(tag, &after)))).doc;
+                let a = art(&doc);
+                let [object] = a.as_slice() else { panic!("{what}, {after}: {a:#?}") };
+                assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}, {after}: {a:#?}");
+                let of = |n: &Node| (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+                assert_eq!((of(object), of(&doc.layers[0])), (of_path, of_layer), "{what}, {after}");
+            }
+        }
+    }
+}
+
 /// The settings a version 8 file's path gives its brush are the stroke's own where they differ from the
 /// brush's and draw the path's look: a Calligraphic diameter, and an Art width.
 #[test]
