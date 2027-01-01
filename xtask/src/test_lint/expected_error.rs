@@ -7,8 +7,10 @@
 //! - the code around a block or a closure that gives it, and the calls of the helper that holds it.
 //!
 //! The test expects an error when the code at one of these places calls one of the [`REFUSALS`] on what it makes from the
-//! value, or has an `Err` beside it. A test with `#[should_panic]` expects one too. A variant whose code only fails the test
-//! tells the opposite: `Err(e) => panic!("{e}")` takes the value without an error, and `Ok(_) => panic!()` expects one.
+//! value, or has an `Err` beside it. A test with `#[should_panic]` expects one too. An `is_ok` that is not said to be true,
+//! as in `assert!(!install(text).is_ok())`, counts as an expected error, and an `is_err` that is said to be false does not.
+//! A variant whose code only fails the test tells the opposite: `Err(e) => panic!("{e}")` takes the value without an error,
+//! and `Ok(_) => panic!()` expects one.
 //!
 //! An error of something else leaves a doubt: one that a loop or a helper with the value also names, and one of a local
 //! that the code uses with the value, as in `store.add(text); assert!(store.load().is_err());`. In doubt the test counts
@@ -21,10 +23,13 @@ use std::ops::Range;
 
 use super::command_params::block_start;
 use super::double_borrow::{holds_fields, is_labeled, last_word, statement};
-use super::flow::{Callable, Span, arguments, binding, callables, called, holder, is_declared, is_method, locals, plain_let, receiver, unnamed};
+use super::flow::{
+    Callable, Span, arguments, binding, callables, called, holder, is_declared, is_method, locals, path_start, plain_let, receiver, unnamed,
+};
 use super::name_scopes::binders;
 use super::{
-    File, block_like_close, conditional_body, enclosing_open, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws, words,
+    File, block_like_close, conditional_body, enclosing_open, is_ident, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws,
+    split_args, words,
 };
 
 /// The methods that take the error of a result, or tell that it has one.
@@ -66,9 +71,10 @@ struct Search<'f> {
     all: Vec<Callable>,
 }
 
-/// Whether the test expects an error from the code that gets the `value`.
-pub(super) fn expects_error(file: &File, value: Span) -> bool {
+/// The statements that the `value` goes through. `None` when the test expects an error from the code that gets it.
+pub(super) fn taken_by(file: &File, value: Span) -> Option<Vec<Span>> {
     let m = &file.m[..];
+    let mut statements = vec![];
     let search = Search { file, all: callables(m) };
     let (mut places, mut seen) = (vec![Place { span: value, is_passed: false, is_beside: false }], HashSet::new());
     let (mut in_doubt, mut is_taken, mut is_written, mut fails_later) = (false, false, false, false);
@@ -80,8 +86,9 @@ pub(super) fn expects_error(file: &File, value: Span) -> bool {
         let (code, (at, end)) = (search.code(place), place.span);
         if !place.is_beside {
             if search.is_refused(&code, at) {
-                return true;
+                return None;
             }
+            statements.push(code.statement);
             is_taken |= search.is_taken(&code, at);
             is_written |= code.calls.iter().any(Call::writes);
             fails_later |= search.function(at).is_some_and(|(_, close)| names_error(m, (code.statement.1, close)));
@@ -94,7 +101,8 @@ pub(super) fn expects_error(file: &File, value: Span) -> bool {
         places.extend(search.passed(takers, place));
         places.extend(search.named(&code, place));
     }
-    (in_doubt || is_written && fails_later) && !is_taken
+    let expects_error = (in_doubt || is_written && fails_later) && !is_taken;
+    (!expects_error).then_some(statements)
 }
 
 /// The statement, or the value of a `match` arm, that holds `at`.
@@ -121,20 +129,63 @@ impl Search<'_> {
         self.all.iter().map(|c| c.span).filter(|&(from, to)| from < at && at < to).min()
     }
 
-    /// Whether the code expects an error from what it makes of the value at `at`.
+    /// Whether the code expects an error from what it makes of the value at `at`. An `is_ok` counts as one unless the code
+    /// says that it is true, and an `is_err` does not count when the code says that it is false.
     fn is_refused(&self, code: &Code, at: usize) -> bool {
         let test = self.file.tests.iter().find(|t| t.open < at && at < t.close);
-        code.calls.iter().any(|call| REFUSALS.contains(&call.name))
-            || self.has_variant(code, at, b"Err", false)
+        let refuses = |(index, call): (usize, &Call)| REFUSALS.contains(&call.name) && !self.is_denied(code, index, b"is_err");
+        let first = code.calls.iter().position(|call| ACCEPTED.contains(&call.name));
+        let asks = |&index: &usize| [&b"is_ok"[..], b"is_ok_and"].contains(&code.calls[index].name);
+        let matched = self.matched(code);
+        code.calls.iter().enumerate().any(refuses)
+            || first.filter(asks).is_some_and(|index| self.says(code, index) != Some(true))
+            || self.has_variant(code, at, b"Err", false) && matched != Some(Some(false))
+            || self.has_variant(code, at, b"Ok", false) && matched.is_some_and(|says| says != Some(true))
             || self.has_variant(code, at, b"Ok", true)
             || test.is_some_and(|t| should_panic_attr(&self.file.m, t.attr, t.fn_at))
     }
 
-    /// Whether the code takes the value at `at` without an error. A call does not tell it when its other arguments name an
-    /// error, as in `with_plugin(text, || assert!(load().is_err())).unwrap()`.
+    /// Whether the code, which does not expect an error, takes the value at `at` without one. A call does not tell it when
+    /// its other arguments name an error, as in `with_plugin(text, || assert!(load().is_err())).unwrap()`.
     fn is_taken(&self, code: &Code, at: usize) -> bool {
         let mut plain = code.calls.iter().take_while(|call| !call.writes() && !names_error(&self.file.m, call.args));
-        plain.any(|call| ACCEPTED.contains(&call.name)) || self.has_variant(code, at, b"Ok", false) || self.has_variant(code, at, b"Err", true)
+        plain.any(|call| ACCEPTED.contains(&call.name))
+            || (0..code.calls.len()).any(|index| self.is_denied(code, index, b"is_err"))
+            || self.has_variant(code, at, b"Ok", false)
+            || self.has_variant(code, at, b"Err", true)
+            || self.has_variant(code, at, b"Err", false) && self.matched(code) == Some(Some(false))
+    }
+
+    /// Whether the call at `index` is the method `name`, and the code says that it gives `false`.
+    fn is_denied(&self, code: &Code, index: usize, name: &[u8]) -> bool {
+        code.calls[index].name == name && self.says(code, index) == Some(false)
+    }
+
+    /// What the code says of the `matches!` that has the value, as [`Search::says`] tells it. `None` without a `matches!`.
+    fn matched(&self, code: &Code) -> Option<Option<bool>> {
+        code.calls.iter().position(|call| call.name == b"matches").map(|index| self.says(code, index))
+    }
+
+    /// Whether the code says that the call at `index` gives `true` or `false`: in an assertion, or as the condition of an
+    /// `if` or a `while`. `None` when the code does not tell it, as in `let ok = install(text).is_ok();` and
+    /// `assert_eq!(install(text).is_ok(), expected)`.
+    fn says(&self, code: &Code, index: usize) -> Option<bool> {
+        let m = &self.file.m[..];
+        let from = code.statement.0;
+        let (is_true, span) = stated(m, expression(m, &code.calls[index]))?;
+        let around: Vec<usize> =
+            std::iter::successors(enclosing_open(m, span.0), |&open| enclosing_open(m, open)).take_while(|&open| open >= from).collect();
+        // `!(ready && install(text).is_ok())` and `!texts.iter().any(|text| install(text).is_ok())`.
+        let in_negation = around.iter().any(|&open| is_negated(m, open));
+        if in_negation || code.calls[index + 1..].iter().any(|outer| is_negated(m, expression(m, outer).0)) {
+            return None;
+        }
+        let statement = &m[skip_ws(m, from)..];
+        let is_condition = [&b"if "[..], b"while "].into_iter().any(|word| statement.starts_with(word));
+        if !is_condition && !around.iter().any(|&open| is_macro(m, open)) {
+            return None;
+        }
+        Some(is_true == compared(m, span)?)
     }
 
     /// Whether the statement has the `variant` of a result for the value at `at`, as in `install(text) == Err(…)` and
@@ -313,6 +364,94 @@ fn calls_with(m: &[u8], from: usize, value: Span) -> Vec<Call<'_>> {
             }
         }
     }
+}
+
+/// The expression that ends with `call`, with what a method is called on.
+fn expression(m: &[u8], call: &Call) -> Span {
+    let (open, close) = call.args;
+    // The name of a method comes without its arguments.
+    let last = if open == close { matching(m, skip_turbofish(m, skip_ws(m, open))).unwrap_or(open) } else { close };
+    let end = (last + 1).min(m.len());
+    let head = m[..open].trim_ascii_end();
+    let head = head.strip_suffix(b"!").unwrap_or(head);
+    let Some(at) = head.strip_suffix(call.name).map(<[u8]>::len) else { return (open, end) };
+    let is_member = m[..at].trim_ascii_end().ends_with(b".");
+    (if is_member { receiver(m, at).0 } else { path_start(m, at) }, end)
+}
+
+/// Whether a `!` stands before the expression at `at`. The `!` of a macro is none.
+fn is_negated(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end().strip_suffix(b"!");
+    head.is_some_and(|head| head.last().is_none_or(|&c| !is_ident(c)))
+}
+
+/// Whether the boolean expression `span` is true when the one around it is: each `!`, and a comparison with `true` or
+/// `false`, can turn it around. With the span of the one around it. `None` when it is compared with another value, or when
+/// a `||` can do without it.
+fn stated(m: &[u8], (mut from, mut to): Span) -> Option<(bool, Span)> {
+    let mut is_true = true;
+    loop {
+        let (head, next) = (m[..from].trim_ascii_end(), skip_ws(m, to));
+        let rest = &m[next..];
+        let is_group = head.ends_with(b"(") && rest.starts_with(b")") && {
+            let open = head.len() - 1;
+            let before = m[..open].trim_ascii_end().last();
+            is_negated(m, open) || before.is_none_or(|&c| !is_ident(c) && !b"!>)]".contains(&c))
+        };
+        if is_negated(m, from) {
+            is_true = !is_true;
+            from = head.len() - 1;
+        } else if rest.starts_with(b"==") || rest.starts_with(b"!=") {
+            let (start, end) = name_at(m, skip_ws(m, next + 2));
+            is_true ^= boolean(&m[start..end])? != rest.starts_with(b"==");
+            to = end;
+        } else if is_group {
+            (from, to) = (head.len() - 1, next + 1);
+        } else {
+            let is_open = [&b"=="[..], b"!=", b"||"].into_iter().any(|operator| head.ends_with(operator)) || rest.starts_with(b"||");
+            return (!is_open).then_some((is_true, (from, to)));
+        }
+    }
+}
+
+fn boolean(text: &[u8]) -> Option<bool> {
+    match text {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}
+
+/// What the `assert_eq!` or the `assert_ne!` around the boolean expression `span` says that it is, also in a tuple.
+/// `Some(true)` without such a macro, and `None` when the other side is not written out.
+fn compared(m: &[u8], mut span: Span) -> Option<bool> {
+    let mut path = vec![];
+    loop {
+        let Some(open) = enclosing_open(m, span.0) else { return Some(true) };
+        let close = matching(m, open).unwrap_or(m.len());
+        let args = split_args(m, open + 1, close);
+        let is_whole = |&(from, to): &Span| m[from..to].trim_ascii().len() == span.1 - span.0 && from <= span.0 && span.1 <= to;
+        let Some(index) = args.iter().position(is_whole) else { return Some(true) };
+        let head = m[..open].trim_ascii_end();
+        let name = head.strip_suffix(b"!").map_or(&b""[..], last_word);
+        if name.ends_with(b"assert_eq") || name.ends_with(b"assert_ne") {
+            let Some(other) = 1usize.checked_sub(index) else { return Some(true) };
+            let other = path.iter().rev().try_fold(*args.get(other)?, |side, &index| tuple(m, side)?.get(index).copied())?;
+            return Some(boolean(m[other.0..other.1].trim_ascii())? == name.ends_with(b"eq"));
+        }
+        if m[open] != b'(' || !matches!(head.last(), Some(b'(' | b',')) {
+            return Some(true);
+        }
+        path.push(index);
+        span = (open, close + 1);
+    }
+}
+
+/// The values of the tuple that is all of `span`.
+fn tuple(m: &[u8], (from, to): Span) -> Option<Vec<Span>> {
+    let open = skip_ws(m, from);
+    let close = matching(m, open).filter(|&close| m[open] == b'(' && m[close + 1..to].trim_ascii().is_empty())?;
+    Some(split_args(m, open + 1, close))
 }
 
 /// Whether the statement gives the `value` to the names that are bound at `by`: in the pattern of its `let`, its loop or
