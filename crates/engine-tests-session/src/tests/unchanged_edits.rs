@@ -773,6 +773,52 @@ fn a_batch_keeps_redo_when_a_step_that_ends_the_edit_is_between_moves_that_take_
     }
 }
 
+#[test]
+fn canceling_moves_keep_the_redo_created_by_an_undo_in_the_batch() {
+    let (mut s, square) = isolated_square();
+    let by = |dx| move_object(square, dx);
+    run(&mut s, "object.move", by(5)["params"].clone());
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    assert_eq!((left_edge(&s, square), count.1), (Some(10.0), 1));
+
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    run(&mut s, "command.batch", json!({"commands": [by(1), undo, by(2), leave, by(-2)]}));
+
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(11.0), (count.0 + 1, 0)));
+}
+
+#[test]
+fn clearing_automatic_plane_positioning_between_canceling_moves_keeps_redo() {
+    use craft_geom::Point;
+    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+
+    let (mut s, square) = isolated_square();
+    let by = |dx| move_object(square, dx);
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "left"}));
+    run(&mut s, "object.move", by(5)["params"].clone());
+    run(&mut s, "edit.undo", json!({}));
+    let grid = PerspectiveGrid::current(&s.doc().unwrap().doc);
+    let at = grid.to_page(Plane::Left, Point::new(3.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+    let held = run(&mut s, "perspective.plane.infer", json!({"at": [at.x, at.y], "tolerance": 1}));
+    let count = steps(&s);
+    assert_eq!((held["active"].as_bool(), left_edge(&s, square), count.1), (Some(true), Some(10.0), 1));
+
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let clear = json!({"command": "perspective.plane.infer", "params": {"clear": true}});
+    run(&mut s, "command.batch", json!({"commands": [by(2), leave, clear, by(-2)]}));
+
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    assert!(!PerspectiveGrid::positioning(&s.doc().unwrap().doc));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(left_edge(&s, square), Some(15.0));
+    assert!(!PerspectiveGrid::positioning(&s.doc().unwrap().doc));
+}
+
 /// An action on data sets that runs as a step of a batch undoes the last of the steps before it. When its own steps take
 /// each other back, the steps to redo from before the batch stay cleared: they go on from a document without the batch's
 /// earlier move.

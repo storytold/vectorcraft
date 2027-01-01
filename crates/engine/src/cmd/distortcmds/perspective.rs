@@ -46,13 +46,8 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
         return false;
     }
     let (mut g, mut was) = (PerspectiveGrid::current(now), PerspectiveGrid::current(before));
-    g.visible = was.visible;
-    g.plane = was.plane;
-    g.inferred = was.inferred;
-    g.locked = was.locked;
-    g.lock_station = was.lock_station;
-    g.snap = was.snap;
-    g.rulers = was.rulers;
+    let current = g.clone();
+    take_view_changes(&mut g, &current, &was);
     g.attached.clear();
     was.attached.clear();
     if serde_json::to_value(&g).ok() != serde_json::to_value(&was).ok() {
@@ -84,6 +79,20 @@ fn take_view_changes(base: &mut PerspectiveGrid, was: &PerspectiveGrid, now: &Pe
     take(&mut base.plane, was.plane, now.plane);
     take(&mut base.inferred, was.inferred, now.inferred);
     base.keep_positioning_valid();
+}
+
+/// Give `before` the grid view state from `now` for comparing batch steps.
+pub(crate) fn copy_grid_view(now: &Document, before: &mut Arc<Document>) {
+    if now.unknown.get(persp::DOC_KEY) == before.unknown.get(persp::DOC_KEY) {
+        return;
+    }
+    if let (Ok(now), Ok(was)) = (grid_of(now), grid_of(before)) {
+        let mut grid = was.clone();
+        take_view_changes(&mut grid, &was, &now);
+        if grid != was {
+            store_grid(Arc::make_mut(before), &grid);
+        }
+    }
 }
 
 /// Change view state of the grid without an undo step. Undo and Cancel of the edits under way keep that change, and take
