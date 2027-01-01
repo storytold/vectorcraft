@@ -2224,15 +2224,29 @@ pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 /// ([`Document::art_around`]).
 type ArtAround = (String, Option<Arc<Node>>, Option<BakedArt>);
 
-/// What one pass of [`Document::mount_placements`] reads without a source document.
+/// The files placed in others that one pass of [`Document::mount_placements`] reads.
 #[derive(Default)]
-struct MountReads {
-    /// The most files placed in others that it reads in full. `None`: all of them.
+struct NestedReads {
+    /// The most of them that it reads in full. `None`: all of them.
     limit: Option<usize>,
-    /// How many of them it has read.
-    nested: usize,
-    /// What it has read, by the keys that the files are read by. Not those that a limit left out.
-    files: PlacementFiles,
+    /// How many it has read.
+    count: usize,
+    /// Whether it reads each one that it came to, by the key that the file is read by.
+    decided: HashMap<String, bool>,
+}
+
+impl NestedReads {
+    /// Whether the file read by `key` is read in full: as decided for it under another name, else when
+    /// it is `kept` or within the limit. It counts once for all its names.
+    fn admits(&mut self, key: &str, kept: bool) -> bool {
+        if let Some(&admitted) = self.decided.get(key) {
+            return admitted;
+        }
+        let admitted = kept || self.limit.is_none_or(|limit| self.count < limit);
+        self.count += usize::from(admitted);
+        self.decided.insert(key.to_owned(), admitted);
+        admitted
+    }
 }
 
 #[derive(Clone, Default)]
@@ -5197,8 +5211,8 @@ impl Document {
     }
 
     /// Mount private names for placements from a prepared source without making new cache entries. When
-    /// this document is prepared again ([`Self::with_placed_art`]), each file is read once for all the
-    /// names that it has here, by the key that it has in the source.
+    /// this document is prepared again ([`Self::with_placed_art`]), their files are read by the keys that
+    /// they have in the source, and those placed in them count once for all their names.
     pub fn mount_placed_aliases(&mut self, source: &Document, aliases: impl IntoIterator<Item = (String, PlacedDocument)>) {
         let placements = aliases
             .into_iter()
@@ -5224,7 +5238,7 @@ impl Document {
         // theirs take nothing of the read budget from those of the other placements.
         queue.sort_by_key(|(p, ..)| !self.placed_reads.alias_of.contains_key(&p.key));
         // Top-level placements are distinct by key. The read budget counts nested reads only.
-        let mut reads = MountReads { limit: nested_read_limit, ..Default::default() };
+        let mut reads = NestedReads { limit: nested_read_limit, ..Default::default() };
         let mut nested_placements = 0;
         let mut incomplete = false;
         // For each placement with a private name, the keys in `source` and here of its file and of
@@ -5372,24 +5386,20 @@ impl Document {
     ///
     /// With `original`, the key of `p` is a private name for the file of that key. The file is then read by
     /// `original`, as the cache and the reads of an output document ([`Self::keep_placed_read`]) know no
-    /// private name, unless this pass has read it already.
+    /// private name.
     fn read_to_mount(
         &self,
         p: &PlacedDocument,
         original: Option<&str>,
         blob: &ImageBlob,
         depth: usize,
-        reads: &mut MountReads,
+        reads: &mut NestedReads,
     ) -> (Option<Arc<ReadDocument>>, bool) {
         let renamed = original.map(|key| PlacedDocument { key: key.to_owned(), ..p.clone() });
         let file = renamed.as_ref().unwrap_or(p);
-        if let Some(read) = reads.files.get(&file.key) {
-            return (read.clone(), false);
-        }
-        // A private name keeps a file that it shows, also when the other placements use up the budget.
+        // A private name keeps a nested file that it shows when this pass does not come to the original.
         let shown = original.and_then(|_| self.mounted_placement(p)).is_some_and(|read| !read.is_preview());
-        let read_full = depth < MAX_DEPTH && (depth == 0 || shown || reads.limit.is_none_or(|limit| reads.nested < limit));
-        reads.nested += usize::from(read_full && depth > 0);
+        let read_full = depth < MAX_DEPTH && (depth == 0 || reads.admits(&file.key, shown));
         let full = if read_full { full_bytes(file, blob) } else { None };
         let read = full.and_then(|b| read(file, &b)).or_else(|| {
             // A read cached for another caller must not replace the preview when the file
@@ -5399,9 +5409,6 @@ impl Document {
             }
             read_saved_preview(file, blob)
         });
-        if read_full {
-            reads.files.insert(file.key.clone(), read.clone());
-        }
         (read, !read_full)
     }
 
@@ -11301,10 +11308,10 @@ pub(crate) mod tests {
         nested.filter_map(|(key, read)| Some((key.replace(&p.key, ""), Arc::as_ptr(read.as_ref()?)))).collect()
     }
 
-    /// The files placed in one that also has a private name are read once when the document is prepared
-    /// again, and count once toward the limit of that pass. Both names show the same of them, also those
-    /// that the limit of the first pass left out. One of them that the page shows itself, under a private
-    /// name, is read whatever the limit.
+    /// The files placed in one that also has a private name count once toward the limit when the document
+    /// is prepared again. Both names show the same of them, also those that the limit of the first pass
+    /// left out. One of them that the page shows by itself, under a private name, is read whatever the
+    /// limit.
     #[test]
     fn mounted_aliases_prepared_again_share_the_reads_within_the_limit() {
         set_loader(stub_loader);
@@ -11335,29 +11342,35 @@ pub(crate) mod tests {
 
     /// A private name whose file the page no longer shows leaves the limit of nested reads to the page's
     /// files, and keeps the files placed in its own that it shows. One that it shows without its art stays
-    /// in the cache for other documents.
+    /// in the cache for other documents. When the page shows the file too, the limit leaves out the same
+    /// under both names.
     #[test]
     fn mounted_aliases_keep_their_nested_files_when_others_reach_the_limit() {
         set_loader(stub_loader);
-        let [source, mask, other] = ["source", "mask", "other"].map(|name| placed(&format!("alias-kept-{name}")));
-        let mut doc = Document::new(100.0, 100.0);
-        store_with_nested(&mut doc, &source, MAX_PLACED_READS + 1);
-        doc.mount_placed_resources([source.clone()]);
-        let shown = nested_shown(&doc, &source);
-        assert_eq!(shown.len(), MAX_PLACED_READS);
+        for on_page in [false, true] {
+            let [source, mask, other] = ["source", "mask", "other"].map(|name| placed(&format!("alias-kept-{name}-{on_page}")));
+            let mut doc = Document::new(100.0, 100.0);
+            store_with_nested(&mut doc, &source, MAX_PLACED_READS + 1);
+            doc.mount_placed_resources([source.clone()]);
+            let shown = nested_shown(&doc, &source);
+            assert_eq!(shown.len(), MAX_PLACED_READS);
 
-        let mut masked = doc.clone();
-        masked.mount_placed_aliases(&doc, [(source.key.clone(), mask.clone())]);
-        show_below(&mut masked, 900, &mask);
-        store_with_nested(&mut masked, &other, MAX_PLACED_READS);
-        show_below(&mut masked, 901, &other);
-        let left_out = placed(&format!("{}inner-0", prefix(&source.key)));
-        assert!(doc.placed_left_out(&left_out.key));
-        let cached = read(&left_out, &doc.images.get(&left_out.key).unwrap().bytes).unwrap();
-        let again = masked.with_placed_art();
-        assert_eq!(nested_shown(&again, &other).len(), MAX_PLACED_READS);
-        assert_eq!(nested_shown(&again, &mask), shown);
-        assert!(Arc::ptr_eq(&read_cached(&left_out).unwrap(), &cached));
+            let mut masked = doc.clone();
+            masked.mount_placed_aliases(&doc, [(source.key.clone(), mask.clone())]);
+            store_with_nested(&mut masked, &other, MAX_PLACED_READS);
+            show_below(&mut masked, 900, &mask);
+            show_below(&mut masked, 901, &other);
+            if on_page {
+                show_below(&mut masked, 902, &source);
+            }
+            let left_out = placed(&format!("{}inner-0", prefix(&source.key)));
+            assert!(doc.placed_left_out(&left_out.key));
+            let cached = read(&left_out, &doc.images.get(&left_out.key).unwrap().bytes).unwrap();
+            let again = masked.with_placed_art();
+            assert_eq!(nested_shown(&again, &other).len(), MAX_PLACED_READS);
+            assert_eq!(nested_shown(&again, &mask), if on_page { vec![] } else { shown });
+            assert_eq!(read_cached(&left_out).is_some_and(|kept| Arc::ptr_eq(&kept, &cached)), !on_page);
+        }
     }
 
     /// A file mounted again under a private name shows its baked art there, with the names that the
