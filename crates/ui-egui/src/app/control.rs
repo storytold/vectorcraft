@@ -260,6 +260,9 @@ impl VectorcraftApp {
     pub(crate) fn run_control(&mut self, ctx: &egui::Context) {
         if self.channel.is_none() {
             self.answer_pointer_waits(ctx);
+            // A confirm that the closed channel held gets no answer any more, and a hidden window runs no other pass that
+            // drops it.
+            self.poll_held();
             self.end_idle_undo_group(ctx, false);
             return;
         }

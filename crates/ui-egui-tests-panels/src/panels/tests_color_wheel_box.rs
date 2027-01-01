@@ -66,7 +66,7 @@ fn ui_color_wheel_rejects_other_params() {
         (json!({"veiw": "wheel"}), "unknown parameter `veiw`; did you mean `view`?"),
         (json!({"view": "wheel", "chanel": "blue"}), "unknown parameter `chanel`; did you mean `channel`?"),
     ] {
-        assert_eq!(app.run("ui.colorWheel", params.clone()), Err(error.into()), "{params}");
+        assert_eq!(app.run_as_request("ui.colorWheel", params.clone()), Err(error.into()), "{params}");
     }
     assert_eq!(app.ui.color_wheel, Settings { view: View::Box, channel: Channel::Red, ..Default::default() }, "an error changes nothing");
 }

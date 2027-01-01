@@ -1228,6 +1228,35 @@ mod tests {
         assert_eq!(app.command_dialog_label(), Some("Duplicate Artboards"));
     }
 
+    /// A control request can give `ui.paramDialog` a color by its components: the dialog has a color field for it, and OK
+    /// runs the command with the color that the field shows. Components that give no color, and another list, have no field.
+    #[test]
+    fn param_dialog_has_a_field_for_a_color_given_by_its_components() {
+        let (mut app, id) = prepared("paint.setFill");
+        let fill = |app: &VectorcraftApp| {
+            let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+            node.appearance.fill_paint().color().map(|color| color.to_hex())
+        };
+        let request = |params: Value| json!({"command": "paint.setFill", "label": "Fill", "params": params});
+        let before = fill(&app);
+        for (params, key) in [(json!({"color": [1, 0]}), "color"), (json!({"color": {"r": 1}}), "color"), (json!({"ids": [id]}), "ids")] {
+            let refused = app.run_as_request("ui.paramDialog", request(params.clone()));
+            assert_eq!(refused, Err(format!("the dialog has no field for `{key}`: give it in `__params`")), "{params}");
+            assert!(app.command_dialog_id().is_none(), "{params}: no dialog opens");
+        }
+        assert_eq!(fill(&app), before);
+        for (picked, hex) in [(None, "#ff0000"), (Some(json!("#00ff00")), "#00ff00")] {
+            app.run_as_request("ui.paramDialog", request(json!({"color": [1, 0, 0]}))).unwrap();
+            pump(&mut app);
+            if let Some(picked) = picked {
+                set(&mut app, "color", picked);
+            }
+            answer_ok(&mut app);
+            assert!(app.command_dialog_id().is_none(), "{hex}: OK closes the dialog");
+            assert_eq!(fill(&app).as_deref(), Some(hex));
+        }
+    }
+
     /// The dialogs `ui.inspect` lists, by id and key.
     fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
         let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));

@@ -164,6 +164,35 @@ fn a_batch_says_when_the_app_ended_its_undo_group_early() {
     }
 }
 
+/// A step that gets its command or its owner from the result of an earlier step counts as the same step written out: one
+/// that ends the batch's undo group gives no error, and one that names another owner ends no group.
+#[test]
+fn a_batch_reads_the_end_of_its_undo_group_through_references() {
+    for (command, params, told) in
+        [("$0.matches.0.name", json!({}), false), (END, json!({"owner": "$0.matches.1.name"}), true), ("$0.matches.1.name", json!({}), true)]
+    {
+        let answer = |command: &str, params: &Value| {
+            Ok(match command {
+                BEGIN => json!({"began": true}),
+                END => json!({"ended": false}),
+                "document.find" => json!({"matches": [{"name": END}, {"name": "someone else"}]}),
+                _ => {
+                    let step = &params["commands"][0];
+                    json!({"results": [{"ended": step["command"] == END && step["params"].get("owner").is_none()}]})
+                }
+            })
+        };
+        let mut app = App { answer, asked: Vec::new() };
+        let nested = json!({"id": "command.batch", "params": {"commands": [{"command": command, "params": params}]}});
+        let steps = json!([{"id": "document.find", "params": {"name": END}}, nested]);
+        let reply = call_tool(&mut app, "command_batch", &json!({"atomic": true, "steps": steps}));
+        let kept: Value = serde_json::from_str(text(&reply)).unwrap();
+        let error = kept["undoGroupError"].as_str().unwrap_or_default();
+        assert_eq!((reply.is_error, error.contains("ended the batch's undo step before the batch did")), (told, told), "{nested}: {kept}");
+        assert_eq!(kept["completed"], 2, "{nested}: {kept}");
+    }
+}
+
 /// An atomic batch in an undo group that is open already ends only its own group, so the edits in the batch and the ones
 /// after it are one undo step.
 #[test]

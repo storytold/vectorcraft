@@ -652,6 +652,7 @@ impl Session {
             .and_then(|st| st.interaction.as_ref()?.active_appearance_item.as_ref())
             .filter(|row| row.before != row.after && row.after == appearance_item)
             .map(|_| writes);
+        let paint_steps = self.paints_kept_elsewhere(uid).map(|(step, _)| step).collect();
         Some(UndoScope {
             uid,
             id,
@@ -668,6 +669,7 @@ impl Session {
             isolation,
             isolation_changes,
             paint,
+            paint_steps,
             color_mode_paints,
             swatch_edits,
             subject,
@@ -736,7 +738,28 @@ impl Session {
             && self.remembered_paints() == scope.remembered_paints
             && self.active_appearance_item == scope.appearance_item
             && st.new_type_attrs == scope.new_type.chosen
+            && !self.ended_group_kept_paints_of(scope)
             && (Arc::ptr_eq(&step.doc, &st.doc) || st.doc.is_back_at(&step.doc))
+    }
+
+    /// The number ([`HistoryEntry::serial`]) of each step on Undo and Redo that changed the new-art paints, in the documents
+    /// other than `uid`, with the paints that Redo gives. The step of an undo group that is open is left out: the end of the
+    /// group sets those paints.
+    fn paints_kept_elsewhere(&self, uid: u64) -> impl Iterator<Item = (u64, &vectorcraft_tools::PaintDefaults)> {
+        self.docs.iter().filter(move |st| st.uid != uid).flat_map(|st| {
+            let open = st.undo_group.as_ref().and_then(|group| group.first.as_ref());
+            let steps = st.history.undo.iter().chain(&st.history.redo);
+            steps
+                .filter(move |step| open.is_none_or(|first| !Arc::ptr_eq(&step.doc, first)))
+                .filter_map(|step| Some((step.serial(), &step.color_mode_paints.as_ref()?.1)))
+        })
+    }
+
+    /// Whether an undo group ended in `scope` and a step of another document keeps, since `scope` began, other new-art paints
+    /// for Redo than the ones from before it. The journal without the scope's entries would give that Redo other paints.
+    fn ended_group_kept_paints_of(&self, scope: &UndoScope) -> bool {
+        self.journal.since(scope.journal).iter().any(|ran| command_ids(ran).into_iter().any(ends_undo_group))
+            && self.paints_kept_elsewhere(scope.uid).any(|(step, paint)| *paint != scope.paint && !scope.paint_steps.contains(&step))
     }
 
     /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm
@@ -746,7 +769,8 @@ impl Session {
     /// With entries to replay, the scope's document must still be active. A joined scope refuses
     /// rollback when its journal tail contains steps outside its enclosing group or switches tabs.
     /// The end of another undo group in the scope stays in the journal, before the replayed commands.
-    /// Rollback is refused when one of `entries` ran before such an end.
+    /// Rollback is refused when one of `entries` ran before such an end, and, also without `entries`, when the ended
+    /// group's step keeps other new-art paints for Redo than the ones from before the scope.
     /// Returns true after every replay is accepted; false leaves the original scope open.
     pub fn replay_paint_scope(
         &mut self,
@@ -780,6 +804,9 @@ impl Session {
                 return false;
             }
             scope.journal = own.journal;
+        }
+        if self.ended_group_kept_paints_of(&scope) {
+            return false;
         }
         if entries.is_empty() {
             self.end_undo_scope(scope, true);

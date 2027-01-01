@@ -2397,6 +2397,54 @@ fn paint_scope_replay_refuses_a_command_from_before_the_end_of_another_undo_grou
     }
 }
 
+/// The end of an undo group that changed the color mode keeps the paints of new art for Redo. A scope that changed them
+/// before such an end in another document is not taken back, so that a replay of the journal gives the same Redo. A scope
+/// that left them as they were is taken back.
+#[test]
+fn paint_scope_replay_keeps_the_paints_that_another_undo_group_has_for_redo() {
+    for (weight, joined, replay) in
+        [(None, false, false), (None, true, false), (Some(9.0), false, false), (Some(9.0), true, false), (Some(9.0), false, true)]
+    {
+        let case = format!("weight: {weight:?}, joined: {joined}, replay: {replay}");
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        }
+        s.execute("edit.undoGroup.begin", &json!({"owner": "a"})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        if joined {
+            s.begin_undo_group();
+        }
+        let before = s.paint.stroke_width;
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("layer.new", &json!({"name": "Scope"})).unwrap();
+        if let Some(weight) = weight {
+            // Nothing is selected: only new art gets the weight.
+            s.execute("stroke.set", &json!({"weight": weight})).unwrap();
+        }
+        assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap(), json!({"ended": true}), "{case}");
+        let mut entries = vec![];
+        if replay {
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            entries.push(s.journal.last().unwrap().clone());
+        }
+        let journal = s.journal.clone();
+        let taken_back = s.replay_paint_scope(scope.clone(), &entries, |_, _, _| true);
+        assert_eq!(taken_back, weight.is_none(), "{case}");
+        assert_eq!(s.journal == journal, !taken_back, "{case}");
+        s.end_undo_scope(scope, false);
+        let mut again = replayed(&s);
+        let redone = [&mut s, &mut again].map(|session| {
+            for (command, params) in [("document.activate", json!({"index": 1})), ("edit.undo", json!({})), ("edit.redo", json!({}))] {
+                session.execute(command, &params).unwrap();
+            }
+            session.paint.stroke_width
+        });
+        assert_eq!(redone, [weight.unwrap_or(before); 2], "{case}");
+    }
+}
+
 /// A joined scope can roll back its own edits without dropping the edits before it in the group.
 #[test]
 fn paint_scope_replay_keeps_earlier_edits_in_its_group() {
