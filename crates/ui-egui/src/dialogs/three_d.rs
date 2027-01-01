@@ -632,7 +632,7 @@ mod unchanged_tests {
         assert!(matches!(&refusal, Some(HeldOk::Refused(why)) if why.as_str().contains("bevel custom needs bevelProfile")));
         {
             let app = h.app();
-            assert!(app.three_d_dialog.as_ref().unwrap().preview.owns(&app));
+            assert!(app.three_d_dialog.as_ref().unwrap().preview.owns(&*app));
         }
         with_fields(&mut h.app(), |d| {
             assert!(d.confirm(&ctx).is_none());
