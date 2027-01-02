@@ -428,7 +428,17 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let same = || linked.map_or(Ok(()), |file| file.check_at(path));
     let writable = || super::access::refuse_read_only_file(&name, path).and_then(|()| same()).map_err(std::io::Error::other);
     writable()?;
-    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
+    let copied = std::cell::Cell::new(None);
+    let before_replace = BeforeReplace { check: writable, own: linked.is_some(), copied: &copied };
+    let written = vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), before_replace);
+    // Content that is copied into a hard link is also the content of the document's own file.
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let (Some(file), Some(metadata)) = (linked, copied.take())
+        && identity(&followed).is_some_and(|id| identity(&target) == Some(id))
+    {
+        replaced(file.path(), &metadata, <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+    }
+    written
 }
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
@@ -1125,6 +1135,29 @@ mod tests {
         assert!(placed.is_none(), "the document's file was not written");
         assert_eq!(std::fs::read(&link).unwrap(), b"ours");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Where the folder refuses the rename, the content is copied into a hard link whose name is not Unicode,
+    /// and so into the document's file. The next write through the link knows that version.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_into_a_hard_link_that_is_not_unicode_is_the_documents_version() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-copied");
+        let (s, path) = saved(&folder).unwrap();
+        let link = folder.join(std::ffi::OsStr::from_bytes(b"link\xff.svg"));
+        std::fs::hard_link(&path, &link).unwrap();
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, || {
+            vectorcraft_format::refuse_next_rename();
+            write_atomic(&link, b"first").and_then(|()| write_atomic(&link, b"second"))
+        });
+        written.unwrap();
+        let placed = placed.unwrap();
+        assert_eq!(placed.path(), path);
+        assert_eq!(placed.digest, file_sha256(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&link).unwrap(), b"second");
     }
 
     /// A document that was opened through a link is also compared when the write gets the path of the link's target.
