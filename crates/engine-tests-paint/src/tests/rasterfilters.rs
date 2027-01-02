@@ -91,14 +91,22 @@ const TEXTURE: [(&str, &str); 6] = [
 /// See `ntsc_colors_draws_saturated_red_darker`.
 const VIDEO: [(&str, &str); 1] = [("video.deinterlace", r#"{"create": "interpolation"}"#)];
 
-/// A group of a red square and a darker red stripe across it; returns the group's id.
+/// A group of a red square, 100 pt a side on a page of 200 pt, and a darker red stripe across it; returns
+/// the group's id.
 fn striped() -> (Session, u64) {
+    striped_of(100)
+}
+
+/// As [`striped`], with a square of `side` points, a multiple of 20, on a page of twice that.
+fn striped_of(side: u32) -> (Session, u64) {
+    let (page, edge) = (2 * side, side / 2);
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("file.new", &json!({"width": page, "height": page})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": edge, "y": edge, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap();
     s.execute("paint.setFill", &json!({"color": "#e03020", "ids": [id]})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
-    let stripe = s.execute("shape.rectangle", &json!({"x": 90, "y": 50, "width": 20, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let stripe =
+        s.execute("shape.rectangle", &json!({"x": side * 9 / 10, "y": edge, "width": side / 5, "height": side})).unwrap()["id"].as_u64().unwrap();
     s.execute("paint.setFill", &json!({"color": "#b04848", "ids": [stripe]})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true, "ids": [stripe]})).unwrap();
     s.execute("select.set", &json!({"ids": [id, stripe]})).unwrap();
@@ -495,12 +503,15 @@ fn spin_blur_reaches_past_the_corners() {
     assert!(img.pixel(100, 20)[1] > 250, "but not beyond the corners' circle");
 }
 
+/// Each effect on a 60 pt square is written to PDF and SVG as an image, and the PDF reads back as the
+/// canvas shows it.
 #[test]
 fn pdf_and_svg_write_the_effected_object_as_an_image() {
+    let (mut s, g) = striped_of(60);
+    let page = Rect::new(0.0, 0.0, 120.0, 120.0);
     for (id, params) in
         EFFECTS.into_iter().chain(ARTISTIC).chain(BRUSH_STROKES).chain(DISTORT).chain(PIXELATE).chain(SKETCH).chain(TEXTURE).chain(VIDEO)
     {
-        let (mut s, g) = striped();
         let params: Value = serde_json::from_str(params).unwrap();
         s.execute("effect.apply", &json!({"effect": id, "ids": [g], "params": params})).unwrap();
         let doc = s.doc().unwrap().doc.clone();
@@ -508,13 +519,19 @@ fn pdf_and_svg_write_the_effected_object_as_an_image() {
         let r = crate::cmd::rasterfx::export_pdf_with_report(&doc, &Default::default()).unwrap();
         assert!(r.warnings.is_empty(), "{id}: {:?}", r.warnings);
         let back = vectorcraft_pdf::import(&r.bytes).unwrap();
-        let diff = mean_diff(&render(&s), &Renderer::new().render_region(&back, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true));
+        let mut images = 0;
+        back.walk(|n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+        assert!(images > 0, "{id}: the PDF holds an image");
+        let [shown, read] = [&*doc, &back].map(|d| Renderer::new().render_region(d, page, 1.0, true));
+        let diff = mean_diff(&shown, &read);
         assert!(diff < 0.03, "{id}: PDF reads back {:.2}% off", diff * 100.0);
         // SVG: the object becomes an image; a Gaussian Blur alone stays a live filter.
         let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_string();
         assert!(svg.contains("<image") && !svg.contains("<filter"), "{id}: {svg}");
         let flat = crate::cmd::rasterfx::flatten_pixel_effects(&doc).unwrap();
         assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Image(_)), "{id}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(NodeId(g)).unwrap().appearance.effects.is_empty(), "{id}: Undo takes back the effect");
     }
     let (mut s, g) = striped();
     s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [g]})).unwrap();

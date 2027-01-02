@@ -38,6 +38,33 @@ const MAX_DISTORTED_IMAGES: usize = 16;
 /// The most stops a copy adds to its gradients. An object whose gradients need more gets a fallback.
 const MAX_ADDED_STOPS: usize = 1 << 19;
 
+#[cfg(test)]
+thread_local! {
+    /// [`fallback_side`] on this thread.
+    static SIDE_LIMIT: std::cell::Cell<f64> = const { std::cell::Cell::new(FALLBACK_SIDE) };
+}
+
+/// [`FALLBACK_SIDE`], or the lower limit that a test sets.
+fn fallback_side() -> f64 {
+    #[cfg(test)]
+    return SIDE_LIMIT.get();
+    #[cfg(not(test))]
+    FALLBACK_SIDE
+}
+
+/// Run `f` with rendered fallbacks of at most `side` pixels a side on this thread.
+#[cfg(test)]
+pub(super) fn with_fallback_side<R>(side: f64, f: impl FnOnce() -> R) -> R {
+    struct Restore(f64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SIDE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(SIDE_LIMIT.replace(side));
+    f()
+}
+
 /// The features of VectorCraft objects the format's core can't carry. A node that has one lists
 /// it in `requires`; no reader knows these names, so every reader draws the node's fallback.
 pub(super) mod needs {
@@ -1064,7 +1091,7 @@ impl<'a> Writer<'a> {
         }
         self.count_fallback(&n, true)?;
         let b = vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-        let scale = (FALLBACK_SCALE * unit).max(MIN_FALLBACK_SCALE).min(FALLBACK_SIDE / b.width().max(b.height()));
+        let scale = (FALLBACK_SCALE * unit).max(MIN_FALLBACK_SCALE).min(fallback_side() / b.width().max(b.height()));
         if scale < MIN_FALLBACK_SCALE {
             return None;
         }
@@ -1103,7 +1130,8 @@ impl<'a> Writer<'a> {
             return None;
         }
         // Every image is measured before the first one is drawn.
-        let mut pixels = FALLBACK_SIDE * FALLBACK_SIDE;
+        let side = fallback_side();
+        let mut pixels = side * side;
         let mut bounds = std::collections::VecDeque::new();
         let mut rest = art.to_vec();
         let resources = clip.map(Clipboard::to_document);
@@ -1112,7 +1140,7 @@ impl<'a> Writer<'a> {
             each_distorted_image(n, &mut |n| {
                 let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
                 pixels -= b.area() * scale * scale;
-                if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
+                if b.width().max(b.height()) * scale > side || pixels < 0.0 {
                     return None;
                 }
                 bounds.push_back(b);

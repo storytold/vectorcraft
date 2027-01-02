@@ -139,9 +139,11 @@ fn expand_keeps_the_solids_of_a_gradient_mesh() {
 fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
     for kind in REPEATS.into_iter().chain(["envelope"]) {
         let command = if kind == "envelope" { "object.envelope.expand" } else { "object.repeat.expand" };
+        let (mut s, id) = live(kind);
+        let flat = render(&s);
+        let plain = s.doc().unwrap().doc.clone();
         for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
-            let (mut s, id) = live(kind);
-            let flat = render(&s);
+            select(&mut s, &[id]);
             s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect} on the {kind}: {e}"));
             let before = render(&s);
             assert!(apart(&flat, &before) > 20, "{kind}: {effect} draws its solid");
@@ -151,6 +153,10 @@ fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
             assert!(group.appearance.effects.iter().any(|e| e.id == effect), "{kind}: the group keeps {effect}");
             let off = apart(&before, &render(&s));
             assert!(off <= 1, "{kind}: {command} changes {effect} by {off}");
+            for _ in 0..2 {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert!(s.doc().unwrap().doc.layers == plain.layers, "{kind}: Undo takes back {command} and {effect}");
         }
     }
 }

@@ -37,6 +37,12 @@ fn black() -> Appearance {
     Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)
 }
 
+/// Save the flattener preset "All Raster" in `s`: all flattened art becomes images of 144 ppi.
+fn save_all_raster(s: &mut Session) {
+    let preset = json!({"name": "All Raster", "preset": "high", "balance": 0, "lineArtPpi": 144, "gradientPpi": 144});
+    s.execute("flattener.presets.save", &preset).unwrap();
+}
+
 /// How many of `warnings` say that a contour gradient has a lower resolution.
 fn told<'a>(warnings: impl IntoIterator<Item = &'a str>) -> usize {
     warnings.into_iter().filter(|w| *w == ContourRaster::REDUCED_WARNING).count()
@@ -139,7 +145,7 @@ fn a_flattened_print_job_tells_only_of_the_contours_on_its_pages() {
             Ok(())
         })
         .unwrap();
-        s.execute("flattener.presets.save", &json!({"name": "All Raster", "preset": "high", "balance": 0})).unwrap();
+        save_all_raster(&mut s);
         let settings = json!({"advanced": {"flattenerPreset": "All Raster"}});
         let reply = s.execute("file.print", &json!({"settings": settings, "format": format})).unwrap();
         told(list(&reply, "warnings"))
@@ -189,7 +195,8 @@ fn art_at_no_opacity_joins_the_contour_beside_the_page_only_where_it_is_flattene
         s
     };
     let pdf = |knockout: bool, in_layer: bool| {
-        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"balance": 0}});
+        let flattener = json!({"balance": 0, "lineArtPpi": 144, "gradientPpi": 144});
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": flattener});
         let s = art(knockout, in_layer);
         let export = || crate::cmd::fileio::encode_with_warnings(&s.doc().unwrap().doc, "pdf", &p).unwrap();
         let (_, warnings) = with_contour_work_limit(1 << 14, export);
@@ -197,7 +204,7 @@ fn art_at_no_opacity_joins_the_contour_beside_the_page_only_where_it_is_flattene
     };
     let print = |format: &str, in_layer: bool| {
         let mut s = art(false, in_layer);
-        s.execute("flattener.presets.save", &json!({"name": "All Raster", "preset": "high", "balance": 0})).unwrap();
+        save_all_raster(&mut s);
         let settings = json!({"advanced": {"flattenerPreset": "All Raster"}});
         let reply = with_contour_work_limit(1 << 14, || s.execute("file.print", &json!({"settings": settings, "format": format})).unwrap());
         told(list(&reply, "warnings"))
