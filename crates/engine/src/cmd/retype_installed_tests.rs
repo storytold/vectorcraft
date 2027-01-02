@@ -2336,7 +2336,7 @@ fn a_partial_sample_counts_once_until_the_refit_finishes() {
 
 #[test]
 fn an_image_line_can_continue_in_a_face_with_cached_fits() {
-    use super::super::{lookup_keys, near_in_face};
+    use super::super::{MAX_CANDIDATES, lookup_keys, near_in_face};
 
     if !crate::tests::in_own_process("cmd::retype::installed::tests::an_image_line_can_continue_in_a_face_with_cached_fits") {
         return;
@@ -2371,7 +2371,7 @@ fn an_image_line_can_continue_in_a_face_with_cached_fits() {
         all.iter().map(|face| super::LetterMatches { face: face.id(), checked: vec![], incomplete: false, glyphs: vec![] }).collect();
     // Each slot has a cached match, in a different face. Only the line retry can supply the second T in the line's face.
     for (slot, (piece, face)) in pieces.iter().zip(&faces).enumerate() {
-        let glyphs = near_in_face(piece, std::slice::from_ref(&index), tolerance, face.id());
+        let glyphs = near_in_face(piece, std::slice::from_ref(&index), tolerance, face.id(), MAX_CANDIDATES);
         assert!(glyphs.iter().any(|glyph| glyph.ch == 'T'));
         let entry = entries.iter_mut().find(|entry| entry.face == face.id()).unwrap();
         entry.glyphs.extend(glyphs.into_iter().map(|glyph| (slot, glyph)));

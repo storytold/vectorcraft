@@ -360,7 +360,8 @@ fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line
     for pc in &pieces {
         let cands: Vec<_> = index.all_matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
         if !lines.last_mut().is_some_and(|l| super::join(l, pc, &cands)) {
-            lines.extend(super::new_line(pc, &cands, 0.0));
+            let first = cands.iter().find(|m| !vectorcraft_text::retype::is_combining_mark(m.ch)).cloned();
+            lines.extend(first.map(|m| super::new_line(pc, &m, cands, 0.0)));
         }
     }
     lines
@@ -1333,7 +1334,6 @@ fn outlines_cut_short_take_what_the_other_ink_leaves() {
 
 #[test]
 fn the_second_comparison_stays_within_what_the_other_ink_leaves() {
-    use std::collections::HashSet;
     use vectorcraft_text::{
         FontDb,
         retype::{NEAR_WORK, RetypeIndex},
@@ -1349,11 +1349,10 @@ fn the_second_comparison_stays_within_what_the_other_ink_leaves() {
         let indexes = [RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near)];
         let kept = kept.iter().map(|work| RetypeIndex::default().with_near_work(*work)).collect();
         let other = super::inks::OtherInk { used, indexes: kept, ..Default::default() };
-        let (mut found, mut rescued) = ([vec![]], HashSet::from([0]));
+        let mut found = [vec![]];
         let pieces = std::slice::from_ref(&outline);
-        let (votes, limited) = super::retry_cut(pieces, &[(0, &[])], &mut found, &mut rescued, &indexes, &other, tolerance).unwrap();
+        let (votes, limited) = super::retry_cut(pieces, &[(0, &[])], &mut found, &indexes, &other, tolerance).unwrap();
         assert!(!found[0].is_empty() && votes.is_some() && !limited, "the outline matches nearly");
-        assert!(rescued.is_empty(), "its new matches replace those found in the fonts beside it");
         indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect::<Vec<u64>>()
     };
     let cost = NEAR_WORK - left(0, &[])[0];
@@ -1372,7 +1371,7 @@ fn the_comparisons_are_shared_out_with_no_outline_to_compare_again() {
     let indexes = [index(NEAR_WORK)];
     let used = NEAR_WORK / 2;
     let other = super::inks::OtherInk { used, indexes: vec![index(used), index(5)], ..Default::default() };
-    let (votes, limited) = super::retry_cut(&[], &[], &mut [], &mut Default::default(), &indexes, &other, 1.0).unwrap();
+    let (votes, limited) = super::retry_cut(&[], &[], &mut [], &indexes, &other, 1.0).unwrap();
     assert!(votes.is_none() && !limited, "no outline is compared");
     let left: Vec<u64> = indexes.iter().chain(&other.indexes).map(RetypeIndex::near_work_left).collect();
     let share = (NEAR_WORK - used) / 3;
@@ -1432,7 +1431,7 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
     let (sans, serif) = (db.face("Source Sans 3", "Regular").unwrap(), db.face("Source Serif 4", "Regular").unwrap());
     let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
     let d = &s.doc().unwrap().doc;
-    // The T in its own font, then the y with glyphs of another font alone.
+    // The T in its own font, then the y with glyphs of another font alone, which it fits less closely.
     let matched = |work: u64| {
         let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
         let pieces = vec![t.clone(), y.clone()];
@@ -1442,6 +1441,9 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
         m.found[0][0].truncate(1);
         for own in m.found[1].iter_mut().flatten() {
             own.face = serif.clone();
+            for leftover in [&mut own.residual, &mut own.pose_residual].into_iter().chain(&mut own.alt_residuals) {
+                *leftover += 0.01;
+            }
         }
         m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
         m
@@ -1449,37 +1451,111 @@ fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
     let comb = kurbo::BezPath::from_svg("M0 0H40V30H36V4H28V22H24V4H14V34H10V4H4V12H0Z").unwrap();
     for (work, reported) in [(NEAR_WORK, false), (0, true)] {
         let m = matched(work);
-        let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
-        let mut truncated = false;
-        let own = super::join_in_line_face(&mut line, &y, &m.found[1][0], &m.indexes, tolerance, &mut truncated);
-        assert_eq!((own.is_some(), truncated), (!reported, reported), "{work} comparisons");
-        assert_eq!(m.set_in_lines(&asked, false).truncated, reported, "{work} comparisons");
+        let (votes, scripts) = (super::Votes::new(&m.votes), super::Scripts::default());
+        let choice = super::Choice { votes: &votes, scripts: &scripts };
+        let read = {
+            let mut reading = super::Reading::default();
+            for (pc, parts) in [(&t, &m.found[0]), (&y, &m.found[1])] {
+                reading.add(super::Part::new(pc, &parts[0], &m.indexes, tolerance, tolerance, choice));
+            }
+            (reading.lines.len(), reading.truncated)
+        };
+        assert_eq!(read, if reported { (2, true) } else { (1, false) }, "{work} comparisons");
+        assert_eq!(m.set_in_lines(&asked, false).unwrap().truncated, reported, "{work} comparisons");
     }
     // With comparisons left, a shape that the line's font has no glyph for.
     let mut m = matched(NEAR_WORK);
     m.pieces[1].path = comb;
-    assert!(!m.set_in_lines(&asked, false).truncated);
-    // With none left, a shape of two contours: no glyph indexed for the T and the y has as many.
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
+    // With none left, the index has no candidates for the two-contour y. The T already has a
+    // serif match, so it needs no lookup there, and the match is too large for the y's line.
     let mut m = matched(0);
+    let first = m.found[0][0][0].clone();
+    m.found[0][0].push(vectorcraft_text::retype::GlyphMatch {
+        face: serif.clone(),
+        gid: serif.glyph_for('T'),
+        scale: first.scale * 2.0,
+        alts: vec![],
+        alt_residuals: vec![],
+        ..first
+    });
     m.pieces[1].path.extend(y.path.iter());
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
     // A shape on the next row, and one with another paint than the line.
     let mut m = matched(0);
     let row = kurbo::Affine::translate((0.0, 3.0 * t.path.bounding_box().height()));
     m.pieces[1].path = row * y.path.clone();
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    for own in m.found[1].iter_mut().flatten() {
+        own.origin = row * own.origin;
+        for pose in &mut own.alts {
+            pose.origin = row * pose.origin;
+        }
+    }
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
     let mut m = matched(0);
     m.pieces[1].opacity = 0.5;
-    assert!(!m.set_in_lines(&asked, false).truncated);
+    assert!(!m.set_in_lines(&asked, false).unwrap().truncated);
+    // A cancel stops the command while the shapes are put in lines.
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let m = matched(NEAR_WORK);
+    let stopped = vectorcraft_doc::cancel::scope(&token, None, || m.set_in_lines(&asked, false));
+    assert!(matches!(stopped, Err(crate::EngineError::Cancelled)));
     // The shape below the line reaches it when the line's one glyph may turn to run downward.
     let m = matched(0);
     let mut turned = m.found[0][0][0].clone();
     turned.angle = std::f64::consts::FRAC_PI_2;
-    let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
+    let mut line = super::new_line(&t, &m.found[0][0][0], m.found[0][0].clone(), tolerance);
     let below = super::Piece { path: row * y.path.clone(), ..y.clone() };
     assert!(!super::may_reach(&line, &below));
     line.first_cands.push(turned);
     assert!(super::may_reach(&line, &below));
+}
+
+#[test]
+fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
+    use kurbo::Shape;
+    use vectorcraft_text::{
+        FontDb,
+        retype::{GlyphMatch, NEAR_WORK},
+    };
+    let mut s = session();
+    let (t, ..) = traced_t_and_y(&mut s);
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
+    // A line is checked against a layout in the fonts of this list.
+    let db = FontDb::global();
+    let serif = db.face("Source Serif 4", "Regular").unwrap();
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    // A bar to the left of the T, as high as the T and in the proportion of the I of its font.
+    let bounds = t.path.bounding_box();
+    let height = bounds.height();
+    let right = bounds.x0 - 0.2 * height;
+    let path = kurbo::Rect::new(right - 0.127 * height, bounds.y0, right, bounds.y1).to_path(0.1);
+    let bar = super::Piece { id: NodeId(1_000_000), path, ..t.clone() };
+    // Whether the result names the limit, and how many shapes become no type, with `work` comparisons
+    // left to look the bar up in the font of the T.
+    let read = |work: u64| {
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        let mut m = super::match_shapes(db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
+        assert_eq!((m.pieces.len(), m.truncated), (2, false));
+        // The bar matches the combining macron of another font, and nothing else.
+        m.found[0] = vec![vec![GlyphMatch {
+            face: serif.clone(),
+            gid: serif.glyph_for('\u{304}'),
+            ch: '\u{304}',
+            exact: false,
+            contours: 1,
+            alts: vec![],
+            alt_residuals: vec![],
+            ..m.found[1][0][0].clone()
+        }]];
+        m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
+        let retyped = m.set_in_lines(&asked, false).unwrap();
+        (retyped.truncated, retyped.letters_unmatched)
+    };
+    assert_eq!(read(NEAR_WORK), (false, 0), "the bar is a letter of the font of the T");
+    assert_eq!(read(0), (true, 1), "the bar starts no line, and the result names the limit");
 }
 
 #[test]
@@ -1502,23 +1578,24 @@ fn outlines_that_use_up_the_shared_face_retry_leave_an_image_letter_its_share() 
         let mut found = first.clone();
         found.resize(pieces.len(), vec![]);
         let build = |faces, near: &[NearKey]| RetypeIndex::build_near(&db, faces, &std::collections::BTreeSet::new(), near).with_near_work(work);
-        let (rescued, left) = super::shared_face_matches(&pieces, &mut found, build, tolerance, tolerance);
-        (rescued, left.expect("an index for the shapes left"))
+        let left = super::shared_face_matches(&pieces, &mut found, build, tolerance, tolerance);
+        let matched: Vec<usize> = (1..found.len()).filter(|i| !found[*i].is_empty()).collect();
+        (matched, left.expect("an index for the shapes left"))
     };
     let alone = |pc: &super::Piece| {
-        let (rescued, left) = retried(std::slice::from_ref(pc), NEAR_WORK);
-        assert!(rescued.contains(&1) && left < NEAR_WORK, "the shape alone matches nearly");
+        let (matched, left) = retried(std::slice::from_ref(pc), NEAR_WORK);
+        assert!(matched == [1] && left < NEAR_WORK, "the shape alone matches nearly");
         NEAR_WORK - left
     };
     let one = alone(&letter).max(alone(&outline));
     let mut shapes = vec![outline; 8];
     shapes.push(letter);
-    let (rescued, left) = retried(&shapes, 3 * one);
-    assert!(rescued.contains(&1) && !rescued.contains(&8), "comparisons for the first outlines only: {rescued:?}");
-    assert!(rescued.contains(&9), "the image letter has its share: {rescued:?}");
+    let (matched, left) = retried(&shapes, 3 * one);
+    assert!(matched.contains(&1) && !matched.contains(&8), "comparisons for the first outlines only: {matched:?}");
+    assert!(matched.contains(&9), "the image letter has its share: {matched:?}");
     assert_eq!(left, 0);
-    let (rescued, left) = retried(&shapes, 12 * one);
-    assert_eq!(rescued.len(), 9, "{rescued:?}");
+    let (matched, left) = retried(&shapes, 12 * one);
+    assert_eq!(matched, (1..=9).collect::<Vec<_>>());
     assert!(left > 0);
 }
 
