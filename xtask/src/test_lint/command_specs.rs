@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::command_reads::is_attribute;
 use super::flow::{Span, arguments, callables, unborrowed};
+use super::moved_code::attribute_end;
 use super::{
     Lines, calls_at, cfg_requires_test, contains, in_regions, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end,
     test_regions, tests_in, unescape, words,
@@ -58,7 +59,14 @@ fn test_part(m: &[u8], at: usize) -> Option<Span> {
     let open = skip_ws(m, at + "cfg".len());
     (m.get(open) == Some(&b'(') && is_attribute(m, open)).then_some(())?;
     let close = matching(m, open).filter(|&close| cfg_requires_test(&m[open + 1..close]))?;
-    let mut end = skip_ws(m, close + 1) + 1;
+    let mut end = skip_ws(m, skip_ws(m, close + 1) + 1);
+    while let Some(close) = attribute_end(m, end) {
+        end = skip_ws(m, close + 1);
+    }
+    // The type of a `let` can have commas.
+    if m.get(end..)?.strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+        return Some((at, statement_end(m, end)));
+    }
     while let Some(&c) = m.get(end) {
         match c {
             b'{' => return matching(m, end).map(|close| (at, close)),
@@ -148,8 +156,10 @@ pub(super) fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize,
         let consts = constants(src, &file.m);
         // A module below the macro can use it in a file of its own.
         let elsewhere = |name: &str| {
-            let call = format!("{name}!");
-            files.iter().any(|(other, src)| other != path && src.contains(&call))
+            files.iter().filter(|(other, src)| other != path && src.contains(name)).any(|(other, src)| {
+                let other = Code::of_file(other, src);
+                calls_at(&other.m, 0, other.m.len()).iter().any(|&(at, call, _)| call.strip_suffix('!') == Some(name) && !other.is_test(at))
+            })
         };
         let (uses, for_tests) = if makers.is_empty() { (vec![], vec![]) } else { uses(&file, &makers, &elsewhere) };
         file.for_tests = for_tests;
@@ -162,7 +172,7 @@ pub(super) fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize,
 }
 
 /// What each use of a macro of `file` that declares commands stands for, and the bodies of the macros that only test code
-/// of the file uses. `elsewhere` tells whether another file can use a macro of a name.
+/// of the file uses. `elsewhere` tells whether code that ships uses a macro of a name in another file.
 fn uses(file: &Code, makers: &[Maker], elsewhere: &dyn Fn(&str) -> bool) -> (Vec<Code>, Vec<Span>) {
     let (src, m) = (file.src.as_str(), file.m.as_slice());
     let (lines, calls) = (Lines::new(src), calls_at(m, 0, m.len()));

@@ -643,7 +643,9 @@ macro_rules! fixed {
 fn specs() -> Vec<CommandSpec> {
     let mut v = area!("text.area", "{lineGap?}");
     #[cfg(test)]
-    v.extend(area!("text.late", "{lateName?}"));
+    let late: Result<Vec<CommandSpec>, Error> = Ok(area!("text.late", "{lateName?}"));
+    #[cfg(test)]
+    v.extend(late);
     v
 }
 #[cfg(test)]
@@ -665,6 +667,8 @@ mod checks {
         assert_eq!(lost(&text.replace("#[cfg(test)]\n", ""), ""), [""; 0], "all of the code ships");
         let other = "fn specs() -> Vec<CommandSpec> {\n    fixed!(run)\n}\n";
         assert_eq!(lost(text, other), ["Late Name", "Old Name"], "another file uses the macro");
+        let other = format!("// See `fixed!(run)`.\n#[cfg(test)]\nmod checks {{\n{other}}}\n");
+        assert_eq!(lost(text, &other), ["Fixed Name", "Late Name", "Old Name"], "a test of another file uses the macro");
     }
 
     #[test]

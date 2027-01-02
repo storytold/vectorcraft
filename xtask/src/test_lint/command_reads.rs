@@ -320,13 +320,12 @@ struct Checked {
 /// The keys that the code of the commands of `sources` reads and their texts do not list.
 fn unlisted_reads(sources: &[(String, String)]) -> Checked {
     let (declaring, specs) = command_specs::specs(sources);
+    let count = specs.len();
+    let specs: Vec<Spec> = specs.into_iter().filter(|spec| declaring[spec.code].ships(spec.at)).collect();
     let params = command_params::keys_of(&specs);
     let mut engine = Engine::new(sources, declaring);
     let mut reached: BTreeMap<(Site, String), Vec<(usize, bool)>> = BTreeMap::new();
     for (i, spec) in specs.iter().enumerate() {
-        if !engine.codes[spec.code].ships(spec.at) {
-            continue;
-        }
         for (site, key, saved) in engine.reads_of(spec) {
             reached.entry((site, key)).or_default().push((i, saved));
         }
@@ -352,7 +351,7 @@ fn unlisted_reads(sources: &[(String, String)]) -> Checked {
     }
     found.sort();
     found.dedup();
-    Checked { commands: specs.len(), reads, only_theirs, unlisted: found }
+    Checked { commands: count, reads, only_theirs, unlisted: found }
 }
 
 impl Engine {
@@ -1895,6 +1894,16 @@ mod tests {
         ] {
             assert_eq!(keys(SET, code), ["height"], "the other steps read it: {code}");
         }
+    }
+
+    #[test]
+    fn the_params_text_of_a_command_of_a_test_lists_nothing_for_the_one_that_ships() {
+        let of_test = SET.replace("width: pt", "width: pt, height?").replace("ok, set", "ok, other");
+        let src = format!(
+            "#[cfg(test)]\nfn tested() -> Vec<CommandSpec> {{\n    vec![\n{of_test}\n    ]\n}}\n#[cfg(not(test))]\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ p.get(\"height\"); }}\n"
+        );
+        let read = found(&[("crates/engine/src/cmd/a.rs", &src)]);
+        assert_eq!(read.into_iter().map(|read| read.key).collect::<Vec<_>>(), ["height"]);
     }
 
     #[test]
