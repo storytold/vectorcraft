@@ -66,6 +66,10 @@ pub struct Interaction {
     /// The state right after symbol editing was entered in this interaction. The step of a batch or
     /// a plug-in run that entered is compared with it in [`crate::DocState::keep_interaction`].
     pub(crate) symbol_entered: Option<Arc<Document>>,
+    /// What edits in a batch changed of the state that other commands change without an undo step
+    /// ([`crate::cmd::Unrecorded`]). Such an edit records a step for it on its own (`perspective.grid.set` of `visible`),
+    /// so the batch does too.
+    pub(crate) edited_unrecorded: crate::cmd::UnrecordedParts,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
@@ -692,6 +696,9 @@ pub(crate) struct BatchStash {
     /// The documents of `open` that library items were opened in and that had no file of their own when it started
     /// ([`crate::cmd::library::Libraries::opened`]).
     pub(crate) item_docs: Vec<u64>,
+    /// The documents, by [`crate::DocState::uid`], whose undo histories it holds ([`crate::History::hold`]) until it
+    /// joins the undo steps it made into one.
+    pub(crate) held: Vec<u64>,
     /// The new art on locked artboards that was selected in the documents of `open` when it started
     /// ([`Selection::new_art`]), by [`crate::DocState::uid`] and [`crate::DocState::reverts`]: a step that puts the
     /// selection back can keep it editable, until a Revert replaces the document.

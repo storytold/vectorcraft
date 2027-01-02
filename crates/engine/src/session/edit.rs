@@ -1165,6 +1165,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let in_batch = self.batch_stash.is_some() && !previewing;
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
@@ -1279,6 +1280,9 @@ impl Session {
                     || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
                         && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
                 if let Some(it) = &mut st.interaction {
+                    if in_batch {
+                        it.edited_unrecorded = it.edited_unrecorded.and(cmd::Unrecorded::changed(&before, &st.doc));
+                    }
                     // Affine gestures record their matrix edit as Transform, including drag copies.
                     let affine_preview =
                         label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");
@@ -2391,6 +2395,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            edited_unrecorded: Default::default(),
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2875,6 +2880,7 @@ impl Session {
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
+        let in_batch = self.batch_stash.is_some() && !self.previewing;
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         if let Some(err) = it.rejected.take() {
@@ -2882,6 +2888,11 @@ impl Session {
         }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            // The steps that a running batch has made are kept as an undo step, which an Undo step can take back.
+            if in_batch && !Arc::ptr_eq(&it.doc, &st.doc) {
+                st.keep_batch_steps(it, &paint);
+                return Ok(());
+            }
             it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.note_edit_after_entry(&it.doc);

@@ -1192,7 +1192,7 @@ fn a_mixed_selection_has_no_colour_to_edit() {
 /// With gradient mesh points picked, the panel edits and shows their color (a solid fill
 /// recolors just them), not the mesh object's fill, so the sliders keep the value they set,
 /// through a drag too; "?" when the picked points differ, which picking alone (no new revision)
-/// updates. The Control bar's opacity is the picked point's.
+/// updates. The Opacity fields show the opacity that the picked points share.
 #[test]
 fn picked_mesh_points_are_the_color_the_panel_shows_and_edits() {
     use vectorcraft_doc::NodeKind;
@@ -1220,7 +1220,7 @@ fn picked_mesh_points_are_the_color_the_panel_shows_and_edits() {
     assert_eq!(crate::panels::mixed_paints(&app, &ctx), (false, false));
     let tgt = target_with(&app, false);
     assert_eq!(tgt.color().map(|c| c.to_hex()), Some("#0000ff".into()), "the picked point's color, not the object's fill");
-    assert_eq!(crate::panels::current_transparency(&app).map(|t| t.0), Some(0.5), "the picked point's opacity");
+    assert_eq!(crate::panels::transparency::shown(&mut app).opacity, Some(50.0), "the picked point's opacity");
     // A slider drag: each step shows the color it set, and the release keeps it.
     for c in [Color::rgb8(250, 0, 120), Color::rgb8(240, 10, 140)] {
         let tgt = target_with(&app, false);
@@ -1240,6 +1240,8 @@ fn picked_mesh_points_are_the_color_the_panel_shows_and_edits() {
     click(&mut app, 35.0, 10.0, true);
     assert_eq!(picked(&app), vec![0, middle], "the Shift-click adds the top middle point");
     assert_eq!(crate::panels::mixed_paints(&app, &ctx), (true, false), "picking recomputes it");
+    let values = crate::panels::transparency::shown(&mut app);
+    assert_eq!((values.opacity, values.editable), (None, true), "one point is at 50% and the other at 100%");
 }
 
 /// The panel's Fill and Stroke wells show a gradient and None as the Tools panel's proxy does,

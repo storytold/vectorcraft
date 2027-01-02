@@ -453,10 +453,7 @@ impl World {
     fn working(s: &Session) -> Self {
         let mut docs = s.docs.clone();
         for st in &mut docs {
-            st.history.undo.clear();
-            st.history.redo.clear();
-            st.history.bookmarks.clear();
-            st.history.start_swatch_prefix();
+            st.history.start_run();
         }
         Self {
             swatch_renames: s.swatch_renames.working(),
@@ -2641,6 +2638,34 @@ mod history_tests {
         assert!(world.docs[0].history.bookmarks().is_empty());
         assert_eq!(world.docs[0].history.bytes(), 0);
         assert_eq!(s.doc().unwrap().history.bookmarks().len(), 1);
+    }
+
+    /// A script that runs as a step of a batch keeps its own steps within the History States limit, although the batch
+    /// keeps all of its steps until it ends. A step that the script takes back leaves the script's steps to redo.
+    #[test]
+    fn a_script_in_a_batch_keeps_its_steps_within_the_limit_and_its_steps_to_redo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let history = &mut s.doc_mut().unwrap().history;
+        history.limit = crate::History::MIN_STEPS;
+        assert!(history.hold());
+        let mut original = World::working(&s);
+        original.swap(&mut s);
+        let draw = |s: &mut Session| {
+            let save = Savepoint::take(s, "shape.rectangle");
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap();
+            save
+        };
+        for _ in 0..2 * crate::History::MIN_STEPS {
+            draw(&mut s).keep(&mut s);
+            let history = &s.doc().unwrap().history;
+            assert!(history.undo.len() <= history.limit);
+        }
+        for _ in 0..2 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(draw(&mut s).restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.redo.len(), 2);
     }
 
     /// A failed branch must put the set-aside redo back without changing trimmed edits.

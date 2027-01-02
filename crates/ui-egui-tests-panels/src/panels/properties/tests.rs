@@ -905,6 +905,55 @@ fn unfinished_opacity_is_dropped_by_file_revert() {
     assert_eq!(opacity, 0.01, "Revert drops the unfinished value: 1%, not 20+1");
 }
 
+/// Opacity covers every selected object. The field is blank while their opacities differ by a hundredth of a percent or
+/// more. A value typed there gives all of them that opacity in one undo step, and clearing the field gives each its own
+/// back.
+#[test]
+fn opacity_is_blank_while_the_selected_objects_differ() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let ids = [20.0, 120.0].map(|x| rect(&mut app, x, 20.0, 40.0, 40.0).as_u64().unwrap());
+    app.run("transparency.set", json!({"ids": ids, "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    // The opacity of each object, and how many steps can be undone.
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        (ids.map(|id| doc.node(vectorcraft_doc::NodeId(id)).unwrap().opacity), undo_depth(&app))
+    };
+    let shown = |panel: &Panel| panel.value_role("Opacity", Role::SPIN_BUTTON).unwrap_or_default();
+    let type_30 = |panel: &mut Panel| {
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+    };
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    for (second, field) in [(50.0, "50%"), (50.01, ""), (50.001, "50%"), (25.0, "")] {
+        panel.app().run("transparency.set", json!({"ids": [ids[1]], "opacity": second})).unwrap();
+        panel.frame();
+        assert_eq!(shown(&panel), field, "50% and {second}%");
+    }
+
+    let (_, steps) = state(&panel);
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&panel), ([0.5, 0.25], steps), "the field was left blank");
+    type_30(&mut panel);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&panel), ([0.5, 0.25], steps), "the field was cleared");
+
+    type_30(&mut panel);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!((state(&panel), shown(&panel)), (([0.3, 0.3], steps + 1), "30%".to_owned()));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert_eq!((state(&panel), shown(&panel)), (([0.5, 0.25], steps), String::new()));
+}
+
 /// A variable-width stroke with a brush that takes no profile: the Width Profile list lists only
 /// Uniform, which removes the profile.
 #[test]

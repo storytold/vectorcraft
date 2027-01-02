@@ -260,10 +260,10 @@ fn a_rectangle_and_an_ellipse_show_their_angle() {
         p.app().run("select.set", json!({"ids": [ids[0]]})).unwrap();
         p.frame();
         assert_eq!((degrees(&p, "Rotate"), degrees(&p, "Angle")), (Some(0.0), Some(30.0)), "{shape}");
-        let key = p.app().canvas.shape_angle;
+        let key = p.app().canvas.shape_numbers;
         assert!(key.is_some(), "{shape}: the angle is kept");
         p.frame();
-        assert_eq!(p.app().canvas.shape_angle, key, "{shape}: not measured again");
+        assert_eq!(p.app().canvas.shape_numbers, key, "{shape}: not measured again");
         p.app().run("select.set", json!({"ids": ids})).unwrap();
         p.frame();
         assert!(blank(p.value("Angle")), "{shape}: mixed angles");

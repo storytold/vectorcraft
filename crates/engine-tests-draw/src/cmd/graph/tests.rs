@@ -627,6 +627,28 @@ fn stroke_edits_of_selected_design_art_leave_the_new_art_stroke() {
     assert_eq!(s.new_art_stroke().gradient_mode, mode, "paint.editGradient");
 }
 
+/// A flip leaves the art of a graph design out, so a width profile there is none to flip, alone and together with a mark
+/// that has no profile. A profile on the mark is.
+#[test]
+fn the_width_profile_of_a_graph_designs_art_is_not_one_to_flip() {
+    let (mut s, _, _, art, mark) = design_art();
+    let taper = vectorcraft_doc::WidthProfile::preset("taperStart");
+    for (id, expected) in [(art, [false, false]), (mark, [false, true])] {
+        let stroke = vectorcraft_doc::StrokeLayer { profile: taper.clone(), ..vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0) };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        let can_flip = [vec![art.0], vec![art.0, mark.0]].map(|ids| {
+            s.execute("select.set", &json!({ "ids": ids })).unwrap();
+            s.can_flip_profile().unwrap()
+        });
+        assert_eq!(can_flip, expected, "a profile on {id:?}");
+    }
+    let art_was = look(&s, art);
+    s.execute("stroke.setAdvanced", &json!({"flipProfile": "along"})).unwrap();
+    let flipped = s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke().unwrap().profile.clone();
+    assert_eq!((look(&s, art), flipped), (art_was, vectorcraft_doc::WidthProfile::preset("taperEnd")));
+}
+
 /// With only the art of a graph design given or selected, the gradient, swap, default and recolor commands leave the
 /// paint for new art and the remembered colors as they are.
 #[test]
@@ -830,6 +852,82 @@ fn an_active_row_of_a_graph_designs_art_is_not_applied_to_other_objects() {
     assert_eq!(n.appearance.effects.len(), 1);
     assert!(n.appearance.items.iter().all(|it| it.effects().is_empty()));
     assert!(s.doc().unwrap().doc.node(art).unwrap().appearance.effects.is_empty());
+}
+
+/// The Stroke and Transparency panels show the objects that their commands edit: the art of a graph design counts only
+/// when nothing else is selected, also when it was selected first or has the active Appearance row.
+#[test]
+fn the_shown_stroke_and_transparency_leave_out_a_graph_designs_art() {
+    let (mut s, _, _, art, mark) = design_art();
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    s.edit("Looks", |d, _| {
+        for (id, width) in [(art, 2.0), (mark, 7.0)] {
+            d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, black(), width).into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("transparency.set", &json!({"ids": [mark.0], "opacity": 40})).unwrap();
+    let shown = |s: &Session| (s.shown_stroke().map(|stroke| stroke.width), s.stroke_mixed().weight, s.transparency_info().opacity);
+    for picked in [[art, mark], [mark, art]] {
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        assert_eq!(shown(&s), (Some(7.0), false, Some(40.0)), "{picked:?}");
+    }
+
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects().first(), Some(&art));
+    let stroke = top_row(&s, art, false);
+    s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+    assert_eq!((s.appearance_item(), s.edited_appearance_item()), (Some(stroke), None), "the active row is one of the art");
+    assert_eq!(s.appearance_item_transparency(), None);
+    assert_eq!(shown(&s), (Some(7.0), false, Some(40.0)));
+
+    // Alone, the art shows its own values and keeps its active row.
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+    assert_eq!(s.edited_appearance_item(), Some(stroke));
+    assert_eq!(shown(&s), (Some(2.0), false, Some(100.0)));
+}
+
+/// The picked points of a gradient mesh selected with a graph design's art show their opacity and take the one that
+/// `transparency.set` gives, in both orders and with an active Appearance row of the art.
+#[test]
+fn picked_mesh_points_take_the_opacity_beside_a_graph_designs_art() {
+    let (mut s, _, _, art, _) = design_art();
+    let made = s.execute("shape.rectangle", &json!({"x": 700, "y": 700, "width": 50, "height": 50})).unwrap();
+    let mesh = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    s.edit("Looks", |d, _| {
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        d.node_mut(art).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, black, 2.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let opacities = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(mesh).unwrap();
+        let NodeKind::Mesh(grid) = &n.kind else { panic!("expected a gradient mesh") };
+        (n.opacity, grid.points.iter().map(|q| q.opacity).collect::<Vec<_>>())
+    };
+    s.select_tool("mesh", crate::ViewInfo::default()).unwrap();
+    for (picked, active_row) in [([art, mesh], false), ([mesh, art], false), ([art, mesh], true)] {
+        let at = format!("{picked:?}, active row {active_row}");
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 0, "opacity": 0.25})).unwrap();
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        if active_row {
+            let stroke = top_row(&s, art, false);
+            s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+            assert_eq!((s.appearance_item(), s.edited_appearance_item()), (Some(stroke), None), "{at}");
+        }
+        s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}]));
+        assert_eq!(s.mesh_points_picked(), Some(vec![(mesh, vec![0])]), "{at}");
+        assert_eq!(s.transparency_info().opacity, Some(25.0), "{at}");
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        assert_eq!(opacities(&s), (1.0, vec![0.5, 1.0, 1.0, 1.0]), "{at}");
+        assert_eq!(s.transparency_info().opacity, Some(50.0), "{at}");
+    }
+
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.mesh_points_picked(), None, "the art alone");
 }
 
 #[test]

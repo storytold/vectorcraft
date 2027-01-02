@@ -102,6 +102,131 @@ fn mixed_values_and_align_stroke_follow_the_selection() {
     assert_eq!(s.shown_stroke().map(|st| st.width), Some(1.0), "a group shows its first painted object's stroke");
 }
 
+/// A `null` end of `arrowScale` leaves each stroke its own scale there, and new art's. Two of them are refused, as is a
+/// wrong value beside one, before anything changes.
+#[test]
+fn a_null_arrow_scale_keeps_each_strokes_own() {
+    let mut s = session();
+    let lines = [20, 60].map(|y| NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": y, "x2": 90, "y2": y}))["id"].as_u64().unwrap()));
+    for (id, start) in lines.into_iter().zip([50, 80]) {
+        run(&mut s, "stroke.setAdvanced", json!({"ids": [id.0], "arrowScale": [start, 200]}));
+    }
+    select(&mut s, &lines);
+    let scales = |s: &Session| lines.map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().arrow_scale);
+    let differs = |s: &Session| s.active().unwrap().stroke_mixed().arrow_scale;
+    assert_eq!((scales(&s), differs(&s)), ([(50.0, 200.0), (80.0, 200.0)], (true, false)));
+    run(&mut s, "stroke.setAdvanced", json!({"arrowScale": [null, 300]}));
+    assert_eq!((scales(&s), differs(&s)), ([(50.0, 300.0), (80.0, 300.0)], (true, false)));
+    run(&mut s, "stroke.setAdvanced", json!({"arrowScale": [120, null]}));
+    assert_eq!((scales(&s), differs(&s)), ([(120.0, 300.0); 2], (false, false)));
+
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let count = steps(&s);
+    for ends in [json!([null, null]), json!([null, 0]), json!([1001, null]), json!(["50", null]), json!([null])] {
+        s.execute("stroke.setAdvanced", &json!({ "arrowScale": ends })).unwrap_err();
+        assert_eq!((scales(&s), steps(&s)), ([(120.0, 300.0); 2], count), "{ends}");
+    }
+
+    select(&mut s, &[]);
+    for ends in [json!([70, 90]), json!([60, null])] {
+        run(&mut s, "stroke.setAdvanced", json!({ "arrowScale": ends }));
+    }
+    assert_eq!(s.new_art_stroke().arrow_scale, (60.0, 90.0));
+}
+
+/// The head at each end, the alignment of the heads and the width profile are compared on their own. A stroke with the
+/// width points of Uniform has the same profile as a stroke without one.
+#[test]
+fn heads_their_alignment_and_the_width_profile_are_compared() {
+    let mut s = session();
+    let lines = [20, 60].map(|y| NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": y, "x2": 90, "y2": y}))["id"].as_u64().unwrap()));
+    select(&mut s, &lines);
+    let differs = |s: &Session| {
+        let mixed = s.active().unwrap().stroke_mixed();
+        [mixed.start_arrow, mixed.end_arrow, mixed.arrow_align, mixed.profile]
+    };
+    assert_eq!(differs(&s), [false; 4], "two new lines");
+    for (place, (key, value)) in
+        [("startArrow", "Barbed"), ("endArrow", "Barbed"), ("arrowAlign", "tip"), ("profile", "lens")].into_iter().enumerate()
+    {
+        run(&mut s, "stroke.set", json!({"ids": [lines[1].0], key: value}));
+        let mut only = [false; 4];
+        only[place] = true;
+        assert_eq!(differs(&s), only, "{key} of the second line");
+        run(&mut s, "stroke.set", json!({ key: value }));
+        assert_eq!(differs(&s), [false; 4], "{key} of both lines");
+    }
+
+    run(&mut s, "stroke.set", json!({"profile": "uniform"}));
+    run(&mut s, "stroke.widthProfile.set", json!({"ids": [lines[1].0], "points": [[0, 1, 1], [1, 1, 1]]}));
+    let stored = lines.map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile.is_some());
+    assert_eq!((stored, differs(&s)), ([false, true], [false; 4]), "the width points of Uniform");
+}
+
+/// There is a width profile to flip while any selected stroke has one, whichever was selected first. The width points of
+/// Uniform do not count, and neither does a profile on a stroke with a scatter or bristle brush.
+#[test]
+fn a_flip_needs_a_stroke_with_a_width_profile_that_its_brush_takes() {
+    let mut s = session();
+    let [plain, other] = [20, 60].map(|y| NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": y, "x2": 90, "y2": y}))["id"].as_u64().unwrap()));
+    let can_flip = |s: &mut Session| {
+        [[plain, other], [other, plain]].map(|ids| {
+            select(s, &ids);
+            s.can_flip_profile().unwrap()
+        })
+    };
+    assert_eq!(can_flip(&mut s), [false; 2], "two new lines");
+    run(&mut s, "stroke.widthProfile.set", json!({"ids": [other.0], "points": [[0, 1, 1], [1, 1, 1]]}));
+    assert_eq!(can_flip(&mut s), [false; 2], "the width points of Uniform");
+    run(&mut s, "stroke.set", json!({"ids": [other.0], "profile": "taperStart"}));
+    assert_eq!(can_flip(&mut s), [true; 2], "a profile");
+    for (brush, takes) in [("Bristle Round", false), ("Confetti", false), ("10 pt. Oval", true), ("Charcoal", true), ("Stitches", true)] {
+        run(&mut s, "brush.apply", json!({"ids": [other.0], "name": brush}));
+        assert_eq!(can_flip(&mut s), [takes; 2], "a profile under {brush}");
+    }
+
+    let row = s.doc().unwrap().doc.node(plain).unwrap().appearance.items.iter().position(|item| !item.is_fill()).unwrap();
+    run(&mut s, "appearance.removeItem", json!({"ids": [plain.0], "index": row}));
+    assert_eq!(can_flip(&mut s), [true; 2], "the other line has no stroke");
+    select(&mut s, &[]);
+    assert_eq!(s.can_flip_profile(), None, "nothing selected");
+}
+
+/// The rows that a flip edits are the ones that count: the active stroke row in place of the top one, a group's own
+/// stroke in place of its members', and the active stroke row of an empty layer.
+#[test]
+fn a_flip_looks_for_a_profile_on_the_rows_it_edits() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 10.0), rect(&mut s, 100.0)];
+    run(&mut s, "appearance.addStroke", json!({"ids": [b.0]}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 1, "profile": "taperStart"}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 2, "profile": "uniform"}));
+    select(&mut s, &[b]);
+    for (row, expected) in [(json!(null), false), (json!(1), true), (json!(2), false)] {
+        run(&mut s, "appearance.setActiveItem", json!({ "index": row }));
+        assert_eq!(s.can_flip_profile(), Some(expected), "active row {row}");
+    }
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 2, "profile": "taperStart"}));
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+    select(&mut s, &[group]);
+    assert_eq!(s.can_flip_profile(), Some(true), "a group without a stroke of its own");
+    run(&mut s, "appearance.addStroke", json!({"ids": [group.0]}));
+    select(&mut s, &[group]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    assert_eq!(s.can_flip_profile(), Some(false), "the group's own stroke has no profile");
+
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.addStroke", json!({"ids": [layer]}));
+    run(&mut s, "stroke.set", json!({"ids": [layer], "item": 0, "profile": "taperStart"}));
+    run(&mut s, "layer.target", json!({"id": layer}));
+    for (row, expected) in [(json!(null), None), (json!(0), Some(true))] {
+        run(&mut s, "appearance.setActiveItem", json!({ "index": row }));
+        assert_eq!(s.can_flip_profile(), expected, "active row {row} of an empty layer");
+    }
+}
+
 #[test]
 fn stroke_unit_follows_the_preference() {
     let mut s = session();
