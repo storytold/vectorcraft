@@ -780,6 +780,28 @@ impl Session {
             .is_some_and(|strokes| strokes.iter().any(|s| s.profile.is_some()))
     }
 
+    /// Does any of the strokes that `stroke.setAdvanced {flipProfile}` edits without `ids` or `item` have a width profile
+    /// that it can draw with? The width points of Uniform do not count, and neither does a profile on a stroke with a brush
+    /// that takes none ([`vectorcraft_brush::keeps_brush_size`]). The art of graph designs is left out, as the command
+    /// leaves it out. False with nothing selected and with an object inside a symbol instance selected.
+    pub fn can_flip_profile(&self) -> bool {
+        const C: &str = "stroke.setAdvanced";
+        let Some(st) = self.active().filter(|st| st.selected_symbol_part().is_none()) else { return false };
+        let strokes: Vec<Cow<'_, StrokeLayer>> = if st.selection.is_type_paths() {
+            self.edited_strokes(true).into_iter().flatten().flatten().collect()
+        } else {
+            let p = json!({});
+            let targets = item_target(self, &p, C).ok().and_then(|item| {
+                let item = item.of_kind(self, false);
+                self.stroke_rows(stroke_targets(self, &p, item).ok()?.0, item, C)
+            });
+            targets.into_iter().flatten().filter_map(|(n, row)| n.appearance.stroke_at(row)).map(Cow::Borrowed).collect()
+        };
+        // The library is read once, and only for a stroke that has both a profile and a brush.
+        let lib = std::cell::LazyCell::new(|| vectorcraft_brush::library(&st.doc));
+        strokes.iter().any(|s| varied_profile(s).is_some() && (s.brush.is_none() || !vectorcraft_brush::keeps_brush_size(&lib, s)))
+    }
+
     /// Returns which values the strokes that `stroke.set` edits do not share and whether they can align.
     /// An active stroke row follows the same targeting as the edit. It returns the default without a document.
     pub fn stroke_mixed(&self) -> StrokeMixed {
@@ -860,15 +882,21 @@ impl Session {
         }
         let p = json!({});
         let item = item_target(self, &p, C).ok()?.of_kind(self, false);
-        let ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
-        let mut ids = super::appearance::drop_design_art_rows(self, ids, item, false, C).ok()?;
+        let mut ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
         if item == ItemTarget::Top {
             ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
         }
+        self.stroke_rows(ids, item, C)
+    }
+
+    /// Each of `ids` with the stroke row that `cmd` edits there for `item`, without the art of graph designs.
+    fn stroke_rows(&self, ids: Vec<vectorcraft_doc::NodeId>, item: ItemTarget, cmd: &str) -> Option<Vec<(&Node, Option<usize>)>> {
+        let doc = &self.active()?.doc;
+        let ids = super::appearance::drop_design_art_rows(self, ids, item, false, cmd).ok()?;
         let mut targets = vec![];
         for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
-            let n = st.doc.node(*id)?;
-            let row = each?.resolve(&n.appearance, false, C).ok()?;
+            let n = doc.node(*id)?;
+            let row = each?.resolve(&n.appearance, false, cmd).ok()?;
             targets.push((n, row));
         }
         Some(targets)

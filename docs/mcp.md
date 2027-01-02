@@ -17479,7 +17479,7 @@ The Control bar's Profile drop-down shows only the selected profile's picture an
 Stroke and Properties panels show the name on the drop-down itself.
 While the selected strokes have different profiles, the drop-down reads Mixed in all three places, no row is picked, and
 Add to Profiles and Delete Profile are disabled. The Stroke panel's Flip buttons are enabled while any selected stroke
-has a profile.
+has a profile. A profile on a stroke with a scatter or bristle brush does not count, because these brushes do not use it.
 When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
 last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 

@@ -163,6 +163,61 @@ fn heads_their_alignment_and_the_width_profile_are_compared() {
     assert_eq!((stored, differs(&s)), ([false, true], [false; 4]), "the width points of Uniform");
 }
 
+/// There is a width profile to flip while any selected stroke has one, whichever was selected first. The width points of
+/// Uniform do not count, and neither does a profile on a stroke with a scatter or bristle brush.
+#[test]
+fn a_flip_needs_a_stroke_with_a_width_profile_that_its_brush_takes() {
+    let mut s = session();
+    let [plain, other] = [20, 60].map(|y| NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": y, "x2": 90, "y2": y}))["id"].as_u64().unwrap()));
+    let can_flip = |s: &mut Session| {
+        [[plain, other], [other, plain]].map(|ids| {
+            select(s, &ids);
+            s.can_flip_profile()
+        })
+    };
+    assert_eq!(can_flip(&mut s), [false; 2], "two new lines");
+    run(&mut s, "stroke.widthProfile.set", json!({"ids": [other.0], "points": [[0, 1, 1], [1, 1, 1]]}));
+    assert_eq!(can_flip(&mut s), [false; 2], "the width points of Uniform");
+    run(&mut s, "stroke.set", json!({"ids": [other.0], "profile": "taperStart"}));
+    assert_eq!(can_flip(&mut s), [true; 2], "a profile");
+    for (brush, takes) in [("Bristle Round", false), ("Confetti", false), ("10 pt. Oval", true), ("Charcoal", true), ("Stitches", true)] {
+        run(&mut s, "brush.apply", json!({"ids": [other.0], "name": brush}));
+        assert_eq!(can_flip(&mut s), [takes; 2], "a profile under {brush}");
+    }
+
+    let row = s.doc().unwrap().doc.node(plain).unwrap().appearance.items.iter().position(|item| !item.is_fill()).unwrap();
+    run(&mut s, "appearance.removeItem", json!({"ids": [plain.0], "index": row}));
+    assert_eq!(can_flip(&mut s), [true; 2], "the other line has no stroke");
+    select(&mut s, &[]);
+    assert!(!s.can_flip_profile(), "nothing selected");
+}
+
+/// The rows that a flip edits are the ones that count: the active stroke row in place of the top one, and a group's own
+/// stroke in place of its members'.
+#[test]
+fn a_flip_looks_for_a_profile_on_the_rows_it_edits() {
+    let mut s = session();
+    let [a, b] = [rect(&mut s, 10.0), rect(&mut s, 100.0)];
+    run(&mut s, "appearance.addStroke", json!({"ids": [b.0]}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 1, "profile": "taperStart"}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 2, "profile": "uniform"}));
+    select(&mut s, &[b]);
+    for (row, expected) in [(json!(null), false), (json!(1), true), (json!(2), false)] {
+        run(&mut s, "appearance.setActiveItem", json!({ "index": row }));
+        assert_eq!(s.can_flip_profile(), expected, "active row {row}");
+    }
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 2, "profile": "taperStart"}));
+    let group = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+    select(&mut s, &[group]);
+    assert!(s.can_flip_profile(), "a group without a stroke of its own");
+    run(&mut s, "appearance.addStroke", json!({"ids": [group.0]}));
+    select(&mut s, &[group]);
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    assert!(!s.can_flip_profile(), "the group's own stroke has no profile");
+}
+
 #[test]
 fn stroke_unit_follows_the_preference() {
     let mut s = session();

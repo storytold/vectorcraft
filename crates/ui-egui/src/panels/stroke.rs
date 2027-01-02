@@ -85,6 +85,8 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
+    /// The cache of [`can_flip`], with the same key.
+    flips: Option<(BrushedKey, bool)>,
     /// The running gesture of a Stroke panel control that edits the strokes in an undo scope.
     pub control_gesture: Option<ControlGesture>,
     /// A Profile list gesture runs that no document's edit scope holds: the last document closed under it, or it began
@@ -932,7 +934,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     Field::new(tl!("Profile")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             profile_select(app, ui);
-            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref(), mixed.profile));
+            dimmed(ui, on, |ui| flip_buttons(app, ui, st.as_ref()));
         });
     });
 }
@@ -1056,10 +1058,31 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
     }
 }
 
-/// The Flip Along and Flip Across buttons: on only while an edited stroke has a profile that a brush does not keep the
-/// size of. That is the shown stroke `st`, or any of them while `differs` says that their profiles are not the same.
-fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, differs: bool) {
-    let can_flip = (differs || st.is_some_and(|s| s.profile.is_some())) && brush_keeps_size(app, st).is_none();
+/// Can Flip Along and Flip Across flip the width profile of an edited stroke? A profile that the stroke's brush does not
+/// take does not count. With nothing selected, and while the Live Paint Bucket is active, the edited stroke is the next
+/// object's, which is `shown` (the stroke the panel shows). It is also `shown` while the Type tool edits text and while an
+/// object inside a symbol instance is selected. Otherwise the selection's strokes answer
+/// ([`vectorcraft_engine::Session::can_flip_profile`], cached in [`StrokePanel::flips`]).
+fn can_flip(app: &mut VectorcraftApp, shown: Option<&StrokeLayer>) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let none_selected = st.selection.objects.is_empty() && st.selection.subjects().is_empty();
+    if none_selected || st.selection.symbol_part.is_some() || super::one_stroke_shown(app).is_some() {
+        return shown.is_some_and(|s| WidthProfile::id_of(s.profile.as_ref()) != "uniform" && !ignores_profile(app, s));
+    }
+    let key = (st.uid, st.revision, app.session.appearance_item());
+    if let Some((k, v)) = app.ui.stroke_panel.flips
+        && k == key
+    {
+        return v;
+    }
+    let v = app.session.can_flip_profile();
+    app.ui.stroke_panel.flips = Some((key, v));
+    v
+}
+
+/// The Flip Along and Flip Across buttons, on while [`can_flip`] holds for the shown stroke `st`.
+fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>) {
+    let can_flip = can_flip(app, st);
     // On a path drawn from left to right, Flip Along mirrors the profile left to right and Flip Across top to bottom.
     for (icon, label, way) in [("dc-flip-left-right", tl!("Flip Along"), "along"), ("dc-flip-top-bottom", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
@@ -1328,6 +1351,12 @@ pub fn paint_profile(cx: &ContentPainterCx, rect: Rect, points: Option<&[(f64, f
     cx.painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 }
 
+/// Does `stroke` draw with a brush of the active document that takes no width profile?
+fn ignores_profile(app: &VectorcraftApp, stroke: &StrokeLayer) -> bool {
+    let (Some(st), Some(name)) = (app.session.active(), stroke.brush.as_deref()) else { return false };
+    super::brushes::document_brushes(st).iter().find(|b| b.name == name).is_some_and(|b| !b.takes_width_profile)
+}
+
 /// While a width profile changes none of the strokes the Profile list edits, because each draws
 /// with a brush: whether any of them has a profile. None while a profile changes one of them.
 /// With nothing selected, and while the Live Paint Bucket is active, the list sets up the next
@@ -1340,9 +1369,7 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     let st = app.session.active()?;
     let bucket = app.session.tool_paints(true);
     if bucket || (st.selection.objects.is_empty() && st.selection.subjects().is_empty()) {
-        let s = shown?;
-        let name = s.brush.as_deref()?;
-        return super::brushes::document_brushes(st).iter().find(|b| b.name == name).filter(|b| !b.takes_width_profile).map(|_| s.profile.is_some());
+        return shown.filter(|s| ignores_profile(app, s)).map(|s| s.profile.is_some());
     }
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.brushed

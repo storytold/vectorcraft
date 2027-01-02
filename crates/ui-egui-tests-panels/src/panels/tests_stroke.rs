@@ -1304,21 +1304,52 @@ fn profiles(p: &Panel, lines: [NodeId; 2]) -> ([&'static str; 2], usize) {
     (lines.map(|id| WidthProfile::id_of(stroke_of(&app, id).profile.as_ref())), undo_steps(&app))
 }
 
+/// Whether Flip Along and Flip Across are on.
+fn flips(p: &Panel) -> [bool; 2] {
+    ["Flip Along", "Flip Across"].map(|name| p.enabled(name))
+}
+
 /// Flip Along and Flip Across are on while any selected stroke has a width profile, and flip the strokes that have one.
+/// With nothing selected, they are on while the next object's stroke has one.
 #[test]
 fn flip_buttons_count_the_profile_of_every_selected_stroke() {
     let (mut app, a, b) = two_lines();
     run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
     let mut p = Panel::new(app, stroke::show);
-    let enabled = |p: &Panel| ["Flip Along", "Flip Across"].map(|name| p.enabled(name));
-    assert_eq!(enabled(&p), [false; 2], "two uniform strokes");
+    assert_eq!(flips(&p), [false; 2], "two uniform strokes");
     p.app().run("stroke.set", json!({"ids": [b.0], "profile": "taperStart"})).unwrap();
     p.frame();
-    assert_eq!(enabled(&p), [true; 2], "the second stroke has a profile");
+    assert_eq!(flips(&p), [true; 2], "the second stroke has a profile");
     let (own, count) = profiles(&p, [a, b]);
     assert_eq!(own, ["uniform", "taperStart"]);
     p.click("Flip Along");
     assert_eq!(profiles(&p, [a, b]), (["uniform", "taperEnd"], count + 1));
+
+    p.app().run("select.set", json!({"ids": []})).unwrap();
+    for (profile, on) in [("uniform", false), ("taperStart", true)] {
+        p.app().run("stroke.set", json!({ "profile": profile })).unwrap();
+        p.frame();
+        assert_eq!(flips(&p), [on; 2], "{profile} for the next object");
+    }
+}
+
+/// A bristle brush does not use the width profile of its stroke. Flip Along and Flip Across are off while no other selected
+/// stroke has a profile, whichever stroke was selected first.
+#[test]
+fn flip_buttons_leave_out_a_profile_that_a_brush_does_not_use() {
+    let (mut app, a, b) = two_lines();
+    run(&mut app, "stroke.set", json!({"ids": [b.0], "profile": "taperStart"}));
+    run(&mut app, "brush.apply", json!({"ids": [b.0], "name": "Bristle Round"}));
+    let mut p = Panel::new(app, stroke::show);
+    for (profile, on) in [("uniform", false), ("taperEnd", true)] {
+        p.app().run("stroke.set", json!({"ids": [a.0], "profile": profile})).unwrap();
+        assert_eq!(profiles(&p, [a, b]).0, [profile, "taperStart"]);
+        for ids in [[a.0, b.0], [b.0, a.0]] {
+            p.app().run("select.set", json!({ "ids": ids })).unwrap();
+            p.frame();
+            assert_eq!(flips(&p), [on; 2], "{profile} without a brush, {ids:?}");
+        }
+    }
 }
 
 /// The Profile select of the Stroke panel, the Properties panel and the Control bar reads Mixed while the selected
