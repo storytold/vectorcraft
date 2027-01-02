@@ -66,7 +66,7 @@ fn steps_after_one_transformation_share_one_copy_of_what_transform_again_repeats
     }
     s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
     // Each step keeps what Transform Again repeated before it: the move right, for all three.
-    let undo = &s.doc().unwrap().history.undo;
+    let undo: Vec<_> = s.doc().unwrap().history.undo.iter().collect();
     let [.., red, green, move_down] = undo.as_slice() else { panic!("{} steps", undo.len()) };
     assert_ne!(red.transform_again, history::TransformAgain::default());
     assert!(green.transform_again.shares_with(&red.transform_again), "the second fill shares the first one's copy");

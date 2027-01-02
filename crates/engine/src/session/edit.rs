@@ -1290,7 +1290,7 @@ impl Session {
                         || crate::history::has_partial_picks(&before_sel);
                 } else {
                     let selection = match st.history.undo.last() {
-                        Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
+                        Some(l) if l.has_selection(&before_sel) => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     st.record_edit(
@@ -1339,9 +1339,7 @@ impl Session {
         let now = Arc::as_ptr(&self.doc()?.doc);
         let v = self.edit(&step, f)?;
         if let Ok(st) = self.doc_mut()
-            && let Some(e) = st.history.undo.last_mut()
-            && Arc::as_ptr(&e.doc) == now
-            && e.label == step
+            && let Some(e) = st.history.undo.last_mut_if(|e| Arc::as_ptr(&e.doc) == now && e.label == step)
         {
             e.named = Some(named);
         }

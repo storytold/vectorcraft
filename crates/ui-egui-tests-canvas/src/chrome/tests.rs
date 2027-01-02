@@ -2338,7 +2338,7 @@ type HistoryDump = (Vec<HistoryRow>, Vec<HistoryRow>);
 
 fn history_of(st: &vectorcraft_engine::DocState) -> HistoryDump {
     let entries =
-        |items: &[vectorcraft_engine::HistoryEntry]| items.iter().map(|e| (e.label.clone(), e.doc.clone(), e.selection.clone())).collect::<Vec<_>>();
+        |items: &vectorcraft_engine::HistorySteps| items.iter().map(|e| (e.label.clone(), e.doc.clone(), e.selection.clone())).collect::<Vec<_>>();
     (entries(&st.history.undo), entries(&st.history.redo))
 }
 

@@ -3,7 +3,7 @@
 use super::{Document, Swatch, SwatchIndex};
 use std::sync::Weak;
 use vectorcraft_color::{Color, SwatchGroup};
-use vectorcraft_engine::{DocState, HistoryEntry};
+use vectorcraft_engine::{DocState, HistoryEntry, HistorySteps};
 
 /// A row dragged from the list as it was when the drag started: its swatch or its colour group.
 #[derive(Clone, PartialEq)]
@@ -37,7 +37,7 @@ impl HeldRow {
 /// The newest undo step of `st` and the one under it, and the next redo step and the one under it
 /// ([`HistoryEntry::serial`]), 0 for none.
 pub fn steps(st: &DocState) -> [u64; 4] {
-    let serial = |list: &[HistoryEntry], back: usize| list.len().checked_sub(back).and_then(|i| list.get(i)).map_or(0, HistoryEntry::serial);
+    let serial = |list: &HistorySteps, back: usize| list.len().checked_sub(back).and_then(|i| list.get(i)).map_or(0, HistoryEntry::serial);
     let h = &st.history;
     [serial(&h.undo, 1), serial(&h.undo, 2), serial(&h.redo, 1), serial(&h.redo, 2)]
 }

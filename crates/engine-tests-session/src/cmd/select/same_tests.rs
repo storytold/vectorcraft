@@ -260,7 +260,13 @@ fn canceled_undo_group_preserves_the_reselect_layer_for_redo() {
     let replacement = id(&run(&mut s, "layer.new", json!({"top": true})));
     assert_eq!(replacement, layer);
     s.end_undo_group(true);
-    assert!(s.doc().unwrap().doc.node(layer).is_none());
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(layer).is_none());
+    // The steps are searched for the layer without a lookup table for each of them.
+    assert!(!st.history.undo.is_empty() && !st.history.redo.is_empty());
+    for e in st.history.undo.iter().chain(&st.history.redo) {
+        assert!(!e.doc.has_lookup_cache(), "step {} keeps a lookup table", e.label);
+    }
 
     for command in ["edit.redo", "edit.redo"] {
         run(&mut s, command, json!({}));
