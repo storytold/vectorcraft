@@ -98,12 +98,14 @@ fn decides(m: &[u8], at: usize, walk: &Walk) -> bool {
     if asks_for_any_mask(m, at) {
         return false;
     }
+    // `(masked)` is the local itself, so what counts is the code around the parentheses.
+    let (mut head, mut next) = (m[..at].trim_ascii_end(), after);
+    while m.get(next) == Some(&b')') && head.ends_with(b"(") && is_group(m, head.len() - 1) {
+        (head, next) = (head[..head.len() - 1].trim_ascii_end(), skip_ws(m, next + 1));
+    }
     // In `(masked, mask)`, `log(masked)` or `Look { masked, mask }` the local is only a value.
-    let head = m[..at].trim_ascii_end();
     let is_value = head.last().is_some_and(|c| b"([{,:".contains(c));
-    // `(masked)` is the condition itself.
-    let grouped = m.get(after) == Some(&b')') && head.ends_with(b"(") && is_group(m, head.len() - 1);
-    if is_value && !grouped && m.get(after).is_some_and(|c| b")]},".contains(c)) {
+    if is_value && m.get(next).is_some_and(|c| b")]},".contains(c)) {
         return false;
     }
     let (from, to) = statement(m, at);
@@ -210,6 +212,7 @@ mod tests {
             "whole.extras().mask.clone().filter(|_| !masked)",
             "whole.extras().mask.clone().filter(|_| !masked || force)",
             "whole.extras().mask.clone().filter(|_| force || !(masked))",
+            "if ((masked)) { None } else { whole.extras().mask.clone() }",
             "if masked || force { None } else { whole.extras().mask.clone() }",
             "let mask = whole.extras().mask.clone().filter(|_| !masked);\n    mask",
             "(!masked).then(|| whole.extras().mask.clone()).flatten()",
@@ -232,6 +235,8 @@ mod tests {
             "if masked { look.extras().mask.clone() } else { None }",
             "whole.extras().mask.clone()",
             "(masked, whole.extras().mask.clone())",
+            "((masked), whole.extras().mask.clone())",
+            "(whole.extras().mask.clone(), ((masked)))",
             "if masked || whole.extras().mask.is_some() {\n        return None;\n    }\n    None",
             "if masked || (whole).extras().mask.is_some() {\n        return None;\n    }\n    None",
             "if n.locked || whole.extras().mask.is_some() || masked {\n        return None;\n    }\n    None",

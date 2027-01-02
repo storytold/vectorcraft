@@ -49,8 +49,11 @@ const KEEPS: [&str; 17] = [
     "unwrap_or_else",
 ];
 
-/// The methods whose closure gets the error, and not the outline.
-const TAKES_ERROR: [&str; 3] = ["map_err", "or_else", "unwrap_or_else"];
+/// The methods whose closure gets the error, and not the outline. The first closure of `map_or_else` does too.
+const TAKES_ERROR: [&str; 4] = ["inspect_err", "map_err", "or_else", "unwrap_or_else"];
+
+/// The methods that go on with their argument where there is no outline.
+const FALLBACKS: [&str; 4] = ["or", "or_else", "unwrap_or", "unwrap_or_else"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !contains(&file.m, b"clip_outline") || !BOXES.iter().any(|name| contains(&file.m, name.as_bytes())) {
@@ -87,7 +90,20 @@ fn asks_empty(m: &[u8], chain: Span, before: usize) -> bool {
         let (start, end) = receiver(m, at);
         let Some(checked) = m[start..end].strip_suffix(b".elements()").and_then(parameter) else { return false };
         // The measured outline and a check in an earlier closure both come from a prefix of the chain.
-        closure_receiver(m, checked, start).is_some_and(|input| input.0 == chain.0 && input.1 <= chain.1 && gives_outline(m, input))
+        closure_receiver(m, checked, start)
+            .is_some_and(|input| input.0 == chain.0 && input.1 <= chain.1 && gives_outline(m, input) && !takes_another(m, (input.1, chain.1)))
+    })
+}
+
+/// Whether a method in this part of a chain can give another outline that nothing asks for its emptiness:
+/// `or_else(|| clip_outline(other))`.
+fn takes_another(m: &[u8], (from, to): Span) -> bool {
+    calls_at(m, from, to).into_iter().any(|(at, name, method)| {
+        let of_chain = || enclosing_open(m, at) == enclosing_open(m, from);
+        let other = |&(from, to): &Span| {
+            words(m, b"is_empty", from, to).is_empty() && OUTLINES.iter().any(|outline| !words(m, outline.as_bytes(), from, to).is_empty())
+        };
+        method && FALLBACKS.contains(&name.as_str()) && of_chain() && arguments(m, at).iter().any(other)
     })
 }
 
@@ -152,7 +168,9 @@ fn closure_receiver(m: &[u8], name: &[u8], at: usize) -> Option<Span> {
                 let equals = (start..at).find(|&pos| m[pos] == b'=').unwrap_or(at);
                 !words(m, name, start, equals).is_empty()
             });
-            let taker = method_before(m, open).filter(|(_, method)| !rebound && !TAKES_ERROR.contains(method));
+            let is_first = || m[open + 1..pipe].iter().all(|&c| c != b',');
+            let gets_error = |method: &str| TAKES_ERROR.contains(&method) || method == "map_or_else" && is_first();
+            let taker = method_before(m, open).filter(|(_, method)| !rebound && !gets_error(method));
             return taker.map(|(method, _)| receiver(m, method));
         }
         inner = open;
@@ -224,6 +242,16 @@ mod tests {
             "effects::clip_outline(path).filter(|_| n.visible).as_ref().map(|(outline, _)| outline.bounding_box())",
             "n.clipping_path().and_then(effects::clip_outline).map(|(outline, _)| outline.bounding_box())",
             "effects::clip_outline(path).is_some_and(|(outline, _)| hides(outline.bounding_box()))",
+            // The check is of the first outline, and the box can be of the second one.
+            concat!(
+                "effects::clip_outline(path).filter(|(p, _)| !p.elements().is_empty()).or_else(|| effects::clip_outline(other))",
+                ".map(|(p, _)| p.bounding_box())",
+            ),
+            concat!(
+                "effects::clip_outline(path).filter(|(p, _)| !p.elements().is_empty()).or(effects::clip_outline(other))",
+                ".map(|(p, _)| p.bounding_box())",
+            ),
+            "effects::clip_outline(path).ok_or(frame).map_or_else(|frame| frame.area(), |(p, _)| p.bounding_box())",
             "Some(effects::geometric_clip_outline(path)?.0.bounding_box())",
             "Some(craft_geom::Shape::bounding_box(&effects::clip_outline(path)?.0))",
             "Some(effects::clip_outline(path).unwrap_or(fallback).0.bounding_box())",
@@ -244,6 +272,15 @@ mod tests {
             "effects::clip_outline(path).filter(|region| !region.0.elements().is_empty()).map(|region| region.0.bounding_box())",
             "effects::clip_outline(path).filter(|(q, _)| !q.elements().is_empty()).map(|(p, _)| p.bounding_box())",
             "Some(craft_geom::Shape::bounding_box(&effects::clip_outline(path).filter(|(p, _)| !p.elements().is_empty())?.0))",
+            // The check comes after the other outline, or each outline has its own.
+            concat!(
+                "effects::clip_outline(path).or_else(|| effects::clip_outline(other)).filter(|(p, _)| !p.elements().is_empty())",
+                ".map(|(p, _)| p.bounding_box())",
+            ),
+            concat!(
+                "effects::clip_outline(path).filter(|(p, _)| !p.elements().is_empty())",
+                ".or_else(|| effects::clip_outline(other).filter(|(p, _)| !p.elements().is_empty())).map(|(p, _)| p.bounding_box())",
+            ),
             "effects::clip_outline(path).and_then(|(p, _)| (!p.elements().is_empty()).then(|| p.bounding_box()))",
             "effects::clip_outline(path).map_or_else(|| fallback(), |(p, _)| (!p.elements().is_empty()).then(|| p.bounding_box()))",
         ] {
@@ -266,6 +303,8 @@ mod tests {
             "n.clipping_path().and_then(|c| if effects::clip_outline(c).is_some() { frame(c) } else { None }).map(|f| f.bounding_box())",
             // A closure that gets the error, when there is no outline.
             "effects::clip_outline(path).ok_or(frame).map_err(|frame| frame.bounding_box()).err()",
+            "effects::clip_outline(path).ok_or(frame).inspect_err(|frame| { frame.bounding_box(); }).ok()",
+            "effects::clip_outline(path).ok_or(frame).map_or_else(|frame| frame.bounding_box(), |(p, _)| safe_box(&p))",
             // A closure that a function takes, and not a method of the outline.
             "measure(|outline| outline.bounding_box(), effects::clip_outline(path))",
         ] {

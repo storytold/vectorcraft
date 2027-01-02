@@ -381,12 +381,12 @@ enum Step {
         pattern: Span,
         list: Span,
     },
-    /// Another value for a local. `branch` is the end of the outermost block around it that runs only at times and
-    /// that the local is from outside of.
+    /// Another value for a local. `branches` are the ends of the blocks around it that run only at times and that the
+    /// local is from outside of, the innermost first.
     Assign {
         name: String,
         value: Span,
-        branch: Option<usize>,
+        branches: Vec<usize>,
     },
     /// A call that can put an object into another one, with the start of its receiver if it is a method.
     Call(Option<usize>, Vec<Span>),
@@ -412,7 +412,7 @@ fn assertion(file: &File, all: &[Callable], rect: &str, holders: &[String], reac
         match step {
             Step::Let { at, value_end, end } => followed.read_let(at, value_end, end),
             Step::Bind { pattern, value, end } => followed.bind_value(at, pattern, value, end),
-            Step::Assign { name, value, branch } => followed.assign(at, &name, value, branch),
+            Step::Assign { name, value, branches } => followed.assign(at, &name, value, &branches),
             Step::Params { patterns, calls, end } => followed.read_params(&patterns, &calls, end),
             Step::For { at: start, pattern, list } => followed.read_for(start, at, pattern, list),
             Step::Call(receiver, args) => followed.read_call(receiver, &args),
@@ -434,13 +434,21 @@ struct Known {
     difference: bool,
 }
 
-/// What a name is again after `end`: the end of a binding that hides it, or of a branch that can give it a value.
+impl Known {
+    /// What a name is that can have either value.
+    fn or(self, other: Known) -> Known {
+        Known { rect: self.rect || other.rect, holder: self.holder || other.holder, difference: self.difference || other.difference }
+    }
+}
+
+/// What a name is after `end`, the end of a binding that hides it or of a branch that can give it another value.
 struct Shadow {
     end: usize,
     name: String,
-    known: Known,
-    /// What it was before the branch.
-    before: Option<Known>,
+    /// What it was before the binding or the branch.
+    before: Known,
+    /// Whether it is a branch, after which the name can also have the value that the branch left it with.
+    branch: bool,
 }
 
 /// The locals that are known at a place of a function.
@@ -485,23 +493,23 @@ impl Followed<'_> {
     }
 
     /// The local `name` gets another value from the statement or the arm that ends at `at`.
-    fn assign(&mut self, at: usize, name: &str, value: Span, branch: Option<usize>) {
+    fn assign(&mut self, at: usize, name: &str, value: Span, branches: &[usize]) {
         let before = self.of_name(name);
-        let known = self.known(value);
+        let mut known = self.known(value);
+        // A copy from before the change is still point type.
+        known.holder &= at > self.reach.after || (value.0..value.1).contains(&self.reach.made);
         self.set(name, known);
         if known.rect {
             self.through.push(at);
         }
-        // After the branch, the local can have either value.
-        if let Some(end) = branch {
-            // A second assignment in the branch replaces the value of the first one, not the value before the branch.
-            let first = self.shadows.iter().position(|shadow| shadow.end == end && shadow.name == name && shadow.before.is_some());
-            let before = first.and_then(|first| self.shadows.remove(first).before).unwrap_or(before);
-            let known =
-                Known { rect: before.rect || known.rect, holder: before.holder || known.holder, difference: before.difference || known.difference };
+        // A second assignment in a branch replaces the value of the first one, not the value before the branch.
+        for &end in branches {
+            if self.shadows.iter().any(|shadow| shadow.branch && shadow.end == end && shadow.name == name) {
+                continue;
+            }
             // The binding of the name can end with the branch, and comes after it then.
             let place = self.shadows.partition_point(|shadow| shadow.end >= end);
-            self.shadows.insert(place, Shadow { end, name: name.to_owned(), known, before: Some(before) });
+            self.shadows.insert(place, Shadow { end, name: name.to_owned(), before, branch: true });
         }
     }
 
@@ -773,16 +781,17 @@ impl Followed<'_> {
     }
 
     fn shadow(&mut self, name: &str, end: usize) {
-        let known = self.of_name(name);
+        let before = self.of_name(name);
         self.set(name, Known::default());
         if end < self.reach.to {
-            self.shadows.push(Shadow { end, name: name.to_owned(), known, before: None });
+            self.shadows.push(Shadow { end, name: name.to_owned(), before, branch: false });
         }
     }
 
     fn restore(&mut self, at: usize) {
         while self.shadows.last().is_some_and(|shadow| shadow.end <= at) {
-            let Some(Shadow { name, known, .. }) = self.shadows.pop() else { break };
+            let Some(Shadow { name, before, branch, .. }) = self.shadows.pop() else { break };
+            let known = if branch { before.or(self.of_name(&name)) } else { before };
             self.set(&name, known);
         }
     }
@@ -881,17 +890,17 @@ fn assign_step(m: &[u8], all: &[Callable], equals: usize, from: usize) -> Option
     }
     let name = String::from_utf8_lossy(&m[at..end]).into_owned();
     let bound = binding(m, all, &name, at).map_or(from, |(bound, _)| bound.max(from));
-    let mut branch = None;
+    let mut branches = vec![];
     let mut inside = at;
     while let Some((open, start)) = enclosing_block(m, inside).filter(|&(open, _)| open > bound) {
         let runs = [&b"else"[..], b"for", b"if", b"loop", b"match", b"while"].iter().all(|word| words(m, word, start, open).is_empty());
         if !runs || contains(&m[start..open], b"=>") || m[start..open].contains(&b'|') {
-            branch = matching(m, open);
+            branches.extend(matching(m, open));
         }
         inside = open;
     }
     let value = (equals + 1, arm_end(m, equals + 1));
-    Some((value.1, Step::Assign { name, value, branch }))
+    Some((value.1, Step::Assign { name, value, branches }))
 }
 
 /// The match arms and the parameters of closures in the code, each with the place where its names come into
@@ -963,10 +972,13 @@ fn matched(m: &[u8], arm: &Arm, from: usize) -> Span {
     value.unwrap_or((arm.start, arm.start))
 }
 
-/// The bindings after the start of `reach`, and its assertions and calls, in their order.
+/// The bindings after the start of `reach`, and its assertions and calls, in their order. Those of a function declared
+/// in it are left out: such a function sees no local of the code around it.
 fn steps(file: &File, all: &[Callable], reach: &Reach) -> Vec<(usize, Step)> {
     let m = &file.m;
     let (from, to) = (reach.from + 1, reach.to);
+    let own = function(all, reach.made);
+    let is_own = |at: usize| function(all, at) == own;
     // The names of an arm come before those of a `let` in its guard.
     let mut found = bindings(file, all, (from, to));
     found.extend(words(m, b"let", from, to).into_iter().filter_map(|at| let_step(m, at)).filter(|&(ready, _)| ready < to));
@@ -974,17 +986,18 @@ fn steps(file: &File, all: &[Callable], reach: &Reach) -> Vec<(usize, Step)> {
         let (pattern, list, block) = for_parts(m, at, to)?;
         Some((block + 1, Step::For { at, pattern, list }))
     }));
-    found.extend((from..to).filter(|&at| m[at] == b'=').filter_map(|equals| assign_step(m, all, equals, from)));
+    found.retain(|&(at, _)| is_own(at));
+    found.extend((from..to).filter(|&at| m[at] == b'=' && is_own(at)).filter_map(|equals| assign_step(m, all, equals, from)));
     let start = reach.after.min(to);
     // `assert_ne!` checks that the frame moved.
-    for call in macro_calls(m, start, to).into_iter().filter(|call| is_assert_macro(&call.name) && !call.name.ends_with("_ne")) {
+    for call in macro_calls(m, start, to).into_iter().filter(|call| is_assert_macro(&call.name) && !call.name.ends_with("_ne") && is_own(call.at)) {
         let operands = match guard_arg_count(&call.name) {
             0 => call.args.len(),
             count => count,
         };
         found.push((call.at, Step::Assert(call.args.into_iter().take(operands).collect(), operands == 2 && call.name.ends_with("_eq"))));
     }
-    for (at, name, method) in calls_at(m, start, to).into_iter().filter(|(_, name, _)| !name.ends_with('!')) {
+    for (at, name, method) in calls_at(m, start, to).into_iter().filter(|(at, name, _)| !name.ends_with('!') && is_own(*at)) {
         let args = arguments(m, at);
         let is_check = !method && name.starts_with("assert");
         found.push((at, if is_check { Step::Assert(args, false) } else { Step::Call(method.then(|| receiver(m, at).0), args) }));
@@ -1121,6 +1134,11 @@ mod tests {
             "let mut want = frame;\nif ready { want = other; }\nassert_eq!(drawn(&n), want);",
             "let mut want = other;\nif ready { want = third; want = frame; }\nassert_eq!(drawn(&n), want);",
             "let mut want = frame;\n{ let mut want = frame; want = other; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = other;\nif ready { want = frame; if again { want = third; } }\nassert_eq!(drawn(&n), want);",
+            "let mut want = other;\nif ready { if again { want = frame; } want.y0 += 1.0; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = frame;\nif ready { if again { want = other; } want = third; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = frame;\nfn reset(mut want: Rect) { want = Rect::ZERO; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = frame;\nfn reset(mut want: Rect) { want = Rect::ZERO }\nassert_eq!(drawn(&n), want);",
             "let mut bounds = other;\nbounds = n.geometric_bounds().unwrap();\nassert_eq!(bounds, frame);",
             "let y = frame.y0;\nassert_eq!(drawn(&n).y0, y);",
             "assert_marks_at_each_depth(&n, frame);",
@@ -1227,6 +1245,8 @@ mod tests {
             "assert!(((n.geometric_bounds().is_some() && frame.x0 == 0.0) || ready));",
             "let mut want = frame;\nwant = n.geometric_bounds().unwrap();\nassert_eq!(n.geometric_bounds(), Some(want));",
             "let mut want = other;\nif ready { want = frame; want = third; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = other;\nif ready { if again { want = frame; } want = third; }\nassert_eq!(drawn(&n), want);",
+            "fn check(n: &Node, frame: Rect) { assert_eq!(drawn(n), frame); }\ncheck(&other, moved);",
             "let mut bounds = drawn(&n);\nbounds = other;\nassert_eq!(bounds, frame);",
             "for want in [frame].map(|_| n.geometric_bounds().unwrap()) {\n    assert_eq!(n.geometric_bounds(), Some(want));\n}",
             "for (i, want) in [frame].iter().map(moved).enumerate() {\n    assert_eq!(drawn(&n, i), want);\n}",
@@ -1288,6 +1308,9 @@ mod tests {
         assert_eq!(in_test(&local.replace("local_bounds", "bounds")), 1, "bounds after the transform, in the block of the change");
         let copied = AREA.replace("type_node(4);\n", "type_node(4);\nlet copy = n.clone();\n");
         assert_eq!(in_test(&format!("{copied}assert_eq!(drawn(&copy), frame);")), 0, "a copy from before the change");
+        let assigned = AREA.replace("type_node(4);\n", "type_node(4);\nlet mut copy = other;\ncopy = n.clone();\n");
+        assert_eq!(in_test(&format!("{assigned}assert_eq!(drawn(&copy), frame);")), 0, "a copy assigned before the change");
+        assert_eq!(in_test(&format!("{assigned}copy = n.clone();\nassert_eq!(drawn(&copy), frame);")), 1, "a copy assigned after the change");
         assert_eq!(in_test(&AREA.replace("let mut n", "assert_eq!(frame, whole);\nlet mut n")), 0, "an assertion before the change");
         let written = AREA.replace("rectangle(frame)", "rectangle(Rect::new(0.0, 0.0, 9.0, 9.0))");
         assert_eq!(in_test(&format!("{written}assert_eq!(drawn(&n), frame);")), 0, "another rectangle");

@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use super::loops::is_word;
-use super::shared_process::{Scope, type_head};
+use super::loops::{Loop, goes_on, is_word, jump_target, loops};
+use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
-    File, angle_end, annotation_start, arm_binding, block_close, block_like_close, calls_at, closure_binding, closure_body_end, closure_body_start,
-    closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    File, angle_end, annotation_start, arm_binding, before_name, block_close, block_like_close, calls_at, closure_binding, closure_body_end,
+    closure_body_start, closure_param_patterns, closure_params_end, enclosing_open, ends_with_keyword, for_binding, int_literal, is_assignment,
+    is_ident, item_at, let_binding, let_pattern_end, matching, name_at, name_byte, norm, pattern_names, raw_start, skip_turbofish, skip_ws,
+    split_args, statement_end, statement_start, turbofish_head, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -22,6 +23,9 @@ pub(super) const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "continue", "else", "false", "for", "if", "in", "let", "loop", "match", "move", "mut", "ref", "return", "true",
     "unsafe", "while",
 ];
+
+/// The methods of a list or an iterator that give each item itself in its order. A `map` can give something else.
+pub(super) const IN_ORDER: [&str; 9] = ["as_slice", "by_ref", "cloned", "copied", "enumerate", "inspect", "into_iter", "iter", "peekable"];
 
 /// A function of the file, or a closure that a `let` binds to a name.
 #[derive(Debug)]
@@ -84,11 +88,12 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
     functions.chain(closures).collect()
 }
 
-/// The name that the `let` at `at` gives its whole value, and the value.
+/// The name that the `let` at `at` gives its whole value, without the `r#` of a raw one, and the value.
 pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let equals = let_pattern_end(m, at + "let".len());
     let pattern = m.get(at + "let".len()..equals).filter(|_| m.get(equals) == Some(&b'='))?.trim_ascii();
     let pattern = pattern.strip_prefix(b"mut ").unwrap_or(pattern).trim_ascii_start();
+    let pattern = pattern.strip_prefix(b"r#").unwrap_or(pattern);
     let name = pattern.iter().take_while(|&&c| name_byte(c)).count();
     let rest = pattern[name..].trim_ascii_start();
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
@@ -108,10 +113,11 @@ pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
-/// The expression without the `&` in front of it and the parentheses around it.
+/// The expression without the `&` in front of it and the parentheses around it. A tuple keeps its parentheses.
 pub(super) fn bare(m: &[u8], span: Span) -> Span {
     let (mut from, mut to) = unborrowed(m, span);
-    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
+    let groups = |(from, to): Span| split_args(m, from, to).len() == 1 && !m[from..to].trim_ascii_end().ends_with(b",");
+    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) && groups((from + 1, to - 1)) {
         (from, to) = unborrowed(m, (from + 1, to - 1));
     }
     (from, to)
@@ -329,6 +335,27 @@ pub(super) fn path_start(m: &[u8], at: usize) -> usize {
             _ => return from,
         };
     }
+}
+
+/// Where the path that ends with the name at `at` starts, and the names before that one, each with its `::` and without
+/// its generic arguments and the `r#` of a raw one: `a::Kind::` for the `Sized` of `a::Kind::<u8>::Sized`.
+pub(super) fn path_before(m: &[u8], at: usize) -> (usize, String) {
+    let (mut start, mut names) = (raw_start(m, at), vec![]);
+    while let Some(head) = m[..start].trim_ascii_end().strip_suffix(b"::") {
+        let named = turbofish_head(head.trim_ascii_end());
+        let from = named.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1);
+        let name = String::from_utf8_lossy(&named[from..]).into_owned();
+        let raw = raw_start(m, from);
+        // `return ::a::name` and `<T as Kit>::name`, and not `r#return::name`.
+        if name.is_empty() || raw == from && KEYWORDS.contains(&name.as_str()) {
+            start = head.len();
+            names.push(String::new());
+            break;
+        }
+        start = raw;
+        names.push(name);
+    }
+    (start, names.iter().rev().map(|name| format!("{name}::")).collect())
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.
@@ -664,7 +691,7 @@ pub(super) fn block_expression(m: &[u8], open: usize) -> Option<Span> {
 /// `rows` in `0..rows.len()`.
 pub(super) fn receiver(m: &[u8], at: usize) -> Span {
     let dotted = |code: &[u8]| code.ends_with(b".") && !code.ends_with(b"..");
-    let head = m[..at].trim_ascii_end();
+    let head = before_name(m, at);
     let end = if dotted(head) { head[..head.len() - 1].trim_ascii_end().len() } else { at };
     let mut from = end;
     while let Some(&c) = m[..from].last() {
@@ -714,22 +741,157 @@ pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opti
 /// nothing in the function binds it.
 pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     let (from, first) = binder(m, all, name, pos)?;
-    let again = || {
-        words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
-            let equals = skip_ws(m, at + name.len());
-            let head = m[..at].trim_ascii_end();
-            // `last *= 2` too.
-            let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
-            // At the start of a statement, or as the whole body of a `match` arm or a closure.
-            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
-            let plain = (gets && starts).then_some(equals);
-            let value = plain.or_else(|| destructured(m, (at, at + name.len()))).filter(|&equals| equals < pos);
-            // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`, and in
-            // `let id = { id = "b"; "c" };` it goes to an older `id`.
-            value.is_some() && binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos)
-        })
+    Some((from, first.filter(|_| writes(m, all, name, (from, pos)).next().is_none())))
+}
+
+/// The assignments before `pos` that change the local `name` which is bound at `from`, as [`binding`] gives it: where
+/// each names the local, and its operator. In a pattern (`(id, other) = …`) the operator comes after the pattern.
+pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = Span> + 'a {
+    words(m, name.as_bytes(), from, pos).into_iter().filter_map(move |at| {
+        let equals = skip_ws(m, at + name.len());
+        let head = before_name(m, at);
+        // `last *= 2` too.
+        let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
+        // At the start of a statement, or as the whole body of a `match` arm or a closure.
+        let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
+        let plain = (gets && starts).then_some(equals);
+        let equals = plain.or_else(|| destructured(m, (head.len(), at + name.len()))).filter(|&equals| equals < pos)?;
+        // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`, and in
+        // `let id = { id = "b"; "c" };` it goes to an older `id`.
+        let is_own = binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos);
+        is_own.then_some((at, equals))
+    })
+}
+
+/// The places before `pos` that borrow the local `name`, which is bound at `from`, with `&mut`. What gets the borrow can
+/// change the value.
+pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = usize> + 'a {
+    words(m, name.as_bytes(), from, pos).into_iter().filter(move |&at| {
+        let mut head = before_name(m, at);
+        while let Some(before) = head.strip_suffix(b"(") {
+            head = before.trim_ascii_end();
+        }
+        let borrowed = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end);
+        let borrowed = borrowed.map(|head| head.strip_suffix(b"raw").map_or(head, <[u8]>::trim_ascii_end));
+        borrowed.is_some_and(|head| head.ends_with(b"&"))
+            && !binds(m, at)
+            && binder(m, all, name, at).is_some_and(|(own, _)| own == from)
+            && changes(m, all, at, pos)
+    })
+}
+
+/// The `{` of the innermost loop around `pos` that can change the local `name` for its next turn: it assigns or lends the
+/// local after `pos`. The local is bound at `from` and has the value that the code at `at` gives it. A loop that runs that
+/// code again in each turn is left out.
+pub(super) fn changed_by_loop(m: &[u8], all: &[Callable], name: &str, (from, at): Span, pos: usize) -> Option<usize> {
+    let found = loops(m);
+    let changes_it = |turn: &&Loop| {
+        let goes_on_after = |place: usize| place > pos && goes_on(m, statement_end(m, place), turn, &found);
+        let body = (from, turn.close);
+        writes(m, all, name, body).any(|(place, _)| goes_on_after(place)) || lent(m, all, name, body).any(goes_on_after)
     };
-    Some((from, first.filter(|_| !again())))
+    found.iter().filter(|turn| turn.repeats(pos) && !turn.repeats(at)).filter(changes_it).map(|turn| turn.open).max()
+}
+
+/// The `{` of each block around `at` that does not hold `pos`, the inner one first.
+fn blocks_without(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = usize> + '_ {
+    let holds = move |open: usize| open < pos && matching(m, open).is_none_or(|close| pos < close);
+    std::iter::successors(enclosing_brace(m, at), move |&open| enclosing_brace(m, open)).take_while(move |&open| !holds(open))
+}
+
+/// The conditions, the `match`es and the loops around `at` that do not hold `pos`, so that the code at `at` can be left
+/// out on the way to `pos`. Each goes from its keyword to the `{` of the block, and the one of an `else` from its `if`. A
+/// block in an operand after `&&` or `||` counts too. A `for` over a list that is written there (`for key in ["size"]`)
+/// runs its block, unless the list [`can_have_no_turn`].
+pub(super) fn conditions(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = Span> + '_ {
+    blocks_without(m, at, pos).filter_map(move |open| {
+        let from = block_expression(m, open).map_or(open, |(from, _)| from);
+        let can_skip = [&b"if"[..], b"match", b"while"].iter().any(|word| is_word(m, from, word))
+            || is_word(m, from, b"for") && can_have_no_turn(m, (from, open))
+            // `let Some(a) = b else { … }`
+            || ends_with_word(m[..open].trim_ascii_end(), "else")
+            || is_short_circuited(m, from);
+        can_skip.then_some((from, open))
+    })
+}
+
+/// The `[` of the list that the `for` at `from` with its `{` at `open` goes through, when the list is written there.
+fn written_items(m: &[u8], (from, open): Span) -> Option<usize> {
+    let list = words(m, b"in", from, open).first().map(|&at| skip_ws(m, at + "in".len()))?;
+    let list = if m.get(list) == Some(&b'&') { skip_ws(m, list + 1) } else { list };
+    (m.get(list) == Some(&b'[')).then_some(list)
+}
+
+/// Whether the `for` at `from` with its `{` at `open` can go through no item: a list that is not written there, `[]`,
+/// `[0; COUNT]`, a part of a list, or a list whose iterator can leave out items, as `take(0)` does.
+fn can_have_no_turn(m: &[u8], (from, open): Span) -> bool {
+    let Some(list) = written_items(m, (from, open)) else { return true };
+    let Some(close) = matching(m, list) else { return true };
+    let count = (list + 1..close).rfind(|&at| m[at] == b';' && enclosing_open(m, at) == Some(list)).map(|at| &m[at + 1..close]);
+    let above_zero = |count: &[u8]| std::str::from_utf8(count.trim_ascii()).ok().and_then(int_literal).is_some_and(|count| count > 0);
+    let has_items = count.map_or(!m[list + 1..close].trim_ascii().is_empty(), above_zero);
+    let after = m[close + 1..open].trim_ascii();
+    let around = enclosing_open(m, list);
+    let mut calls = calls_at(m, close + 1, open).into_iter().filter(|&(at, ..)| enclosing_open(m, at) == around);
+    let gives_one = |at: usize, name: &str| {
+        let takes_one = || matches!(arguments(m, at)[..], [(from, to)] if above_zero(&m[from..to]));
+        IN_ORDER.contains(&name) || matches!(name, "chain" | "iter_mut" | "map" | "rev") || name == "take" && takes_one()
+    };
+    !has_items || !(after.is_empty() || after.starts_with(b".")) || calls.any(|(at, name, _)| !gives_one(at, &name))
+}
+
+/// Whether an operand before the expression at `from` can leave it out: `known && { … }` and `known || check({ … })`. A
+/// `||` without an operand before it opens a closure.
+fn is_short_circuited(m: &[u8], from: usize) -> bool {
+    let mut at = from;
+    while at > 0 {
+        at -= 1;
+        match m[at] {
+            // Over a group, and from an argument or an entry to what is before its bracket.
+            b')' | b']' | b',' => match enclosing_open(m, at).filter(|&open| m[open] != b'{') {
+                Some(open) => at = open,
+                None => return false,
+            },
+            // Over a block that is an operand, as the first one of `known && { a } == { b }`, and not over a statement.
+            b'}' => match enclosing_open(m, at).map(|open| braced_start(m, open)).filter(|&start| !starts_statement(&m[..start])) {
+                Some(start) => at = start,
+                None => return false,
+            },
+            b';' | b'{' => return false,
+            b'&' | b'|' if m[..at].last() == Some(&m[at]) => {
+                at -= 1;
+                if ends_operand(&m[..at]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the code after `head` starts a statement or the body of a `match` arm.
+fn starts_statement(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    head.ends_with(b"=>") || head.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'))
+}
+
+/// Whether `head` ends with an operand, and not with an operator, an open bracket or a keyword such as `move`.
+fn ends_operand(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    let ends = |&c: &u8| name_byte(c) || matches!(c, b')' | b']' | b'}' | b'?' | b'"' | b'\'');
+    head.last().is_some_and(ends) && !ends_with_keyword(head, &["async", "break", "else", "if", "in", "match", "move", "return", "while"])
+}
+
+/// Whether the code at `at` runs each time that the code goes on to `pos` after it: no condition, closure, jump or loop
+/// without a turn leaves it out.
+pub(super) fn always_runs(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
+    // A jump out of a loop that ends before `at` goes on to it.
+    let skips = |jump: usize| jump_target(m, jump).is_some_and(|(_, close)| at < close && close < pos);
+    let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| words(m, word, open, at).into_iter().any(skips));
+    closure_around(m, all, at).is_none_or(|(span, _)| span.0 <= pos && pos <= span.1)
+        && conditions(m, at, pos).next().is_none()
+        && !blocks_without(m, at, pos).last().is_some_and(jumps)
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
@@ -752,22 +914,34 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
 pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
+    is_run(m, all, at, (pos, true), idle)
+}
+
+/// Whether the code at `at` runs before `pos`, which comes after it. Unlike for [`can_run`], the name of a closure around
+/// `at` has to be used between the two.
+pub(super) fn runs_before(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
+    is_run(m, all, at, (pos, false), &mut BTreeSet::new())
+}
+
+/// [`can_run`] with `later` set, and [`runs_before`] without it.
+fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {
         return false;
     }
-    let Some(own) = own else { return !is_dropped(m, all, span) && can_run(m, all, span.0, pos, idle) };
+    let Some(own) = own else { return !is_dropped(m, all, span) && is_run(m, all, span.0, (pos, later), idle) };
     let name = all[own].name.as_str();
     let is_use = |at: usize| {
         let head = m[..at].trim_ascii_end();
         let member = head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::");
         !member && !binds(m, at) && binder(m, all, name, at).is_some_and(|(from, _)| from == span.0)
     };
+    let end = all[own].scope.filter(|_| later).map_or(pos, |scope| scope.1).max(span.1);
     name != "_"
-        && words(m, name.as_bytes(), span.1, all[own].scope.map_or(pos, |scope| scope.1))
+        && words(m, name.as_bytes(), span.1, end)
             .into_iter()
-            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && can_run(m, all, at, pos, idle))
+            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && is_run(m, all, at, (pos, later), idle))
 }
 
 /// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is
@@ -893,7 +1067,9 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::super::{File, mask};
-    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, type_name, type_path, value_of, whole_call};
+    use super::{
+        Source, arguments, callables, called, calls_of, holder, locals, path_before, receiver, source, type_name, type_path, value_of, whole_call,
+    };
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -1223,6 +1399,25 @@ mod tests {
             let m = format!("{head}{{}}").into_bytes();
             let span = (0, head.len());
             assert_eq!((type_path(&m, span).as_str(), type_name(&m, span).as_str()), (path, name), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_path_before_a_name_has_no_generic_arguments() {
+        for (src, start, names) in [
+            ("f(NAME", 2, ""),
+            ("f(a::Kind::NAME", 2, "a::Kind::"),
+            ("f(a::Kind::<u8>::NAME", 2, "a::Kind::"),
+            ("f(a :: Kind ::<Vec<u8>, { 1 > 0 }> :: NAME", 2, "a::Kind::"),
+            ("return ::a::NAME", 7, "::a::"),
+            ("<T as Kit>::NAME", 10, "::"),
+            ("match Kind::NAME", 6, "Kind::"),
+            ("f(a::r#mod::NAME", 2, "a::mod::"),
+            ("f(r#match::NAME", 2, "match::"),
+            ("-> a::r#NAME", 3, "a::"),
+            ("-> r#NAME", 3, ""),
+        ] {
+            assert_eq!(path_before(src.as_bytes(), src.find("NAME").unwrap()), (start, names.to_owned()), "{src}");
         }
     }
 

@@ -470,8 +470,12 @@ mod tests {
          let art = place_brush_file(&mut doc, \"translated-scatter-mask\", art(repeated));\n    assert!(kept(&doc, &art));\n}\n\
          #[test]\nfn once() {\n    assert_placed_scatter_mask(false);\n}\n#[test]\nfn repeated() {\n    assert_placed_scatter_mask(true);\n}\n";
 
+    fn hits_in(path: &str, src: &str) -> Vec<super::Hit> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "cache-key").collect()
+    }
+
     fn hits(src: &str) -> Vec<super::Hit> {
-        lint_file("crates/x/src/tests.rs", src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "cache-key").collect()
+        hits_in("crates/x/src/tests.rs", src)
     }
 
     /// How many hits two tests have, one with each of these bodies.
@@ -575,21 +579,26 @@ mod tests {
     /// `b` starts `a` and returns, so only `a` puts a file in the cache.
     #[test]
     fn a_guard_for_another_test_is_reported_for_the_test_that_has_it() {
-        let told = |name: &str, uses: &str| -> Vec<(String, String)> {
+        let told_in = |path: &str, name: &str, uses: &str| -> Vec<(String, String)> {
             let src = format!(
                 "fn put(key: &str) {{\nprime(&PlacedDocument {{ key: key.to_owned(), width: 1.0 }}, bytes, read);\n}}\n#[test]\nfn a() {{\nput(\"k\");\n}}\n\
                  #[test]\nfn b() {{\nif !in_own_process(\"tests::{name}\") {{\nreturn;\n}}\n{uses}\n}}\n"
             );
-            hits(&src).into_iter().map(|hit| (hit.test, hit.note)).collect()
+            hits_in(path, &src).into_iter().map(|hit| (hit.test, hit.note)).collect()
         };
+        let told = |name: &str, uses: &str| told_in("crates/x/src/tests.rs", name, uses);
         for uses in ["put(\"k\");", "put(\"k\");\nput(\"other\");", "let again = || put(\"k\");\nagain();"] {
             let found = told("a", uses);
             assert_eq!(found.len(), 1, "{uses}: {found:?}");
             assert!(found[0].0 == "b" && found[0].1.starts_with(STARTS_ANOTHER), "{uses}: {found:?}");
             assert_eq!(told("b", uses), [], "its own name: {uses}");
-            // The first of two guards decides which test runs.
+            // The helper of the engine lets the process that the first of two guards started go on at the second one. The
+            // helpers of the other crates start the second test there too.
             let second = |name: &str| format!("if !in_own_process(\"tests::{name}\") {{\nreturn;\n}}\n{uses}");
-            assert_eq!([told("a", &second("b")).len(), told("b", &second("a")).len()], [1, 0], "two guards: {uses}");
+            for (path, found) in [("crates/engine/src/tests.rs", [1, 0]), ("crates/x/src/tests.rs", [1, 1])] {
+                let counts = [told_in(path, "a", &second("b")).len(), told_in(path, "b", &second("a")).len()];
+                assert_eq!(counts, found, "two guards in {path}: {uses}");
+            }
         }
         // The first call of `fill` is before the guard, which is above the function.
         let before = "fill();\nif !in_own_process(\"tests::b\") {\nreturn;\n}\nfn fill() {\nput(\"k\");\n}";

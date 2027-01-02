@@ -1,0 +1,1 @@
+The `clamped-param`, `complex-type`, `ignored-type`, `missing-field`, `missing-param`, `param-in-edit`, `unlisted-param` and `untargeted-field` rules of `cargo xtask test-lint` read raw names, paths with generic arguments, type aliases, and the modules and blocks that a name belongs to.

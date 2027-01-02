@@ -16,10 +16,11 @@
 //! returns, a function with another return type, or a `return` between `warning` and the
 //! `warningDetails` after it.
 
-use super::flow::{Callable, Source, Span, arguments, arm_arrow, callables, holder, locals, plain_let, receiver, source};
+use super::flow::{Callable, Source, Span, arguments, arm_arrow, binding, callables, holder, locals, plain_let, receiver, source, unnamed};
 use super::loops::{is_word, shipped};
+use super::types::after_attributes;
 use super::unknown_command::statement;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find, is_assignment, is_ident, matching, norm, skip_ws};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find, is_assignment, is_ident, matching, name_at, norm, skip_ws};
 
 /// The separators that stand between two warnings, as they are written in the code.
 const SEPARATORS: [&[u8]; 2] = [b"\"; \"", b"\". \""];
@@ -35,21 +36,23 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         return vec![];
     }
     let all = callables(m);
-    let details = writes(file, m, "warningDetails");
-    let unlisted = writes(file, m, "warning")
+    let details = writes(file, m, &all, "warningDetails");
+    let unlisted = writes(file, m, &all, "warning")
         .into_iter()
         .filter(|write| joined(m, &all, &joins, write.value) && !details.iter().any(|list| list.same_reply(write) && list.reaches(write.at)));
     let mut hits: Vec<Hit> = unlisted
         .map(|write| {
             let mut hit = file.hit(write.at, Rule::JoinedWarning, "", "joins several warnings and does not list them in `warningDetails`".to_owned());
             hit.last = file.lines.of(write.value.1);
+            hit.column = file.lines.column(write.at);
             hit
         })
         .collect();
     hits.extend(joins.iter().filter_map(|&at| {
         let function = &all[holder(&all, at)?];
-        (gives_text(m, function) && returned(m, function.body.1, at))
-            .then(|| file.hit(at, Rule::JoinedWarning, "", format!("`{}` returns several warnings as one text", function.name)))
+        let note = || format!("`{}` returns several warnings as one text", function.name);
+        let hit = || Hit { column: file.lines.column(at), ..file.hit(at, Rule::JoinedWarning, "", note()) };
+        (gives_text(m, function) && returned(m, &all, function.body.1, at)).then(hit)
     }));
     hits
 }
@@ -60,6 +63,8 @@ struct Write {
     at: usize,
     /// What the field belongs to, as it is written. `None` for a field of a `json!` object that no name gets.
     reply: Option<String>,
+    /// Where the local that `reply` starts with is bound. Another local can have the same name.
+    bound: Option<usize>,
     value: Span,
     /// The braces around it.
     block: Span,
@@ -73,25 +78,32 @@ impl Write {
 
     /// Whether both set a field of one reply. Two fields without a name are in one only in the same object.
     fn same_reply(&self, other: &Write) -> bool {
-        self.reply == other.reply && (self.reply.is_some() || self.block == other.block)
+        self.reply == other.reply && self.bound == other.bound && (self.reply.is_some() || self.block == other.block)
     }
 }
 
 /// The places that set `field`: `out["field"] = …`, `map.insert("field".into(), …)` and
 /// `json!({"field": …})`.
-fn writes(file: &File, m: &[u8], field: &str) -> Vec<Write> {
+fn writes(file: &File, m: &[u8], all: &[Callable], field: &str) -> Vec<Write> {
     let literal = format!("\"{field}\"");
     let places = std::iter::successors(find(file.src, literal.as_bytes(), 0), |at| find(file.src, literal.as_bytes(), at + literal.len()));
     // The mask keeps the quotes of a literal, and nothing of a comment or of a longer literal's text.
-    places.filter(|&at| m[at] == b'"').filter_map(|at| write_at(file, m, at, at + literal.len())).collect()
+    places.filter(|&at| m[at] == b'"').filter_map(|at| write_at(file, m, all, (at, at + literal.len()))).collect()
+}
+
+/// The text of a reply, with the text of its keys, since `out["first"]` is not `out["second"]`, and where the local that
+/// it starts with is bound.
+fn reply_at(file: &File, m: &[u8], all: &[Callable], place: Span) -> Option<(String, Option<usize>)> {
+    let (from, to) = name_at(m, place.0);
+    let bound = binding(m, all, &String::from_utf8_lossy(&m[from..to]), from).map(|(bound, _)| bound);
+    Some((file.src_norm(place), bound))
 }
 
 /// The write whose field is named by the literal from `at` to `end`.
-fn write_at(file: &File, m: &[u8], at: usize, end: usize) -> Option<Write> {
+fn write_at(file: &File, m: &[u8], all: &[Callable], (at, end): Span) -> Option<Write> {
     let open = enclosing_open(m, at)?;
     let next = skip_ws(m, end);
-    // With the text of its keys: `out["first"]` is not `out["second"]`.
-    let of = |at: usize| Some(file.src_norm(receiver(m, at)));
+    let of = |at: usize| reply_at(file, m, all, receiver(m, at));
     let (reply, value) = match m[open] {
         b'[' if m.get(next) == Some(&b']') => {
             let equals = skip_ws(m, next + 1);
@@ -102,18 +114,19 @@ fn write_at(file: &File, m: &[u8], at: usize, end: usize) -> Option<Write> {
             let [key, value] = arguments(m, insert)[..] else { return None };
             (skip_ws(m, key.0) == at).then(|| (of(insert), value))?
         }
-        b'{' if m.get(next) == Some(&b':') => (object_name(file, m, open), (next + 1, value_end(m, next + 1))),
+        b'{' if m.get(next) == Some(&b':') => (object_name(file, m, all, open), (next + 1, value_end(m, next + 1))),
         _ => return None,
     };
     // The fields of an object with a name are there for the code after it.
     let inside = if m[open] == b'{' && reply.is_some() { enclosing_open(m, open) } else { Some(open) };
     let block = std::iter::successors(inside, |&open| enclosing_open(m, open)).find(|&open| m[open] == b'{')?;
-    Some(Write { at, reply, value, block: (block, matching(m, block)?) })
+    let (reply, bound) = reply.unzip();
+    Some(Write { at, reply, bound: bound.flatten(), value, block: (block, matching(m, block)?) })
 }
 
-/// The name that gets the `json!` object which opens at `open`: `out` in `let mut out = json!({…})` and in
-/// `out = json!({…})`.
-fn object_name(file: &File, m: &[u8], open: usize) -> Option<String> {
+/// The name that gets the `json!` object which opens at `open`, as [`reply_at`] gives it: `out` in
+/// `let mut out = json!({…})` and in `out = json!({…})`.
+fn object_name(file: &File, m: &[u8], all: &[Callable], open: usize) -> Option<(String, Option<usize>)> {
     let call = enclosing_open(m, open)?;
     let mut before = m[..call].trim_ascii_end().strip_suffix(b"json!")?.trim_ascii_end();
     while let Some(path) = before.strip_suffix(b"::") {
@@ -121,11 +134,11 @@ fn object_name(file: &File, m: &[u8], open: usize) -> Option<String> {
         before = m[..from].trim_ascii_end();
     }
     let place = before.strip_suffix(b"=")?.trim_ascii_end().len();
-    let start = statement(m, call);
+    let start = after_attributes(m, statement(m, call), m.len());
     if is_word(m, start, b"let") {
-        return plain_let(m, start).map(|(name, _)| name);
+        return plain_let(m, start).map(|(name, _)| (name, Some(start)));
     }
-    Some(file.src_norm(receiver(m, place)))
+    reply_at(file, m, all, receiver(m, place))
 }
 
 /// Where the value that starts at `from` ends: at a `;` or a `,` outside brackets, or at the end of the
@@ -182,8 +195,9 @@ fn gives_text(m: &[u8], function: &Callable) -> bool {
 
 /// Whether the function whose body ends at `body_end` returns the text of the `join` at `at`: as its
 /// last value, through the blocks and the `match` arms around it, or with `return`. `Some(…)`,
-/// `then(|| …)` and `then_some(…)` pass the text on.
-fn returned(m: &[u8], body_end: usize, at: usize) -> bool {
+/// `then(|| …)` and `then_some(…)` pass the text on. A `return` in a closure without a name gives the text to what
+/// takes the closure.
+fn returned(m: &[u8], all: &[Callable], body_end: usize, at: usize) -> bool {
     // A comma after the last argument is a part of the call.
     let past = |at: usize| {
         let next = skip_ws(m, at);
@@ -201,7 +215,9 @@ fn returned(m: &[u8], body_end: usize, at: usize) -> bool {
             return false;
         }
         if m[open] == b'{' && b";,}".contains(&m[next]) && is_word(m, expression_start(m, from), b"return") {
-            return true;
+            let Some((start, stop)) = unnamed(m, all, from) else { return true };
+            (from, end) = (start, Some(past(stop)));
+            continue;
         }
         let arm = m[from] == b'{' && m[..from].trim_ascii_end().ends_with(b"=>");
         if !(last || arm || m[next] == b',') {
@@ -245,7 +261,9 @@ fn after_else(m: &[u8], mut at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, Hit, counts_unchanged, finish, lint_file};
+    use std::collections::BTreeSet;
+
+    use super::super::{Ctx, Hit, Origin, base_hits, counts_unchanged, finish, lint_file, was_reported};
 
     const PATH: &str = "crates/engine/src/cmd/fonts.rs";
 
@@ -283,6 +301,12 @@ mod tests {
             ("let other = json!({\"warningDetails\": warnings});\nout[\"warning\"] = json!(warnings.join(\"; \"));", 2),
             ("send(json!({\"warningDetails\": warnings}));\nsend(json!({\"warning\": warnings.join(\"; \")}));", 2),
             ("out[\"warning\"] = json!(warnings.join(\"; \"));\nif a {\n    out[\"warningDetails\"] = json!(warnings);\n}", 1),
+            // The name is the one of another reply in the block.
+            (
+                "out[\"warningDetails\"] = json!(warnings);\n{\n    let mut out = json!({});\n    out[\"warning\"] = json!(warnings.join(\"; \"));\n    send(out);\n}",
+                4,
+            ),
+            ("out[\"warningDetails\"] = json!(warnings);\n{\n    let out = json!({\"warning\": warnings.join(\"; \")});\n    send(out);\n}", 3),
             ("if a {\n    out[\"warningDetails\"] = json!(warnings);\n} else {\n    out[\"warning\"] = json!(warnings.join(\"; \"));\n}", 4),
         ] {
             assert_eq!(in_command(body), [line], "{body}");
@@ -298,6 +322,7 @@ mod tests {
             "let out = json!({\"warning\": warnings.join(\"; \"), \"warningDetails\": warnings});",
             "let mut r = json!({\"warning\": warnings.join(\"; \")});\nr[\"warningDetails\"] = json!(warnings);",
             "let mut out = json!({\"warningDetails\": warnings});\nout[\"warning\"] = json!(warnings.join(\"; \"));",
+            "#[allow(unused_mut)]\n#[cfg(unix)]\nlet mut out = json!({\"warningDetails\": warnings});\nout[\"warning\"] = json!(warnings.join(\"; \"));",
             concat!(
                 "let mut reply = serde_json::json!({\"warningDetails\": warnings});\n",
                 "reply[\"warning\"] = json!(warnings.join(\"; \"));\n",
@@ -330,6 +355,7 @@ mod tests {
             "if a {\n    return Some(parts.join(\"; \"));\n}\nNone",
             "Some(\n    parts.join(\"; \"),\n)",
             "match a {\n    true => return Some(parts.join(\"; \")),\n    false => {}\n}\nNone",
+            "(!parts.is_empty()).then(|| {\n    return parts.join(\"; \");\n})",
             // The `=>` of the condition is not the one of an arm with the `return`.
             "if a {\n    return is(match b {\n        true => c,\n        _ => d,\n    })\n    .then(|| parts.join(\"; \"));\n}\nNone",
         ] {
@@ -344,6 +370,9 @@ mod tests {
             "let text = parts.join(\"; \");\nSome(shown(text))",
             "let text = match a {\n    true => parts.join(\"; \"),\n    false => other(),\n};\nshown(text)",
             "log(parts.join(\"; \"));\nNone",
+            // The closure returns the text, and the function does not.
+            "consume(|| {\n    return Some(parts.join(\"; \"));\n});\nNone",
+            "consume(move |parts| {\n    if a { return Some(parts.join(\"; \")); }\n    None\n});\nNone",
             "lookup(&parts.join(\"; \"))",
             "return lookup(parts.join(\"; \"), a);",
             "Some(format!(\"objects left: {}\", parts.join(\"; \")))",
@@ -363,6 +392,20 @@ mod tests {
             assert_eq!(hits_in(path, src), [], "{path}");
         }
         assert_eq!(hits_in(PATH, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+    }
+
+    #[test]
+    fn two_replies_on_one_line_are_told_apart() {
+        let listed = "fn warn(a: &mut Value, b: &mut Value) {\n    a[\"warning\"] = json!(x.join(\"; \")); b[\"warning\"] = json!(y.join(\"; \"));\n    b[\"warningDetails\"] = json!(y);\n}\n";
+        let src = listed.replace("    b[\"warningDetails\"] = json!(y);\n", "");
+        assert_ne!(src, listed);
+        let known = base_hits([PATH].into(), &|_| Some(listed.to_owned()), &Ctx::default());
+        let origin = Origin { path: PATH.to_owned(), lines: (2, 2), moved: false };
+        let found = hits_in(PATH, &src);
+        assert_eq!(found.iter().map(|hit| (hit.line, was_reported(hit, Some(&origin), &known))).collect::<Vec<_>>(), [(2, true), (2, false)]);
+        let returned = "fn warning(x: &[String]) -> Option<String> {\n    if a { return Some(x.join(\"; \")); } Some(x.join(\". \"))\n}\n";
+        let columns: BTreeSet<usize> = hits_in(PATH, returned).iter().map(|hit| hit.column).collect();
+        assert_eq!(columns.len(), 2);
     }
 
     #[test]
