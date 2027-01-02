@@ -20,6 +20,8 @@ use crate::{
     SymbolBoxes,
 };
 
+mod box_index;
+pub use box_index::BoxIndex;
 mod corner_axes;
 mod drawn;
 pub use drawn::{
@@ -6843,70 +6845,20 @@ pub fn touched_by_loop(doc: &Document, points: &[Point], opt: PathTouchOptions) 
 /// The area of a clipping path, prepared for the marquees that meet it.
 type ProbeArea = ClipArea<Vec<ProbeRegion>>;
 
-/// A box tree that prunes distant segments and contours.
-struct ProbeIndex<T> {
-    bounds: Rect,
-    node: ProbeIndexNode<T>,
-}
-
-enum ProbeIndexNode<T> {
-    Leaves(Vec<(Rect, T)>),
-    Branch(Box<ProbeIndex<T>>, Box<ProbeIndex<T>>),
-}
-
-impl<T> ProbeIndex<T> {
-    fn new(mut entries: Vec<(Rect, T)>) -> Option<Self> {
-        let bounds = entries.iter().map(|(b, _)| *b).reduce(|a, b| a.union(b))?;
-        let node = if entries.len() <= 8 {
-            ProbeIndexNode::Leaves(entries)
-        } else {
-            let mid = entries.len() / 2;
-            let level = |b: Rect| if bounds.width() >= bounds.height() { b.center().x } else { b.center().y };
-            entries.select_nth_unstable_by(mid, |(a, _), (b, _)| level(*a).total_cmp(&level(*b)));
-            let right = entries.split_off(mid);
-            ProbeIndexNode::Branch(Box::new(Self::new(entries)?), Box::new(Self::new(right)?))
-        };
-        Some(Self { bounds, node })
-    }
-
-    fn visit<'a>(&'a self, rect: Rect, take: &mut impl FnMut(&'a T)) {
-        #[cfg(test)]
-        tests::MARQUEE_REGION_WORK.set(tests::MARQUEE_REGION_WORK.get() + 1);
-        if !boxes_meet(rect, self.bounds) {
-            return;
-        }
-        match &self.node {
-            ProbeIndexNode::Leaves(entries) => {
-                for (b, value) in entries {
-                    #[cfg(test)]
-                    tests::MARQUEE_REGION_WORK.set(tests::MARQUEE_REGION_WORK.get() + 1);
-                    if boxes_meet(rect, *b) {
-                        take(value);
-                    }
-                }
-            }
-            ProbeIndexNode::Branch(left, right) => {
-                left.visit(rect, take);
-                right.visit(rect, take);
-            }
-        }
-    }
-}
-
 /// One clipping region of a marquee, with its segments and closed contours near the marquee in indexes.
 struct ProbeRegion {
     bounds: Rect,
     rule: FillRule,
     has_segments: bool,
-    segments: Option<ProbeIndex<(usize, PathSeg)>>,
-    contours: Option<ProbeIndex<(usize, ProbeContour)>>,
-    winding_corrections: Option<ProbeIndex<WindingCorrection>>,
+    segments: Option<BoxIndex<(usize, PathSeg)>>,
+    contours: Option<BoxIndex<(usize, ProbeContour)>>,
+    winding_corrections: Option<BoxIndex<WindingCorrection>>,
 }
 
 /// A closed contour of a [`ProbeRegion`], with an index of its edges when it has many.
 struct ProbeContour {
     path: BezPath,
-    edges: Option<ProbeIndex<PathSeg>>,
+    edges: Option<BoxIndex<PathSeg>>,
 }
 
 /// The line winding calculation can round the end of a segment away from its shared vertex.
@@ -6958,7 +6910,7 @@ impl ProbeRegion {
         let bounds = closed.bounding_box();
         let has_segments = closed.segments().next().is_some();
         let reach = probe_control_box(rect.inflate(2.0 * BOUNDARY_STEP + 1e-6, 2.0 * BOUNDARY_STEP + 1e-6));
-        let segments = ProbeIndex::new(
+        let segments = BoxIndex::new(
             closed
                 .segments()
                 .enumerate()
@@ -6969,10 +6921,10 @@ impl ProbeRegion {
                 .collect(),
         );
         let mut corrections = Vec::new();
-        let contours = ProbeIndex::new(
+        let contours = BoxIndex::new(
             closed.subpaths().enumerate().filter_map(|(i, elements)| prepare_probe_contour(i, elements, reach, &mut corrections)).collect(),
         );
-        Self { bounds, rule, has_segments, segments, contours, winding_corrections: ProbeIndex::new(corrections) }
+        Self { bounds, rule, has_segments, segments, contours, winding_corrections: BoxIndex::new(corrections) }
     }
 
     /// Adds to `cut` the parts of the region's contours that lie inside `rect`, in path order.
@@ -7039,7 +6991,7 @@ fn prepare_probe_contour(
     if !boxes_meet(bounds, reach) {
         return None;
     }
-    let edges = if elements.len() > 32 { ProbeIndex::new(segments().map(|s| (probe_control_box(control_box(&s)), s)).collect()) } else { None };
+    let edges = if elements.len() > 32 { BoxIndex::new(segments().map(|s| (probe_control_box(control_box(&s)), s)).collect()) } else { None };
     Some((bounds, (i, ProbeContour { path: BezPath::from_vec(elements.to_vec()), edges })))
 }
 
