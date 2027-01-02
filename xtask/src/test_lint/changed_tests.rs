@@ -17,8 +17,8 @@ use std::path::Path;
 
 use super::moved_code::{attribute_end, declared};
 use super::{
-    File, MAX_FILE, Target, TestFn, cfg_value, cfgs_at, changed_in, git, in_regions, is_ident, is_scanned, line_diff, lines_in_literals, mask_parts,
-    name_at, read_git_blob_verbatim, read_small, skip_ws, words,
+    File, MAX_FILE, Target, TestFn, cfg_requires_test, cfg_value, cfgs_at, changed_in, git, in_regions, is_ident, is_scanned, line_diff,
+    lines_in_literals, mask_parts, name_at, read_git_blob_verbatim, read_small, skip_ws, words,
 };
 
 /// The system that the tests run on.
@@ -112,8 +112,10 @@ impl<'a> Helper<'a> {
 /// Those of the declarations `found` in `file` that are in its test code, without the tests. An `impl` has
 /// the names of the types and the traits in its header that this code declares.
 fn helpers<'a>(file: &File, mut found: Vec<Helper<'a>>) -> Vec<Helper<'a>> {
-    // The region of an item with its own `cfg(test)` starts inside that attribute.
-    found.retain(|h| in_regions(&file.regions, h.header.0) && !file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
+    // The region of an item with its own `cfg(test)` starts inside that attribute. An item without a body, such as
+    // a constant, has no region of its own.
+    let only_in_tests = |at| in_regions(&file.regions, at) || cfgs_at(&file.cfgs, at).iter().any(|(pred, ..)| cfg_requires_test(pred.as_bytes()));
+    found.retain(|h| only_in_tests(h.header.0) && !file.tests.iter().any(|t| h.from <= t.fn_at && t.fn_at <= h.to));
     let declared: HashSet<&[u8]> = found.iter().filter(|h| h.kind != "impl").flat_map(Helper::names).collect();
     for helper in &mut found {
         helper.names.retain(|name| declared.contains(name));
@@ -307,6 +309,31 @@ mod tests {
         for line in [1, 3, 11] {
             assert_eq!(in_file("crates/a/src/lib.rs", src, Some(&BTreeSet::from([line]))), ["uses_three"], "{line}");
         }
+    }
+
+    /// A constant has no body, and its type and its value can hold a `;`.
+    #[test]
+    fn a_constant_with_its_own_cfg_counts_for_its_users_and_one_of_the_code_under_test_does_not() {
+        let src = "\
+#[cfg(test)]
+const SIDES: [usize; 1] = [3];
+
+const LIMIT: usize = 3;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uses_both() {
+        assert_eq!(super::SIDES[0], super::LIMIT);
+    }
+
+    #[test]
+    fn is_apart() {}
+}
+";
+        let of = |line: usize| in_file("crates/a/src/lib.rs", src, Some(&BTreeSet::from([line])));
+        assert_eq!([1, 2].map(of), [["uses_both"]; 2]);
+        assert_eq!(of(4), [""; 0]);
     }
 
     /// A change that takes out the code before a module touches the line of its `cfg(test)`, and that counts
