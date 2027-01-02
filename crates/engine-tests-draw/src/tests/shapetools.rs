@@ -1126,6 +1126,10 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         (&[], &[Set(&[Stroke, Seed]), Parts(ANCHORS, "toggle", Seed, true), Parts(ANCHORS, "toggle", Seed, true)], true, true),
         // Alone, it starts from all of them.
         (&[], &[Set(&[Seed]), Parts(ANCHORS, "toggle", Seed, true), Add(Stroke)], true, true),
+        // The sibling, or nothing, is selected before the batch.
+        (&[Set(&[Sibling])], &[Add(Stroke)], true, false),
+        (&[NoAnchors(Seed)], &[Add(Stroke)], true, true),
+        (&[NoAnchors(Seed)], &[Add(Stroke), Add(Sibling)], true, false),
         // Anchors picked before the batch.
         (&[Parts(ANCHORS, "set", Sibling, false)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, true),
         (&[Parts(ANCHORS, "set", Sibling, true)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, false),
