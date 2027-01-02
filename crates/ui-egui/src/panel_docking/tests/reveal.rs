@@ -378,10 +378,14 @@ fn learn_works_at_the_revealed_edge() {
 }
 
 /// The command of Shift+Tab, run while the shell of the window draws a pass, knows that the panels are hidden and answers
-/// that it shows them.
+/// that it shows them. The shell stands in an env scope, as the app shows it: the scope is part of the shell's egui id,
+/// and the shell keeps what it hides under that id.
 #[test]
 fn shift_tab_run_during_the_pass_shows_the_panels_it_hid() {
-    use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+    use craft::ui::{
+        runtime::env::{WindowKey, with_env},
+        shell::AppShell,
+    };
 
     let mut h = Harness::new();
     h.hide_panels(ChromeToggle::PanelsKeepTools);
@@ -390,12 +394,11 @@ fn shift_tab_run_during_the_pass_shows_the_panels_it_hid() {
     let mut answer = None;
     crate::testing::part_frame(&mut h.app, &h.ctx, input, |app, ui| {
         begin_shell_pass(app, ui.ctx());
-        AppShell::new(WindowKey::main())
-            .body(|_, cx, app: &mut VectorcraftApp| {
-                note_shell(app, cx.shell().as_ref());
-                answer.get_or_insert_with(|| app.run("window.panels", json!({})));
-            })
-            .show(ui, app);
+        let shell = AppShell::new(WindowKey::main()).body(|_, cx, app: &mut VectorcraftApp| {
+            note_shell(app, cx.shell().as_ref());
+            answer.get_or_insert_with(|| app.run("window.panels", json!({})));
+        });
+        with_env(ui, |_| {}, |ui| shell.show(ui, app));
         end_shell_pass(app);
     });
     assert_eq!(answer, Some(Ok(json!(true))));
