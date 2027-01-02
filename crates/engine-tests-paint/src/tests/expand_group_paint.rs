@@ -585,6 +585,18 @@ fn expand_outlines_type_in_a_compound_shape_that_3d_faces_read() {
     }
 }
 
+/// A 3D effect builds from the members of a compound shape without paint in their own paint, so Expand keeps type in
+/// two colors in one.
+#[test]
+fn expand_keeps_type_in_a_compound_shape_without_paint_under_a_3d_effect() {
+    let text = type_of_two_runs(101, Color::rgb8(0, 0, 255));
+    let mut shape = Node::group(NodeId(100), vec![Arc::new(text), square(102, 75.0, 75.0)]);
+    shape.extras_mut().compound_shape = true;
+    let mut s = in_3d_group(shape, "threeD.rotate");
+    s.select(|_, sel| sel.set([NodeId(101)])).unwrap();
+    stays_for_the_faces(&mut s, "object.expand", json!({}), "a compound shape without paint");
+}
+
 /// Under Rotate, Expand keeps type whose uneven scaling puts its stroke on a separate outline.
 /// Evenly scaled type keeps its stroke on the glyph path and expands.
 #[test]
@@ -1007,6 +1019,25 @@ fn expand_leaves_live_objects_in_a_group_that_3d_faces_read() {
     }
 }
 
+/// An envelope with a shadow in a group with a 3D effect stays with the blend it holds, so the Object option of
+/// Expand is off for it, and Expand changes nothing.
+#[test]
+fn expand_info_leaves_out_the_blend_in_an_envelope_that_3d_faces_read() {
+    let mut s = in_3d_group(blend(100, vec![square(101, 20.0, 60.0), square(102, 90.0, 60.0)]), "threeD.rotate");
+    let made = run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}));
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.effects.push(effect("stylize.dropShadow", json!({})));
+    s.select(|_, sel| sel.set([id])).unwrap();
+    assert_eq!(live_objects(&s), (0, 1), "the envelope holds the blend");
+
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["object"], json!(false), "{info}");
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    assert!(s.execute("object.expand", &json!({})).is_err());
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
+}
+
 /// The strokes in the art of a symbol instance count for the Stroke option unless Expand keeps them for the
 /// faces of a 3D effect around the instance. An instance shows its art also when the root of the art is hidden.
 #[test]
@@ -1022,6 +1053,24 @@ fn expand_info_leaves_out_the_strokes_of_symbol_art_that_3d_faces_keep() {
         put_stroked_art(&mut s, root, member);
         let info = run(&mut s, "object.expand.info", json!({}));
         assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{id}, root {root}, member {member}: {info}");
+    }
+}
+
+/// The art of an instance in a compound shape only gives shapes, whatever the faces of a 3D effect around it are
+/// built from, so Expand outlines its strokes and the Stroke option counts them.
+#[test]
+fn expand_info_counts_the_strokes_of_symbol_art_in_a_compound_shape_with_3d_faces() {
+    for (compound, stroke) in [(false, false), (true, true)] {
+        let mut shape = Node::group(NodeId(150), vec![dot(100, 60.0, 60.0), square(151, 80.0, 60.0)]);
+        if compound {
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = red_fill().into();
+        }
+        let mut s = in_3d_group(shape, "threeD.extrude");
+        s.select(|_, sel| sel.set([NodeId(100)])).unwrap();
+        put_stroked_art(&mut s, true, true);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "compound {compound}: {info}");
     }
 }
 
@@ -1048,6 +1097,26 @@ fn expand_info_looks_at_a_symbol_for_each_place_of_its_instances() {
     for (selected, stroke) in [(vec![101], false), (vec![111], true), (vec![101, 111], true), (vec![111, 101], true), (vec![101, 121], false)] {
         let groups = vec![around(100, 101, "threeD.extrude"), around(110, 111, "threeD.rotate"), around(120, 121, "threeD.extrude")];
         let mut s = holding(groups, &selected);
+        put_stroked_art(&mut s, true, true);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{selected:?}: {info}");
+    }
+}
+
+/// The Stroke option counts the instance in a compound shape that paints, and not the one in a compound shape without
+/// paint, whichever comes first.
+#[test]
+fn expand_info_looks_at_a_symbol_in_each_kind_of_compound_shape() {
+    for (selected, stroke) in [(vec![101], true), (vec![111], false), (vec![101, 111], true), (vec![111, 101], true)] {
+        let shape = |group: u64, instance: u64, paint: Appearance| {
+            let mut n = Node::group(NodeId(group), vec![dot(instance, 60.0, 60.0), square(group + 2, 80.0, 60.0)]);
+            n.extras_mut().compound_shape = true;
+            n.appearance = paint.into();
+            Arc::new(n)
+        };
+        let mut around = Node::group(NodeId(200), vec![shape(100, 101, red_fill()), shape(110, 111, Appearance::default())]);
+        around.appearance.effects.push(effect("threeD.extrude", json!({})));
+        let mut s = holding(vec![around], &selected);
         put_stroked_art(&mut s, true, true);
         let info = run(&mut s, "object.expand.info", json!({}));
         assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{selected:?}: {info}");

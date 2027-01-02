@@ -476,11 +476,14 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         let mut items = Vec::with_capacity(xfs.len());
         for (id, xf) in &xfs {
             let mut c = d.reid_with_connectors(&n);
-            // Pixel-aligned shapes snap after the check of the connector ends: a connector follows the snap.
+            // Pixel-aligned shapes snap after the check of the connector ends, and the connectors follow the snap with
+            // their curves.
             let (sc, mut masks) = (sc.for_edit(), TransformedMasks::default());
             c.transform_with(*xf, sc, &mut masks);
             d.release_moved_connector_ends(&mut c);
-            keep_pixel_aligned_with(&mut c, sc, &mut masks);
+            if keep_pixel_aligned_with(&mut c, sc, &mut masks) {
+                d.move_copied_routes_to_ports(&mut c);
+            }
             items.push((*id, vec![c]));
         }
         let out: Vec<NodeId> = items.iter().flat_map(|(_, c)| c.iter().map(|n| n.id)).collect();

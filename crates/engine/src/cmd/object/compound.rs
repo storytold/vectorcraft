@@ -841,8 +841,9 @@ mod tests {
         assert!(check_mask_copies(d, std::iter::repeat_n(layer, 300)).is_ok(), "a layer gives no mask");
     }
 
-    /// Commands that move or copy rows out of a compound path are refused over the limit before they end
-    /// typing in progress: the typing goes on, and it is one undo step in the end.
+    /// Commands that move or copy rows out of a compound path, and those that copy objects that share an opacity
+    /// mask, are refused over the limit before they end typing in progress: the typing goes on, and it is one undo
+    /// step in the end.
     #[test]
     fn a_move_refused_for_its_opacity_masks_leaves_the_typing_in_progress() {
         let refusal = check_mask_objects(usize::MAX).unwrap_err().to_string();
@@ -852,7 +853,25 @@ mod tests {
         // One path takes one copy, so the mask alone is over the limit.
         let (one, layer, _, paths) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
         let of_one = vec![("node.move", json!({"id": paths[0].0, "parent": layer.0}))];
-        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1)] {
+        // A path beside the compound path that shares its mask, which copies of both would copy twice.
+        let (mut shared, layer, compound, _) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
+        let beside = shared
+            .edit("Share", |d, _| {
+                let mask = d.node(compound).and_then(|n| n.extras().mask.clone());
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 0.0, 90.0, 40.0));
+                let n = Node::path(d.alloc_id(), square, Appearance::default()).with_mask(mask);
+                let id = n.id;
+                d.insert(Some(layer), 0, n)?;
+                Ok(id)
+            })
+            .unwrap();
+        let both = json!([compound.0, beside.0]);
+        let of_shared = vec![
+            ("layer.duplicate", json!({ "ids": both })),
+            ("object.move", json!({"ids": both, "dx": 5, "dy": 0, "copy": true})),
+            ("artboard.duplicate", json!({"index": 0})),
+        ];
+        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1), (shared, of_shared, 3)] {
             assert_eq!(commands.len(), count);
             let id = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "a"})).unwrap()["id"].as_u64().unwrap();
             let view = crate::ViewInfo::default();
@@ -1449,11 +1468,32 @@ mod tests {
         .unwrap();
         s.execute("select.set", &json!({"ids": ids})).unwrap();
         s.execute("edit.copy", &json!({})).unwrap();
-        let mut d = (*s.doc().unwrap().doc).clone();
-        d.symbols.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
-        d.patterns.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+        let mut st = crate::DocState::new((*s.doc().unwrap().doc).clone(), None);
+        st.uid = s.doc().unwrap().uid;
+        Arc::make_mut(&mut st.doc).symbols.clear();
+        // For no copies of the objects, only the definitions count.
+        s.clipboard.check_paste_masks(&st, 0).unwrap();
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(s.clipboard.check_paste_masks(&st, 0).is_err());
+    }
+
+    /// Another document gets only the definitions that the pasted objects use there, so the masks shared in the
+    /// others do not count. A paste that converts the colors copies the art of them all.
+    #[test]
+    fn a_paste_does_not_count_the_masks_of_definitions_it_leaves_behind() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let ids = add_definitions_with_the_first_mask(&mut s, 252);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        let other = crate::DocState::new(Document::new(200.0, 100.0), None);
+        assert!(s.clipboard.check_paste_masks(&other, 1).is_err(), "the objects use the pattern and the symbol");
+        let mut unused = s.clipboard.clone();
+        unused.nodes.clear();
+        unused.check_paste_masks(&other, 1).expect("no object uses them");
+        let inks = crate::DocState::new(Document::new_with_mode(200.0, 100.0, vectorcraft_doc::ColorMode::Cmyk), None);
+        assert!(unused.check_paste_masks(&inks, 1).is_err(), "the paste converts RGB colors to CMYK");
+        unused.source_profiles = Some([vectorcraft_color::cms::DISPLAY_P3.into(), vectorcraft_color::cms::FOGRA51_CMYK.into()]);
+        assert!(unused.check_paste_masks(&other, 1).is_err(), "the paste converts the colors");
     }
 
     /// A paste that puts a pattern back in its document counts the mask that a pasted object and the
@@ -1466,10 +1506,11 @@ mod tests {
         s.execute("select.set", &json!({"ids": [painted, path]})).unwrap();
         s.execute("edit.copy", &json!({})).unwrap();
         assert_eq!((s.clipboard.shared_mask_objects, s.clipboard.shared_definition_masks), (0, MAX_COPIED_MASK_OBJECTS + 1));
-        let mut d = (*s.doc().unwrap().doc).clone();
-        assert!(s.clipboard.check_added_masks(&d, true).is_ok());
-        d.patterns.clear();
-        assert!(s.clipboard.check_added_masks(&d, true).is_err());
+        let mut st = crate::DocState::new((*s.doc().unwrap().doc).clone(), None);
+        st.uid = s.doc().unwrap().uid;
+        s.clipboard.check_paste_masks(&st, 1).unwrap();
+        Arc::make_mut(&mut st.doc).patterns.clear();
+        assert!(s.clipboard.check_paste_masks(&st, 1).is_err());
     }
 
     /// A copy read back from another app's clipboard gives each object a mask of its own, and still counts

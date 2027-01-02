@@ -1365,7 +1365,8 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
         // A stop naming a process swatch keeps the swatch's model.
         let stored = super::gradient::stop_colors(s, p, g);
         let g = super::gradient::link_stops(&s.doc()?.doc, g).map_err(|e| bad("paint", e))?;
-        let mut gp = super::gradient::parse_gradient(&super::gradient::with_stored_stops(&g, &Paint::None, &stored)).map_err(|e| bad("paint", e))?;
+        let g = super::gradient::with_stored_stops(&g, &Paint::None, &stored);
+        let mut gp = super::gradient::parse_gradient(&g, super::gradient::fits_as_swatch(p)).map_err(|e| bad("paint", e))?;
         if g.get("stops").is_none() {
             // The default stops, white to black.
             gp.gradient.stops.iter_mut().for_each(|st| st.color = new_color(st.color));

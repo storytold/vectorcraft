@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Objects on Path"],
             None,
-            "{ids?: Objects on Path groups or objects in them (default: the selection; a group that is hidden, locked or on a locked artboard is refused)} make the groups plain groups of the path and the objects where they are → {ids}",
+            "{ids?: Objects on Path groups or objects in them (default: the selection; a group or an object in one that is hidden, locked or on a locked artboard is refused)} make the groups plain groups of the path and the objects where they are → {ids}",
             has_objects_on_path,
             expand
         ),
@@ -452,8 +452,12 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.objectsOnPath.expand";
     let groups = target_groups(s, p, C)?;
-    if p.get("ids").is_some_and(|ids| !ids.is_null()) {
-        check_editable(&s.doc()?.doc, &groups, C)?;
+    if given(p, "ids").is_some() {
+        // A named object in a group is checked as well as the group around it.
+        let named = checked_ids_param(s, p, "ids", C)?;
+        let d = &s.doc()?.doc;
+        check_editable(d, &groups, C)?;
+        check_editable(d, &named, C)?;
     }
     // test-lint: allow kept-box the group keeps its objects where they are
     s.edit("Expand Objects on Path", |d, sel| {

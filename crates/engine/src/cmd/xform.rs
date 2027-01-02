@@ -1019,6 +1019,9 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let label = if copy { "Duplicate Artboard" } else { "Move Artboard" };
+    if copy {
+        super::edit::check_copies(&s.doc()?.doc, &ids)?;
+    }
     let transform_mesh = |doc: &Document, id| {
         let ancestors = doc.ancestry(id)?;
         (!copy && ids.iter().any(|id| ancestors.contains(id))).then_some((Affine::translate(dv), sc))

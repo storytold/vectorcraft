@@ -762,6 +762,23 @@ fn an_action_studio_batch_formats_the_letters_of_the_type_it_makes() {
     }
 }
 
+/// A batch that starts with an Undo keeps what its later steps make, for the steps after them. The Undo makes nothing.
+#[test]
+fn an_action_studio_batch_with_an_undo_keeps_the_type_its_other_steps_make() {
+    let mut s = session();
+    // The type made after the Undo takes the id of the type that it takes back.
+    let id = text(&mut s, 50.0, "Taken back");
+    let entry = studio_group(&mut s, |s| {
+        let undo = json!({"command": "edit.undo", "params": {}});
+        let create = json!({"command": "text.create", "params": {"x": 20, "y": 50, "text": "First words", "size": 12}});
+        let format = json!({"command": "text.setRangeStyle", "params": first_word_in_30(id)});
+        run(s, "command.batch", json!({"commands": [undo, create, format]}));
+    });
+    assert_eq!((obj(&s, id).plain_text().as_str(), sized(&s, id, 30.0).as_str()), ("First words", "First"));
+    let made = &s.doc().unwrap().action_studio.find_entry(entry).unwrap().made;
+    assert_eq!(made.iter().map(|made| (made.step, made.roots.as_slice())).collect::<Vec<_>>(), [(Some(1), &[id.0][..])]);
+}
+
 /// Undo and Redo leave the list alone: the group formats the same letters after each of them.
 #[test]
 fn an_action_studio_group_plays_the_same_after_undo_and_redo() {
