@@ -633,6 +633,42 @@ fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
     }
 }
 
+/// An incomplete effect of an object at 0% opacity gives a picture no warning, whether the object, its group or its layer
+/// has that opacity. In a page knockout group the object still hides what is behind it, so it counts.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    for (clear, knockout, want) in
+        [("nothing", false, 1), ("the object", false, 0), ("the group", false, 0), ("the layer", false, 0), ("the object", true, 1)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [object, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let group = s.execute("object.group", &json!({"ids": [object.0, other.0]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(object).unwrap().appearance.effects = vec![absent];
+            let id = match clear {
+                "the object" => object,
+                "the group" => NodeId(group),
+                _ => d.layers[0].id,
+            };
+            d.node_mut(id).unwrap().opacity = if clear == "nothing" { 1.0 } else { 0.0 };
+            d.page_knockout = knockout;
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [("document.export", json!({"format": "png", "artboard": 0})), ("document.exportForWeb", json!({"format": "png24"}))]
+        {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "0% opacity: {clear}, page knockout: {knockout}, {command}");
+        }
+    }
+}
+
 /// The art of a placed file is distorted before the layers also when a symbol shows it beside the artboard. The
 /// Repeater that the symbol has besides is distorted after the one on the artboard, so it takes nothing from it.
 #[test]

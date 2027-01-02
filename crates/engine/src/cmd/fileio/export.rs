@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1556,8 +1557,9 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 /// files it uses. Each live object may make as much as when it is drawn, and an effect that does not fit in the
 /// limit on the whole check counts as incomplete ([`leaves_drawn_effect_incomplete`]).
 /// The art of one picture takes nothing from what the effects in another may make. Members of a clip
-/// group outside its clipping path do not count. The art of a brush counts for the strokes that draw with it. `None`
-/// checks the whole document, and an empty list no art ([`Encoded::areas`]).
+/// group outside its clipping path do not count, and neither do objects at 0% opacity that a picture without them
+/// leaves out ([`leave_out_clear_art`]). The art of a brush counts for the strokes that draw with it. `None` checks
+/// the whole document, and an empty list no art ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1570,7 +1572,10 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let doc = &*doc.without_template_sublayers();
         let scoped = vectorcraft_brush::with_placed_brushes(doc);
         let shows_in = |regions: &[craft_geom::Rect]| {
-            let shown = held_art_over(&scoped, regions, held);
+            let mut shown = held_art_over(&scoped, regions, held);
+            if !held.clear {
+                leave_out_clear_art(&mut shown);
+            }
             let incomplete = |doc: &Document| probing_bake(|| leaves_drawn_effect_incomplete(doc, held.written_layers()));
             incomplete(&shown) || with_brush_art(&shown, held).is_some_and(|doc| incomplete(&doc))
         };
@@ -1578,6 +1583,40 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     };
     if vectorcraft_brush::without_counting_cuts(shows) {
         warnings.push(INCOMPLETE_EFFECTS.to_owned());
+    }
+}
+
+/// Leaves out of the layers of `doc` the objects at 0% opacity that a picture shows nothing of. They stay where they
+/// can change other art: in a document with a knockout, as clipping paths, and in live objects and in groups and layers
+/// with a look of their own.
+fn leave_out_clear_art(doc: &mut Document) {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_render::effects::holds_or_clips_members;
+
+    /// `art` without these objects. Nothing is copied where there are none.
+    fn leave_out(art: &mut Vec<Arc<Node>>, clip: Option<usize>) {
+        let mut at = 0;
+        art.retain(|n| {
+            let stays = clip == Some(at) || n.opacity > 0.0 || n.opacity.is_nan();
+            at += 1;
+            stays
+        });
+        for n in art {
+            if n.try_walk(&mut |c| if c.opacity <= 0.0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_continue()
+                || !has_plain_look(n)
+                || !holds_or_clips_members(n)
+                || n.extras().trace.is_some()
+            {
+                continue;
+            }
+            let clip = n.clipping_path_index();
+            if let Some(members) = Arc::make_mut(n).children_mut() {
+                leave_out(members, clip);
+            }
+        }
+    }
+    if !doc.page_knockout && !doc.any_node(|n| n.knockout == Knockout::On || n.knockout_shape) {
+        leave_out(&mut doc.layers, None);
     }
 }
 
