@@ -429,9 +429,20 @@ fn a_gradient_with_translucent_stops_looks_like_the_canvas_when_css_premultiplie
 fn a_gradient_with_stops_out_of_order_keeps_its_opacity() {
     let stop = |at: f32, color: Color, opacity: f32| GradientStop { opacity, ..GradientStop::new(at, color) };
     let stops = vec![stop(0.0, Color::BLACK, 1.0), stop(0.6, Color::WHITE, 0.0), stop(0.2, Color::BLACK, 1.0), stop(1.0, Color::WHITE, 0.0)];
-    for (kind, aspect) in [(GradientKind::Conic, -1.0), (GradientKind::Conic, 1.0), (GradientKind::Radial, 1.0)] {
+    // With its midpoint at a quarter, the second fade is half over at 0.4, which the first one covers.
+    let centered = [(0.1, 5.0 / 6.0), (0.55, 1.0 / 12.0), (0.65, 0.4375), (0.7, 0.375), (0.9, 0.125)];
+    let moved = [(0.1, 5.0 / 6.0), (0.55, 1.0 / 12.0), (0.65, 7.0 / 24.0), (0.7, 0.25), (0.9, 1.0 / 12.0)];
+    for (kind, aspect, midpoint, opacities) in [
+        (GradientKind::Conic, -1.0, 0.5, centered),
+        (GradientKind::Conic, 1.0, 0.5, centered),
+        (GradientKind::Radial, 1.0, 0.5, centered),
+        (GradientKind::Conic, -1.0, 0.25, moved),
+        (GradientKind::Radial, 1.0, 0.25, moved),
+    ] {
         let geom = GradientGeom { start: Point::new(50.0, 25.0), end: Point::new(100.0, 25.0), aspect, focal: None };
-        let gradient = Gradient::new(kind, stops.clone());
+        let mut gradient = Gradient::new(kind, stops.clone());
+        gradient.stops[2].midpoint = midpoint;
+        gradient.midpoints = vectorcraft_color::MidpointCurve::Straight;
         let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(gradient.clone()) }));
         let mut d = doc();
         let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
@@ -444,12 +455,12 @@ fn a_gradient_with_stops_out_of_order_keeps_its_opacity() {
             (reached, opacity)
         });
         let placed: Vec<(f64, f64)> = placed.collect();
-        for (t, drawn) in [(0.1, 5.0 / 6.0), (0.55, 1.0 / 12.0), (0.65, 0.4375), (0.7, 0.375), (0.9, 0.125)] {
-            assert!((f64::from(gradient.sample(t).1) - drawn).abs() < 1e-3, "setup: {t}");
+        for (t, drawn) in opacities {
+            assert!((f64::from(gradient.sample(t).1) - drawn).abs() < 1e-3, "setup: {midpoint}, {t}");
             let place = if aspect < 0.0 { 1.0 - f64::from(t) } else { f64::from(t) };
             let at = placed.windows(2).find(|w| w[0].0 <= place && place < w[1].0).unwrap();
             let shown = at[0].1 + (at[1].1 - at[0].1) * (place - at[0].0) / (at[1].0 - at[0].0);
-            assert!((shown - drawn).abs() < 0.01, "{kind:?}, {aspect}, {t}: {shown} for {drawn}: {css}");
+            assert!((shown - drawn).abs() < 0.01, "{kind:?}, {aspect}, {midpoint}, {t}: {shown} for {drawn}: {css}");
         }
     }
 }

@@ -10,7 +10,7 @@ use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::gradient::{ExpandedStop, MAX_SPREAD_STOPS, PremultipliedStops, premultiplied_stops};
-use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_text::{CssFaceGap, DecorationMetrics};
@@ -492,34 +492,42 @@ fn mix_decimals<I: Iterator<Item = f64>>(mixes: bool, positions: impl Fn() -> I,
     if mixes { crate::stop_decimals(positions, decimals.max(crate::fade_decimals(ends)), 12) } else { decimals }
 }
 
-/// `stops` with the offsets in order, for the same colors and opacities as [`vectorcraft_color::Gradient::sample`]
-/// gives. CSS moves a stop that lies before an earlier one up to that one and mixes from there, while the canvas
-/// starts such a fade partway: a stop with the mix at that place stands for it.
-fn stops_in_order(stops: Vec<ExpandedStop>) -> Vec<ExpandedStop> {
-    if !stops.windows(2).any(|w| w[1].0 < w[0].0) {
-        return stops;
+/// The stops of `gradient` ([`Gradient::expanded_stops`]) with the offsets in order, for the same colors and
+/// opacities as [`Gradient::sample`] gives. CSS moves a stop that lies before an earlier one up to that one and
+/// mixes from there, while the canvas starts such a fade partway: a stop with the mix at that place stands for it.
+fn stops_in_order(gradient: &Gradient) -> Vec<ExpandedStop> {
+    let (Some(first), Some(last)) = (gradient.stops.first(), gradient.stops.last()) else { return vec![] };
+    if !gradient.stops.windows(2).any(|w| w[1].offset < w[0].offset) {
+        return gradient.expanded_stops();
     }
-    let mut placed: Vec<ExpandedStop> = stops.first().copied().into_iter().collect();
+    let mut placed = vec![(first.offset, first.color, first.opacity)];
     let add = |placed: &mut Vec<ExpandedStop>, stop: ExpandedStop| {
         if placed.last() != Some(&stop) {
             placed.push(stop);
         }
     };
+    let alone = Gradient { stops: vec![], midpoints: gradient.painted_midpoints(), ..gradient.clone() };
     let mut reach = f32::NEG_INFINITY;
-    for w in stops.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        reach = reach.max(a.0);
-        if b.0 <= reach {
+    for pair in gradient.stops.windows(2) {
+        reach = reach.max(pair[0].offset);
+        if pair[1].offset <= reach {
             continue;
         }
-        let v = (reach - a.0) / (b.0 - a.0);
-        add(&mut placed, if v > 0.0 { (reach, a.1.lerp(&b.1, v), a.2 + (b.2 - a.2) * v) } else { a });
-        add(&mut placed, b);
+        // Each fade with its own midpoint, also where that lies in the part that an earlier fade covers.
+        let fade = Gradient { stops: pair.to_vec(), ..alone.clone() }.expanded_stops();
+        for w in fade.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b.0 <= reach {
+                continue;
+            }
+            let v = (reach - a.0) / (b.0 - a.0);
+            add(&mut placed, if v > 0.0 { (reach, a.1.lerp(&b.1, v), a.2 + (b.2 - a.2) * v) } else { a });
+            add(&mut placed, b);
+            reach = b.0;
+        }
     }
     // The last stop colors what is after all of them.
-    if let Some(&(t, color, opacity)) = stops.last() {
-        add(&mut placed, (reach.max(t), color, opacity));
-    }
+    add(&mut placed, (reach.max(last.offset), last.color, last.opacity));
     placed
 }
 
@@ -999,7 +1007,7 @@ impl Rules<'_> {
         };
         // The stops at the opacity they are written with. CSS mixes colors premultiplied by it, so
         // stops are added between two that differ in color and opacity.
-        let expanded = stops_in_order(gradient.expanded().map(|(t, c, o, _)| (t, c, o * opacity)).collect());
+        let expanded: Vec<_> = stops_in_order(&gradient).into_iter().map(|(t, c, o)| (t, c, o * opacity)).collect();
         let PremultipliedStops { stops: placed, limited } = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
         if limited {
             self.warn("a gradient has too many stops to match the canvas where color and opacity both change");

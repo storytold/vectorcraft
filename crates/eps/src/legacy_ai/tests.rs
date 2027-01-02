@@ -6015,7 +6015,7 @@ fn a_clipping_path_with_an_outline_only_in_a_scaled_instance_shows_its_art() {
 }
 
 /// A Pathfinder effect takes in the art that a clipping path without an outline hides, in its group and in
-/// the art of a symbol there.
+/// the art of a symbol there. A note on that art is reported.
 #[test]
 fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
     for in_symbol in [false, true] {
@@ -6025,6 +6025,7 @@ fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
         let clip = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
         let mut clipped = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 20.0, 40.0, 80.0)), red(), Paint::None);
         clipped.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10})));
+        clipped.edit_attrs(|a| a.note = "Cut twice".into());
         let mut below = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
         if in_symbol {
             let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(below)]));
@@ -6037,6 +6038,7 @@ fn a_pathfinder_effect_takes_in_art_that_a_clipping_path_hides() {
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
         assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), Some((20, 89)), "in a symbol: {in_symbol}");
+        assert!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), "in a symbol: {in_symbol}: {:?}", out.warnings);
     }
 }
 

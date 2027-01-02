@@ -2447,6 +2447,8 @@ struct Around {
     /// Paths can be scaled or turned while their effects stay as they are, which can give a clipping path an
     /// outline ([`can_gain_outline`]).
     placed: bool,
+    /// An effect or live object can use the outlines of the objects that clipping hides ([`uses_members`]).
+    members_used: bool,
 }
 
 /// Art outside the layers that an object shows.
@@ -2487,9 +2489,11 @@ impl WrittenObjects<'_> {
                 return true;
             }
             let redrawn = around.redrawn || reshapes_art(&n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
-            let around = Around { redrawn, ..around };
+            let around = Around { redrawn, members_used: around.members_used || uses_members(&n), ..around };
             // The members of a compound path give it their outlines and are not painted themselves.
-            let hides = |clip: &Arc<Node>| !can_gain_outline(clip, around.placed) && vectorcraft_effects::clip_outline(clip).is_none();
+            let hides = |clip: &Arc<Node>| {
+                !around.members_used && !can_gain_outline(clip, around.placed) && vectorcraft_effects::clip_outline(clip).is_none()
+            };
             if let Some(clip) = n.clipping_path().filter(|clip| hides(clip)) {
                 // Nothing to clip by hides the clipped art. The path that the type is in still paints.
                 if clip.clip_paint().background.is_some() {
