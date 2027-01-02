@@ -106,8 +106,7 @@ fn a_command_shows_its_floating_panel_over_an_open_flyout() {
 
 /// Where the last frame drew the open flyout, or `None` when it drew none.
 fn flyout_rect(h: &Harness) -> Option<Rect> {
-    let popups = craft::ui::runtime::overlay::open_popups(&h.ctx);
-    popups.iter().find(|(layer, _, _)| panel_layers(&h.app).contains(layer)).map(|(_, _, rect)| *rect)
+    open_flyout_rect(&h.app, &h.ctx)
 }
 
 /// Gives the window the width at which the flyout of Color reaches `over` points past the inner edge of the column that
@@ -173,6 +172,97 @@ fn a_flyout_over_the_dock_across_a_narrow_canvas_closes() {
         assert!(!flyout_at(&h, point), "{panel} is in view at {over}");
         open_flyout(&mut h, "color");
     }
+}
+
+/// Across a narrow canvas, a flyout that reaches over the upper of two groups in a column closes for a panel of that group
+/// and stays open for one of the group below it, which it leaves in view.
+#[test]
+fn a_flyout_over_another_group_of_the_column_stays_open() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+    h.app.run("window.panel.dock", json!({"panel": "swatches", "below": "brushes"})).unwrap();
+    let ctx = h.ctx.clone();
+    apply(&mut h.app, Some(&ctx), vec![Action::resize_group("brushes".to_owned(), Some(600.0))]).unwrap();
+    h.frames(3);
+    let point = narrow_window(&mut h, "brushes", 40.0);
+    for (panel, closes) in [("brushes", true), ("swatches", false)] {
+        open_flyout(&mut h, "color");
+        let flyout = flyout_rect(&h).expect("the flyout is drawn");
+        let [upper, lower] = ["brushes", "swatches"].map(|panel| h.tab(panel).expect("the tab is drawn").top());
+        assert!(upper < flyout.bottom() && flyout.bottom() < lower, "{flyout:?} ends between the headers at {upper} and {lower}");
+        assert!(flyout_at(&h, point), "the flyout reaches over the column");
+        reveal_panel(&mut h.app, panel).unwrap();
+        h.frames(10);
+        assert_eq!(h.app.ui.open_panel.as_deref(), (!closes).then_some("color"), "{panel}");
+    }
+}
+
+/// The room of a group is the part of its column from its own header to the next group's, whichever of its tabs names it.
+/// The last group reaches the bottom of the column, and a group scrolled out of the column has no room.
+#[test]
+fn a_group_takes_its_part_of_the_column() {
+    let names = |panels: &[&str]| panels.iter().map(|panel| (*panel).to_owned()).collect::<Vec<_>>();
+    let groups = [["a", "b"].as_slice(), &["c"], &["d"], &["e"]].map(|panels| Group::new(names(panels), 0));
+    let root = Node::dock(DockEdge::Start, vec![Column::new(groups.to_vec())]);
+    let layout = Layout::new(Some(root), Vec::new());
+    let column = Rect::from_min_max(pos2(10.0, 50.0), pos2(210.0, 650.0));
+    let columns = [("a".to_owned(), column)];
+    let source = |kind: SourceKind<String>, top: f32| {
+        let rect = Rect::from_min_size(pos2(20.0, top), vec2(60.0, 20.0));
+        DockSource::new(kind, rect, egui::Id::NULL)
+    };
+    let sources = [
+        source(SourceKind::Tab("a".to_owned()), 54.0),
+        source(SourceKind::Tab("b".to_owned()), 54.0),
+        source(SourceKind::GroupBar("a".to_owned()), 50.0),
+        source(SourceKind::Tab("c".to_owned()), 250.0),
+        source(SourceKind::GroupBar("d".to_owned()), 450.0),
+        source(SourceKind::Tab("e".to_owned()), 700.0),
+    ];
+    let room = |panel: &str| group_rect_in(&layout, &columns, &sources, panel);
+    let part = |top: f32, bottom: f32| Some(Rect::from_min_max(pos2(10.0, top), pos2(210.0, bottom)));
+    assert_eq!(room("a"), part(50.0, 250.0));
+    assert_eq!(room("b"), part(50.0, 250.0), "behind another tab");
+    assert_eq!(room("c"), part(250.0, 450.0));
+    assert_eq!(room("d"), part(450.0, 650.0), "the next header is under the column");
+    assert_eq!(room("e").map(|rect| rect.is_positive()), Some(false), "scrolled out of the column");
+    assert_eq!(room("x"), None, "not in the layout");
+}
+
+/// A reset of the workspace opens the flyout that the workspace was saved with. The flyout stays open also when a command
+/// showed a panel under the flyout just before the reset.
+#[test]
+fn a_reset_keeps_the_flyout_it_opens() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+    h.frames(3);
+    let point = narrow_window(&mut h, "brushes", 40.0);
+    open_flyout(&mut h, "color");
+    h.app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+    reveal_panel(&mut h.app, "brushes").unwrap();
+    assert!(h.app.dock_rt.beside_flyout.is_some(), "the flyout waits for the next frame to close");
+    h.app.run("window.workspace.reset", json!({})).unwrap();
+    h.frames(10);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"));
+    assert!(flyout_at(&h, point), "the flyout is drawn over Brushes, as it was saved");
+}
+
+/// A click on a tab of an open flyout shows that panel and leaves the keyboard with the field that has it.
+#[test]
+fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
+    let mut h = with_selection();
+    open_flyout(&mut h, "appearance");
+    focus_properties(&mut h.app).unwrap();
+    h.frames(4);
+    assert!(rotate_focused(&h), "the Rotate field of Properties has the keyboard");
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "the flyout beside Properties is open");
+    let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center();
+    assert!(flyout_on_top(&h.app, &h.ctx, tab), "the tab is in the flyout");
+    assert!(!flyout_on_top(&h.app, &h.ctx, h.canvas().left_center()), "the far side of the canvas is not");
+    h.click(tab);
+    h.frames(2);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "the click shows the panel of the tab");
+    assert!(rotate_focused(&h), "the field keeps the keyboard: {:?}", h.focused_node());
 }
 
 /// The dock compares the flyout with the panel once it has drawn both, and asks for the frames that this takes: for a
@@ -566,11 +656,18 @@ fn a_focus_request_waits_for_the_panel_its_command_shows() {
 }
 
 /// Of two commands that run in one pass of the dock, the last has its panel in front, also when that panel was in front
-/// before the pass and the first command asked for another tab of its group. The field that it highlights takes the
-/// keyboard then.
+/// before the pass and the first command asked for another tab of its group, closed the panel or minimized the group. The
+/// field that it highlights takes the keyboard then.
 #[test]
 fn the_last_command_of_a_pass_has_its_tab_in_front() {
-    for (other, in_flyout) in [("layers", false), ("color", true)] {
+    let close = || ("window.panel.close", json!({"panel": "character"}));
+    for (other, in_flyout, (first, params)) in [
+        ("layers", false, ("window.panel.activate", json!({"panel": "layers"}))),
+        ("color", true, ("window.panel.activate", json!({"panel": "color"}))),
+        ("layers", false, close()),
+        ("color", true, close()),
+        ("layers", false, ("window.panel.minimize", json!({"panel": "character", "minimized": true}))),
+    ] {
         let mut h = Harness::new();
         h.app.run("window.panel.dock", json!({"panel": "character", "anchor": other})).unwrap();
         h.app.run("window.panel.activate", json!({"panel": "character"})).unwrap();
@@ -578,15 +675,16 @@ fn the_last_command_of_a_pass_has_its_tab_in_front() {
         assert_eq!(h.app.ui.open_panel.as_deref(), in_flyout.then_some("character"), "where {other} is");
         assert!(visible(&h.app, "character"), "Character is in front of {other}");
         in_dock_pass(&mut h, |app| {
-            app.run("window.panel.activate", json!({"panel": other}))?;
+            app.run(first, params)?;
             app.run("type.highlightFontSize", json!({}))
         })
         .unwrap();
         h.frames(4);
-        assert_eq!(front_of_group(&h.layout(), "character").as_deref(), Some("character"), "the tab beside {other}");
-        assert!(h.named("character", Role::TabPanel).is_some(), "Character is drawn beside {other}");
+        let case = format!("beside {other} after {first}");
+        assert_eq!(front_of_group(&h.layout(), "character").as_deref(), Some("character"), "the tab {case}");
+        assert!(h.named("character", Role::TabPanel).is_some(), "Character is drawn {case}");
         let focused = h.focused_node().and_then(|node| node.label()).map(str::to_lowercase);
-        assert_eq!(focused.as_deref(), Some("font size"), "the field beside {other} takes the keyboard");
+        assert_eq!(focused.as_deref(), Some("font size"), "the field takes the keyboard {case}");
     }
 }
 

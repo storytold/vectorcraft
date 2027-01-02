@@ -750,6 +750,15 @@ fn a_group_dragged_off_its_flyout_opens_in_a_row_under_the_preference() {
     assert!(window.distance_to_pos(drop) < row[0].height(), "the strip follows the press to {drop:?}: {window:?}");
 }
 
+/// Every drawing of one frame gives the held press to the window of a group just dragged off, and a later frame does not.
+#[test]
+fn each_drawing_of_a_frame_hands_the_held_press_over() {
+    let handed = ("strip".to_owned(), vec2(3.0, 4.0));
+    let mut runtime = Runtime { hand_over: Some(handed.clone()), ..Runtime::default() };
+    let taken = [7, 7, 7, 8].map(|frame| take_hand_over(&mut runtime, frame));
+    assert_eq!(taken, [Some(handed.clone()), Some(handed.clone()), Some(handed), None]);
+}
+
 /// Tools grouped on a toolbar made with New Toolbar share a button there, and holding it opens the group's flyout, where a
 /// click picks the tool behind.
 #[test]
