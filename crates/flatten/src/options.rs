@@ -95,7 +95,9 @@ impl OverWhite {
 #[serde(rename_all = "camelCase", default)]
 pub struct FlattenOptions {
     /// Raster/vector balance, 0–100: 0 rasterizes all flattened art; 100 keeps everything vector
-    /// that can be; in between, groups that split into more regions than it allows are rasterized.
+    /// that can be. In between, transparent objects whose bounds meet are rasterized with the art under
+    /// them when they split it into more regions than it allows. Opaque objects that no transparent
+    /// object touches can stay whole.
     pub balance: f64,
     /// Resolution (ppi) of rasterized art.
     pub line_art_ppi: f64,
@@ -534,14 +536,14 @@ impl FlattenOptions {
         self.keeps_spots() || (self.unprinted_plates.is_some() && self.converts_spots && !self.plate && self.preserve_overprints)
     }
 
-    /// Whether a group that splits into `regions` atomic regions is rasterized whole.
+    /// Whether art that connected transparency splits into `regions` atomic regions is rasterized whole.
     pub fn rasterize_all(&self, regions: usize) -> bool {
         self.balance <= 0.0 || (self.balance < 100.0 && regions as f64 > 10f64.powf(self.balance / 20.0))
     }
 
-    /// The most atomic regions a group can split into without being rasterized whole, when a group
-    /// with more needs none of its regions: `None` at a balance of 0 or 100, and with Clip Complex
-    /// Regions (a group rasterized whole is clipped to all of its regions).
+    /// The most atomic regions that connected transparency can split art into without the art being
+    /// rasterized whole, when art with more needs none of its regions: `None` at a balance of 0 or 100,
+    /// and with Clip Complex Regions (art rasterized whole is clipped to all of its regions).
     pub fn region_limit(&self) -> Option<usize> {
         (!self.clip_complex_regions && self.balance > 0.0 && self.balance < 100.0).then(|| 10f64.powf(self.balance / 20.0).floor() as usize)
     }

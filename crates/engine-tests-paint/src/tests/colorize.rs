@@ -706,7 +706,7 @@ fn flatten_repeat_text_keeps_the_planned_opaque_image_sibling() {
 }
 
 /// The planner conservatively rasterizes a colorized image within a Repeat, whose ink coverage
-/// cannot be classified separately from the containing Repeat.
+/// cannot be classified separately from the containing Repeat. Each of the four copies gets an image.
 #[test]
 fn flatten_repeat_text_keeps_the_conservative_image_rasterization() {
     let mut s = session();
@@ -716,7 +716,7 @@ fn flatten_repeat_text_keeps_the_conservative_image_rasterization() {
     s.execute("object.group", &json!({})).unwrap();
     let repeat = s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 8, "vSpacing": 8})).unwrap()["id"].as_u64().unwrap();
     let out = s.execute("object.flattenTransparency", &json!({"ids": [repeat], "textToOutlines": true})).unwrap();
-    assert_eq!(out["rasterized"], 1, "{out}");
+    assert_eq!(out["rasterized"], 4, "{out}");
     let doc = &s.doc().unwrap().doc;
     assert!(colorized_images(doc).is_empty());
     let result = NodeId(out["ids"][0].as_u64().unwrap());

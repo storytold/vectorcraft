@@ -679,18 +679,19 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     s.execute("object.move", &json!({"ids": [rect.0, cut.0], "dx": dx, "dy": dy})).unwrap();
     let placed = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
     assert!(boards[1].contains_rect(placed) && placed.intersect(boards[0]).area() <= 0.0, "{placed:?} {boards:?}");
-    let notes = |s: &mut Session, range: &str, flattened: bool| {
-        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "thumbnails": false, "range": range})).unwrap();
+    let notes = |s: &mut Session, range: &str, flattened: bool, balance: u32| {
+        let p = json!({"compatibility": "1.3", "thumbnails": false, "range": range, "flattener": {"balance": balance}});
+        let v = s.execute("document.exportPdf", &p).unwrap();
         let found = warnings(&v);
         assert_eq!(found.iter().any(|w| w.starts_with("transparency is flattened")), flattened, "range {range}: {found:?}");
         found.iter().filter(|w| *w == NOTE).count()
     };
     for (range, count) in [("1", 0), ("2", 1), ("1-2", 1)] {
-        assert_eq!(notes(&mut s, range, range != "1"), count, "range {range}");
+        assert_eq!(notes(&mut s, range, range != "1", 75), count, "range {range}");
     }
     // A see-through rectangle across both artboards over the damaged image and over an image that
-    // decodes on the first artboard: the flattener makes one image across both, and only the PDF
-    // of the second artboard misses an image.
+    // decodes on the first artboard: the flattener makes an image of each, and one image across both
+    // with the balance at 0. Only the PDF of the second artboard misses an image.
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(16, 16, image::Rgba([30, 200, 30, 255]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -707,8 +708,12 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     assert!(boards[0].contains_rect(bounds(&s, good)), "{:?}", bounds(&s, good));
     let span = bounds(&s, wide);
     assert!(span.intersect(boards[0]).area() > 0.0 && span.intersect(boards[1]).area() > 0.0, "{span:?} {boards:?}");
-    for (range, count) in [("1", 0), ("2", 1)] {
-        assert_eq!(notes(&mut s, range, true), count, "range {range} with the rectangle across both artboards");
+    for (balance, images) in [(75, 2), (0, 1)] {
+        let preview = s.execute("flattener.preview", &json!({"balance": balance})).unwrap();
+        assert_eq!(preview["counts"]["allRasterized"], images, "balance {balance}: {}", preview["counts"]);
+        for (range, count) in [("1", 0), ("2", 1)] {
+            assert_eq!(notes(&mut s, range, true, balance), count, "range {range}, balance {balance} with the rectangle across both artboards");
+        }
     }
 }
 

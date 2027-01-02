@@ -4199,7 +4199,7 @@ fn order(v: f64) -> i64 {
 
 /// Boxes in blocks of nearby ones, each block with the box around it, to find the boxes a box
 /// touches.
-struct Blocks {
+pub(super) struct Blocks {
     order: Vec<usize>,
     boxes: Vec<Option<Rect>>,
     around: Vec<Rect>,
@@ -4210,7 +4210,7 @@ impl Blocks {
 
     /// The finite boxes of `boxes`, in vertical strips by their centers and in blocks down each
     /// strip.
-    fn new(boxes: &[Option<Rect>]) -> Self {
+    pub(super) fn new(boxes: &[Option<Rect>]) -> Self {
         let boxes: Vec<Option<Rect>> = boxes.iter().map(|b| b.filter(finite)).collect();
         let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| boxes[i].is_some()).collect();
         let center = |i: usize| boxes[i].map_or_else(Default::default, |b| b.center());
@@ -4225,7 +4225,7 @@ impl Blocks {
 
     /// Puts the indices of the boxes that touch `q` in `out`. `work` counts the boxes looked at;
     /// fails only when cancelled.
-    fn touching(&self, q: &Rect, out: &mut Vec<usize>, work: &mut usize) -> Result<(), Cancelled> {
+    pub(super) fn touching(&self, q: &Rect, out: &mut Vec<usize>, work: &mut usize) -> Result<(), Cancelled> {
         out.clear();
         for (b, around) in self.around.iter().enumerate() {
             *work += 1;

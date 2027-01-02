@@ -11,6 +11,8 @@ use crate::tests_expand::{RANDOM_CASES, random_transforms};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
 use crate::*;
 
+mod areas;
+
 include!("../../../engine/src/tests/support/flatten.rs");
 
 fn exists(s: &Session, id: u64) -> bool {
@@ -193,11 +195,12 @@ fn groups_flatten_as_they_composite() {
 }
 
 /// A square under an opaque card leaves no outline in it: the card becomes the regions it becomes
-/// without the square, and the page looks as before. Moved until it sticks out, the square shows.
+/// without the square, and the page looks as before. Moved until it sticks out, the square shows and is a
+/// path of its own, under the card.
 #[test]
 fn covered_art_does_not_divide_what_covers_it() {
     let _settings = settings_lock();
-    for (under, vector) in [(None, 4), (Some(40.0), 4), (Some(10.0), 6)] {
+    for (under, vector) in [(None, 4), (Some(40.0), 4), (Some(10.0), 5)] {
         let mut s = session();
         rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#fff5e8");
         if let Some(x) = under {
