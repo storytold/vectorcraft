@@ -80,6 +80,26 @@ fn circle_tangent_to_start_path_persists() {
     assert_eq!(next.tool_options()["tangentToStartPath"], json!(true));
 }
 
+/// The Smart Connector tool's Route and Arrowhead survive a tool switch and are saved with the
+/// preferences.
+#[test]
+fn smart_connector_options_persist() {
+    let mut s = session();
+    select(&mut s, "smartConnector");
+    assert_eq!(s.tool_options(), json!({"route": "straight", "arrow": false}));
+    s.set_tool_option("route", &json!("elbow"));
+    s.set_tool_option("arrow", &json!(true));
+    select(&mut s, "selection");
+    select(&mut s, "smartConnector");
+    assert_eq!(s.tool_options(), json!({"route": "elbow", "arrow": true}));
+
+    let saved = serde_json::to_string(&s.prefs).unwrap();
+    let mut next = session();
+    next.apply_prefs(serde_json::from_str(&saved).unwrap());
+    select(&mut next, "smartConnector");
+    assert_eq!(next.tool_options(), json!({"route": "elbow", "arrow": true}));
+}
+
 /// An option set during a press (`tool.setOption`, or a Control bar change) is kept when the press
 /// is dropped: the drop gives back only what the press itself changed.
 #[test]
