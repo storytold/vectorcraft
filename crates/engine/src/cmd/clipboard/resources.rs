@@ -1694,7 +1694,8 @@ fn same_changed(a: &[Arc<Node>], b: &[Arc<Node>], change: impl Fn(&[Arc<Node>]) 
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
 /// `r`, whatever ids the objects of each have, with the values that random Transform effects take by
-/// the ids ([`settled_to_compare`])? Graphic style links don't count, as in [`same_art`].
+/// the ids ([`settled_to_compare`])? The names of the brushes don't count, nor do graphic style links, as in
+/// [`same_art`].
 fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     let relinked = |r: &Relink, b: &Brush| {
         let mut b = b.clone();
@@ -1704,7 +1705,7 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     };
     let ((ours, our_art), (theirs, their_art)) = (relinked(&Relink::default(), ours), relinked(r, theirs));
     let comparable = |art: &[Arc<Node>]| ArtTrees::comparable(&settled_to_compare(art, &|_| false));
-    ours == theirs
+    ours.kind == theirs.kind
         && our_art.len() == their_art.len()
         && (same_art_exactly(&our_art, &their_art) || comparable(&our_art).same(&comparable(&their_art)))
 }
@@ -4302,6 +4303,37 @@ mod tests {
         let r = Relink::default();
         assert!(same_brush(&r, &brush(3, 10.0), &brush(8, 10.0)));
         assert!(!same_brush(&r, &brush(3, 10.0), &brush(8, 20.0)));
+    }
+
+    /// A scatter brush whose art shows a symbol that is stroked with the brush. The document has another brush of
+    /// that name, so the brush gets a number. The same paste again uses the numbered brush and the symbol.
+    #[test]
+    fn a_brush_in_a_loop_is_found_again_under_its_numbered_name() {
+        use vectorcraft_brush::{BrushKind, Calligraphic, DOC_KEY, Scatter};
+        use vectorcraft_doc::NodeId;
+
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut stroked = Node::path(NodeId(1), path, Appearance::default_art());
+        stroked.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let shows = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+        let scatter = Brush { name: "Nib".into(), kind: BrushKind::Scatter(Scatter { art: shows, ..Default::default() }) };
+        let clip = Clipboard {
+            symbols: vec![Symbol { name: "Mark".into(), art: Arc::new(stroked), dynamic: false }],
+            brushes: vec![Brush::from_json(serde_json::to_value(&scatter).unwrap()).unwrap()],
+            ..Clipboard::default()
+        };
+        let mut used = Used::default();
+        used.names.entry(Res::Symbol).or_default().insert("Mark".to_string());
+        used.names.entry(Res::Brush).or_default().insert("Nib".to_string());
+        let mut d = Document::new(100.0, 100.0);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) }]);
+        for added in [2, 0] {
+            let out = clip.import_used(&mut d, &used, &SwatchChoices::default(), false).unwrap();
+            assert_eq!((out.added, out.relink.renamed(Res::Brush, "Nib"), d.symbols.len()), (added, "Nib 2".into(), 1));
+            let names: Vec<&str> = d.unknown[DOC_KEY].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+            assert_eq!(names, ["Nib", "Nib 2"]);
+            assert_eq!(d.symbols[0].art.appearance.stroke().unwrap().brush.as_deref(), Some("Nib 2"));
+        }
     }
 
     /// Stored art whose ids give a random Transform effect other values is not the same, and a copy that holds

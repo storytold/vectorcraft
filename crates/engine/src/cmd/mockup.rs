@@ -8,7 +8,7 @@
 //! with the envelope's Edit Contents. After an edit that moves the photo, [`refresh`] lays the
 //! artwork on it again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, Selection, StoredRoot, changed_nodes};
 
 use super::oncanvas::holding;
@@ -373,7 +373,7 @@ fn mask_mesh(n: &Node, old: Option<&(&Node, &Node, &MockupSpec)>, canvas: Canvas
 
 fn holds_mockup(art: &Node) -> bool {
     let mut found = false;
-    walk_with_masks(art, &mut |n| found |= n.extras().mockup.is_some());
+    walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= n.extras().mockup.is_some());
     found
 }
 

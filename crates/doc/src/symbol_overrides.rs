@@ -14,7 +14,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 
 use crate::appearance::RASTERIZE;
 use crate::pattern::MaskScope;
-use crate::swatches::walk_with_masks;
+use crate::swatches::walk_with_masks_once;
 use crate::symbol_nine_slice::shown_symbols;
 use crate::{Appearance, AppearanceItem, Document, Effect, ImageMarks, Node, NodeKind, Shared, StrokeLayer};
 
@@ -991,9 +991,9 @@ fn places_own_images(n: &Node) -> bool {
 /// Does `n` hold an object that can place images of its own, in it or in the opacity masks in it: one
 /// with a visible Rasterize effect, a symbol instance, a placed document, or type with an inline graphic?
 pub fn holds_image_places(n: &Node) -> bool {
-    places_images(n)
-        || n.extras().mask.as_ref().is_some_and(|m| holds_image_places(&m.art))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_image_places(c)))
+    let mut found = false;
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found |= places_images(n));
+    found
 }
 
 /// [`holds_image_places`] of `art`, whose symbols are those of `doc`: an instance or an inline graphic
@@ -1005,7 +1005,7 @@ pub(crate) fn shows_image_places(doc: &Document, art: &Node) -> bool {
     let mut left = vec![art];
     while let Some(art) = left.pop() {
         let mut found = false;
-        walk_with_masks(art, &mut |n| found |= places_own_images(n) || matches!(n.kind, NodeKind::PlacedDocument(_)));
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= places_own_images(n) || matches!(n.kind, NodeKind::PlacedDocument(_)));
         if found {
             return true;
         }

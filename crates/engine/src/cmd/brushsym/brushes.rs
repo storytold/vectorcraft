@@ -239,7 +239,7 @@ fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearanc
 /// also one that is never drawn.
 fn holds_brush(n: &Node, name: &str) -> bool {
     let mut hit = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |m| {
         let looks = m.extras().shaper.iter().flat_map(|spec| spec.looks());
         hit |= own_appearances(m)
             .chain(looks)
@@ -603,8 +603,9 @@ fn stroke_brushes(items: &[AppearanceItem], out: &mut Vec<String>) {
 }
 
 /// Adds the brush names used by strokes in `n`, including type paths, Shaper edits and opacity masks, to `out`.
+/// Those in an opacity mask that objects share are added once.
 fn art_brushes(n: &Node, out: &mut Vec<String>) {
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |m| {
         for appearance in art_appearances(m) {
             stroke_brushes(&appearance.items, out);
         }
@@ -1606,6 +1607,24 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use vectorcraft_doc::Appearance;
+
+    /// The searches for brushes in art look once at each of the opacity masks that objects share at 40 levels.
+    #[test]
+    fn brushes_are_found_below_deeply_shared_masks() {
+        let path = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut look = Appearance::default_art();
+        look.stroke_mut().unwrap().brush = Some("Ink".into());
+        let art = (0..40).fold(Arc::new(Node::path(NodeId(1), path(), look)), |art, level| {
+            let mask = vectorcraft_doc::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
+            let id = 2 + level * 3;
+            let masked = |id: u64| Arc::new(Node::path(NodeId(id), path(), Appearance::default_art()).with_mask(Some(Box::new(mask.clone()))));
+            Arc::new(Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)]))
+        });
+        assert_eq!(["Ink", "Nib"].map(|name| holds_brush(&art, name)), [true, false]);
+        let mut used = vec![];
+        art_brushes(&art, &mut used);
+        assert_eq!(used, ["Ink"]);
+    }
 
     /// Hidden paths join the visible art they were evaluated with, which keeps its own geometry, and
     /// join no art that is built another way.

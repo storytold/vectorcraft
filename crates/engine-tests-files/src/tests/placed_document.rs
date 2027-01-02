@@ -5331,7 +5331,8 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
 /// Puts the placed document `id` after `wrap` into an opacity mask that two new squares share.
 fn in_a_shared_mask(s: &mut Session, id: NodeId, wrap: impl FnOnce(&mut Document, Node) -> Node) -> [NodeId; 2] {
     s.edit("Put it in a shared mask", |d, _| {
-        let art = Node::clone(&d.remove(id)?);
+        let placed = d.remove(id)?;
+        let art = Node::clone(&placed);
         let mask = vectorcraft_doc::OpacityMask::new(wrap(d, art), true);
         let mut squares = [NodeId(0); 2];
         for (i, x) in [0.0, 100.0].into_iter().enumerate() {

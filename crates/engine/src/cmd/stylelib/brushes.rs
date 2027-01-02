@@ -182,6 +182,10 @@ pub(super) struct Brushes {
     /// Brush names referenced by document strokes, including in type paths, opacity masks,
     /// Shaper edits, symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
     doc_used: HashSet<String>,
+    /// The library's brushes that the styles and tiles matched since [`Self::start_matching`] name in the document.
+    matched: HashSet<String>,
+    /// The library's brushes that are not restored under their own names ([`Self::drop_unmatched`]).
+    refused: HashSet<String>,
 }
 
 impl Brushes {
@@ -197,7 +201,8 @@ impl Brushes {
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
         let lib_seeds = lib.brush_seed_names.clone();
         let varying = varying(lib, picked, &theirs);
-        Self { theirs, ours, had, seeds, lib_seeds, varying, stored, plain, names: HashMap::new(), lib_used, doc_used }
+        let (names, matched, refused) = Default::default();
+        Self { theirs, ours, had, seeds, lib_seeds, varying, stored, plain, names, lib_used, doc_used, matched, refused }
     }
 
     /// Whether the document has a brush called `name`, one that can't be read or that came along included.
@@ -216,7 +221,8 @@ impl Brushes {
     fn matches_name(&self, kept: &str, name: &str, stroke: &StrokeLayer) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
         let ours = self.ours.iter().position(|b| b.name == kept);
-        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def) && self.varies_best(i, def, stroke))
+        let restorable = || kept == name && !self.stored.contains(kept) && !self.refused.contains(kept);
+        ours.map_or_else(restorable, |i| self.is_at(i, def) && self.varies_best(i, def, stroke))
     }
 
     /// Whether the random variation of document brush `i`, which matches library brush `def`, starts from the
@@ -296,12 +302,29 @@ impl Brushes {
     /// Add the library's brushes `names` that the document doesn't have, under those names.
     fn restore_names<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         for name in names {
-            if !self.has(name)
-                && let Some(def) = self.theirs.iter().find(|b| b.name == name)
-            {
-                self.add(def.clone(), name);
+            let Some(at) = self.theirs.iter().position(|b| b.name == name && !self.refused.contains(name)) else { continue };
+            self.matched.insert(name.to_string());
+            if !self.has(name) {
+                self.add(self.theirs[at].clone(), name);
             }
         }
+    }
+
+    /// Match the library's styles and tiles with the document's from the start, with the brushes restored so far.
+    pub(super) fn start_matching(&mut self) {
+        self.matched.clear();
+    }
+
+    /// Take back the restored brushes when a style or tile that one of them was restored for matches no more, and
+    /// restore that one under its own name no more. False when all are still in use. Call it before the first
+    /// [`Self::bring`].
+    pub(super) fn drop_unmatched(&mut self) -> bool {
+        let Some(unused) = self.ours[self.had..].iter().rev().find(|b| !self.matched.contains(&b.name)) else { return false };
+        self.refused.insert(unused.name.clone());
+        self.ours.truncate(self.had);
+        self.seeds.truncate(self.had);
+        self.plain.truncate(self.had);
+        true
     }
 
     /// Whether any brushes will be added to the document.

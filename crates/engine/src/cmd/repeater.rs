@@ -473,9 +473,11 @@ fn outlined_by_plugin(node: &Node) -> bool {
 /// included)?
 pub(crate) fn holds_repeater(doc: &Document) -> bool {
     fn holds(node: &Node) -> bool {
-        matches!(&node.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(_), .. }))
-            || node.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
-            || node.children().is_some_and(|children| children.iter().any(|child| holds(child)))
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(node, &mut HashSet::new(), &mut |n| {
+            found |= matches!(&n.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(_), .. }));
+        });
+        found
     }
     doc.layers.iter().chain(definition_roots(doc)).chain(stored_patterns(doc).flat_map(|tile| &tile.art)).any(|art| holds(art))
         || vectorcraft_brush::library(doc).iter().any(|brush| brush.art().into_iter().any(holds))

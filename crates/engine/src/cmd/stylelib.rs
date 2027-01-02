@@ -386,6 +386,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
     let mut brushes = Brushes::new(d, lib, picked);
     let (existing, renamed) = loop {
         let previous = brushes.count();
+        brushes.start_matching();
         let existing: Vec<_> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
         // Restore the names reused styles already reference before assigning brushes to new styles.
         for (style, name) in picked.iter().zip(&existing) {
@@ -415,7 +416,8 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
                 }
             }
         }
-        if brushes.count() == previous {
+        // A brush restored in this round can change which brush a style matched before varies as the library's does.
+        if brushes.count() == previous && !brushes.drop_unmatched() {
             break (existing, renamed);
         }
     };

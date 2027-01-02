@@ -543,7 +543,7 @@ fn expanded_instances(old: (&[Arc<Node>], bool), new: &[Arc<Node>], root_kept: b
 /// `names` with appearance changes.
 fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| {
         found |= matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol)) && !m.extras().symbol_overrides.is_empty();
     });
     found

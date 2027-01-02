@@ -8,7 +8,7 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::RepeatKind;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, SymbolRegistration};
 use vectorcraft_render::effects::settle_object_pieces;
 
@@ -261,7 +261,7 @@ fn holds_sampling(n: &Node) -> bool {
 /// Whether `n` is or holds a Repeat of a kind that `is` accepts, the art of opacity masks included.
 fn holds_repeat(n: &Node, is: impl Fn(&RepeatKind) -> bool) -> bool {
     let mut found = false;
-    walk_with_masks(n, &mut |n| found |= matches!(&n.kind, NodeKind::Repeat(spec) if is(&spec.kind)));
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found |= matches!(&n.kind, NodeKind::Repeat(spec) if is(&spec.kind)));
     found
 }
 
@@ -278,7 +278,7 @@ fn scales_evenly(xf: Affine) -> bool {
 /// fits the steps between a Repeat and another key to their page boxes.
 fn holds_level_layout(n: &Node) -> bool {
     let mut found = holds_repeat(n, |kind| matches!(kind, RepeatKind::Grid { .. } | RepeatKind::Radial { .. }));
-    walk_with_masks(n, &mut |n| {
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
         found |= matches!(&n.kind, NodeKind::Blend { children, .. } if children.iter().any(|key| holds_repeat(key, |_| true)));
     });
     found

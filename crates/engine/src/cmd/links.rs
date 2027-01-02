@@ -320,7 +320,7 @@ fn linked(n: &Node) -> Option<(&LinkInfo, &str, Option<Shown>)> {
 /// Whether `node`, or anything it holds, its mask art included, links to a file.
 pub(crate) fn holds_link(node: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| found |= linked(n).is_some());
+    vectorcraft_doc::swatches::walk_with_masks_once(node, &mut std::collections::HashSet::new(), &mut |n| found |= linked(n).is_some());
     found
 }
 

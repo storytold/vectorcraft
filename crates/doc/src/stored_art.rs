@@ -99,16 +99,18 @@ fn shows_placed_art(n: &Node) -> bool {
 }
 
 /// The steps from `n` to the first node in [`visit`] order with id `id`, and the object whose mask
-/// holds it last on the way.
-fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId>) -> bool {
+/// holds it last on the way. `searched` has the art of the opacity masks that were searched without finding it.
+fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId>, searched: &mut HashSet<*const Node>) -> bool {
     if n.id == id {
         return true;
     }
-    if let Some(m) = &n.extras().mask {
+    if let Some(m) = &n.extras().mask
+        && searched.insert(Arc::as_ptr(&m.art))
+    {
         steps.push(Step::Mask);
         let before = *mask_of;
         *mask_of = Some(n.id);
-        if find(&m.art, id, steps, mask_of) {
+        if find(&m.art, id, steps, mask_of, searched) {
             return true;
         }
         *mask_of = before;
@@ -116,7 +118,7 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
     }
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         steps.push(Step::Child(i));
-        if find(c, id, steps, mask_of) {
+        if find(c, id, steps, mask_of, searched) {
             return true;
         }
         steps.pop();
@@ -127,11 +129,13 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
 /// Add the envelopes around the nodes `ids` in `n` to `out` with their depths, each once. `around` has the
 /// envelopes around `n` that `out` lacks. The art of an opacity mask adds nothing to the box of an envelope
 /// around the object it masks, so only the envelopes in that art count for the nodes in it. A node that is
-/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask.
+/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask. `searched` has
+/// the art of the opacity masks that were looked at.
 fn add_envelopes_around<'a>(
     n: &'a Arc<Node>,
     depth: usize,
     ids: &mut HashSet<NodeId>,
+    searched: &mut HashSet<*const Node>,
     around: &mut Vec<(usize, &'a Arc<Node>)>,
     out: &mut Vec<(usize, &'a Arc<Node>)>,
 ) {
@@ -142,8 +146,10 @@ fn add_envelopes_around<'a>(
     if found {
         out.append(around);
     }
-    if let Some(m) = &n.extras().mask {
-        add_envelopes_around(&m.art, depth + 1, ids, &mut vec![], out);
+    if let Some(m) = &n.extras().mask
+        && searched.insert(Arc::as_ptr(&m.art))
+    {
+        add_envelopes_around(&m.art, depth + 1, ids, searched, &mut vec![], out);
     }
     if found {
         return;
@@ -153,7 +159,7 @@ fn add_envelopes_around<'a>(
         around.push((depth, n));
     }
     for c in n.children().into_iter().flatten() {
-        add_envelopes_around(c, depth + 1, ids, around, out);
+        add_envelopes_around(c, depth + 1, ids, searched, around, out);
     }
     around.truncate(outer);
 }
@@ -236,11 +242,12 @@ fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut imp
 
 /// Whether `n`, anything below it or their opacity-mask art is a connector or a linked dimension.
 pub(crate) fn holds_link(n: &Node) -> bool {
-    let extras = n.extras();
-    extras.connector.is_some()
-        || extras.dimension.as_ref().is_some_and(|d| d.source.is_some())
-        || extras.mask.as_ref().is_some_and(|m| holds_link(&m.art))
-        || n.children().into_iter().flatten().any(|c| holds_link(c))
+    let mut found = false;
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        let extras = n.extras();
+        found |= extras.connector.is_some() || extras.dimension.as_ref().is_some_and(|d| d.source.is_some());
+    });
+    found
 }
 
 /// Points the connectors and dimensions of the tree `new` at the objects they named in `old`, the
@@ -365,8 +372,13 @@ fn tree_ids<'a>(trees: impl IntoIterator<Item = &'a Node>) -> HashSet<NodeId> {
 /// Whether the art of a placed document in `n` ([`shows_placed_art`]) holds a connector or a linked
 /// dimension.
 fn holds_placed_link(n: &Node) -> bool {
-    let holds = if shows_placed_art(n) { holds_link } else { holds_placed_link };
-    n.extras().mask.as_ref().is_some_and(|m| holds_placed_link(&m.art)) || n.children().into_iter().flatten().any(|c| holds(c))
+    // `searched` has the mask art that was looked at outside the art of placed documents.
+    fn holds(n: &Node, searched: &mut HashSet<*const Node>) -> bool {
+        let placed = shows_placed_art(n);
+        n.extras().mask.as_ref().is_some_and(|m| searched.insert(Arc::as_ptr(&m.art)) && holds(&m.art, searched))
+            || n.children().into_iter().flatten().any(|c| if placed { holds_link(c) } else { holds(c, searched) })
+    }
+    holds(n, &mut HashSet::new())
 }
 
 /// The mask art that [`unlink_placed_below`] changed, by its address: as it was, which keeps the address
@@ -831,7 +843,7 @@ fn has_borrowed_random_keys(n: &Node, borrowed: &impl Fn(NodeId) -> bool) -> boo
     blends_random(n)
         && n.children().into_iter().flatten().any(|key| {
             let mut found = false;
-            crate::swatches::walk_with_masks(key, &mut |n| found = found || borrowed(n.id));
+            crate::swatches::walk_with_masks_once(key, &mut HashSet::new(), &mut |n| found = found || borrowed(n.id));
             found
         })
 }
@@ -1008,9 +1020,10 @@ impl Document {
         }
         // Not in the layer tree: in mask art (in the layers too) or in a definition's art.
         let variants = VariantLookup::default();
+        let mut searched = HashSet::new();
         for (root, r) in self.stored_roots().filter(|(_, r)| !variants.is_variant_art(self, *r)) {
             let (mut steps, mut mask_of) = (vec![], None);
-            if find(root, id, &mut steps, &mut mask_of) {
+            if find(root, id, &mut steps, &mut mask_of, &mut searched) {
                 return Some((StoredPlace { root: r, mask_of }, steps));
             }
         }
@@ -1028,13 +1041,14 @@ impl Document {
     /// art that holds each object, with their depths there. Those in the objects `ids` are left out.
     pub(crate) fn stored_envelopes_around(&self, mut ids: HashSet<NodeId>) -> Vec<(usize, &Arc<Node>)> {
         let mut out = vec![];
+        let mut searched = HashSet::new();
         let variants = VariantLookup::default();
         for (root, r) in self.stored_roots() {
             if ids.is_empty() {
                 break;
             }
             if !variants.is_variant_art(self, r) {
-                add_envelopes_around(root, 0, &mut ids, &mut vec![], &mut out);
+                add_envelopes_around(root, 0, &mut ids, &mut searched, &mut vec![], &mut out);
             }
         }
         out
@@ -1787,6 +1801,67 @@ mod tests {
             art = one;
         }
         assert_eq!(art.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [fresh, NodeId(22)]);
+    }
+
+    /// 40 groups inside each other, from id 1000 up. The two objects of each have the group below them as their
+    /// opacity mask, and those of the innermost one have `bottom`.
+    fn nested_masks(bottom: Node) -> Arc<Node> {
+        (0..40).fold(Arc::new(bottom), |art, level| {
+            let id = 1000 + level * 3;
+            let children = [id + 1, id + 2].map(|id| Arc::new(sharing(rect(id), &art)));
+            Arc::new(Node::group(NodeId(id), children.into()))
+        })
+    }
+
+    /// Objects are found by id behind and in art whose objects share their masks at 40 levels, and so are the
+    /// envelopes around them. Each mask is searched once.
+    #[test]
+    fn objects_are_found_beside_deeply_shared_masks() {
+        let mut d = doc([12, 13, 14]);
+        let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let kind = crate::NodeKind::Envelope {
+            content: vec![Arc::clone(&d.symbols[0].art)],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        d.symbols[0].art = Arc::new(Node::new(NodeId(16), kind));
+        d.symbols.insert(0, Symbol { name: "Nested".into(), art: nested_masks(rect(5)), dynamic: false });
+        assert!(d.stored_node(NodeId(999)).is_none());
+        let found = [5, 12].map(|id| d.stored_node(NodeId(id)).map(|(n, place)| (n.id, place)));
+        let in_mask = StoredPlace { root: StoredRoot::Symbol(0), mask_of: Some(NodeId(1001)) };
+        let in_envelope = StoredPlace { root: StoredRoot::Symbol(1), mask_of: None };
+        assert_eq!(found, [Some((NodeId(5), in_mask)), Some((NodeId(12), in_envelope))]);
+        let around: Vec<_> = d.stored_envelopes_around(HashSet::from([NodeId(12)])).into_iter().map(|(depth, n)| (depth, n.id)).collect();
+        assert_eq!(around, [(0, NodeId(16))]);
+        assert!(d.change_stored(NodeId(12), |n| n.opacity = 0.5));
+        assert_eq!(d.stored_node(NodeId(12)).map(|(n, _)| n.opacity), Some(0.5));
+    }
+
+    /// The searches for links, symbols and matching objects look at each of the masks that objects share at 40
+    /// levels once.
+    #[test]
+    fn searches_look_at_deeply_shared_masks_once() {
+        let linked = || Node::clone(&wire(6, 7, 8));
+        let placed = || Node::clone(&placed_group(5, vec![wire(6, 7, 8)]));
+        let links = [rect(5), linked(), placed()].map(|bottom| {
+            let art = nested_masks(bottom);
+            (holds_link(&art), holds_placed_link(&art))
+        });
+        assert_eq!(links, [(false, false), (true, false), (true, true)]);
+
+        let shows = Node::new(NodeId(5), crate::NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+        let (plain, art) = (nested_masks(rect(5)), nested_masks(shows));
+        assert_eq!([&plain, &art].map(|art| crate::art_symbol_references(art, true)), [vec![], vec!["S"]]);
+
+        let mut d = doc([12, 13, 14]);
+        d.symbols[0].art = plain;
+        assert_eq!([5, 999].map(|id| d.any_node(|n| n.id == NodeId(id))), [true, false]);
+        let mut changed = 0;
+        d.edit_nodes_where(|n| n.id == NodeId(999), |_| changed += 1);
+        assert_eq!(changed, 0);
     }
 
     /// An object in the layers, in the mask of one object and in a symbol changes by its id, and an id that the

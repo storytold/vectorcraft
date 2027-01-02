@@ -363,6 +363,45 @@ fn a_style_library_file_keeps_only_the_seed_names_of_its_brushes() {
     assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
 }
 
+/// Adds a second stroke with `brush` to graphic style `style`.
+fn add_brushed_stroke(s: &mut Session, style: &str, brush: &str) {
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let look = &mut d.graphic_styles.iter_mut().find(|g| g.name == style).unwrap().appearance;
+    let mut stroke = look.stroke_mut().unwrap().clone();
+    stroke.brush = Some(brush.into());
+    look.items.push(AppearanceItem::Stroke(stroke));
+}
+
+/// Style "One" of the document names a missing brush "C" and matches the library's only until brush "B" is restored for
+/// style "Two", because "B" then varies as the library's does. "One" is added beside it, "C" is not restored under its
+/// name, and the document's "One" keeps its look.
+#[test]
+fn a_brush_is_not_restored_for_a_style_that_another_restored_brush_sets_apart() {
+    let mut source = session();
+    random_nib(&mut source, "B", 28.0);
+    nib(&mut source, "C", 14.0);
+    brushed_style(&mut source, "One", "B");
+    brushed_style(&mut source, "Two", "B");
+    add_brushed_stroke(&mut source, "One", "C");
+    let data = saved(&mut source, &["One", "Two"]);
+
+    let mut target = session();
+    random_nib(&mut target, "B2", 28.0);
+    brushed_style(&mut target, "One", "B2");
+    brushed_style(&mut target, "Two", "B2");
+    add_brushed_stroke(&mut target, "One", "C");
+    let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
+    let two = d.graphic_styles.iter_mut().find(|g| g.name == "Two").unwrap();
+    two.appearance.stroke_mut().unwrap().brush = Some("B".into());
+
+    let library = loaded(&mut target, &data);
+    let v = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&v["added"], &v["existing"]), (&json!(["One 2"]), &json!(["Two"])), "{v}");
+    assert!(brush(&target, "C").is_none());
+    let brushes = |name: &str| doc(&target).graphic_style(name).unwrap().brushes().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(["One", "Two", "One 2"].map(brushes), [vec!["B2", "C"], vec!["B"], vec!["B", "C 2"]]);
+}
+
 /// The number a library brush gets skips the names of missing brushes, so a style that uses one
 /// keeps its warning and isn't drawn with the brush that came in.
 #[test]

@@ -250,7 +250,7 @@ pub(crate) fn keeps_size([a, b, c, d]: [f64; 4]) -> bool {
 /// Calls `f` with the name of each symbol that `n` shows, in its opacity masks and in the lines of
 /// its type too.
 pub(crate) fn shown_symbols<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
-    crate::swatches::walk_with_masks(n, &mut |n| match &n.kind {
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => f(symbol),
         NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| f(&i.symbol)),
         _ => {}
@@ -1163,7 +1163,9 @@ impl Document {
     pub fn symbols_with_cut_corners(&self) -> HashSet<&str> {
         self.symbols_drawing(|s| {
             let mut cuts = false;
-            crate::swatches::walk_with_masks(&s.art, &mut |n| cuts |= n.live_shape().is_some_and(crate::LiveShape::cuts_corners));
+            crate::swatches::walk_with_masks_once(&s.art, &mut HashSet::new(), &mut |n| {
+                cuts |= n.live_shape().is_some_and(crate::LiveShape::cuts_corners);
+            });
             cuts
         })
     }

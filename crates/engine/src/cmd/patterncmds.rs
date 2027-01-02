@@ -21,7 +21,7 @@ use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::live::{nodes_bounds_alike, nodes_bounds_with};
 pub(crate) use vectorcraft_doc::pattern::add_pattern;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
-use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
+use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks_once};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 pub(super) use vectorcraft_flatten::repeats::RepeatExpansion;
 #[cfg(test)]
@@ -863,9 +863,11 @@ fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
     // What was already looked into, and the art left to look at.
     let mut seen: HashSet<Uses> = HashSet::new();
     let mut left: Vec<&Node> = art.iter().map(|a| &**a).collect();
+    // The art of the opacity masks looked at.
+    let mut masks = HashSet::new();
     while let Some(n) = left.pop() {
         let mut used = vec![];
-        walk_with_masks(n, &mut |c| {
+        walk_with_masks_once(n, &mut masks, &mut |c| {
             match &c.kind {
                 NodeKind::SymbolInstance { symbol, .. } => used.push(Uses::Symbol(symbol.as_str())),
                 // The symbol of every inline graphic in type counts, overset or not.
@@ -1695,6 +1697,27 @@ mod expansion_tests {
     use vectorcraft_flatten::testing::finish_copies;
 
     include!("../tests/support/cmd/patterncmds/expansion_tests.rs");
+
+    /// The search for a pattern in art looks once at each of the opacity masks that objects share at 40 levels.
+    #[test]
+    fn a_pattern_is_found_below_deeply_shared_masks() {
+        let square = |id: u64, paint: Paint| {
+            let fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(id), path, Appearance { items: vec![fill], ..Default::default() })
+        };
+        let d = Document::new(100.0, 100.0);
+        let found = [Paint::solid(Color::BLACK), pattern_paint("Dots")].map(|paint| {
+            let art = (0..40).fold(Arc::new(square(1, paint)), |art, level| {
+                let mask = OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
+                let id = 2 + level * 3;
+                let masked = |id: u64| Arc::new(square(id, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(mask.clone()))));
+                Arc::new(Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)]))
+            });
+            paints_pattern(&d, &[art], "Dots")
+        });
+        assert_eq!(found, [false, true]);
+    }
 
     /// An envelope with a Repeat and an Intertwine becomes its art. The copy of the raised member stays
     /// marked in a compound shape, although the art is not in the document yet.

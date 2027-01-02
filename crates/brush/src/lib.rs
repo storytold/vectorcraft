@@ -1695,7 +1695,9 @@ impl FileBrush {
 /// Whether brush art `n` uses resources or brushes of the file it is from.
 fn uses_file(n: &Node) -> bool {
     let mut brushed = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| brushed |= brushed_strokes(n).next().is_some());
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| {
+        brushed |= brushed_strokes(n).next().is_some();
+    });
     brushed || vectorcraft_doc::placed_document::uses_resources(n)
 }
 
