@@ -55,3 +55,7 @@ vectorcraft-plugins = { path = ".", features = ["test-steady"] }
 # tool event and event handler whose time budget is above 0 at least a minute, and the loads of
 # plug-in files and live effects at least a minute too, so that a loaded machine doesn't end one early.
 test-steady = []
+
+# The file of another crate that the tests of this crate compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/testkit-core/src/own_process.rs"]

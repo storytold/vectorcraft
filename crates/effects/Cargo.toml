@@ -49,3 +49,7 @@ vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 # Test live-effect plug-ins written in WebAssembly text.
 wat = { workspace = true }
+
+# The file of another crate that the tests of this crate compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/testkit-core/src/own_process.rs"]

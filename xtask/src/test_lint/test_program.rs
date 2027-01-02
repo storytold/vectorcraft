@@ -28,15 +28,6 @@ const SHARED: &str = "tests/it/main.rs";
 /// starts the program by its name or with its own features.
 type Program<'a> = (&'a str, &'a str);
 
-/// Nothing needs the program: its tests can move to a module.
-const TO_MOVE: &str = "still to move";
-
-const TYPE_MEASURE: &str = "the registered measure of type in envelopes";
-const COLOR_SETTINGS: &str = "the Color Settings";
-const FONTS: &str = "the font database";
-const PLUGINS: &str = "the installed plug-ins";
-const SAFE_MODE: &str = "Safe Mode";
-const INNER_LOBES: &str = "Trim Inner Stroke Lobes on Tight Curves";
 const ALLOCATOR: &str = "the allocator, which counts bytes";
 const AFFINITY: &str = "the Affinity corpus workflow";
 const FUZZING: &str = "a deeper search, which runs it alone";
@@ -44,69 +35,20 @@ const TEST262: &str = "`cargo xtask test262`";
 
 /// The programs that stand today. Take a row off when its tests move.
 const PROGRAMS: &[Program<'_>] = &[
-    ("crates/doc/tests/kept_boxes_type_ink.rs", TYPE_MEASURE),
-    ("crates/doc/tests/warp_grid_type_ink.rs", TYPE_MEASURE),
-    ("crates/effects/tests/depth_limit_compound_shape.rs", TO_MOVE),
-    ("crates/effects/tests/envelope_ink.rs", TYPE_MEASURE),
-    ("crates/effects/tests/envelope_region_geometric.rs", TYPE_MEASURE),
-    ("crates/effects/tests/envelope_region_overlap.rs", TYPE_MEASURE),
-    ("crates/effects/tests/trim_inner_lobes.rs", INNER_LOBES),
     ("crates/engine/tests/affinity_artboards.rs", AFFINITY),
     ("crates/engine/tests/affinity_corpus.rs", AFFINITY),
     ("crates/engine/tests/affinity_text.rs", AFFINITY),
-    ("crates/engine/tests/color_settings.rs", COLOR_SETTINGS),
     ("crates/engine/tests/command_sweep.rs", "all that a command can change, since it runs every one"),
-    ("crates/engine/tests/first_open_fonts.rs", FONTS),
-    ("crates/engine/tests/font_folder.rs", FONTS),
-    ("crates/engine/tests/font_install.rs", FONTS),
-    ("crates/engine/tests/font_relayout.rs", FONTS),
     ("crates/engine/tests/import_fuzz.rs", FUZZING),
-    ("crates/engine/tests/native_composite_adoption.rs", FONTS),
-    ("crates/engine/tests/open_kept_layouts.rs", "the kept layouts of type"),
-    ("crates/engine/tests/open_relative_path.rs", "the working directory"),
-    ("crates/engine/tests/open_type_plans.rs", "the switch for kept shaping plans"),
-    ("crates/engine/tests/plugin_call.rs", PLUGINS),
-    ("crates/engine/tests/plugin_clear_cache.rs", PLUGINS),
-    ("crates/engine/tests/plugin_export.rs", PLUGINS),
-    ("crates/engine/tests/plugin_fuzz.rs", PLUGINS),
-    ("crates/engine/tests/plugin_generate.rs", PLUGINS),
-    ("crates/engine/tests/plugin_import.rs", PLUGINS),
-    ("crates/engine/tests/plugin_js.rs", PLUGINS),
-    ("crates/engine/tests/plugin_panel.rs", PLUGINS),
-    ("crates/engine/tests/plugin_place.rs", PLUGINS),
-    ("crates/engine/tests/plugin_safe_mode.rs", SAFE_MODE),
+    ("crates/engine/tests/plugin_fuzz.rs", FUZZING),
     ("crates/engine/tests/reader_growth/main.rs", ALLOCATOR),
-    ("crates/engine/tests/removed_font.rs", FONTS),
     ("crates/engine/tests/script_corpus.rs", "`cargo xtask scripts --pass-rate`"),
-    ("crates/engine/tests/script_startup.rs", SAFE_MODE),
-    ("crates/engine/tests/style_library_file_tiles.rs", TO_MOVE),
     ("crates/engine/tests/text_import_fuzz.rs", FUZZING),
-    ("crates/engine/tests/trim_inner_lobes.rs", INNER_LOBES),
-    ("crates/engine/tests/typed_layouts.rs", "the shared layout of type"),
-    ("crates/eps-read/tests/envelope_ink.rs", TYPE_MEASURE),
-    ("crates/format/tests/prop_format.rs", FUZZING),
     ("crates/js/tests/json2.rs", TEST262),
     ("crates/js/tests/test262.rs", TEST262),
-    ("crates/mcp/tests/automation_roots.rs", TO_MOVE),
-    ("crates/mcp/tests/protocol_props.rs", FUZZING),
     ("crates/pdf/tests/editing_memory.rs", ALLOCATOR),
-    ("crates/pdf/tests/embedded_system_fonts.rs", FONTS),
-    ("crates/pdf/tests/gradient_forms.rs", TO_MOVE),
-    ("crates/pdf/tests/system_fonts.rs", FONTS),
-    ("crates/plugins/tests/abi.rs", PLUGINS),
-    ("crates/plugins/tests/call.rs", TO_MOVE),
-    ("crates/plugins/tests/files.rs", PLUGINS),
-    ("crates/plugins/tests/import_parts.rs", TO_MOVE),
-    ("crates/plugins/tests/safe_mode.rs", SAFE_MODE),
-    ("crates/render/tests/envelope_ink.rs", TYPE_MEASURE),
-    ("crates/svg/tests/classes.rs", TO_MOVE),
-    ("crates/svg/tests/convolve_overflow.rs", TO_MOVE),
-    ("crates/text/tests/pack_hyphenation.rs", "the folder of the language packs"),
-    ("crates/text/tests/system_fonts.rs", FONTS),
     ("crates/text/tests/without_bundled_fonts.rs", "`cargo xtask ci`, without the crate's default features"),
-    ("crates/trace/tests/enhanced_preset_name.rs", TO_MOVE),
     ("crates/trace/tests/quality/main.rs", "the Image Trace report (docs/image-trace-quality.md)"),
-    ("crates/trace/tests/shared_boundaries.rs", TO_MOVE),
 ];
 
 /// Fails when a test file is a program and [`PROGRAMS`] does not have it, or has one that is gone. `files` are
@@ -166,7 +108,7 @@ mod tests {
     fn a_file_that_cargo_makes_a_program_of_is_found() {
         for path in ["crates/x/tests/fonts.rs", "crates/x/tests/growth/main.rs"] {
             assert_eq!(reported(&[path], &[]), [path]);
-            assert_eq!(reported(&[path], &[(path, FONTS)]), [""; 0], "{path} has a row");
+            assert_eq!(reported(&[path], &[(path, ALLOCATOR)]), [""; 0], "{path} has a row");
         }
     }
 
@@ -199,7 +141,7 @@ mod tests {
 
     #[test]
     fn a_row_goes_with_its_program() {
-        let row = ("crates/x/tests/fonts.rs", TO_MOVE);
+        let row = ("crates/x/tests/fonts.rs", ALLOCATOR);
         let files = ["crates/x/tests/it/fonts.rs".to_owned()];
         assert_eq!(problems(&files, &manifest(PACKAGE), &[row]), [format!("{}: no test program: take it off `PROGRAMS` in {LIST}", row.0)]);
     }

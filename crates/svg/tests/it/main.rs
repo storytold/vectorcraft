@@ -5,6 +5,7 @@
 mod basic_shapes;
 mod blend_export;
 mod brush_symbols;
+mod classes;
 mod clip_text;
 mod cmyk_images;
 mod colorized_images;
@@ -12,6 +13,7 @@ mod colour_glyphs;
 mod conic;
 mod container_export;
 mod converted_colors;
+mod convolve_overflow;
 mod css_rules;
 mod css_variables;
 mod dash_align;

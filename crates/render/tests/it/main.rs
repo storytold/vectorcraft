@@ -6,6 +6,7 @@ mod conic;
 mod contour;
 mod dash_align;
 mod diamond;
+mod envelope_ink;
 mod golden;
 mod gradient_alpha;
 mod radial_focal;

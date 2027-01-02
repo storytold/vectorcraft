@@ -8,8 +8,8 @@
 //!   one of them, or the function that makes the folder, removes it. A name that holds the process
 //!   id is the same in both tests. The rule reads `temp_dir().join(…)` in a test, and in a function
 //!   of the file that a test calls with the name; a name it cannot work out is not reported.
-//! - `shared-color`: a unit test that assigns a document color profile, or changes Color Settings,
-//!   in the process it shares. Those settings are the whole process's: `cms::with_active` keeps
+//! - `shared-color`: a unit test, or a test in a crate's `tests/it`, that assigns a document color
+//!   profile, or changes Color Settings, in the process it shares. Those settings are the whole process's: `cms::with_active` keeps
 //!   what its own thread reads, and every other test still converts colors through the new profile.
 //!   The test that then fails is another one, so the rule reports the one that makes the change.
 //!   It follows a call of the test into a function of the same file, and from there into the next
@@ -1054,8 +1054,10 @@ fn removes(m: &[u8], name: &str, from: usize, to: usize) -> bool {
 const COLOR_SETTINGS: &[&str] = &["rgb", "cmyk", "intent", "bpc", "rgbPolicy", "cmykPolicy", "askMismatchOpen", "askMismatchPaste", "askMissingOpen"];
 
 fn shared_colors(file: &File) -> Vec<Hit> {
-    // An integration test has a binary of its own, whose tests take turns on a lock.
-    if !file.path.contains("/src/") {
+    // A file of `tests` can be a binary of its own, whose tests take turns on a lock. One of `tests/it` shares a binary
+    // with the other modules there. The integration tests of the apps start the program, which has a process of its own.
+    let module = file.path.starts_with("crates/") && file.path.contains("/tests/it/");
+    if !file.path.contains("/src/") && !module {
         return vec![];
     }
     // Without the nested functions and the closures that nothing calls.
@@ -1300,7 +1302,8 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     let Some(named) = shared(t) else { return false };
     // The modules are compared in full only where the place of the file gives its module.
     let below = file.path.split_once("/src/").filter(|(root, _)| !root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples")));
-    let below = below.map(|(_, below)| below);
+    let in_tests = || file.path.split_once("/tests/it/").filter(|_| !file.path.contains("/src/"));
+    let below = below.or_else(in_tests).map(|(_, below)| below);
     if file.alternate_module
         || file.path.split('/').any(|part| part == "support")
         || below.is_none_or(|below| {
@@ -1474,6 +1477,18 @@ mod tests {
             assert_eq!(check(file, &format!("{path}::{test}")), 1, "{file}: {path}");
         }
         assert_eq!(check("crates/x/src/lib.rs", test), 0);
+        // `tests/it/main.rs` is the root of the modules beside it.
+        for (file, path, reported) in [
+            ("crates/x/tests/it/current.rs", "current::", 0),
+            ("crates/x/tests/it/current.rs", "other::", 1),
+            ("crates/x/tests/it/current.rs", "it::current::", 1),
+            ("crates/x/tests/it/art/current.rs", "art::current::", 0),
+            ("crates/x/tests/it/art/current.rs", "current::", 1),
+            ("crates/x/tests/it/main.rs", "", 0),
+            ("crates/x/tests/it/main.rs", "it::", 1),
+        ] {
+            assert_eq!(check(file, &format!("{path}{test}")), reported, "{file}: {path}");
+        }
         for file in ["crates/x/src/bin/current.rs", "crates/x/src/support/current.rs"] {
             assert_eq!(check(file, &format!("other::{test}")), 0);
         }
@@ -1855,7 +1870,14 @@ mod tests {
         ] {
             assert!(colors(&shared.replace(from, to)).is_empty(), "{to}");
         }
-        assert!(found("crates/x/tests/color_settings.rs", &shared, "shared-color").is_empty(), "a binary of its own");
+        for (path, body, hits) in [
+            ("crates/x/tests/color_settings.rs", shared.clone(), 0),
+            ("crates/x/tests/it/color_settings.rs", shared.clone(), 1),
+            ("crates/x/tests/it/color_settings.rs", assigning(&guard.replace("\"tests::", "\"color_settings::")), 0),
+            ("apps/x/tests/it/color_settings.rs", shared.clone(), 0),
+        ] {
+            assert_eq!(found(path, &body, "shared-color").len(), hits, "{path}:\n{body}");
+        }
     }
 
     /// A change in a function of the file is the change of the test that calls it, here or through

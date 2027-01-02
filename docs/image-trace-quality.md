@@ -177,7 +177,7 @@ regions get the same points.
 Tests on code-drawn images: `a_crack_between_thin_slivers_has_the_same_shift_from_either_side` (a
 noisy ripple of 1–2 px columns at three thresholds: every crack's shift is the exact negative of its
 flipped crack's, and the image does have cracks the one-sided reading gets wrong) and, in
-`tests/shared_boundaries.rs`, `thin_slivers_on_both_sides_of_an_edge_leave_nothing_uncovered` (a
+`tests/it/shared_boundaries.rs`, `thin_slivers_on_both_sides_of_an_edge_leave_nothing_uncovered` (a
 48 px noisy ripple in Black and White at thresholds 140, 157, 170 and Paths 0, 50, 100, sampled on
 the 4 × 4 grid per pixel the shared-boundary check uses). With the one-sided reading 482–1,228
 sample points per trace were uncovered; now none are. The crate's other tests pass unchanged.

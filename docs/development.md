@@ -528,7 +528,7 @@ The pull request gate runs on Linux and gives each test a process of its own. Th
 
 - `clock-step`: test code adds to a `SystemTime`, or takes from it, a duration that is not a whole number of 100 ns steps. Windows drops the rest, so `clock + Duration::from_nanos(1)` equals `clock` there. Use `Duration::from_nanos(100)` or more. The rule works out the nanoseconds through constants, locals, sums and products. An `Instant` and a plain `Duration` can take any step.
 - `shared-folder`: two tests of one file use the same folder under `std::env::temp_dir()`, and one of them, or the function that makes the folder, removes it. A process id in the name does not tell two tests of one process apart. Use `vectorcraft_testkit::TempDir`, or give each test a name of its own.
-- `shared-color`: a unit test assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the engine and the renderer, `crate::testing::in_own_process` in the app). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`. The rule also reports a test that makes the change through a function of its file. Put the guard in each test and not in the function: a guard there starts the test it names, and another test that calls the function then checks nothing.
+- `shared-color`: a unit test, or a test in a crate's `tests/it`, assigns a document color profile (`edit.assignProfile`), or changes Color Settings, in the process it shares. Other tests then convert colors through that profile, also when the change is made inside `cms::with_active`. Start the test with `if !in_own_process("path::of::the_test") { return; }` (`crate::tests::in_own_process` in the unit tests of the engine and the renderer, `crate::testing::in_own_process` in the app, and `vectorcraft_testkit::in_own_process` in a crate's `tests/it`). A test that starts its child process itself has to do so, and return, in the branch that runs without the child's variable or argument: `if std::env::var_os(CHILD).is_none() { … return; }`. The rule also reports a test that makes the change through a function of its file. Put the guard in each test and not in the function: a guard there starts the test it names, and another test that calls the function then checks nothing.
 - `shared-state`: a test changes another setting of the whole process with nothing that holds the tests beside it back: the hyphenation exceptions, the trimming of inner stroke lobes, how previews show pure CMYK black (the `blackOnScreen` preference), the font folders, the proof view, the language pack backend, Safe Mode, or, in an integration test, a language other than English. Start the test with `in_own_process`, or hold a guard from its first line (`let _serial = serial();`) that every test reading the setting takes. A guard does not restore the setting: put the earlier value back before the guard goes away, also when the test fails, in the `Drop` of a value declared after the guard. `SETTERS` and `PREFERENCES` in `xtask/src/test_lint/shared_state.rs` list the functions and the preferences. The rule leaves out the only test of a file in the `tests` folder itself, and a call that sets the value in use again. In a unit test of an engine crate, a guard is not enough for a change of the fonts or the Language packs, because the documents of the tests beside it get a new revision: the commands of `FONT_COMMANDS` in the same file (such as `text.rescanFonts`), the `fontsFolder` preference, `loadDocumentFonts` as a preference or in an open and the `load_document_fonts` field (each unless set to `false`), `use_document_fonts`, `fonts_changed`, `packs_changed` and `packs::set_backend`, also with the backend in use, need `in_own_process`.
 - `cache-key`: two tests of one file call `placed_document::prime` with one literal key. The cache of placed files belongs to the process, so each test can draw the file of the other. Give each test a key of its own. The rule follows the key through the `PlacedDocument`, locals, constants, and the parameters of the file's functions and closures. It does not follow a key from `format!` or an `if`, or compare the keys of two files. It does not report two tests that each keep the guard of one lock, such as `serial()` or `TURN.lock()`, in a local until they use the key. Name a lock of another file by the same path in both tests.
 
@@ -1437,23 +1437,27 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments; the desktop app's is `--test app_it`). A new test file gets a `mod` line in
   `main.rs`.
-- A test file stays a binary of its own (`tests/<name>.rs`) when it changes process-wide state that
-  other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
-  runs each test in its own process). In `crates/engine/tests`: the Color Settings
-  (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
-  `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
-  Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
-  directory (`open_relative_path.rs`), the allocator (`reader_growth`, which counts bytes) and every
-  command run with junk parameters
-  (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
-  fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
-  do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
-  names. Each binary links the crate once more, which takes minutes for a large one, so `cargo xtask test-lint`
+- `cargo test` runs a binary's tests as threads of one process (nextest runs each test in its own process). A test
+  that changes process-wide state which other tests would see, or that needs this state as it is when a program
+  starts, therefore starts itself again in a process of its own. Such state is, for example, the Color Settings, the
+  font database, the installed plug-ins, Safe Mode, the working directory and the measure of type in envelopes. Begin
+  the test with `if !in_own_process("font_folder::a_test") { return; }`, with its path in the binary.
+  `vectorcraft-testkit` has the function. `vectorcraft-doc`, `-effects`, `-plugins` and `-text` build their tests
+  without the test kit: their `tests/it/main.rs` has the file `crates/testkit-core/src/own_process.rs` as a module, and
+  their `Cargo.toml` lists it in `reads`.
+- These test files stay binaries of their own. In `crates/engine/tests`: `command_sweep.rs`, which runs every command
+  with junk parameters; `import_fuzz.rs`, `text_import_fuzz.rs` and `plugin_fuzz.rs`, so that a deeper search runs
+  alone; `reader_growth`, whose allocator counts bytes; `affinity_artboards.rs`, `affinity_text.rs` and
+  `affinity_corpus.rs`, which the Affinity corpus workflow names; and `script_corpus.rs`, which
+  `cargo xtask scripts --pass-rate` runs. In other crates: `editing_memory.rs` of `vectorcraft-pdf`, whose allocator
+  counts bytes; `without_bundled_fonts.rs` of `vectorcraft-text`, which is built without the default features;
+  `quality` of `vectorcraft-trace`, which writes the Image Trace report; and `json2.rs` and `test262.rs` of
+  `vectorcraft-js`, which `cargo xtask test262` runs.
+- Each binary links the crate once more, which takes minutes for a large one, so `cargo xtask test-lint`
   fails for a test binary that is not in `PROGRAMS` in `xtask/src/test_lint/test_program.rs`, also when your
   change did not add it. With `--all` it prints the same line and passes. Make a new test file a module of `tests/it/main.rs`, or for the engine and
-  the interface of one of their test crates, where a test that changes process-wide state starts itself again with
-  `in_own_process`. Only a file that cannot be one gets a row, with its reason. Take the row off when the tests move;
-  `TO_MOVE` marks the files that need no binary of their own.
+  the interface of one of their test crates. Only a file that cannot be one gets a row, with its reason. Take the row
+  off when the tests move.
 - The dev profile builds the workspace crates with line tables only (`debug = "line-tables-only"`),
   so panics and backtraces still name file and line, and dependencies without debug info. For a
   debugger session, `CARGO_PROFILE_DEV_DEBUG=true cargo build` gives full debug info.
@@ -1533,11 +1537,12 @@ Untrusted input has property tests that must never panic:
   (`.vcswatches`, `.gpl`, `.ase`), graphic style (`.vcstyles`) and flattener preset (`.vcflattener`)
   libraries, loaded and used, then rendered and exported.
 - `crates/engine/tests/command_sweep.rs`: every command with junk parameters.
-- `crates/format/tests/prop_format.rs`: garbage and mutated `.vectorcraft` files.
-- `crates/mcp/tests/protocol_props.rs`: malformed MCP messages.
+- `crates/format/tests/it/prop_format.rs`: garbage and mutated `.vectorcraft` files.
+- `crates/mcp/tests/it/protocol_props.rs`: malformed MCP messages.
 
 CI runs a few dozen cases each. Before touching an importer, run a deeper search, e.g.
-`PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
+`PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz` or
+`PROPTEST_CASES=20000 cargo test --release -p vectorcraft-format --test it prop_format::`. When it finds a
 panic, fix the code and add the input as a regular test.
 
 Every run of the tests, in CI and on your machine, takes the inputs of its property tests from the

@@ -1104,14 +1104,13 @@ fn skip_reason(name: &str) -> Option<String> {
     (needs_python && scripts_python().is_none()).then(|| NO_PYTHON.to_owned())
 }
 
-/// The crates and test targets of `font-folder-tests`. Only vectorcraft-cli has a test target
-/// named `it`.
+/// The crates and test targets of `font-folder-tests`.
 const FONT_FOLDER_TARGETS: [&str; 9] = ["-p", "vectorcraft-text", "-p", "vectorcraft-cli", "-p", "vectorcraft-pdf", "--lib", "--test", "it"];
 
 /// The tests of [`FONT_FOLDER_TARGETS`] that `font-folder-tests` runs. The text library tests read
 /// the build's font folder, the CLI test checks the missing-folder warning in JSON and on stderr,
 /// and the PDF test writes type in the folder's craft-fonts faces.
-const FONT_FOLDER_TESTS: &str = "package(=vectorcraft-text) \
+const FONT_FOLDER_TESTS: &str = "(package(=vectorcraft-text) & kind(lib)) \
     | (package(=vectorcraft-cli) & test(=cli::a_missing_font_folder_is_reported)) \
     | (package(=vectorcraft-pdf) & test(=tests::realtext::japanese_and_arabic_type_is_written_in_the_craft_fonts_faces))";
 
@@ -1836,9 +1835,11 @@ mod tests {
         assert_eq!(args(run)[4..], targets);
         assert_eq!(
             args(run)[3],
-            format!("package(=vectorcraft-text) | (package(=vectorcraft-cli) & test(={cli})) | (package(=vectorcraft-pdf) & test(={pdf}))")
+            format!(
+                "(package(=vectorcraft-text) & kind(lib)) | (package(=vectorcraft-cli) & test(={cli})) | (package(=vectorcraft-pdf) & test(={pdf}))"
+            )
         );
-        assert!(shown.starts_with("cargo nextest run -E 'package(=vectorcraft-text) | "), "{shown}");
+        assert!(shown.starts_with("cargo nextest run -E '(package(=vectorcraft-text) & kind(lib)) | "), "{shown}");
         assert_eq!(
             each.iter().map(|(c, _)| args(c)).collect::<Vec<_>>(),
             [

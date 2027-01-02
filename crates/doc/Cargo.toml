@@ -69,3 +69,7 @@ tempfile = "3"
 # The counters and the limit that the tests of vectorcraft-ui-egui and the engine turn on, also when this
 # crate is tested without them (`cargo xtask ci shard`).
 vectorcraft-doc = { path = ".", features = ["swatch-scans", "visual-box-count", "generated-limit"] }
+
+# The file of another crate that the tests of this crate compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/testkit-core/src/own_process.rs"]
