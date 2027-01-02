@@ -907,7 +907,9 @@ fn clips_in_unused_symbols_do_not_make_a_size_approximate() {
     d.insert(Some(layer), 1, shown).unwrap();
     assert_eq!(opened(&d), (true, 1));
 
-    // A placed file counts as far as it is read, so its art is read before it is measured.
+    // A placed file counts as far as it is read, so its art is read before it is measured, by the reader that
+    // a session sets.
+    let _session = Session::new();
     let linked = linked_copied_clips(4);
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     vectorcraft_render::placed_document::read_drawn_files(&linked);
