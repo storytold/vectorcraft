@@ -1660,7 +1660,8 @@ the suite) keep the agent to the folders you give it:
   On Windows, a path whose folders are separated by colons (`Disk:Folder:menu.js`) is shown by its last part. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
-  keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,
+  keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. The relative path of a linked JavaScript file is not
+  taken from the working folder, so a readable link to the file there keeps its path. Encoded file data, a base64 string under `dataBase64`,
   `pngBase64`, `thumbnailBase64` or `thumbnail` (`library.get`, `document.pdfInfo`), is sent as it is.
 - `swatch.library.list`, `brush.libraries`, `symbol.libraries` and `graphicStyle.libraries` list every library
   but leave out the paths outside the read roots: a library's `path` and the user library folder in `userFolder`
