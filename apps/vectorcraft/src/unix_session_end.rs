@@ -29,8 +29,8 @@ use super::session_end::{Ends, Note};
 
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
-/// The first signal that arrived, or 0.
-static FIRST: AtomicI32 = AtomicI32::new(0);
+/// The signals that arrived, each as its [`bit`].
+static SEEN: AtomicI32 = AtomicI32::new(0);
 /// The end of the pipe that [`received`] writes to. It stays open as long as the process runs.
 static PIPE: AtomicI32 = AtomicI32::new(-1);
 
@@ -84,14 +84,14 @@ fn handle(signal: libc::c_int) -> std::io::Result<()> {
 
 /// The handler. It runs on any thread, in the middle of anything.
 extern "C" fn received(signal: libc::c_int) {
-    match FIRST.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => {
+    match SEEN.fetch_or(bit(signal), Ordering::SeqCst) {
+        0 => {
             let byte = 0_u8;
             // SAFETY: one byte of this stack, to a pipe that nothing closes. Only the first signal writes,
             // so the pipe has room and the call does not wait.
             unsafe { libc::write(PIPE.load(Ordering::SeqCst), std::ptr::from_ref(&byte).cast(), 1) };
         }
-        Err(first) if ends_at_once(first, signal) => {
+        before if ends_at_once(before, signal) => {
             // SAFETY: both calls are allowed in a handler. The raised signal waits until the handler
             // returns and then ends the process.
             unsafe {
@@ -99,13 +99,18 @@ extern "C" fn received(signal: libc::c_int) {
                 libc::raise(signal);
             }
         }
-        Err(_) => {}
+        _ => {}
     }
 }
 
-/// Does `signal`, which arrives after `first`, end the app without its copies?
-fn ends_at_once(first: libc::c_int, signal: libc::c_int) -> bool {
-    signal == libc::SIGINT || (signal == libc::SIGTERM && first == libc::SIGTERM)
+/// The bit of `signal` in [`SEEN`]. Each of [`SIGNALS`] has a number below 31.
+const fn bit(signal: libc::c_int) -> i32 {
+    1 << signal
+}
+
+/// Does `signal`, which arrives after the signals `before` ([`SEEN`]), end the app without its copies?
+fn ends_at_once(before: i32, signal: libc::c_int) -> bool {
+    signal == libc::SIGINT || (signal == libc::SIGTERM && before & bit(libc::SIGTERM) != 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -193,19 +198,22 @@ mod tests {
     #[test]
     fn only_a_signal_that_a_person_repeats_ends_the_app_at_once() {
         let (term, hup, int) = (libc::SIGTERM, libc::SIGHUP, libc::SIGINT);
-        // (the first signal, the next one, whether the app ends at once)
-        let rows = [
-            (term, hup, false),
-            (hup, hup, false),
-            (int, hup, false),
-            (hup, term, false),
-            (int, term, false),
-            (term, term, true),
-            (int, int, true),
-            (term, int, true),
+        // (the signals before, the next one, whether the app ends at once)
+        let rows: [(&[libc::c_int], _, _); _] = [
+            (&[term], hup, false),
+            (&[hup], hup, false),
+            (&[int], hup, false),
+            (&[term, hup], hup, false),
+            (&[hup], term, false),
+            (&[int], term, false),
+            (&[term], term, true),
+            (&[hup, term], term, true),
+            (&[int], int, true),
+            (&[term], int, true),
         ];
-        for (first, next, ends) in rows {
-            assert_eq!(ends_at_once(first, next), ends, "{first} {next}");
+        for (before, next, ends) in rows {
+            let seen = before.iter().fold(0, |seen, signal| seen | bit(*signal));
+            assert_eq!(ends_at_once(seen, next), ends, "{before:?} {next}");
         }
     }
 

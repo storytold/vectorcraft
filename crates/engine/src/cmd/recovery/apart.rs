@@ -27,6 +27,8 @@ pub(super) struct Apart {
     /// The locations of the stores that work handed out is not done with. A store gets one thread at a time, so one
     /// that does not answer holds no more than that.
     busy: Vec<(String, Weak<()>)>,
+    /// Alive while the thread of the last [`close_within`] runs.
+    closes: Weak<()>,
 }
 
 impl Apart {
@@ -235,8 +237,12 @@ pub(super) fn release(s: &mut Session) {
     close_within(s, true, &mut left);
 }
 
-/// [`run_within`], or [`release`] with `gives_up`.
+/// [`run_within`], or [`release`] with `gives_up`. An app that closes can ask for this more than once. It waits only once
+/// for a store that does not answer, unless it has an area again.
 fn close_within(s: &mut Session, gives_up: bool, left: &mut Duration) {
+    if s.recovery.own.is_none() && s.recovery.apart.closes.strong_count() > 0 {
+        return;
+    }
     let work = take(s, true);
     let store = s.recovery.own.as_ref().map(|own| own.store.clone());
     let (here, elsewhere): (Vec<_>, Vec<_>) = work.into_iter().partition(|work| store.as_ref().is_some_and(|store| work.is_for(store.as_ref())));
@@ -248,12 +254,15 @@ fn close_within(s: &mut Session, gives_up: bool, left: &mut Duration) {
     if own.is_none() && here.is_empty() && elsewhere.is_empty() {
         return;
     }
+    let closes = Arc::new(());
+    s.recovery.apart.closes = Arc::downgrade(&closes);
     let close = move || {
         let mut done: Vec<CopyWorkDone> = here.into_iter().map(CopyWork::run).collect();
         if let Some((own, kept)) = own {
             give_up(own, &kept);
         }
         done.extend(elsewhere.into_iter().map(CopyWork::run));
+        drop(closes);
         Some(done)
     };
     match kept::within(left, close) {
@@ -471,7 +480,8 @@ pub(super) mod tests {
         }
     }
 
-    /// An app that closes goes on when the store does not answer in the time that it gave.
+    /// An app that closes goes on when the store does not answer in the time that it gave. Once it has given up its area,
+    /// it does not ask such a store again.
     #[test]
     fn an_app_that_closes_does_not_wait_for_a_store_that_does_not_answer() {
         for ends_session in [false, true] {
@@ -488,6 +498,11 @@ pub(super) mod tests {
                 forget_all(&mut s);
             }
             began.recv().unwrap();
+            if !ends_session {
+                // Only the first removal of this store waits, so a second one would remove the copy.
+                s.recovery.work_apart(LONG);
+                forget_all(&mut s);
+            }
             assert_eq!(copies(&store).len(), 1, "the end of the session: {ends_session}");
             drop(go);
         }
