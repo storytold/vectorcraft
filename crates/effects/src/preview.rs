@@ -550,7 +550,8 @@ pub struct ArtAndPainted {
     /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
     pub art: Option<Rect>,
     /// The box with its brush art, crop marks and room for raster effects and unclipped halftone
-    /// dots ([`BlurReach::Room`]). It decides which tiles of a pattern the canvas draws.
+    /// dots ([`BlurReach::Room`]). It decides which tiles of a pattern the canvas draws. `None` for a
+    /// group or layer that shows no member and paints nothing else.
     pub painted: Option<Rect>,
 }
 
@@ -564,7 +565,8 @@ pub fn art_and_painted_bounds(symbols: &SymbolBoxes, brushes: &BrushBoxes, n: &N
     let own = drawn.with_shown_brushes(n, a, shown_box_in(&drawn, shown, a, m));
     // All of the paint is measured, with the crop marks around the art.
     let paint = drawn.apart(|| drawn.paint(n, a, &mut || own, &|c| drawn_box_in(&drawn, c, a, m), true));
-    let painted = union_opt(own, paint.and_then(|p| p.bounds));
+    // A group that shows no member is measured by the box it is edited by, and paints nothing there.
+    let painted = union_opt(own.filter(|_| shown.shows_art()), paint.and_then(|p| p.bounds));
     ArtAndPainted { art: shown.visual_bounds_with(symbols), painted }
 }
 
@@ -4803,6 +4805,49 @@ mod tests {
         for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
             let found = art_and_painted_bounds(&symbols, &brushes, &n).painted.unwrap();
             assert!(farthest_side(found, marks).max(farthest_side(marks, found)) < 1e-6, "{found:?} for {marks:?}");
+        }
+    }
+
+    /// A group that holds only hidden members or guides and has a Transform effect keeps the box it is edited by,
+    /// and has no painted box. Hidden members add nothing to the painted box beside a shown one.
+    #[test]
+    fn a_group_that_shows_no_member_has_no_painted_box() {
+        let doc = Document::new(400.0, 300.0);
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let square = |id: u64, x: f64| {
+            let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), black)
+        };
+        let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+        let hidden = || {
+            let mut n = square(1, 0.0);
+            n.visible = false;
+            n
+        };
+        let guide = || {
+            let mut n = square(2, 0.0);
+            let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("expected a path") };
+            *guide = true;
+            n
+        };
+        let beside = Some(Rect::new(110.0, 0.0, 120.0, 10.0));
+        for (what, members, painted) in [
+            ("a hidden member", vec![hidden()], None),
+            ("a guide", vec![guide()], None),
+            ("a group with a hidden member", vec![group(10, vec![hidden()])], None),
+            ("a hidden and a shown member", vec![hidden(), square(3, 20.0)], beside),
+            ("a group with a hidden member and a shown one", vec![group(10, vec![hidden()]), square(3, 20.0)], beside),
+        ] {
+            let mut n = group(900, members);
+            let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 90}), visible: true };
+            n.appearance.effects.push(moved);
+            let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
+            assert!(boxes.art.is_some(), "{what}");
+            assert_eq!(boxes.painted.is_some(), painted.is_some(), "{what}: {:?}", boxes.painted);
+            if let (Some(found), Some(expected)) = (boxes.painted, painted) {
+                let off = farthest_side(found, expected).max(farthest_side(expected, found));
+                assert!(off < 1e-6, "{what}: {found:?} for {expected:?}");
+            }
         }
     }
 
