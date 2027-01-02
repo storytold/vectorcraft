@@ -226,23 +226,32 @@ impl Document {
             return vec![vec![]; indices.len()];
         }
         // What can take an object: an artboard with its bleed, and a margin for rounding.
-        let near = |rect: Rect| {
+        let area = |rect: Rect| {
             let rect = if self.setup.has_bleed() { rect.union(self.setup.bleed_rect(rect)) } else { rect };
             rect.inflate(2e-6, 2e-6)
         };
-        let boards = Boxes::new(self.artboards.iter().map(|a| near(a.rect)).zip(0..).collect());
+        let areas: Vec<(Rect, usize)> = self.artboards.iter().map(|a| area(a.rect)).zip(0..).collect();
+        let asked = Boxes::new(areas.iter().zip(&arts).filter(|(_, art)| art.is_some()).map(|(a, _)| *a).collect());
+        // Only an object on an artboard of `indices` is looked for on the other ones, which can own it.
+        let boards = OnceCell::new();
         let symbols = self.symbol_boxes();
         let mut place = |c: &Node| {
             #[cfg(test)]
             OBJECTS_PLACED.set(OBJECTS_PLACED.get() + 1);
             let Some(b) = c.geometric_bounds_with(&symbols) else { return };
-            let mut near: Vec<usize> = boards.meeting(b).map(|(_, i)| *i).collect();
-            // Of equal overlaps, the first artboard's counts.
-            near.sort_unstable();
-            let owner = OnceCell::new();
-            for &i in &near {
-                if let Some(Some(art)) = arts.get_mut(i)
-                    && self.takes(i, b, || *owner.get_or_init(|| self.owner_among(near.iter().copied(), b)))
+            let found = OnceCell::new();
+            let owner = || {
+                *found.get_or_init(|| {
+                    let boards = boards.get_or_init(|| Boxes::new(areas.clone()));
+                    let mut near: Vec<usize> = boards.meeting(b).map(|(_, i)| *i).collect();
+                    // Of equal overlaps, the first artboard's counts.
+                    near.sort_unstable();
+                    self.owner_among(near.iter().copied(), b)
+                })
+            };
+            for (_, i) in asked.meeting(b) {
+                if let Some(Some(art)) = arts.get_mut(*i)
+                    && self.takes(*i, b, owner)
                 {
                     art.push(c.id);
                 }
@@ -364,6 +373,23 @@ mod tests {
                 assert_eq!(measured > 0, lock.is_some() && !all);
             }
         }
+    }
+
+    /// In a column of artboards, the art of one is found without a comparison of each object with every artboard. Only
+    /// the object that lies partly on it is compared with the others, one of which owns it.
+    #[test]
+    fn the_art_of_one_artboard_in_a_column_is_not_looked_for_on_the_others() {
+        let mut d = Document::new(100.0, 100.0);
+        let first = d.artboards[0].clone();
+        let top = |i: u32| f64::from(i) * 120.0;
+        d.artboards = (0..50).map(|i| Artboard { id: i + 1, rect: Rect::new(0.0, top(i), 100.0, top(i) + 100.0), ..first.clone() }).collect();
+        let ids: Vec<NodeId> = (0..50).map(|i| add(&mut d, Rect::new(10.0, top(i) + 10.0, 30.0, top(i) + 30.0))).collect();
+        // Most of it lies on the artboard at index 8.
+        add(&mut d, Rect::new(40.0, top(7) + 90.0, 50.0, top(8) + 60.0));
+        crate::boxes::BOXES_READ.set(0);
+        assert_eq!(d.art_with_artboard(7, false), [ids[7]]);
+        let read = crate::boxes::BOXES_READ.get();
+        assert!(read > 0 && read <= ids.len() + 1 + d.artboards.len(), "{read} boxes read");
     }
 
     /// Whether art lies on each of several artboards is what each one answers alone, and every object is measured at

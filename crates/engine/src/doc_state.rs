@@ -1,6 +1,6 @@
 use craft_geom::Rect;
 
-use super::history::{History, HistoryEntry, Holds, TransformAgain};
+use super::history::{History, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
@@ -1496,13 +1496,13 @@ impl DocState {
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
-    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. A new
-    /// step with the edit's label and no effect keeps the objects it acted on ([`HistoryEntry::subject`])
+    /// keeps that effect ([`effect`](crate::history::HistoryEntry::effect)); a step an undo group names keeps none. A new
+    /// step with the edit's label and no effect keeps the objects it acted on ([`subject`](crate::history::HistoryEntry::subject))
     /// while each later edit of its undo group acts on the same objects. `suppress_subject` skips
     /// subject inference and clears any subject already kept by the group. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
     /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
-    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]). When it enters
+    /// what Transform Again repeats before the edit ([`transform_again`](crate::history::HistoryEntry::transform_again)). When it enters
     /// symbol editing, its original serial identifies the return to the saved redo steps.
     pub(crate) fn push_undo(
         &mut self,
@@ -1564,7 +1564,7 @@ impl DocState {
         self.trim_history();
     }
 
-    /// Marks the newest undo step ([`HistoryEntry::edited_after_entry`]) when it is the one that entered symbol editing
+    /// Marks the newest undo step ([`edited_after_entry`](crate::history::HistoryEntry::edited_after_entry)) when it is the one that entered symbol editing
     /// and the document has changed since `was` in a way that stays when the mode is left. Called for each edit that
     /// joins the newest step, with the document from before that edit, and for the step of a batch, a plug-in run or a
     /// script run, with the state right after entering.

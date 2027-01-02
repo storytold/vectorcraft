@@ -124,6 +124,42 @@ fn expand_counts_the_memory_of_its_undo_step_once() {
     assert_eq!(s.doc().unwrap().doc.layers, before.layers);
 }
 
+/// Patterns, gradients and a stroke with a gradient expand together in one undo step, whose memory is counted once.
+#[test]
+fn expand_of_mixed_paints_is_one_step_counted_once() {
+    use vectorcraft_color::{GradientKind, Paint};
+
+    let (mut s, ids) = gradient_and_solid(GradientKind::Radial);
+    let tile = small_square(&mut s, 0.0);
+    s.edit("Paint", |d, _| {
+        let tile = d.remove(tile).unwrap();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![tile]));
+        let look = &mut d.node_mut(ids[1]).unwrap().appearance;
+        look.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        look.stroke_mut().unwrap().paint = gradient_paint(GradientKind::Linear);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "select.set", json!({"ids": ids.map(|i| i.0)}));
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let costs = step_costs(|| {
+        run(&mut s, "object.expand", json!({"steps": 8}));
+    });
+    assert_eq!(costs, 1);
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), steps + 1);
+    assert_eq!(st.history.undo.last().unwrap().bytes, before.retained_bytes_each(&st.doc).0);
+    let mut leaves = vec![];
+    for root in &st.doc.layers {
+        crate::cmd::pathops::leaves(root, &mut leaves);
+    }
+    assert!(leaves.len() > 4, "each fill becomes several objects");
+    let plain = |p: &Paint| !matches!(p, Paint::Gradient(_) | Paint::Pattern { .. });
+    assert!(leaves.iter().all(|l| l.appearance.items.iter().all(|i| plain(i.paint()))));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+}
+
 /// An Expand that fails after it outlined the strokes leaves the art, the undo and the redo steps as they were, also
 /// with no room for another undo step, and the next edit counts the memory of its step.
 #[test]

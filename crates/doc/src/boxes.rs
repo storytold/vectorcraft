@@ -2,6 +2,12 @@
 
 use craft_geom::Rect;
 
+#[cfg(test)]
+thread_local! {
+    /// How many boxes were compared with another box to find the ones that it meets ([`Boxes::meeting`]).
+    pub(crate) static BOXES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Boxes, each with a value, sorted by their left sides so that the ones that meet a box are found without reading them
 /// all.
 #[derive(Clone, Debug)]
@@ -29,6 +35,8 @@ impl<T> Boxes<T> {
     pub fn meeting(&self, r: Rect) -> impl Iterator<Item = &(Rect, T)> {
         let end = self.items.partition_point(|(b, _)| b.x0 <= r.x1);
         let near = self.items.iter().zip(&self.reach).take(end).rev().take_while(move |(_, reach)| **reach >= r.x0);
+        #[cfg(test)]
+        let near = near.inspect(|_| BOXES_READ.set(BOXES_READ.get() + 1));
         near.map(|(item, _)| item).filter(move |(b, _)| b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0)
     }
 }
