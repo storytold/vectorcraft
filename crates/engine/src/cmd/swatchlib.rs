@@ -1719,6 +1719,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let picked = picked(&lib, &names_param(p, C)?, C)?;
     let fills_with_color = apply == Some("paint.setFill") && picked.first().is_some_and(|(_, w)| w.paint.color().is_some());
     super::paint::check_selection_mesh_points(s, p, fills_with_color, C)?;
+    if let Some(set) = apply {
+        super::typepath::check_recorded_frames(s, p, set == "paint.setFill", C)?;
+    }
     // Swatches the document already has (same name and paint; for a pattern swatch, a swatch of the
     // same pattern) are reused, not added again. The patterns are in a built-in pattern library's
     // document, or in the document a loaded library was read from.
