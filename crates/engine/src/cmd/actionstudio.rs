@@ -649,8 +649,8 @@ impl StrokeSelectionSnapshot {
             if self.picks(command, params, pick) {
                 return false;
             }
-            // Such a step selects the objects that it names, and they stay selected after it.
-            if crate::SELECTS_GIVEN_IDS.contains(&command)
+            // A command that selects the objects given to it leaves them selected for the steps after it.
+            if crate::command_sets::SELECTS_GIVEN_IDS.contains(&command)
                 && let Some(ids) = named_ids(params)
             {
                 pick.replace(StrokeSelection::of(ids));
