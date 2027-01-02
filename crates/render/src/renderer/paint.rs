@@ -95,19 +95,27 @@ impl Renderer {
         self.fill_counted(ctx, &path, made);
     }
 
-    /// Count `path` and clip to it. Where frame `f` shows thin shapes ([`Self::shows_thin`]), the edges of the
-    /// clip are smooth when it has one, or when all that it clips is a `thin_line` along its edge: hard edges
-    /// would cut that to a whole pixel or to nothing.
-    fn push_counted_clip(&mut self, ctx: &mut RenderContext, f: &Frame, path: &BezPath, outline: Outline, thin_line: bool, made: bool) {
+    /// Count `path` and open a layer clipped to it, which [`Self::pop_clipped_layer`] closes. Where frame `f` shows
+    /// thin shapes ([`Self::shows_thin`]), the edges of the clip are smooth when it has one, or when all that it
+    /// clips is a `thin_line` along its edge: hard edges would cut that to a whole pixel or to nothing.
+    fn push_counted_clip(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        path: &BezPath,
+        outline: Outline,
+        thin_line: bool,
+        made: bool,
+    ) -> crate::group::TakenClips {
         let view = *ctx.transform();
         let smooth = match (self.shows_thin(f), thin_line) {
             (false, _) => None,
             (true, true) => Some(crate::thin::finely(view, path)),
             (true, false) => crate::thin::smooth_clip(view, path, outline),
         };
-        ctx.set_fill_rule(fill_rule(outline.rule()));
         self.count_painted(ctx, view, path, made);
-        crate::thin::with_smooth_edges(ctx, smooth.is_some(), |ctx| ctx.push_clip_layer(smooth.as_ref().unwrap_or(path)));
+        let clip = Some((smooth.as_ref().unwrap_or(path), outline.rule()));
+        crate::thin::with_smooth_edges(ctx, smooth.is_some(), |ctx| self.push_clipped_layer(ctx, clip, BlendMode::default(), 1.0))
     }
 
     /// The least width that frame `f` draws stroke `st` with under the transform `xf`. In a supersampled
@@ -416,9 +424,7 @@ impl Renderer {
         made: bool,
     ) {
         if f.probes_paint(&st.paint, st.blend) {
-            let reach = stroke_probe_reach(st, f.px, xf);
-            let area = xf.transform_rect_bbox(bp.bounding_box().inflate(reach, reach));
-            return self.paint_probe(ctx, f, (st.opacity, st.blend), area, &mut |r, ctx, f| {
+            return self.paint_probe(ctx, f, (st.opacity, st.blend), stroke_area(f, xf, bp, st), &mut |r, ctx, f| {
                 let plain = (1.0, vectorcraft_color::BlendMode::Normal);
                 r.draw_composited_stroke(ctx, f, xf, bp, rule, st, plain, chars, bounds, geometry, made);
             });
@@ -463,22 +469,25 @@ impl Renderer {
         let opacity = opacity * folded;
         let frame = f.paint_frame(&st.paint, blend);
         let f = &*frame;
-        let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
-        if layered {
-            ctx.set_transform(Affine::IDENTITY);
-            ctx.push_layer(None, Some(blend_mode(blend)), Some(opacity), None, None);
-        }
-        ctx.set_transform(f.view * xf);
         let closed = effects::stroke::is_closed(bp);
+        let outside = st.align == StrokeAlign::Outside && closed;
+        let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
+        let layer = layered.then(|| {
+            // A clip path that cuts the line and what erases its inside one by one leaves some of the line along its edge.
+            let pixels = if outside { self.pixels_to_clip(ctx, f, || stroke_area(f, xf, bp, st)) } else { None };
+            ctx.set_transform(Affine::IDENTITY);
+            self.push_clipped_layer(ctx, pixels.as_ref().map(|pixels| (pixels, FillRule::NonZero)), blend_mode(blend), opacity)
+        });
+        ctx.set_transform(f.view * xf);
         // Keep hairlines visible when zoomed far out (at least ~1 device pixel). A width profile
         // multiplies the weight, so it is the profile's widest point that is kept visible: raising
         // the weight further would swell the whole stroke while the view zooms out (#995).
         let width = effects::stroke::aligned_width(st, closed).max(self.least_width(st, f, xf));
         let inside = st.align == StrokeAlign::Inside && closed;
-        if inside {
+        let taken = inside.then(|| {
             let clip = self.banded(bp);
-            self.push_counted_clip(ctx, f, &clip, Outline::Fill(rule), self.thin_side(f, xf, st, width), made);
-        }
+            self.push_counted_clip(ctx, f, &clip, Outline::Fill(rule), self.thin_side(f, xf, st, width), made)
+        });
         // One paint box for the line and the heads, so a gradient runs on into the heads.
         let paint_bounds = bounds.inflate(st.width / 2.0, st.width / 2.0);
         // A width profile's outline is fitted through samples, and fitted again differently when
@@ -516,10 +525,10 @@ impl Renderer {
                 }
             }
         }
-        if inside {
-            ctx.pop_layer();
+        if let Some(taken) = taken {
+            self.pop_clipped_layer(ctx, taken);
         }
-        if st.align == StrokeAlign::Outside && closed {
+        if outside {
             // Punch out the interior.
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::DestOut));
             ctx.set_paint(peniko::Color::BLACK);
@@ -533,8 +542,8 @@ impl Renderer {
             }
             ctx.set_blend_mode(BlendMode::default());
         }
-        if layered {
-            ctx.pop_layer();
+        if let Some(layer) = layer {
+            self.pop_clipped_layer(ctx, layer);
         }
         if !pieces.heads.is_empty() {
             self.alpha = folded;
@@ -818,7 +827,7 @@ impl Renderer {
         if clip.elements().is_empty() || !cb.is_finite() {
             return;
         }
-        self.push_counted_clip(ctx, f, clip, outline, false, made);
+        let taken = self.push_counted_clip(ctx, f, clip, outline, false, made);
         ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::Copy));
         for (shape, paint, b) in slices.iter() {
             let b = *b + by;
@@ -836,7 +845,7 @@ impl Renderer {
             }
         }
         ctx.set_blend_mode(BlendMode::default());
-        ctx.pop_layer();
+        self.pop_clipped_layer(ctx, taken);
     }
 
     /// The line part of a stroke (see [`effects::stroke::line_outline`]), cached across frames: a
@@ -1302,6 +1311,12 @@ fn widest_profile_side(profile: &vectorcraft_doc::WidthProfile) -> f64 {
 /// How far stroke `st` can paint from its path at the width it draws with ([`min_display_width`]).
 pub(crate) fn stroke_probe_reach(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
     StrokeLayer { width: st.width.max(min_display_width(st, px, xf)), ..st.clone() }.reach()
+}
+
+/// The area (document space) that stroke `st` can paint on the path `bp`, which `xf` places.
+fn stroke_area(f: &Frame, xf: Affine, bp: &BezPath, st: &StrokeLayer) -> Rect {
+    let reach = stroke_probe_reach(st, f.px, xf);
+    xf.transform_rect_bbox(bp.bounding_box().inflate(reach, reach))
 }
 
 /// The outline of the line `line` of stroke `st` at `width` and tolerance `tol`, for a stroke that

@@ -147,15 +147,16 @@ pub(crate) fn fill(
     }
 }
 
-/// Run `draw` on a frame with hard edges, with smooth edges when `smooth`.
-pub(crate) fn with_smooth_edges(ctx: &mut RenderContext, smooth: bool, draw: impl FnOnce(&mut RenderContext)) {
+/// Run `draw` on a frame with hard edges, with smooth edges when `smooth`, and give what it returns.
+pub(crate) fn with_smooth_edges<T>(ctx: &mut RenderContext, smooth: bool, draw: impl FnOnce(&mut RenderContext) -> T) -> T {
     if smooth {
         ctx.set_aliasing_threshold(None);
     }
-    draw(ctx);
+    let drawn = draw(ctx);
     if smooth {
         ctx.set_aliasing_threshold(AntiAlias::None.threshold());
     }
+    drawn
 }
 
 /// `path` to clip to with smooth edges, filled by the rule it has: when it has a shape thinner than a pixel
