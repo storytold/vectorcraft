@@ -1411,9 +1411,9 @@ fn by_former_id(app: &VectorcraftApp) -> impl Fn(&str) -> Option<String> {
 }
 
 /// Gives the dialog's values `fields` the library that their limit is now, after the library was
-/// renamed (its new id) or deleted (no limit). `changed` answers that for the id of a changed library. The mark of the reduction ([`REDUCED`]) follows a rename,
-/// so the rows stay. After a deletion it follows only with `keep_rows`, and [`sync`] otherwise reduces
-/// the art again without the limit. The picked swatches of the rows follow a renamed library too, and
+/// renamed (its new id) or deleted (no limit). `changed` answers that for the id of a changed library.
+/// The mark of the reduction ([`REDUCED`]) follows a rename, so the rows stay. After a deletion it
+/// follows only with `keep_rows`, and [`sync`] otherwise reduces the art again without the limit. The picked swatches of the rows follow a renamed library too, and
 /// keep the id of a deleted one.
 fn follow_library(changed: &impl Fn(&str) -> Option<String>, fields: &mut Snapshot, keep_rows: bool) {
     let now = |limit: &Value| changed(limit.as_str()?);
