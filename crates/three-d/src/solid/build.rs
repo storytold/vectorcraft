@@ -374,6 +374,7 @@ impl<'a> Builder<'a> {
             membrane: None,
             plane,
             cell: None,
+            cuts: vec![],
             #[cfg(test)]
             view,
         });

@@ -256,14 +256,18 @@ fn a_fills_walls_are_drawn_before_the_stroke_faces_over_them() {
 /// The faces of the solids effect `id` with `params` builds for `n`, in the order they are drawn,
 /// as [`surfaces_for`] orders them, each with the index of the part ([`solid_parts`]) it was built
 /// from and whether it is a stroke's.
-fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> {
+pub(super) fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> {
     let (path, rule) = profile(n).unwrap();
     let shapes = [Profile::new(path, rule, solid_paints(n))];
     let p = crate::merged_params(id, params);
     let (parts, bounds) = beveled_parts(id, &p, &shapes, union_bounds(&shapes).unwrap());
     let mut solids = vec![];
-    for (part, ((item, _, _, _, _, member, _), f)) in parts.iter().zip(built_solids(id, &p, &parts, bounds, MAX_OBJECT_FACES)).enumerate() {
-        let Some(f) = f.unwrap() else { continue };
+    // Inflate's front and puffed back are built in triangles for the graphics on them.
+    let membrane = id == INFLATE && !mapped_graphics(&p).is_empty();
+    let side = side_carrier(id, &p, &parts, bounds);
+    let built = built_solids_cast(id, &p, &parts, bounds, MAX_OBJECT_FACES, false, membrane, side);
+    for (part, ((item, _, _, _, _, member, _), f)) in parts.iter().zip(built).enumerate() {
+        let Some((f, _)) = f.unwrap() else { continue };
         let closed = holds_edge(id, &shapes[*member].path);
         solids.push((Paints::of(item, closed), *member, f, part, matches!(item, AppearanceItem::Stroke(_))));
     }
@@ -285,7 +289,7 @@ fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> 
 }
 
 /// Is `p` inside the polygon of `f` (nonzero winding)?
-fn facet_contains(f: &Facet, p: Point) -> bool {
+pub(super) fn facet_contains(f: &Facet, p: Point) -> bool {
     let mut winding = 0i32;
     for c in &f.contours {
         for (a, b) in c.iter().zip(c.iter().cycle().skip(1)).take(c.len()) {
@@ -783,14 +787,10 @@ fn a_colored_inflate_in_gradients_lies_over_underlays_of_each_surfaces_runs() {
     assert!(faces >= cut && surfaces.contains(&RED) && surfaces.contains(&BLUE), "{faces} faces, {surfaces:?}");
 }
 
-/// A face of a stroke that leaves gaps passing through the plane of its fill's wall where they
-/// overlap is cut along the line where their depths meet, into the piece in front of the wall and
-/// the piece behind it; a face on one side of the wall, another shape's stroke, a covering stroke
-/// and a cut past the room left are left whole.
-#[test]
-fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
-    let facet = |x: f64, normal: [f64; 3], offset: f64| Facet {
-        contours: vec![vec![Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)]],
+/// A side face over `r` on the page, in the plane with `normal` and `offset`, without perspective.
+pub(super) fn side_face(r: Rect, normal: [f64; 3], offset: f64) -> Facet {
+    Facet {
+        contours: vec![rect_corners(r).to_vec()],
         depth: 0.0,
         brightness: 1.0,
         illumination: [1.0; 3],
@@ -805,7 +805,17 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
         membrane: None,
         plane: Some(DepthPlane { normal, offset, center: Point::ZERO, eye: None }),
         cell: None,
-    };
+        cuts: vec![],
+    }
+}
+
+/// A face of a stroke that leaves gaps passing through the plane of its fill's wall where they
+/// overlap is cut along the line where their depths meet, into the piece in front of the wall and
+/// the piece behind it; a face on one side of the wall, another shape's stroke, a covering stroke
+/// and a cut past the room left are left whole.
+#[test]
+fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
+    let facet = |x: f64, normal: [f64; 3], offset: f64| side_face(Rect::new(x, 0.0, x + 10.0, 10.0), normal, offset);
     let wall = facet(0.0, [0.0, 0.0, 1.0], 0.0);
     // z = x - 8: behind the wall left of x = 8, in front of it right of it.
     let r = std::f64::consts::FRAC_1_SQRT_2;
@@ -855,6 +865,120 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
     let (mut a, mut b) = (vec![wall.clone()], vec![through.clone()]);
     cut_stroke_faces(&mut [(Paints::Other, 0, &mut a), (Paints::Other, 1, &mut b)], 10);
     assert_eq!((a.len(), b.len()), (1, 1), "two shapes");
+}
+
+/// The pieces of a face that was cut keep the lines of the cuts: each up to the curved outline of the
+/// face, with the part that the wall covers and the edge at each end of it, which is one of the face
+/// where the wall goes on past it. A piece keeps both lines where they are both near it.
+#[test]
+fn the_pieces_of_a_cut_face_keep_the_lines_of_the_cuts() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let flat = [0.0, 0.0, 1.0];
+    let wall = side_face(Rect::new(0.0, 0.0, 10.0, 10.0), flat, 0.0);
+    // z = x - 8, which meets the wall at x = 8.
+    let through = |y0: f64, y1: f64| side_face(Rect::new(5.0, y0, 15.0, y1), [-r, 0.0, r], -8.0 * r);
+    let pieces = |walls: &[Facet], face: Facet| {
+        let mut pieces = vec![face];
+        cut_through(walls, &mut pieces, &mut 10, &mut 0);
+        pieces
+    };
+    // The x of each line, and from the top down where it starts, the wall covers it and it ends.
+    let lines = |piece: &Facet| -> Vec<[i64; 5]> {
+        let whole = |v: f64| {
+            assert!((v - v.round()).abs() < 1e-9, "{v}");
+            v.round() as i64
+        };
+        let line = |cut: &FacetCut| {
+            let level = |k: usize| {
+                // The line across the end goes through the end.
+                let ([a, b], at) = (cut.ends[k], cut.wall[k]);
+                assert!((b - a).cross(at - a).abs() < 1e-9 && (b.x - a.x).abs() > 0.5, "{cut:?}");
+                whole(at.y)
+            };
+            let (top, bottom) = if cut.line[0].y < cut.line[1].y { (0, 1) } else { (1, 0) };
+            [whole(cut.line[0].x), whole(cut.line[top].y), level(top), level(bottom), whole(cut.line[bottom].y)]
+        };
+        piece.cuts.iter().map(line).collect()
+    };
+    for (y0, y1, want) in [(-4.0, 13.0, [8, -4, 0, 10, 13]), (-4.0, 10.0, [8, -4, 0, 10, 10]), (2.0, 8.0, [8, 2, 2, 8, 8])] {
+        let pieces = pieces(std::slice::from_ref(&wall), through(y0, y1));
+        assert_eq!(pieces.iter().map(lines).collect::<Vec<_>>(), [[want], [want]], "a face from {y0} to {y1}");
+    }
+    assert_eq!(pieces(&[], through(-4.0, 13.0))[0].cuts, [], "a whole face");
+    // The top edge bows up to y = -3.
+    let mut bowed = through(0.0, 10.0);
+    bowed.outline = Some(PathData::from_bezpath(&BezPath::from_svg("M5 0C8 -4 12 -4 15 0L15 10L5 10Z").unwrap()));
+    for (y, want) in [(0.0, [8, -3, 0, 10, 10]), (-9.0, [8, -3, -3, 10, 10])] {
+        let wall = side_face(Rect::new(0.0, y, 10.0, 10.0), flat, 0.0);
+        assert_eq!(pieces(&[wall], bowed.clone()).iter().map(lines).collect::<Vec<_>>(), [[want], [want]], "a wall from {y}");
+    }
+    // A second wall at z = 4 cuts the nearer piece again at x = 12.
+    let second = side_face(Rect::new(9.0, 0.0, 19.0, 10.0), flat, 4.0);
+    let (first, again) = ([8, -4, 0, 10, 10], [12, -4, 0, 10, 10]);
+    assert_eq!(pieces(&[wall, second], through(-4.0, 10.0)).iter().map(lines).collect::<Vec<_>>(), [vec![again], vec![first], vec![first, again]]);
+}
+
+/// Of 40 cuts 5 apart, each piece keeps the two beside it. Of 40 that are all near, it keeps one more
+/// than the art on it goes around.
+#[test]
+fn pieces_keep_only_a_bounded_number_of_nearby_cuts() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    for (spacing, limit) in [(5.0, 2), (0.02, MAX_FACE_CUTS + 1)] {
+        let walls: Vec<_> = (1..=40)
+            .map(|k| {
+                let x = spacing * f64::from(k);
+                side_face(Rect::new(x - 0.01, 0.0, x + 0.01, 10.0), [0.0, 0.0, 1.0], x)
+            })
+            .collect();
+        let mut pieces = vec![side_face(Rect::new(0.0, -2.0, 210.0, 12.0), [-r, 0.0, r], 0.0)];
+        cut_through(&walls, &mut pieces, &mut 40, &mut 0);
+        assert_eq!(pieces.len(), 41);
+        assert_eq!(pieces.iter().map(|piece| piece.cuts.len()).max(), Some(limit));
+    }
+}
+
+/// A piece of a piece with too many cuts near it counts as one with too many, too. Here 17 cuts fill the
+/// list, and the three after them do not fit. The last cut leaves the 17 farther than [`CUT_REACH`] behind
+/// and not the three.
+#[test]
+fn a_piece_of_a_piece_with_too_many_cuts_has_too_many() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let at = (1..=17).map(|k| 0.02 * f64::from(k)).chain([1.0, 1.1, 1.2, 2.5]);
+    let walls: Vec<_> = at.map(|x| side_face(Rect::new(x - 0.01, 0.0, x + 0.01, 10.0), [0.0, 0.0, 1.0], x)).collect();
+    let mut pieces = vec![side_face(Rect::new(0.0, -2.0, 10.0, 12.0), [-r, 0.0, r], 0.0)];
+    cut_through(&walls, &mut pieces, &mut 40, &mut 0);
+    assert_eq!(pieces.len(), 22);
+    assert_eq!(pieces[0].cuts.len(), MAX_FACE_CUTS + 1);
+}
+
+/// A wall with a curved outline covers a cut from where the line goes into that outline to where it comes
+/// out, with the tangents there across it, or to the end of the face inside it. Of a line beside the
+/// outline it covers a point. Which faces are cut depends on the polygon of the wall.
+#[test]
+fn the_cut_of_a_wall_with_a_curved_outline_uses_its_crossings() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let mut wall = side_face(Rect::new(3.0, 0.0, 13.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    // At x = 8 the outline goes from y = -0.4 to y = 9.6.
+    wall.outline = Some(PathData::from_bezpath(&BezPath::from_svg("M3 0Q8 -0.8 13 0V10Q8 9.2 3 10Z").unwrap()));
+    let pieces = |top: f64, bottom: f64| {
+        let mut pieces = vec![side_face(Rect::new(5.0, top, 15.0, bottom), [-r, 0.0, r], -8.0 * r)];
+        cut_through(std::slice::from_ref(&wall), &mut pieces, &mut 1, &mut 0);
+        pieces
+    };
+    for (top, bottom, covered) in [(-2.0, 12.0, [-0.4, 9.6]), (2.0, 12.0, [2.0, 9.6]), (9.7, 12.0, [10.85, 10.85])] {
+        let pieces = pieces(top, bottom);
+        assert_eq!(pieces.len(), 2, "a face from {top} to {bottom}");
+        for piece in pieces {
+            let [cut] = piece.cuts.as_slice() else { panic!("{} cuts", piece.cuts.len()) };
+            let down = if cut.line[0].y < cut.line[1].y { [0, 1] } else { [1, 0] };
+            for (end, y) in down.into_iter().zip(covered) {
+                let [a, b] = cut.ends[end];
+                assert!(cut.wall[end].distance(Point::new(8.0, y)) < 1e-9, "{cut:?}");
+                assert!((a.y - y).abs() < 1e-9 && (b.y - y).abs() < 1e-9 && a.distance(b) > 0.5, "{cut:?}");
+            }
+        }
+    }
+    assert_eq!(pieces(-0.6, -0.1).len(), 1, "a face beside the polygon");
 }
 
 /// A small polygon far from the origin keeps its area and centroid.

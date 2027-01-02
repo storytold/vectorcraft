@@ -2880,6 +2880,75 @@ fn solid_art_on_a_rounded_bevel_covers_its_curved_seams() {
     assert!(bad.is_empty(), "{} pixels on the bevel are not the red art: {:?}", bad.len(), &bad[..bad.len().min(8)]);
 }
 
+/// How far the next wall of [`around_a_corner`] is turned from the viewer.
+const TURN: f64 = 6.0;
+
+/// 3 × 1 pt around a corner of a blue box at 20 pixels to the point: the right corner with `side` 1 and
+/// the left one with -1. The walls beside it are 100 wide, and the next wall is seen at a tenth of its
+/// width. A plate of the given width, height and paint lies on both, its middle `at` past the corner.
+/// Returns how far past the corner each pixel's middle is, with its color.
+fn around_a_corner((width, height, paint): (f64, f64, Paint), side: f64, at: f64) -> Vec<(f64, [u8; 4])> {
+    let filled = |r: Rect, paint: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    let mut n = filled(Rect::new(50.0, 50.0, 150.0, 150.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    n.appearance.effects.push(fx(
+        "threeD.extrude",
+        json!({
+            "rotationX": -90, "rotationY": -side * TURN, "rotationZ": 0, "depth": 100, "shade": false,
+            "graphics": [{"symbol": "Plate", "face": "side", "x": side * (50.0 + at)}]
+        }),
+    ));
+    let mut d = Document::new(200.0, 200.0);
+    let plate = filled(Rect::new(0.0, 0.0, width, height), paint);
+    d.symbols.push(Symbol { dynamic: false, name: "Plate".into(), art: Arc::new(plate) });
+    let d = doc_with(d, n);
+    // The corner is 50 along the wall from the middle of the box, turned with it.
+    let (sin, cos) = TURN.to_radians().sin_cos();
+    let (left, top) = (100.0 + side * 50.0 * (cos - sin) - 1.5, 99.5);
+    let options = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let img = Renderer::new().render(&d, 60, 20, Affine::scale(20.0) * Affine::translate((-left, -top)), &options);
+    let past = |x: u32| side * ((f64::from(x) + 0.5) / 20.0 - 1.5);
+    (0..20).flat_map(|y| (0..60).map(move |x| (x, y))).map(|(x, y)| (past(x), img.pixel(x, y))).collect()
+}
+
+/// Is a channel of `color` more than 8 levels from `want`?
+fn off_color(color: [u8; 4], want: [u8; 3]) -> bool {
+    color.iter().zip(want).any(|(have, want)| have.abs_diff(want) > 8)
+}
+
+/// Solid art on the side of a box that goes on past a corner ends at its place on the next wall, and
+/// covers the corner: no line of the surface shows there.
+#[test]
+fn solid_art_past_a_corner_ends_at_its_place_and_covers_the_corner() {
+    for (side, end) in [-1.0, 1.0].into_iter().flat_map(|side| [0.5, 0.85, 2.0, 12.0].map(|end| (side, end))) {
+        let pixels = around_a_corner((90.0, 90.0, Paint::solid(Color::rgb(1.0, 0.0, 0.0))), side, end - 45.0);
+        let seen = end * TURN.to_radians().sin();
+        // A pixel on the end shows some of both. The art is red and the box blue.
+        let off = |past: f64, color| (past - seen).abs() > 0.05 && off_color(color, if past < seen { [255, 0, 0] } else { [0, 0, 255] });
+        let bad: Vec<_> = pixels.into_iter().filter(|&(past, color)| off(past, color)).collect();
+        assert!(bad.is_empty(), "side {side}, art to {end} past the corner: {} pixels off, first {:?}", bad.len(), bad.first());
+    }
+}
+
+/// A gradient that turns from red to green past a corner of a box does so at its place on the next wall.
+#[test]
+fn a_gradient_past_a_corner_changes_color_at_its_place() {
+    let (red, green) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+    let stops = [(0.0, red), (0.5, red), (0.5, green), (1.0, green)].map(|(at, color)| GradientStop::new(at, color));
+    for (side, change) in [-1.0, 1.0].into_iter().flat_map(|side| [0.5, 2.0, 5.0].map(|change| (side, change))) {
+        // The plate covers both walls at the corner, and no edge of it is near them.
+        let (width, height) = (400.0, 240.0);
+        let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()));
+        gradient.pin(Rect::new(0.0, 0.0, width, height));
+        let pixels = around_a_corner((width, height, Paint::Gradient(Box::new(gradient))), side, change);
+        let seen = change * TURN.to_radians().sin();
+        // The gradient runs from left to right, so the left side of the page is red.
+        let want = |past: f64| if side * (past - seen) < 0.0 { [255, 0, 0] } else { [0, 255, 0] };
+        let off = |past: f64, color| (past - seen).abs() > 0.07 && off_color(color, want(past));
+        let bad: Vec<_> = pixels.into_iter().filter(|&(past, color)| off(past, color)).collect();
+        assert!(bad.is_empty(), "side {side}, a change {change} past the corner: {} pixels off, first {:?}", bad.len(), bad.first());
+    }
+}
+
 /// Each copy of the Transform effect of a symbol instance in perspective draws the drop shadow
 /// listed before the effect under itself, scaled with it. The projection draws the instance at 38 to
 /// 57 across with its shadow 10 pt to its right, and its copy scaled 150 % about the center of the
