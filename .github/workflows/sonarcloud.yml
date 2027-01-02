@@ -49,6 +49,9 @@ jobs:
     # archive stays within hosted-runner memory (craft-common-actions#333).
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # Same craft-fonts commit as ci.yml and release.yml. Without it the instrumented tests run with
+      # no bundled fonts, and the tests that lay out text fail instead of skipping.
+      fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # The instrumented build has taken 66-133 min and twice hit the 150-min default
       # (runs 52070004221, 52242495459), which left the nightly's commit without an analysis.
       timeout-minutes: 240
