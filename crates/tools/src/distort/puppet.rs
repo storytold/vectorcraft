@@ -564,11 +564,15 @@ impl Tool for PuppetWarpTool {
         }
     }
     /// Delete/Backspace remove the selected pins; with none selected they are the shortcut's
-    /// (Clear deletes the selected objects).
+    /// (Clear deletes the selected objects). When another list has replaced the one with the selected
+    /// pins, the key only deselects them: it deletes neither a pin nor the objects.
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         matches!(key, ToolKey::Delete | ToolKey::Backspace)
             && self.drag.is_none()
-            && self.pins(cx).is_some_and(|c| self.selection_matches(&c) && self.selected.iter().any(|i| *i < c.set.pins.len()))
+            && self.pins(cx).is_some_and(|c| {
+                let replaced = self.ids == c.key.ids && c.short().is_none() && !self.selection_matches(&c);
+                replaced && !self.selected.is_empty() || self.selection_matches(&c) && self.selected.iter().any(|i| *i < c.set.pins.len())
+            })
     }
     /// Escape during a pin drag or a turn cancels it: the art and its pins go back to the start of
     /// the drag, and the pins selected before the press are selected again.
@@ -1024,7 +1028,7 @@ mod tests {
     }
 
     /// Undo of a deleted pin moves the others to other numbers: the pin selected since is not selected any more,
-    /// and Delete does not take the one that has its number.
+    /// and Delete takes neither the one that has its number nor the artwork.
     #[test]
     fn undo_of_a_deleted_pin_does_not_select_another_one() {
         let mut r = Rig::new();
@@ -1038,9 +1042,12 @@ mod tests {
         r.click(180.0, 180.0, Mods::default());
         assert!(r.claims(ToolKey::Delete));
         r.doc = before;
-        assert!(!r.claims(ToolKey::Delete));
+        assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })));
+        // The tool takes the key, so that Clear does not delete the artwork.
+        assert!(r.claims(ToolKey::Delete));
         assert!(r.key(ToolKey::Delete).is_empty());
         assert_eq!(r.pins(), pins);
+        assert!(!r.claims(ToolKey::Delete), "nothing is selected: Delete is Clear's");
     }
 
     /// A list that replaces one with a pin left out keeps the selection only when its first pins are those that
@@ -1063,7 +1070,9 @@ mod tests {
         r.doc = short;
         r.doc.symbols[0].art = wide;
         warp_from_rest(&mut r.doc, &[id], pins.to_vec(), 3.0).unwrap();
-        assert!(!r.claims(ToolKey::Delete), "another pin has its number");
+        assert!(r.key(ToolKey::Delete).is_empty(), "another pin has its number");
+        assert_eq!(r.pins(), pins);
+        assert!(r.tool.selected.is_empty());
     }
 
     /// Changing the bounds of an instance's art restarts its pins. Editing another symbol keeps them.

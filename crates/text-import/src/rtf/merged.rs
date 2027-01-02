@@ -128,8 +128,8 @@ struct Scan {
     texts: Vec<Text>,
     /// The tables around the text being read, the outermost one first.
     tables: Vec<Table>,
-    /// A row that defines a deleted cell keeps the text of its cells ([`Table::keeps_deleted`]).
-    kept_deleted: bool,
+    /// The ends of the rows that keep the text of a deleted cell ([`Table::keeps_deleted`]), as places in `texts`.
+    kept_deleted: Vec<usize>,
 }
 
 impl Scan {
@@ -179,8 +179,8 @@ impl Scan {
         self.texts.push(Text::Placed);
     }
 
-    /// A row of the table at `depth` ends.
-    fn end_row(&mut self, depth: usize) {
+    /// A row of the table at `depth` ends; `text`: there is text after its last cell.
+    fn end_row(&mut self, depth: usize, text: bool) {
         self.tables.truncate(depth);
         self.settle_definitions(depth);
         if depth > 1 {
@@ -192,10 +192,12 @@ impl Scan {
         let next = self.texts.len() + 1;
         let covered = self.table(depth).map(|table| {
             (table.start, table.begun, table.unclear) = (next, false, false);
-            (table.keeps_deleted(), table.merge())
+            (table.keeps_deleted(text), table.merge())
         });
         let (kept_deleted, (covered, row)) = covered.unwrap_or_default();
-        self.kept_deleted |= kept_deleted;
+        if kept_deleted {
+            self.kept_deleted.push(self.texts.len());
+        }
         for ((start, end), text) in covered {
             if let Some(cell) = self.texts.get_mut(start..=end) {
                 cell.fill(Text::LeftOut);
@@ -226,9 +228,9 @@ impl Table {
     }
 
     /// Does the row that ends define a deleted cell whose text stays, since which of its cells that is isn't
-    /// known?
-    fn keeps_deleted(&self) -> bool {
-        !self.ended.is_empty() && self.unmatched() && self.cells.iter().any(|cell| cell.deleted)
+    /// known? `text`: there is text after its last cell.
+    fn keeps_deleted(&self, text: bool) -> bool {
+        (text || !self.ended.is_empty()) && self.unmatched() && self.cells.iter().any(|cell| cell.deleted)
     }
 
     /// Ends the row: the texts of the ones of its cells that are covered or deleted, with what the last text
@@ -294,6 +296,8 @@ impl Cells {
     /// For the second reading, with what the first one found.
     fn second_reading(self) -> Self {
         let Scan { texts, kept_deleted, .. } = self.scan.unwrap_or_default();
+        // A row in a covered or deleted cell of the row around it is left out with that cell.
+        let kept_deleted = kept_deleted.into_iter().any(|end| texts.get(end) == Some(&Text::Placed));
         Self { texts, kept_deleted, ..Self::default() }
     }
 
@@ -493,6 +497,7 @@ impl Reader {
     pub(super) fn end_table_row(&mut self, w: &str) {
         self.finish_bytes();
         let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
+        let text = self.flow.cell_text;
         if self.no_row() {
             if !self.flow.line.begun {
                 self.flow.drawn.clear();
@@ -524,7 +529,7 @@ impl Reader {
         let unclear = depth > 1 && self.group.dest == Dest::Body;
         match &mut self.cells.scan {
             Some(scan) => {
-                scan.end_row(depth);
+                scan.end_row(depth, text);
                 if unclear && let Some(table) = scan.tables.first_mut() {
                     table.cells.clear();
                     table.defined = 0;
@@ -1083,11 +1088,18 @@ mod tests {
             (row(&[gone, ("", 200), ("", 300)], &two), "x\tb", Some(kept)),
             (row(&[("", 100), ("", 200)], &["x", "b", "c"]), "x\tb\tc", None),
             (nested(2, &[gone], &two) + r"\pard z", "x\tb\nz", Some(kept)),
+            // Text before the row's end, without any cell.
+            (defs(&[gone]) + r"\pard\intbl x\row\pard z", "x\nz", Some(kept)),
+            // In a deleted cell of the row around it, whose text is left out.
+            (row(&[gone, ("", 200)], &[&(nested(2, &[gone], &two) + r"\pard\intbl y"), "b"]), "b", Some(accepted)),
         ] {
             let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
             assert_eq!(text(&body), placed, "{body}");
             assert_eq!(warnings, Vec::from_iter(warning), "{body}");
         }
+        // A row without cells and text places nothing.
+        let empty = format!(r"{{\rtf1\ansi {}\row\pard z}}", defs(&[gone]));
+        assert!(import(empty.as_bytes(), "file.place").unwrap().1.is_empty());
         let body = header(row(&[gone, ("", 200)], &["x", "b", "c"]));
         let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
         assert_eq!(warnings.iter().filter(|w| *w == kept).count(), 1, "in a header: {warnings:?}");
