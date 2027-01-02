@@ -1977,6 +1977,14 @@ pub(crate) fn effect_cull_bounds_with_budget(symbols: &SymbolBoxes, n: &Node, pl
     output_bounds(symbols, n, &OutputWork::new(placements))
 }
 
+/// [`effect_cull_bounds_with_budget`] when the grids of placed files have used up the limit for their copies.
+#[cfg(test)]
+pub(crate) fn effect_cull_bounds_without_copies(symbols: &SymbolBoxes, n: &Node, placements: usize) -> Option<Rect> {
+    let work = OutputWork::new(placements);
+    work.copies.set(0);
+    output_bounds(symbols, n, &work)
+}
+
 fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<Rect> {
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
@@ -2797,7 +2805,11 @@ fn measured_cull_bounds_in(
             // The effects in the file's art reach as far as the placement scales them. Past the limit for the
             // copies of its grids, the extent of the file's art stands for them.
             let Some(source) = effects::placed_art_as_drawn(symbols.document(), n, p, &work.copies) else {
-                return placed_fallback_bounds(symbols, n, p, after_reshape, brush, work);
+                // The placements in that art count by what they paint, as past the limit for placements.
+                let left = work.remaining.replace(0);
+                let bounds = placed_fallback_bounds(symbols, n, p, after_reshape, brush, work);
+                work.remaining.set(left);
+                return bounds;
             };
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
