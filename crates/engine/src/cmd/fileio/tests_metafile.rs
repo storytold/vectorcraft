@@ -18,12 +18,12 @@ fn a_refused_export_turns_no_raster_effects_into_images() {
     s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id]})).unwrap();
     let doc = s.doc().unwrap().doc.as_ref().clone();
     let run = |doc: &vectorcraft_doc::Document, p: Value, kind: Kind| {
-        let mut calls = 0;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let r = super::metafile::encode_flattening(doc, &p, Some(true), kind, |d| {
-            calls += 1;
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::cmd::rasterfx::flatten_raster_effects_noting(d, None)
         });
-        (r.map(|e| e.files).map_err(|e| e.to_string()), calls)
+        (r.map(|e| e.files).map_err(|e| e.to_string()), calls.load(std::sync::atomic::Ordering::Relaxed))
     };
     for kind in [Kind::Emf, Kind::Wmf] {
         let (files, calls) = run(&doc, json!({}), kind);

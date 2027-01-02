@@ -39,14 +39,24 @@ pub(super) fn check_regions(cmd: &str, regions: &[Rect], kind: Kind) -> Result<(
 
 /// [`encode`] with `flatten` turning raster effects into images, with the images that failed to
 /// decode in them and those that lose a blend mode. The chosen artboards are checked first, so an
-/// export that is refused does not call `flatten`.
+/// export that is refused does not call `flatten`. The whole export runs on a deep thread where `doc`
+/// needs one, and is refused (before it writes anything) where none can be started.
 pub(super) fn encode_flattening(
     doc: &Document,
     p: &Value,
     use_artboards: Option<bool>,
     kind: Kind,
-    flatten: impl FnOnce(&Document) -> (Option<Document>, LostImages),
+    flatten: impl Fn(&Document) -> (Option<Document>, LostImages) + Sync,
 ) -> Result<Encoded> {
+    super::super::rasterfx::on_deep_stack_refusing(doc, || encode_flattening_here(doc, p, use_artboards, kind, &flatten))
+        .map_err(EngineError::Other)?
+}
+
+/// [`encode_flattening`] on the thread that runs it.
+fn encode_flattening_here<F>(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind, flatten: &F) -> Result<Encoded>
+where
+    F: Fn(&Document) -> (Option<Document>, LostImages) + Sync,
+{
     let f = super::format(kind.id()).ok_or_else(|| bad(C, "no metafile format"))?;
     let pick: ArtboardPick = super::encode::options(f, p)?;
     let n = doc.artboards.len();
@@ -72,7 +82,7 @@ pub(super) fn encode_flattening(
     let mut lost = LostImages::default();
     let mut blends_lost = false;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let write = || {
+    let mut write = || {
         // Raster effects are prepared for the whole document; the warnings cover the art over the
         // chosen artboards.
         let prepare = || super::export::counting_cuts_over(doc, &rects, hidden, || flatten(doc), flattener(kind));

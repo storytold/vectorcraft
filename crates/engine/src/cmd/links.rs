@@ -22,10 +22,11 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_docpath::PathKind;
@@ -710,8 +711,8 @@ pub struct LinkBase<'a> {
 /// Verified copies of the enclosing placement, produced only as the search needs them.
 #[derive(Clone, Copy)]
 pub(crate) struct AlternatePaths<'a> {
-    pub(crate) get: &'a dyn Fn(usize) -> Option<String>,
-    pub(crate) limited: &'a Cell<bool>,
+    pub(crate) get: &'a (dyn Fn(usize) -> Option<String> + Sync),
+    pub(crate) limited: &'a AtomicBool,
 }
 
 impl<'a> LinkBase<'a> {
@@ -1833,7 +1834,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
         warnings = notes.warnings();
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
-        let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
+        let limited = base.alternate.is_some_and(|alternate| alternate.limited.load(Ordering::Relaxed));
         let keys = keys.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
         if limited {
             out.to_mut().mark_image_preview_read_limit(&keys);
@@ -2662,7 +2663,7 @@ const MAX_PREVIEW_PAIRS: usize = 64;
 #[cfg(test)]
 thread_local! {
     /// How many times this thread made the two previews of an image ([`previews_through_both`]).
-    static PAIRS_MADE: Cell<usize> = const { Cell::new(0) };
+    static PAIRS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Linked CMYK image `blob` of `d` with the preview it has through the document's profile, and with

@@ -684,13 +684,12 @@ fn a_library_file_overwritten_in_place_is_compared_again() {
     assert_eq!(std::fs::read(&file).unwrap(), theirs);
 }
 
-/// Where no lock file can be opened, a library is saved without a turn. A file that another window writes meanwhile
-/// stays there too.
+/// Where no lock file can be taken, a library is not saved: without the turn, a file that another window writes
+/// meanwhile could be overwritten. The save is refused with what to do, and the file stays as that window wrote it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_library_saves_without_a_lock_file() {
+fn a_library_is_not_saved_without_a_lock_file() {
     let dir = vectorcraft_testkit::TempDir::new("library-no-lock-file");
-    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
     let mut s = session();
     s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
     run(&mut s, "library.create", json!({"name": "Brand"}));
@@ -698,6 +697,8 @@ fn a_library_saves_without_a_lock_file() {
     let file = dir.join("Brand.vclibrary");
     let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(library["groups"][0]["name"], "First");
+    let _ = std::fs::remove_file(dir.join("libraries.lock"));
+    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
 
     library["name"] = json!("Client");
     let theirs = serde_json::to_vec(&library).unwrap();
@@ -705,8 +706,165 @@ fn a_library_saves_without_a_lock_file() {
     during_the_next_save(move || std::fs::write(written.0, written.1).unwrap());
     let group = json!({"library": "Brand", "name": "Second"});
     let e = s.execute("library.createGroup", &group).unwrap_err().to_string();
-    assert!(e.contains("while it was saved"), "{e}");
+    assert!(e.contains("can't be locked") && e.contains("try again"), "{e}");
     assert_eq!(std::fs::read(&file).unwrap(), theirs);
+}
+
+/// Where no lock file can be taken, a library is not deleted either, and its file stays as it is.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_is_not_deleted_without_a_lock_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-no-lock-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let before = std::fs::read(&file).unwrap();
+    let _ = std::fs::remove_file(dir.join("libraries.lock"));
+    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("can't be locked"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// Where the folder of a library is gone, the library is not deleted: this window can't take its turn, and another
+/// window could make its file meanwhile, which a delete would then remove unseen. Nothing is made or removed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_is_not_deleted_while_its_folder_is_missing() {
+    let dir = vectorcraft_testkit::TempDir::new("library-no-folder-delete");
+    let folder = dir.join("libraries");
+    std::fs::create_dir(&folder).unwrap();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    std::fs::remove_dir_all(&folder).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("folder is missing") && e.contains("nothing was changed"), "{e}");
+    assert!(!folder.exists());
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// A library file that is there but can't be read is not deleted: it may hold a library that is still valid. A
+/// file that is read and is not a library is deleted when asked, as it always was.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_that_cannot_be_read_is_not_deleted() {
+    let dir = vectorcraft_testkit::TempDir::new("library-unreadable-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("can't be read") && e.contains("its file stays"), "{e}");
+    assert!(file.is_dir());
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// A file that is read and is not a library is deleted when asked.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_that_is_not_a_library_is_deleted_when_asked() {
+    let dir = vectorcraft_testkit::TempDir::new("library-malformed-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    std::fs::write(&file, b"{").unwrap();
+    run(&mut s, "library.delete", json!({"library": "Brand"}));
+    assert!(!file.exists());
+}
+
+/// A library file whose first read fails for a moment is not deleted while it may hold a library, though the next read
+/// finds one: the deletion can't tell what the first read would have found. A file that is read and is not a library
+/// is deleted when asked, as it always was.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_whose_first_read_fails_is_kept_unless_its_file_is_not_a_library() {
+    use crate::cmd::library::FAILING_READS;
+
+    let dir = vectorcraft_testkit::TempDir::new("library-transient-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let library = std::fs::read(&file).unwrap();
+    FAILING_READS.with(|n| n.set(1));
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    FAILING_READS.with(|n| n.set(0));
+    assert!(e.contains("can't be read") && e.contains("its file stays"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), library);
+    assert!(s.libraries.get("Brand").is_some());
+    std::fs::write(&file, b"{").unwrap();
+    FAILING_READS.with(|n| n.set(1));
+    let deleted = s.execute("library.delete", &json!({"library": "Brand"}));
+    FAILING_READS.with(|n| n.set(0));
+    deleted.unwrap();
+    assert!(!file.exists());
+    assert!(s.libraries.get("Brand").is_none());
+}
+
+/// A library file that is read, but whose library can't be built here for want of memory, is not deleted: it may hold
+/// a library that is still valid. A byte more than this window wrote makes the file one it doesn't know.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_library_file_too_large_to_build_for_want_of_memory_is_not_deleted() {
+    use crate::cmd::library::MAX_FILE_IN_TEST;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    let dir = vectorcraft_testkit::TempDir::new("library-unbuildable-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&file, &bytes).unwrap();
+    let len = bytes.len() as u64;
+    let usual = MAX_FILE_IN_TEST.replace(1);
+    // Room to read the file, and not to build the library its values make.
+    let deleted = with_free(Some(SPARE_MEMORY + 2 * len), None, || s.execute("library.delete", &json!({"library": "Brand"})));
+    MAX_FILE_IN_TEST.set(usual);
+    let e = deleted.unwrap_err().to_string();
+    assert!(e.contains("its file stays"), "{e}");
+    assert!(file.exists());
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// One deletion whose memory allowance passes and then refuses, as free memory goes away between two checks of
+/// one classification, keeps a valid library: the refusal is never taken for bytes that hold no library, and the
+/// bytes stay exactly as they were. Bytes that hold no library are covered by
+/// `a_library_whose_first_read_fails_is_kept_unless_its_file_is_not_a_library`.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_memory_check_that_passes_then_refuses_in_one_delete_keeps_a_valid_library() {
+    use crate::cmd::library::{FAILING_READS, MAX_FILE_IN_TEST, PARSES_PASSES};
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    let dir = vectorcraft_testkit::TempDir::new("library-pass-then-refuse-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&file, &bytes).unwrap();
+    let len = bytes.len() as u64;
+    let usual = MAX_FILE_IN_TEST.replace(1);
+    // The first read fails for a moment, so the deletion checks the file again: that check's allowance passes
+    // once and would refuse a second time, which a classification that checks twice would take for no library.
+    FAILING_READS.with(|n| n.set(1));
+    PARSES_PASSES.with(|n| n.set(Some(1)));
+    let deleted = with_free(Some(SPARE_MEMORY + 100 * len), None, || s.execute("library.delete", &json!({"library": "Brand"})));
+    PARSES_PASSES.with(|n| n.set(None));
+    FAILING_READS.with(|n| n.set(0));
+    MAX_FILE_IN_TEST.set(usual);
+    assert!(deleted.unwrap_err().to_string().contains("its file stays"));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert!(s.libraries.get("Brand").is_some());
 }
 
 /// A new library does not replace the file that another window makes under its name meanwhile.

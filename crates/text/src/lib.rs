@@ -82,7 +82,7 @@ pub use fontdb::{
     SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text,
     is_font_file, is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
-    user_font_dirs, with_deep_stack,
+    try_with_deep_stack, user_font_dirs, with_deep_stack,
 };
 pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
