@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::cms::{self, PROCESS_PLATES};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::cmyk::extra_samples_tiff_inks;
+use vectorcraft_doc::cmyk::has_cmyk_alpha;
 use vectorcraft_doc::inks::visit_node_colors;
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints};
 use vectorcraft_doc::swatches::node_paints;
@@ -182,12 +182,8 @@ fn share_flattening(separator: &Separator<'_>, brushes: &MaskBrushes, placed: &[
         return false;
     }
     let separates_rgb = colors.cms.rgb_is_srgb() && !colors.cms.cmyk_is_device();
-    let alike = |blob: &ImageBlob| {
-        !blob.is_separated()
-            && !blob.is_psd_separated()
-            && matches!(extra_samples_tiff_inks(&blob.bytes), Ok(None))
-            && (blob.is_cmyk() || separates_rgb)
-    };
+    let alike =
+        |blob: &ImageBlob| !blob.is_separated() && !blob.is_psd_separated() && !has_cmyk_alpha(&blob.bytes) && (blob.is_cmyk() || separates_rgb);
     if !doc.images.values().all(alike) {
         return false;
     }

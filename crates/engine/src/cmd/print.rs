@@ -40,6 +40,9 @@ const SETUP: &str = "print.setup";
 const PPD: &str = "print.ppd";
 /// The warning of a PostScript job whose transparent art was flattened.
 const TRANSPARENCY_FLATTENED: &str = "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset";
+/// The warning of a PostScript separation whose process plates are flattened one by one and whose art
+/// blends with a mode that mixes the inks of a color.
+const INKS_BLENDED_ALONE: &str = "Hue, Saturation, Color and Luminosity blend each process ink alone in this job, so colors can differ from those of the document: the process plates could not be flattened as one page";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -731,6 +734,8 @@ struct ArtWarnings {
     missing_image: bool,
     /// The objects that print ([`super::fonts::PrintedArt::objects`]).
     objects: PrintedObjects,
+    /// [`super::fonts::PrintedArt::blends_inks_together`].
+    blends_inks_together: bool,
 }
 
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
@@ -761,7 +766,14 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     fallbacks.extend(incomplete.filter(|_| printed.fallbacks.uninspected).map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
     let typed = super::fonts::export_font_warnings_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
-    ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
+    ArtWarnings {
+        fallbacks,
+        typed,
+        images: printed.images,
+        missing_image: printed.missing_image,
+        objects: printed.objects,
+        blends_inks_together: printed.blends_inks_together,
+    }
 }
 
 pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> Vec<String> {
@@ -1326,6 +1338,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         notes: mut setting_notes,
         losses: mut prepared_losses,
         transparency_flattened,
+        process_plates_apart,
         live_text,
         live_strokes,
         flattened_contours,
@@ -1338,8 +1351,9 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     prepared_losses.extend(lost.unturned_from(&found.objects));
-    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, blends_inks_together, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
+    warnings.extend((process_plates_apart && blends_inks_together).then(|| INKS_BLENDED_ALONE.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));

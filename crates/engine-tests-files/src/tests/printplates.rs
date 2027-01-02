@@ -870,6 +870,50 @@ fn nonseparable_modes_blend_the_process_inks_together() {
     }
 }
 
+/// A job whose process plates are flattened one by one warns once when art that prints blends with a mode
+/// that mixes the inks. A job with one page for these inks does not, nor does one whose modes blend each
+/// ink alone anyway, whose art with such a mode is see-through or off the artboard, or whose opacity mask
+/// holds the mode.
+#[test]
+fn process_plates_flattened_one_by_one_warn_of_modes_that_mix_the_inks() {
+    for (what, blend, preset, overprint, warned) in [
+        ("one page", "color", "medium", false, 0),
+        ("an overprint", "color", "medium", true, 1),
+        ("a dropped overprint", "color", "Knockout", true, 0),
+        ("alpha", "hue", "Alpha", false, 1),
+        ("a mode of each ink", "multiply", "medium", true, 0),
+        ("see-through", "color", "medium", true, 0),
+        ("off the artboard", "color", "medium", true, 0),
+        ("an opacity mask", "color", "medium", true, 0),
+        ("a symbol", "color", "medium", true, 1),
+    ] {
+        let mut s = session();
+        run(&mut s, "flattener.presets.save", json!({"name": "Knockout", "options": {"preserveOverprints": false}}));
+        run(&mut s, "flattener.presets.save", json!({"name": "Alpha", "options": {"preserveAlpha": true}}));
+        let below = square(&mut s, 20.0, 100.0, json!({"color": {"c": 80, "m": 20, "y": 20, "k": 30}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [below], "fill": overprint}));
+        let start = if what == "off the artboard" { 300.0 } else { 60.0 };
+        let above = square(&mut s, start, 100.0, json!({"color": {"c": 0, "m": 100, "y": 100, "k": 60}}));
+        run(&mut s, "transparency.set", json!({"blend": blend}));
+        match what {
+            "see-through" => drop(run(&mut s, "transparency.set", json!({"opacity": 0}))),
+            "an opacity mask" => {
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let node = doc.node_mut(NodeId(above)).unwrap();
+                let art = node.clone();
+                node.blend = Default::default();
+                node.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            }
+            "a symbol" => drop(run(&mut s, "symbol.new", json!({"name": "Blended"}))),
+            _ => {}
+        }
+        let v =
+            run(&mut s, "file.print", json!({"format": "postscript", "flattenerPreset": preset, "settings": {"output": {"mode": "separations"}}}));
+        let warnings = v["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("Luminosity")).count(), warned, "{what}: {v}");
+    }
+}
+
 /// Art in a spot ink prints none of the process inks, so with Color it leaves the cyan, magenta and yellow
 /// below it gray. It covers the art below it on the plate of its ink.
 #[test]

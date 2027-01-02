@@ -105,6 +105,9 @@ pub(crate) struct PreparedNotes {
     /// PostScript only: transparent art was flattened into art on the printed sheets, or pattern fills
     /// were expanded for the images in their tiles.
     pub(crate) transparency_flattened: bool,
+    /// PostScript separations only: each plate of a process ink was flattened by itself ([`FlatPlates`]), so
+    /// art blends with each of these inks alone.
+    pub(crate) process_plates_apart: bool,
     /// Type and strokes that the outline options leave as they are on [`FlatPlates`], for one
     /// [`live_instance_warning`] about all of them.
     pub(crate) live_text: bool,
@@ -366,6 +369,7 @@ impl<'a> FlatPlates<'a> {
         };
         if matches!(self.process, ProcessPlates::Unmade) {
             self.process = self.process_page(&pages, output)?;
+            output.process_plates_apart |= matches!(self.process, ProcessPlates::Each);
         }
         self.left = self.left.saturating_sub(1);
         let ProcessPlates::Page(page) = &self.process else { return flatten_plate(plate, self.preset, self.level, &pages, output) };

@@ -26000,7 +26000,8 @@ PostScript separations (`output.mode: "separations"`) make the plates first and 
 see-through spot art stays on the plate of its ink. The plates of cyan, magenta, yellow and black are made from one CMYK
 page that is flattened once. Hue, Saturation, Color and Luminosity therefore blend these inks as they do in a CMYK
 document. The plate of each spot ink is flattened by itself. The plates of the process inks are flattened one by one too,
-and these four modes then blend each ink alone, in a job for which one of the following is true:
+and these four modes then blend each ink alone, in a job for which one of the following is true. `file.print` warns of it
+when art that prints uses one of these modes, in an object, a fill, a stroke, a shadow or a glow:
 
 - The document holds an overprint (also one that `output.overprintBlack` adds), a gradient with a method other than
   Classic, an image with plates of its own, a CMYK image with transparency, a brush with live effects in its art, or a

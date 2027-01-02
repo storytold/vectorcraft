@@ -573,16 +573,39 @@ fn appearance_on_spot_ink(ap: &mut Appearance, in_source_colors: &dyn Fn(&[Effec
 /// Change the blending modes of the shadows and glows of `effects` after the first `kept` to
 /// those spot inks blend with. One without a mode takes Multiply or Screen, which they do.
 fn effects_on_spot_ink(effects: &mut [Effect], kept: usize) {
-    // Effects read a mode's name by its letters alone.
-    let named = |s: &str| BlendMode::parse(&s.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
     for e in effects.iter_mut().skip(kept) {
-        if matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow")
+        if effect_mode(e).is_some_and(|m| m.on_spot_ink() != m)
             && let Some(mode) = e.params.get_mut("mode")
-            && mode.as_str().and_then(named).is_some_and(|m| m.on_spot_ink() != m)
         {
             *mode = "normal".into();
         }
     }
+}
+
+/// The blending mode that the parameters of a shadow or glow name. `None` for other effects and for one
+/// without a mode.
+fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    if !matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow") {
+        return None;
+    }
+    // Effects read a mode's name by its letters alone.
+    let name = e.params.get("mode")?.as_str()?;
+    BlendMode::parse(&name.chars().filter(char::is_ascii_alphanumeric).collect::<String>())
+}
+
+/// Whether node `n` itself (not its children, its opacity mask or the art of its symbol) blends with Hue,
+/// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
+/// fill or stroke, or in a visible shadow or glow.
+pub fn blends_inks_together(n: &Node) -> bool {
+    let mixes = |mode: BlendMode| !mode.is_separable();
+    let effects = |list: &[Effect]| list.iter().any(|e| e.visible && effect_mode(e).is_some_and(mixes));
+    let item = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && (mixes(i.blend()) || effects(i.effects()));
+    let appearance = |ap: &Appearance| effects(&ap.effects) || ap.items.iter().any(item);
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    mixes(n.blend) || appearance(&n.appearance) || type_path.is_some_and(appearance)
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -850,6 +873,48 @@ mod tests {
     /// The modes of `n`'s fill and stroke, in stack order.
     fn item_modes(n: &Node) -> Vec<BlendMode> {
         n.appearance.items.iter().map(AppearanceItem::blend).collect()
+    }
+
+    /// Every place that gives an object a mode counts while it shows. A mask, a member and a separable mode do not.
+    #[test]
+    fn an_object_blends_inks_together_with_a_nonseparable_mode_that_shows() {
+        type Change = fn(&mut Node);
+        let cases: [(&str, bool, Change); 9] = [
+            ("separable modes", false, |_| {}),
+            ("the object", true, |n| n.blend = BlendMode::Hue),
+            ("the stroke", true, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                s.blend = BlendMode::Saturation;
+            }),
+            ("a hidden stroke", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.visible) = (BlendMode::Saturation, false);
+            }),
+            ("the object's shadow", true, |n| n.appearance.effects.push(shadow("(Color)"))),
+            ("a hidden shadow", false, |n| n.appearance.effects.push(Effect { visible: false, ..shadow("color") })),
+            ("the shadow of a fill", true, |n| {
+                n.appearance.items[0].effects_mut().push(shadow("luminosity"));
+            }),
+            ("the mask", false, |n| {
+                let mut art = differing_square(2);
+                art.blend = BlendMode::Color;
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(art, true)));
+            }),
+            ("a type path", true, |n| {
+                let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
+                let mut paint = differing_square(2).appearance.into_inner();
+                paint.effects.push(shadow("hue"));
+                text.type_path_paint = Some(Box::new(paint));
+                *n = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+            }),
+        ];
+        for (what, together, change) in cases {
+            let mut n = differing_square(1);
+            change(&mut n);
+            assert_eq!(blends_inks_together(&n), together, "{what}");
+            let group = Node::group(NodeId(4), vec![Arc::new(n)]);
+            assert!(!blends_inks_together(&group), "{what}: the group of the object has no mode of its own");
+        }
     }
 
     #[test]

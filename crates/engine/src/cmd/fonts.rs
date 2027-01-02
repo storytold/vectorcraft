@@ -696,6 +696,9 @@ pub(super) struct PrintedArt {
     pub missing_in_effect: bool,
     /// The objects that print.
     pub objects: PrintedObjects,
+    /// Whether an object that prints blends with Hue, Saturation, Color or Luminosity
+    /// ([`vectorcraft_doc::inks::blends_inks_together`]), outside opacity masks.
+    pub blends_inks_together: bool,
     /// The pattern tiles drawn when the output replaces vector patterns with solid colors.
     pub raster_patterns: BTreeSet<String>,
 }
@@ -1123,9 +1126,9 @@ impl PaintArt<'_> {
 /// What the walk of a resource's art depends on besides the art: whether it paints, whether it
 /// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
 /// whether it only shapes a clipping region, which images draw their pixels, whether its strokes
-/// count without their brushes, whether its brushes alone count, and what becomes of the inline
-/// graphics in it.
-type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt);
+/// count without their brushes, whether its brushes alone count, what becomes of the inline
+/// graphics in it, and whether it is in an opacity mask.
+type WalkState = (bool, bool, bool, bool, bool, ImagePixels, bool, bool, InlineArt, bool);
 
 /// [`Printed::in_effect`] and [`Printed::skip_overprints`] around an object.
 #[derive(Clone, Copy, Default)]
@@ -1261,6 +1264,10 @@ struct Printed<'a> {
     painting: bool,
     knockout: bool,
     mask_only: bool,
+    /// Whether the walk is in the art of an opacity mask.
+    in_mask: bool,
+    /// [`PrintedArt::blends_inks_together`].
+    blends_inks_together: bool,
     /// Whether the walk is in a live object that only shapes a clipping region, which leaves out
     /// opacity masks and the art of paints and brushes.
     region_only: bool,
@@ -1614,6 +1621,8 @@ impl<'a> Printed<'a> {
             painting: true,
             knockout: d.page_knockout,
             mask_only: false,
+            in_mask: false,
+            blends_inks_together: false,
             region_only: false,
             region_cut: false,
             #[cfg(test)]
@@ -1645,6 +1654,7 @@ impl<'a> Printed<'a> {
             missing_in_effect: self.missing_in_effect,
             raster_patterns: if self.omit_pattern_tiles { self.patterns.into_iter().map(|(name, _)| name).collect() } else { BTreeSet::new() },
             objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, unshown },
+            blends_inks_together: self.blends_inks_together,
         }
     }
 
@@ -1671,6 +1681,7 @@ impl<'a> Printed<'a> {
             self.unbrushed,
             self.brushes_only.is_some(),
             self.inline_art,
+            self.in_mask,
         )
     }
 
@@ -1887,6 +1898,16 @@ impl<'a> Printed<'a> {
         self.node_contents(source, left.as_ref().or(areas), true);
     }
 
+    /// [`PrintedArt::blends_inks_together`] of an object `n` that prints. The modes in an opacity mask and in
+    /// the shape that a transparent object knocks out mix no inks.
+    fn note_inks_blended_together(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        if self.blends_inks_together || self.in_mask || self.mask_only || !vectorcraft_doc::inks::blends_inks_together(n) {
+            return;
+        }
+        let painted = self.painted_bounds(n).filter(|b| b.area() > 0.0);
+        self.blends_inks_together = painted.is_some_and(|b| areas.is_none_or(|a| a.meets(b)));
+    }
+
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, enclosing_effect: bool) {
         // Masks and paint resources walk in their own context.
         let shown_in = self.shown_in.take();
@@ -1927,6 +1948,7 @@ impl<'a> Printed<'a> {
         // A hidden clipping path only shapes what it clips.
         if self.images.is_some() && self.painting && self.pixels != ImagePixels::None && !brushes_only {
             self.objects.insert(n.id);
+            self.note_inks_blended_together(n, areas);
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !brushes_only && (!self.omit_masks || enclosing_effect));
@@ -2640,7 +2662,9 @@ impl<'a> Printed<'a> {
     ) {
         if let Some(m) = mask {
             let overprints = self.skip_overprints.take();
+            let in_mask = std::mem::replace(&mut self.in_mask, true);
             self.resource_art(m, true);
+            self.in_mask = in_mask;
             self.skip_overprints = overprints;
         }
         let in_effect = self.in_effect;
