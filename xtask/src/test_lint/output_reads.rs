@@ -24,6 +24,7 @@ use super::loops::shipped;
 use super::{
     File, Hit, Rule, angle_end, block_close, calls_at, contains, is_ident, matching, name_at, skip_ws, statement_end, statement_start, words,
 };
+use std::cmp::Reverse;
 
 /// Where the rule looks.
 const FOLDERS: [&str; 2] = ["crates/engine/src/cmd/", "crates/ui-egui/src/"];
@@ -339,39 +340,42 @@ impl Code<'_> {
         Some(Step::Encodes { goes_on, away: false })
     }
 
-    /// The locals alive at `at`, on the thread that runs it.
-    fn alive(&self, at: usize) -> impl Iterator<Item = &Guard> {
-        self.guards.iter().filter(move |guard| self.is_alive(guard, at, STEPS))
+    /// The locals alive at `at`, on the thread that runs it, each with its [`Self::closures_between`].
+    fn alive(&self, at: usize) -> impl Iterator<Item = (usize, &Guard)> {
+        self.guards.iter().filter_map(move |guard| Some((self.closures_between(guard, at, STEPS)?, guard)))
     }
 
-    /// Whether the local is alive whenever the code at `at` runs, on the same thread. One from outside a closure
-    /// counts in it when it is alive at each place that runs the closure. At most `steps` closures are followed.
-    fn is_alive(&self, guard: &Guard, at: usize, steps: usize) -> bool {
+    /// How many closures the code at `at` is in that do not hold the local. `None` when the local is not alive
+    /// whenever that code runs, on the same thread. One from outside a closure counts in it when it is alive at each
+    /// place that runs the closure. At most `steps` closures are followed.
+    fn closures_between(&self, guard: &Guard, at: usize, steps: usize) -> Option<usize> {
         let (m, all) = (self.m, &self.all);
         let holds = |(from, to): Span, at: usize| from <= at && at < to;
         if guard.function != function(all, at) || self.threads.iter().any(|&thread| holds(thread, at) && !holds(thread, guard.alive.0)) {
-            return false;
+            return None;
         }
         let closure = closure_around(m, all, at).filter(|&(span, _)| !holds(span, guard.alive.0));
-        let Some((span, own)) = closure else { return guard.alive.0 < at && at < guard.alive.1 };
-        let Some(steps) = steps.checked_sub(1) else { return false };
+        let Some((span, own)) = closure else { return (guard.alive.0 < at && at < guard.alive.1).then_some(0) };
+        let steps = steps.checked_sub(1)?;
         let places = match own {
             Some(own) => runs(self.file, all, own),
             None => value_runs(self.file, all, span, 0),
         };
         // The masked code has no test there.
-        places.into_iter().filter(|&place| !m[place].is_ascii_whitespace()).all(|place| self.is_alive(guard, place, steps))
+        let mut places = places.into_iter().filter(|&place| !m[place].is_ascii_whitespace());
+        places.try_fold(1, |most, place| Some(most.max(self.closures_between(guard, place, steps)? + 1)))
     }
 
     /// Whether the code at `at` uses the files that were read before. The guard that starts first decides: a later
-    /// one has no effect while it is alive.
+    /// one has no effect while it is alive. One from outside a closure starts before those in it, also when the code
+    /// has it after the closure.
     fn goes_on(&self, at: usize) -> bool {
-        self.alive(at).min_by_key(|guard| guard.alive.0).is_some_and(|guard| guard.goes_on)
+        self.alive(at).min_by_key(|(closures, guard)| (Reverse(*closures), guard.alive.0)).is_some_and(|(_, guard)| guard.goes_on)
     }
 
     /// Whether one local is alive at both places.
     fn shared(&self, one: usize, other: usize) -> bool {
-        self.alive(one).any(|guard| self.alive(other).any(|later| std::ptr::eq(guard, later)))
+        self.alive(one).any(|(_, guard)| self.alive(other).any(|(_, later)| std::ptr::eq(guard, later)))
     }
 }
 
@@ -517,6 +521,22 @@ mod tests {
         let inner = format!("{measure}{resume}    let write = || {encode};\n    let job = move || write();\n");
         assert_eq!(in_function(&format!("{inner}    run(job)")), 0);
         assert_eq!(in_function(&format!("{inner}    thread::spawn(job)")), 1);
+    }
+
+    #[test]
+    fn a_guard_around_the_run_of_a_closure_starts_before_those_in_it() {
+        let measure = "    let (doc, _) = crop(st, \"a\", \"tiff\")?;\n";
+        let begin = "    let _output = OutputReads::begin();\n";
+        let encode = "fileio::encode_all(&doc, \"tiff\", &p)";
+        let write = format!("    let write = || {{\n        let _resume = OutputReads::go_on(read);\n        {encode}\n    }};\n");
+        assert_eq!(in_function(&format!("{measure}{write}    write()")), 0);
+        assert_eq!(in_function(&format!("{measure}{begin}{write}    write()")), 1);
+        assert_eq!(in_function(&format!("{measure}{write}{begin}    write()")), 1);
+        // The guard is in the closure that runs the other one.
+        let job = format!("    let job = || {{\n    {begin}        write()\n    }};\n");
+        assert_eq!(in_function(&format!("{measure}{write}{job}    job()")), 1);
+        let resume = begin.replace("begin()", "go_on(read)");
+        assert_eq!(in_function(&format!("{measure}{write}{job}{resume}    job()")), 0);
     }
 
     #[test]

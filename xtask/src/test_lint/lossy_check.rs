@@ -14,7 +14,8 @@
 //! `to_str()` gives no text for such a path. A check whose argument a closure or a pattern takes from it
 //! (`path.to_str().is_some_and(|text| check_read(text).is_ok())`) is not made then, and is reported too.
 //! Code that gives an `Err` for such a path refuses it and is not reported: `to_str().ok_or(…)?`, or an `Err` in the
-//! `else` of the pattern, in the arm of the `None` or as the first argument of `map_or`.
+//! `else` of the pattern, in the arm of the `None` or as the first argument of `map_or`. Code whose `Err` a later
+//! method of the same expression takes away, as `unwrap_or(Ok(()))` does, is reported.
 //!
 //! A type or a module of the file that has the name of one in `std` counts as the file's own where the path of a
 //! call leads to it.
@@ -262,13 +263,40 @@ impl Code<'_> {
 /// Whether the method at `at` with its arguments in the parentheses from `open`, one of an `Option`, gives an `Err` for
 /// a `None`: as its first argument, or through the `ok_or` after it.
 fn method_refuses(m: &[u8], at: usize, open: usize) -> bool {
+    let Some(end) = matching(m, open).map(|close| close + 1) else { return false };
     if matches!(m[at..open].trim_ascii_end(), b"map_or" | b"map_or_else") {
         let first = arguments(m, at).first().copied();
-        return first.is_some_and(|first| refuses(m, (closure_body(m, first).unwrap_or(first.0), first.1)));
+        return first.is_some_and(|first| refuses(m, (closure_body(m, first).unwrap_or(first.0), first.1), end));
     }
-    let Some(next) = matching(m, open).map(|close| skip_ws(m, close + 1)).filter(|&next| m.get(next) == Some(&b'.')) else { return false };
+    let next = skip_ws(m, end);
+    if m.get(next) != Some(&b'.') {
+        return false;
+    }
     let (from, to) = name_at(m, next + 1);
-    matches!(&m[from..to], b"ok_or" | b"ok_or_else")
+    matches!(&m[from..to], b"ok_or" | b"ok_or_else") && call_end(m, to).is_some_and(|end| keeps_error(m, end))
+}
+
+/// The end of the call whose name ends at `at`, after its arguments.
+fn call_end(m: &[u8], at: usize) -> Option<usize> {
+    let open = skip_turbofish(m, skip_ws(m, at));
+    matching(m, open).filter(|_| m[open] == b'(').map(|close| close + 1)
+}
+
+/// Whether the `Err` of the expression that ends at `end` is still there after the methods that follow it: `.map(…)`
+/// keeps it, and `.unwrap_or(…)` does not.
+fn keeps_error(m: &[u8], end: usize) -> bool {
+    let next = skip_ws(m, end);
+    if m.get(next) != Some(&b'.') {
+        return true;
+    }
+    let (from, to) = name_at(m, next + 1);
+    match &m[from..to] {
+        b"expect" | b"unwrap" => true,
+        b"and" | b"and_then" | b"context" | b"inspect" | b"inspect_err" | b"map" | b"map_err" | b"with_context" => {
+            call_end(m, to).is_some_and(|end| keeps_error(m, end))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the code gives an `Err` when the pattern of the `let` at `at`, whose value ends at `end`, does not match: in
@@ -280,23 +308,25 @@ fn let_refuses(m: &[u8], at: usize, end: usize) -> bool {
         let Some((_, close)) = binders(m).condition_scope(at) else { return false };
         let next = skip_ws(m, close + 1);
         if !is_word(m, next, b"else") {
-            return refuses(m, (close + 1, block_close(m, close + 1)));
+            let end = block_close(m, close + 1);
+            return refuses(m, (close + 1, end), end + 1);
         }
         next
     };
     let block = skip_ws(m, other + "else".len());
-    m.get(block) == Some(&b'{') && matching(m, block).is_some_and(|close| refuses(m, (block, close + 1)))
+    m.get(block) == Some(&b'{') && matching(m, block).is_some_and(|close| refuses(m, (block, close + 1), close + 1))
 }
 
 /// Whether the `match` with its arms in the braces from `open` gives an `Err` for a `None`.
 fn match_refuses(m: &[u8], open: usize) -> bool {
+    let Some(end) = matching(m, open).map(|close| close + 1) else { return false };
     let binders = binders(m);
     let takes_none = |arm: &&Arm| {
         let other = m[arm.start..arm.guard].trim_ascii() == b"_";
         arm.owner.is_some_and(|(at, _)| at == open) && (other || !words(m, b"None", arm.start, arm.guard).is_empty())
     };
     for arm in binders.arms().iter().filter(takes_none) {
-        if !refuses(m, (arm.arrow + "=>".len(), arm.end)) {
+        if !refuses(m, (arm.arrow + "=>".len(), arm.end), end) {
             return false;
         }
         // An arm without a guard takes each `None` that is left.
@@ -307,8 +337,9 @@ fn match_refuses(m: &[u8], open: usize) -> bool {
     false
 }
 
-/// Whether the block or the expression in `span` always gives or returns an `Err`.
-fn refuses(m: &[u8], span: Span) -> bool {
+/// Whether the block or the expression in `span` always returns an `Err`, or gives one to the expression that ends at
+/// `whole` and that keeps it ([`keeps_error`]).
+fn refuses(m: &[u8], span: Span, whole: usize) -> bool {
     let (mut from, mut to) = bare(m, span);
     if m[from..to].starts_with(b"{") && matching(m, from) == Some(to - 1) {
         (from, to) = (from + 1, to - 1);
@@ -325,8 +356,11 @@ fn refuses(m: &[u8], span: Span) -> bool {
     let end = from + last.len();
     let Some(open) = enclosing_open(m, end.saturating_sub(1)).filter(|&open| last.ends_with(b")") && from <= open) else { return false };
     let start = skip_ws(m, statement_start(m, from, open));
+    if is_word(m, start, b"return") {
+        return is_error(m, (start + "return".len(), end));
+    }
     // `Err(…);` drops the error.
-    if is_word(m, start, b"return") { is_error(m, (start + "return".len(), end)) } else { !code.ends_with(b";") && is_error(m, (start, end)) }
+    !code.ends_with(b";") && is_error(m, (start, end)) && keeps_error(m, whole)
 }
 
 /// Whether the expression is a whole `Err(…)`, also after the type (`Result::Err(…)`).
@@ -512,6 +546,10 @@ mod tests {
             ("mod own {\n    pub struct File;\n}\nuse own::File;", open, 0),
             ("mod own {\n    pub struct File;\n}\nuse own::*;", open, 0),
             ("mod own {\n    pub struct File;\n}", "own::File::open(&dir.display().to_string());", 0),
+            // An alias opens what its type opens.
+            ("mod own {\n    pub type File = std::fs::File;\n}", "own::File::open(&dir.display().to_string());", 1),
+            ("use std::fs::File as Opened;\nmod own {\n    pub type File = super::Opened;\n}", "own::File::open(&dir.display().to_string());", 1),
+            ("mod own {\n    pub struct Kit;\n    pub type File = Kit;\n}", "own::File::open(&dir.display().to_string());", 0),
             ("use std::fs::File;", "struct File;\n    File::open(&dir.display().to_string());", 0),
             ("mod fs;", "fs::read(&dir.display().to_string());", 0),
         ] {
@@ -577,6 +615,30 @@ mod tests {
         ] {
             assert_eq!(in_function(body), found, "{body}");
         }
+    }
+
+    #[test]
+    fn a_check_that_a_path_without_text_skips_is_reported_when_later_code_drops_the_error() {
+        let mapped = "    dir.to_str().map(|text| check_read(text)).ok_or(bad(dir))";
+        let first = "    dir.to_str().map_or(Err(bad(dir)), |text| check_read(text))";
+        let arms = "    match dir.to_str() {\n        Some(text) => check_read(text),\n        None => Err(bad(dir)),\n    }";
+        for body in [mapped, first, arms] {
+            for (after, found) in [
+                ("", 0),
+                ("?", 0),
+                (".map_err(named)?", 0),
+                (".and_then(|done| done).unwrap()", 0),
+                (".unwrap_or(Ok(()))", 1),
+                (".map_err(named).or(Ok(()))", 1),
+                (".is_ok()", 1),
+            ] {
+                assert_eq!(in_function(&format!("{body}{after}")), found, "{body}{after}");
+            }
+        }
+        // A returned error does not come to the method after the `match`.
+        let returned = arms.replace("None => Err", "None => return Err");
+        assert_ne!(returned, arms);
+        assert_eq!(in_function(&format!("{returned}.unwrap_or(())")), 0);
     }
 
     #[test]

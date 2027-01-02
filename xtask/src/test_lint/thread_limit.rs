@@ -541,10 +541,12 @@ fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (
     call.or_else(|| values(m, (from, to)).into_iter().find_map(given))
 }
 
-/// The [`locals`] in the code whose value it uses: without the names that the pattern of a `let` binds.
+/// The [`locals`] in the code whose value it uses: without the names that the pattern of a `let` or the parameters of a
+/// closure bind.
 fn values(m: &[u8], span: Span) -> Vec<(usize, String)> {
     let binders = binders(m);
-    locals(m, span).into_iter().filter(|(at, name)| !binders.let_declares(name.as_bytes(), *at)).collect()
+    let declared = |name: &str, at: usize| binders.let_declares(name.as_bytes(), at) || binders.closure_declares(name.as_bytes(), at);
+    locals(m, span).into_iter().filter(|(at, name)| !declared(name, *at)).collect()
 }
 
 /// Whether the code at `at` runs in the code `span`: for a closure or a function that is written there, where
@@ -758,6 +760,24 @@ mod tests {
         ];
         for body in good {
             assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_of_a_closure_is_no_use_of_the_function_with_its_name() {
+        let found = |code: &str| {
+            let test = format!("#[test]\nfn t() {{\n    let old = TEST_MAX.replace(2);\n    {code}\n    TEST_MAX.set(old);\n}}\n");
+            hits_in(&format!("fn later() {{\n    open(&[]);\n}}\n{test}")).len()
+        };
+        for (code, expected) in [
+            ("let near = |later| later + 1;\n    near(1);", 0),
+            ("let near = |(later, n): (u8, u8)| n;\n    near((1, 2));", 0),
+            ("list.iter().map(|later| later + 1).count();", 0),
+            // The argument is the function.
+            ("each(later);", 1),
+            ("let near = |n: u8| each(later);\n    near(1);", 1),
+        ] {
+            assert_eq!(found(code), expected, "{code}");
         }
     }
 

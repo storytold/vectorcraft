@@ -162,6 +162,13 @@ impl Binders {
         self.closures().iter().rev().find(binds).map(|c| c.open)
     }
 
+    /// Whether the `name` at `at` is one that the parameters of a closure bind there.
+    pub(super) fn closure_declares(&self, name: &[u8], at: usize) -> bool {
+        self.closures().iter().filter(|c| c.open < at && at < c.close).any(|c| {
+            split_args(&self.body, c.open + 1, c.close).into_iter().any(|(from, to)| pattern_places(&self.body, name, from, to).contains(&at))
+        })
+    }
+
     /// The closures with parameters, in their order.
     pub(super) fn closures(&self) -> &[Closure] {
         self.closures.get_or_init(|| closures(&self.body))
