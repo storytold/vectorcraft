@@ -24,12 +24,12 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Span, arguments, plain_let, receiver, unborrowed};
+use super::flow::{Span, arguments, binds, plain_let, receiver, unborrowed};
 use super::loops::{checked_open, is_word, shipped};
 use super::name_scopes::{Arm, binders};
 use super::{
-    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, is_ident, let_body, let_pattern_end, matching, name_byte, norm, norm_words,
-    pattern_binds, skip_turbofish, skip_ws, split_args, statement_end, top_level_at, top_level_contains, turbofish_head, words,
+    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, is_assignment, is_ident, let_body, let_pattern_end, matching, name_byte, norm,
+    norm_words, pattern_binds, skip_turbofish, skip_ws, split_args, statement_end, top_level_at, top_level_contains, turbofish_head, words,
 };
 
 /// The file of the functions that find a clipping path.
@@ -307,7 +307,14 @@ fn of_known(m: &[u8], of: Span, known: &Known) -> bool {
     let bound =
         |at: usize| scopes.let_at(name, at, &|_| true).max(scopes.for_at(name, at)).max(scopes.arm_at(name, at)).max(scopes.closure_at(name, at));
     let checked = bound(known.checked);
-    let before = |at: &Option<usize>| at.filter(|&at| renames_itself(m, at, name)).map(bound);
+    // `let mut n = n; n = other;` gives the new local another object.
+    let is_assigned = |from: usize| {
+        words(m, name, from, of.0).into_iter().any(|at| {
+            let is_field = m[..at].trim_ascii_end().ends_with(b".");
+            !is_field && !binds(m, at) && is_assignment(m, skip_ws(m, at + name.len()))
+        })
+    };
+    let before = |at: &Option<usize>| at.filter(|&at| renames_itself(m, at, name) && !is_assigned(at)).map(bound);
     std::iter::successors(Some(bound(of.0)), before).any(|at| at == checked)
 }
 
@@ -551,6 +558,7 @@ mod tests {
             "if n.clips() { let n = other; let children = n.children()?; children.first(); }",
             "if n.clips() { let n = other; n.children().and_then(|children| children.first()); }",
             "if n.clips() { let n = other; let n = &*n; n.children().unwrap().first(); }",
+            "if n.clips() { let mut n = n; n = other; n.children().unwrap().first(); }",
             "if n.clips() { let n = &n.parent; n.children().unwrap().first(); }",
             "if n.clips() { let n = &*other(n); n.children().unwrap().first(); }",
             "if n.clips() { for n in others { let n = &*n; n.children()?.first(); } }",

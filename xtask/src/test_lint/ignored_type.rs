@@ -473,8 +473,8 @@ fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
 }
 
 /// Whether the code drops the error of the closure at `span`, or of the one whose name is there ([`drops_error`]): in its
-/// call (`check().ok();`, `(|| …)().ok();`), or in the call of a function or of a method such as `try_for_each` that gets
-/// it. Another method can keep the error when it replaces something else: `found.map(check).unwrap_or(Ok(()))`.
+/// call (`check().ok();`, `(|| …)().ok();`), or in the call of a `try_for_each` or of a function that gets it. Another
+/// method, and a fallback after a function, can keep the error: `found.map(check).unwrap_or(Ok(()))`.
 fn drops_closure_error(m: &[u8], (mut from, mut to): Span) -> bool {
     loop {
         let next = skip_ws(m, to);
@@ -487,9 +487,10 @@ fn drops_closure_error(m: &[u8], (mut from, mut to): Span) -> bool {
             let head = turbofish_head(m[..open].trim_ascii_end());
             let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
             let is_method = head[..name].trim_ascii_end().ends_with(b".");
-            // `Option::map(found, check)` is the method `map` too.
-            let is_method = is_method || ADAPTERS.iter().any(|adapter| adapter.as_bytes() == &head[name..]);
-            let gives_error = name < head.len() && (!is_method || head[name..].starts_with(b"try_"));
+            // The fallback after `Option::map(found, check)` or `catch_unwind(check)` is not for the error of the closure.
+            let end = statement_end(m, close + 1);
+            let has_fallback = || ["unwrap_or", "unwrap_or_default", "unwrap_or_else"].iter().any(|f| !words(m, f.as_bytes(), close, end).is_empty());
+            let gives_error = head[name..].starts_with(b"try_") || name < head.len() && !is_method && !has_fallback();
             return gives_error && drops_error(m, name, close);
         }
         (from, to) = (open, close + 1);
@@ -798,6 +799,7 @@ mod tests {
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let all = || { check()?; Ok(()) };\n    all().ok();\n    let copy = bool_or(p, \"copy\", false);",
             "    let check = || check_switches(p, &[\"copy\"], C);\n    run(&check).ok();\n    let copy = bool_or(p, \"copy\", false);",
             "    (|| check_switches(p, &[\"copy\"], C))().ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = |_: &str| check_switches(p, &[\"copy\"], C);\n    names.try_for_each(check).unwrap_or_default();\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().try_for_each(|key| check(p, key)).ok();\n    let copy = bool_or(p, \"copy\", false);",
             "    let _ = [\"copy\"].iter().try_for_each(|key| check(p, key));\n    let copy = bool_or(p, \"copy\", false);",
             // A method whose error is dropped.
