@@ -939,6 +939,42 @@ mod tests {
         assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
     }
 
+    /// A search of a document asks about each object of a shared mask once, also when masks nest in one another, and
+    /// asks about no object after the one it finds.
+    #[test]
+    fn any_node_checks_shared_nested_masks_once_and_stops_on_a_match() {
+        use std::cell::Cell;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let masked = |id, mask: &OpacityMask| Arc::new(Node::group(id, vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let levels = 3;
+        let mut mask = OpacityMask::new(Node::group(doc.alloc_id(), vec![]), true);
+        for _ in 1..levels {
+            let children = vec![masked(doc.alloc_id(), &mask), masked(doc.alloc_id(), &mask)];
+            mask = OpacityMask::new(Node::group(doc.alloc_id(), children), true);
+        }
+        doc.add_layer(None);
+        let top = [masked(doc.alloc_id(), &mask), masked(doc.alloc_id(), &mask)];
+        for (layer, object) in doc.layers.iter_mut().zip(top) {
+            Arc::make_mut(layer).children_mut().unwrap().push(object);
+        }
+
+        let nodes_per_level = 1 + 2; // The mask's art root and the two objects that use it.
+        let calls = Cell::new(0);
+        assert!(!doc.any_node(|_| {
+            calls.set(calls.get() + 1);
+            false
+        }));
+        assert_eq!(calls.get(), doc.layers.len() + levels * nodes_per_level);
+
+        calls.set(0);
+        assert!(doc.any_node(|_| {
+            calls.set(calls.get() + 1);
+            true
+        }));
+        assert_eq!(calls.get(), 1);
+    }
+
     #[test]
     fn pattern_overrides_count_only_in_art_that_can_draw() {
         let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });

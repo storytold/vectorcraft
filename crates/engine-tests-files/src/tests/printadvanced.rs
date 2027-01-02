@@ -217,6 +217,7 @@ fn an_export_warns_once_of_live_objects_whose_effects_do_not_fit() {
 #[test]
 fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
     use vectorcraft_doc::Effect;
+    use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
@@ -261,6 +262,20 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
             ("file.print", json!({"format": "pdf"})),
             ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}})),
             ("file.print", json!({"format": "postscript"})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "png8", "artboard": 0})),
+            ("document.export", json!({"format": "jpg", "artboard": 0})),
+            ("document.export", json!({"format": "tiff", "artboard": 0})),
+            ("document.export", json!({"format": "psd", "artboard": 0})),
+            ("document.export", json!({"format": "gif", "artboard": 0})),
+            ("document.export", json!({"format": "webp", "artboard": 0})),
+            ("document.export", json!({"format": "jxl", "artboard": 0})),
+            ("document.export", json!({"format": "bmp", "artboard": 0})),
+            ("document.export", json!({"format": "tga", "artboard": 0})),
+            ("document.exportForWeb", json!({"format": "png24"})),
+            ("document.exportForWeb.preview", json!({"format": "png24"})),
+            ("document.exportForWeb.saveColorTable", json!({"format": "png8"})),
+            ("webExport.optimizeToFileSize", json!({"format": "png24", "desiredK": 100})),
         ] {
             let out = s.execute(command, &params).unwrap();
             let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
@@ -269,8 +284,202 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
                 wrong.push(format!("{state}, {command} {params}: {got}"));
             }
         }
+        // `ui.render`, `screenshot` and `render_preview` draw the artboard this way.
+        let doc = &s.doc().unwrap().doc;
+        let (_, warnings) = with_png_export_warnings(doc, Default::default(), 0, doc.artboards[0].rect, None, |_| ());
+        let got = warnings.iter().filter(|w| *w == INCOMPLETE_EFFECTS).count();
+        if got != want {
+            wrong.push(format!("{state}, a PNG of the artboard: {got}"));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An incomplete effect of an object off the artboard gives no warning in an image of the artboard when the object is in a
+/// group or a layer with an object on the artboard. An effect of the group that is turned off, and a fill without a
+/// paint, change nothing. The same effect on the object on the artboard gives the warning.
+#[test]
+fn an_image_does_not_warn_of_an_incomplete_effect_off_the_artboard_in_a_group() {
+    use vectorcraft_doc::{Effect, LayerColor};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let absent = |visible| Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible };
+    for around in ["a group", "a layer"] {
+        for look in ["no look", "an effect that is turned off", "a fill without a paint"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            let squares = [10.0, 400.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+            s.edit("Set Up", |d, _| {
+                let members = squares.iter().map(|id| d.remove(*id).unwrap()).collect();
+                let id = d.alloc_id();
+                let mut group = if around == "a layer" { Node::layer(id, "Squares", LayerColor::Preset(1)) } else { Node::group(id, vec![]) };
+                *group.children_mut().unwrap() = members;
+                match look {
+                    "an effect that is turned off" => group.appearance.effects = vec![absent(false)],
+                    "a fill without a paint" => group.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into(),
+                    _ => {}
+                }
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            for (place, want) in [(1, 0), (0, 1)] {
+                s.edit("Set Up", |d, _| {
+                    for (i, id) in squares.iter().enumerate() {
+                        d.node_mut(*id).unwrap().appearance.effects = if i == place { vec![absent(true)] } else { vec![] };
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                for (command, params) in [
+                    ("document.export", json!({"format": "png", "artboard": 0})),
+                    ("document.export", json!({"format": "jpg", "artboard": 0})),
+                    ("document.exportForWeb", json!({"format": "png24"})),
+                ] {
+                    let out = s.execute(command, &params).unwrap();
+                    let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                    let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+                    assert_eq!(got, want, "{around}, {look}, square {place}, {command} {params}");
+                }
+            }
+        }
+    }
+}
+
+/// An image tells of an incomplete effect in the symbol, pattern tile, opacity mask or brush that its art draws
+/// with, and not when the object that uses it is off the artboard.
+#[test]
+fn an_image_warns_of_an_effect_left_incomplete_in_the_art_an_object_draws_with() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Effect, OpacityMask, Symbol};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let square = |x: f64| {
+        let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+        Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let mut wrong = vec![];
+    for resource in ["symbol", "pattern", "mask", "brush"] {
+        for (x, incomplete, want) in [(40.0, true, 1), (400.0, true, 0), (40.0, false, 0)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 20, "height": 20})).unwrap();
+            s.edit("Set Up", |d, _| {
+                let mut art = square(if resource == "mask" { x } else { 0.0 });
+                let id = if incomplete { "plugin.test.engine.exportabsent" } else { "path.offsetPath" };
+                art.appearance.effects = vec![Effect { id: id.into(), params: json!({}), visible: true }];
+                let mut user = square(x);
+                match resource {
+                    "symbol" => {
+                        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+                        user = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((x, 0.0)) });
+                    }
+                    "pattern" => {
+                        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+                        user.appearance = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0).into();
+                    }
+                    "mask" => user.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true))),
+                    _ => {
+                        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+                        vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind }]);
+                        user.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+                        user.appearance.stroke_mut().unwrap().brush = Some("Mark".into());
+                    }
+                }
+                user.id = d.alloc_id();
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, user)?;
+                Ok(())
+            })
+            .unwrap();
+            for (command, params) in [
+                ("document.export", json!({"format": "png", "artboard": 0})),
+                ("document.export", json!({"format": "psd", "artboard": 0})),
+                ("document.exportForWeb", json!({"format": "png24"})),
+            ] {
+                let out = s.execute(command, &params).unwrap();
+                let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+                if got != want {
+                    wrong.push(format!("{resource} at {x}, incomplete: {incomplete}, {command} {params}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An image shows the members of a clip group only inside its clipping path, so an incomplete effect of a member
+/// outside the path gives no warning.
+#[test]
+fn an_image_warns_of_an_incomplete_effect_in_a_clip_group_only_inside_its_clipping_path() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    for (x, want) in [(20.0, 1), (100.0, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [clip, member, whole] = [10.0, x, 15.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            d.node_mut(clip).unwrap().set_clipping_path(true);
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(member).unwrap().appearance.effects = vec![absent];
+            let group = d.alloc_id();
+            d.wrap(&[clip, member, whole], |children| Node::new(group, NodeKind::Group { children, clip: true })).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "psd", "artboard": 0})),
+            ("document.exportForWeb", json!({"format": "png24"})),
+        ] {
+            let out = s.execute(command, &params).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "a member at {x}, {command} {params}");
+        }
+    }
+}
+
+/// Save for Web tells of an incomplete effect in the slices that it writes, and a PSD of one on a hidden layer that it
+/// keeps.
+#[test]
+fn an_image_warns_of_incomplete_effects_only_in_the_slices_and_layers_it_holds() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let object = super::rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    s.edit("Set Up", |d, _| {
+        let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+        d.node_mut(object).unwrap().appearance.effects = vec![absent];
+        Ok(())
+    })
+    .unwrap();
+    let warned = |s: &mut Session, command: &str, params: &Value| {
+        let out = s.execute(command, params).unwrap();
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    // The slices are the two halves of the artboard, and the object is in the first.
+    let slices = [0, 100].map(|x| {
+        let made = s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap();
+        made["id"].clone()
+    });
+    for (id, want) in slices.into_iter().zip([1, 0]) {
+        s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
+        assert_eq!(warned(&mut s, "document.exportForWeb", &json!({"format": "png24", "slices": "selected"})), want, "slice {id}");
+    }
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    for (params, want) in [
+        (json!({"format": "psd", "hiddenLayers": true}), 1),
+        (json!({"format": "psd", "hiddenLayers": true, "layers": false}), 0),
+        (json!({"format": "psd"}), 0),
+    ] {
+        assert_eq!(warned(&mut s, "document.export", &params), want, "{params}");
+    }
 }
 
 /// A document of 200 by 100 pt with a distorted Repeater at each of `places` across.
@@ -353,6 +562,42 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     let group = grouped.execute("object.group", &json!({"ids": [beside, file]})).unwrap()["id"].clone();
     grouped.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
     assert_eq!(warned(&mut grouped, limit), 0, "the Repeater in a group with an effect is distorted last");
+}
+
+/// Each artboard of an image export and each slice of Save for Web is a picture of its own. A Repeater in one takes
+/// nothing from the limit that a Repeater in another has.
+#[test]
+fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it") {
+        return;
+    }
+    // The pictures are two artboards, or two slices that are the halves of one artboard.
+    let document = |places: &[i32], sliced: bool| {
+        let mut s = distorted_repeaters(places);
+        if sliced {
+            for x in [0, 100] {
+                s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap();
+            }
+        } else {
+            s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 200, "height": 100})).unwrap();
+        }
+        s
+    };
+    for (command, params, sliced) in [
+        ("document.export", json!({"format": "png", "useArtboards": true}), false),
+        ("document.export", json!({"format": "psd", "useArtboards": true}), false),
+        ("document.export", json!({"format": "psd", "useArtboards": true, "layers": false}), false),
+        ("document.exportForWeb", json!({"format": "png24", "slices": "all"}), true),
+    ] {
+        let export = (command, &params);
+        let other = if sliced { 110 } else { 310 };
+        let limit = limit_of_one_repeater(&mut document(&[10], sliced), export);
+        let mut apart = document(&[10, other], sliced);
+        assert_eq!(incomplete_warnings(&mut apart, export, limit), 0, "one Repeater in each picture, {command} {params}");
+        assert_eq!(incomplete_warnings(&mut apart, export, limit - 1), 1, "a Repeater past the limit, {command} {params}");
+        let mut together = document(&[10, 10], sliced);
+        assert_eq!(incomplete_warnings(&mut together, export, limit), 1, "two Repeaters in one picture, {command} {params}");
+    }
 }
 
 /// The art of a placed file is distorted before the layers also when a symbol shows it beside the artboard. The

@@ -1286,7 +1286,8 @@ pub(super) fn encode_carrying(
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
-/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// its writer and why its 3D effects draw their shaded faces ([`super::export::note_all_shaded_faces`]).
+/// `embed_profiles`: whether it has the document's assigned profile in it. Colors are
 /// worked out in the document's own spaces, whichever document is in front.
 pub(super) fn editor_data(
     cmd: &str,
@@ -1302,7 +1303,9 @@ pub(super) fn editor_data(
         effect_pixels: true,
     };
     let spaces = crate::cmd::colormgmt::doc_cms(doc);
-    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
+    let (data, mut lost) = cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))?;
+    super::export::note_all_shaded_faces(doc, super::HeldArt::editing_copy(), &mut lost);
+    Ok((data, lost))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -1473,6 +1476,11 @@ fn encode_carrying_at(
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
+    // With stroke trimming on, the pages hold only the objects that meet their exact area, as in write_pages.
+    let paged = super::export::trim_raster_export_source(&art, &regions);
+    for w in super::export::shaded_faces_warnings(&paged, Some(&shown), held_art(&set, hidden)) {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
@@ -1597,10 +1605,13 @@ fn flatten_for(
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
 /// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out ([`pdf_art`]) are left
-/// out of them too. A canceled export stops before the next page.
+/// out of them too, also those in symbols, pattern tiles, opacity masks, brush art and placed files
+/// ([`without_non_printing_in_art`]).
+/// A canceled export stops before the next page.
 pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let art = pdf_art(doc, &opts.settings);
+    let art = if keeps_non_printing(&opts.settings) { art } else { without_non_printing_in_art(art, &areas) };
     let doc = &*art;
     let mut r = vectorcraft_render::Renderer::for_pictures();
     let render_opts = RenderOptions {
@@ -1628,7 +1639,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
 pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
-    match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
+    match without_left_out(&doc.layers, keeps_non_printing(set)) {
         Some(layers) => {
             let mut d = doc.clone();
             d.layers = layers;
@@ -1636,6 +1647,61 @@ pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Docum
         }
         None => Cow::Borrowed(doc),
     }
+}
+
+/// Whether a PDF with the settings `set` holds the layers whose Print option is off.
+fn keeps_non_printing(set: &PdfSettings) -> bool {
+    set.include_non_printing || set.create_layers
+}
+
+/// `art`, whose own layers hold no art that does not print ([`pdf_art`]), as a picture of its pages over
+/// `areas` draws it: the layers that do not print in its symbols, pattern tiles and opacity masks, in the art
+/// of its brushes and in its placed files become template layers. Pictures leave those out, and they keep
+/// their place in the box of a symbol. The image that a raster effect makes for a page shows such layers, so
+/// the raster effects become images first. The brushes of a placed file itself keep their art.
+fn without_non_printing_in_art<'a>(art: Cow<'a, Document>, areas: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    use vectorcraft_brush::stored_art::StoredArt;
+
+    let left_out = |n: &Node| matches!(&n.kind, NodeKind::Layer { children, template: false, printable: false, .. } if !children.is_empty());
+    let holds_left_out = |n: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found = found || left_out(c));
+        found
+    };
+    let as_template = |n: &mut Node| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = true;
+        }
+    };
+    // `doc` with its placed files read, as a page draws them.
+    let with_files = |doc: &Document| {
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped.with_placed_art().into_owned()
+    };
+    let mut all = with_files(&art);
+    StoredArt::read_all(&all).mount_as_stored(&mut all);
+    if !all.any_node(left_out) && all.placed_files_where(holds_left_out).is_empty() {
+        return art;
+    }
+    // The pages give the warnings for the same images.
+    let imaged = vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        vectorcraft_brush::without_counting_cuts(|| super::super::rasterfx::flatten_raster_effects(&super::export::raster_art_over_any(&art, areas)))
+    });
+    let mut art = with_files(imaged.as_ref().unwrap_or(&art));
+    // The art of every file is set, so that it draws with the changed symbols and patterns.
+    let (files, file_art): (Vec<_>, Vec<_>) = art.placed_art().into_iter().unzip();
+    let mut held = Document::new(1.0, 1.0);
+    held.layers = file_art;
+    held.edit_nodes_where(left_out, as_template);
+    let brushes = StoredArt::read_all(&art);
+    brushes.mount_as_stored(&mut art);
+    art.edit_nodes_where(left_out, as_template);
+    brushes.write_back(&mut art);
+    for (key, changed) in files.into_iter().zip(held.layers) {
+        art.set_placed_art(&key, changed);
+    }
+    Cow::Owned(art)
 }
 
 /// `nodes` with the template layers among them and, unless `non_printing`, the layers that do not

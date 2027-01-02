@@ -93,6 +93,7 @@ mod recovery;
 mod registration;
 mod save;
 mod saveoptions;
+mod shaded_faces;
 mod shadow_attributes;
 mod slices;
 mod spelling;
