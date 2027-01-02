@@ -109,7 +109,7 @@ pub(super) fn batch_trace_folder(s: &mut Session, p: &Value) -> Result<Value> {
     std::fs::create_dir_all(&dest).map_err(|e| bad(ID, format!("{dest}: {e}")))?;
     let ext = fileio::save_format(Some(format), None).map_err(|e| bad(ID, e))?.extensions.first().copied().unwrap_or(format);
     let active = s.active_index();
-    let (mut traced, mut failed, mut taken) = (vec![], vec![], Vec::<String>::new());
+    let (mut traced, mut failed, mut written) = (vec![], vec![], Vec::<String>::new());
     for path in &files {
         let opened_before = s.documents().len();
         let one = |s: &mut Session| -> Result<String> {
@@ -119,23 +119,22 @@ pub(super) fn batch_trace_folder(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute(trace, &json!({ "preset": preset }))?;
             let stem = fileio::file_stem(path);
             // Names this batch already took count as taken, as do files on disk.
-            let free = super::free_name(&dest, &stem, ext, |o| taken.iter().any(|t| t == o) || std::path::Path::new(o).exists())
-                .ok_or_else(|| bad(ID, "every numbered name for the result is taken"))?;
-            s.execute("document.save", &json!({ "path": free, "format": format }))?;
-            Ok(free)
+            let taken = |path: &str| written.iter().any(|w| w == path) || super::is_taken(path);
+            let (output, _) = super::save_numbered(s, fileio::SaveMode::Save, [&dest, &stem, ext], json!({ "format": format }), &taken)?;
+            Ok(output)
         };
         let result = one(s);
         // The image's document closes whatever happened, so a failure leaves no tab behind.
         if s.documents().len() > opened_before
             && let Some(i) = s.active_index()
         {
-            // A just-opened image has no work to lose; if closing fails, one extra tab stays open.
+            // test-lint: allow dropped-edit if closing fails, one extra tab stays open and no work is lost
             let _ = s.execute("file.close", &json!({ "index": i }));
         }
         match result {
             Ok(out) => {
-                taken.push(out.clone());
                 traced.push(json!({ "path": path, "output": out }));
+                written.push(out);
             }
             Err(e) => failed.push(json!({ "path": path, "error": e.to_string() })),
         }

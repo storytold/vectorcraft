@@ -8,9 +8,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{Brush, BrushKind, DOC_KEY};
+use crate::{Brush, BrushKind, DOC_KEY, update_entry, update_entry_with_copy};
 
-/// The brushes of a document's stored library whose art holds images or placed documents.
+/// A projection of the art in a document's stored brush library: the brushes whose art holds images
+/// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), or
+/// all of them ([`StoredArt::read_all`]).
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -18,7 +20,7 @@ pub struct StoredArt {
     read_entries: usize,
 }
 
-/// A library entry whose brush's art holds images or placed documents.
+/// A library entry included in the art projection.
 struct Entry {
     /// Its index in the stored library.
     slot: usize,
@@ -27,6 +29,19 @@ struct Entry {
     brush: Brush,
     /// The brush's art ([`Brush::art`]), each root with the `owner` the Links panel names for it.
     art: Vec<(Arc<Node>, Value)>,
+    /// The brush's art with the ids that [`StoredArt::mount`] gave it, or `None` before.
+    numbered: Option<Vec<Arc<Node>>>,
+}
+
+impl Entry {
+    /// The brush with `art` in place of its own.
+    fn with_art(&self, art: Vec<Arc<Node>>) -> Brush {
+        let mut brush = self.brush.clone();
+        for (slot, art) in brush.art_mut().into_iter().zip(art) {
+            *slot = Arc::unwrap_or_clone(art);
+        }
+        brush
+    }
 }
 
 /// What names each root of [`Brush::art`] among the brush's art: a pattern brush's tile, in the
@@ -57,6 +72,13 @@ pub(crate) fn holds_files(n: &Node) -> bool {
     found
 }
 
+/// Whether `n` or its subtree, opacity-mask art included, holds a graph.
+fn holds_graph(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= c.extras().graph.is_some());
+    found
+}
+
 impl StoredArt {
     /// The brushes of `doc`'s stored library whose art holds an image or a placed document (opacity
     /// masks included). An entry that does not read as a brush is left out, and so is left as it
@@ -64,16 +86,37 @@ impl StoredArt {
     /// `{kind: "brush", name, index, tile?}`, with the name and index the brush has in the library as
     /// the Brushes panel lists it ([`crate::library`], a repeated name numbered).
     pub fn read(doc: &Document) -> Self {
+        Self::read_where(doc, holds_files)
+    }
+
+    /// All recognized stored brush art, including brushes without images or placed documents.
+    /// Uses the same entry matching and preservation as [`Self::read`]. Mount with
+    /// [`Self::mount_as_stored`] when ids must remain unchanged.
+    pub fn read_all(doc: &Document) -> Self {
+        Self::read_where(doc, |_| true)
+    }
+
+    /// [`Self::read`] with the brushes whose art holds a graph too, for a save, which looks for the
+    /// designs that the document's graphs name.
+    pub fn read_with_graphs(doc: &Document) -> Self {
+        Self::read_where(doc, |n| holds_files(n) || holds_graph(n))
+    }
+
+    /// The brushes of `doc`'s stored library with a root of art that `wanted` holds for.
+    fn read_where(doc: &Document, wanted: impl Fn(&Node) -> bool) -> Self {
         let Some(stored) = doc.unknown.get(DOC_KEY) else { return Self::default() };
         let Some(list) = stored.as_array() else { return Self::default() };
-        let listed = crate::parse_library(stored);
-        let parsed = list.iter().enumerate().filter_map(|(slot, raw)| Brush::from_json(raw.clone()).ok().map(|b| (slot, raw, b)));
+        let (mut parsed, slots): (Vec<Brush>, Vec<usize>) = crate::parse_library_entries(stored).unzip();
+        let own_names: Vec<String> = parsed.iter().map(|b| b.name.clone()).collect();
+        crate::number_repeated_names(&mut parsed);
         let mut entries = vec![];
-        for (index, (slot, raw, brush)) in parsed.enumerate() {
-            if !brush.art().into_iter().any(holds_files) {
+        for (index, ((mut brush, own_name), slot)) in parsed.into_iter().zip(own_names).zip(slots).enumerate() {
+            let Some(raw) = list.get(slot) else { continue };
+            if !brush.art().into_iter().any(&wanted) {
                 continue;
             }
-            let name = listed.get(index).map_or(brush.name.as_str(), |b| b.name.as_str());
+            // The entry keeps the name it was read with; the owner has the one the library lists.
+            let name = std::mem::replace(&mut brush.name, own_name);
             let art: Vec<(Arc<Node>, Value)> = brush
                 .art()
                 .into_iter()
@@ -87,7 +130,7 @@ impl StoredArt {
                 })
                 .collect();
             if !art.is_empty() {
-                entries.push(Entry { slot, raw: raw.clone(), brush, art });
+                entries.push(Entry { slot, raw: raw.clone(), brush, art, numbered: None });
             }
         }
         Self { entries, read_entries: list.len() }
@@ -100,14 +143,14 @@ impl StoredArt {
         if !doc.mounted_art.is_empty() {
             return;
         }
-        let art = Self::read(doc);
+        let mut art = Self::read(doc);
         if !art.is_empty() {
             art.mount(doc);
             art.write_entries(doc);
         }
     }
 
-    /// No stored brush's art holds an image or a placed document.
+    /// The selected projection contains no stored brush art.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -115,9 +158,13 @@ impl StoredArt {
     /// Sets the art on `doc` as [`Document::mounted_art`], each object with an id of its own
     /// ([`Document::number_mounted_art`]: an id another stored object has, or none, is replaced, and
     /// the id counter stands above them all).
-    pub fn mount(&self, doc: &mut Document) {
-        doc.mounted_art = self.entries.iter().flat_map(|e| e.art.iter().cloned()).collect();
+    pub fn mount(&mut self, doc: &mut Document) {
+        self.mount_as_stored(doc);
         doc.number_mounted_art();
+        let mut numbered = doc.mounted_art.iter().map(|(n, _)| Arc::clone(n));
+        for e in &mut self.entries {
+            e.numbered = Some(numbered.by_ref().take(e.art.len()).collect());
+        }
     }
 
     /// Sets the art on `doc` as [`Document::mounted_art`] with the ids it is stored with, the id
@@ -132,9 +179,9 @@ impl StoredArt {
     /// read or reads as the brush as it was apart from its name, else the first entry that reads as
     /// the brush as it was, else the first that does apart from its name. An entry found apart from
     /// its name keeps that name (the library was written again meanwhile, as placing a document's
-    /// brushes into it does, numbering a repeated name). The other entries are left as
-    /// they are. Then the art of brushes added meanwhile gets ids of its own
-    /// ([`Self::persist_ids`]).
+    /// brushes into it does, numbering a repeated name). A changed entry keeps the fields that the
+    /// brush doesn't have ([`update_entry`]), and the other entries are left as they are. Then the
+    /// art of brushes added meanwhile gets ids of its own ([`Self::persist_ids`]).
     pub fn write_back(self, doc: &mut Document) {
         let read_entries = self.read_entries;
         self.write_entries(doc);
@@ -147,19 +194,17 @@ impl StoredArt {
     fn write_entries(self, doc: &mut Document) {
         let mut mounted = std::mem::take(&mut doc.mounted_art).into_iter();
         let mut changed = vec![];
-        for e in self.entries {
+        for mut e in self.entries {
             let now: Vec<Arc<Node>> = mounted.by_ref().take(e.art.len()).map(|(n, _)| n).collect();
             if now.len() != e.art.len() || now.iter().zip(&e.art).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
                 continue;
             }
-            let mut brush = e.brush.clone();
-            for (slot, art) in brush.art_mut().into_iter().zip(now) {
-                *slot = Arc::unwrap_or_clone(art);
-            }
-            changed.push((e.slot, e.raw, e.brush, brush));
+            let numbered = e.numbered.take().map_or_else(|| e.brush.clone(), |art| e.with_art(art));
+            let brush = e.with_art(now);
+            changed.push((e, numbered, brush));
         }
         let Some(list) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut) else { return };
-        for (slot, raw, was, mut brush) in changed {
+        for (Entry { slot, raw, brush: was, .. }, numbered, brush) in changed {
             // The entry's name when it reads as `was` apart from its name.
             let name_of = |entry: &Value| {
                 Brush::from_json(entry.clone()).ok().and_then(|mut b| {
@@ -172,12 +217,9 @@ impl StoredArt {
                 _ => list.iter().position(|e| name_of(e).as_ref() == Some(&was.name)).or_else(|| list.iter().position(|e| name_of(e).is_some())),
             };
             let Some(entry) = at.and_then(|i| list.get_mut(i)) else { continue };
-            if let Some(name) = name_of(entry) {
-                brush.name = name;
-            }
-            if let Ok(v) = serde_json::to_value(&brush) {
-                *entry = v;
-            }
+            // First the new ids alone, by which the objects in the entry are found again.
+            update_entry_with_copy(entry, &was, &numbered);
+            update_entry(entry, &numbered, &brush);
         }
     }
 }

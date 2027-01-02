@@ -6,6 +6,15 @@
 //! User slice ids come from the document's id counter, so a slice id never names an object and
 //! one id list can hold both kinds (an object slice goes by its object's id).
 //!
+//! A layer can have an object slice too. It follows the art the layer shows, its sublayers' art
+//! included: hidden objects and sublayers, guides and template sublayers, in groups too, add nothing
+//! to it. A layer that is hidden, is a template, is inside such a layer or shows no art has no slice
+//! area, and keeps its slice options.
+//!
+//! The slice of an object inside another object covers the object as that one draws it: a member of a
+//! compound path or compound shape with the paint of the compound, a part of an envelope's contents
+//! where the envelope draws it, and a source of a Repeat in all of its copies.
+//!
 //! Slices are numbered left to right, top to bottom, auto slices included.
 
 use std::sync::Arc;
@@ -13,7 +22,11 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, Node, NodeId};
+use crate::marks::TrimMarks;
+use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+
+mod drawn;
+use drawn::{Around, drawn_box};
 
 /// Below this a slice edge or size is no edge or size (points).
 const EPS: f64 = 1e-6;
@@ -120,6 +133,41 @@ pub struct SliceOptions {
     pub v_align: CellVAlign,
 }
 
+impl Node {
+    /// The options of the object's slice for art that takes its place. `None` for an HTML Text slice,
+    /// which writes the characters of the type object it is on.
+    pub fn slice_for_art(&self) -> Option<Box<SliceOptions>> {
+        self.extras().slice.as_ref().filter(|slice| slice.kind != SliceKind::HtmlText).cloned()
+    }
+
+    /// The object whose slice this object stands for: itself when it has slice options, or the object
+    /// that has them in a group of just that object and the crop marks above it
+    /// ([`TrimMarks::GROUP_NAME`]), which Expand Appearance makes of an object with Crop Marks. That
+    /// slice covers the object without its marks. The object can be such a group itself.
+    pub fn sliced(&self) -> Option<&Node> {
+        let mut n = self;
+        while n.extras().slice.is_none() {
+            let NodeKind::Group { children, clip: false } = &n.kind else { return None };
+            let [object, marks] = children.as_slice() else { return None };
+            if !is_trim_marks_group(marks) {
+                return None;
+            }
+            n = object;
+        }
+        Some(n)
+    }
+}
+
+/// Is `n` a group of crop marks as [`TrimMarks::group`] makes it: unfilled paths under its name?
+fn is_trim_marks_group(n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    n.name.as_deref() == Some(TrimMarks::GROUP_NAME)
+        && !children.is_empty()
+        && children.iter().all(|child| {
+            matches!(child.kind, NodeKind::Path { .. }) && !child.appearance.items.iter().any(|item| item.is_fill() && !item.paint().is_none())
+        })
+}
+
 /// A user slice: a rectangle drawn with the Slice tool or made by an Object → Slice command.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slice {
@@ -167,6 +215,44 @@ pub fn valid_rect(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() > EPS && r.height() > EPS
 }
 
+/// The box an object slice of `n` covers, `around` being the objects it is in, outermost first: the
+/// visual bounds of `n` as those draw it ([`drawn_box`]), and for a layer those of the art it shows
+/// (see the module docs). A clipping layer is measured by its clipping path, as its bounds are, and a
+/// symbol instance by its symbol's art.
+fn sliced_box(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> Option<Rect> {
+    match n.is_layer().then(|| shown_art(n)).flatten() {
+        Some(shown) => shown.visual_bounds_with(symbols),
+        None => drawn_box(n, around, symbols),
+    }
+}
+
+/// `n`, a layer or group that doesn't clip or an Intertwine group, without the hidden objects, guides
+/// and template layers in it and in such layers and groups in it, or `None` when it holds none of them
+/// or is anything else. A Shaper group keeps its original shapes first, so it stays as it is.
+fn shown_art(n: &Node) -> Option<Node> {
+    let children = match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => children,
+        NodeKind::Group { children, clip: false } if n.extras().shaper.is_none() => children,
+        _ => return None,
+    };
+    let mut kept = Vec::with_capacity(children.len());
+    let mut changed = false;
+    for c in n.drawn_children().filter(|c| !c.is_guide() && !c.is_template()) {
+        if let Some(shown) = shown_art(c) {
+            changed = true;
+            kept.push(Arc::new(shown));
+        } else {
+            kept.push(c.clone());
+        }
+    }
+    if !changed && kept.len() == children.len() {
+        return None;
+    }
+    let mut out = n.clone();
+    *out.children_mut()? = kept;
+    Some(out)
+}
+
 impl Document {
     /// The user slice `id`.
     pub fn slice(&self, id: NodeId) -> Option<&Slice> {
@@ -179,6 +265,18 @@ impl Document {
     pub fn is_slice(&self, id: NodeId) -> bool {
         self.slice(id).is_some() || self.node(id).is_some_and(|n| n.extras().slice.is_some())
     }
+    /// The slice that `id` stands for: a user slice, an object with slice options, or the object in a
+    /// group with its crop marks ([`Node::sliced`]).
+    pub fn slice_named(&self, id: NodeId) -> Option<NodeId> {
+        if self.slice(id).is_some() { Some(id) } else { self.node(id)?.sliced().map(|n| n.id) }
+    }
+    /// The outermost group of object slice `id` and its crop marks, which stands for the slice
+    /// ([`Node::sliced`]).
+    pub fn slice_group(&self, id: NodeId) -> Option<NodeId> {
+        let around = self.ancestry(id)?;
+        let stands = |group: &&NodeId| self.node(**group).and_then(Node::sliced).is_some_and(|n| n.id == id);
+        around.iter().rev().skip(1).take_while(stands).last().copied()
+    }
     /// The options of slice `id` (user or object).
     pub fn slice_options(&self, id: NodeId) -> Option<&SliceOptions> {
         match self.slice(id) {
@@ -187,29 +285,55 @@ impl Document {
         }
     }
     /// The rectangle of slice `id` before clipping: a user slice's own, an object slice's object's
-    /// visual bounds.
+    /// visual bounds as the objects it is in draw it, and a sliced layer's shown art's (`None` when it
+    /// has no slice area, see the module docs).
     pub fn slice_bounds(&self, id: NodeId) -> Option<Rect> {
-        match self.slice(id) {
-            Some(s) => Some(s.rect),
-            None => self.node(id).filter(|n| n.extras().slice.is_some())?.visual_bounds(),
+        if let Some(s) = self.slice(id) {
+            return Some(s.rect);
         }
+        let path = self.index_path(id)?;
+        let mut nodes = &self.layers;
+        let mut around = Vec::with_capacity(path.len());
+        for step in path.windows(2) {
+            let [at, next] = step else { return None };
+            let node = nodes.get(*at)?;
+            around.push(Around::new(node, *next));
+            nodes = node.children()?;
+        }
+        let n = nodes.get(*path.last()?).filter(|n| n.extras().slice.is_some())?;
+        let shown = |n: &Node| n.visible && !n.is_template();
+        if n.is_layer() && !(shown(n) && around.iter().all(|a| shown(a.node))) {
+            return None;
+        }
+        sliced_box(n, &around, &self.kept_symbol_boxes())
     }
-    /// The visible objects with slice options and their visual bounds, in paint order.
+    /// The visible objects with slice options and their visual bounds as the objects they are in draw
+    /// them, in paint order, with symbol instances measured by their symbol's art. A layer comes with
+    /// the box of the art it shows, and an object without a slice area is left out (see the module
+    /// docs).
     pub fn object_slices(&self) -> Vec<(NodeId, Rect)> {
-        fn walk(nodes: &[Arc<Node>], out: &mut Vec<(NodeId, Rect)>) {
-            for n in nodes.iter().filter(|n| n.visible) {
+        /// `template`: the nodes are in a template layer. `around`: the objects they are in.
+        fn walk<'a>(nodes: &'a [Arc<Node>], template: bool, around: &mut Vec<Around<'a>>, symbols: &SymbolBoxes, out: &mut Vec<(NodeId, Rect)>) {
+            for (i, n) in nodes.iter().enumerate().filter(|(_, n)| n.visible) {
+                if let Some(parent) = around.last_mut() {
+                    parent.child = i;
+                }
+                let template = template || n.is_template();
                 if n.extras().slice.is_some()
-                    && let Some(b) = n.visual_bounds()
+                    && !(template && n.is_layer())
+                    && let Some(b) = sliced_box(n, around, symbols)
                 {
                     out.push((n.id, b));
                 }
                 if let Some(ch) = n.children() {
-                    walk(ch, out);
+                    around.push(Around::new(n, 0));
+                    walk(ch, template, around, symbols, out);
+                    around.pop();
                 }
             }
         }
         let mut out = vec![];
-        walk(&self.layers, &mut out);
+        walk(&self.layers, false, &mut vec![], &self.kept_symbol_boxes(), &mut out);
         out
     }
     /// Every slice id: the user slices, then the object slices.
@@ -220,25 +344,38 @@ impl Document {
     pub fn slice_clip(&self) -> Option<Rect> {
         self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b))
     }
-    /// The user and object slices with their rectangles as laid out (clipped to [`Self::slice_clip`]
-    /// when Clip to Artboard is on; one wholly outside stays as it is).
-    fn cut_slices(&self) -> Vec<(NodeId, SliceSource, Rect)> {
+    /// A slice's rectangle as laid out: clipped to [`Self::slice_clip`] when Clip to Artboard is on;
+    /// one wholly outside stays as it is.
+    fn laid_out(&self) -> impl Fn(Rect) -> Rect + use<> {
         let clip = self.slices_clip_to_artboard.then(|| self.slice_clip()).flatten();
-        let clipped = |r: Rect| clip.map(|c| c.intersect(r)).filter(|c| valid_rect(*c)).unwrap_or(r);
-        let users = self.slices.iter().map(|s| (s.id, SliceSource::User, s.rect));
-        let objects = self.object_slices().into_iter().map(|(id, r)| (id, SliceSource::Object, r));
-        users.chain(objects).map(|(id, src, r)| (id, src, clipped(r))).collect()
+        move |r| clip.map(|c| c.intersect(r)).filter(|c| valid_rect(*c)).unwrap_or(r)
+    }
+    /// The user slices with their rectangles as laid out, which is how the canvas draws them.
+    pub fn user_slices_laid_out(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
+        let laid_out = self.laid_out();
+        self.slices.iter().map(move |s| (s.id, laid_out(s.rect)))
+    }
+    /// The user and object slices with their rectangles as laid out.
+    fn cut_slices(&self) -> Vec<(NodeId, SliceSource, Rect)> {
+        let laid_out = self.laid_out();
+        let users = self.user_slices_laid_out().map(|(id, r)| (id, SliceSource::User, r));
+        let objects = self.object_slices().into_iter().map(|(id, r)| (id, SliceSource::Object, laid_out(r)));
+        users.chain(objects).collect()
     }
     /// The slices as laid out, numbered left to right, top to bottom: the user and object slices
     /// and the auto slices filling the rest of the region (the artboards with Clip to Artboard on,
-    /// else the visible art and the slices). Empty while the document has no user or object slice.
-    pub fn slice_layout(&self) -> Vec<SliceArea> {
+    /// else the art and the slices). Empty while the document has no user or object slice.
+    ///
+    /// `art` measures what the document's art draws, brush art and effects included, which this crate
+    /// can't: `vectorcraft_render::encode::slice_layout` passes the measure web output uses. It is
+    /// called only when the art sets the region, and it does not move the user and object slices.
+    pub fn slice_layout(&self, art: impl FnOnce(&Document) -> Option<Rect>) -> Vec<SliceArea> {
         let cut = self.cut_slices();
         if cut.is_empty() {
             return vec![];
         }
         let region = if self.slices_clip_to_artboard { self.slice_clip() } else { None }
-            .or_else(|| cut.iter().fold(self.art_bounds(), |acc, (_, _, r)| craft_geom::union_opt(acc, Some(*r))));
+            .or_else(|| cut.iter().fold(art(self), |acc, (_, _, r)| craft_geom::union_opt(acc, Some(*r))));
         let rects: Vec<Rect> = cut.iter().map(|(_, _, r)| *r).collect();
         let autos = region.map(|g| auto_slices(g, &rects)).unwrap_or_default();
         let mut out: Vec<SliceArea> = cut
@@ -253,14 +390,12 @@ impl Document {
         out
     }
     /// The name web output gives slice `area`: its options' name, else `<document>_<number>`
-    /// (two digits at least, `Untitled-1_03`).
-    pub fn slice_name(&self, area: &SliceArea) -> String {
+    /// (two digits at least, `Untitled-1_03`), where `document` is the document's name without a
+    /// file extension.
+    pub fn slice_name(&self, area: &SliceArea, document: &str) -> String {
         match area.id.and_then(|id| self.slice_options(id)).filter(|o| !o.name.is_empty()) {
             Some(o) => o.name.clone(),
-            None => {
-                let stem = self.title.rsplit_once('.').map_or(self.title.as_str(), |(s, _)| s);
-                format!("{stem}_{:02}", area.number)
-            }
+            None => format!("{document}_{:02}", area.number),
         }
     }
 }
@@ -299,25 +434,35 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         if region.x1 - x > EPS {
             free.push((x, region.x1));
         }
-        // Spans continuing an open slice extend it; the others close.
+        // Spans continuing an open slice extend it; the others close. The open slices are in
+        // left-to-right order and do not overlap, so the one a span continues is found by its
+        // left edge, not by looking at every open slice for every span.
         let mut next = Vec::with_capacity(free.len());
+        let mut continued = vec![false; open.len()];
+        let mut count = done.len() + open.len();
         for (a, b) in free {
-            if done.len() + open.len() + next.len() >= MAX_AUTO_SLICES {
-                break;
-            }
-            match open.iter().position(|r: &Rect| (r.x0 - a).abs() <= EPS && (r.x1 - b).abs() <= EPS) {
+            let from = open.partition_point(|r: &Rect| r.x0 < a - EPS);
+            let found = (from..open.len())
+                .take_while(|&i| open[i].x0 <= a + EPS)
+                .find(|&i| !continued[i] && (open[i].x1 - b).abs() <= EPS && (open[i].x0 - a).abs() <= EPS);
+            match found {
                 Some(i) => {
-                    let mut r = open.swap_remove(i);
+                    continued[i] = true;
+                    let mut r = open[i];
                     r.y1 = y1;
                     next.push(r);
                 }
-                None => next.push(Rect::new(a, y0, b, y1)),
+                None if count < MAX_AUTO_SLICES => {
+                    next.push(Rect::new(a, y0, b, y1));
+                    count += 1;
+                }
+                None => continue,
             }
         }
-        done.append(&mut open);
+        done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
-        if done.len() + open.len() >= MAX_AUTO_SLICES {
+        if count >= MAX_AUTO_SLICES {
             break;
         }
     }

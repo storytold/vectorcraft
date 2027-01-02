@@ -28,7 +28,7 @@ pub const REACH: f64 = 8.0;
 /// The smallest tile (source size plus spacing) a spacing slider leaves, in points.
 const MIN_TILE: f64 = 0.01;
 
-/// The most rows or columns a grid repeat has (as `object.repeat.options` clamps them).
+/// The most rows or columns `object.repeat.options` accepts.
 const MAX_COUNT: f64 = 500.0;
 
 /// A control of [`GridHandles`].
@@ -110,7 +110,7 @@ impl GridHandles {
         }
         let frame = match frame {
             Some(f) => aabb(f.corners())?,
-            None => n.geometric_bounds_with(&doc.symbol_boxes())?,
+            None => n.geometric_bounds_with(doc.node_boxes().of(n))?,
         };
         let gap = HANDLE_GAP / zoom;
         let (rows, cols) = (rows.clamp(1, 500), cols.clamp(1, 500));

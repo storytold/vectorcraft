@@ -10,12 +10,18 @@ publish = false
 workspace = true
 
 # A COM server DLL that Explorer loads; on other systems it builds the parts the tests check.
+# `cargo test --doc` can't read the documentation of a cdylib.
 [lib]
 crate-type = ["cdylib"]
+doctest = false
 
 # PNG decoding of the picture `vectorcraft-cli thumbnail` writes. MIT OR Apache-2.0.
 [dependencies]
 png = "0.18"
+
+# The DLL's version resource; build.rs only uses it when targeting Windows. MIT.
+[build-dependencies]
+winresource = "0.1"
 
 # IThumbnailProvider, IInitializeWithStream, the class factory, DIB sections and the registry.
 # MIT OR Apache-2.0.
@@ -31,3 +37,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-core = "0.62"
+
+# The file outside this crate that its build script compiles, for CI's test selection.
+[package.metadata.craft]
+reads = ["packaging/windows/version_resource.rs"]

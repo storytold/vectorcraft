@@ -17,18 +17,18 @@ use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup, Swatch};
 use craft::ui::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog};
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
-use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MAX_PENS, TOLERANCE_RANGE};
-use vectorcraft_cad::hpgl::{Origin, Version};
+use vectorcraft_cad::hpgl::write::MAX_PENS;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::links::LinkBase;
+use vectorcraft_ui_dialogs::drawing_options::{hpgl_defaults, hpgl_rows};
 
-use super::dxf_options::{check_param, choice_param};
 use super::export_host::{self, After, Export, Open};
 use super::form;
 use crate::{VectorcraftApp, io};
@@ -44,36 +44,19 @@ const SET_ASIDE: &str = "__pens";
 /// Why Pen Table could not start from the art's pens, shown under the Pens row.
 const PEN_ERROR: &str = "__penError";
 
-/// The Origin menu's names, in [`Origin::ALL`] order.
-pub(crate) const ORIGIN_NAMES: [&str; 2] = ["Bottom Left", "Center"];
-
 /// The options a first HP-GL Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
-    let mut m = Map::new();
-    for (k, v) in [
-        ("hpglVersion", json!(Version::default().id())),
-        ("curveTolerance", json!(DEFAULT_TOLERANCE)),
-        ("origin", json!(Origin::default().id())),
-        ("pens", Value::Null),
-        ("sortPaths", json!(false)),
-        ("insideFirst", json!(false)),
-    ] {
-        m.insert(k.into(), v);
-    }
+    let mut m = hpgl_defaults();
+    m.insert("pens".into(), Value::Null);
     m
 }
 
-/// The rows.
+/// The rows, the pens under the plot's origin.
 fn rows() -> Vec<Param> {
-    vec![
-        choice_param("hpglVersion", tl!("Version:"), Version::ALL.iter().map(|v| (v.id(), v.label()))),
-        Param::number("curveTolerance", tl!("Curve Tolerance:"), DEFAULT_TOLERANCE, 0.1, 2)
-            .bounds(Some(*TOLERANCE_RANGE.start()), Some(*TOLERANCE_RANGE.end())),
-        choice_param("origin", tl!("Origin:"), Origin::ALL.iter().map(|o| o.id()).zip(ORIGIN_NAMES)),
-        pens_param(),
-        check_param("sortPaths", tl!("Draw the Nearest Path Next")),
-        check_param("insideFirst", tl!("Draw Inner Paths First")),
-    ]
+    let mut rows = hpgl_rows();
+    let origin = rows.iter().position(|row| row.key == "origin");
+    rows.insert(origin.map_or(rows.len(), |at| at + 1), pens_param());
+    rows
 }
 
 /// Open HP-GL Options for an export whose params (path, artboard choice, any HP-GL option) are
@@ -165,7 +148,24 @@ fn pens_param() -> Param {
         shown.output
     })
     .companions([SET_ASIDE, PEN_ERROR])
+    .on_set(set_pens)
     .full_width()
+}
+
+/// Sets the pens from outside the row: `null` for One Pen per Color, or the pen table as [`MAX_PENS`] `"#rrggbb"`
+/// colors at most. The row's other fields are its own.
+fn set_pens(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key != "pens" {
+        return Err(FieldRefusal::ReadOnly.message(key));
+    }
+    let hex = |digits: &str| digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_hexdigit());
+    let color = |pen: &Value| pen.as_str().and_then(|pen| pen.strip_prefix('#')).is_some_and(hex);
+    let table = value.as_array().is_some_and(|pens| (1..=MAX_PENS).contains(&pens.len()) && pens.iter().all(color));
+    if !table && !value.is_null() {
+        return Err(format!("{}: it takes null or a list of 1 to {MAX_PENS} #rrggbb colors", FieldRefusal::Rejects(&value).message(key)));
+    }
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
 }
 
 /// What the pens rows asked for in one run.
@@ -293,7 +293,7 @@ pub(super) fn pen_ask(app: &mut VectorcraftApp, id: DialogId, selection: bool) {
 pub(super) fn automatic_pens(app: &VectorcraftApp, fields: &DialogFields, selection: bool) -> Result<Vec<String>, String> {
     let st = app.session.active().ok_or("no document")?;
     let (doc, params) = source(st, fields, selection)?;
-    fileio::hpgl::automatic_pens(&doc, &params)
+    fileio::hpgl::automatic_pens(&doc, &params, LinkBase::of(st))
 }
 
 /// The document an export from a dialog holding `fields` writes and the export params it reads, as
@@ -311,7 +311,7 @@ fn source<'a>(
         let doc = fileio::export_source(st, &params).map_err(|e| e.to_string())?;
         return Ok((doc, params));
     }
-    let (doc, _) = fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?;
+    let (doc, _) = fileio::selection_doc(st, "document.exportSelection", "hpgl").map_err(|e| e.to_string())?;
     Ok((std::borrow::Cow::Owned(doc), params))
 }
 
@@ -376,7 +376,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let st = app.session.active().ok_or("no document")?;
     // A bad option or artboard choice, nothing selected, or no art to export keeps the dialog open.
     let (source, checked) = source(st, fields, open.selection)?;
-    fileio::hpgl::check(&source, &checked)?;
+    fileio::hpgl::check(&source, &checked, LinkBase::of(st))?;
     let remembered = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let exported = super::export_as::exported(open.selection, params);
     let f = fileio::format("hpgl").ok_or("no HP-GL encoder")?;
@@ -384,7 +384,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     // The options are remembered once the file is known (a save panel answers later); a panel that closes without
     // a file shows the dialog again (`export_host::pump`), and the options remembered before stay.
     app.export_dialogs.1 = Some(Asked { doc: *doc, selection: open.selection, fields: fields.clone() });
-    let r = io::export_path(app, path, f, move |app, path| {
+    let r = io::export_path(app, path, f, None, move |app, path| {
         app.export_dialogs.1 = None;
         let before = std::mem::replace(&mut app.ui.hpgl_options, remembered);
         let r = io::export(app, Some("hpgl"), Some(path), &exported);
