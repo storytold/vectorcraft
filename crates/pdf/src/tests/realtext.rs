@@ -955,30 +955,43 @@ fn a_later_glyph_tells_which_of_two_versions_has_drawn_a_ligature() {
     }
 }
 
-/// The marks of a column are placed by the cells of the version of their font that a later mark tells, where the
-/// version of the family and style has the form of the first mark in a shorter cell, or gives it by a feature for
-/// level type and so has no cell for it.
+/// Adds two versions of `family`. The first one, which the family and style give, is made from `base` and has the
+/// `features`: lookup 0 gives the form of ！ and lookup 1 that of ？. The second one has both forms for a column, in
+/// deeper cells, and another form of ？.
+fn add_cell_versions(family: &str, base: Option<Vec<u8>>, features: &[(&[u8; 4], &[u16])]) {
+    use vectorcraft_text::test_fonts::{Substitution, tall_punctuation_font, with_features};
+    let db = FontDb::global();
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let both: &[(&[u8; 4], &[u16])] = &[(b"vert", &[0, 1])];
+    for (version, base, form, features) in [("Version 1.000", base, 'J', features), ("Version 2.000", tall_punctuation_font(), 'L', both)] {
+        let forms = [Substitution::Single(&[('!', 'I')]), Substitution::Single(&[('?', form)])];
+        db.add_font(with_features(&base.unwrap(), (family, "Regular", version, postscript.as_str()), features, &forms).unwrap());
+    }
+    assert_eq!(db.face(family, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
+}
+
+/// Two marks in a column, in `version` of `family`.
+fn marks_in_a_column(family: &str, version: &str) -> Document {
+    let st = CharStyle { font_family: family.into(), font_version: Some(version.into()), ..style(24.0) };
+    doc(vec![TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "！？", st) }])
+}
+
+/// The marks of a column are placed by the cells of the version of their font that a later mark tells. The version
+/// of the family and style has the form of the first mark in a shorter cell, gives it by a feature for level type,
+/// or draws it by default. It has no cell for the mark in the last two cases.
 #[test]
 fn a_column_takes_the_cells_of_the_version_that_a_later_mark_tells() {
-    use vectorcraft_text::test_fonts::{Substitution, tall_punctuation_font, vertical_punctuation_font, with_features};
+    use vectorcraft_text::test_fonts::{upright_punctuation_font, vertical_punctuation_font};
     const SHORTER: &str = "Cell Versiontest Sans";
-    const WITHOUT: &str = "Cell Featuretest Sans";
-    let db = FontDb::global();
-    let by_vert: &[(&[u8; 4], &[u16])] = &[(b"vert", &[0, 1])];
-    let by_set: &[(&[u8; 4], &[u16])] = &[(b"ss01", &[0]), (b"vert", &[1])];
-    for (family, postscript, older) in [(SHORTER, "CellVersiontestSans-Regular", by_vert), (WITHOUT, "CellFeaturetestSans-Regular", by_set)] {
-        // The form of the question mark is another one in each version.
-        for (version, base, form, features) in
-            [("Version 1.000", vertical_punctuation_font(false), 'J', older), ("Version 2.000", tall_punctuation_font(), 'L', by_vert)]
-        {
-            let forms = [Substitution::Single(&[('!', 'I')]), Substitution::Single(&[('?', form)])];
-            db.add_font(with_features(&base.unwrap(), (family, "Regular", version, postscript), features, &forms).unwrap());
-        }
-        assert_eq!(db.face(family, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
-    }
-    for (family, version, readings) in [(SHORTER, "Version 1.000", 1), (SHORTER, "Version 2.000", 2), (WITHOUT, "Version 2.000", 2)] {
-        let st = CharStyle { font_family: family.into(), font_version: Some(version.into()), ..style(24.0) };
-        let d = doc(vec![TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "！？", st) }]);
+    const FEATURE: &str = "Cell Featuretest Sans";
+    const DEFAULT: &str = "Cell Defaulttest Sans";
+    add_cell_versions(SHORTER, vertical_punctuation_font(false), &[(b"vert", &[0, 1])]);
+    add_cell_versions(FEATURE, vertical_punctuation_font(false), &[(b"ss01", &[0]), (b"vert", &[1])]);
+    add_cell_versions(DEFAULT, upright_punctuation_font(), &[(b"vert", &[1])]);
+    for (family, version, readings) in
+        [(SHORTER, "Version 1.000", 1), (SHORTER, "Version 2.000", 2), (FEATURE, "Version 2.000", 2), (DEFAULT, "Version 2.000", 2)]
+    {
+        let d = marks_in_a_column(family, version);
         let bytes = pdf(&d, false).bytes;
         let before = imports_of(&bytes);
         let back = import_as(&bytes, TextAs::Text);
@@ -986,6 +999,23 @@ fn a_column_takes_the_cells_of_the_version_that_a_later_mark_tells() {
         assert_eq!(texts(&back), ["！？"], "{family}, {version}");
         assert_same_glyphs(&d, &back, &format!("{family}, {version}"));
     }
+}
+
+/// A file with vertical writing places the marks of a column by its own metrics. Its pages are read once, also when a
+/// later mark tells a version of the font that gives an earlier one a cell.
+#[test]
+fn a_column_placed_by_the_metrics_of_the_file_is_read_once() {
+    use vectorcraft_text::test_fonts::vertical_punctuation_font;
+    const FAMILY: &str = "Cell Metricstest Sans";
+    add_cell_versions(FAMILY, vertical_punctuation_font(false), &[(b"ss01", &[0]), (b"vert", &[1])]);
+    let mut bytes = pdf(&marks_in_a_column(FAMILY, "Version 2.000"), false).bytes;
+    let encoding = b"/Identity-H";
+    let at = bytes.windows(encoding.len()).position(|name| name == encoding).expect("the encoding of the font");
+    bytes[at + encoding.len() - 1] = b'V';
+    let before = imports_of(&bytes);
+    let back = import_as(&bytes, TextAs::Text);
+    assert_eq!(imports_of(&bytes) - before, 1, "how often the pages are read");
+    assert_eq!(texts(&back).concat(), "！？");
 }
 
 /// A vertical form chosen in level type opens in the version of its font that a later glyph tells, as the glyph that

@@ -250,9 +250,14 @@ impl DrawnForm {
 /// The font and the glyph of a file, the installed face and the characters that a form is looked for with.
 type Looked = (u128, u32, u32, String);
 
+/// The font and the glyph of a file, and the characters that it draws.
+type PlacedGlyph = (u128, u32, String);
+
 /// The forms that the glyphs of a file draw their characters in, each looked for once.
 pub(crate) struct FormSearch {
     found: RefCell<HashMap<Looked, Option<Arc<DrawnForm>>>>,
+    /// The form that each glyph was last placed in.
+    placed: RefCell<HashMap<PlacedGlyph, Option<Arc<DrawnForm>>>>,
     /// How many more times a glyph is looked for among those the features of a face give.
     left: Cell<usize>,
     /// Whether one was not looked for because there was no search left, or was not found where the search
@@ -262,7 +267,7 @@ pub(crate) struct FormSearch {
 
 impl FormSearch {
     pub fn new() -> Self {
-        Self { found: RefCell::default(), left: Cell::new(max_form_searches()), cut_short: Cell::new(false) }
+        Self { found: RefCell::default(), placed: RefCell::default(), left: Cell::new(max_form_searches()), cut_short: Cell::new(false) }
     }
 
     /// The form that glyph `glyph` of font `font` draws `text` in, when a feature of `face` gives it
@@ -281,15 +286,28 @@ impl FormSearch {
     }
 
     /// Makes `form` the one that `face` gives for the same glyph of the file. It stays as it is when that face
-    /// has none. Gives whether its cell in a column is another one in `face`, also when only one of the two faces
-    /// gives it a cell.
-    pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) -> bool {
-        let found = self.find(form.drawn_by, face, &form.text, || form.outline.clone());
-        let moved = found.as_ref().and_then(|found| found.column) != form.column;
-        if let Some(found) = found {
+    /// has none.
+    pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) {
+        if let Some(found) = self.find(form.drawn_by, face, &form.text, || form.outline.clone()) {
             *form = found;
         }
-        moved
+    }
+
+    /// Notes that glyph `glyph` of font `font`, which draws `text`, was placed by the cell that `form` has in a
+    /// column, or on a horizontal line when it has none.
+    pub fn note_placed(&self, (font, glyph): (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>) {
+        self.placed.borrow_mut().insert((font, glyph, text.to_string()), form.cloned());
+    }
+
+    /// Was a glyph of font `font` [placed](Self::note_placed) by another cell than the one `face` gives it, or
+    /// does only one of the two exist? A glyph that no form was looked for in `face` counts as placed right.
+    pub fn is_moved_by(&self, font: u128, face: &FontFace) -> bool {
+        let (placed, found) = (self.placed.borrow(), self.found.borrow());
+        let cell = |form: &Option<Arc<DrawnForm>>| form.as_ref().and_then(|form| form.column);
+        placed.iter().filter(|((of, ..), _)| *of == font).any(|((_, glyph, text), before)| {
+            let now = found.get(&(font, *glyph, face.id(), text.clone()));
+            now.is_some_and(|now| cell(now) != cell(before))
+        })
     }
 
     /// Could a form have been missed because of a limit on the searches or on one of them?
@@ -939,7 +957,7 @@ mod tests {
         let told = |form: &DrawnForm| (form.font(), form.face.id(), form.sets.first().cloned());
         assert_eq!(told(&form), (1, older.id(), Some(vec!["dlig".to_string()])));
         for face in [newer.clone(), db.face(SANS, "Regular").expect("a bundled face")] {
-            assert!(!search.take_face(&mut form, &face), "a ligature has no cell in a column");
+            search.take_face(&mut form, &face);
             assert_eq!(told(&form), (1, newer.id(), Some(vec!["ss01".to_string()])), "after {}", face.family);
         }
     }

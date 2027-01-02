@@ -4653,8 +4653,8 @@ impl<'p> Builder<'p> {
 
     /// The type in the font of `look` is set in `face` from the glyph on that is being read. Where the glyphs
     /// before it took another face, those in the open and parked lines and in the open span take this one too,
-    /// each in the form that it gives them. Their places stay. When `face` gives one of them another cell in a
-    /// column than the one it was placed by, or only one of the two faces gives it a cell, the pages are to be
+    /// each in the form that it gives them. Their places stay. When `face` gives a glyph before it another cell in
+    /// a column than the one it was placed by, or only one of the two faces gives it a cell, the pages are to be
     /// read again ([`Self::faces_to_read_with`]).
     fn settle_face(&mut self, look: &Look, face: &Arc<vectorcraft_text::FontFace>) {
         if self.settled.get(&look.font).is_some_and(|before| before.id() == face.id()) {
@@ -4663,17 +4663,25 @@ impl<'p> Builder<'p> {
         if self.settled.insert(look.font, face.clone()).is_none() {
             return;
         }
-        let moved = std::cell::Cell::new(false);
         let take_form = |form: &mut Arc<DrawnForm>| {
-            if form.font() == look.font && self.forms.take_face(form, face) {
-                moved.set(true);
+            if form.font() == look.font {
+                self.forms.take_face(form, face);
             }
         };
         for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
             line.take_face(look, take_form);
         }
         self.actual.take_face(look, take_form);
-        self.cells_moved |= moved.get();
+        self.cells_moved |= self.forms.is_moved_by(look.font, face);
+    }
+
+    /// Notes the `form` that a glyph, by its font and its id, draws `text` in, if the glyph is placed `by_form`:
+    /// one that the file sets vertically is placed by the metrics of the file. Only for a font whose face a later
+    /// glyph can still tell.
+    fn note_placed(&mut self, glyph: (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>, by_form: bool) {
+        if by_form && self.undecided.contains_key(&glyph.0) {
+            self.forms.note_placed(glyph, text, form);
+        }
     }
 
     /// The face of the type in each embedded font, to read the pages again with them. `None` when each
@@ -5010,6 +5018,7 @@ impl<'p> Builder<'p> {
         };
         if let Some(face) = &told {
             self.settle_face(&look, face);
+            self.note_placed((key, glyph), &text, form.as_ref(), !upright && drawn.is_some());
         }
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);

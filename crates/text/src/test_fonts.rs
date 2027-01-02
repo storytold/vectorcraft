@@ -740,6 +740,17 @@ pub const VERTICAL_PUNCTUATION_FAMILY: &str = "Punctuationtest Sans";
 /// 「 uses L and ー uses a hyphen. Optionally `vert` substitutes I/J for !/?, so tests
 /// exercise both nominal fallbacks and actual vertical substitutions without OS fonts.
 pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
+    punctuation_font(alternates, '!')
+}
+
+/// [`vertical_punctuation_font`] without vertical forms. It draws ！ by default with the glyph of I, the one that
+/// the other font has for a column.
+pub fn upright_punctuation_font() -> Option<Vec<u8>> {
+    punctuation_font(false, 'I')
+}
+
+/// [`vertical_punctuation_font`] with the glyph of `exclamation` for ！.
+fn punctuation_font(alternates: bool, exclamation: char) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
     use write_fonts::tables::gsub::{Gsub, SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList};
     use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
@@ -748,7 +759,8 @@ pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let charmap = font.charmap();
-    let mapping = [('！', '!'), ('？', '?'), ('「', 'L'), ('ー', '-'), ('!', '!'), ('?', '?'), ('I', 'I'), ('J', 'J'), ('L', 'L'), ('-', '-')];
+    let mapping =
+        [('！', exclamation), ('？', '?'), ('「', 'L'), ('ー', '-'), ('!', '!'), ('?', '?'), ('I', 'I'), ('J', 'J'), ('L', 'L'), ('-', '-')];
     let mappings = mapping.into_iter().map(|(c, source)| Some((c, write_fonts::types::GlyphId::new(charmap.map(source)?.to_u32()))));
     let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
     let family = VERTICAL_PUNCTUATION_FAMILY;
