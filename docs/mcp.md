@@ -4877,7 +4877,8 @@ For `transparentImages: "flatten"`, one save (all chosen artboards together) can
 512 Mi pixels (536,870,912 pixels, counting both renders for each image) and spend up to 2^28
 image-object visits: structural visits for each image plus the expanded art in its paint prefix,
 including masks, symbols for each instance, an upper bound on 9-slice pieces, inline graphics,
-and the copies drawn by live blends and repeats. A save exceeding
+and the copies drawn by live blends, repeats and Intertwine. When template layers exist, the
+filtering passes over stored art also count; template art is rendered for images on template layers. A save exceeding
 either limit is refused; `transparentImages: "omit"` avoids these flattening limits by leaving
 the see-through images out instead. Other export limits still apply.
 VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
