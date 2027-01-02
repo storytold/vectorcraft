@@ -843,7 +843,7 @@ fn names_one_error(pattern: &[u8]) -> bool {
 }
 
 /// The arms of the `match` whose block opens at `open`: the pattern of each with its guard, and its body.
-fn arms(m: &[u8], open: usize) -> Vec<(Span, Span)> {
+pub(super) fn arms(m: &[u8], open: usize) -> Vec<(Span, Span)> {
     let Some(close) = matching(m, open) else { return vec![] };
     let mut found = vec![];
     let (mut at, mut from) = (open + 1, open + 1);
