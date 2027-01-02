@@ -17699,9 +17699,9 @@ and those of the object shape the outline of the clip group, the gradient fits t
 box, as the canvas paints the fill; the expanded art does not keep them. Copies that a Transform effect of the object
 makes and that the canvas paints one by one, such as copies with a gradient, a shadow or an opacity below 100, become
 separate objects, each with its own expanded fill. Gradient fills expand first and pattern fills after
-them. In each of these two steps, the art that replaces one path can hold 4,000,000 objects. The expanded fills of all its
-copies count together with the fills and strokes that stay and with the objects of opacity masks, and an expanded image
-counts once for each place where it is drawn.
+them. In each of these two steps, the art that replaces a path with copies or other separate pieces can hold 4,000,000
+objects. The expanded fills of all the pieces count together with the fills and strokes that stay and with the objects of
+opacity masks, and an expanded image counts once for each place where it is drawn.
 Copies that the first step made into separate objects count one by one in the second. The fills that a step would take
 past the limit stay, with the warning for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
 `object.expand.info` answers which options have something to expand in the selection
@@ -18649,8 +18649,10 @@ both scrubbed, and trims and joins those. Only when it finds none does it join t
 whose path it can remove: not one on a clipping path that the first path is not in. With more than 64 open subpaths among the
 paths it works on, also ones the scrub does not touch, it does not look for crossings and only joins ends. When the first end is on a clipping path, the
 other path is added to that one. It does not trim a crossing of a clipping path with a path outside it. When nothing is left
-to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere. The first
-path is kept. The other one is removed when it has no other subpaths, and so is its compound path when it was the only member.
+to join it returns `{id: null}`. Two paths in the same clipping path, and two ends of one path, join as elsewhere. Of two
+crossing paths, the one that is first in the selection is kept, or the lower one when nothing is selected. Otherwise the path
+of the first end along the scrub is kept. The other path is removed when it has no other subpaths, and so is its compound
+path when it was the only member.
 A compound path stays when its member is the path that is kept.
 
 `path.freehand` with `dot: true` draws a dot: its one point becomes a new open path of one zero-length segment (two
@@ -19407,8 +19409,8 @@ one set of marks: around the object without its copies when Crop Marks is listed
 all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
 draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
 and around all the copies that one listed before the 3D effect makes. The marks around each copy of type or a symbol
-instance in perspective are on the plane with the copy. Both are drawn above all the copies. When the art that a copy shows
-or its marks reach past the horizon (art that a clipping path hides does not count), when the 3D effect is on a fill or stroke, when a symbol in perspective shows an object with a
+instance in perspective are on the plane with the copy. Both are drawn above all the copies. When a copy or its marks
+reach past the horizon (a clip group or clipping layer counts by its clipping path, not by the art in it), when the 3D effect is on a fill or stroke, when a symbol in perspective shows an object with a
 3D effect, or when the copies with their marks go past the limits on what effects make, one set goes around the object
 without its copies. With the 3D effect on a fill or stroke and Crop Marks listed after the Transform effect, that set
 goes around all the copies.
@@ -22436,8 +22438,8 @@ fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpa
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. The mesh covers the art and about `expand` points around it. The mesh uses
 whole cells, so its edge is approximate. Every pin must be on the mesh. A pin off the mesh is an error that names it,
-and nothing changes. A saved step without `rest: true`, as in an action, is not checked when it plays: one with a pin off the
-mesh still warps the art. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
+and nothing changes. A saved step without `rest: true`, as in an action, is not checked when it plays: a pin off the mesh has
+no effect there, and the other pins warp the art. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
 a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
 `angles: [90]` turns the art a quarter turn around it. `press_key` Escape between two `pointer_gesture` calls of a
 pin drag or a turn cancels it: the art, its pins and the selected pins go back to how the press found them, and no
