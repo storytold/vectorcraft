@@ -43,14 +43,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{locals, path_start, plain_let};
+use super::flow::{callables, lent, locals, path_start, plain_let, writes};
 use super::os_paths::operand_boundary;
 use super::random_source::captures;
 use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
     closure_param_patterns, enclosing_open, find, find_all, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_at, norm, norm_words, pattern_binds, pattern_names, skip_ws, split_args, statement_end, unescape, words,
+    matching, name_at, norm, norm_words, pattern_binds, pattern_names, skip_ws, split_args, statement_end, statement_start, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1378,9 +1378,11 @@ fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
 }
 
 /// The names in the function `m[open..close]` whose values come from its caller: those of the parameters in `list`, and
-/// those that a `let` gives a value made from one of them.
+/// those of the locals that a `let` or a later change gives a value made from one of them.
 fn from_parameters(file: &File, list: Span, (open, close): Span) -> BTreeSet<String> {
     let m = &file.m;
+    let all = callables(m);
+    let statement = |at: usize| (statement_start(m, open, at), statement_end(m, at));
     let list = String::from_utf8_lossy(&m[list.0..list.1]);
     let mut asked: BTreeSet<String> = closure_param_patterns(&list).into_iter().flat_map(pattern_names).collect();
     for at in words(m, b"let", open, close) {
@@ -1394,7 +1396,12 @@ fn from_parameters(file: &File, list: Span, (open, close): Span) -> BTreeSet<Str
             },
             |(name, value)| (vec![name], value),
         );
-        if reads_one(file, &asked, value) {
+        // `wanted = name` and `wanted.push_str(name)`.
+        let changed = names.iter().any(|name| {
+            let mut places = writes(m, &all, name, (at, close)).map(|(place, _)| place).chain(lent(m, &all, name, (at, close)));
+            places.any(|place| reads_one(file, &asked, statement(place)))
+        });
+        if changed || reads_one(file, &asked, value) {
             asked.extend(names);
         }
     }
@@ -2135,7 +2142,16 @@ mod tests {
             ("let child: Option<OsString> = std::env::var_os(CHILD);\n    if child.is_some_and(|v| v == name) { return true; }", 1),
             ("if let Some(child) = std::env::var_os(CHILD) { return child == name; }", 1),
             ("let wanted = format!(\"{name}=1\");\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }", 1),
+            (
+                "let mut wanted = String::new();\n    wanted.push_str(name);\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                1,
+            ),
+            ("let mut wanted = \"\";\n    wanted = name;\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }", 1),
             // A text that is the same for each test tells none apart.
+            (
+                "let mut wanted = String::new();\n    wanted.push_str(\"1\");\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                0,
+            ),
             ("if std::env::var_os(CHILD).is_some_and(|v| v == \"1\") { return true; }", 0),
             ("if !name.is_empty() && std::env::var(CHILD).as_deref() == Ok(\"1\") { return true; }", 0),
             ("let child = std::env::var_os(CHILD);\n    if child.is_some_and(|v| v == \"1\") { return true; }", 0),

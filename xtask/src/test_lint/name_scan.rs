@@ -149,7 +149,7 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize
         let head = &m[..open];
         let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
         let in_range = (from..at).any(|i| m[i..at].starts_with(b"..") && own(&i));
-        if in_range && only_contains(m, open, at) {
+        if in_range && only_contains(m, open, (at, end)) {
             return false;
         }
         if in_closure && (in_range || matches!(&head[word..], b"take" | b"repeat_n")) {
@@ -170,13 +170,18 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize
     false
 }
 
-/// Whether the code only calls `contains` on the range with its end at `at`, in the brackets from `open`. That compares a
-/// number with both ends and goes through nothing: `(0..n).contains(&i)`, or `r.contains(&i)` after `let r = 0..n;`.
-fn only_contains(m: &[u8], mut open: usize, at: usize) -> bool {
+/// Whether the code only calls `contains` on the range whose end is the value `m[at..end]`, in the brackets from `open`.
+/// That compares a number with both ends and goes through nothing: `(0..n).contains(&i)`, or `r.contains(&i)` after
+/// `let r = 0..n;`.
+fn only_contains(m: &[u8], mut open: usize, (at, mut end): Span) -> bool {
     let asks = |end: usize| m[end..].starts_with(b".contains(");
     let groups = |open: usize| is_group(m, open) || m[..open].ends_with(b"=>");
-    let mut end = at;
+    // `match 0..n { r => … }` has another value than the range.
+    let is_range = |end: usize, close: usize| !m[end..close].contains(&b'{');
     while let Some(close) = matching(m, open).filter(|_| m[open] == b'(' && groups(open)) {
+        if !is_range(end, close) {
+            return false;
+        }
         end = close + 1;
         if asks(end) {
             return true;
@@ -185,7 +190,7 @@ fn only_contains(m: &[u8], mut open: usize, at: usize) -> bool {
         let Some(around) = enclosing_open(m, open).filter(|_| matches!(m.get(end), Some(b')' | b';'))) else { return false };
         open = around;
     }
-    let block = matching(m, open).filter(|_| m[open] == b'{').map(|close| (open, close));
+    let block = matching(m, open).filter(|_| m[open] == b'{' && is_range(end, statement_end(m, end))).map(|close| (open, close));
     let uses = block.and_then(|block| Some((block, local_at(m, open, at)?))).map(|(block, local)| (uses_of(m, block, &local, end), local.1.len()));
     uses.is_some_and(|(uses, len)| uses.into_iter().all(|at| asks(at + len)))
 }
@@ -300,6 +305,8 @@ mod tests {
             "for i in items {\n    if !out.iter().take(8).filter(|o| (0..out.len()).any(|k| k == o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| all_of(0..out.len()).contains(&o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| { let r = 0..out.len(); r.contains(&o.at) && r.rev().any(|k| k == o.at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { let r = match 0..out.len() { all => kept(all) }; r.contains(&o.at) }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| (match 0..out.len() { all => kept(all) }).contains(&o.at)).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The closure has a block.
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| { 0..out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..{ note(1); out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
