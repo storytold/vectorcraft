@@ -752,23 +752,23 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
 pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
-    runs(m, all, at, (pos, true), idle)
+    is_run(m, all, at, (pos, true), idle)
 }
 
 /// Whether the code at `at` runs before `pos`, which comes after it. Unlike for [`can_run`], the name of a closure around
 /// `at` has to be used between the two.
 pub(super) fn runs_before(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
-    runs(m, all, at, (pos, false), &mut BTreeSet::new())
+    is_run(m, all, at, (pos, false), &mut BTreeSet::new())
 }
 
 /// [`can_run`] with `later` set, and [`runs_before`] without it.
-fn runs(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>) -> bool {
+fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {
         return false;
     }
-    let Some(own) = own else { return !is_dropped(m, all, span) && runs(m, all, span.0, (pos, later), idle) };
+    let Some(own) = own else { return !is_dropped(m, all, span) && is_run(m, all, span.0, (pos, later), idle) };
     let name = all[own].name.as_str();
     let is_use = |at: usize| {
         let head = m[..at].trim_ascii_end();
@@ -779,7 +779,7 @@ fn runs(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle
     name != "_"
         && words(m, name.as_bytes(), span.1, end)
             .into_iter()
-            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && runs(m, all, at, (pos, later), idle))
+            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && is_run(m, all, at, (pos, later), idle))
 }
 
 /// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is

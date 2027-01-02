@@ -15,8 +15,8 @@ use super::command_params::literal;
 use super::flow::{Source, Span, arguments, callables, receiver, source, unborrowed};
 use super::loops::{checked_open, shipped};
 use super::{
-    File, Hit, Rule, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_at, name_byte, skip_turbofish, skip_ws,
-    split_args, statement_start, unescape, words,
+    File, Hit, Rule, arm_end, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_at, name_byte, skip_turbofish,
+    skip_ws, split_args, statement_start, unescape, words,
 };
 
 /// The methods that give the text of a path.
@@ -92,7 +92,14 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
             return Some(value);
         } else {
             let open = from + m[from..to].iter().position(|&c| c == b'{')?;
-            matching(m, open).filter(|&close| close + 1 == to)?;
+            if matching(m, open)? + 1 != to {
+                // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
+                let given = |at: usize| {
+                    let colon = skip_ws(m, at + name.len());
+                    (m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':')).then(|| (colon + 1, arm_end(m, colon + 1)))
+                };
+                return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, field));
+            }
             value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
                 let (start, end) = name_at(m, from);
                 let colon = skip_ws(m, end);
@@ -225,6 +232,7 @@ mod tests {
             r#"    let pair = ("a", dir.to_string_lossy()); pair.1.replace('\\', "/")"#,
             r#"    let pair = ("a", (dir.to_string_lossy(), 1)); pair.1.0.replace('\\', "/")"#,
             r#"    let link = Link { id: 1, text: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { text: name() } } else { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
             r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
             // The block of another system, and of a condition that also holds there.
@@ -257,6 +265,7 @@ mod tests {
             r#"    dir.to_string_lossy().replace(r"\\", "/")"#,
             r#"    let pair = (dir.to_string_lossy(), r"a\b"); pair.1.replace('\\', "/")"#,
             r#"    let link = Link { text: r"a\b", dir: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,
             r#"    let text = match dir { d if d.to_str().is_some() => r"a\b", _ => r"c\d" }; text.replace('\\', "/")"#,
             r#"    link.href.replace('\\', "/")"#,

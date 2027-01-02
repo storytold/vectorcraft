@@ -22,8 +22,8 @@ use super::double_borrow::has_left;
 use super::flow::{arguments, arm_arrow, bare, closure_body, path_start, plain_let, receiver, unborrowed};
 use super::os_paths::grouping_paren;
 use super::{
-    block_statement_close, closure_body_end, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_assignment, is_ident,
-    let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    block_close, block_statement_close, closure_body_end, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_assignment,
+    is_ident, let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
     stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
@@ -308,12 +308,12 @@ fn trimmed(m: &[u8], (from, to): (usize, usize)) -> (usize, usize) {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
-/// The closures in `m[from..to]` that a `let` stores (`let draw = || field.show(ui);`) and the code after it there does
-/// not use, so that they do not run.
+/// The closures in `m[from..to]` that a `let` stores (`let draw = || field.show(ui);`) and the code after it in the
+/// block does not use, so that they do not run.
 fn stored_closures(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
     let stored = |at: usize| {
         let (name, value) = plain_let(m, at)?;
-        closure_body(m, value).filter(|_| words(m, name.as_bytes(), value.1, to.max(value.1)).is_empty()).map(|_| value)
+        closure_body(m, value).filter(|_| words(m, name.as_bytes(), value.1, block_close(m, at).max(value.1)).is_empty()).map(|_| value)
     };
     words(m, b"let", from, to).into_iter().filter_map(stored).collect()
 }
@@ -676,6 +676,7 @@ mod tests {
             "if (whole(a, value)).show(ui).changed() { save(); }",
             "Row::new().show(ui, |ui, _| { whole(a, value).show(ui); });",
             "ui.scope(|ui| { let draw = |ui| whole(a, value).show(ui); draw(ui); });",
+            "let draw = || whole(a, value).show(ui);\ndraw();",
             "ui.add(whole(a, value).enabled(on));",
             "let field = (whole(a, value));\n(field).show(ui);",
             "let field = whole(a, value).enabled(on);\nfield.show(ui);",

@@ -22,7 +22,7 @@ use std::cell::OnceCell;
 
 use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed};
 use super::loops::constant;
-use super::{File, Hit, Rule, TestFn, block_close, calls_at, contains, is_ident, literals_in, norm, unescape, words};
+use super::{File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, unescape, words};
 
 /// The commands that write the document to their `path`.
 const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveAsTemplate", "file.saveCopy"];
@@ -128,8 +128,8 @@ fn fresh_folders(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn) -> Vec<
 }
 
 /// What tells the tag `m[from..to]` from one with another value: the text of a literal, also one that a local holds, the
-/// name of a constant, or a local with the place that binds it. Another expression stands for itself as it is written.
-/// `None` for a local that gets another value.
+/// name of a constant, or a local with the last place that gives it a value. Another expression stands for itself as it
+/// is written. `None` for a local that something else changes.
 fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Option<String> {
     let m = &file.exec;
     let of_text = |(from, to): Span| literal(file, from, to).map(|text| format!("{text:?}"));
@@ -145,7 +145,11 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
     let (at, source) = binding(m, all.get_or_init(|| callables(m)), &name, start)?;
     match source {
         Some(Source::Let(value)) => of_text(value).or_else(|| Some(format!("{name}@{at}"))),
-        None if plain_let(m, at).is_some() => None,
+        None if plain_let(m, at).is_some() => {
+            let (_, value) = plain_let(m, at)?;
+            let given = words(m, name.as_bytes(), value.1, start).into_iter().rfind(|&at| is_assignment(m, skip_ws(m, at + name.len())))?;
+            Some(format!("{name}@{given}"))
+        }
         _ => Some(format!("{name}@{at}")),
     }
 }
@@ -336,6 +340,8 @@ mod tests {
             ("let (one, two) = (1, 2); let tag = name();", "tag", "", "tag", 0),
             ("let one = \"a\"; let two = \"a\";", "one", "", "two", 0),
             ("", "&name(1)", "", "&name(1)", 0),
+            ("let mut tag = \"a\"; tag = \"b\";", "tag", "", "tag", 0),
+            ("let mut tag = \"a\"; tag = \"b\";", "tag", "tag = \"c\";", "tag", 1),
             ("let tag = \"a\";", "tag", "let tag = \"b\";", "tag", 1),
             ("let tag = name();", "tag", "let tag = name();", "tag", 1),
             ("let mut tag = \"a\";", "tag", "tag = \"b\";", "tag", 1),

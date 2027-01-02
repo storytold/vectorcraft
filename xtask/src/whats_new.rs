@@ -101,7 +101,7 @@ fn has_picture(bytes: &[u8]) -> bool {
             }
             _ if !has_header => return false,
             b"IDAT" => has_data |= !data.is_empty(),
-            b"IEND" => return has_data && after.is_empty(),
+            b"IEND" => return has_data && data.is_empty() && after.is_empty(),
             _ => {}
         }
         rest = after;
@@ -130,8 +130,8 @@ struct Entry {
     picture: Option<String>,
     /// The `When` variant that says when the app shows it; none for an entry it always shows.
     when: Option<String>,
-    /// The predicate of the `#[cfg(…)]` above it; none for an entry that every build has.
-    cfg: Option<String>,
+    /// The predicate of each `#[cfg(…)]` above it; none for an entry that every build has.
+    cfgs: Vec<String>,
     /// Whether it is about a feature of an earlier version, so without a New mark.
     known: bool,
     /// The pull requests it covers.
@@ -147,16 +147,16 @@ fn parse(source: &str) -> Result<List, String> {
     }
 
     let mut entries: Vec<Entry> = vec![];
-    // The predicate of the last `#[cfg(…)]`, until a line that is not an attribute or a comment.
-    let mut cfg = None;
+    // The predicates of the last `#[cfg(…)]` lines, until a line that is not an attribute or a comment.
+    let mut cfgs = vec![];
     for (number, line) in source.lines().enumerate().map(|(i, line)| (i + 1, line.trim())) {
         if let Some(predicate) = line.strip_prefix("#[cfg(").and_then(|rest| rest.strip_suffix(")]")) {
-            cfg = Some(predicate.to_owned());
+            cfgs.push(predicate.to_owned());
         } else if !line.starts_with("#[") && !line.starts_with("//") && line != "Feature {" {
-            cfg = None;
+            cfgs.clear();
         }
         if line == "Feature {" {
-            entries.push(Entry { cfg: cfg.take(), ..Entry::default() });
+            entries.push(Entry { cfgs: std::mem::take(&mut cfgs), ..Entry::default() });
         } else if let Some(entry) = entries.last_mut() {
             if let Some(numbers) = line.strip_prefix(PULLS) {
                 let numbers = pull_numbers(numbers).ok_or_else(|| format!("{LIST}:{number}: write the pull requests as `{PULLS} #1, #2.`"))?;
@@ -212,9 +212,8 @@ fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
 /// Whether two entries can have one id: no build has both, as with `#[cfg(unix)]` and `#[cfg(not(unix))]`, or they are
 /// never in the list together, as `When` in [`LIST`] says, so one has the variant `Name` and the other `NoName`.
 fn can_share_an_id(one: &Entry, other: &Entry) -> bool {
-    if let (Some(cfg), Some(other_cfg)) = (one.cfg.as_deref(), other.cfg.as_deref())
-        && (*cfg == format!("not({other_cfg})") || *other_cfg == format!("not({cfg})"))
-    {
+    let excludes = |cfg: &String| other.cfgs.iter().any(|other| *cfg == format!("not({other})") || *other == format!("not({cfg})"));
+    if one.cfgs.iter().any(excludes) {
         return true;
     }
     let (Some(when), Some(other_when)) = (one.when.as_deref(), other.when.as_deref()) else { return false };
@@ -324,23 +323,29 @@ const DRAWING: &[Feature] = &[
     #[test]
     fn reads_the_release_and_the_entries() {
         let entries = vec![
-            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, cfg: None, known: false, pulls: vec![12, 34] },
-            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), cfg: None, known: true, pulls: vec![] },
+            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, cfgs: vec![], known: false, pulls: vec![12, 34] },
+            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), cfgs: vec![], known: true, pulls: vec![] },
         ];
         assert_eq!(list(), List { release: "0.28".into(), entries });
     }
 
     #[test]
     fn an_entry_keeps_the_cfg_above_it() {
-        let cfgs = |source: &str| parse(source).unwrap().entries.into_iter().map(|entry| entry.cfg).collect::<Vec<_>>();
-        for above in ["#[cfg(unix)]\n", "#[cfg(unix)]\n    // The window has it.\n", "#[cfg(unix)]\n    #[rustfmt::skip]\n"] {
+        let cfgs = |source: &str| parse(source).unwrap().entries.into_iter().map(|entry| entry.cfgs).collect::<Vec<_>>();
+        for (above, found) in [
+            ("#[cfg(unix)]\n", vec!["unix"]),
+            ("#[cfg(unix)]\n    // The window has it.\n", vec!["unix"]),
+            ("#[cfg(unix)]\n    #[rustfmt::skip]\n", vec!["unix"]),
+            ("#[cfg(unix)]\n    #[cfg(feature = \"avif\")]\n", vec!["unix", "feature = \"avif\""]),
+        ] {
             let source = SOURCE.replace("    Feature {\n        id: AVIF", &format!("    {above}    Feature {{\n        id: AVIF"));
-            assert_eq!(cfgs(&source), [None, Some("unix".to_owned())], "{above}");
+            let found: Vec<String> = found.into_iter().map(str::to_owned).collect();
+            assert_eq!(cfgs(&source), [vec![], found], "{above}");
         }
         // One in an entry is for the line below it.
         let inside = SOURCE.replace("        shows:", "        #[cfg(unix)]\n        shows:");
         assert_ne!(inside, SOURCE);
-        assert_eq!(cfgs(&inside), [None, None]);
+        assert_eq!(cfgs(&inside), [vec![], Vec::<String>::new()]);
     }
 
     #[test]
@@ -351,6 +356,8 @@ const DRAWING: &[Feature] = &[
             (wasm.to_owned(), format!("not({wasm})"), true),
             (wasm.to_owned(), wasm.to_owned(), false),
             (wasm.to_owned(), "not(unix)".to_owned(), false),
+            (format!("{wasm})]\n    #[cfg(unix"), format!("not({wasm}))]\n    #[cfg(unix"), true),
+            (format!("{wasm})]\n    #[cfg(unix"), format!("{wasm})]\n    #[cfg(unix"), false),
         ] {
             let feature = |cfg: &str| {
                 format!("    #[cfg({cfg})]\n    Feature {{\n        id: \"0.28.open\",\n        pictures: pictures!(\"open\"),\n    }},\n")
@@ -358,7 +365,7 @@ const DRAWING: &[Feature] = &[
             let source = format!("const RELEASE: &str = \"0.28\";\n{}{}", feature(&one), feature(&other));
             assert_eq!(problems_for(&parse(&source).unwrap(), "0.28.0").len(), usize::from(!shares), "{one} and {other}");
         }
-        let only_one = Entry { cfg: Some("unix".into()), ..Entry::default() };
+        let only_one = Entry { cfgs: vec!["unix".into()], ..Entry::default() };
         assert!(!can_share_an_id(&only_one, &Entry::default()), "every build has the other one");
     }
 
@@ -467,7 +474,7 @@ const DRAWING: &[Feature] = &[
 
     /// An entry with the id every other one of this function has.
     fn shown_when(when: &str, picture: &str, known: bool) -> Entry {
-        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), cfg: None, known, pulls: vec![] }
+        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), cfgs: vec![], known, pulls: vec![] }
     }
 
     #[test]
@@ -516,6 +523,7 @@ const DRAWING: &[Feature] = &[
             ("no header", [PNG_START, data, end].concat()),
             ("no end", [PNG_START, header, data].concat()),
             ("data after the end", [DOT, b"\0"].concat()),
+            ("data in the end", [PNG_START, header, data, b"\0\0\0\x01IEND\0", &crc32(b"IEND\0").to_be_bytes()].concat()),
             ("nothing but its start and its end", b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82".to_vec()),
             ("cut short", DOT[..50].to_vec()),
             ("text", b"not a picture".to_vec()),

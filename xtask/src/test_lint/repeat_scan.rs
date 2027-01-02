@@ -50,23 +50,25 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// the code that adds it, or a known one ends the pass.
 fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
     let (from, to) = receiver(m, at);
-    let Some(negated) = is_negated(m, from, at + name.len()) else { return false };
+    let Some((negated, loose)) = is_negated(m, from, at + name.len()) else { return false };
     let new = negated != (name == "all");
-    let Some(ends) = ending_block(m, from, to) else { return new };
+    let Some(ends) = ending_block(m, from, to) else { return new && !loose };
     // `if !ids.contains(&id) { continue; }` keeps the known ones, and a block that adds the item itself
     // can end with a `continue` too.
     let block = text(m, ends);
     let adds = scan.grows.iter().any(|grow| block.contains(&format!("{}.{grow}(", scan.list)));
-    new == adds
+    if adds { new && !loose } else { !new }
 }
 
 /// Whether the condition around the search from `from`, whose name ends at `end`, asks for the opposite of the search:
 /// `!list.contains(&item)`, `!(list.contains(&item) || full)` or `list.contains(&item) == false`. `None` when it compares
-/// the search with something else than `true` or `false`.
-fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<bool> {
+/// the search with something else than `true` or `false`. The second value tells whether the condition can also hold
+/// whatever the search finds, as `!(list.contains(&item) && full)` does.
+fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
     let mut last = matching(m, skip_turbofish(m, skip_ws(m, end)))?;
-    let mut negated = false;
+    let (mut negated, mut loose) = (false, false);
     loop {
+        let before = negated;
         let mut head = m[..from].trim_ascii_end();
         while let Some(before) = head.strip_suffix(b"!") {
             negated = !negated;
@@ -86,7 +88,9 @@ fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<bool> {
             let word = value.len() - value.iter().rev().take_while(|&&c| is_ident(c)).count();
             negated ^= differs(head.ends_with(b"=="), &value[word..])?;
         }
-        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else { return Some(negated) };
+        let with_more = || (from..last).any(|at| m[at..].starts_with(b"&&") && enclosing_open(m, at) == Some(from));
+        loose |= negated != before && m[from] == b'(' && with_more();
+        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else { return Some((negated, loose)) };
         (from, last) = (group, matching(m, group)?);
     }
 }
@@ -224,6 +228,10 @@ mod tests {
             ("!(false == ids.contains(&i.id))", 0),
             ("!ids.contains(&i.id) == false", 0),
             ("ids.contains(&i.id) == true", 0),
+            // They add an item that the list has when the other value is false.
+            ("(ids.contains(&i.id) && i.shown) == false", 0),
+            ("!(ids.contains(&i.id) && i.shown)", 0),
+            ("!(ids.contains(&i.id) || i.hidden(a && b))", 1),
             // The answer depends on another value.
             ("!(ids.contains(&i.id) == keep)", 0),
             ("keep != ids.contains(&i.id)", 0),
