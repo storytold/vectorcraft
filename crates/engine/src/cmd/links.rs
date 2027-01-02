@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. An unchanged placed document that the document still has the content of is read again only when ids names it, which also reads the files it links to that were left unread when it was read. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. An unchanged placed document that the document still has the content of is read again only when ids names it, which also reads the files it links to that were left unread when it was read. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name; that pixels which a color mask hid show, as the mask can't be made for the new ones]}",
             has_doc,
             update
         ),
@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name; that pixels which a color mask hid show, as the mask can't be made for the new ones]}",
             has_doc,
             embed
         ),
@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unembed",
             [],
             None,
-            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp (a CMYK image keeps its inks in a TIFF and has the colors the canvas shows in the other formats). Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. One undo step → {id, path}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
+            "{id?: an embedded image (default: the one selected), path?, ids?: [image ids] (instead of id; one id is the same as id), folder?} write the image's pixels to the file at path and link the image to it, keeping its bounds (an image changed by Perspective Distort or Free Distort keeps its corners). The image is written as stored (PNG, JPEG, GIF, WebP or TIFF; as PNG when that format is not one of VectorCraft's raster file formats) when path has no extension or names the stored format, and converted when path ends in another of .png/.jpg/.jpeg/.gif/.webp/.tif/.tiff/.bmp (a CMYK image keeps its inks in a TIFF and has the colors the canvas shows in the other formats). Written as stored (here and with folder), an image from a PSD or PSB file keeps the clip group of the clipping path that file names, and the file written keeps the path, so Open, Place, Relink and Update Links read the file with that clip group (drawn through a distorted image's corners); a converted file holds no clipping path, and the clip group becomes a plain group. A clipping mask released, edited or made in the document stays as it is, in either case. A color mask stays as it is when the image is written as stored, and is made again for the pixels of another file. One undo step → {id, path, warnings?: [that pixels which a color mask hid show, as the mask can't be made for the file's pixels]}; no path → {name, dataBase64} (nothing changes: there is no file to link to). With folder: write each embedded image of ids or id (default: the selected embedded images) to a new file in folder, as stored (as PNG when that format is not one of VectorCraft's raster file formats), named after the image (characters a file name can't hold become _; Image when nothing is left), with Name 2 … Name 99 when the name is taken; a file already there is never replaced. Linked images among ids are left as they are. Each image links to its file and keeps its bounds (a distorted image its corners). One undo step (undo does not remove the files); when a file can't be written, the files this call wrote are removed and nothing changes → {unembedded: [{id, path}], skipped: [ids of linked images], warnings?: [as with path]}; id with ids, path with folder, and ids of more or fewer than one image without folder are errors",
             has_doc,
             unembed
         ),
@@ -654,6 +654,32 @@ pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Documen
     }
     art.write_back(d);
     out
+}
+
+/// [`editing_brush_art`] for an edit whose `f` gives images new pixels: the color masks of all the
+/// art of `d`, the art of the stored brushes included, are made for them. Returns whether an image
+/// now shows pixels that its mask hid ([`super::refresh_color_masks`]), which the command reports
+/// with [`lost_mask_note`].
+fn giving_pixels(d: &mut Document, f: impl FnOnce(&mut Document) -> Result<()>) -> Result<bool> {
+    editing_brush_art(d, |d| {
+        let before = d.clone();
+        f(d)?;
+        Ok(super::refresh_color_masks(Some(&before), d))
+    })
+}
+
+/// What a reply lists in its `warnings` after an edit in which a color mask was `lost`
+/// ([`giving_pixels`]).
+fn lost_mask_note(lost: bool) -> Option<String> {
+    lost.then(|| super::MASK_NOT_MADE.to_owned())
+}
+
+/// `reply` with [`lost_mask_note`] in its `warnings`, for a command that has no others.
+fn with_lost_mask_note(mut reply: Value, lost: bool) -> Value {
+    if let Some(note) = lost_mask_note(lost) {
+        reply["warnings"] = json!([note]);
+    }
+    reply
 }
 
 /// Of `ids`, the objects of `d` outside the layer tree (where [`Document::node`] finds none).
@@ -1735,7 +1761,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
         },
     );
-    if keys.is_empty() && svg_candidates.is_empty() && decoded.primary_notes.notes.is_empty() {
+    if keys.is_empty() && svg_candidates.is_empty() && decoded.primary_notes.notes.is_empty() && !decoded.mask_lost {
         return (Cow::Borrowed(d), vec![]);
     }
     let mut recovered = BTreeMap::new();
@@ -1777,6 +1803,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
     decoded.svg_plate_checks.retain(|(key, _), verified| *verified || hashes.get(key) != Some(&None));
     let mut out = Cow::Borrowed(d);
     let mut notes = std::mem::take(&mut decoded.primary_notes);
+    let mut mask_lost = std::mem::take(&mut decoded.mask_lost);
     if !recovered.is_empty() || !svg_candidates.is_empty() {
         let doc = out.to_mut();
         editing_brush_art(doc, |doc| {
@@ -1805,15 +1832,18 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
             doc.images.extend(blobs);
             if update_masks {
-                super::refresh_color_masks(None, doc);
+                mask_lost |= super::refresh_color_masks(None, doc);
             }
         });
     }
     let mut warnings = vec![];
     if search == OutputSearch::Primary {
-        decoded.primary_notes = notes;
-    } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
-        warnings = notes.warnings();
+        (decoded.primary_notes, decoded.mask_lost) = (notes, mask_lost);
+    } else {
+        if !matches!(art, OutputArt::Editable { image_warnings: false }) {
+            warnings = notes.warnings();
+        }
+        warnings.extend(lost_mask_note(mask_lost));
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
@@ -2206,6 +2236,9 @@ pub(super) struct OutputImageCache {
     bytes_left: usize,
     /// Warnings held until the copy pass so each file is reported once.
     primary_notes: ProfileNotes,
+    /// An image of the output shows pixels that its color mask hid
+    /// ([`super::refresh_color_masks`]), held like [`Self::primary_notes`].
+    mask_lost: bool,
     /// The result of reading each main file for SVG, including files that failed to decode
     /// or were too large to keep in the decoded cache.
     svg_reads: Option<BTreeMap<String, Option<String>>>,
@@ -2222,6 +2255,7 @@ impl OutputImageCache {
             candidates: BTreeMap::new(),
             bytes_left: 64 << 20,
             primary_notes: ProfileNotes::default(),
+            mask_lost: false,
             svg_reads: None,
             svg_dcs_sources: BTreeMap::new(),
             svg_plate_checks: BTreeMap::new(),
@@ -2238,6 +2272,7 @@ impl OutputImageCache {
     pub(super) fn finish_primary(&mut self) {
         *self = Self {
             primary_notes: std::mem::take(&mut self.primary_notes),
+            mask_lost: self.mask_lost,
             svg_reads: self.svg_reads.take(),
             svg_dcs_sources: std::mem::take(&mut self.svg_dcs_sources),
             svg_plate_checks: std::mem::take(&mut self.svg_plate_checks),
@@ -5017,7 +5052,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     set_moved_links(d, moved);
     super::place::document::keep_folders_apart(d);
     // Color masks of images whose files were read again are made for the new pixels.
-    super::refresh_color_masks(None, d);
+    if super::refresh_color_masks(None, d) {
+        out.warn(vec![super::MASK_NOT_MADE.to_owned()]);
+    }
     out.warn(reads.notes.profiles.warnings());
     out.warn(reads.notes.colors.warnings());
     reads.room.finish(d, &mut out);
@@ -5232,7 +5269,9 @@ pub(crate) fn give_back<I: IntoIterator<Item = NodeId>>(
         }
         if !paths.is_empty() {
             set_moved_links(d, moved);
-            super::refresh_color_masks(None, d);
+            if super::refresh_color_masks(None, d) {
+                links.warn(vec![super::MASK_NOT_MADE.to_owned()]);
+            }
             // A row can also hold objects that find their file by another relative path: they stay missing.
             links.missing.retain_mut(|row| {
                 let Some(Value::Array(ids)) = row.get_mut("ids") else { return true };
@@ -5856,7 +5895,7 @@ fn update_where(
     vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
         let update = |d: &mut Document, _: &mut Selection| {
-            editing_brush_art(d, |d| {
+            giving_pixels(d, |d| {
                 let before = shown_files(d);
                 for (g, read) in reads {
                     // What the reader noted of the profile is among the warnings already.
@@ -5874,7 +5913,8 @@ fn update_where(
             })
         };
         // The objects that show the files are often not selected.
-        s.edit_with_unselected_geometry("Update Links", update, |()| updated.iter().copied().map(NodeId))?;
+        let lost = s.edit_with_unselected_geometry("Update Links", update, |_| updated.iter().copied().map(NodeId))?;
+        warnings.extend(lost_mask_note(lost));
     }
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
@@ -6295,14 +6335,16 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     warnings.extend(refused_colors);
     if !reads.is_empty() {
         let install = |d: &mut Document, _: &mut Selection| {
-            editing_brush_art(d, |d| {
+            giving_pixels(d, |d| {
                 let before = shown_files(d);
                 reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None).map(|_| ()))?;
                 note_given(d, before, |_, _| false);
                 Ok(())
             })
         };
-        s.edit_with_unselected_geometry("Relink", install, |()| relinked.iter().copied().map(NodeId)).inspect_err(|_| remove_copies(&copied))?;
+        let lost =
+            s.edit_with_unselected_geometry("Relink", install, |_| relinked.iter().copied().map(NodeId)).inspect_err(|_| remove_copies(&copied))?;
+        warnings.extend(lost_mask_note(lost));
     }
     not_found.sort();
     not_found.dedup();
@@ -7423,8 +7465,8 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     let mut left: Vec<NodeId> = vec![];
     let mut painted_over = false;
     if !done.is_empty() || !documents.is_empty() {
-        s.edit("Embed", |d, _| {
-            editing_brush_art(d, |d| {
+        let lost = s.edit("Embed", |d, _| {
+            giving_pixels(d, |d| {
                 for (ids, read) in reads {
                     let Read::Image((_, img)) = read else { continue };
                     install_with(d, &ids, (None, img), Some(Preserve::Bounds), None, &BTreeMap::new(), false)?;
@@ -7463,6 +7505,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 super::intertwine::check_placed(d, &documents, C)
             })
         })?;
+        warnings.extend(lost_mask_note(lost));
     }
     done.extend(documents);
     warnings.extend(profile_notes.warnings());
@@ -7675,15 +7718,16 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     write_data_file(s, &path, &bytes, C)?;
     let link = link_info(&path, &bytes);
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
-    // keeps its numbers.
-    let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
+    // keeps its numbers, and a file written as stored keeps the whole mask.
+    let as_stored = img.blob.bytes == blob.bytes;
+    let hidden = Document::color_mask_of(n).filter(|m| !as_stored && !m.colors.is_empty()).map(|m| {
         let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
         let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
         converted.unwrap_or(colors)
     });
     drop(doc);
-    s.edit("Unembed", |d, _| {
-        editing_brush_art(d, |d| {
+    let lost = s.edit("Unembed", |d, _| {
+        giving_pixels(d, |d| {
             unembed_as(d, id, &link, img)?;
             if let Some(colors) = hidden
                 && let Some(n) = d.stored_node_mut(id)
@@ -7693,7 +7737,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })
     })?;
-    Ok(json!({ "id": id.0, "path": path }))
+    Ok(with_lost_mask_note(json!({ "id": id.0, "path": path }), lost))
 }
 
 /// Embedded image `id` of `d` links to the file written for it (`link`), whose image is `img`.
@@ -7778,13 +7822,9 @@ fn unembed_to_folder(s: &mut Session, p: &Value, ids: Option<Vec<NodeId>>) -> Re
     }
     drop(doc);
     let done: Vec<Value> = reads.iter().map(|(id, (l, _))| json!({ "id": id.0, "path": l.path })).collect();
-    let edited =
-        s.edit("Unembed", |d, _| editing_brush_art(d, |d| reads.into_iter().try_for_each(|(id, (link, img))| unembed_as(d, id, &link, img))));
-    if let Err(e) = edited {
-        remove_written(&written);
-        return Err(e);
-    }
-    Ok(json!({ "unembedded": done, "skipped": ids_json(&skipped) }))
+    let edited = s.edit("Unembed", |d, _| giving_pixels(d, |d| reads.into_iter().try_for_each(|(id, (link, img))| unembed_as(d, id, &link, img))));
+    let lost = edited.inspect_err(|_| remove_written(&written))?;
+    Ok(with_lost_mask_note(json!({ "unembedded": done, "skipped": ids_json(&skipped) }), lost))
 }
 
 /// The name Unembed gives image `name`'s file in a folder, before its extension: the name without

@@ -67,7 +67,7 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
-pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN, PASTE_NOT_CENTERED};
+pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, MASK_NOT_MADE, NOT_WRAPPED_AGAIN, PASTE_NOT_CENTERED};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
@@ -875,6 +875,8 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub use session::effect_watch::{EffectSlot, effect_at};
+#[cfg(feature = "test-access")]
+pub use session::fork::ProcessInputs;
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 pub use vectorcraft_engine_base::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, session_files, shell};
 #[cfg(test)]

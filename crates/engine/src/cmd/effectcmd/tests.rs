@@ -1143,6 +1143,36 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
     }
 }
 
+/// A square whose Transform effect's copies each carry the drop shadow listed before it stays as it is when the
+/// raster budget has an image for only one of the two shadows, or for none. It is left once, the document
+/// holds no image of it, and the budget gets back what the first copy took. With both images the square expands.
+#[test]
+fn the_copies_of_a_path_expand_together_or_not_at_all() {
+    let (mut s, id) = session_with_rect();
+    let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "stylize.dropShadow", "params": shadow})).unwrap();
+    let copies = json!({"moveV": 150, "copies": 1});
+    s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": copies})).unwrap();
+    for images in [0, 1, 2] {
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let before = d.node(id).cloned().unwrap();
+        assert_eq!(d.images.len(), 0, "{images}: no image yet");
+        let mut budget = super::RasterBudget { images, pixels: u64::MAX, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        super::expand_node(&mut d, id, &[], &mut out, &mut budget);
+        if images < 2 {
+            assert_eq!((budget.left, budget.images), (1, images), "{images}: the square is left and takes no image");
+            assert!(out.is_empty(), "{images}: nothing expands: {out:?}");
+            assert_eq!(d.node(id), Some(&before), "{images}: the square stays as it is");
+            assert_eq!(d.images.len(), 0, "{images}: no image is added");
+        } else {
+            assert_eq!((budget.left, budget.images), (0, 0), "each shadow takes an image");
+            assert!(out.contains(&id), "the square expands: {out:?}");
+            assert_eq!(d.images.len(), 2, "an image for each shadow");
+        }
+    }
+}
+
 /// A group whose Transform effect copies its symbol instance, which has a drop shadow and a random
 /// Transform effect that takes its seed from the instance's id and stays live for the instance's mask:
 /// each copy's instance has that id. When the raster budget has no image left for a copy's shadow, with

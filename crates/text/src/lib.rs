@@ -87,7 +87,7 @@ pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
-pub use justify::is_format_control;
+pub use justify::{is_format_control, letter_spacing_boundary};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
 pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
@@ -291,6 +291,10 @@ pub struct PositionedGlyph {
     /// It stays in the layout for the caret, at the path's start with no advance or width, and its
     /// ligature carets stand there too.
     pub off_path: bool,
+    /// Type on a path whose Spacing isn't 0: how far along the path the glyph's advance starts as it
+    /// is drawn. Each glyph is centered in the step that it takes along the path, which the spacing
+    /// makes longer or shorter than its advance. `None` for other type.
+    pub path_at: Option<f64>,
 }
 
 /// How a glyph on a path is bent along it: a point of its pen space (x along its advance from its
@@ -1334,7 +1338,96 @@ pub fn selection_quads(layout: &TextLayout, a: usize, b: usize) -> Vec<[Point; 4
     out
 }
 
-/// Move horizontally through visual caret stops; source offsets stay in logical order. Stops at
+/// Where the glyphs of one cluster, `cluster`, start and end along the path as they are drawn
+/// ([`PositionedGlyph::path_at`]). Glyphs without an advance (marks) don't measure the cluster while
+/// another one does, as in [`path_cluster_end`]. `None` when the glyphs don't tell.
+fn drawn_on_path(cluster: &[PositionedGlyph]) -> Option<(f64, f64)> {
+    let mut wide = cluster.iter().filter(|g| g.advance > 1e-9);
+    let first = wide.next().or_else(|| cluster.first())?;
+    let last = wide.next_back().unwrap_or(first);
+    Some((first.path_at?, last.path_at? + last.advance))
+}
+
+/// How far along the path the caret in front of the last cluster of `glyphs` counts as standing, for type
+/// whose Spacing draws the glyphs closer together or further apart. It is where the caret is drawn, and not
+/// before the caret in front of an earlier cluster, which a much wider glyph can be drawn back over: so the
+/// caret stops at each character. A cluster after a negative advance does stand before the one in front of it,
+/// and so does a right-to-left cluster with a negative advance, whose caret is at the end of that advance.
+fn front_on_path(glyphs: &[PositionedGlyph]) -> f64 {
+    let (mut furthest, mut goes_back) = (f64::NEG_INFINITY, false);
+    for cluster in glyphs.chunk_by(|a, b| a.byte == b.byte && a.len == b.len) {
+        let Some((start, end)) = drawn_on_path(cluster) else { continue };
+        let rtl = cluster.first().is_some_and(|g| g.rtl);
+        let (front, backward) = (if rtl { end } else { start }, end < start);
+        furthest = if goes_back || (rtl && backward) { front } else { furthest.max(front) };
+        goes_back = backward;
+    }
+    furthest
+}
+
+/// How far along the path the caret for byte `byte` stands among `glyphs`, the line of type on a path:
+/// where the glyphs are drawn ([`drawn_on_path`], [`front_on_path`]), or else, from the line's start, the
+/// advances of the glyphs before it, and its place in its own cluster
+/// ([`PositionedGlyph::caret_offset`]). A cluster drawn with several glyphs is measured whole.
+fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
+    let covers = |g: &PositionedGlyph| g.byte <= byte && g.byte + g.len > byte;
+    let (i, inside) = if let Some(i) = glyphs.iter().position(covers) {
+        (i, true)
+    } else if let Some((i, _)) = glyphs.iter().enumerate().max_by_key(|(_, g)| g.byte + g.len) {
+        (i, false)
+    } else {
+        return 0.0;
+    };
+    let Some((g, (before, after))) = glyphs.get(i).zip(glyphs.split_at_checked(i)) else { return 0.0 };
+    let same = |o: &&PositionedGlyph| o.byte == g.byte && o.len == g.len;
+    let length = |part: &[PositionedGlyph]| part.iter().map(|g| g.advance).sum::<f64>();
+    let (from, to) = (i - before.iter().rev().take_while(same).count(), i + after.iter().take_while(same).count());
+    let (Some(line), Some(cluster)) = (glyphs.get(..from), glyphs.get(from..to)) else { return 0.0 };
+    let drawn = drawn_on_path(cluster);
+    let (start, end) = drawn.unwrap_or_else(|| {
+        let start = length(line);
+        (start, start + length(cluster))
+    });
+    let along = if inside { g.caret_offset(byte, end - start) } else { end - start };
+    let at = if g.rtl { end - along } else { start + along };
+    // No caret of a left-to-right cluster counts as standing before the one in front of it.
+    if drawn.is_some() && inside && (byte == g.byte || !g.rtl) { at.max(front_on_path(glyphs.get(..to).unwrap_or_default())) } else { at }
+}
+
+/// How far along its line the caret for byte `byte` stands, and its place among the stops there (larger is
+/// further right): left-to-right glyphs have their stops in byte order, and right-to-left ones in the reverse
+/// order. The place is taken from the glyph of `glyphs`, the line's, that [`caret_position`] puts the caret on.
+fn caret_stop(layout: &TextLayout, glyphs: &[PositionedGlyph], byte: usize) -> (f64, f64) {
+    let covering = glyphs.iter().find(|g| g.byte <= byte && g.byte + g.len > byte);
+    let rtl = covering.or_else(|| glyphs.iter().max_by_key(|g| g.byte + g.len)).is_some_and(|g| g.rtl);
+    let along = if layout.on_path { place_on_path(glyphs, byte) } else { layout.logical_point(caret_position(layout, byte).0).x };
+    (along, if rtl { -(byte as f64) } else { byte as f64 })
+}
+
+/// Whether the caret for byte `a` stands to the right of the one for byte `b`, in the order in which
+/// [`caret_horizontal`] goes right through them. On a path, that is further along the path. Of two lines that run
+/// left to right, the later one is to the right, and of two that run right to left, the earlier one. The arrows have
+/// no such order for two lines that run in opposite directions: there, the caret with the larger x is to the right,
+/// and at one x the later one.
+pub fn caret_right_of(layout: &TextLayout, a: usize, b: usize) -> bool {
+    let (line_a, line_b) = (layout.line_of(a), layout.line_of(b));
+    let (Some(la), Some(lb)) = (layout.lines.get(line_a), layout.lines.get(line_b)) else { return false };
+    if line_a != line_b && la.rtl == lb.rtl {
+        return (line_a > line_b) != la.rtl;
+    }
+    let stop = |line: &LineInfo, byte| caret_stop(layout, layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default(), byte);
+    let ((xa, place_a), (xb, place_b)) = (stop(la, a), stop(lb, b));
+    if (xa - xb).abs() > 1e-6 {
+        xa > xb
+    } else if line_a == line_b {
+        place_a > place_b
+    } else {
+        a > b
+    }
+}
+
+/// Move horizontally through visual caret stops; source offsets stay in logical order. On a path,
+/// right is the way the path runs, also where that is to the left on the page. Stops at
 /// one x (both ends of a cluster drawn with no advance) are visited one at a time in byte order.
 /// Going right, the caret takes them in increasing order on left-to-right glyphs and in
 /// decreasing order on right-to-left glyphs; going left, it takes them in the reverse order.
@@ -1359,14 +1452,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
     let li = layout.line_of(byte);
     let Some(line) = layout.lines.get(li) else { return byte };
     let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
-    // Returns a stop's x and its place among the stops at that x (larger is further right),
-    // taken from the glyph that `caret_position` puts it on.
-    let stop = |b: usize| {
-        let rtl =
-            glyphs.iter().find(|g| g.byte <= b && g.byte + g.len > b).or_else(|| glyphs.iter().max_by_key(|g| g.byte + g.len)).is_some_and(|g| g.rtl);
-        (layout.logical_point(caret_position(layout, b).0).x, if rtl { -(b as f64) } else { b as f64 })
-    };
-    let (x, order) = stop(byte);
+    let (x, order) = caret_stop(layout, glyphs, byte);
     let mut stops: Vec<_> = glyphs.iter().flat_map(|g| g.width_stops().map(|(b, _)| b)).collect();
     stops.sort_unstable();
     stops.dedup();
@@ -1375,7 +1461,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
         .filter(|&b| valid(b))
         .filter_map(|b| {
             // Both the distance and the place among stops at one x are counted in the step's direction.
-            let (bx, bo) = stop(b);
+            let (bx, bo) = caret_stop(layout, glyphs, b);
             let (d, o) = if right { (bx - x, bo - order) } else { (x - bx, order - bo) };
             // The end of a soft-wrapped line is measured on the next line: it never wins a tie.
             let o = if layout.line_of(b) == li { o } else { f64::INFINITY };
@@ -1554,6 +1640,14 @@ fn direction_char(text: &str) -> Option<char> {
 pub fn joins_letters(c: char) -> bool {
     use unicode_script::UnicodeScript;
     shape::joins(c.script())
+}
+
+/// Can type with `c` in it look another way in a Standard composer than in the Middle Eastern & South
+/// Asian one that breaks lines as it does? It can with a character of a script that the Standard
+/// composers leave unshaped, and with one that starts right-to-left order.
+pub fn standard_composer_differs(c: char) -> bool {
+    use unicode_script::UnicodeScript;
+    shape::is_complex_script(c.script()) || layout::starts_bidi(c)
 }
 
 /// The glyphs `face` draws `c` with. In a script whose letters join, these are the ones it has alone and

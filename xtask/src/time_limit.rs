@@ -8,7 +8,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::changed::grouped;
+use crate::changed::{counted, grouped};
+use crate::test_report::Report;
 
 /// The limit in minutes, which light-tests.yml sets. Without it there is none, and no `timeout` is
 /// needed.
@@ -171,26 +172,45 @@ impl Seen {
         }
     }
 
-    /// The result of a build or a test run that ended after `minutes`: `Ok` when nothing failed
-    /// before, and `Err` when something did or the output does not say.
-    pub fn result(&self, minutes: u64) -> Result<String, String> {
+    /// The result of a build or a run of the tests `part` that ended after `minutes`: `Ok` when nothing
+    /// failed before, and `Err` when something did or the output does not say.
+    pub fn result(&self, minutes: u64, part: Part) -> Result<String, String> {
         let time = format!("finished in {minutes} minute{}", if minutes == 1 { "" } else { "s" });
-        let Some(summary) = &self.summary else {
-            return match (self.build_error, self.started) {
-                (true, _) => Err(format!("The build of the tests failed; its log says why; not {time}")),
-                (false, true) => Err(format!("Not {time}, and the tests gave no result; their log says why")),
-                (false, false) => Ok(format!("Not {time}: the build of the tests takes longer; the full CI tests it")),
-            };
+        let of = self.summary.as_ref().map(|s| format!("{} of {}", grouped(s.passed), grouped(s.of)));
+        let changed = |before: &Report| counted(before.passed.values().sum(), "changed test");
+        let passed = match (part, of) {
+            (Part::Others(before), Some(of)) => format!("{} and {of} others passed", changed(before)),
+            (Part::Changed, Some(of)) => format!("{of} changed tests passed"),
+            (Part::All, Some(of)) => format!("{of} tests passed"),
+            (Part::Others(before), None) if !before.failed.is_empty() || !self.build_error && !self.started => format!("{} passed", changed(before)),
+            (_, None) if self.build_error => return Err(format!("The build of the tests failed; its log says why; not {time}")),
+            (_, None) if self.started => return Err(format!("Not {time}, and the tests gave no result; their log says why")),
+            (_, None) => return Ok(format!("Not {time}: the build of the tests takes longer; the full CI tests it")),
         };
-        let passed = format!("{} of {} tests passed", grouped(summary.passed), grouped(summary.of));
-        if !summary.failed.is_empty() {
-            return Err(format!("{} failed: {}; not {time}: {passed}", grouped(summary.failed.len()), summary.failed.join(", ")));
+        let mut failed: Vec<&str> = Vec::new();
+        if let Part::Others(before) = part {
+            failed.extend(before.failed.iter().map(String::as_str));
         }
-        if summary.passed + summary.stopped != summary.ran {
+        failed.extend(self.summary.iter().flat_map(|s| &s.failed).map(String::as_str));
+        if !failed.is_empty() {
+            return Err(format!("{} failed: {}; not {time}: {passed}", grouped(failed.len()), failed.join(", ")));
+        }
+        if self.summary.as_ref().is_some_and(|s| s.passed + s.stopped != s.ran) {
             return Err(format!("The test run failed; its log says why; not {time}: {passed}"));
         }
         Ok(format!("Not {time}: {passed}, none failed; the full CI tests it"))
     }
+}
+
+/// The tests of a run of [`crate::changed`].
+#[derive(Debug, Clone, Copy)]
+pub enum Part<'a> {
+    /// All of them.
+    All,
+    /// The changed tests, which run before the others.
+    Changed,
+    /// The others, after the changed tests with this report.
+    Others(&'a Report),
 }
 
 /// The numbers of nextest's summary, from the text behind `Summary [`:
@@ -248,10 +268,15 @@ mod tests {
 
     /// The result of a command that printed `output` and reached the limit.
     fn result(output: &str) -> Result<String, String> {
+        result_of(output, Part::All)
+    }
+
+    /// The [`result`] of a run of the tests `part`.
+    fn result_of(output: &str, part: Part) -> Result<String, String> {
         let (mut seen, mut copied) = (Seen::default(), Vec::new());
         copy(output.as_bytes(), &mut copied, &mut seen).unwrap();
         assert_eq!(String::from_utf8(copied).unwrap(), output);
-        seen.result(50)
+        seen.result(50, part)
     }
 
     #[test]
@@ -282,6 +307,32 @@ mod tests {
         // A failure that no line names.
         let output = STOPPED.replace("[1m3904", "[1m3903");
         assert_eq!(result(&output).unwrap_err(), "The test run failed; its log says why; not finished in 50 minutes: 3,903 of 19,541 tests passed");
+    }
+
+    /// The changed tests run before the others, and their result stays in the one of a run that ends in the
+    /// others.
+    #[test]
+    fn a_run_that_reaches_the_limit_tells_the_changed_tests_from_the_others() {
+        let passed = Report { ran: 12, passed: [("shape".into(), 7), ("edge".into(), 5)].into(), ..Report::default() };
+        let failed = Report { ran: 2, passed: [("shape".into(), 1)].into(), failed: vec!["a::fails".into()], ..Report::default() };
+        let of_changed = "Not finished in 50 minutes: 3,904 of 19,541 changed tests passed, none failed; the full CI tests it";
+        assert_eq!(result_of(STOPPED, Part::Changed).unwrap(), of_changed);
+        let after = "Not finished in 50 minutes: 12 changed tests and 3,904 of 19,541 others passed, none failed; the full CI tests it";
+        assert_eq!(result_of(STOPPED, Part::Others(&passed)).unwrap(), after);
+        let both = "1 failed: a::fails; not finished in 50 minutes: 1 changed test and 3,904 of 19,541 others passed";
+        assert_eq!(result_of(STOPPED, Part::Others(&failed)).unwrap_err(), both);
+        let other = STOPPED.replace("[1m3904", "[1m3903") + FAILED;
+        let named = result_of(&other, Part::Others(&failed)).unwrap_err();
+        assert!(named.starts_with("2 failed: a::fails, xform::freeform::tests::an_external_line_removal"), "{named}");
+        // The limit came before the first of the others.
+        let none = "Not finished in 50 minutes: 12 changed tests passed, none failed; the full CI tests it";
+        assert_eq!(result_of("", Part::Others(&passed)).unwrap(), none);
+        let started = STOPPED.lines().next().unwrap();
+        for output in ["", started] {
+            let named = result_of(output, Part::Others(&failed)).unwrap_err();
+            assert_eq!(named, "1 failed: a::fails; not finished in 50 minutes: 1 changed test passed");
+        }
+        assert!(result_of(started, Part::Others(&passed)).unwrap_err().contains("the tests gave no result"));
     }
 
     #[test]

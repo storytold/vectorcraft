@@ -469,6 +469,119 @@ fn a_graphic_aligned_with_a_larger_character_stays_inside_a_round_frame() {
     }
 }
 
+/// In a rectangular frame, the first line goes down for a graphic that Character Alignment raises
+/// beside a larger character, with every First Baseline but Fixed: as far as keeps the graphic inside
+/// the frame, and no further than it is raised. The next line follows at its usual distance.
+#[test]
+fn a_raised_graphic_moves_the_first_line_of_a_rectangular_frame_down() {
+    use vectorcraft_doc::{CharAlign, LeadingModel};
+    let face = db().face("Source Sans 3", "Regular").expect("the default face");
+    // The graphic's run is 40 pt smaller than the character beside it.
+    let raised_by = |k: f64| ((face.ideographic_centre() + k) * 40.0).max(0.0);
+    let measure = |align: CharAlign, scale: f64, first: FirstBaseline, model: LeadingModel| {
+        let mut t = text("", art(scale), "B\nx", 20.0);
+        t.runs[1].style.char_align = align;
+        t.runs[2].style.size = 60.0;
+        t.para.leading_model = model;
+        t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1)));
+        t.area.first_baseline = first;
+        t.area.first_baseline_min = if first == FirstBaseline::Fixed { 30.0 } else { 0.0 };
+        let l = layout(db(), &t);
+        let ([graphic], [one, two]) = (l.inlines.as_slice(), l.lines.as_slice()) else {
+            panic!("{} graphics, {} lines", l.inlines.len(), l.lines.len())
+        };
+        (one.baseline, one.baseline - graphic.bounds.y0, two.baseline - one.baseline)
+    };
+    for (first, model) in [
+        (FirstBaseline::Ascent, LeadingModel::default()),
+        (FirstBaseline::CapHeight, LeadingModel::default()),
+        (FirstBaseline::XHeight, LeadingModel::default()),
+        (FirstBaseline::Leading, LeadingModel::default()),
+        (FirstBaseline::EmBoxHeight, LeadingModel::default()),
+        (FirstBaseline::Fixed, LeadingModel::default()),
+        (FirstBaseline::Ascent, LeadingModel::EmBoxTop),
+        (FirstBaseline::Fixed, LeadingModel::EmBoxTop),
+    ] {
+        // Graphics 20 pt and 80 pt tall: the small one stays below the letters' tops.
+        for scale in [1.0, 4.0] {
+            let (baseline, top, gap) = measure(CharAlign::RomanBaseline, scale, first, model);
+            for (align, k) in [(CharAlign::EmBoxTop, 0.5), (CharAlign::EmBoxCenter, 0.0), (CharAlign::EmBoxBottom, -0.5)] {
+                let case = format!("{first:?}, {model:?}, {align:?}, scale {scale}");
+                let (moved, raised_top, moved_gap) = measure(align, scale, first, model);
+                let up = raised_by(k);
+                if up > 0.0 {
+                    assert!((raised_top - top - up).abs() < 1e-6, "{case}: the graphic is raised by {up}: {top} {raised_top}");
+                }
+                let moves = first != FirstBaseline::Fixed && up > 0.0;
+                let expected = if moves { baseline.max((top + up).min(baseline + up)) } else { baseline };
+                assert!((moved - expected).abs() < 1e-6, "{case}: {moved}, not {expected}");
+                assert!((moved_gap - gap).abs() < 1e-6, "{case}: the next line follows at {moved_gap}, not {gap}");
+            }
+        }
+    }
+    // The tall graphic fits below the top of the frame on the Roman baseline, and still does raised.
+    let (roman, top, _) = measure(CharAlign::RomanBaseline, 4.0, FirstBaseline::Leading, LeadingModel::default());
+    let (raised, raised_top, _) = measure(CharAlign::EmBoxTop, 4.0, FirstBaseline::Leading, LeadingModel::default());
+    assert!(top < roman && raised > roman + 1.0, "{top} {roman} {raised}");
+    assert!((raised - raised_top).abs() < 1e-6, "its top is at the top of the frame: {raised} {raised_top}");
+}
+
+/// The first line goes down as far as the raised graphic that needs the most room: each from where
+/// its Baseline Shift draws it, and no further than it is raised itself, from a baseline that holds
+/// the least distance.
+#[test]
+fn a_first_line_goes_down_for_the_raised_graphic_that_needs_the_most() {
+    use vectorcraft_doc::CharAlign;
+    let face = db().face("Source Sans 3", "Regular").expect("the default face");
+    for (case, graphics, min) in [
+        ("raised by its Baseline Shift too", vec![(20.0, 1.0, 15.0)], 0.0),
+        ("lowered by its Baseline Shift", vec![(20.0, 2.0, -10.0)], 0.0),
+        ("a tall graphic raised a little beside a small one raised a lot", vec![(55.0, 2.0, 0.0), (10.0, 1.0, 0.0)], 0.0),
+        ("a least distance past the cap height", vec![(55.0, 1.0, 0.0)], 45.0),
+    ] {
+        let laid = |align: CharAlign| {
+            let mut t = TextObject::point(Point::ZERO, "B", style(60.0));
+            for &(size, scale, shift) in &graphics {
+                t.runs.push(TextRun::inline(art(scale), CharStyle { char_align: align, baseline_shift: shift, ..style(size) }));
+            }
+            t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 600.0, 400.0).to_path(0.1)));
+            (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::CapHeight, min);
+            let l = layout(db(), &t);
+            assert_eq!((l.lines.len(), l.inlines.len()), (1, graphics.len()), "{case}");
+            let baseline = l.lines[0].baseline;
+            (baseline, l.inlines.iter().map(|graphic| baseline - graphic.bounds.y0).collect::<Vec<_>>())
+        };
+        let (plain, _) = laid(CharAlign::RomanBaseline);
+        let (moved, tops) = laid(CharAlign::EmBoxTop);
+        let needs = tops.iter().zip(&graphics).map(|(top, (size, ..))| top.min(plain + (face.ideographic_centre() + 0.5) * (60.0 - size)));
+        let expected = needs.fold(plain, f64::max);
+        assert!(expected > plain + 1.0, "{case}: the line has to move: {plain} {tops:?}");
+        assert!((moved - expected).abs() < 1e-6, "{case}: {moved}, not {expected}");
+    }
+}
+
+/// The first line of a later column is set as a first line, also where the text runs on into that
+/// column because its line does not fit in the one before.
+#[test]
+fn a_raised_graphic_that_starts_a_later_column_stays_inside_it() {
+    use vectorcraft_doc::CharAlign;
+    let laid = |before: &str, columns: usize| {
+        let mut t = text(before, art(2.0), "B", 20.0);
+        t.runs[1].style.char_align = CharAlign::EmBoxTop;
+        t.runs[2].style.size = 60.0;
+        for run in &mut t.runs {
+            run.style.leading = Some(30.0);
+        }
+        t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 220.0 * columns as f64 - 20.0, 100.0).to_path(0.1)));
+        (t.area.columns, t.area.gutter) = (columns, 20.0);
+        layout(db(), &t)
+    };
+    let (alone, two) = (laid("", 1), laid("x\nx\nx\n", 2));
+    assert_eq!(two.lines.iter().map(|l| l.region).collect::<Vec<_>>(), [0, 0, 0, 1]);
+    assert!((two.lines[3].baseline - alone.lines[0].baseline).abs() < 1e-6, "{} {}", two.lines[3].baseline, alone.lines[0].baseline);
+    assert!(two.inlines[0].bounds.y0 > -1e-6, "the graphic is inside the column: {:?}", two.inlines[0].bounds);
+}
+
 /// Under a flat top edge, a line whose first baseline is fixed moves down until a graphic raised by
 /// its Baseline Shift is inside the frame.
 #[test]

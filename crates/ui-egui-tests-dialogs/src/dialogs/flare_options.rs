@@ -130,6 +130,38 @@ mod tests {
         }
     }
 
+    /// The second click of a double-click can come while the preview of the new flare is on show. It takes the preview
+    /// off, the dialog previews again after it, and Cancel leaves selected what was selected before the first click.
+    #[test]
+    fn cancel_after_a_double_click_keeps_the_selection() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = app();
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let (doc, selection) = {
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone())
+        };
+        let selected = |app: &VectorcraftApp| app.session.doc().unwrap().selection.clone();
+        let send = |app: &mut VectorcraftApp, kind| crate::canvas::dispatch(app, &PointerEvent::new(kind, 300.0, 300.0), Default::default());
+
+        app.select_tool("flare");
+        send(&mut app, PointerKind::Down);
+        send(&mut app, PointerKind::Up);
+        pump(&mut app);
+        assert_ne!(selected(&app), selection, "the preview selects the new flare");
+        for kind in [PointerKind::Down, PointerKind::Up, PointerKind::DoubleClick] {
+            send(&mut app, kind);
+            assert_eq!(selected(&app), selection, "{kind:?}: the selection before the dialog is back");
+        }
+        pump(&mut app);
+        assert_ne!(selected(&app), selection, "the dialog previews again");
+
+        press_cancel(&mut app);
+        assert_eq!(selected(&app), selection, "Cancel keeps the selection");
+        assert_eq!(app.session.doc().unwrap().doc, doc, "Cancel leaves no art");
+    }
+
     #[test]
     fn reset_puts_the_defaults_back_and_keeps_where_a_click_opened_it() {
         let mut app = app();

@@ -162,7 +162,7 @@ pub(crate) fn joins(script: Script) -> bool {
 /// Is `script` one a Standard composer leaves unshaped: Indic (conjuncts, half forms, marks placed
 /// by the font's layout tables), the joining scripts ([`joins`]: Arabic, Syriac, N'Ko, Mongolian…)
 /// and Hebrew?
-fn is_complex_script(script: Script) -> bool {
+pub(crate) fn is_complex_script(script: Script) -> bool {
     joins(script)
         || matches!(
             script,
@@ -207,6 +207,12 @@ pub(crate) struct InlineBox {
     /// How far Character Alignment raises the box for each point the line's largest em is larger
     /// than its own (0 where `reach` is, and until layout sets it).
     pub align: f64,
+    /// How far the box, raised by its run's Baseline Shift, goes above the baseline (kept where
+    /// `reach` is 0).
+    pub top: f64,
+    /// [`Self::align`] for the first line of a row or column, in every frame (0 until layout sets
+    /// it).
+    pub raise: f64,
 }
 
 /// A glyph's place in a tate-chu-yoko block: the block takes one em of the column, its glyphs side
@@ -2162,7 +2168,14 @@ fn inline_glyph(
         // U+FFFC is a bidi neutral (ON): its level, resolved from its neighbours, places it in
         // RTL text like any other glyph once the line is reordered.
         level,
-        inline: Some(InlineBox { art: drawn, xf, reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift), align: 0.0 }),
+        inline: Some(InlineBox {
+            art: drawn,
+            xf,
+            reach: (h * 0.5 + mid + bshift, h * 0.5 - mid - bshift),
+            align: 0.0,
+            top: h * 0.5 + mid + bshift,
+            raise: 0.0,
+        }),
         word_end: false,
         keeps_word: false,
         keeps_next: false,

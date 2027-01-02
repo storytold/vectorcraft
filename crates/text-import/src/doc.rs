@@ -131,7 +131,7 @@ use super::docx::{marker_stop, settle};
 use super::files::{self, Failed};
 use super::limits::{self, past};
 use super::pictures::Readers;
-use super::stories::{NOTE_NAMES, story_end};
+use super::stories::{NOTE_NAMES, notes_placed, story_end};
 use super::text::{self, Story};
 use super::{DOC_EXTS, EngineError, Format, Paint, Result, bad, extension};
 
@@ -2388,8 +2388,7 @@ impl<'a> Reader<'a> {
         }
         for (kind, ((name, notes), placed)) in NOTE_NAMES.iter().zip(&self.notes).zip(self.seen.notes).enumerate() {
             if placed {
-                let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
-                out.push(format!("the Word document's {name} were placed after its text{numbered}"));
+                out.push(notes_placed(name, notes.numbered_from()));
             }
             out.extend(notes.number_warnings(kind));
         }

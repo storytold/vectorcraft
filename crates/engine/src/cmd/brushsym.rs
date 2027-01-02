@@ -284,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Symbol Editing Mode",
             [],
             None,
-            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry, unless the step that entered also holds earlier edits, as a batch's can; ruler guides and art outside the symbol changed since entry, also by the undo group, batch, script or plug-in that entered the mode, stay in the document, and leaving is then an undo step of its own, or in an open undo group part of the group's step, whose undo takes back everything in it; in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into the mode and keeps the change (object.exitIsolation also leaves it) → {name?}",
+            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry, unless the step that entered also holds earlier edits, as a batch's can; ruler guides and art outside the symbol changed since entry, also by the undo group, batch, script or plug-in that entered the mode, stay in the document, and leaving is then an undo step of its own, or in an open undo group part of the group's step, whose undo takes back everything in it; a batch that changes other art and then leaves is one undo step, and undoing it takes back the change and goes back into the mode, or out of it when the batch also entered it (object.exitIsolation also leaves it) → {name?}",
             has_doc,
             super::symboledit::leave
         ),

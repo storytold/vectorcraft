@@ -1,6 +1,7 @@
 //! Background removal and levels: the pixels that an image's color change makes.
 
 pub mod mask;
+pub mod numbers;
 #[cfg(test)]
 mod tests;
 
@@ -82,6 +83,34 @@ impl Settings {
         let contiguous = switch_or(p, "contiguous", true, cmd)?;
         Ok(Self { background, contiguous, measure, tolerance, softness })
     }
+
+    /// The listed colors, none when the background's color is found in the image.
+    pub fn colors(&self) -> &[[u8; 3]] {
+        match &self.background {
+            Background::Colors(colors) => colors,
+            Background::Edges | Background::Corners => &[],
+        }
+    }
+
+    /// These settings with `colors` in place of the listed colors. Settings that find the color in
+    /// the image stay as they are.
+    pub fn with_colors(&self, colors: Vec<[u8; 3]>) -> Self {
+        let mut settings = self.clone();
+        if let Background::Colors(listed) = &mut settings.background {
+            *listed = colors;
+        }
+        settings
+    }
+}
+
+/// Whether `p` gives command `cmd` its `colors` in sRGB, as the canvas shows them, rather than as
+/// the numbers of each image's own pixels.
+pub fn colors_in_srgb(p: &Value, cmd: &str) -> Result<bool> {
+    match text_param(p, "colorSpace", cmd)? {
+        None | Some("image") => Ok(false),
+        Some("srgb") => Ok(true),
+        Some(_) => Err(bad(cmd, "`colorSpace` must be image or srgb")),
+    }
 }
 
 fn colors_error(cmd: &str) -> vectorcraft_engine_base::EngineError {
@@ -132,6 +161,9 @@ pub struct Cleared {
     pub height: u32,
     pub cleared: u64,
     pub left: bool,
+    /// How much of its alpha each pixel keeps, row by row: 0 clears the pixel, and 255 leaves its
+    /// alpha as it was.
+    pub levels: Arc<Vec<u8>>,
 }
 
 /// An image's pixels as straight RGBA, at 8 or 16 bits a sample.
@@ -167,6 +199,33 @@ struct Decoded {
 thread_local! {
     /// How many times this thread decoded an image in [`clear`].
     pub static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes that [`allowance`] gives this thread in place of its own.
+    pub static ALLOWANCE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most bytes that an image may take while its pixels are changed.
+fn allowance() -> u64 {
+    #[cfg(any(test, feature = "test-access"))]
+    if let Some(bytes) = ALLOWANCE.get() {
+        return bytes;
+    }
+    MAX_RASTER_ALLOC
+}
+
+/// Whether `w` × `h` pixels of `per_pixel` bytes each take more than the [`allowance`].
+fn past_allowance(w: u32, h: u32, per_pixel: u64) -> bool {
+    u64::from(w).checked_mul(u64::from(h)).and_then(|n| n.checked_mul(per_pixel)).is_none_or(|n| n > allowance())
+}
+
+/// The size in pixels of image `blob` when it is too large to change, read from its file's header.
+pub(crate) fn too_large(blob: &ImageBlob) -> Option<(u32, u32)> {
+    header_pixels(&blob.bytes).filter(|&(w, h, per_pixel)| past_allowance(w, h, per_pixel)).map(|(w, h, _)| (w, h))
+}
+
+/// Whether the pixels of `blob` can be changed, as far as its file's header says: it is neither a
+/// CMYK image nor too large.
+pub fn can_change(blob: &ImageBlob) -> bool {
+    !blob.is_cmyk() && too_large(blob).is_none()
 }
 
 impl DecodedImages {
@@ -229,6 +288,14 @@ impl Pixels {
         }
     }
 
+    /// Whether a pixel is not fully clear.
+    pub fn any_shown(&self) -> bool {
+        match self {
+            Self::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
+            Self::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
+        }
+    }
+
     /// Pixel `i` (row by row from the top left) at 16 bits a sample (an 8-bit sample `v` is
     /// `v * 257`).
     pub fn rgba16(&self, i: usize) -> [u16; 4] {
@@ -253,19 +320,13 @@ impl Pixels {
 /// image, one that can't be decoded or is too large to change, and a result with no pixel left are
 /// errors of command `cmd`. The PNG keeps the source's ICC profile and resolution. The decoded
 /// pixels are taken from and kept in `kept` when it is given.
-pub fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut DecodedImages>, cmd: &str) -> Result<Option<Cleared>> {
+pub fn clear(blob: &ImageBlob, settings: &Settings, kept: Option<&mut DecodedImages>, cmd: &str) -> Result<Option<Cleared>> {
     if blob.is_cmyk() {
         return Err(cmyk_refusal(cmd));
     }
-    let found = kept.as_deref_mut().and_then(|k| k.get(&blob.bytes));
-    let (source, gray, icc) = match found {
-        Some(found) => found,
-        None => decode(blob, kept, cmd)?,
-    };
-    // The pixels kept for the next run stay as they are; ones not kept are worked on in place.
-    let px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
+    let (px, gray, icc) = own_copy(blob, kept, cmd)?;
     let (w, h) = px.dimensions();
-    let levels = levels(w as usize, h as usize, &|i| px.rgba16(i), settings);
+    let levels = Arc::new(levels(w as usize, h as usize, &|i| px.rgba16(i), settings));
     let out = leveled(blob, px, gray, icc, &levels, cmd)?;
     if out.as_ref().is_some_and(|out| !out.left) {
         return Err(if masks(cmd) {
@@ -277,16 +338,32 @@ pub fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut Decode
     Ok(out)
 }
 
+/// The pixels of `blob` to work on, whether they were gray, and its ICC profile, as [`decode`] gives
+/// them. They are taken from `kept` when it has them.
+fn own_copy(blob: &ImageBlob, mut kept: Option<&mut DecodedImages>, cmd: &str) -> Result<(Pixels, bool, Option<Vec<u8>>)> {
+    let found = kept.as_deref_mut().and_then(|k| k.get(&blob.bytes));
+    let (source, gray, icc) = match found {
+        Some(found) => found,
+        None => decode(blob, kept, cmd)?,
+    };
+    // The pixels kept for the next run stay as they are; ones not kept are worked on in place.
+    Ok((Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept)), gray, icc))
+}
+
 /// `blob`, decoded as `px`, `gray` and `icc` ([`decode`]), with each pixel's alpha scaled by its
 /// level, as a PNG with the source's ICC profile and resolution, or `None` when no pixel changes.
 /// The result can have no pixel left ([`Cleared::left`]).
-pub(crate) fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, levels: &[u8], cmd: &str) -> Result<Option<Cleared>> {
+pub(crate) fn leveled(
+    blob: &ImageBlob,
+    mut px: Pixels,
+    gray: bool,
+    icc: Option<Vec<u8>>,
+    levels: &Arc<Vec<u8>>,
+    cmd: &str,
+) -> Result<Option<Cleared>> {
     let (w, h) = px.dimensions();
     let Some(cleared) = apply(&mut px, levels) else { return Ok(None) };
-    let left = match &px {
-        Pixels::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
-        Pixels::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
-    };
+    let left = px.any_shown();
     let raw = match (px, gray) {
         (Pixels::Eight(img), false) => {
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
@@ -321,27 +398,21 @@ pub(crate) fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<
     if let Some(r) = ppi::resolution(&blob.bytes) {
         png = ppi::with_png_resolution(&png, r);
     }
-    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared, left }))
+    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared, left, levels: Arc::clone(levels) }))
 }
 
 /// The image's size and the bytes a pixel of it takes to change, read from its header: its
-/// samples as decoded (bitmaps as 8-bit gray, palettes as RGB, or RGBA with a transparent entry),
-/// those worked on and kept for the PNG, and the work. A header that gives only the size (one
-/// whose file can't hold its pixels) counts the fewest: one 8-bit sample. `None` when the header
-/// doesn't say.
+/// samples as decoded ([`vectorcraft_doc::decode::decoded_layout`]), those worked on and kept for
+/// the PNG, and the work. A header that gives only the size (one whose file can't hold its pixels)
+/// counts the fewest: one 8-bit sample. `None` when the header doesn't say.
 fn header_pixels(bytes: &[u8]) -> Option<(u32, u32, u64)> {
-    use craft_image_codecs::RasterColorType as T;
-    let Some(i) = craft_image_codecs::inspect_raster(bytes).ok().flatten() else {
+    let inspected = craft_image_codecs::inspect_raster(bytes).ok().flatten().zip(craft_image_codecs::detect(bytes));
+    let Some((i, format)) = inspected else {
         return vectorcraft_doc::header_size(bytes).map(|(w, h)| (w, h, 1 + 2 * 4 + WORK_BYTES));
     };
-    let deep = i.bits_per_sample > 8 && i.color_type != T::Indexed;
-    let channels = match i.color_type {
-        T::Indexed => 3 + u64::from(i.transparent_index.is_some()),
-        T::Bitmap => 1,
-        _ => u64::from(i.channels.max(1)),
-    };
-    let samples = channels * if deep { 2 } else { 1 };
-    Some((i.width, i.height, samples + 2 * if deep { 8 } else { 4 } + WORK_BYTES))
+    let deep = i.bits_per_sample > 8 && i.color_type != craft_image_codecs::RasterColorType::Indexed;
+    let (w, h, samples) = vectorcraft_doc::decode::decoded_layout(bytes, format)?;
+    Some((w, h, samples + 2 * if deep { 8 } else { 4 } + WORK_BYTES))
 }
 
 /// `blob`'s pixels as straight RGBA, whether they were gray, and its ICC profile. An image that
@@ -350,12 +421,9 @@ fn header_pixels(bytes: &[u8]) -> Option<(u32, u32, u64)> {
 pub fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> Result<(Arc<Pixels>, bool, Option<Vec<u8>>)> {
     // The file's pixels, those worked on (as many again for the PNG made of them) and the work,
     // checked from the header before anything is decoded.
-    let too_large = |w: u32, h: u32, per_pixel: u64| {
-        u64::from(w).checked_mul(u64::from(h)).and_then(|n| n.checked_mul(per_pixel)).is_none_or(|n| n > MAX_RASTER_ALLOC)
-    };
     let header = header_pixels(&blob.bytes);
     if let Some((w, h, per_pixel)) = header
-        && too_large(w, h, per_pixel)
+        && past_allowance(w, h, per_pixel)
     {
         return Err(bad(cmd, format!("an image of {w} × {h} pixels is too large to change")));
     }
@@ -370,7 +438,7 @@ pub fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> 
     let deep = img.sample_type() == craft_image_codecs::SampleType::U16;
     let gray = matches!(img.layout(), craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA);
     let per_pixel = u64::from(img.layout().channels() as u32 * img.sample_type().bytes() as u32) + 2 * if deep { 8 } else { 4 } + WORK_BYTES;
-    if too_large(w, h, per_pixel) {
+    if past_allowance(w, h, per_pixel) {
         return Err(bad(cmd, format!("an image of {w} × {h} pixels is too large to change")));
     }
     #[cfg(any(test, feature = "test-access"))]

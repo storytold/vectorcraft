@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_engine::{READ_ONLY_LOCATION, Session};
+use vectorcraft_engine::{EngineError, READ_ONLY_LOCATION, Session};
 use vectorcraft_testkit::TempDir;
 
 use super::picks::{answer_dialog, answer_replace, open_dialogs, poll, scripted};
@@ -210,6 +210,61 @@ fn an_export_refuses_a_read_only_file_without_asking() {
             assert!(open_replace_files(&app).is_none() && open_question(&app).is_none(), "{case}");
             assert_eq!(files_under(&out), [kept.as_path()], "{case}: nothing is written before the check");
             assert_eq!(std::fs::read(&kept).unwrap(), b"kept", "{case}");
+        }
+    }
+}
+
+/// Puts a read-only file at `path`.
+fn put_read_only(path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, b"kept")?;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// A save or an export to a name that was free when it was picked is refused when a read-only file is there by the
+/// time of the write, or comes once the writing has started (`late`). Nothing asks whether to replace that file.
+#[test]
+fn a_picked_name_with_a_read_only_file_by_now_is_refused_without_asking() {
+    let cases = [
+        ("file.exportAs", "Art.vectorcraft", false),
+        ("file.exportAs", "Art.vectorcraft", true),
+        ("file.saveAs", "Art.vectorcraft", false),
+        ("file.saveAs", "Art.svg", false),
+    ];
+    for background in [false, true] {
+        for (id, name, late) in cases {
+            let case = format!("{id} {name}, late: {late}, in the background: {background}");
+            let dir = TempDir::new("read-only-picked");
+            let target = dir.join(name);
+            let path = target.to_string_lossy().into_owned();
+            let mut app = app(background);
+            app.session.prefs.background_save = background;
+            let comes = target.clone();
+            app.services.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+                if late && !comes.exists() {
+                    put_read_only(&comes).map_err(|e| e.to_string())?;
+                }
+                vectorcraft_engine::cmd::fileio::write_file_with(p, fill).map_err(|e| e.to_string())
+            }));
+            vectorcraft_engine::cmd::fileio::expect_new(&path);
+            if !late {
+                put_read_only(&target).unwrap();
+            }
+            let p = if id == "file.exportAs" { json!({"format": "vectorcraft", "path": path}) } else { json!({"path": path, "options": {}}) };
+            let error = refusal(&mut app, id, &p);
+            let (asked, kept) = (open_replace_files(&app), std::fs::read(&target).unwrap());
+            let read_only = std::fs::metadata(&target).unwrap().permissions().readonly();
+            let refused = vectorcraft_engine::cmd::fileio::refuse_read_only(&path);
+            // The folder is removed with its files, which have to be writable on Windows.
+            let writable = dir.join("writable");
+            std::fs::write(&writable, b"").unwrap();
+            std::fs::set_permissions(&target, std::fs::metadata(&writable).unwrap().permissions()).unwrap();
+            vectorcraft_engine::cmd::fileio::settle_new(&path);
+            let Err(EngineError::ReadOnlyLocation(reason)) = refused else { panic!("{case}: {refused:?}") };
+            assert_eq!(asked, None, "{case}");
+            assert!(error.contains(&reason), "{case}: {error}");
+            assert!(read_only && kept == b"kept", "{case}: the file stays as it is");
         }
     }
 }

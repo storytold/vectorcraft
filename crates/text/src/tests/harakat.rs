@@ -750,6 +750,7 @@ fn duplicate_authored_glyphs_keep_occurrence_order() {
         warichu: None,
         warichu_line: 0.0,
         off_path: false,
+        path_at: None,
     };
     let before = TextLayout { glyphs: vec![glyph(0), glyph(1)], ..TextLayout::default() };
     assert_eq!(assert_kashida_ownership(&text, &before, &before, &red(), "duplicate glyphs", false), 0);

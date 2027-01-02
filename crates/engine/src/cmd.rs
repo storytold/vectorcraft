@@ -1011,10 +1011,12 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 #[cfg(test)]
 pub(crate) use effectcmd::effect_lists_matched;
 
+pub use addons::MASK_NOT_MADE;
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{
-    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+    DecodedImages, MaskPixels, hides_its_colors, keep_color_mask, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks,
+    set_hidden_colors,
 };
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
@@ -1028,7 +1030,9 @@ pub(crate) use docinfo::path_metrics_measured;
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub use edit::{PASTE_NOT_CENTERED, check_paste};
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
+pub(crate) use edit::{
+    Unrecorded, UnrecordedParts, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress,
+};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.
 pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};

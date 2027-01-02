@@ -763,13 +763,17 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
 
 /// Opens Rearrange for the selected artboards and presses OK with one row 10 pt apart, inside `rig`.
 fn confirm_rearrange(rig: &mut Rig) {
-    use crate::dialogs::rearrange_artboards::{PLACE_HINT, RearrangeArtboardsDialog};
     rig.run_fired();
-    let mut app = rig.app();
-    crate::panels::artboards::open_rearrange_selected(&mut app);
+    confirm_rearrange_in(&mut rig.app());
+}
+
+/// Opens Rearrange for the selected artboards and presses OK with one row 10 pt apart.
+fn confirm_rearrange_in(app: &mut VectorcraftApp) {
+    use crate::dialogs::rearrange_artboards::{PLACE_HINT, RearrangeArtboardsDialog};
+    crate::panels::artboards::open_rearrange_selected(app);
     let id = app.dialogs().and_then(|d| d.with(|h| h.open_dialogs().last().map(|o| o.id))).expect("Rearrange opens");
     assert!(app.dialogs().unwrap().with(|h| h.is_open::<RearrangeArtboardsDialog>()));
-    crate::tests::picks::answer_dialog(&mut app, id, &[("layout", json!("row")), ("spacing", json!(10))], true);
+    crate::tests::picks::answer_dialog(app, id, &[("layout", json!("row")), ("spacing", json!(10))], true);
     assert!(app.ui.rearrange_placement.is_some() && app.ui.status == PLACE_HINT, "{}", app.ui.status);
 }
 
@@ -997,6 +1001,27 @@ fn rearrange_is_not_placed_by_a_press_on_a_panel_over_the_canvas() {
     assert_eq!(on_panel, (true, before.clone(), steps), "the press is the panel's");
     assert!(app.ui.rearrange_placement.is_none(), "placed on the open canvas");
     assert_ne!(artboard_rects(&app), before);
+    assert_eq!(undo_steps(&app), steps + 1);
+}
+
+/// A press on the canvas places a waiting Rearrange while a panel shows in its icon column's flyout.
+#[test]
+fn rearrange_is_placed_by_a_press_beside_an_open_flyout() {
+    let mut app = crate::testing::windowed(rearrange_app(json!([0])));
+    confirm_rearrange_in(&mut app);
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    assert!(app.ui.rearrange_placement.is_some(), "the placement still waits");
+    let (ctx, steps) = (app.ui_ctx.clone().expect("the app has a window"), undo_steps(&app));
+    let view = app.canvas_view().expect("the canvas is laid out");
+    let at = view.rect.center();
+    for (time, pressed) in [(1.0, true), (1.1, false)] {
+        let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let events = vec![egui::Event::PointerMoved(at), button];
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() });
+    }
+    assert!(app.ui.rearrange_placement.is_none(), "the press places the artboard");
+    let (placed, doc) = (artboard_rects(&app)[0], view.to_doc(at));
+    assert!((placed.x0 - doc.x).abs() < 1e-3 && (placed.y0 - doc.y).abs() < 1e-3, "{placed:?} at {doc:?}");
     assert_eq!(undo_steps(&app), steps + 1);
 }
 

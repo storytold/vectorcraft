@@ -60,13 +60,12 @@ impl OwnTarget {
 
     /// The file of document `uid` at `path`, for a save that compared it or asked about it: the writer replaces
     /// the version that the app read or wrote last, and `version`, the one that the save compared or that the
-    /// answer allowed. `None`: no file was there.
+    /// answer allowed. `None`: no file was there. Once the document has another file, the file at `path` is compared
+    /// with `version` alone.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn for_compared(app: &VectorcraftApp, uid: u64, path: &str, version: Option<OwnFile>) -> Self {
         let file = own_file_cell(app, uid);
-        // Without a version that the app knows, the file is compared with this one alone.
-        let alone = version.clone().filter(|_| file.get().is_none_or(|known| !known.is_at(path)));
-        let reached = alone.map(|version| (path.to_string(), version)).into_iter().collect();
+        let reached = version.clone().map(|version| (path.to_string(), version)).into_iter().collect();
         Self { file, compared: true, reached, approved: version, ..Self::default() }
     }
 

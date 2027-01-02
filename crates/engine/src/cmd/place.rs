@@ -1843,6 +1843,7 @@ pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &m
         let emptied = held && !holds_objects(&group, false);
         // The group has the layer's look now: kept on the layer too, it would apply twice.
         let layer = Arc::make_mut(&mut doc.layers[i]);
+        layer.edit_attrs(|attrs| attrs.url.clear());
         layer.set_clips(false);
         (layer.opacity, layer.blend, layer.isolate) = (1.0, BlendMode::Normal, false);
         (layer.knockout, layer.knockout_shape) = (Knockout::Neutral, false);

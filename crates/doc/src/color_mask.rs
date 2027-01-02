@@ -53,9 +53,17 @@ pub struct ColorMask {
     pub from: String,
     #[serde(default)]
     pub background: MaskBackground,
-    /// The hidden colors (8-bit RGB) with [`MaskBackground::Colors`].
+    /// The hidden colors with [`MaskBackground::Colors`], as the 8-bit RGB numbers of the image's
+    /// own pixels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<[u8; 3]>,
+    /// The sRGB colors that [`Self::colors`] stand for, in the same order: each as the mask was given
+    /// it, or as its numbers showed in the image that they were given for. 8-bit numbers can miss a
+    /// color that was given in sRGB. A color here counts while the image's numbers for it are the
+    /// ones in `colors`, and when the image's numbers are not known. Empty when a recolor changed
+    /// `colors`, and in files that don't have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<[u8; 3]>,
     /// Only the matching pixels that reach in from an edge are hidden. A record without it reads
     /// as `true`, the command's default.
     #[serde(default = "default_contiguous")]
@@ -127,6 +135,7 @@ mod tests {
             from: from.into(),
             background: MaskBackground::Colors,
             colors: vec![[255, 255, 255]],
+            picked: vec![],
             contiguous: false,
             measure: MaskMatch::Distance,
             tolerance: 10.0,
@@ -177,6 +186,20 @@ mod tests {
         // A node without one writes none.
         let plain = Node::new(NodeId(6), NodeKind::Image(Box::new(image("own"))));
         assert!(serde_json::to_value(&plain).unwrap().get("color_mask").is_none());
+    }
+
+    /// The colors that a mask's colors were picked as are saved with it. A mask without them writes
+    /// no such member, and reads as one whose colors were given as numbers of the image.
+    #[test]
+    fn the_picked_colors_of_a_mask_save_and_read_back() {
+        let picked = ColorMask { picked: vec![[20, 200, 60]], ..mask("masked", "own") };
+        let json = serde_json::to_value(&picked).unwrap();
+        assert_eq!(json["picked"], serde_json::json!([[20, 200, 60]]));
+        assert_eq!(serde_json::from_value::<ColorMask>(json).unwrap(), picked);
+
+        let json = serde_json::to_value(mask("masked", "own")).unwrap();
+        assert_eq!(json.get("picked"), None);
+        assert_eq!(serde_json::from_value::<ColorMask>(json).unwrap(), mask("masked", "own"));
     }
 
     /// A record that leaves out settings reads them as the command's defaults: edge color,

@@ -1470,6 +1470,7 @@ fn a_covering_gradient_names_the_inked_spot_plates_of_an_image() {
                 from: "img".into(),
                 background: Default::default(),
                 colors: vec![],
+                picked: vec![],
                 contiguous: false,
                 measure: Default::default(),
                 tolerance: 0.0,

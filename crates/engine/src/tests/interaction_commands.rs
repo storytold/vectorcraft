@@ -323,6 +323,20 @@ fn a_grid_change_during_an_interaction_advances_its_baseline_revision() {
     assert_eq!(shown(&it.doc), shown(&st.doc));
 }
 
+/// Locking the grid while another cell size is previewed: Cancel keeps the lock and brings back the cell size.
+#[test]
+fn canceling_a_previewed_grid_keeps_only_the_view_change() {
+    let (mut s, _) = session(true);
+    let grid = |s: &Session| crate::cmd::distortcmds::grid_of(&s.doc().unwrap().doc).unwrap();
+    let before = grid(&s);
+    s.begin_interaction("Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"cell": before.cell + 10.0})).unwrap();
+    crate::cmd::distortcmds::silent(&mut s, |grid| grid.locked = !before.locked).unwrap();
+    s.cancel_interaction().unwrap();
+    let after = grid(&s);
+    assert_eq!((after.cell, after.locked), (before.cell, !before.locked));
+}
+
 /// A view change while a new grid is previewed leaves the grid that can't be read in the document that
 /// Cancel goes back to.
 #[test]

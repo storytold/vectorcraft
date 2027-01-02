@@ -1540,6 +1540,28 @@ struct Overtaken<'a> {
     later: bool,
 }
 
+/// Whether the save `plan` with `params` names a file that document `uid` no longer has as its own, because another save
+/// has given the document another file since. A comparison for it would look at the document's file of now, which is not
+/// the one that it writes. A save whose params name no file goes to the document's file of now.
+#[cfg(not(target_arch = "wasm32"))]
+fn names_former_file(app: &VectorcraftApp, uid: u64, plan: &SavePlan, params: &Value) -> bool {
+    let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
+    params.get("path").is_some_and(|path| !path.is_null()) && plan.path.as_deref() != own
+}
+
+/// [`compare_overtaken`] for a save whose write has not started. One that [`names_former_file`] ends with the
+/// changed-on-disk error, and the user is told.
+#[cfg(not(target_arch = "wasm32"))]
+fn overtaken_before_write(app: &mut VectorcraftApp, uid: u64, save: Overtaken<'_>) -> Result<Value, String> {
+    if names_former_file(app, uid, save.plan, save.params) {
+        let refused = save.plan.path.as_deref().unwrap_or(&save.plan.name);
+        let error = EngineError::ChangedOnDisk.to_string();
+        report_write_error(app, false, refused, &error);
+        return Err(error);
+    }
+    compare_overtaken(app, uid, save)
+}
+
 /// Compares the file again for `save`, a save of document `uid`, which then goes on as after its first comparison: it
 /// writes over an unchanged file and asks about a changed one. Its write has what [`take_allowance`] gives now.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1590,7 +1612,7 @@ fn after_start(app: &mut VectorcraftApp, uid: u64, step: SaveStep<SaveKey>, (pat
 /// left that one there. The write after the new comparison may replace the files that `allowance` names, and those in
 /// `written`, which this one wrote before it stopped, while they are unchanged. `reverts` is the document's count as the
 /// save started. `scope` and `automated` are those of the request it is for. An error when nothing can go on with the
-/// save: the document was closed or reverted, or another save of it is in progress.
+/// save: the document was closed or reverted, the save [`names_former_file`], or another save of it is in progress.
 #[cfg(not(target_arch = "wasm32"))]
 fn go_on_overtaken(
     app: &mut VectorcraftApp,
@@ -1604,6 +1626,9 @@ fn go_on_overtaken(
     let now = app.session.documents().iter().find(|d| d.uid == uid).map(|d| d.reverts).ok_or_else(changed)?;
     if now != reverts {
         return Err(REVERTED.into());
+    }
+    if names_former_file(app, uid, save.plan, save.params) {
+        return Err(changed());
     }
     allowance.files.retain(|file| !written.iter().any(|(path, _)| path == file));
     // The request that is answered now may be another one than the save's.
@@ -4019,7 +4044,7 @@ fn write_claimed(
             // The write that follows the new comparison may replace the same files and holds the same names.
             app.saves.free_names = names;
             let save = Overtaken { plan: &plan, params: &params, retry, path: file.path.clone(), flow, later: false };
-            return compare_overtaken(app, uid, save);
+            return overtaken_before_write(app, uid, save);
         }
     }
     let own_file = own_target(app, uid, plan.path.as_deref(), compared.as_ref())?;
@@ -4131,11 +4156,17 @@ fn write_claimed(
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));
             r
         };
+        // A person is told why a file can't be replaced, without the code that a request gets.
+        let told = |e: &EngineError| match e {
+            EngineError::ReadOnlyLocation(reason) if !by_control => reason.clone(),
+            e => e.to_string(),
+        };
         // A streamed save writes the picked file alone and checks no others below.
         let streams = save_stream.is_some() || save_write.is_none() && stream.is_some();
         if let Some(path) = own_path.as_deref().filter(|_| streams) {
             let replaced = replaced_files(exists.as_ref(), path, &known, [path]);
             if !replaced.is_empty() {
+                fileio::refuse_read_only(path).map_err(|e| told(&e))?;
                 return Ok(json!({ "replaces": replaced }));
             }
         }
@@ -4169,6 +4200,11 @@ fn write_claimed(
                 free.push(FreeNames::note(exists.as_ref(), path, &known, writes));
                 return None;
             }
+            // No answer lets the save replace a read-only file.
+            if let Some(error) = replaced.iter().find_map(|p| fileio::refuse_read_only(p).err()) {
+                refused = Some(told(&error));
+                return Some(Value::Null);
+            }
             Some(json!({ "replaces": replaced }))
         };
         // A file that was free is checked again right before it is written, and its writer only creates
@@ -4182,6 +4218,7 @@ fn write_claimed(
         };
         let mut put = |p: &str, write: &mut dyn FnMut() -> vectorcraft_engine::Result<()>| {
             if changed(p) || fileio::expects_new(p) && exists.as_ref().is_some_and(|exists| exists(p)) {
+                fileio::refuse_read_only(p)?;
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
@@ -4274,13 +4311,10 @@ fn write_claimed(
             // Nothing written: the file is as it was.
             Err(EngineError::Cancelled) => Ok(json!({ "cancelled": true })),
             r => r.map_err(|e| {
-                if let EngineError::ReadOnlyLocation(reason) = &e {
+                if matches!(e, EngineError::ReadOnlyLocation(_)) {
                     refused_by_work.store(own_refused, std::sync::atomic::Ordering::Relaxed);
-                    if !by_control {
-                        return reason.clone();
-                    }
                 }
-                e.to_string()
+                told(&e)
             }),
         }
     };

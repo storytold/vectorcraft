@@ -943,7 +943,8 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// transparency (isolation included), opacity mask and effects. The visible Pathfinder effects, which would
 /// combine its steps, stay only where its 3D effect builds faces from them ([`settle_object_pieces`]). Its
 /// own fills and strokes stay only where the faces of a 3D effect follow them ([`drop_unused_paint`]). The
-/// knockout is kept unless a visible 3D effect builds a solid ([`blend_group`]).
+/// knockout is kept unless a visible geometry effect reshapes the blend or a visible 3D effect builds a solid
+/// ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     if !d.node(id).is_some_and(is_blend) {
         return Ok(());
@@ -978,8 +979,9 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
-/// and a group would ([`drop_unused_paint`]). Where a 3D effect builds solids from the group, its
-/// Knockout Group is Off, so they draw as the blend's do ([`draws_without_knockout`]). The steps are new
+/// and a group would ([`drop_unused_paint`]). Where geometry effects reshape the blend or a 3D effect builds
+/// solids from the group, its Knockout Group is Off, so the steps draw as the blend's do
+/// ([`draws_without_knockout`]). The steps are new
 /// objects, so each clip in them has its clipping path on top; the keys keep theirs where it is. When
 /// `restore_links` is set for a blend with connectors, its steps get fresh IDs and their connectors
 /// follow those IDs.

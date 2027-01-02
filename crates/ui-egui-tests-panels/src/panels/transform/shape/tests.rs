@@ -1,6 +1,6 @@
 use craft::ui::contract::Role;
 use egui::{Key, Modifiers};
-use vectorcraft_doc::Unit;
+use vectorcraft_doc::{LiveShape, NodeId, Unit};
 
 use super::*;
 use crate::tests::panel_harness::Panel;
@@ -308,6 +308,141 @@ fn an_unfinished_line_length_or_angle_does_not_reach_another_line() {
     check_field(app, crate::panels::transform::show, &a, &b, "Line Length", &pt(100.0), &pt(7.0));
     let (app, a, b) = lines();
     check_field(app, crate::panels::transform::show, &a, &b, "Line Angle", "0°", "7°");
+}
+
+/// Two ellipses, the first one a pie from 30° to 200°.
+fn pies() -> (VectorcraftApp, Value, Value) {
+    let (mut app, a, b) = ellipses();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("object.setLiveShape", json!({"pieStart": 30, "pieEnd": 200})).unwrap();
+    (app, a, b)
+}
+
+/// What `read` gives for each of the two live shapes `ids`.
+fn of_both<T>(p: &Panel, ids: [&Value; 2], read: impl Fn(&LiveShape) -> Option<T>) -> [T; 2] {
+    let app = p.app();
+    let doc = &app.session.active().unwrap().doc;
+    ids.map(|id| doc.node(NodeId(id.as_u64().unwrap())).and_then(|n| read(n.live_shape()?)).unwrap())
+}
+
+/// A number in which the selected shapes differ is blank. A number typed there is set on each of them as it is typed,
+/// clearing the field gives each its own back, and the edit is one undo step, or none when the field stays blank.
+#[test]
+fn a_number_of_different_shapes_is_blank_and_one_typed_there_is_one_undo_step() {
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// Makes an app with two shapes, when its row is tested.
+    type Make = fn() -> (VectorcraftApp, Value, Value);
+    /// Reads the number of a row from a shape.
+    type Read = fn(&LiveShape) -> Option<f64>;
+    fn sides(l: &LiveShape) -> Option<f64> {
+        let LiveShape::Polygon { sides, .. } = l else { return None };
+        Some(f64::from(*sides))
+    }
+    fn side_length(l: &LiveShape) -> Option<f64> {
+        Some(l.polygon_radius()? * 2.0 * (std::f64::consts::PI / sides(l)?).sin())
+    }
+    fn pie(l: &LiveShape) -> Option<(f64, f64)> {
+        let LiveShape::Ellipse { pie, .. } = l else { return None };
+        Some(*pie)
+    }
+    fn polygons_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let polygon = |cx: u32, (sides, radius): (u32, u32)| json!({"cx": cx, "cy": 60, "radius": radius, "sides": sides});
+        two("shape.polygon", polygon(60, a), polygon(200, b))
+    }
+    fn stars_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let star = |cx: u32, (points, inner): (u32, u32)| json!({"cx": cx, "cy": 60, "radius1": 40, "radius2": inner, "points": points});
+        two("shape.star", star(60, a), star(200, b))
+    }
+    fn lines_of(x2: u32, y2: u32) -> (VectorcraftApp, Value, Value) {
+        two("shape.line", json!({"x1": 20, "y1": 20, "x2": 120, "y2": 20}), json!({"x1": 20, "y1": 200, "x2": x2, "y2": y2}))
+    }
+    let (transform, properties): (Draw, Draw) = (crate::panels::transform::show, crate::panels::properties::show);
+    let rows: [(Draw, &str, &str, Make, Read); _] = [
+        (transform, "Sides", "11", || polygons_of([(5, 40), (7, 40)]), sides),
+        (properties, "Sides", "11", || polygons_of([(5, 40), (7, 40)]), sides),
+        (transform, "Radius", "11", || polygons_of([(5, 40), (5, 60)]), LiveShape::polygon_radius),
+        (transform, "Side Length", "11", || polygons_of([(5, 40), (5, 60)]), side_length),
+        (transform, "Points", "11", || stars_of([(5, 20), (7, 20)]), |l| l.star_points().map(f64::from)),
+        (transform, "Ratio", "0.7", || stars_of([(5, 20), (5, 10)]), LiveShape::star_ratio),
+        (transform, "Line Length", "11", || lines_of(80, 200), LiveShape::line_length),
+        (transform, "Line Angle", "11", || lines_of(120, 260), LiveShape::line_angle),
+        (transform, "Pie Start Angle", "11", pies, |l| pie(l).map(|pie| pie.0)),
+        (transform, "Pie End Angle", "11", pies, |l| pie(l).map(|pie| pie.1)),
+    ];
+    for (draw, name, number, make, read) in rows {
+        let typed: f64 = number.parse().unwrap();
+        let both_have_it = |p: &Panel, ids: [&Value; 2], when: &str| {
+            let [first, second] = of_both(p, ids, read);
+            assert!((first - typed).abs() < 1e-6 && (second - typed).abs() < 1e-6, "{name}, {when}: {first} and {second}, not {typed}");
+        };
+        let (mut app, a, b) = make();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        let mut p = Panel::new(app, draw);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        for (last, added) in [("", 0), (number, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text(number);
+            both_have_it(&p, [&a, &b], "typed");
+            p.key(Key::A, Modifiers::COMMAND);
+            p.key(Key::Backspace, Modifiers::NONE);
+            assert!(has_own(&p), "{name}: cleared");
+            p.type_text(last);
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), added == 0, "{name}: {last:?} entered");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: {last:?} entered");
+        }
+        both_have_it(&p, [&a, &b], "entered");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
+}
+
+/// Corner Radius is blank while the selected rectangles differ in it, and with a field for each corner, only the one of a
+/// corner in which they differ. A typed radius is one undo step, and a field left blank puts back each rectangle's own.
+#[test]
+fn a_corner_radius_of_different_rectangles_is_blank_and_one_typed_there_is_one_undo_step() {
+    for (single, name) in [(true, "Corner Radius"), (false, "Top Left")] {
+        let rect = |x: u32| json!({"x": x, "y": 0, "width": 40, "height": 40, "radius": 5});
+        let (mut app, a, b) = two("shape.rectangle", rect(0), rect(100));
+        app.run("object.setLiveShape", json!({"radius": 9, "items": [{"id": b, "corners": [0]}]})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.session.prefs.single_corner_radius = single;
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        // All corners take the number, or only the one that the field is for.
+        let want = if single { [12.0; 4] } else { [12.0, 5.0, 5.0, 5.0] };
+        let both_have_it = |p: &Panel, when: &str| {
+            let radii = of_both(p, [&a, &b], |l| if let LiveShape::Rectangle { radii, .. } = l { Some(*radii) } else { None });
+            let off = radii.as_flattened().iter().zip([want, want].as_flattened()).map(|(r, w)| (r - w).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{name}, {when}: {radii:?}, not {want:?}");
+        };
+        let mut p = Panel::new(app, crate::panels::transform::show);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        if !single {
+            assert_eq!(p.value_role("Top Right", Role::SPIN_BUTTON), Some(pt(5.0)));
+        }
+        for (cleared, added) in [(true, 0), (false, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text("12");
+            both_have_it(&p, "typed");
+            if cleared {
+                p.key(Key::A, Modifiers::COMMAND);
+                p.key(Key::Backspace, Modifiers::NONE);
+            }
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), cleared, "{name}: cleared {cleared}");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: cleared {cleared}");
+        }
+        both_have_it(&p, "entered");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
 }
 
 /// A value typed for a rectangle and not finished is dropped when File Revert replaces the document's content or

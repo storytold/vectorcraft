@@ -2758,6 +2758,7 @@ fn check_image_in_opacity_mask(color_masked: bool) {
             from: "mask".into(),
             background: MaskBackground::Colors,
             colors: vec![[left; 3]],
+            picked: vec![],
             contiguous: false,
             measure: MaskMatch::Distance,
             tolerance: 0.0,

@@ -403,6 +403,9 @@ fn negative_kerning_keeps_a_ligature_caret_past_the_advance() {
     assert_eq!(q.len(), 1, "{q:?}");
     let (x0, x1) = (q[0][0].x.min(q[0][1].x), q[0][0].x.max(q[0][1].x));
     assert!((x0 - end).abs() < 1e-6 && (x1 - x).abs() < 1e-6, "{q:?}");
+    // The arrows and the ends of a selection take the two carets in the order in which they are drawn.
+    let in_drawn_order = |l: &TextLayout| caret_right_of(l, 1, 2) && !caret_right_of(l, 2, 1) && caret_horizontal(l, 0, true) == 2;
+    assert!(in_drawn_order(&l), "in point type");
     // On a path, a click at the advance's end goes to the end of the ligature as well.
     let mut line = BezPath::new();
     line.move_to((0.0, 0.0));
@@ -413,6 +416,48 @@ fn negative_kerning_keeps_a_ligature_caret_past_the_advance() {
     let d = Vec2::new(g.angle.cos(), g.angle.sin());
     assert_eq!(hit_byte(&l, g.origin + d * g.advance), 2);
     assert_eq!(hit_byte(&l, g.origin + d * (g.width * 150.0 / face.advance(gid) + 0.3)), 1);
+    assert!(l.on_path && in_drawn_order(&l), "on a path");
+}
+
+/// Spacing closes type up round the outside of a curve, so a ligature's inner caret can be drawn past the start of
+/// the next glyph. The arrows visit the carets in the order in which they stand round the curve. A wide glyph
+/// that is drawn back over the start of a narrow one before it doesn't take that caret stop away.
+#[test]
+fn arrows_visit_the_carets_of_closed_up_type_as_they_are_drawn() {
+    // At this Spacing each glyph takes a quarter of its advance along the curve.
+    let db = db_with(ligature_caret_font(Some(600)));
+    let center = Point::new(0.0, 100.0);
+    let mut arc = BezPath::new();
+    arc.move_to((0.0, 0.0));
+    arc.extend(kurbo::Arc::new(center, (100.0, 100.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0).append_iter(0.01));
+    let laid_out = |text: &str| {
+        let mut t = point(text, LIGATURE_CARET_FAMILY);
+        t.runs[0].style.size = 12.0;
+        t.path_spacing = 300.0;
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&arc), start: 0.0, end: None };
+        let l = layout(&db, &t);
+        assert!(l.on_path && !l.overflow, "{text}");
+        l
+    };
+    // How far round the curve, clockwise from its top, the caret for a byte is drawn.
+    let turned = |l: &TextLayout, byte: usize| {
+        let from_center = caret_position(l, byte).1 - center;
+        from_center.x.atan2(-from_center.y)
+    };
+    let steps = |l: &TextLayout, from: usize, right: bool, count: usize| -> Vec<usize> {
+        std::iter::successors(Some(from), |&byte| Some(caret_horizontal(l, byte, right))).skip(1).take(count).collect()
+    };
+    let two = laid_out("fifi");
+    assert_eq!(two.glyphs.iter().map(|g| g.len).collect::<Vec<_>>(), [2, 2], "each f + i is one glyph");
+    let drawn = [0, 2, 1, 3, 4].map(|byte| turned(&two, byte));
+    assert!(drawn.is_sorted(), "the caret inside the first ligature stands past the start of the second: {drawn:?}");
+    assert_eq!((steps(&two, 0, true, 4), steps(&two, 4, false, 4)), (vec![2, 1, 3, 4], vec![3, 1, 2, 0]));
+    assert!(caret_right_of(&two, 1, 2) && !caret_right_of(&two, 2, 1));
+
+    let narrow_first = laid_out("ifi");
+    assert_eq!(narrow_first.glyphs.iter().map(|g| g.len).collect::<Vec<_>>(), [1, 2]);
+    assert!(turned(&narrow_first, 1) < turned(&narrow_first, 0), "the ligature is drawn back over the start of the i");
+    assert_eq!((steps(&narrow_first, 0, true, 3), steps(&narrow_first, 3, false, 3)), (vec![1, 2, 3], vec![2, 1, 0]));
 }
 
 /// On a path, a ligature whose negative kerning ends its advance before its font caret is followed

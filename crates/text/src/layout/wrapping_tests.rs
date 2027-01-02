@@ -1474,9 +1474,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0), raised: (0.0, 0.0) };
     // The tall line is set at the small line's leading, so it may share the small line's baseline.
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0), raised: (0.0, 0.0) };
     // An object down the middle of the frame splits every line in two, and `above` lies right of
     // it over y 20 to 40. A small line after a baseline of 50 is set at 64, over y 54 to 67, clear
     // of `above`; a tall line in the span right of it on that baseline covers y 34 to 73.
@@ -1539,8 +1539,8 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &wraps);
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0), raised: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0), raised: (0.0, 0.0) };
     let set = |prev: Option<f64>, model: LeadingModel, next: breaking::Metrics| {
         let mut pen = breaking::Pen {
             regions: Some(&regions),
@@ -1805,6 +1805,83 @@ fn checking_a_files_lines_leaves_the_layouts_steps() {
     }
 }
 
+#[test]
+fn a_saved_break_must_fit_at_the_baseline_of_its_raised_graphics() {
+    let text = "A BC";
+    let mut glyphs = full_width(text);
+    glyphs[0].sy *= 3.0;
+    let graphic = |top, raise| crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (0.0, 0.0), align: 0.0, top, raise };
+    // The taller graphic may raise the baseline by 10 pt. The shorter one can move 20 pt but
+    // already fits at the baseline set for the taller one.
+    glyphs[2].inline = Some(graphic(50.0, 0.5));
+    glyphs[3].inline = Some(graphic(0.0, 1.0));
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((20.0, 0.0).into()),
+        PathEl::LineTo((120.0, 100.0).into()),
+        PathEl::LineTo((0.0, 100.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.measure_caps(true);
+    let paired = pen.first().measure(&glyphs).unwrap();
+    let combined = breaking::Metrics::max(&glyphs).unwrap();
+    let room = |m| {
+        let (_, left, right, _) = pen.clone().place(m, 0.0, 0.0, glyphs[0].adv).unwrap();
+        right - left
+    };
+    let width = glyphs.iter().map(|g| g.adv).sum::<f64>();
+    assert!(room(paired) * (1.0 + flow::SOURCE_LINE_OVERRUN) < width && width <= room(combined));
+    let lines = vectorcraft_doc::SourceLines { ends: vec![text.len()], hyphens: vec![], composer_unset: false, inputs: 0 };
+    assert!(flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &[], None, &ParaStyle::default(), &pen).is_none());
+}
+
+#[test]
+fn shaped_composition_prunes_overwide_lines_with_a_raised_graphic() {
+    use super::shaped::{Budget, Shaped};
+    use crate::composer::Measure;
+    let words = 120;
+    let text = format!("{}aa", "aa ".repeat(words - 1));
+    let mut glyphs = full_width(&text);
+    for g in &mut glyphs {
+        g.leading = 12.0;
+    }
+    glyphs[1].sy *= 0.5;
+    glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (20.0, 0.0), align: 1.0, top: 20.0, raise: 1.0 });
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((34.0, 0.0).into()),
+        PathEl::LineTo((36.0, 2000.0).into()),
+        PathEl::LineTo((0.0, 2000.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.search = std::rc::Rc::new(Budget::new(4 * words, 100 * words));
+    let para = ParaStyle::default();
+    let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
+    // Even if every successive end is tried from the first glyph, measurement grows with the
+    // paragraph. The graphic's raise stays paired as the line grows.
+    let state = measure.first();
+    let before = super::layout_work();
+    let first = measure.line(&state, 0, 2).unwrap().unwrap().0;
+    for end in 3..=glyphs.len() {
+        assert_eq!(measure.line(&state, 0, end).unwrap().unwrap().0, first);
+    }
+    assert!(super::layout_work() - before < 10 * glyphs.len());
+    drop(measure);
+
+    pen.search = std::rc::Rc::new(Budget::new(4 * words, 100 * words));
+    let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
+    let cands = candidates(&text, &glyphs, None, Kinsoku::Hard);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
+    let lines =
+        crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params).expect("the search fits its budget");
+    assert_eq!(lines.len(), words);
+    assert_eq!(lines.last(), Some(&(glyphs.len(), false)));
+}
+
 /// The every-line composer places a line where its first word fits, and measures that word by the
 /// paragraph's custom Kinsoku set: with A in the set's Cannot End Line, the first word of `A BC`
 /// runs past the space to the end, so the line `A` skips the frame's 20 pt top and takes the
@@ -1871,7 +1948,7 @@ fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
     }
     // The larger character's em is 40 pt, 30 pt more than the graphics'.
     glyphs[0].sy *= 4.0;
-    let graphic = |up: f64, align: f64| crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (up, 0.0), align };
+    let graphic = |up: f64, align: f64| crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (up, 0.0), align, top: up, raise: 0.0 };
     glyphs[1].inline = Some(graphic(30.0, 0.0));
     glyphs[2].inline = Some(graphic(5.0, 1.0));
     // As wide as it is far from its top.
@@ -1927,7 +2004,7 @@ fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
     for g in &mut glyphs {
         g.leading = 100.0;
     }
-    glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0 });
+    glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0, top: 30.0, raise: 0.0 });
     // An em of 40 pt whose top is 2 pt above the baseline. That of the others is 8.8 pt above it.
     glyphs[2].sy = 40.0 / low.units_per_em();
     glyphs[2].face = low;

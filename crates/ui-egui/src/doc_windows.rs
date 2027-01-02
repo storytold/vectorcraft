@@ -710,11 +710,8 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(command) = tab_command {
         command.run(app);
-        if os_windows && app.any_dialog_open() {
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-        }
+        focus_dialog(app, &ctx, os_windows);
     } else if let Some((win, request)) = close {
-        // The save prompt opens in the main window.
         let result = match request {
             crate::chrome::TabClose::Window => close_window(app, win),
             crate::chrome::TabClose::All => app.run("file.closeAll", json!({})),
@@ -722,12 +719,18 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         if let Err(e) = result {
             app.status(e);
         }
-        if os_windows && app.any_dialog_open() {
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-        }
+        focus_dialog(app, &ctx, os_windows);
     } else if let Some(win) = activate {
         show_window(app, win);
         app.canvas.windows.current = views::current(app).and_then(|w| key(app, w));
+    }
+}
+
+/// Gives the main window the keyboard when a command or close from a document's OS window (`os_windows`) left a dialog
+/// or prompt open, which the main window shows. An icon column's flyout asks nothing and leaves the keyboard where it is.
+fn focus_dialog(app: &VectorcraftApp, ctx: &egui::Context, os_windows: bool) {
+    if os_windows && app.dialog_has_keys() {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 }
 

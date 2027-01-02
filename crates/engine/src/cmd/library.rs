@@ -48,7 +48,7 @@ use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId,
 
 use super::clipboard::resources::Imported;
 use super::fileio::{Left, WriteFailed};
-use super::recovery::{FileVersion, UnflushedFile};
+use super::recovery::{FileVersion, Rewrite, UnflushedFile};
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
 use crate::history::Holds;
@@ -315,6 +315,9 @@ pub struct Libraries {
     /// The hash of each library's file as it was last taken over or written here, by the library's id. A save
     /// replaces no other file ([`outside`]).
     known: HashMap<String, outside::FileHash>,
+    /// The writes of library files here that the recovery copies kept for saves do not know of yet
+    /// ([`Self::take_rewrites`]).
+    rewrites: Vec<Rewrite>,
 }
 
 impl Libraries {
@@ -486,6 +489,16 @@ impl Libraries {
         Some(std::path::Path::new(dir).join(format!("{id}.{LIBRARY_EXT}")).to_string_lossy().into_owned())
     }
 
+    /// Whether [`Self::take_rewrites`] has any.
+    pub(crate) fn has_rewrites(&self) -> bool {
+        !self.rewrites.is_empty()
+    }
+
+    /// The writes of library files here since the last call, the earliest first.
+    pub(super) fn take_rewrites(&mut self) -> Vec<Rewrite> {
+        std::mem::take(&mut self.rewrites)
+    }
+
     /// Write library `id` to its file. Without a folder nothing is written, but a library too large
     /// for a file ([`file_text`]) is an error too: it could not be exported. The folder is the app's
     /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). A file
@@ -519,6 +532,10 @@ impl Libraries {
             Left::Unchanged => None,
         };
         self.known.extend(now.map(|now| (id.to_string(), now)));
+        let whole = written.as_ref().map_or_else(|e| e.left == Left::Written, |()| true);
+        if let Some((before, hash)) = known.zip(now).filter(|_| whole) {
+            self.rewrites.push(Rewrite { before, now: FileVersion::new(&path, text.len() as u64, hash) });
+        }
         match written {
             Ok(()) => Ok(None),
             Err(e) if e.left == Left::Written => {

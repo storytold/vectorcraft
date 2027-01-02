@@ -76,6 +76,34 @@ fn a_hold_elsewhere_opens_the_context_menu() {
     }
 }
 
+/// While a panel shows in its icon column's flyout, a hold on an object opens what it opens without the flyout: the
+/// widget in Touch, the canvas context menu in another workspace.
+#[test]
+fn a_hold_beside_an_open_flyout_opens_what_the_workspace_has_for_it() {
+    for (workspace, widget) in [(TOUCH, true), (ESSENTIALS, false)] {
+        let (mut app, id) = app(workspace);
+        // With it on, the first touch in the window switches to the Touch workspace.
+        app.session.prefs.touch_workspace = false;
+        app.select_tool("selection");
+        let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+        let ctx = app.ui_ctx().clone().expect("the app has a window");
+        let at = app.canvas_view().expect("the canvas is laid out").to_screen(ON);
+        let mut time = 1.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+            time += LONG / 20.0;
+            crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() })
+        };
+        let mut out = frame(&mut app, vec![touch(0, TouchPhase::Start, at), Event::PointerMoved(at), button(at, true)]);
+        for _ in 0..20 {
+            out = frame(&mut app, vec![]);
+        }
+        let nodes = out.platform_output.accesskit_update.expect("the window's access tree is on").nodes;
+        let shown = nodes.iter().any(|(_, node)| node.label() == Some(WIDGET));
+        assert_eq!((shown, app.ui.context_menu_at.is_some()), (widget, !widget), "{workspace}: the widget, the context menu");
+        assert_eq!(app.session.active().unwrap().selection.objects, [id], "{workspace}: the object is selected");
+    }
+}
+
 /// A tap, a finger that moved, a second finger, a mouse, Enable Touch Gestures off and a palm once a pen has been seen
 /// are no hold.
 #[test]

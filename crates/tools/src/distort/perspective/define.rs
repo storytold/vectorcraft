@@ -313,17 +313,24 @@ impl PerspectiveGrid {
 
     /// After merging `patch` over `old`: a new viewing angle, viewing distance or type moves the
     /// vanishing points around the old station point (unless the patch places them), and
-    /// `distance` reads the station's.
+    /// `distance` reads the station's. An angle or a distance that is kept leaves the numbers as they
+    /// are: calculated again, they could differ in the last digit.
     pub(super) fn reconcile(&mut self, old: &Self, patch: &Value) {
         let has = |k: &str| patch.get(k).is_some();
-        let camera = has("angle") || has("distance") && self.kind != 1;
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+        let st = old.station();
+        // A grid without an angle is drawn with the stored distance ([`Self::foreshortening`]).
+        let drawn_with = if old.angle.is_some() { st.distance } else { old.distance };
+        let camera = self.angle != old.angle || has("distance") && self.kind != 1 && !same(self.distance, drawn_with);
         if !(has("vpLeft") || has("vpRight")) && (camera || self.kind != old.kind) {
-            let st = old.station();
             let st = Station { distance: if has("distance") { self.distance } else { st.distance }, ..st };
             self.set_station(st, self.viewing_angle());
         }
-        if self.kind != 1 && self.angle.is_some() && self.vp_right > self.vp_left {
-            self.distance = self.station().distance;
+        if self.kind != 1 && self.angle.is_some() && self.vp_right > self.vp_left && *self != *old {
+            let distance = self.station().distance;
+            if !same(self.distance, distance) {
+                self.distance = distance;
+            }
         }
     }
 
@@ -442,6 +449,37 @@ mod tests {
         // The station point sees the vanishing points at a right angle.
         let (a, b) = (Point::new(g.vp_left - st.x, st.distance), Point::new(g.vp_right - st.x, st.distance));
         assert!((a.x * b.x + a.y * b.y).abs() < 1e-6 * st.distance * st.distance);
+    }
+
+    /// A change that keeps the viewer keeps the viewing distance and the vanishing points to the last digit, whatever
+    /// the sines and tangents of the platform round to.
+    #[test]
+    fn a_change_that_keeps_the_viewer_keeps_its_numbers() {
+        for (kind, i) in [1u8, 2, 3].into_iter().flat_map(|kind| (0..200).map(move |i| (kind, i))) {
+            let g = PerspectiveGrid::normal(kind, Rect::new(0.0, 0.0, 100.0 + 7.3 * f64::from(i), 600.0));
+            let locked = g.merged(&json!({"locked": true})).unwrap();
+            assert_eq!(locked, PerspectiveGrid { locked: true, ..g.clone() });
+            let viewer = json!({"kind": kind, "angle": g.angle, "distance": g.distance, "vpLeft": g.vp_left});
+            assert_eq!(g.merged(&viewer).unwrap(), g);
+            assert_eq!(g.merged(&json!({"angle": g.angle, "distance": g.distance})).unwrap(), g);
+        }
+    }
+
+    /// A stored distance that is not the one from the vanishing points is replaced at the next change. Asked for, it
+    /// moves the vanishing points. A grid without an angle is drawn with it, so asking for it changes nothing there.
+    #[test]
+    fn a_stored_distance_that_is_out_of_date_is_replaced_or_applied() {
+        let g = PerspectiveGrid::normal(2, AB);
+        let old = PerspectiveGrid { distance: 0.75 * g.distance, ..g.clone() };
+        assert_eq!(old.merged(&json!({})).unwrap(), old);
+        assert_eq!(old.merged(&json!({"angle": old.angle, "locked": old.locked})).unwrap(), old);
+        let legacy = PerspectiveGrid { angle: None, ..old.clone() };
+        assert_eq!(legacy.merged(&json!({"angle": null, "distance": legacy.distance})).unwrap(), legacy);
+        assert!(legacy.merged(&json!({"distance": 2.0 * legacy.distance})).unwrap().angle.is_some());
+        let locked = old.merged(&json!({"locked": true})).unwrap();
+        assert!((locked.distance - g.distance).abs() < 1e-9 && locked.vp_left == g.vp_left, "{locked:?}");
+        let asked = old.merged(&json!({"distance": old.distance})).unwrap();
+        assert!((asked.station().distance - old.distance).abs() < 1e-9 && asked.vp_left > g.vp_left, "{asked:?}");
     }
 
     #[test]

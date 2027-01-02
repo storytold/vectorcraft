@@ -577,9 +577,10 @@ pub(crate) struct Settled {
     /// The Global Edit members the edit reached besides the selection.
     spread: Propagation,
     snapped: bool,
-    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), and type kept wrap shapes that no
-    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]).
-    pub(crate) wrap_warnings: Vec<&'static str>,
+    /// Released clips lost text wrap options ([`cmd::fit_released_clips`]), type kept wrap shapes that no
+    /// longer fit ([`cmd::textwrap::WrapRefreshBudget::warning`]), and images show pixels that their color
+    /// masks hid ([`cmd::MASK_NOT_MADE`]).
+    pub(crate) warnings: Vec<&'static str>,
     /// The inline graphics' cache for the settled document.
     pub inline: Option<cmd::inline::Resolved>,
 }
@@ -620,7 +621,7 @@ pub(crate) fn settle(
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
     // Before the refresh, which deletes the editing layer once the masked object or its mask is gone.
     cmd::maskedit::check_edited_mask(before, doc)?;
-    let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
+    let (inline, snapped, warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
@@ -640,7 +641,7 @@ pub(crate) fn settle(
         return Err(out_of_range());
     }
     cmd::globaledit::check_members_on_drawing_area(before, doc, &spread.edited)?;
-    Ok(Settled { spread, snapped, wrap_warnings, inline })
+    Ok(Settled { spread, snapped, warnings, inline })
 }
 
 /// The error of an edit whose result reaches past the canvas or places a pattern at coordinates that are not finite.
@@ -671,7 +672,7 @@ fn refresh_after_edit(
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
-    cmd::refresh_color_masks(Some(before), current);
+    let mask_lost = cmd::refresh_color_masks(Some(before), current);
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
@@ -739,7 +740,8 @@ fn refresh_after_edit(
             break;
         }
     }
-    let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
+    let wraps = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning());
+    let warnings = wraps.chain(mask_lost.then_some(cmd::MASK_NOT_MADE)).collect();
     Ok((resolved, snapped, warnings))
 }
 
@@ -1165,6 +1167,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let in_batch = self.batch_stash.is_some() && !previewing;
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
@@ -1176,7 +1179,7 @@ impl Session {
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
         let mut snapped = false;
-        let mut wrap_warnings = vec![];
+        let mut warnings = vec![];
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
@@ -1230,7 +1233,7 @@ impl Session {
             })?;
             if commit {
                 st.inline_resolved = settled.inline;
-                wrap_warnings = settled.wrap_warnings;
+                warnings = settled.warnings;
             }
             Ok(())
         });
@@ -1279,6 +1282,9 @@ impl Session {
                     || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
                         && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
                 if let Some(it) = &mut st.interaction {
+                    if in_batch {
+                        it.edited_unrecorded = it.edited_unrecorded.and(cmd::Unrecorded::changed(&before, &st.doc));
+                    }
                     // Affine gestures record their matrix edit as Transform, including drag copies.
                     let affine_preview =
                         label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");
@@ -1310,7 +1316,7 @@ impl Session {
                 Err(e)
             }
         };
-        wrap_warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
+        warnings.into_iter().for_each(|warning| self.note_settled_warning(warning));
         if !previewing {
             self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         }
@@ -2391,6 +2397,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            edited_unrecorded: Default::default(),
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2875,6 +2882,7 @@ impl Session {
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
+        let in_batch = self.batch_stash.is_some() && !self.previewing;
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         if let Some(err) = it.rejected.take() {
@@ -2882,6 +2890,11 @@ impl Session {
         }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            // The steps that a running batch has made are kept as an undo step, which an Undo step can take back.
+            if in_batch && !Arc::ptr_eq(&it.doc, &st.doc) {
+                st.keep_batch_steps(it, &paint);
+                return Ok(());
+            }
             it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.note_edit_after_entry(&it.doc);
@@ -3069,7 +3082,11 @@ impl Session {
     }
 
     /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
-    /// Keep the shown selection restricted to the confirmed document ([`shown_base_selection`]).
+    /// The shown selection stays when it names the same art in the confirmed document. When the preview selected art it
+    /// made, or points of a path it recut ([`shown_base_selection`] leaves those out), or took art or points out of the
+    /// selection ([`left_of_selection`]), the selection the dialog began with is back, as after Cancel. What a command
+    /// selected or deselected during the preview stays ([`Interaction::preview_selection_changed`]), without the art and
+    /// points that only the preview has.
     /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
     pub(crate) fn leave_dialog_preview(&mut self) -> Result<bool> {
         if self.previewing || !self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) {
@@ -3079,19 +3096,23 @@ impl Session {
         Ok(true)
     }
 
-    /// Take the preview off, journal the restored selection, and load its paints before the tool acts.
+    /// Take the preview off, journal the shown selection where it stays ([`Self::leave_dialog_preview`]), and load its
+    /// paints before the tool acts.
     pub(crate) fn cancel_dialog_preview_for_tool(&mut self) -> Result<()> {
         let st = self.doc()?;
-        let (shown, mut selection) = (st.doc.clone(), st.selection.clone());
+        let (shown, selection) = (st.doc.clone(), st.selection.clone());
+        let chosen = st.interaction.as_ref().is_some_and(|it| it.preview_selection_changed);
         self.discard_dialog_preview()?;
         let st = self.doc_mut()?;
-        shown_base_selection(&mut selection, &shown, &st.doc);
-        if st.selection == selection {
+        let mut kept = selection.clone();
+        shown_base_selection(&mut kept, &shown, &st.doc);
+        let of_the_preview = || kept != selection || left_of_selection(&selection, &st.selection, &shown, &st.doc);
+        if st.selection == kept || !chosen && of_the_preview() {
             return Ok(());
         }
-        let steps = selection_steps(&selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
+        let steps = selection_steps(&kept, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
         let loads = selection_steps_load_paints(&steps);
-        st.selection = selection;
+        st.selection = kept;
         st.selections = st.selections.wrapping_add(1);
         let uid = st.uid;
         let (from, grouped) = (self.journal.len(), self.undo_group_docs());
@@ -3686,7 +3707,19 @@ fn preview_file_output((id, params): &(String, Value), screen_export_written: bo
 /// move (Set Corners recut it), since those numbers can name other points in `base`.
 fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Document) {
     selection.prune(base);
-    let recut: Vec<_> = selection
+    for id in recut_paths(selection, shown, base) {
+        selection.direction_handles = false;
+        selection.objects.retain(|o| *o != id);
+        selection.anchors.remove(&id);
+        selection.segments.remove(&id);
+    }
+    selection.prune(base);
+}
+
+/// The paths with anchors or segments in `selection` whose shape a dialog's preview `shown` changed in more than a move
+/// from the one in the base document `base`.
+fn recut_paths(selection: &Selection, shown: &Document, base: &Document) -> Vec<NodeId> {
+    selection
         .anchors
         .keys()
         .chain(selection.segments.keys())
@@ -3698,14 +3731,26 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
                 (now, was) => now.is_some() != was.is_some(),
             }
         })
-        .collect();
-    for id in recut {
-        selection.direction_handles = false;
-        selection.objects.retain(|o| *o != id);
-        selection.anchors.remove(&id);
-        selection.segments.remove(&id);
+        .collect()
+}
+
+/// Whether what is selected in a dialog's preview `shown` of the base document `base` is what the preview left of `first`,
+/// the selection before it: without the art it removed, hid or locked, and without the anchors and segments of the paths it
+/// recut.
+fn left_of_selection(selection: &Selection, first: &Selection, shown: &Document, base: &Document) -> bool {
+    let mut left = drag_selection(first, shown);
+    for id in recut_paths(&left, shown, base) {
+        left.anchors.remove(&id);
+        left.segments.remove(&id);
     }
-    selection.prune(base);
+    let same = |other: &Selection| {
+        left.objects == other.objects
+            && left.anchors == other.anchors
+            && left.segments == other.segments
+            && left.guides == other.guides
+            && left.slices == other.slices
+    };
+    !same(first) && same(selection)
 }
 
 /// Keeps the drag selection without objects or guides that are gone, hidden, or locked.

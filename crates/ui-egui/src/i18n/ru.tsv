@@ -3097,7 +3097,10 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Retype scan mode ended	Режим сканирования перенабора завершён
 @msg	Retype scan mode ended	Режим сканирования перенабора завершён
 	Retype to Editable Text	Перенабрать в редактируемый текст
-@msg	Retype: no selected shape matches a glyph of an available font ({_1} checked){limit}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {_1}){limit}
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked)	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked})
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); достигнут предел обработки, некоторые фигуры или части изображений пропущены
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); installed fonts not fully compared: {skipped}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); установленные шрифты, сравненные не полностью: {skipped}
+@msg	Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted; installed fonts not fully compared: {skipped}	Перенабор: ни одна выделенная фигура не совпадает с глифом доступного шрифта (проверено: {checked}); достигнут предел обработки, некоторые фигуры или части изображений пропущены; установленные шрифты, сравненные не полностью: {skipped}
 @msg	Retype: select outlined text (paths or compound paths) or a readable placed image	Перенабор: выделите преобразованный в контуры текст (контуры или составные контуры) или читаемое помещённое изображение
 	Reverse Slice	Обратить дольку
 	Reversed	В обратном порядке
@@ -4160,7 +4163,9 @@ file-filter	Text	Текст
 @msg	The saved preferences could not be read, so older ones are used	Не удалось прочитать сохранённые настройки, поэтому используются более старые
 @msg	The saved preferences could not be read, so the defaults are used	Не удалось прочитать сохранённые настройки, поэтому используются настройки по умолчанию
 @msg	The saved preferences could not be read, so their backup is used	Не удалось прочитать сохранённые настройки, поэтому используется их резервная копия
-@msg	The saved value of {name} could not be read{suffix}	Не удалось прочитать сохранённое значение параметра «{name}»{suffix}
+@msg	The saved value of {name} could not be read	Не удалось прочитать сохранённое значение параметра «{name}»
+@msg	The saved value of {name} could not be read, so its default is used	Не удалось прочитать сохранённое значение параметра «{name}», поэтому используется значение по умолчанию
+@msg	The saved value of {name} could not be read, so the folder is not read until it is cleared and set again	Не удалось прочитать сохранённое значение параметра «{name}», поэтому папка не читается, пока параметр не будет очищен и задан снова
 @msg	The scaled character contour distance would be outside the supported range.	Масштабированное расстояние контура символа оказалось бы вне поддерживаемого диапазона.
 	The script asks to print these jobs. Its changes to the documents are kept whether or not you print.	Сценарий просит напечатать эти задания. Изменения, внесённые им в документы, сохранятся независимо от того, напечатаете вы их или нет.
 @msg	The script changed after its warning opened: check the warning again	Сценарий изменился после открытия предупреждения о нём: проверьте предупреждение ещё раз
@@ -6611,7 +6616,7 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	fonts that aren't available show in the fallback font until they are	недоступные шрифты отображаются запасным шрифтом, пока не станут доступны
 @msg	fonts that aren't available are drawn in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при отрисовке запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts that aren't available were written in the fallback font, {family} {style}: {_1} (install them, or replace them with Find Font)	недоступные шрифты заменены при записи запасным шрифтом, {family} {style}: {_1} (установите их или замените через «Найти шрифт»)
-@msg	fonts that aren't available{replacement}: {_1} (install them, or replace them with Find Font)	недоступные шрифты{replacement}: {_1} (установите их или замените через «Найти шрифт»)
+@msg	fonts that aren't available: {_1} (install them, or replace them with Find Font)	недоступные шрифты: {_1} (установите их или замените через «Найти шрифт»)
 @msg	fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out	шрифты, кернинг, штрихи, узоры и связи с образцами в тексте сверх пределов VectorCraft пропущены
 @msg	force {f} g is outside {_1} to {_2} g	усилие {f} g выходит за пределы от {_1} до {_2} g
 @msg	format must be dxf, dwg or hpgl	format должен быть dxf, dwg или hpgl
@@ -6800,7 +6805,7 @@ unread-kind	gradient meshes it can't read	градиентные сетки, к�
 @msg	hatch, pattern and interpolated fills were filled with their fill color	штриховки, узорные и интерполированные заливки заполнены своим цветом заливки
 @msg	hatched and patterned fills are filled solid	штриховки и заливки узором заливаются сплошным цветом
 @msg	hatches with too many boundary points to sort into islands are filled as if every loop were a boundary	штриховки, у которых слишком много точек границы для разбора на островки, заливаются так, будто каждый замкнутый контур является границей
-@msg	headers and footers	верхние и нижние колонтитулы
+word-story	headers and footers	верхние и нижние колонтитулы
 @msg	help.whatsNew takes no parameters	help.whatsNew не принимает параметров
 @msg	hexGap must be above minus the cell's width by row, or minus its height by column	hexGap должно быть больше минус ширины ячейки при расположении по строкам или минус её высоты при расположении по столбцам
 @msg	hexGap needs a hex grid: set hexGrid to auto, hexByRow, hexByColumn or matchShape, and leave out spaces, shifts and fixedTileCount	для hexGap нужна шестиугольная сетка: задайте hexGrid значение auto, hexByRow, hexByColumn или matchShape и не указывайте промежутки, сдвиги и fixedTileCount
@@ -8059,7 +8064,7 @@ unread-kind	symbols	символы
 @msg	templateId must be a group id	templateId должно быть идентификатором группы
 @msg	text beyond the characters one document may hold (truncated)	текст сверх числа символов, которое может содержать один документ (обрезан)
 @msg	text beyond the work one document may hold (truncated)	текст сверх объёма работы, допустимого для одного документа (обрезан)
-@msg	text boxes in headers and footers	надписи в верхних и нижних колонтитулах
+word-story	text boxes in headers and footers	надписи в верхних и нижних колонтитулах
 @msg	text frames too short for their first line (made taller so the line shows)	текстовые фреймы, слишком низкие для первой строки (увеличены по высоте, чтобы строка была видна)
 @msg	text frames whose last lines hang out of them (made taller so the lines show)	текстовые фреймы, последние строки которых выступают за них (увеличены по высоте, чтобы строки были видны)
 @msg	text in a character set other than ASCII, Latin-1, UTF-8 and UTF-16 was read as Latin-1	текст в кодировке, отличной от ASCII, Latin-1, UTF-8 и UTF-16, прочитан как Latin-1
@@ -8249,10 +8254,16 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Word document's {notes} in a number format VectorCraft doesn't have were numbered {numbers}	{notes} из документа Word в формате номеров, которого нет в VectorCraft, пронумерованы так: {numbers}
 @msg	the Word document's {notes} that restart their numbers on each page were numbered through each section instead	{notes} из документа Word с нумерацией, начинающейся заново на каждой странице, пронумерованы заново в каждом разделе
 @msg	the Word document's {notes} were left out: {why}	из документа Word пропущено: {notes} ({why})
-@msg	the Word document's {notes} were placed after its text{numbered}	{notes} из документа Word помещены после его текста{numbered}
-@msg	footnotes	сноски
-@msg	endnotes	концевые сноски
-@msg	, numbered from {first}	, нумерация с {first}
+@msg	the Word document's {notes} were placed after its text	{notes} из документа Word помещены после его текста
+@msg	the Word document's {notes} were placed after its text, numbered from {first}	{notes} из документа Word помещены после его текста, нумерация с {first}
+@msg	the Word document's {list} were left out	из документа Word пропущено: {list}
+word-story	comments	комментарии
+word-story	text boxes	надписи
+word-story	footnotes	сноски
+word-story	endnotes	концевые сноски
+word-story	list numbers, bullets and list indents	номера, маркеры и отступы списков
+word-story	theme fonts	шрифты темы
+word-story	styles	стили
 @msg	the Word document's {what} were left out: its package has no `{_1}`	из документа Word пропущено: {what}; в его пакете нет `{_1}`
 @msg	the XMP packet is too long for JPEG (at most {MAX_XMP} bytes)	пакет XMP слишком длинный для JPEG (байт не более {MAX_XMP})
 @msg	the XMP packet needs a JPEG file	для пакета XMP нужен файл JPEG
@@ -8794,8 +8805,10 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the plot has too many paths to sort in full: the rest are drawn in paint order	на чертеже слишком много контуров для полной сортировки: остальные рисуются в порядке отрисовки
 @msg	the plot has too many paths to sort in full: the rest are drawn in paint order, each after the paths inside it	на чертеже слишком много контуров для полной сортировки: остальные рисуются в порядке отрисовки, каждый после контуров внутри него
 @msg	the plot leaves out {list}	в чертёж для плоттера не включено: {list}
-@msg	the plot{of} is empty	чертёж для плоттера{of} пуст
-@msg	the plot{of} is empty: it leaves out {list}	чертёж для плоттера{of} пуст: в него не включено: {list}
+@msg	the plot is empty	чертёж для плоттера пуст
+@msg	the plot is empty: it leaves out {list}	чертёж для плоттера пуст: в него не включено: {list}
+@msg	the plot of artboard {number} is empty	чертёж монтажной области {number} для плоттера пуст
+@msg	the plot of artboard {number} is empty: it leaves out {list}	чертёж монтажной области {number} для плоттера пуст: в него не включено: {list}
 @msg	the plug-in maps too much symbol art onto its objects: map it onto fewer objects, or use simpler symbols	модуль наносит на объекты слишком много графики символов: наносите на меньшее число объектов или используйте более простые символы
 @msg	the point cannot slide on this line within the tolerance and work limit	точку нельзя сдвинуть по этой линии в пределах допуска и объёма работы
 @msg	the point in `points` is on `center`	точка в `points` совпадает с `center`

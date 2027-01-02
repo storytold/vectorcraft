@@ -713,6 +713,7 @@ fn hide_before_open_path(cx: &mut Ctx<'_>, ap: &ArcPath, lead: bool, at: usize, 
             c.1 = 0.0;
         }
         glyph.off_path = true;
+        glyph.path_at = glyph.path_at.map(|_| 0.0);
     }
     cx.out.inlines.retain(|i| i.glyph != at);
     true
@@ -750,6 +751,14 @@ fn record_scale(cx: &mut Ctx<'_>, g: &SGlyph, scales: &HashMap<usize, f64>) {
     let scale = if g.len > 0 { scales.get(&g.byte).copied() } else { None };
     if let (Some(scale), Some(out)) = (scale, cx.out.glyphs.last_mut()) {
         out.scale = scale;
+    }
+}
+
+/// Records on the glyph just drawn how far along the path its advance starts, in type with Spacing
+/// ([`crate::PositionedGlyph::path_at`]).
+fn record_path_at(cx: &mut Ctx<'_>, spacing: f64, start: f64) {
+    if let Some(out) = cx.out.glyphs.last_mut().filter(|_| spacing != 0.0) {
+        out.path_at = Some(start);
     }
 }
 
@@ -1124,10 +1133,10 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     for (i, (g, &step)) in sg.iter().zip(&steps).take(fit).enumerate() {
         let rise = rise_of(g);
         let s = s0 + x;
-        let (pre, origin, angle, middle) = match shared {
-            Some((end, pre, origin, dir, angle, middle, pen)) if i < end => {
-                shared = Some((end, pre, origin, dir, angle, middle, pen + g.adv));
-                (pre * Affine::translate((pen, 0.0)), origin + dir * pen, angle, middle)
+        let (pre, origin, angle, middle, start) = match shared {
+            Some((end, pre, origin, dir, angle, middle, start, pen)) if i < end => {
+                shared = Some((end, pre, origin, dir, angle, middle, start, pen + g.adv));
+                (pre * Affine::translate((pen, 0.0)), origin + dir * pen, angle, middle, start + pen)
             }
             _ => {
                 let count = if g.turn.is_some() {
@@ -1138,10 +1147,12 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 let end = (i + count).min(steps.len());
                 let advance = sg[i..end].iter().map(|h| h.adv).sum();
                 let step = steps[i..end].iter().sum();
-                let (pre, origin, dir, angle) = frame(s, step, advance, rise, blocks.get(i).copied().flatten());
+                let block = blocks.get(i).copied().flatten();
+                let (pre, origin, dir, angle) = frame(s, step, advance, rise, block);
                 let middle = s + step * 0.5;
-                shared = (count > 1).then_some((end, pre, origin, dir, angle, middle, g.adv));
-                (pre, origin, angle, middle)
+                let start = block.map_or(middle - advance * 0.5, |(at, from)| at + from);
+                shared = (count > 1).then_some((end, pre, origin, dir, angle, middle, start, g.adv));
+                (pre, origin, angle, middle, start)
             }
         };
         // A list marker's glyphs (the only glyphs here with no length) are in a row at the byte of
@@ -1164,6 +1175,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         let at = cx.out.glyphs.len();
         cx.emit(g, pre, origin, angle, g.adv, 0);
         record_scale(cx, g, &scales);
+        record_path_at(cx, spacing, start);
         let hidden = hide_before_open_path(cx, &ap, lead, at, middle, rise);
         if !hidden && let Some(mark) = repeat.take_if(|&mut (byte, _)| g.len > 0 && g.byte == byte) {
             cx.out.repeat_marks.push(mark);

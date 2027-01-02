@@ -981,7 +981,7 @@ struct Writer<'a> {
     colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
-    /// The layer whose identity is being written inside a mask or filter.
+    /// The layer whose identity is being written inside a link, mask or filter.
     wrapped_layer: Option<NodeId>,
     /// The layers that hold saved ruler guides and have no name of their own in the file, each with the
     /// number that marks it ([`crate::import::GUIDE_LAYER`]).

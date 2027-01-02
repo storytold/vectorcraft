@@ -2838,8 +2838,8 @@ fn a_live_member_without_effects_never_knocks_itself_out() {
 }
 
 /// The solids of a live object in a group with a geometry effect show through each other whatever
-/// the Knockout Group of the object, as on the object alone. So do the parts of an envelope or a
-/// repeat without a 3D effect.
+/// the Knockout Group of the object, as on the object alone. So do its parts where a geometry effect of its
+/// own reshapes it, those of a blend too.
 #[test]
 fn a_live_members_solids_never_knock_each_other_out() {
     use vectorcraft_doc::Knockout;
@@ -2877,9 +2877,7 @@ fn a_live_members_solids_never_knock_each_other_out() {
                 assert_eq!(knockout(&kind, effect(id, serde_json::json!({})), set), Knockout::Off, "{id} on the {what}, {set:?}");
             }
         }
-        if what != "blend" {
-            assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::Off, "{what}");
-        }
+        assert_eq!(knockout(&kind, scaled(50.0), Knockout::On), Knockout::Off, "{what}");
     }
 }
 

@@ -116,6 +116,7 @@ fn outline_mode_crosses_a_linked_image_with_a_color_mask() {
         from: "red".into(),
         background: MaskBackground::Colors,
         colors: vec![[255, 255, 255]],
+        picked: vec![],
         contiguous: false,
         measure: MaskMatch::Distance,
         tolerance: 10.0,

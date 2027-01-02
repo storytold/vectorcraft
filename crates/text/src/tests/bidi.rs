@@ -174,6 +174,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 warichu: None,
                 warichu_line: 0.0,
                 off_path: false,
+                path_at: None,
             });
             x += advance;
         }
@@ -219,6 +220,105 @@ fn arrows_step_through_both_caret_stops_of_a_cluster_without_advance() {
     let l = lines_of_clusters(&[&[(9, 3, 10.0), (6, 3, 0.0), (0, 6, 10.0)]], true);
     assert_eq!(arrow_steps(&l, 12, true, 4), [9, 6, 0, 0]);
     assert_eq!(arrow_steps(&l, 0, false, 4), [6, 9, 12, 12]);
+}
+
+/// The Left and Right arrows follow a path the way it runs: the caret takes the same stops in type
+/// that mixes directions on a path to the right, to the left and up the page as in point type.
+#[test]
+fn arrows_follow_a_path_the_way_it_runs() {
+    let s = "ab שלום cd";
+    let point = text_layout(s);
+    let steps = s.chars().count();
+    let (right, left) = (arrow_steps(&point, 0, true, steps), arrow_steps(&point, s.len(), false, steps));
+    assert_eq!((right[0], right[steps - 1], left[steps - 1]), (1, s.len(), 0), "{right:?} {left:?}");
+    // The logical start of the Hebrew stands at its right end.
+    let hebrew = (3, 11);
+    assert!(caret_right_of(&point, hebrew.0, hebrew.1 - 2));
+    for (from, to) in [((0.0, 0.0), (400.0, 0.0)), ((400.0, 0.0), (0.0, 0.0)), ((0.0, 400.0), (0.0, 0.0))] {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::Line::new(from, to).to_path(0.1));
+        t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        let l = layout(FontDb::global(), &t);
+        assert!(l.on_path && !l.overflow);
+        assert_eq!(arrow_steps(&l, 0, true, steps), right, "right, {from:?} to {to:?}");
+        assert_eq!(arrow_steps(&l, s.len(), false, steps), left, "left, {from:?} to {to:?}");
+        for (a, b) in [(0, 2), (2, 0), (hebrew.0, hebrew.1 - 2), (hebrew.1 - 2, hebrew.0), (1, 1)] {
+            assert_eq!(caret_right_of(&l, a, b), caret_right_of(&point, a, b), "{a} and {b}, {from:?} to {to:?}");
+        }
+    }
+    // A glyph that kerning takes back past its own start: the caret after it stands before the one
+    // in front of it, on a path as in point type.
+    let clusters = [(0, 1, 10.0), (1, 1, -4.0), (2, 1, 10.0)];
+    let (point, mut l) = (lines_of_clusters(&[&clusters], false), lines_of_clusters(&[&clusters], false));
+    l.on_path = true;
+    for l in [&point, &l] {
+        assert!(caret_right_of(l, 1, 2) && !caret_right_of(l, 2, 1));
+        assert_eq!((arrow_steps(l, 0, true, 3), arrow_steps(l, 3, false, 3)), (vec![2, 1, 3], vec![1, 2, 0]), "on a path: {}", l.on_path);
+    }
+    // A cluster of two glyphs, the second without an advance, is one step, and a character without an
+    // advance is a step of its own, in both directions.
+    for (clusters, rtl, right, left) in [
+        ([(0, 2, 10.0), (0, 2, 0.0), (2, 1, 0.0), (3, 1, 10.0)], false, [2, 3, 4], [3, 2, 0]),
+        ([(3, 1, 10.0), (2, 1, 0.0), (0, 2, 0.0), (0, 2, 10.0)], true, [3, 2, 0], [2, 3, 4]),
+    ] {
+        let mut l = lines_of_clusters(&[&clusters], rtl);
+        l.on_path = true;
+        let (start, end) = if rtl { (4, 0) } else { (0, 4) };
+        assert_eq!(arrow_steps(&l, start, true, 3), right, "right, right to left: {rtl}");
+        assert_eq!(arrow_steps(&l, end, false, 3), left, "left, right to left: {rtl}");
+    }
+    // Two right-to-left ligatures of 20 that Spacing sets 10 apart: the caret inside the right one is drawn
+    // to the left of the front of the left one.
+    let mut l = lines_of_clusters(&[&[(2, 2, 20.0), (0, 2, 20.0)]], true);
+    l.on_path = true;
+    for (g, (at, inner)) in l.glyphs.iter_mut().zip([(-5.0, 3), (5.0, 1)]) {
+        (g.path_at, g.carets) = (Some(at), vec![(inner, 0.8)]);
+    }
+    assert_eq!((arrow_steps(&l, 0, false, 4), arrow_steps(&l, 4, true, 4)), (vec![2, 1, 3, 4], vec![3, 1, 2, 0]));
+}
+
+/// Two carets that stand at one place are in the order in which the arrows visit them: that of the bytes in
+/// left-to-right type, and the reverse one in right-to-left type.
+#[test]
+fn carets_at_one_place_are_in_the_order_of_the_arrows() {
+    // A cluster without an advance, whose two stops share one x.
+    let (ltr, rtl) = ([(0, 2, 10.0), (2, 1, 0.0), (3, 1, 10.0)], [(3, 1, 10.0), (2, 1, 0.0), (0, 2, 10.0)]);
+    let (ltr, rtl) = (lines_of_clusters(&[&ltr], false), lines_of_clusters(&[&rtl], true));
+    // Right-to-left type on a path whose Spacing draws a wide letter back over the front of a narrow one: both
+    // stops count as 25 along the path.
+    let mut on_path = lines_of_clusters(&[&[(2, 1, 40.0), (0, 2, 10.0)]], true);
+    on_path.on_path = true;
+    for (g, at) in on_path.glyphs.iter_mut().zip([-15.0, 6.25]) {
+        g.path_at = Some(at);
+    }
+    for (l, left, right) in [(&ltr, 2, 3), (&rtl, 3, 2), (&on_path, 2, 0)] {
+        assert_eq!((caret_horizontal(l, left, true), caret_horizontal(l, right, false)), (right, left), "{left} and {right}: the arrows");
+        assert!(caret_right_of(l, right, left) && !caret_right_of(l, left, right), "{left} and {right}");
+    }
+}
+
+/// Of two carets on different lines, the one that the Right arrow comes to later is further right, wherever the
+/// two stand on their lines. Between paragraphs of opposite directions, it is the one drawn further right.
+#[test]
+fn carets_on_two_lines_are_in_the_order_of_the_arrows() {
+    let (ltr, rtl) = (
+        lines_of_clusters(&[&[(0, 1, 10.0), (1, 1, 10.0)], &[(2, 1, 10.0), (3, 1, 10.0)]], false),
+        lines_of_clusters(&[&[(1, 1, 10.0), (0, 1, 10.0)], &[(3, 1, 10.0), (2, 1, 10.0)]], true),
+    );
+    assert_eq!((arrow_steps(&ltr, 0, true, 4), arrow_steps(&rtl, 0, false, 4)), (vec![1, 2, 3, 4], vec![1, 2, 3, 4]));
+    for (first, second) in [(0, 2), (0, 3), (1, 2), (1, 3), (1, 4)] {
+        assert!(caret_right_of(&ltr, second, first) && !caret_right_of(&ltr, first, second), "left to right, {first} and {second}");
+        assert!(caret_right_of(&rtl, first, second) && !caret_right_of(&rtl, second, first), "right to left, {first} and {second}");
+    }
+    // Both lines start at the anchor point of the type: the Hebrew one runs to the left from there, and the other one
+    // to the right.
+    for (s, left, right) in [("שלום\nab", 8, 9), ("ab\nשלום", 3, 2), ("שלום\nab", 0, 9)] {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
+        t.para.justify = vectorcraft_doc::Justify::Auto;
+        let l = layout(FontDb::global(), &t);
+        assert_ne!(l.lines[0].rtl, l.lines[1].rtl, "{s:?}");
+        assert!(caret_right_of(&l, right, left) && !caret_right_of(&l, left, right), "{s:?}, {left} and {right}");
+    }
 }
 
 #[test]
@@ -1058,6 +1158,23 @@ fn rtl_type_on_a_curve_whose_letters_take_the_line_back_is_arranged_a_bounded_nu
             let each = crate::layout::layout_trying_each_start(&db, &t);
             assert!(end <= each.lines.first().map_or(0, |line| line.end), "{case}: no start longer than the longest that fits");
         }
+    }
+}
+
+/// The caret of a right-to-left letter that takes the line back stands before that of the letter drawn in front of it.
+/// Spacing moves nothing on a straight path, so the arrows visit the carets there as they do without it.
+#[test]
+fn arrows_go_back_to_the_caret_of_a_letter_that_takes_the_line_back() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let line = kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1);
+    // In visual order letter 2 takes 10 points, letter 1 goes 4 back and letter 0 takes 10.
+    let mut t = stepped_hebrew(&db, 3, &[10.0, -4.0, 10.0], &line, (0.0, None));
+    for spacing in [0.0, 1.0] {
+        t.path_spacing = spacing;
+        let l = layout(&db, &t);
+        assert!(!l.overflow, "Spacing {spacing}");
+        let stops: Vec<usize> = std::iter::successors(Some(6), |&byte| Some(caret_horizontal(&l, byte, true))).take(4).collect();
+        assert_eq!(stops, [6, 2, 4, 0], "Spacing {spacing}");
     }
 }
 

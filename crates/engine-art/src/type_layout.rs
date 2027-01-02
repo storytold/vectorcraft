@@ -251,7 +251,8 @@ fn least_height(mut lo: f64, mut hi: f64, mut fits: impl FnMut(f64) -> bool) -> 
 /// (`baseline + descent <= bottom + 0.01`). A column's first line sits its
 /// [`first_baseline`](vectorcraft_text::LineInfo::first_baseline) below `y0 + inset`, and the
 /// lines after it keep their distances from it. A last line with no characters (after a return
-/// that ends the text) may be left out, as layout leaves it out without overflowing.
+/// that ends the text) may be left out, as layout leaves it out without overflowing. Layout
+/// overflows without the one after a forced line break, which this counts as held.
 fn columns_hold(lines: &[vectorcraft_text::LineInfo], cols: usize, y0: f64, inset: f64, h: f64) -> bool {
     let Some(first) = lines.first() else { return true };
     let bottom = y0 + h - inset + 0.01;

@@ -119,8 +119,16 @@ fn tool(name: &str, title: &str, desc: &str, schema: Value, read_only: bool) -> 
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`tool_definitions`] ran on this thread.
+    pub(crate) static DEFINITION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// All tools, in `tools/list` order.
 pub fn tool_definitions() -> Vec<Value> {
+    #[cfg(test)]
+    DEFINITION_BUILDS.with(|n| n.set(n.get() + 1));
     let empty = || obj(json!({}), &[]);
     vec![
         tool(
@@ -432,7 +440,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},
                     "acknowledgeLoss": {
                         "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good; a list of real absolute paths accepts the loss of those files alone (default false: such a save is refused, or asked about in the app)",
-                        "anyOf": [{"type": "boolean"}, {"type": "array", "maxItems": MAX_ACKNOWLEDGED, "items": {"type": "string"}}]
+                        "anyOf": [{"type": "boolean"}, {"type": "array", "maxItems": MAX_ACKNOWLEDGED, "items": {"type": "string"}}, {"type": "null"}]
                     },
                 }),
                 &[],
@@ -453,7 +461,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "selection": {"type": "boolean", "description": "Export only the selection, cropped to it"},
                     "outlineText": {"type": "boolean", "description": "SVG/SVGZ: true writes text as outlines (viewable without the fonts). DXF and DWG take it too (type outlined anyway unless preserve: editability). PDF uses options.advanced.outlineText instead (default false: live text)"},
                     "options": {"type": "object", "description": "More format options, passed through (see run_command document.formats), e.g. {\"quality\": 80} for jpg or {\"advanced\": {\"outlineText\": true}} for PDF text as outlines (default false: live text)"},
-                    "acknowledgeLoss": {"type": "boolean", "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good (default false: such an export is refused)"},
+                    "acknowledgeLoss": {
+                        "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good (default false: such an export is refused)",
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}]
+                    },
                 }),
                 &[],
             ),

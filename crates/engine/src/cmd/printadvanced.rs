@@ -1169,7 +1169,7 @@ impl<'a> CharacterOutlines<'a> {
     /// Blend `node` as the group of its keys and steps, `None` when it has no art.
     fn blend_as_group(&self, node: &Node) -> Result<Option<Node>> {
         let mut group = self.reserving(|reserve| live::blend_as_group(node, reserve))?;
-        if let Some(group) = group.as_mut().filter(|_| effects::builds_solid(node)) {
+        if let Some(group) = group.as_mut().filter(|group| effects::draws_without_knockout(self.doc, node, group)) {
             group.knockout = Knockout::Off;
         }
         Ok(group)

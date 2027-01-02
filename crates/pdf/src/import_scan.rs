@@ -66,7 +66,8 @@ const MAX_FORM_CONTENT: usize = 2 << 30;
 /// The most marked-content sequences noted per page (24 bytes each): past it the rest of the
 /// page isn't told apart either.
 const MAX_TAGS: usize = 4_000_000;
-/// The most groups read.
+/// The most groups with a layer of their own ([`Ocgs::add`]), and the most members read of a membership
+/// dictionary.
 const MAX_GROUPS: usize = 10_000;
 /// Match the interpreter's ordinary content window and maximum incomplete instruction.
 const CONTENT_WINDOW: usize = 64 << 10;
@@ -106,12 +107,19 @@ struct Seen {
 #[derive(Default)]
 pub(crate) struct Ocgs {
     pub list: Vec<Ocg>,
-    index: HashMap<ObjectIdentifier, usize>,
+    /// The layer of each group read, in [`Self::list`]. `None` for a group past [`MAX_GROUPS`] that shows and
+    /// prints: its art stays on the layer round it.
+    index: HashMap<ObjectIdentifier, Option<usize>>,
+    /// The layers that the other groups past [`MAX_GROUPS`] share, by whether the groups show and whether
+    /// they print.
+    shared: HashMap<(bool, bool), usize>,
     catalog_ids: HashSet<ObjectIdentifier>,
     /// The groups that are off (as the interpreter decides it).
     off: HashSet<ObjectIdentifier>,
     /// The groups whose view state applies when the file opens (an `/AS` entry for viewing).
     view_overrides: HashMap<ObjectIdentifier, bool>,
+    /// The membership dictionaries whose members are noted ([`Self::group_of`]).
+    noted: HashSet<ObjectIdentifier>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
     /// A group is off or doesn't print: a layer can show or print art where the file doesn't, or the
@@ -138,11 +146,11 @@ impl Ocgs {
             return o;
         };
         let config = props.get::<Dict<'_>>(b"D").unwrap_or_default();
-        // The PDF has already passed the structural and object validation in pages.
+        // The PDF has already passed the structural and object validation in pages. The interpreter reads
+        // all of these lists too: a group past the limit on layers still has its state.
         let refs = |d: &Dict<'_>, key: &[u8]| -> Vec<ObjectIdentifier> {
-            d.get::<Array<'_>>(key)
-                .map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).take(MAX_GROUPS).collect())
-                .unwrap_or_default()
+            let array = d.get::<Array<'_>>(key);
+            array.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect()
         };
         let all = refs(&props, b"OCGs");
         o.catalog_ids.extend(all.iter().copied());
@@ -163,7 +171,9 @@ impl Ocgs {
         }
         let locked: HashSet<_> = refs(&config, b"Locked").into_iter().collect();
         for id in all {
-            if let Some(d) = xref.get::<Dict<'_>>(id) {
+            if !o.index.contains_key(&id)
+                && let Some(d) = xref.get::<Dict<'_>>(id)
+            {
                 o.add(id, &d, locked.contains(&id));
             }
         }
@@ -240,9 +250,9 @@ impl Ocgs {
         self.copied.get(&layer).copied().unwrap_or(layer)
     }
 
-    /// As many groups as are read ([`MAX_GROUPS`]), the copies of their layers left out.
+    /// As many groups as get a layer of their own ([`MAX_GROUPS`]), the copies of their layers left out.
     fn full(&self) -> bool {
-        self.list.len().saturating_sub(self.copies.len()) >= MAX_GROUPS
+        self.list.len().saturating_sub(self.copies.len()) >= max_groups()
     }
 
     /// Read the layer order `order` (listed under group `parent`): a group followed by an array
@@ -279,27 +289,45 @@ impl Ocgs {
     /// Put group `id` under `parent` in the layer order → its index, unless it isn't a group or
     /// is already placed. Each group is placed after its parent, so the nesting has no cycles.
     fn place(&mut self, id: ObjectIdentifier, parent: Option<usize>) -> Option<usize> {
-        let i = *self.index.get(&id)?;
+        let i = (*self.index.get(&id)?)?;
         let placed = self.placed.insert(i);
         let g = self.list.get_mut(i).filter(|_| placed)?;
         g.parent = parent;
         Some(i)
     }
 
-    /// Note group `id` (its dictionary `d`) → its index.
-    fn add(&mut self, id: ObjectIdentifier, d: &Dict<'_>, locked: bool) -> usize {
-        if let Some(i) = self.index.get(&id) {
-            return *i;
+    /// Note group `id` (its dictionary `d`) → its index. Past [`MAX_GROUPS`], the groups that are hidden or
+    /// don't print share a layer with those in the same state, and the others have none.
+    fn add(&mut self, id: ObjectIdentifier, d: &Dict<'_>, locked: bool) -> Option<usize> {
+        if let Some(&layer) = self.index.get(&id) {
+            return layer;
         }
-        let name = d.get::<craft::pdf::syntax::object::String<'_>>(b"Name").map(|s| text_string(s.as_bytes())).unwrap_or_default();
         let print = usage(d, b"Print", b"PrintState") != Some(false);
         // A view state applies when the configuration says so on opening; an off one hides the
         // group all the same (it says how the group is meant to be seen).
         let on = usage(d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id);
         self.withholds |= !on || !print;
+        let layer = if !self.full() {
+            let name = d.get::<craft::pdf::syntax::object::String<'_>>(b"Name").map(|s| text_string(s.as_bytes())).unwrap_or_default();
+            Some(self.push(name, on, print, locked))
+        } else if on && print {
+            None
+        } else {
+            let known = self.shared.get(&(on, print)).copied();
+            let layer = known.unwrap_or_else(|| self.push(String::new(), on, print, false));
+            self.shared.insert((on, print), layer);
+            // The layer order doesn't nest it: it can list the groups under different ones.
+            self.placed.insert(layer);
+            Some(layer)
+        };
+        self.index.insert(id, layer);
+        layer
+    }
+
+    /// Add a layer to the list → its index. One without a name is called "Layer" and its number.
+    fn push(&mut self, name: String, on: bool, print: bool, locked: bool) -> usize {
         let name = if name.is_empty() { format!("Layer {}", self.list.len() + 1) } else { name };
         self.list.push(Ocg { name, on, print, locked, parent: None });
-        self.index.insert(id, self.list.len() - 1);
         self.list.len() - 1
     }
 
@@ -330,30 +358,37 @@ impl Ocgs {
         let Some(id) = id.filter(|_| !is_membership(d, id)) else {
             let array = d.get::<Array<'_>>(b"OCGs");
             let mut members = array.iter().flat_map(|a| a.raw_iter()).filter_map(|i| i.as_obj_ref()).take(MAX_GROUPS);
-            let id = ObjectIdentifier::from(members.next().or_else(|| d.get_ref(b"OCGs"))?);
-            let first = self.index.get(&id).copied().or_else(|| {
-                if self.full() {
-                    return None;
-                }
-                Some(self.add(id, &xref.get::<Dict<'_>>(id)?, false))
-            });
-            while !self.full() {
-                let Some(id) = members.next().map(ObjectIdentifier::from) else { break };
-                if !self.index.contains_key(&id)
-                    && let Some(dict) = xref.get::<Dict<'_>>(id)
-                {
-                    self.add(id, &dict, false);
+            let first = members.next().or_else(|| d.get_ref(b"OCGs"))?;
+            let first = self.member(first.into(), xref);
+            if id.is_none_or(|id| self.noted.insert(id)) {
+                for member in members {
+                    self.member(member.into(), xref);
                 }
             }
             return first;
         };
-        self.note(id, d)
+        self.add(id, d, false)
     }
 
-    /// The index of group `id` if it is noted and on.
+    /// The index of group `id`, a member of a membership dictionary, noted if new and readable.
+    fn member(&mut self, id: ObjectIdentifier, xref: &craft::pdf::syntax::xref::XRef) -> Option<usize> {
+        #[cfg(test)]
+        TEST_MEMBER_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        match self.index.get(&id) {
+            Some(&layer) => layer,
+            None => self.add(id, &xref.get::<Dict<'_>>(id)?, false),
+        }
+    }
+
+    /// The index of group `id` if it is noted and on, and has a layer.
     fn noted_on(&self, id: ObjectIdentifier) -> Option<usize> {
-        let g = *self.index.get(&id)?;
+        let g = (*self.index.get(&id)?)?;
         self.is_on(g).then_some(g)
+    }
+
+    /// Whether group `id` is noted and on. One without a layer is on.
+    fn is_noted_on(&self, id: &ObjectIdentifier) -> bool {
+        self.index.get(id).is_some_and(|layer| layer.is_none_or(|g| self.is_on(g)))
     }
 
     fn is_on(&self, g: usize) -> bool {
@@ -371,18 +406,10 @@ impl Ocgs {
             (id, d.clone())
         };
         Some(match self.index.get(&id) {
-            Some(i) => self.layer_visible(Some(*i)),
+            Some(&layer) => self.layer_visible(layer),
             // A new group would be noted as a top-level layer, on as `add` decides.
-            None => self.full() || (usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id)),
+            None => usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id),
         })
-    }
-
-    /// The index of group `id` (dictionary `d`), noted if new (up to [`MAX_GROUPS`]).
-    fn note(&mut self, id: ObjectIdentifier, d: &Dict<'_>) -> Option<usize> {
-        match self.index.get(&id) {
-            Some(i) => Some(*i),
-            None => (!self.full()).then(|| self.add(id, d, false)),
-        }
     }
 
     /// Whether the layer of `group` and those it is nested in are all visible.
@@ -400,7 +427,7 @@ impl Ocgs {
         if start >= self.list.len() {
             return Vec::new();
         }
-        let mut added: Vec<_> = self.index.iter().filter_map(|(&id, &index)| (index >= start).then_some((index, id))).collect();
+        let mut added: Vec<_> = self.index.iter().filter_map(|(&id, &index)| Some((index.filter(|i| *i >= start)?, id))).collect();
         added.sort_unstable_by_key(|&(index, _)| index);
         added.into_iter().map(|(_, id)| id).collect()
     }
@@ -410,7 +437,7 @@ impl Ocgs {
         let xref = pdf.xref();
         for &id in ids {
             let dict = xref.get::<Dict<'_>>(id).unwrap_or_default();
-            self.note(id, &dict);
+            self.add(id, &dict, false);
         }
     }
 
@@ -434,7 +461,7 @@ impl Ocgs {
     /// Whether an object of the file marked with the group or membership dictionary `d` (`id`) shows
     /// when the file opens.
     pub(crate) fn shows(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>) -> bool {
-        let on = |id: &ObjectIdentifier| !self.off.contains(id) && self.index.get(id).is_none_or(|&g| self.is_on(g));
+        let on = |id: &ObjectIdentifier| !self.off.contains(id) && self.index.get(id).is_none_or(|layer| layer.is_none_or(|g| self.is_on(g)));
         self.marked_on(d, id, &on, true)
     }
 
@@ -663,12 +690,15 @@ struct TilingPaint<'p> {
     stream: Option<Rc<Stream<'p>>>,
     depth: u32,
     external: bool,
+    /// The paint is the stroke paint of the text that shows the Type 3 glyph being read.
+    of_text: bool,
 }
 
 impl TilingPaint<'_> {
-    /// Whether no tiling pattern is selected, neither one of the file nor one with external data.
+    /// Whether the paint is known and isn't a tiling pattern, neither one of the file nor one with
+    /// external data.
     fn is_empty(&self) -> bool {
-        self.stream.is_none() && !self.external
+        self.stream.is_none() && !self.external && !self.of_text
     }
 }
 
@@ -678,6 +708,24 @@ struct ImageState<'p> {
     mask: Option<MaskSelection>,
     text_mode: i64,
     tiling: [TilingPaint<'p>; 2],
+}
+
+impl ImageState<'_> {
+    /// The state that the procedure of a Type 3 glyph begins with: it strokes as its text does.
+    fn of_glyph() -> Self {
+        let stroke = TilingPaint { of_text: true, ..TilingPaint::default() };
+        Self { tiling: [TilingPaint::default(), stroke], ..Self::default() }
+    }
+}
+
+/// How the procedure of a Type 3 glyph strokes.
+#[derive(Default)]
+struct GlyphStrokes {
+    /// Whether the glyph sets its own colors: `d0` comes before any `d1`. Any other glyph is painted in the
+    /// fill paint of its text, its strokes too.
+    colored: Option<bool>,
+    /// Something is stroked before the procedure sets a stroke color.
+    of_text: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1558,6 +1606,25 @@ fn max_ops() -> usize {
     TEST_MAX_OPS.with(std::cell::Cell::get)
 }
 
+/// The most groups with a layer of their own, lowered by tests that need a file past it.
+#[cfg(not(test))]
+const fn max_groups() -> usize {
+    MAX_GROUPS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The limit on groups with a layer of their own that tests can lower on this thread.
+    pub(crate) static TEST_MAX_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GROUPS) };
+    /// How many members of membership dictionaries were looked up on this thread ([`Ocgs::member`]).
+    pub(crate) static TEST_MEMBER_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn max_groups() -> usize {
+    TEST_MAX_GROUPS.with(std::cell::Cell::get)
+}
+
 /// [`MAX_TAGS`], lowered by tests that need a page past it.
 #[cfg(not(test))]
 const fn max_tags() -> usize {
@@ -1738,6 +1805,10 @@ pub(crate) struct Walker<'w, 'p> {
     nested_image_notes: usize,
     /// Deduplicate nested readings in a resource scope, including recursive masks and fonts.
     nested_image_reads: HashMap<(NestedImageRead, u128), u32>,
+    /// The Type 3 glyph being read.
+    glyph: GlyphStrokes,
+    /// The glyphs read that stroke with the stroke paint of their text.
+    text_stroked: HashSet<(NestedImageRead, u128)>,
     selected_fonts: HashMap<u128, SelectedType3<'p>>,
     type3_base_names: usize,
     mask_indices: HashMap<(ObjectIdentifier, bool, u128), usize>,
@@ -1836,7 +1907,7 @@ impl<'p> Walker<'_, 'p> {
             return None;
         }
         let ocgs = &*self.ocgs;
-        let state = |id: &ObjectIdentifier| ocgs.index.get(id).and_then(|&i| ocgs.list.get(i));
+        let state = |id: &ObjectIdentifier| ocgs.index.get(id).and_then(|layer| ocgs.list.get((*layer)?));
         let drawn = |id: &ObjectIdentifier| !ocgs.off.contains(id);
         let shown = |id: &ObjectIdentifier| drawn(id) && state(id).is_none_or(|g| g.on);
         let printed = |id: &ObjectIdentifier| shown(id) && state(id).is_none_or(|g| g.print);
@@ -1977,7 +2048,7 @@ impl<'p> Walker<'_, 'p> {
         if !shown || !is_membership(d, id) {
             return first;
         }
-        let on = |id: &ObjectIdentifier| self.ocgs.noted_on(*id).is_some();
+        let on = |id: &ObjectIdentifier| self.ocgs.is_noted_on(id);
         if let Some(expr) = d.get::<Array<'_>>(b"VE").filter(|expr| self.ocgs.visibility_expression(expr, &on, 0).is_some()) {
             return self.group_that_shows(&expr, false);
         }
@@ -1997,7 +2068,7 @@ impl<'p> Walker<'_, 'p> {
     /// `negated`: an odd number of `/Not` operators is round `expr`. A part deeper than
     /// [`Ocgs::visibility_expression`] reads has no value.
     fn group_that_shows(&self, expr: &Array<'_>, negated: bool) -> Option<usize> {
-        let on = self.ocgs.visibility_expression(expr, &|id| self.ocgs.noted_on(*id).is_some(), 0)?;
+        let on = self.ocgs.visibility_expression(expr, &|id| self.ocgs.is_noted_on(id), 0)?;
         if on == negated {
             return None;
         }
@@ -2493,6 +2564,7 @@ impl<'p> Walker<'_, 'p> {
     fn paint_patterns(&mut self, state: &ImageState<'p>, sides: [bool; 2], parent: &Resources<'p>) {
         for (used, selection) in sides.into_iter().zip(&state.tiling) {
             if used {
+                self.glyph.of_text |= selection.of_text;
                 self.out.external_data |= selection.external;
                 if let Some(stream) = &selection.stream {
                     self.pattern_images(stream, parent, selection.depth);
@@ -2615,6 +2687,8 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::EndMarkedContent(_) => {
                     visibility.pop();
                 }
+                TypedInstruction::ColorGlyph(_) => _ = self.glyph.colored.get_or_insert(true),
+                TypedInstruction::ShapeGlyph(_) => _ = self.glyph.colored.get_or_insert(false),
                 TypedInstruction::InlineImage(i) if self.note_xobject_visibility(i.0.dict(), (visible, reopened)) => {
                     self.nested_image(i.0, res, images, &state);
                 }
@@ -2804,15 +2878,22 @@ impl<'p> Walker<'_, 'p> {
                 _ => [true, false],
             };
             self.paint_patterns(state, sides, parent);
-            if let Some(font) = state.font {
-                self.shown_type3(font, &unique, parent, depth);
+            if let Some(font) = state.font
+                && self.shown_type3(font, &unique, parent, depth)
+            {
+                self.paint_patterns(state, [false, true], parent);
             }
         }
     }
 
-    fn shown_type3(&mut self, key: u128, codes: &[u8], parent: &Resources<'p>, depth: u32) {
-        let Some(selected) = self.selected_fonts.get(&key).cloned() else { return self.cut_nested() };
-        let Some(procedures) = selected.font.get::<Dict<'_>>(b"CharProcs") else { return };
+    /// Reads the procedures of the glyphs `codes` of the Type 3 font `key`. Returns whether one of them
+    /// strokes with the stroke paint of the text.
+    fn shown_type3(&mut self, key: u128, codes: &[u8], parent: &Resources<'p>, depth: u32) -> bool {
+        let Some(selected) = self.selected_fonts.get(&key).cloned() else {
+            self.cut_nested();
+            return false;
+        };
+        let Some(procedures) = selected.font.get::<Dict<'_>>(b"CharProcs") else { return false };
         self.note_type3_keys(&selected.font);
         if !self.out.type3_image_spaces.contains_key(&key) {
             let encoding = self.type3_encoding(&selected.font, &procedures, &selected.resources);
@@ -2828,21 +2909,29 @@ impl<'p> Walker<'_, 'p> {
             );
         }
         let font_resources = selected.font.get::<Dict<'_>>(b"Resources");
+        let mut strokes_as_text = false;
         for &code in codes {
             let Some(name) = self.out.type3_image_spaces.get(&key).and_then(|font| font.encoding.get(&code)).cloned() else { continue };
             let procedure = hash128(name.as_str());
             let Some(stream) = procedures.get::<Stream<'_>>(name.as_ref()) else { continue };
             let own = stream.dict().get::<Dict<'_>>(b"Resources").or_else(|| font_resources.clone());
             let resources = Resources::from_scope(own, parent.clone());
-            if !self.begin_nested_image_read(NestedImageRead::Type3Procedure(key, procedure), resource_key(&resources), depth) {
-                continue;
+            let read = (NestedImageRead::Type3Procedure(key, procedure), resource_key(&resources));
+            if self.begin_nested_image_read(read.0, read.1, depth) {
+                let mut spaces = ScopedImageSpaces::default();
+                let around = std::mem::take(&mut self.glyph);
+                let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::of_glyph());
+                let glyph = std::mem::replace(&mut self.glyph, around);
+                if glyph.of_text && glyph.colored == Some(true) {
+                    self.text_stroked.insert(read);
+                }
+                if !spaces.mixed.is_empty() {
+                    self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
+                }
             }
-            let mut spaces = ScopedImageSpaces::default();
-            let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
-            if !spaces.mixed.is_empty() {
-                self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
-            }
+            strokes_as_text |= self.text_stroked.contains(&read);
         }
+        strokes_as_text
     }
 
     fn note_type3_procedure(
@@ -3961,6 +4050,8 @@ pub(crate) fn walk_page<'w, 'p>(
         nested_ops: 0,
         nested_image_notes: 0,
         nested_image_reads: HashMap::new(),
+        glyph: GlyphStrokes::default(),
+        text_stroked: HashSet::new(),
         selected_fonts: HashMap::new(),
         type3_base_names: 0,
         mask_indices: HashMap::new(),

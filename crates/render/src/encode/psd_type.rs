@@ -7,7 +7,7 @@
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Justify, Node, NodeKind, ParaStyle, TextKind, TextObject};
 
 /// Point type that a type layer draws as `n` draws: horizontal or vertical point type with text,
 /// whose characters use only the attributes a type layer carries ([`carried`]) in solid colours
@@ -18,13 +18,17 @@ use vectorcraft_doc::{CharStyle, Composer, Justify, Node, NodeKind, ParaStyle, T
 /// opacity mask. Other type stays pixels.
 pub(super) fn editable(n: &Node) -> Option<&TextObject> {
     let NodeKind::Text(t) = &n.kind else { return None };
+    if !matches!(t.kind, TextKind::Point) {
+        return None;
+    }
     let text = t.plain_text();
     let has_cjk = text.chars().any(cjk);
-    let flat = |p: &ParaStyle| flat(p, has_cjk);
+    let standard = t.para_styles().any(|p| !p.composer.shapes_complex_scripts());
+    let complex = standard && text.chars().any(vectorcraft_text::standard_composer_differs);
+    let flat = |p: &ParaStyle| flat(p, has_cjk, complex);
     // The type layer leaves out a run without text.
     let mut runs = t.runs.iter().filter(|r| !r.text.is_empty());
-    let plain = matches!(t.kind, TextKind::Point)
-        && !text.is_empty()
+    let plain = !text.is_empty()
         && !t.system_layout
         && t.whole_widths().is_none_or(|width| width == 1.0)
         && !t.optical_margin
@@ -65,14 +69,17 @@ fn face(s: &CharStyle) -> Option<std::sync::Arc<vectorcraft_text::FontFace>> {
 /// hangs where it breaks them (hyphenation, the single-line or every-line composer, kinsoku,
 /// Burasagari, Bunri-Kinshi, breaking Korean anywhere) and the paragraph style's name may be set,
 /// and so may Mojikumi when `cjk` is false (it spaces only Chinese, Japanese and Korean characters).
-/// A paragraph set to a Standard composer is not flat.
-fn flat(p: &ParaStyle, cjk: bool) -> bool {
+/// A paragraph set to a Standard composer is flat unless `complex` is true: the type has characters that
+/// such a composer can set another way ([`vectorcraft_text::standard_composer_differs`]). One set to a
+/// Balanced composer is not flat.
+fn flat(p: &ParaStyle, cjk: bool, complex: bool) -> bool {
+    let set_alike = !p.composer.is_balanced() && (p.composer.shapes_complex_scripts() || !complex);
     let only = ParaStyle {
         justify: p.justify,
         style_name: p.style_name.clone(),
         hyphenate: p.hyphenate,
         hyphenation: p.hyphenation.clone(),
-        composer: if matches!(p.composer, Composer::SingleLine | Composer::EveryLine) { p.composer } else { ParaStyle::default().composer },
+        composer: if set_alike { p.composer } else { ParaStyle::default().composer },
         kinsoku: p.kinsoku,
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
@@ -320,12 +327,13 @@ fn postscript(s: &CharStyle) -> String {
 }
 
 /// The character attributes of `s` at `px` pixels per point, its font being `font` in the font set.
-fn style_data(s: &CharStyle, font: usize, px: f64) -> E {
+/// With `separate`, ligatures are off, which are on by default.
+fn style_data(s: &CharStyle, font: usize, px: f64, separate: bool) -> E {
     let rgb = match &s.fill {
         Paint::Solid { color, .. } => color.to_rgb(),
         _ => [0.0; 3],
     };
-    E::Dict(vec![
+    let mut data = vec![
         ("Font", E::Int(font as i64)),
         ("FontSize", E::Real(s.size * px)),
         ("FauxBold", E::Bool(false)),
@@ -343,7 +351,11 @@ fn style_data(s: &CharStyle, font: usize, px: f64) -> E {
         ("Strikethrough", E::Bool(s.strikethrough)),
         ("FillFlag", E::Bool(true)),
         ("FillColor", E::Dict(vec![("Type", E::Int(1)), ("Values", E::Array([1.0, rgb[0], rgb[1], rgb[2]].map(|v| E::Real(f64::from(v))).into()))])),
-    ])
+    ];
+    if separate {
+        data.push(("Ligatures", E::Bool(false)));
+    }
+    E::Dict(data)
 }
 
 /// The paragraph attributes of alignment `j`.
@@ -382,6 +394,8 @@ fn layer_text(t: &TextObject) -> String {
 /// UTF-16 units), point type's shape, and the fonts.
 fn engine_data(t: &TextObject, px: f64, aa: TypeAntiAlias) -> Vec<u8> {
     let text = layer_text(t);
+    // The type's file draws letters apart that the font could join.
+    let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
     let mut fonts: Vec<String> = vec![];
     let (mut styles, mut lengths) = (vec![], vec![]);
     let runs: Vec<_> = t.runs.iter().filter(|r| !r.text.is_empty()).collect();
@@ -391,7 +405,7 @@ fn engine_data(t: &TextObject, px: f64, aa: TypeAntiAlias) -> Vec<u8> {
             fonts.push(name);
             fonts.len() - 1
         });
-        styles.push(E::Dict(vec![("StyleSheet", E::Dict(vec![("StyleSheetData", style_data(&r.style, font, px))]))]));
+        styles.push(E::Dict(vec![("StyleSheet", E::Dict(vec![("StyleSheetData", style_data(&r.style, font, px, separate))]))]));
         // The closing `\r` belongs to the last run.
         lengths.push(E::Int(r.text.encode_utf16().count() as i64 + i64::from(i + 1 == runs.len())));
     }
@@ -429,7 +443,7 @@ fn engine_data(t: &TextObject, px: f64, aa: TypeAntiAlias) -> Vec<u8> {
             )]),
         ),
     ]);
-    let first = runs.first().map_or_else(|| style_data(&CharStyle::default(), 0, px), |r| style_data(&r.style, 0, px));
+    let first = runs.first().map_or_else(|| style_data(&CharStyle::default(), 0, px, separate), |r| style_data(&r.style, 0, px, separate));
     let resources = || {
         E::Dict(vec![
             (

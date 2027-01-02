@@ -2170,21 +2170,9 @@ fn put_cropped(
     s.edit("Crop Image", |d, _| {
         let key = unique_key(d, "crop");
         d.images.insert(key.clone(), own);
-        let masked = shown.map(|shown| match shown {
-            MaskPixels::Own => key.clone(),
-            MaskPixels::Masked(blob) => {
-                let masked = blob.content_key();
-                d.images.entry(masked.clone()).or_insert(blob);
-                masked
-            }
-        });
+        let Some(before) = d.node(id).cloned() else { return Ok(()) };
+        super::keep_color_mask(d, id, &key, shown);
         let Some(n) = d.node_mut(id) else { return Ok(()) };
-        let before = n.clone();
-        if let Some(masked) = masked
-            && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
-        {
-            (m.key, m.from) = (masked, key.clone());
-        }
         n.kind = NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }));
         super::mockup::photo_cropped(d, &before)
     })

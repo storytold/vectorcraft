@@ -1906,6 +1906,89 @@ fn hebrew_typing_and_visual_arrows_keep_logical_text() {
     assert_eq!(t.plain_text(), "שלום");
 }
 
+/// On a path that runs to the left, the Left and Right arrows follow the path, in vertical type and
+/// with right-to-left text too, and an arrow that ends a selection goes to its end on that side.
+#[test]
+fn arrows_follow_a_path_that_runs_to_the_left() {
+    let latin = [
+        (ToolKey::Right, (1, 1), 2),
+        (ToolKey::Left, (2, 2), 1),
+        (ToolKey::Right, (1, 3), 3),
+        (ToolKey::Left, (1, 3), 1),
+        (ToolKey::Right, (3, 1), 3),
+    ];
+    // The Hebrew takes bytes 5 to 13, two for each letter, and runs back along the path.
+    let hebrew = [(ToolKey::Right, (7, 7), 5), (ToolKey::Left, (5, 5), 7), (ToolKey::Right, (5, 9), 5), (ToolKey::Left, (5, 9), 9)];
+    let mixed = [&latin[..], &hebrew[..]].concat();
+    for (s, vertical, cases) in [("abcd", false, latin.to_vec()), ("abcd", true, latin.to_vec()), ("abcd שלום", false, mixed)] {
+        let (mut d, id) = doc_with_text(s);
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+        t.vertical = vertical;
+        let path = craft_geom::Line::new((400.0, 0.0), (0.0, 0.0)).to_path(0.1);
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        for (arrow, from, to) in cases {
+            (tool.anchor, tool.caret) = from;
+            key(&mut tool, &d, arrow, Mods::default());
+            assert_eq!((tool.anchor, tool.caret), (to, to), "{s:?}, vertical {vertical}: {arrow:?} from {from:?}");
+        }
+    }
+}
+
+/// Spacing closes type up round the outside of a curve, so the caret inside a ligature is drawn past the start of
+/// the next one. Negative kerning draws it past the ligature's own end. The Left and Right arrows visit the carets
+/// as they stand round the curve, and end a selection at its end on their side. In type with a paragraph break or an
+/// empty paragraph, and in type that overflows its path, they go by the text and reach each character.
+#[test]
+fn arrows_follow_the_carets_of_closed_up_type_on_a_path() {
+    let _inputs = crate::testutil::changing_layout_inputs();
+    let font = vectorcraft_text::test_fonts::ligature_caret_font(Some(600)).expect("the test font builds");
+    assert_eq!(FontDb::global().add_font(font), 1, "the test font is new to this process");
+    let mut arc = BezPath::new();
+    arc.move_to((0.0, 0.0));
+    let half = kurbo::Arc::new(Point::new(0.0, 100.0), (100.0, 100.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0);
+    arc.extend(half.append_iter(0.01));
+    let short = craft_geom::Line::new((0.0, 0.0), (15.0, 0.0)).to_path(0.1);
+    // The stops of Right from the start and of Left from the last of them, and the ends that Left and Right leave of
+    // a selection of the first i.
+    let cases = [
+        ("fifi", &arc, None, 300.0, vec![2, 1, 3, 4], vec![3, 1, 2, 0], (2, 1)),
+        ("fi", &arc, Some(-400.0), 0.0, vec![2, 1], vec![2, 0], (2, 1)),
+        ("fi\nfi", &arc, None, 300.0, vec![1, 2, 3, 4, 5], vec![4, 3, 2, 1, 0], (1, 2)),
+        ("fi\n\nfi", &arc, None, 300.0, vec![1, 2, 3, 4, 5, 6], vec![5, 4, 3, 2, 1, 0], (1, 2)),
+        ("fififi", &short, None, 300.0, vec![1, 2, 3, 4, 5, 6], vec![5, 4, 3, 2, 1, 0], (1, 2)),
+    ];
+    for (s, path, kerning, spacing, right, left, (left_end, right_end)) in cases {
+        let (mut d, id) = doc_with_text(s);
+        let t = text_mut(&mut d, id);
+        for run in &mut t.runs {
+            run.style.font_family = vectorcraft_text::test_fonts::LIGATURE_CARET_FAMILY.into();
+            (run.style.size, run.style.kerning) = (12.0, kerning);
+        }
+        t.path_spacing = spacing;
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
+        assert_eq!(vectorcraft_text::layout(FontDb::global(), t).overflow, s == "fififi", "{s:?}");
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        (tool.anchor, tool.caret) = (0, 0);
+        for (arrow, stops) in [(ToolKey::Right, right), (ToolKey::Left, left)] {
+            for to in stops {
+                let from = tool.caret;
+                key(&mut tool, &d, arrow, Mods::default());
+                assert_eq!(tool.caret, to, "{s:?}: {arrow:?} from {from}");
+            }
+        }
+        for (arrow, to) in [(ToolKey::Left, left_end), (ToolKey::Right, right_end)] {
+            for selected in [(1, 2), (2, 1)] {
+                (tool.anchor, tool.caret) = selected;
+                key(&mut tool, &d, arrow, Mods::default());
+                assert_eq!((tool.anchor, tool.caret), (to, to), "{s:?}: {arrow:?} ends the selection {selected:?}");
+            }
+        }
+    }
+}
+
 /// View › Snap to Glyph: new point type placed near live text snaps to its baseline.
 #[test]
 fn snap_to_glyph_lines_up_new_point_type_with_a_baseline() {

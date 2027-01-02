@@ -381,8 +381,8 @@ pub struct CanvasCache {
     pub multi_color: Option<((u64, u64), bool)>,
     /// How many objects Start Global Edit would edit, for the key the Properties panel builds.
     pub(crate) global_edit_count: Option<(crate::panels::properties::GlobalEditKey, usize)>,
-    /// The selected live shape's angle, for (document uid, revision, kind of shape).
-    pub shape_angle: Option<ShapeAngleCache>,
+    /// The numbers the live-shape rows show, for (document uid, revision, kind of shape).
+    pub shape_numbers: Option<ShapeNumbersCache>,
     /// The shape-wide edit target, for (document uid, revision).
     pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
     /// Whether a blend is selected, for (document uid, revision): the Control bar asks every frame.
@@ -390,12 +390,12 @@ pub struct CanvasCache {
     /// The selected live shapes when they are all of one kind, for (document uid, revision): the Control bar reads them
     /// every frame.
     pub(crate) selected_shapes: Option<crate::addons::shapes::SelectedShapesCache>,
-    /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
-    /// File › Revert count, revision).
-    pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
-    /// The selected live rectangles the per-corner fields set, as one hash, for (document uid,
-    /// File › Revert count, revision).
-    pub(crate) selected_rectangles: Option<((u64, u64, u64), u64)>,
+    /// The corners a live shape's Corner Radius field sets, as one hash, and whether they share one
+    /// radius, for (document uid, File › Revert count, revision).
+    pub(crate) radius_corners: Option<RadiusCornersCache>,
+    /// The selected live rectangles the per-corner fields set, as one hash, and for each corner
+    /// whether they share one radius, for (document uid, File › Revert count, revision).
+    pub(crate) selected_rectangles: Option<SelectedRectanglesCache>,
     /// The Image Trace presets, for the session's preset revision and interface language.
     pub(crate) trace_presets: Option<((u64, crate::i18n::Lang), Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).
@@ -679,9 +679,22 @@ pub struct PrintTilingInputs {
 /// revision, plug-ins, type layout inputs).
 pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
-/// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
-/// of shape).
-pub type ShapeAngleCache = ((u64, u64, std::mem::Discriminant<vectorcraft_doc::LiveShape>), Option<f64>);
+/// The numbers the rows of one kind of live shape show: the angle in counterclockwise degrees, and then a polygon's
+/// sides, radius and side length, a star's points and ratio, an ellipse's pie start and end angle, or a line's length.
+/// Each is `None` where the kind has no such number and where the selected shapes differ.
+pub type ShapeNumbers = (Option<f64>, [Option<f64>; 3]);
+
+/// [`CanvasCache::shape_numbers`]: the numbers the selected live shapes share, for (document uid, revision, kind of
+/// shape).
+pub type ShapeNumbersCache = ((u64, u64, std::mem::Discriminant<vectorcraft_doc::LiveShape>), ShapeNumbers);
+
+/// [`CanvasCache::radius_corners`]: a hash of the corners and whether they share one radius, for (document uid,
+/// File › Revert count, revision).
+pub(crate) type RadiusCornersCache = ((u64, u64, u64), (u64, bool));
+
+/// [`CanvasCache::selected_rectangles`]: a hash of the rectangles and whether they share one radius at each corner, for
+/// (document uid, File › Revert count, revision).
+pub(crate) type SelectedRectanglesCache = ((u64, u64, u64), (u64, [bool; 4]));
 
 /// [`CanvasCache::recently_added`]: the font generation, when it was asked, the families and the
 /// newest install time among them.

@@ -1028,16 +1028,28 @@ fn is_cmyk_space(cms: &Cms, icc: &[u8]) -> bool {
     cms.cmyk_icc_bytes().is_ok_and(|own| cms::same_cmyk_profile(&own, icc))
 }
 
-/// The profile the PNG, JPEG or WebP image `bytes` embeds for its RGB samples, whether it can be
-/// used or not: empty when it embeds none. `None` for an image without RGB samples, and for one that
-/// can't be read. Reads only the file's headers.
-pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+/// The profile the PNG, JPEG or WebP image `bytes` embeds, whether it can be used or not (empty when
+/// it embeds none), and whether its samples are color rather than gray. `None` for an image that can't
+/// be read. Reads only the file's headers.
+pub(crate) fn pixel_icc(bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
     use image::ImageDecoder as _;
-    let mut decoder = vectorcraft_doc::cmyk::image_reader(bytes)?.into_decoder().ok()?;
-    if !decoder.color_type().has_color() {
-        return None;
+    use vectorcraft_doc::cmyk::{image_reader, jpeg_components, jpeg_icc};
+    // The decoder copies a whole JPEG. It reads the ones that the reader of JPEG headers refuses, such
+    // as one with a side of more than 16384 pixels.
+    if bytes.starts_with(&[0xff, 0xd8])
+        && let Some(components) = jpeg_components(bytes)
+    {
+        return Some((jpeg_icc(bytes).unwrap_or_default(), components != 1));
     }
-    Some(decoder.icc_profile().ok().flatten().unwrap_or_default())
+    let mut decoder = image_reader(bytes)?.into_decoder().ok()?;
+    let color = decoder.color_type().has_color();
+    Some((decoder.icc_profile().ok().flatten().unwrap_or_default(), color))
+}
+
+/// The profile the image `bytes` embeds for its RGB samples, as [`pixel_icc`] gives it. `None` for
+/// an image without RGB samples, and for one that can't be read.
+pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+    pixel_icc(bytes).and_then(|(icc, color)| color.then_some(icc))
 }
 
 /// Does BMP `file` embed an ICC profile or link to one? A 124-byte header has the color space type

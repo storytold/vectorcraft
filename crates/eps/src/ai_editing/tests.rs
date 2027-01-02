@@ -11025,8 +11025,8 @@ fn bunri_kinshi_comes_back_with_or_without_a_pair() {
 }
 
 /// Each paragraph's Roman Hanging Punctuation, Kurikaeshi Moji Shori and Single-line or Every-line
-/// Composer come back, and nothing is reported. The Standard and Balanced Composers are reported, and
-/// come back as the Single-line Composer when they break one line at a time, else as the Every-line one.
+/// Composer, Standard or Middle Eastern & South Asian, come back, and nothing is reported. The Balanced
+/// Composers are reported, and come back as the Every-line one of their form.
 #[test]
 fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
     use vectorcraft_doc::{Composer, ParaStyle};
@@ -11048,15 +11048,44 @@ fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
         (false, true, Composer::EveryLine),
         (false, false, Composer::SingleLine),
         (true, true, Composer::EveryLine),
+        (false, false, Composer::StandardSingleLine),
+        (true, false, Composer::StandardEveryLine),
     ];
     assert_eq!(read(&held), (held.to_vec(), vec![]));
-    for (composer, back) in [
-        (Composer::StandardSingleLine, Composer::SingleLine),
-        (Composer::StandardEveryLine, Composer::EveryLine),
-        (Composer::Balanced, Composer::EveryLine),
-    ] {
+    for (composer, back) in [(Composer::Balanced, Composer::EveryLine), (Composer::StandardBalanced, Composer::StandardEveryLine)] {
         let reported = vec![writer::TYPE_ATTRIBUTES.to_string()];
         assert_eq!(read(&[(false, false, composer)]), (vec![(false, false, back)], reported), "{composer:?}");
+    }
+}
+
+/// A paragraph's composer is key 29, on for Every-line, and key 35, 0 for Standard and 1 for Middle
+/// Eastern & South Asian. A paragraph in a style writes the one that differs from its style's, and one
+/// with its style's composer writes neither.
+#[test]
+fn a_standard_composer_is_written_in_the_paragraph_and_its_style() {
+    use serde_json::json;
+    use vectorcraft_doc::{Composer, ParaStyle};
+    for (composer, keys) in [
+        (Composer::StandardSingleLine, "/29 false /35 0 >>"),
+        (Composer::StandardEveryLine, "/29 true /35 0 >>"),
+        (Composer::SingleLine, "/29 false /35 1 >>"),
+    ] {
+        let decoded = text_document(&program(&in_paragraph_styles((200.0, 100.0), &[], &[ParaStyle { composer, ..ParaStyle::default() }])));
+        assert_eq!(decoded.matches(keys).count(), 1, "{composer:?}: {decoded}");
+        // The normal style and the document's defaults.
+        assert_eq!(decoded.matches("/29 true /35 1 >>").count(), 2, "{composer:?}: {decoded}");
+    }
+    let of = |composer| ParaStyle { style_name: Some("Legacy".into()), composer, ..ParaStyle::default() };
+    let paras = [Composer::StandardSingleLine, Composer::SingleLine, Composer::StandardEveryLine, Composer::EveryLine].map(of);
+    let doc = in_paragraph_styles((200.0, 100.0), &[("Legacy", json!({"composer": "standardSingleLine"}))], &paras);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new());
+    let back = read_back(&doc);
+    let composers = |ps: &[ParaStyle]| ps.iter().map(|p| (p.style_name.clone(), p.composer)).collect::<Vec<_>>();
+    assert_eq!(composers(&first_type(&back).paragraph_styles()), composers(&paras));
+    assert_eq!(paragraph_style_attr(&back, "Legacy", "composer"), json!("standardSingleLine"));
+    let decoded = text_document(&program(&doc));
+    for run in ["/5 << >> /6 1 ", "/5 << /35 1 >> /6 1 ", "/5 << /29 true >> /6 1 ", "/5 << /29 true /35 1 >> /6 1 "] {
+        assert_eq!(decoded.matches(run).count(), 1, "{run}: {decoded}");
     }
 }
 
@@ -12218,7 +12247,8 @@ fn standard_vertical_roman_alignment_comes_back() {
     for (w, r) in written.iter().zip(&read) {
         assert_eq!(origins(r), origins(w), "vertical={}", w.vertical);
     }
-    let decoded = text_document(&program(&doc));
+    // Paragraph attributes end in a key 35 of their own, the composer's engine.
+    let decoded = text_document(&program(&doc)).replace("/35 1 >>", ">>");
     // Two runs on, two off and one Tate-chu-yoko; the defaults and the normal style add a 1 each.
     for (key, count) in [("/35 1 ", 4), ("/35 2 ", 2), ("/35 3 ", 1)] {
         assert_eq!(decoded.matches(key).count(), count, "{key}: {decoded}");
@@ -13900,7 +13930,7 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     let single_word = JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..JustificationOptions::default() };
     for (attrs, set) in [
         (json!({"korean_line_break_anywhere": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
-        (json!({"composer": "standardSingleLine", "space_after": 4.0}), json!({"composer": "singleLine", "space_after": 4.0})),
+        (json!({"composer": "standardBalanced", "space_after": 4.0}), json!({"composer": "standardEveryLine", "space_after": 4.0})),
         (json!({"composer": "balanced", "space_after": 4.0}), json!({"composer": "everyLine", "space_after": 4.0})),
         (
             json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
@@ -14059,6 +14089,8 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         same("Repeat", json!({"kurikaeshi_moji_shori": true})),
         same("Single-line", json!({"composer": "singleLine"})),
         same("Every-line", json!({"composer": "everyLine"})),
+        same("Standard single-line", json!({"composer": "standardSingleLine"})),
+        same("Standard every-line", json!({"composer": "standardEveryLine"})),
         ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
         ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
         ("Mojikumi", json!({"mojikumi": Mojikumi::BetaGumi}), json!({"mojikumi": Mojikumi::BetaGumi, "mojikumi_set": null})),
@@ -18785,6 +18817,36 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
     }
 }
 
+/// The scales and the angle of a Transform and the corners of a Free Distort come back to a millionth. A
+/// long gradient that the Transform scales or turns on type is where it was.
+#[test]
+fn the_scales_angle_and_corners_of_live_effects_come_back_as_they_are() {
+    use serde_json::json;
+    let geom = vectorcraft_color::GradientGeom { start: (20.0, 60.0).into(), end: (420.0, 360.0).into(), aspect: 1.0, focal: None };
+    for (key, value) in [("scaleH", 80.0049), ("scaleV", 120.0049), ("rotate", 20.0)] {
+        let mut doc = one_swatch_document(600.0, 400.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Kept shapes");
+        let items = vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), Some(geom), None)))];
+        let effects = vec![fx("distort.transform", json!({"copies": 0, "reference": 0, key: value}))];
+        n.appearance = Appearance { items, effects, contents_index: None }.into();
+        put(&mut doc, n);
+        let back = read_back(&doc);
+        let got = &back.layers[0].children().unwrap()[0].appearance;
+        let read = got.effects[0].params[key].as_f64().unwrap();
+        assert!((read - value).abs() < 1e-6, "{key}: {read} for {value}");
+        let Paint::Gradient(g) = got.items[0].paint() else { panic!("{key}: a gradient: {:?}", got.items[0]) };
+        let at = g.geom.unwrap();
+        let apart = (at.start - geom.start).hypot().max((at.end - geom.end).hypot());
+        assert!(apart < 0.003, "{key}: {at:?} for {geom:?}");
+    }
+    let corners = [[0.012_345, 0.0], [1.0, 0.123_456], [0.987_654, 1.0], [0.0, 0.876_543]];
+    let (n, _, p) = read_one(|doc| plain_rect(doc, "One", vec![fx("distort.freeDistort", json!({"corners": corners}))]));
+    let read: [[f64; 2]; 4] = serde_json::from_value(n.appearance.effects[0].params["corners"].clone()).unwrap();
+    for (read, corner) in read.iter().zip(&corners) {
+        assert!((read[0] - corner[0]).abs() < 1e-6 && (read[1] - corner[1]).abs() < 1e-6, "{read:?} for {corner:?}: {p}");
+    }
+}
+
 /// On which side of its path each stroke of `n` is.
 fn stroke_sides(n: &Node) -> Vec<vectorcraft_doc::StrokeAlign> {
     let side = |i: &AppearanceItem| match i {
@@ -22609,7 +22671,7 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     assert_eq!(instances(&tile[0]), 0, "{:?}", tile[0].kind);
     let NodeKind::Group { children, .. } = &tile[0].kind else { panic!("{:?}", tile[0].kind) };
     assert_eq!(paints_of_nodes(&back, children), paints_of_nodes(&back, &[Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF))]));
-    // A symbol holding an instance of itself: defined once, that instance as its art.
+    // A symbol holding an instance of itself: defined once, that instance as its art, 8 deep.
     let mut doc = Document::new(200.0, 100.0);
     let looped_art = {
         let me = instance(&mut doc, "Loop", Affine::translate((20.0, 0.0)));
@@ -22620,7 +22682,7 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
     let looped = instance(&mut doc, "Loop", Affine::translate((100.0, 10.0)));
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, looped).unwrap();
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_ART, writer::DEEP_ART]);
     let p = program(&doc);
     assert_eq!(p.matches("%AI14_BeginSymbol\n(Loop)\n").count(), 1, "{p}");
     assert_eq!(kinds(&read_back(&doc)), ["instance"]);
@@ -31382,7 +31444,7 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
     doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Forms", Appearance { effects, ..Appearance::default() }));
     let p = program_shown(&doc);
     assert!(p.contains("7.5 /Real (amount) ,") && p.contains("0 /Real (roundness) ,"), "{p}");
-    assert!(p.contains("7.5 /Real (moveV_Pts) ,") && p.contains("0.5236 /Real (rotate_Radians) ,"), "{p}");
+    assert!(p.contains("7.5 /Real (moveV_Pts) ,") && p.contains("0.523598776 /Real (rotate_Radians) ,"), "{p}");
 }
 
 /// An embedded 8 × 8 image of a color ramp, `Photo`, 80 pt square at (20, 10) in `doc`, at half
@@ -32219,6 +32281,51 @@ fn a_masked_copy_nested_too_deep_for_its_mask_keeps_all_of_its_pixels() {
     assert!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
     assert_eq!(sizes.iter().filter(|s| **s == SPECKLED_WHOLE).count(), 1, "{sizes:?}");
     assert_eq!(sizes.len() - 1, String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count(), "{sizes:?}");
+}
+
+/// The art of a symbol instance, of an inline graphic and of a live object is written as deep as art goes.
+/// A level deeper it is left out, with a warning.
+#[test]
+fn symbols_and_live_objects_nested_too_deep_are_left_out_with_a_warning() {
+    use vectorcraft_doc::{CharStyle, InlineArt, RepeatSpec, TextObject, TextRun};
+    type Make = fn(&mut Document) -> Node;
+    // An isolated instance is written as its art.
+    fn isolated(doc: &mut Document, symbol: &str) -> Node {
+        let mut n = instance(doc, symbol, Affine::IDENTITY);
+        n.isolate = true;
+        n
+    }
+    let cases: [(&str, Make); 3] = [
+        ("a symbol instance", |doc| isolated(doc, "Mark")),
+        ("an inline graphic", |doc| {
+            let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+            text_node(doc, t)
+        }),
+        ("a repeat", |doc| {
+            let mark = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(mark)], 8.0, 12.0)))
+        }),
+    ];
+    for ((what, make), levels) in cases.into_iter().flat_map(|case| [(case, writer::MAX_NEST - 1), (case, writer::MAX_NEST)]) {
+        let mut doc = Document::new(200.0, 100.0);
+        let mark = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let mut art = make(&mut doc);
+        for i in 0..levels {
+            doc.symbols.push(Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+            art = isolated(&mut doc, &format!("S{i}"));
+        }
+        put(&mut doc, art);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let deep = levels == writer::MAX_NEST;
+        assert_eq!(out.warnings.iter().any(|w| w == writer::DEEP_ART), deep, "{what}, {levels} deep: {:?}", out.warnings);
+        let mut all = vec![];
+        paths(&read_back(&doc).layers, &mut all);
+        let drawn = all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == paint(&solid(LEAF))));
+        assert_eq!(drawn, !deep, "{what}, {levels} deep");
+    }
 }
 
 /// A distorted image in the art of an opacity mask written at the deepest level a mask takes is

@@ -2127,16 +2127,18 @@ fn save_to_library(s: &mut Session) -> Result<Value> {
     let changed = !st.is_saved(&source);
     let (reply, unflushed) = vectorcraft_format::noting_unflushed(|| crate::cmd::library::save_item(s, &item, &source, changed));
     let reply = reply?;
-    if changed {
-        crate::cmd::library::saved_item(s, uid, &item, unflushed);
-    }
     let st = s.doc_mut()?;
     if changed && st.same_content(&source) {
         st.by_script = None;
     }
     // Also without changes: the saved document can be a later one with the content of `source`.
     st.mark_saved_as(&source);
-    if !st.has_unsaved_work() {
+    let all_saved = !st.has_unsaved_work();
+    if changed {
+        // Reads which work the document was saved with.
+        crate::cmd::library::saved_item(s, uid, &item, unflushed);
+    }
+    if all_saved {
         crate::cmd::recovery::forget(s, uid);
     }
     if changed {
@@ -2343,7 +2345,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
     let svg_open_sizing = st.svg_open_sizing;
     let text_as = st.opened_text_as;
-    let stamp = super::source_stamp(&path);
+    let stamp = crate::SourceFile::stamp_of(&path);
     let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
     let (loaded, own_file) = input.read(|input| {

@@ -714,6 +714,11 @@ impl Writer<'_> {
                 self.warn("type on a path with space before a character after a line break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // The space written for a paragraph break moves the type after it on an open path too.
+            if broken.contains('\n') {
+                self.warn("type on an open path with a paragraph break is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // A `<textPath>` places its characters one after the other: Insert Aki keeps its look as
             // outlines.
             if t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0) {
@@ -1250,13 +1255,15 @@ impl Writer<'_> {
         // The anchor sits where the layout aligns the line within its span. A reader anchors the
         // line's whole advance, the tracking after its last character too, which the layout leaves
         // out: the anchor of a line that fits is the middle or the end of that advance from where
-        // the layout starts it. Type that overflows keeps the middle or the end of its span.
+        // the layout starts it. Type that overflows starts where the layout starts it, at the start
+        // bracket, however it is aligned.
         let len = craft_geom::ArcPath::new(path).len();
         let laid = |share: f64, span: f64| match (lay.path_start, lay.path_fill) {
-            (Some(s), Some((w, _))) if !lay.overflow && len > 0.0 && (s + share * w).is_finite() => (s + share * w) / len,
+            (Some(s), Some((w, _))) if len > 0.0 && (s + share * w).is_finite() => (s + share * w) / len,
             _ => span,
         };
         let at = match t.para_at(0).justify {
+            Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight if lay.overflow => laid(0.0, from),
             Justify::Center | Justify::JustifyCenter => {
                 props.push(("text-anchor", "middle".into()));
                 laid(0.5, (from + to) / 2.0)

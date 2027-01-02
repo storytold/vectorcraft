@@ -284,6 +284,7 @@ impl Session {
             cmd::reading_saved_step(saved, || cmd::rasterfx::checking_type_edges(edges, || s.execute_unwatched(id, params, run_spec, preview)))
         });
         self.restoring_selection = was_restoring;
+        cmd::recovery::note_rewrites(self);
         if r.is_err()
             && let Some(poll) = history_font_poll
         {
@@ -641,6 +642,14 @@ impl Session {
                 !self.previewing && self.depth == 0 && d.interaction.as_ref().is_some_and(|it| it.tool_joined && !it.preview_selection_changed)
             })
             .map(|d| (d.selection.clone(), self.paint.clone()));
+        // A command in a dialog's preview that sets the selection and leaves the document as it is selects or deselects.
+        let dialog_state = self
+            .active()
+            .filter(|d| {
+                let unmarked = |it: &Interaction| it.dialog_preview && !it.preview_selection_changed;
+                !self.previewing && self.depth == 0 && d.interaction.as_ref().is_some_and(unmarked)
+            })
+            .map(|d| (d.selections, d.doc.clone()));
         let run = |s: &mut Session| {
             // A step of an action takes the text that is selected now.
             let on_selection = cmd::type_selection::resolved(s, id, run_params)?;
@@ -747,9 +756,12 @@ impl Session {
             // survives preview cancellation and must not turn layout cache changes into an undo step.
             // Commands that leave typing active are already accepted independently of its
             // replaceable text preview. Journal them now without consuming that preview.
-            let changes = drawing_state.map_or((false, false), |(selection, paint)| {
+            let (selection_changed, defaults_changed) = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
+            let selected = dialog_state
+                .is_some_and(|(selections, doc)| self.active().is_some_and(|st| st.selections != selections && Arc::ptr_eq(&st.doc, &doc)));
+            let changes = (selection_changed || selected, defaults_changed);
             let origin = cmd::actionstudio::take_origin(self, id, &p);
             let buffered = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|it| super::edit::journals_in_preview(it, id, typing));
             if let Some(it) = buffered {

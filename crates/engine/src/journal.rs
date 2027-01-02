@@ -81,6 +81,26 @@ impl Journal {
     /// The most recent entries are kept whatever they take.
     pub const MIN_ENTRIES: usize = 64;
 
+    /// A copy for another session ([`crate::Session::fork`]), whose documents have the second uid of
+    /// each pair in `uids` in place of the first. Its steps get marks of their own.
+    #[cfg(feature = "test-access")]
+    pub(crate) fn fork(&self, uids: &[(u64, u64)]) -> Self {
+        let mut fork = Self { marks: OnceLock::new(), ..self.clone() };
+        for live in fork.live.iter_mut().flatten() {
+            if let Some((_, to)) = uids.iter().find(|(from, _)| *from == live.doc_uid) {
+                live.doc_uid = *to;
+            }
+        }
+        fork
+    }
+
+    /// Whether an action records these entries, or one holds the art it made in a document, which it
+    /// names by its uid ([`Journal::set_art`]).
+    #[cfg(feature = "test-access")]
+    pub(crate) fn names_art(&self) -> bool {
+        self.notes_art() || self.art.iter().any(Option::is_some)
+    }
+
     /// Every entry ever journaled, kept or let go: the number the next one gets.
     pub fn len(&self) -> usize {
         self.dropped + self.entries.len()

@@ -814,6 +814,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Parts of [`Unrecorded`], a bit for each: the grid preferences, the export settings, and the perspective grid's five
+/// view options and its active plane. Choosing a brush or a symbol is no edit, so these two have none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnrecordedParts(u8);
+
+impl UnrecordedParts {
+    /// These parts and those of `more`.
+    pub(crate) fn and(self, more: Self) -> Self {
+        UnrecordedParts(self.0 | more.0)
+    }
+
+    /// Whether these parts and `others` have one in common.
+    pub(crate) fn meet(self, others: Self) -> bool {
+        self.0 & others.0 != 0
+    }
+}
+
 /// The document state that commands also change without an undo step: the perspective grid's view
 /// options (whether it shows, Lock Grid, Lock Station Point, Snap to Grid and Show Rulers), its
 /// active plane, the grid preferences, the export settings, and the current brush and symbol. Each
@@ -841,6 +858,30 @@ impl Unrecorded {
             symbol: d.unknown.get(super::brushsym::CURRENT_SYMBOL).cloned(),
             perspective,
         }
+    }
+
+    /// Whether this state differs between `a` and `b`.
+    pub(crate) fn differ(a: &Document, b: &Document) -> bool {
+        let stored = [vectorcraft_brush::CURRENT_KEY, super::brushsym::CURRENT_SYMBOL, vectorcraft_tools::distort::perspective::DOC_KEY];
+        let same = a.grid == b.grid && a.export_settings == b.export_settings && stored.iter().all(|key| a.unknown.get(*key) == b.unknown.get(*key));
+        !same && Self::of(a) != Self::of(b)
+    }
+
+    /// The parts of this state that differ between `a` and `b`, apart from the current brush and symbol.
+    pub(crate) fn changed(a: &Document, b: &Document) -> UnrecordedParts {
+        if !Self::differ(a, b) {
+            return UnrecordedParts::default();
+        }
+        let (a, b) = (Self::of(a), Self::of(b));
+        let bit = |changed: bool, at: usize| u8::from(changed) << at;
+        let perspective = match (a.perspective, b.perspective) {
+            (Some((a_options, a_plane)), Some((b_options, b_plane))) => {
+                (0..5).fold(bit(a_plane != b_plane, 7), |bits, i| bits | bit(a_options[i] != b_options[i], 2 + i))
+            }
+            (None, None) => 0,
+            _ => u8::MAX << 2,
+        };
+        UnrecordedParts(bit(a.grid != b.grid, 0) | bit(a.export_settings != b.export_settings, 1) | perspective)
     }
 
     /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
@@ -1012,7 +1053,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
-    let doc = std::mem::replace(&mut st.doc, e.doc);
+    let doc = st.turn_to(e.doc);
     let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     st.history.rebind_bookmarks(was, &st.doc);
@@ -1026,6 +1067,8 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1095,7 +1138,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
-    let doc = std::mem::replace(&mut st.doc, e.doc);
+    let doc = st.turn_to(e.doc);
     let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     st.history.rebind_bookmarks(was, &st.doc);
@@ -1113,6 +1156,8 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1206,6 +1251,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc()?;
     let mut doc = Document::clone(chosen.as_ref().unwrap_or(&st.doc));
+    doc.retired_artboard_id = st.doc.retired_artboard_id.detached();
     let (imported_from, import_losses, opened_by) = (st.imported_from.clone(), st.import_losses.clone(), st.opened_by.clone());
     let (also_imported_from, other_losses) = (st.also_imported_from.clone(), st.other_losses.clone());
     let base = super::links::LinkBase::of(st);
@@ -1225,9 +1271,6 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     doc.puppet = None;
     doc.new_art.set(Arc::default());
-    let retired = vectorcraft_doc::RetiredArtboardId::default();
-    retired.raise(doc.retired_artboard_id.get());
-    doc.retired_artboard_id = retired;
     doc.title = s.next_untitled();
     doc.metadata.created = clock_date(s, "created", created);
     doc.metadata.modified = None;

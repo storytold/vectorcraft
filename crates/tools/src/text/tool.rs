@@ -5,6 +5,7 @@ use super::{
     Range, Rect, Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeStyles, TypeTool, Value, double_click_port,
     edit, json,
 };
+use vectorcraft_text::PositionedGlyph;
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
 /// `clipboard` beside its keys when `text.paste` is to paste it ([`from_clipboard`]).
@@ -71,6 +72,44 @@ fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, t
     } else {
         vectorcraft_text::caret_vertical(lay, caret, delta, goal_x)
     }
+}
+
+/// Whether the Left and Right arrows take the carets of `text` in the order in which they are drawn, and not in the
+/// order of the text: in type with right-to-left letters, and in type on a path where a caret can be drawn before
+/// an earlier one. There, a negative advance draws one so, and so does a ligature that Spacing or negative
+/// kerning closes up, as its inner carets then stand past its end or past the next letter. Type on a path
+/// that has a character without a glyph, such as a paragraph break or type that overflows, goes by the text: the
+/// caret of such a character has no place of its own on the path.
+fn in_drawn_order(lay: &vectorcraft_text::TextLayout, text: &str) -> bool {
+    if lay.glyphs.iter().any(|g| g.rtl) {
+        return true;
+    }
+    let inner_can_turn = |g: &PositionedGlyph, at: f64| g.path_at.is_some() || !(0.0..=g.advance).contains(&(g.width_start + at * g.width));
+    let can_turn = |g: &PositionedGlyph| g.advance < 0.0 || g.carets.iter().any(|&(_, at)| inner_can_turn(g, at));
+    if !lay.on_path || !lay.glyphs.iter().any(can_turn) {
+        return false;
+    }
+    let mut letters = lay.glyphs.iter().filter(|g| g.len > 0);
+    let drawn_to = letters.try_fold(0, |end: usize, g| (g.byte <= end).then_some(end.max(g.byte + g.len)));
+    drawn_to == Some(text.len())
+}
+
+/// Where the Left arrow, or the Right one (`right`), takes the caret from `caret`: over one whole cluster.
+fn beside(lay: &vectorcraft_text::TextLayout, text: &str, caret: usize, right: bool) -> usize {
+    if in_drawn_order(lay, text) {
+        vectorcraft_text::caret_horizontal_cluster(lay, text, caret, right)
+    } else if right {
+        edit::next_cluster(text, caret)
+    } else {
+        edit::prev_cluster(text, caret)
+    }
+}
+
+/// The end of the selection of `text` from `a` to `b` that the Left arrow, or the Right one (`right`), leaves the
+/// caret at.
+fn selection_end(lay: &vectorcraft_text::TextLayout, text: &str, a: usize, b: usize, right: bool) -> usize {
+    let turned = in_drawn_order(lay, text) && vectorcraft_text::caret_right_of(lay, a, b);
+    if turned == right { a } else { b }
 }
 
 impl Tool for TypeTool {
@@ -375,41 +414,21 @@ impl Tool for TypeTool {
             }
             ToolKey::Left => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl)
-                        && vectorcraft_text::caret_position(&lay, a).0.x > vectorcraft_text::caret_position(&lay, b).0.x
-                    {
-                        b
-                    } else {
-                        a
-                    }
+                    selection_end(&lay, &text, a, b, false)
                 } else if word {
                     edit::prev_word(&text, self.caret)
                 } else {
-                    if lay.glyphs.iter().any(|g| g.rtl) {
-                        vectorcraft_text::caret_horizontal_cluster(&lay, &text, self.caret, false)
-                    } else {
-                        edit::prev_cluster(&text, self.caret)
-                    }
+                    beside(&lay, &text, self.caret, false)
                 };
                 self.move_to(to, mods.shift)
             }
             ToolKey::Right => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl)
-                        && vectorcraft_text::caret_position(&lay, a).0.x > vectorcraft_text::caret_position(&lay, b).0.x
-                    {
-                        a
-                    } else {
-                        b
-                    }
+                    selection_end(&lay, &text, a, b, true)
                 } else if word {
                     edit::next_word(&text, self.caret)
                 } else {
-                    if lay.glyphs.iter().any(|g| g.rtl) {
-                        vectorcraft_text::caret_horizontal_cluster(&lay, &text, self.caret, true)
-                    } else {
-                        edit::next_cluster(&text, self.caret)
-                    }
+                    beside(&lay, &text, self.caret, true)
                 };
                 self.move_to(to, mods.shift)
             }

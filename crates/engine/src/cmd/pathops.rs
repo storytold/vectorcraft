@@ -3216,6 +3216,7 @@ pub(crate) fn outline_strokes_under(
         if matches!(l.kind, NodeKind::Text(_)) || (l.is_compound_shape() && !stroked()) {
             return Ok(None);
         }
+        let _copies = vectorcraft_render::effects::JoinedCopies::under_ancestors_of(d, l.id);
         let incomplete = |_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into());
         // The members' effects shape the area.
         let area = if l.is_compound_shape() {

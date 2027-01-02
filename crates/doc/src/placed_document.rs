@@ -9023,6 +9023,7 @@ pub(crate) mod tests {
             from: "own".into(),
             background: Default::default(),
             colors: vec![],
+            picked: vec![],
             contiguous: true,
             measure: Default::default(),
             tolerance: 10.0,

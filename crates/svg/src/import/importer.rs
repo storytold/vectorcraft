@@ -464,12 +464,22 @@ impl Importer {
     }
 
     /// The group that supplies a top-level layer's identity. An unnamed effect wrapper can
-    /// supply the appearance of a marked layer when it folds into that layer.
+    /// supply the appearance of a marked layer when it folds into that layer, and an unnamed `<a>`
+    /// around them its link. An `<a>` with a name is no layer.
     pub(super) fn reads_as_layer<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
-        if self.sublayers.contains(g.id()) && g.filters().is_empty() || !g.id().is_empty() && !made_up(g.id()) && self.only_clips(g) {
+        let is_marked = |g: &usvg::Group| self.sublayers.contains(g.id()) && g.filters().is_empty();
+        let is_named = !g.id().is_empty() && !made_up(g.id()) && !self.links.contains_key(g.id());
+        if is_marked(g) || is_named && self.only_clips(g) {
             return Some(g);
         }
-        self.wrapped_top_layer(g)
+        let linked = self.linked_group(g);
+        linked.filter(|g| is_marked(g)).or_else(|| self.wrapped_top_layer(linked.unwrap_or(g)))
+    }
+
+    /// The group in `g`, when `g` is an unnamed `<a>` that holds nothing else and adds only its link.
+    fn linked_group<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        let only_links = self.links.contains_key(g.id()) && self.only_clips(g) && self.unnamed_wrapper(g);
+        self.only_group(g).filter(|_| only_links)
     }
 
     /// The marked layer inside a chain of single-child wrappers.
@@ -513,11 +523,15 @@ impl Importer {
 
     /// An unnamed group with no clip, link or metadata of its own.
     fn layer_wrapper(&self, g: &usvg::Group) -> bool {
+        self.unnamed_wrapper(g) && self.url_of(g).is_none()
+    }
+
+    /// An unnamed group with no clip or metadata of its own. It can be an `<a>`.
+    fn unnamed_wrapper(&self, g: &usvg::Group) -> bool {
         let id = g.id();
         (id.is_empty() || made_up(id))
             && !self.sublayers.contains(id)
             && self.clip(g).is_none()
-            && self.url_of(g).is_none()
             && !self.uses.contains_key(id)
             && !self.hidden.contains(id)
             && self.text_slot(g).is_none()

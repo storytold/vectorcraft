@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use vectorcraft_format::Unflushed;
+use web_time::Instant;
 
 use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, holding, remove_copy_files, slot_of, tidy_after_removal, turn_within};
 use crate::Session;
@@ -25,7 +26,8 @@ pub(super) const LOOK_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 pub(super) const LOOK_WAIT: Duration = Duration::MAX;
 
-/// How long the details of a kept copy wait for another copy that is being written as the app quits.
+/// How long the details of all kept copies together wait for another copy that is being written as the app quits,
+/// and after a command that wrote a library.
 pub(super) const QUIT_WAIT: Duration = Duration::from_secs(1);
 
 /// A version of a file that a save wrote. A version read back without its path or SHA-256 matches no file.
@@ -41,6 +43,18 @@ pub(crate) struct FileVersion {
     sha256: String,
 }
 
+/// A write of a file by this session, which kept what the version before it had apart from the change.
+#[derive(Clone, Debug)]
+pub(crate) struct Rewrite {
+    /// The SHA-256 of the version that it replaced.
+    pub(crate) before: [u8; 32],
+    pub(crate) now: FileVersion,
+}
+
+fn hexadecimal(sha256: [u8; 32]) -> String {
+    sha256.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl FileVersion {
     /// The version at `path` that has the contents `bytes`.
     pub(crate) fn holding(path: &str, bytes: &[u8]) -> Self {
@@ -49,7 +63,12 @@ impl FileVersion {
 
     /// The version at `path` that has the length `size` and contents with the SHA-256 `sha256`.
     pub(crate) fn new(path: &str, size: u64, sha256: [u8; 32]) -> Self {
-        Self { path: fileio::absolute_path(path), size, sha256: sha256.iter().map(|byte| format!("{byte:02x}")).collect() }
+        Self { path: fileio::absolute_path(path), size, sha256: hexadecimal(sha256) }
+    }
+
+    /// Whether this is the version that `rewrite` replaced.
+    fn is_before(&self, rewrite: &Rewrite) -> bool {
+        self.path == rewrite.now.path && self.sha256 == hexadecimal(rewrite.before)
     }
 
     /// Whether the file is still this version. Not known, and so `false`, where the file may not be read.
@@ -147,15 +166,25 @@ impl Kept {
         holding(s, store, &self.file, || remove_copy_files(store, &self.file))
     }
 
+    /// [`Self::remove`] for a copy whose job is not done: an error while a copy is being written, which can be
+    /// this one.
+    fn remove_unless_writing(&self, s: &Session) -> Result<(), String> {
+        let store = self.store.as_ref();
+        holding(s, store, &self.file, || {
+            let _turn = turn_within(Duration::ZERO)?;
+            remove_copy_files(store, &self.file)
+        })
+    }
+
     /// Names the saved `files` in its details, unless they do already. Another copy that is being written
-    /// gets `wait` to finish. What fails is tried again by the next [`settle_within`].
-    fn note(&mut self, s: &Session, files: &[FileVersion], wait: Duration) {
+    /// gets until `deadline` to finish. What fails is tried again by the next [`settle_within`].
+    fn note(&mut self, s: &Session, files: &[FileVersion], deadline: Instant) {
         if self.noted {
             return;
         }
         let store = self.store.as_ref();
         let named = holding(s, store, &self.file, || {
-            let _turn = turn_within(wait)?;
+            let _turn = turn_within(deadline.saturating_duration_since(Instant::now()))?;
             let name = format!("{}{META_EXT}", self.file);
             let mut meta: Meta = serde_json::from_slice(&store.read(&name)?).map_err(|e| e.to_string())?;
             meta.saved_files = files.to_vec();
@@ -193,29 +222,56 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
             }
         }
     }
+    choose_late_job(s, uid, path, item);
     settle(s);
+}
+
+/// Document `uid` was saved to the file at `path`, as its item `item`, for which an earlier save may have kept a
+/// copy. Of the jobs for that copy that are not done, only the last one with the work saved now still writes it.
+/// Once the file's folder has been flushed, no job writes a copy kept for that file any more, whatever its item.
+fn choose_late_job(s: &Session, uid: u64, path: &str, item: Option<&EditedItem>) {
+    let saved = s.documents().iter().find(|st| st.uid == uid);
+    for save in s.recovery.unflushed.iter().filter(|save| save.path == path) {
+        let flushed = save.flushed();
+        if !flushed && save.item.as_ref() != item {
+            continue;
+        }
+        let Some(slot) = save.copy.as_ref().and_then(|copy| slot_of(s, copy.store.as_ref(), &copy.file)) else { continue };
+        let job = saved.filter(|_| !flushed).map_or(0, |st| slot.job_with_saved_work(st));
+        slot.saved_job.store(job, Ordering::SeqCst);
+    }
 }
 
 /// Document `uid` needs its copy `file` in `store` no more. The copy goes, unless the folder of the
 /// document's last save is not known to be flushed, no copy has been kept for that save yet, and the document has
 /// no other copy, which is newer. Then it is kept, in place of the one of an earlier save. A copy of changes that
-/// are given up after the save thus leaves the kept one as it is. No job writes newer work over a kept copy.
+/// are given up after the save thus leaves the kept one as it is. No job writes other work over a kept copy. The
+/// last job made before, if it has the work that was saved, still writes it: the copy can be older.
 pub(super) fn retire(s: &mut Session, uid: u64, store: &Arc<dyn RecoveryStore>, file: &str) -> Result<(), String> {
-    if let Some(slot) = slot_of(s, store.as_ref(), file) {
-        slot.retired.store(true, Ordering::SeqCst);
-    }
     let copy = Kept { store: store.clone(), file: file.to_string(), noted: false };
     let newest = !s.documents().iter().any(|st| st.uid == uid && st.recovery.as_ref().is_some_and(|other| other.file != file));
-    let needs_it = |save: &&mut UnflushedSave| newest && save.uid == Some(uid) && save.needs_copy && !save.flushed();
-    let Some(save) = s.recovery.unflushed.iter_mut().find(needs_it) else {
+    let needs_it = |save: &UnflushedSave| newest && save.uid == Some(uid) && save.needs_copy && !save.flushed();
+    let needed_by = s.recovery.unflushed.iter().position(needs_it);
+    if let Some(slot) = slot_of(s, store.as_ref(), file) {
+        let saved = needed_by.and_then(|_| s.documents().iter().find(|st| st.uid == uid));
+        let files = needed_by.and_then(|at| s.recovery.unflushed.get(at)).and_then(|save| save.files.as_deref());
+        slot.name_saved_files(files.unwrap_or_default());
+        // First, so that a job that is about to write finds either the copy in use or the copy kept.
+        slot.saved_job.store(saved.map_or(0, |st| slot.job_with_saved_work(st)), Ordering::SeqCst);
+        slot.retired.store(true, Ordering::SeqCst);
+    }
+    let Some(save) = needed_by.and_then(|at| s.recovery.unflushed.get_mut(at)) else {
         return copy.remove(s);
     };
     save.needs_copy = false;
     let before = save.copy.replace(copy).filter(|before| !before.is(store.as_ref(), file));
-    if let Some(before) = before
-        && let Err(e) = before.remove(s)
-    {
-        log::warn!("Could not clean up superseded recovery copy {}: {e}", before.file);
+    if let Some(before) = before {
+        if let Some(slot) = slot_of(s, before.store.as_ref(), &before.file) {
+            slot.saved_job.store(0, Ordering::SeqCst);
+        }
+        if let Err(e) = before.remove(s) {
+            log::warn!("Could not clean up superseded recovery copy {}: {e}", before.file);
+        }
     }
     settle(s);
     Ok(())
@@ -229,8 +285,10 @@ pub(super) fn waits_for_flush(s: &Session, uid: u64) -> bool {
 /// The job that stored the copy `file` in `store` is done, and the document has needed the copy no more since the
 /// job was made ([`retire`]). The copy goes, unless it is kept for a save.
 pub(super) fn finish_retired(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) {
-    if keeps(s, store.as_ref(), file) {
+    let mut kept = s.recovery.unflushed.iter_mut().filter_map(|save| save.copy.as_mut());
+    if let Some(copy) = kept.find(|copy| copy.is(store.as_ref(), file)) {
         // The saved files could not be named in the details while the job wrote these.
+        copy.noted = false;
         settle(s);
         return;
     }
@@ -254,32 +312,63 @@ pub(super) fn kept_in(s: &Session, store: &dyn RecoveryStore, area: &str) -> Vec
     here.map(|copy| copy.file.clone()).collect()
 }
 
+/// The saves go by the new version of each library's file that this session wrote in place of the version they go by.
+/// A save whose version another program replaced goes on with that version: the new one can lack the saved item.
+fn follow_libraries(rewrites: &[Rewrite], saves: &mut [UnflushedSave]) {
+    for rewrite in rewrites {
+        for save in &mut *saves {
+            for file in save.files.iter_mut().flatten().filter(|file| file.is_before(rewrite)) {
+                file.clone_from(&rewrite.now);
+                if let Some(copy) = &mut save.copy {
+                    copy.noted = false;
+                }
+            }
+        }
+    }
+}
+
+/// After a command that wrote a library: the details of the kept copies name the new version of its file at once,
+/// or at the next heartbeat when another copy is being written for longer than [`QUIT_WAIT`].
+pub(crate) fn note_rewrites(s: &mut Session) {
+    if s.libraries.has_rewrites() {
+        settle_within(s, QUIT_WAIT);
+    }
+}
+
 /// The copies kept for saves whose folder has been flushed since go. The details of the others name the
-/// saved files. Saves, the heartbeat and the commands for the copies run this, the latter also in an app
+/// saved files, a library's file as it was last written here ([`follow_libraries`]). Saves, the heartbeat
+/// and the commands for the copies run this, the latter also in an app
 /// without a heartbeat.
 pub(super) fn settle(s: &mut Session) {
     settle_within(s, Duration::ZERO);
 }
 
-/// [`settle`], in which another copy that is being written gets `wait` to finish.
+/// [`settle`], in which another copy that is being written gets `wait` to finish, for all kept copies together.
 pub(super) fn settle_within(s: &mut Session, wait: Duration) {
+    let deadline = Instant::now() + wait;
     let mut saves = std::mem::take(&mut s.recovery.unflushed);
+    follow_libraries(&s.libraries.take_rewrites(), &mut saves);
     saves.retain_mut(|save| {
         if save.flushed() {
             let Some(copy) = &save.copy else { return false };
-            // A job that is not done can still write the copy, which waits for its end.
-            if slot_of(s, copy.store.as_ref(), &copy.file).is_some() {
-                return true;
-            }
+            let removed = match slot_of(s, copy.store.as_ref(), &copy.file) {
+                // The job with the saved work can still write the copy, which waits for its end.
+                Some(slot) if slot.saved_job.load(Ordering::SeqCst) != 0 => return true,
+                Some(_) => copy.remove_unless_writing(s),
+                None => copy.remove(s),
+            };
             // One that cannot be removed now is tried again.
-            if copy.remove(s).is_err() {
+            if removed.is_err() {
                 return copy.is_there();
             }
             tidy_after_removal(s, copy.store.as_ref(), &copy.file);
             return false;
         }
         if let (Some(copy), Some(files)) = (&mut save.copy, &save.files) {
-            copy.note(s, files, wait);
+            if let Some(slot) = slot_of(s, copy.store.as_ref(), &copy.file) {
+                slot.name_saved_files(files);
+            }
+            copy.note(s, files, deadline);
         }
         save.uid.is_some() || save.copy.is_some()
     });
@@ -577,8 +666,136 @@ mod tests {
         jobs.remove(0)
     }
 
-    /// Work that is newer than the save gets a copy beside the kept one. A job from before the save writes
-    /// nothing over the kept copy, and the document goes on with the newer one. That one stays when the kept copy
+    /// A job from before the save that writes only after it puts the work that the save wrote into the kept copy,
+    /// also when the folder has been flushed by then. The next launch offers that work when the older file is back,
+    /// and nothing while the saved file is on disk. A newer job for the same work that was dropped unwritten, as the
+    /// app drops those of a document whose job still runs, does not take its place.
+    #[test]
+    fn a_kept_copy_gets_the_saved_work_from_a_job_that_writes_late() {
+        for (older_is_back, flushed, dropped) in [(false, false, false), (true, false, false), (false, true, false), (true, false, true)] {
+            let case = format!("the older file is back: {older_is_back}, flushed before the job writes: {flushed}, a newer job dropped: {dropped}");
+            let (recovery, files) = (TempDir::new("kept-late-work"), TempDir::new("kept-late-work-files"));
+            let (mut s, path) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            let older = std::fs::read(&path).unwrap();
+            draw(&mut s);
+            let late = job(&mut s);
+            if dropped {
+                drop(job(&mut s));
+            }
+            let folder = HeldFolder::new(&files).unwrap();
+            run(&mut s, "document.save", json!({}));
+            let saved = recovery::object_count(&s.doc().unwrap().doc);
+            if flushed {
+                folder.answer(true);
+                heartbeat(&mut s);
+            }
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{case}: the copy waits for the job");
+            assert_eq!(late.write().unwrap().get("superseded"), None, "{case}");
+            let named = recovery::read_meta(late.store.as_ref(), &late.file).saved_files;
+            assert_eq!(named.len(), 1, "{case}: the details name the saved file before the app hears of the job");
+            late.finish(&mut s);
+            assert_eq!(copies(&recovery).len(), usize::from(!flushed), "{case}");
+            forget_all(&mut s);
+            drop(s);
+            if older_is_back {
+                std::fs::write(&path, &older).unwrap();
+            }
+            let mut next = app(&recovery);
+            let restored = run(&mut next, "file.recovery.restore", json!({}));
+            assert_eq!(restored["restored"].as_array().unwrap().len(), usize::from(older_is_back), "{case}: {restored}");
+            let found = next.doc().ok().map(|st| recovery::object_count(&st.doc));
+            assert_eq!(found, older_is_back.then_some(saved), "{case}");
+        }
+    }
+
+    /// A job from before the save has an edit that was undone before the save. It writes nothing over the kept copy.
+    #[test]
+    fn a_kept_copy_gets_no_work_that_was_undone_before_the_save() {
+        let (recovery, files) = (TempDir::new("kept-undone"), TempDir::new("kept-undone-files"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        draw(&mut s);
+        let late = job(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        let _folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        let kept = recovery.join(format!("{}{DOC_EXT}", late.file));
+        let before = std::fs::read(&kept).unwrap();
+        assert_eq!(late.write().unwrap()["superseded"], true);
+        late.finish(&mut s);
+        assert!(std::fs::read(&kept).unwrap() == before, "the kept copy is as it was");
+    }
+
+    /// A second save of the same file before its folder has been flushed decides anew whether a late job still writes
+    /// the kept copy. The next launch offers the work of the second save when the older file is back.
+    #[test]
+    fn the_last_save_decides_whether_a_late_job_writes_the_kept_copy() {
+        // The steps before the first save and before the second one, and whether the job has the work saved last.
+        for (first, second, writes) in [(None, "edit.undo", false), (Some("edit.undo"), "edit.redo", true)] {
+            let (recovery, files) = (TempDir::new("kept-saved-twice"), TempDir::new("kept-saved-twice-files"));
+            let (mut s, path) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            let older = std::fs::read(&path).unwrap();
+            draw(&mut s);
+            let late = job(&mut s);
+            let _folder = HeldFolder::new(&files).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            run(&mut s, second, json!({}));
+            assert!(s.doc().unwrap().has_unsaved_work(), "{second} changes the saved document");
+            run(&mut s, "document.save", json!({}));
+            let saved = recovery::object_count(&s.doc().unwrap().doc);
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{second}: the copy is kept");
+            assert_eq!(late.write().unwrap().get("superseded").is_none(), writes, "{second}");
+            late.finish(&mut s);
+            forget_all(&mut s);
+            drop(s);
+            std::fs::write(&path, &older).unwrap();
+            let mut next = app(&recovery);
+            let restored = run(&mut next, "file.recovery.restore", json!({}));
+            assert_eq!(restored["restored"].as_array().unwrap().len(), 1, "{second}: {restored}");
+            assert_eq!(recovery::object_count(&next.doc().unwrap().doc), saved, "{second}");
+        }
+    }
+
+    /// A second save that has been flushed ends the keeping of the copy of the first one, whether or not a late job has
+    /// the work saved last. The job writes nothing more, and the next launch offers nothing. While a
+    /// copy is being written, the kept one waits for the next heartbeat.
+    #[test]
+    fn a_flushed_save_ends_the_wait_for_a_late_job() {
+        // No other test writes a copy meanwhile.
+        if !crate::tests::in_own_process("cmd::recovery::kept::tests::a_flushed_save_ends_the_wait_for_a_late_job") {
+            return;
+        }
+        // The steps before the first save and before the second one, and whether a copy is being written during that.
+        for (first, second, writing) in [(Some("edit.undo"), "edit.redo", false), (None, "edit.undo", false), (None, "edit.undo", true)] {
+            let case = format!("{second}, a copy is being written: {writing}");
+            let (recovery, files) = (TempDir::new("kept-then-flushed"), TempDir::new("kept-then-flushed-files"));
+            let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            draw(&mut s);
+            let late = job(&mut s);
+            let folder = HeldFolder::new(&files).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{case}: the first save keeps the copy");
+            run(&mut s, second, json!({}));
+            folder.answer(true);
+            let turn = writing.then(|| recovery::WRITES.lock().unwrap());
+            run(&mut s, "document.save", json!({}));
+            drop(turn);
+            assert_eq!(copies(&recovery).len(), usize::from(writing), "{case}: after the second save");
+            assert_eq!(late.write().unwrap()["superseded"], true, "{case}");
+            heartbeat(&mut s);
+            assert_eq!(copies(&recovery), Vec::<String>::new(), "{case}");
+            drop(s);
+            assert_eq!(listed(&mut app(&recovery)), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    /// Work that is newer than the save gets a copy beside the kept one. A job from before the save writes only
+    /// the kept copy, and the document goes on with the newer one. That one stays when the kept copy
     /// goes, and it is offered after a crash.
     #[test]
     fn newer_work_gets_a_copy_beside_the_kept_one() {
@@ -588,17 +805,19 @@ mod tests {
         let older = job(&mut s);
         let folder = HeldFolder::new(&files).unwrap();
         run(&mut s, "document.save", json!({}));
-        let kept = recovery.join(format!("{}{DOC_EXT}", older.file));
-        let before = std::fs::read(&kept).unwrap();
         draw(&mut s);
         let newer = job(&mut s);
         let file = newer.file.clone();
         assert_ne!(file, older.file);
         newer.write().unwrap();
         newer.finish(&mut s);
-        assert_eq!(older.write().unwrap()["superseded"], true);
+        let path_of = |copy: &str| recovery.join(format!("{copy}{DOC_EXT}"));
+        let (kept, before) = (path_of(&older.file), std::fs::read(path_of(&file)).unwrap());
+        let kept_before = std::fs::read(&kept).unwrap();
+        assert_eq!(older.write().unwrap()["file"], json!(older.file));
         older.finish(&mut s);
-        assert!(std::fs::read(&kept).unwrap() == before, "the kept copy is as it was");
+        assert!(std::fs::read(&kept).unwrap() != kept_before, "the kept copy has the work that was saved");
+        assert!(std::fs::read(path_of(&file)).unwrap() == before, "the newer copy is as it was");
         assert_eq!(s.doc().unwrap().recovery.as_ref().unwrap().file, file);
         folder.answer(true);
         heartbeat(&mut s);
@@ -797,6 +1016,12 @@ mod tests {
         s
     }
 
+    /// The file of the one library in the folder `libraries`.
+    fn library_file(libraries: &Path) -> PathBuf {
+        let mut entries = std::fs::read_dir(libraries).unwrap().map(|entry| entry.unwrap().path());
+        entries.find(|path| path.extension().is_some_and(|ext| ext == crate::cmd::library::LIBRARY_EXT)).unwrap()
+    }
+
     /// The copy kept for a document saved into a library is not offered by the next launch while the library's
     /// file is as it was saved.
     #[test]
@@ -805,8 +1030,7 @@ mod tests {
             let (recovery, libraries) = (TempDir::new("kept-graphic"), TempDir::new("kept-graphic-files"));
             let mut s = app_with_changed_graphic(&recovery, &libraries);
             let copy = copies(&recovery);
-            let mut entries = std::fs::read_dir(&*libraries).unwrap().map(|entry| entry.unwrap().path());
-            let library = entries.find(|path| path.extension().is_some_and(|ext| ext == crate::cmd::library::LIBRARY_EXT)).unwrap();
+            let library = library_file(&libraries);
             let older = std::fs::read(&library).unwrap();
             let _folder = HeldFolder::new(&libraries).unwrap();
             run(&mut s, "document.save", json!({}));
@@ -816,6 +1040,107 @@ mod tests {
             }
             assert_eq!(listed(&mut app(&recovery)), if older_is_back { copy } else { vec![] }, "the older file is back: {older_is_back}");
         }
+    }
+
+    /// A library that is written again after the save, by the app that saved or by the next one that keeps the copy, has
+    /// the saved graphic in the new version of its file. The copy is not offered while that one is there.
+    #[test]
+    fn a_copy_kept_for_a_library_is_not_offered_after_another_change_of_the_library() {
+        for older_is_back in [false, true] {
+            let (recovery, libraries) = (TempDir::new("kept-renamed"), TempDir::new("kept-renamed-files"));
+            let mut s = app_with_changed_graphic(&recovery, &libraries);
+            let copy = copies(&recovery);
+            let library = library_file(&libraries);
+            let older = std::fs::read(&library).unwrap();
+            let _folder = HeldFolder::new(&libraries).unwrap();
+            run(&mut s, "document.save", json!({}));
+            let saved = std::fs::read(&library).unwrap();
+            run(&mut s, "library.rename", json!({"name": "Studio"}));
+            assert!(std::fs::read(&library).unwrap() != saved, "the library was written again");
+            let named = recovery::read_meta(&FolderStore::new(&*recovery), &copy[0]).saved_files;
+            assert!(named.len() == 1 && named[0].is_there(), "the details name the new version right after the command");
+            forget_all(&mut s);
+            drop(s);
+            let mut next = app(&recovery);
+            next.libraries.set_dir(Some(libraries.to_str().unwrap().to_string()));
+            assert_eq!((listed(&mut next), copies(&recovery)), (vec![], copy.clone()), "after the first app");
+            run(&mut next, "library.rename", json!({"name": "Agency"}));
+            forget_all(&mut next);
+            drop(next);
+            if older_is_back {
+                std::fs::write(&library, &older).unwrap();
+            }
+            assert_eq!(listed(&mut app(&recovery)), if older_is_back { copy } else { vec![] }, "the older file is back: {older_is_back}");
+        }
+    }
+
+    /// Another program puts the older file of a library back, and the library is renamed here after that: its file
+    /// lacks the saved graphic, so the next launch offers the copy.
+    #[test]
+    fn a_copy_kept_for_a_library_is_offered_when_the_library_is_changed_from_an_older_file() {
+        let (recovery, libraries) = (TempDir::new("kept-older"), TempDir::new("kept-older-files"));
+        let mut s = app_with_changed_graphic(&recovery, &libraries);
+        let copy = copies(&recovery);
+        let library = library_file(&libraries);
+        let older = std::fs::read(&library).unwrap();
+        let _folder = HeldFolder::new(&libraries).unwrap();
+        run(&mut s, "document.save", json!({}));
+        run(&mut s, "file.close", json!({}));
+        std::fs::write(&library, &older).unwrap();
+        run(&mut s, "library.rename", json!({"name": "Studio"}));
+        assert!(std::fs::read(&library).unwrap() != older, "the library was written again");
+        forget_all(&mut s);
+        drop(s);
+        assert_eq!(listed(&mut app(&recovery)), copy);
+    }
+
+    /// A second save of a library graphic decides by the work that it saved itself whether a late job still writes the
+    /// kept copy.
+    #[test]
+    fn the_last_save_of_a_graphic_decides_whether_a_late_job_writes_the_kept_copy() {
+        // The steps before the first save and before the second one, and whether the job has the work saved last.
+        for (first, second, writes) in [(None, "edit.undo", false), (Some("edit.undo"), "edit.redo", true)] {
+            let (recovery, libraries) = (TempDir::new("kept-graphic-twice"), TempDir::new("kept-graphic-twice-files"));
+            let mut s = app_with_changed_graphic(&recovery, &libraries);
+            draw(&mut s);
+            let late = job(&mut s);
+            let _folder = HeldFolder::new(&libraries).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            run(&mut s, second, json!({}));
+            assert!(s.doc().unwrap().has_unsaved_work(), "{second} changes the saved graphic");
+            run(&mut s, "document.save", json!({}));
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{second}: the copy is kept");
+            assert_eq!(late.write().unwrap().get("superseded").is_none(), writes, "{second}");
+        }
+    }
+
+    /// A flushed save of another graphic writes the library's file with the graphic saved before it. The copy kept for
+    /// that one goes, and its late job writes nothing more.
+    #[test]
+    fn a_flushed_save_of_another_graphic_ends_the_wait_for_a_late_job() {
+        // No other test writes a copy meanwhile.
+        if !crate::tests::in_own_process("cmd::recovery::kept::tests::a_flushed_save_of_another_graphic_ends_the_wait_for_a_late_job") {
+            return;
+        }
+        let (recovery, libraries) = (TempDir::new("kept-other-graphic"), TempDir::new("kept-other-graphic-files"));
+        let mut s = app_with_changed_graphic(&recovery, &libraries);
+        draw(&mut s);
+        let late = job(&mut s);
+        let folder = HeldFolder::new(&libraries).unwrap();
+        run(&mut s, "document.save", json!({}));
+        folder.answer(true);
+        run(&mut s, "file.new", json!({"width": 50, "height": 50}));
+        let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+        let other = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [shape]}))["id"].clone();
+        run(&mut s, "library.editGraphic", json!({"item": other}));
+        draw(&mut s);
+        assert_eq!(copies(&recovery), [late.file.as_str()], "the copy waits for the job");
+        run(&mut s, "document.save", json!({}));
+        assert_eq!(copies(&recovery), Vec::<String>::new());
+        assert_eq!(late.write().unwrap()["superseded"], true);
     }
 
     /// A document saved into a library keeps its copy until the folder of the library has been flushed. A

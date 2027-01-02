@@ -2076,6 +2076,10 @@ impl Entries {
 /// multiplies it by 144.
 const BLUR_PLACES: u32 = 9;
 
+/// Decimals of a Transform's scales and angle and of a Free Distort's corners, which an effect multiplies
+/// the object's size by.
+const RATIO_PLACES: u32 = 9;
+
 /// A Gaussian Blur of `radius` points as the data gives it: its standard deviation (half the
 /// radius) in pixels at the raster effects resolution `ppi`, rounded to [`BLUR_PLACES`]. It is
 /// rounded down where the reader would otherwise read the longest radius it takes
@@ -2628,13 +2632,13 @@ impl Writer<'_> {
                 let (h, v, rotate) = (num(p, "scaleH")?, num(p, "scaleV")?, num(p, "rotate")?);
                 d.real("scaleH_Percent", h);
                 d.real("scaleV_Percent", v);
-                d.real("scaleH_Factor", h / 100.0);
-                d.real("scaleV_Factor", v / 100.0);
+                d.real_places("scaleH_Factor", h / 100.0, RATIO_PLACES);
+                d.real_places("scaleV_Factor", v / 100.0, RATIO_PLACES);
                 d.real("moveH_Pts", num(p, "moveH")?);
                 // Art space has y up.
                 d.real("moveV_Pts", 0.0 - num(p, "moveV")?);
                 d.real("rotate_Degrees", rotate);
-                d.real("rotate_Radians", rotate.to_radians());
+                d.real_places("rotate_Radians", rotate.to_radians(), RATIO_PLACES);
                 d.int("numCopies", num(p, "copies")? as i64);
                 d.int("pinPoint", num(p, "reference")? as i64);
                 d.bool("reflectX", flag(p, "reflectX")?);
@@ -2659,8 +2663,8 @@ impl Writer<'_> {
                 }
                 for (i, from) in [0, 1, 3, 2].into_iter().enumerate() {
                     let (x, y) = corner(from)?;
-                    d.real(&format!("dst{i}h"), x);
-                    d.real(&format!("dst{i}v"), 1.0 - y);
+                    d.real_places(&format!("dst{i}h"), x, RATIO_PLACES);
+                    d.real_places(&format!("dst{i}v"), 1.0 - y, RATIO_PLACES);
                 }
                 "Adobe Free Distort" // brand-ok: the filter's name in the files
             }

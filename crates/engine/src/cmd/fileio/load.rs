@@ -3283,7 +3283,7 @@ pub struct ReadFrom {
 impl ReadFrom {
     /// The file at `path`, whose bytes were read just now.
     fn now(path: Option<String>) -> Self {
-        let stamp = path.as_deref().and_then(source_stamp);
+        let stamp = path.as_deref().and_then(crate::SourceFile::stamp_of);
         Self { path, stamp }
     }
 }
@@ -4702,7 +4702,7 @@ pub(crate) fn source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
 
 pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let given_path = str_param(p, "path");
-    let stamp = given_path.and_then(source_stamp);
+    let stamp = given_path.and_then(crate::SourceFile::stamp_of);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
         Some(path) => {

@@ -59,33 +59,33 @@ fn a_save_leaves_a_read_only_file_as_it_is() {
     }
 }
 
-/// A read-only file is refused before anything is encoded for it. One that another program put at a name that was free
-/// when it was picked is first refused as a taken name.
+/// A read-only file is refused before anything is encoded for it, also one that another program put at a name that was
+/// free when it was picked.
 #[test]
 fn a_read_only_file_is_refused_before_the_save_is_encoded() {
     let dir = vectorcraft_testkit::TempDir::new("save-readonly-early");
-    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
-    vectorcraft_engine::cmd::fileio::expect_new(&path);
-    std::fs::write(&path, b"theirs").unwrap();
-    let original = std::fs::metadata(&path).unwrap().permissions();
-    let mut readonly = original.clone();
-    readonly.set_readonly(true);
-    std::fs::set_permissions(&path, readonly).unwrap();
-    let mut filled = 0;
-    let mut save = || {
-        write_save_file_with(&path, &mut |w| {
-            filled += 1;
+    for was_free in [false, true] {
+        let path = dir.join(format!("Poster-{was_free}.svg")).to_string_lossy().into_owned();
+        if was_free {
+            vectorcraft_engine::cmd::fileio::expect_new(&path);
+        }
+        std::fs::write(&path, b"theirs").unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let mut filled = false;
+        let refused = write_save_file_with(&path, &mut |w| {
+            filled = true;
             w.write_all(b"ours")
-        })
-    };
-    let (taken, refused) = (save(), save());
-    std::fs::set_permissions(&path, original).unwrap();
-    let taken = taken.unwrap_err();
-    assert!(matches!(taken, EngineError::Other(_)), "{taken}");
-    let refused = refused.unwrap_err();
-    assert!(matches!(refused, EngineError::ReadOnlyLocation(_)), "{refused}");
-    assert_eq!(filled, 1, "the second save encodes nothing");
-    assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        });
+        std::fs::set_permissions(&path, original).unwrap();
+        vectorcraft_engine::cmd::fileio::settle_new(&path);
+        let refused = refused.unwrap_err();
+        assert!(matches!(refused, EngineError::ReadOnlyLocation(_)), "the name was free: {was_free}: {refused}");
+        assert!(!filled, "the name was free: {was_free}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    }
 }
 
 /// A file made read-only while its save is being written is left as it is too.

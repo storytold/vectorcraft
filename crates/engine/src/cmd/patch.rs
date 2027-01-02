@@ -173,7 +173,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = ids?;
     if extending {
         // An edit, though it records no step of its own: what was undone before it is gone.
-        s.doc_mut()?.clear_redo();
+        s.doc_mut()?.clear_redo(false);
     }
     // A patch that changed nothing recorded no step: the newest is another edit's.
     let after = s.doc()?.history.step().0;
@@ -695,7 +695,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
-    let mut wrap_warnings = vec![];
+    let mut warnings = vec![];
     let mut settle = |doc: &mut Arc<Document>, before: &Document, before_sel: &Selection| -> Result<Selection> {
         let mut selection = before_sel.clone();
         let edit = Edit {
@@ -709,7 +709,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         };
         let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
         inline = settled.inline;
-        wrap_warnings.extend(settled.wrap_warnings);
+        warnings.extend(settled.warnings);
         Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
@@ -761,9 +761,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // An edit: what was undone before it would bring back a document without it. Canceling an open
     // undo group brings that back only with the group's own step, before which there was no patch.
     if st.undo_group.as_ref().is_some_and(|group| group.has_undo_step(&st.history)) {
-        st.clear_redo();
+        st.clear_redo(false);
     } else {
-        st.history.clear_redo(None);
+        st.history.clear_redo(false, None);
         // The layer target that only those steps could bring back for Reselect goes with them.
         if let Some(last) = &mut st.last_selection_cmd {
             last.undone_target = None;
@@ -772,7 +772,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     st.inline_resolved = inline;
     st.revision += 1;
     st.note_edit_after_entry(&began);
-    wrap_warnings.into_iter().for_each(|warning| s.note_settled_warning(warning));
+    warnings.into_iter().for_each(|warning| s.note_settled_warning(warning));
     s.clear_deferred_overlay_cache();
     let open = s.active().and_then(|st| st.interaction.as_ref());
     let numbers = open.map_or(DragNumbers::Hold, |it| drag_numbers(&*s.tool, s.tool_drag, it, &began, &dragged, &it.doc, true));

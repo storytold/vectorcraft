@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask or other look of its own come in as one group with it; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings: [text] (what reading the SVG left out or changed)}; the objects of a layer that clips or has an opacity, blend mode, fill, stroke, effect, mask, link or other look of its own come in as one group with it; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -147,7 +147,7 @@ pub(super) fn layer_looks(layer: &Node) -> bool {
 }
 
 /// Whether `layer`, hidden or not, has a look of its own: clipping, transparent, masked, or with
-/// fills, strokes or effects.
+/// fills, strokes or effects. A link of its own counts too.
 pub(super) fn layer_has_look(layer: &Node) -> bool {
     let plain = Node::new(layer.id, NodeKind::Group { children: vec![], clip: false });
     matches!(layer.kind, NodeKind::Layer { clip: true, .. })
@@ -159,6 +159,7 @@ pub(super) fn layer_has_look(layer: &Node) -> bool {
         || !layer.appearance.items.is_empty()
         || !layer.appearance.effects.is_empty()
         || layer.extras().mask.is_some()
+        || layer.url().is_some()
 }
 
 /// `layer` as an unlocked group of its art, its sublayers as groups too, without ruler guides.

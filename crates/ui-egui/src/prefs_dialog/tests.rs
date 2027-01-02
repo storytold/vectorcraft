@@ -3971,14 +3971,49 @@ fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
     assert!(!row(false));
 }
 
+/// A saved preference `key` that can't be read, with the names of its `entries` that were left out.
+fn unread(key: &str, entries: &[&str]) -> vectorcraft_engine::UnreadPreference {
+    vectorcraft_engine::UnreadPreference { key: key.into(), entries: entries.iter().map(|e| (*e).to_string()).collect() }
+}
+
+/// The warning about a saved preference that can't be read shows whole in another language, with the preference's label
+/// in that language, whatever it says about the default.
+#[test]
+fn the_warnings_of_unread_preferences_translate() {
+    let ru = crate::i18n::tests::lang("ru");
+    for (preference, english, russian) in [
+        (
+            unread("lockGuidesByDefault", &[]),
+            "The saved value of Lock Guides by Default could not be read, so its default is used",
+            "Не удалось прочитать сохранённое значение параметра «Блокировать направляющие по умолчанию», поэтому используется значение по умолчанию",
+        ),
+        (
+            unread("pluginsFolderConfined", &[]),
+            "The saved value of Additional Plug-ins Folder could not be read, so the folder is not read until it is cleared and set again",
+            "Не удалось прочитать сохранённое значение параметра «Папка дополнительных модулей», поэтому папка не читается, пока параметр не будет очищен и задан снова",
+        ),
+        (
+            unread("defaultsVersion", &[]),
+            "The saved value of defaultsVersion could not be read",
+            "Не удалось прочитать сохранённое значение параметра «defaultsVersion»",
+        ),
+        (
+            // The name the user gave the entry is also that of a reason a plot warning has.
+            unread("lockGuidesByDefault", &["art off the artboard"]),
+            "Some saved entries of Lock Guides by Default could not be read, so they are left out or have their defaults: art off the artboard",
+            "Некоторые сохранённые записи параметра «Блокировать направляющие по умолчанию» не удалось прочитать, поэтому они пропущены или имеют значения по умолчанию: art off the artboard",
+        ),
+    ] {
+        let warning = runtime::unread_preference_warning(&preference);
+        assert_eq!(warning, english);
+        assert_eq!(crate::i18n::message(ru, &warning), russian);
+    }
+}
+
 /// The log has the keys of the saved preferences that can't be read and how many entries each left out, without the
 /// names the user gave them.
 #[test]
 fn the_log_of_unread_preferences_has_no_names_of_entries() {
-    let unread = |key: &str, entries: &[&str]| vectorcraft_engine::UnreadPreference {
-        key: key.into(),
-        entries: entries.iter().map(|e| (*e).to_string()).collect(),
-    };
     let log = runtime::unread_preferences_log(&[unread("printPresets", &["Client", "Proof"]), unread("lockGuidesByDefault", &[])]);
     assert_eq!(log, "printPresets (2 left out), lockGuidesByDefault");
 }

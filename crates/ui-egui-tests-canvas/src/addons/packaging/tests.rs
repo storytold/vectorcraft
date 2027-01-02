@@ -100,6 +100,36 @@ fn an_unfinished_fold_angle_does_not_reach_another_crease() {
     assert_eq!(set, Some(30.0), "the second crease takes 30, not 20+30");
 }
 
+/// Fold Angle is blank while the selected creases differ in it. Clearing the field after a typed angle gives each crease its
+/// own angle back, and a field left blank records no undo step.
+#[test]
+fn a_cleared_fold_angle_gives_each_crease_its_own_back() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _, _) = app();
+    let creases = ["M20 100 L120 100", "M20 150 L120 150"].map(|d| app.run("path.create", json!({ "d": d })).unwrap()["id"].as_u64().unwrap());
+    app.run("addon.packaging.setRole", json!({"role": "crease", "ids": creases})).unwrap();
+    app.run(SET_FOLD_ANGLE, json!({"angle": 30, "ids": [creases[0]]})).unwrap();
+    app.run("select.set", json!({"ids": creases})).unwrap();
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        (st.doc.clone(), st.history.undo.len())
+    };
+    let angle = |panel: &Panel| vectorcraft_engine::cmd::selection_fold_angles(&panel.app().session).angle;
+    let mut panel = Panel::new(app, show);
+    let before = state(&panel);
+    assert_eq!(angle(&panel), None);
+    panel.click_role("Fold Angle", Role::SPIN_BUTTON);
+    panel.type_text("20");
+    assert_eq!(angle(&panel), Some(20.0));
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    assert!(state(&panel).0 == before.0, "cleared");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert!(state(&panel) == before, "left blank");
+}
+
 #[test]
 fn a_fold_angle_field_shows_every_place_the_angle_has() {
     use super::angle_places;

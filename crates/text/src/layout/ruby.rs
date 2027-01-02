@@ -17,7 +17,8 @@ pub(super) fn work_limit_for_base_glyphs(glyphs: usize) -> usize {
 }
 
 /// Ruby (furigana): lays each reading out over its base text in line space, grows the line's
-/// ascent/descent so the ruby fits, and moves the lines after it on in the block direction.
+/// ascent/descent so the ruby fits, and moves the lines after it in the same row or column on in the
+/// block direction.
 ///
 /// Positions are measured from the line's baseline. Vertical type uses the same geometry — ruby
 /// "above" the baseline is right of the column once the lines are turned — with each reading
@@ -475,10 +476,17 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
     // A line's ruby grows above it: the line moves on in the block direction by its own growth,
     // so the line before it keeps its room (for area type the first line moves too, keeping the
     // ruby inside the frame; point type's first baseline is its anchor and stays).
+    // Each row or column cell starts at its own top, so only the lines of the same cell move on.
     let area = matches!(t.kind, TextKind::Area { .. });
     let mut shift = vec![0.0_f64; line_count];
     let mut cumulative = 0.0;
+    let mut cell = None;
     for (index, amount) in growth.iter().copied().enumerate() {
+        let region = cx.out.lines.get(index).map(|line| line.region);
+        if region != cell {
+            cumulative = 0.0;
+        }
+        cell = region;
         if area || index > 0 {
             cumulative += amount;
             shift[index] = cumulative;
@@ -555,6 +563,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         warichu: None,
         warichu_line: 0.0,
         off_path: false,
+        path_at: None,
     }
 }
 

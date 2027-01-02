@@ -9,7 +9,7 @@ use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageObject, Knockout, LayerColor, Node, NodeKind, RepeatSpec, Symbol};
-use vectorcraft_svg::{ExportOptions, Output, export, export_full, import, import_with_report};
+use vectorcraft_svg::{ExportOptions, ObjectIds, Output, export, export_full, import, import_with_report};
 
 const OUTER: &str = "https://example.com/outer";
 const INNER: &str = "https://example.com/inner";
@@ -64,6 +64,74 @@ fn resvg_render(svg: &str) -> Vec<u8> {
     let mut pm = resvg::tiny_skia::Pixmap::new(100, 40).unwrap();
     resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
     pm.data().to_vec()
+}
+
+/// The layers (`L`), groups (`G`) and other objects (`o`) of `d`, each with the end of its URL.
+fn outline(d: &Document) -> String {
+    fn of(n: &Node) -> String {
+        let link = n.url().and_then(|url| url.rsplit('/').next()).map(|end| format!("({end})")).unwrap_or_default();
+        let Some(children) = n.children() else { return format!("o{link}") };
+        let inside: Vec<String> = children.iter().map(|c| of(c)).collect();
+        format!("{}{link}[{}]", if n.is_layer() { "L" } else { "G" }, inside.join(" "))
+    }
+    d.layers.iter().map(|l| of(l)).collect::<Vec<_>>().join(" ")
+}
+
+/// A linked layer comes back as a layer with its link, with an id and without one: alone, among other
+/// layers, as a sublayer, with an effect, and beside an empty layer with an effect.
+#[test]
+fn linked_layers_come_back_as_layers_with_their_links() {
+    let shadow = || Effect { id: "stylize.dropShadow".into(), params: json!({"x": 2, "y": 0, "blur": 2, "mode": "normal"}), visible: true };
+    let linked_layer = |d: &mut Document, name: &str, x: f64| {
+        let mut layer = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        link(&mut layer, OUTER);
+        layer.children_mut().unwrap().extend([square(d, x, ""), square(d, x + 20.0, "")]);
+        layer
+    };
+    let mut alone = Document::new(100.0, 40.0);
+    alone.layers = vec![Arc::new(linked_layer(&mut alone, "Alone", 5.0))];
+
+    let mut several = Document::new(100.0, 40.0);
+    let mut sublayer = Node::layer(several.alloc_id(), "Sublayer", LayerColor::Preset(0));
+    link(&mut sublayer, INNER);
+    sublayer.children_mut().unwrap().push(square(&mut several, 5.0, ""));
+    let below = square(&mut several, 1.0, "");
+    add(&mut several, Arc::unwrap_or_clone(below));
+    add(&mut several, sublayer);
+    let plain = linked_layer(&mut several, "Plain", 25.0);
+    let mut with_effect = linked_layer(&mut several, "With effect", 45.0);
+    with_effect.appearance.effects.push(shadow());
+    let mut empty = Node::layer(several.alloc_id(), "Empty", LayerColor::Preset(0));
+    empty.appearance.effects.push(shadow());
+    several.layers.extend([plain, with_effect, empty].map(Arc::new));
+
+    for (d, want, effects) in [(alone, "L(outer)[o o]", vec![0]), (several, "L[o L(inner)[o]] L(outer)[o o] L(outer)[o o] L[]", vec![0, 0, 1, 1])] {
+        assert_eq!(outline(&d), want);
+        for object_ids in [ObjectIds::LayerNames, ObjectIds::Minimal] {
+            let svg = export(&d, &ExportOptions { object_ids, ..Default::default() });
+            let back = import(&svg).unwrap();
+            assert_eq!(outline(&back), want, "{object_ids:?}: {svg}");
+            assert_eq!(back.layers.iter().map(|l| l.appearance.effects.len()).collect::<Vec<_>>(), effects, "{object_ids:?}: {svg}");
+            if object_ids == ObjectIds::LayerNames {
+                let names = |d: &Document| d.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+                assert_eq!(names(&back), names(&d), "{svg}");
+            }
+        }
+    }
+}
+
+/// An `<a>` around a group without the layer mark is a linked group in one layer with the other art, and so
+/// is an `<a>` with an id. Text beside a linked layer stays outside of the link, with that layer as a sublayer.
+#[test]
+fn a_link_adds_no_layer_and_takes_no_text_beside_it() {
+    for (art, want) in [
+        (r#"<g id="A"><rect width="9" height="9"/></g><a xlink:href="u/b"><g id="B"><rect width="9" height="9"/></g></a>"#, "L[G[o] G(b)[o]]"),
+        (r#"<a id="A" xlink:href="u/a"><rect width="9" height="9"/><rect x="20" width="9" height="9"/></a>"#, "L[G(a)[o o]]"),
+        (r#"<a xlink:href="u/a"><g id="A" data-vc-layer="layer"><rect width="9" height="9"/></g></a><text y="20">T</text>"#, "L[L(a)[o] o]"),
+    ] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="99" height="99">{art}</svg>"#);
+        assert_eq!(outline(&import(&svg).unwrap()), want, "{art}");
+    }
 }
 
 /// In a linked group or layer, a member's own link wins and the other members have the outer one, at
