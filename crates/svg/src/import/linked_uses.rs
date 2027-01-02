@@ -208,12 +208,15 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, att
         if kept != failed.as_slice()
             && let Some(imported) = copied(kept).filter(is_within).and_then(|(before, joined)| attempt(before, &joined))
         {
-            fitting = Some(imported);
+            fitting = Some((imported, chunks::counted()));
             return true;
         }
         false
     });
-    fitting
+    let (imported, its_files) = fitting?;
+    // The subsets that failed after it have counted other files.
+    its_files.restore();
+    Some(imported)
 }
 
 /// `svg` with the art its `<use>`s link to in other files copied into it.
@@ -824,6 +827,8 @@ struct Art<'o> {
     files: Vec<File>,
     /// The number of each file asked for, by path and by [`identity`], both scoped to its link folder.
     known: HashMap<(Arc<str>, Option<PathBuf>), Option<usize>>,
+    /// The [`identity`] of each file that something is shown of, whatever the path to it.
+    shown: HashSet<Arc<str>>,
     /// What each copied `<use>` that links to another file or the imported SVG shows.
     uses: HashMap<Place, Place>,
     /// The copied `<use>`s that link back to art around them.
@@ -851,6 +856,7 @@ impl<'o> Art<'o> {
             prefix: format!("{MADE_UP_ID}file-{:x}-", fnv1a(text.as_bytes())),
             files: vec![],
             known: HashMap::new(),
+            shown: HashSet::new(),
             uses: HashMap::new(),
             circular: HashSet::new(),
             spent: Cost::default(),
@@ -982,8 +988,13 @@ impl<'o> Art<'o> {
         let file = self.files.get_mut(at)?;
         let element = file.usable(id);
         if let Some(length) = file.length.as_ref().filter(|_| !file.is_shown) {
-            // A file that nothing is shown of adds nothing to the limits.
-            if element.is_some() { length.count() } else { length.take_back() }
+            // A file that nothing is shown of, by any path to it, adds nothing to the limits.
+            if element.is_some() {
+                self.shown.insert(length.id().clone());
+                length.count();
+            } else if !self.shown.contains(length.id()) {
+                length.take_back();
+            }
         }
         file.is_shown |= element.is_some();
         element.map(|element| (at, element))
@@ -1784,6 +1795,60 @@ mod tests {
             let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(svg.len() as u64, u64::MAX, || chunks::reading("<svg/>", find)));
             assert_eq!(found, [(false, 1), (false, 1), (true, 2), (false, 2)]);
         }
+    }
+
+    /// A link to nothing in a file leaves the chunks of it that art shown by another path to it adds.
+    #[test]
+    #[cfg(unix)]
+    fn a_file_shown_by_one_path_keeps_its_chunks_after_a_link_to_nothing_by_another() {
+        use vectorcraft_doc::source::with_free;
+
+        let dir = vectorcraft_testkit::TempDir::new("svg-two-paths-to-a-file");
+        let svg = format!(r#"<svg xmlns="{SVG_NS}"><rect id="art" width="1" height="1"/></svg>"#);
+        std::fs::write(dir.join("a.svg"), &svg).unwrap();
+        std::fs::create_dir(dir.join("other")).unwrap();
+        // In another folder, so that it is a file of its own, whose relative links start there.
+        std::os::unix::fs::symlink(dir.join("a.svg"), dir.join("other/b.svg")).unwrap();
+        let read = |path: &str| Some((svg.clone().into_bytes(), LinkInfo::new(path)));
+        let opts = ImportOptions { folder: dir.to_str(), file: None, read: Some(&read) };
+        let find = || {
+            let mut art = Art::new("", &opts);
+            let links = ["a.svg#gone", "other/b.svg#art", "a.svg#gone", "other/b.svg#gone"];
+            let found = links.map(|link| (art.find(link, None).is_some(), chunks::most(1)));
+            assert_eq!(art.files.len(), 2);
+            found
+        };
+        let found = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(svg.len() as u64, u64::MAX, || chunks::reading("<svg/>", find)));
+        assert_eq!(found, [(false, 1), (true, 2), (false, 2), (false, 2)]);
+    }
+
+    /// The files counted after a search are those of the art it found, and not those of what it tried last.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn a_search_leaves_the_chunks_of_the_art_it_found() {
+        use vectorcraft_doc::source::with_free;
+
+        let icon = format!(r#"<svg xmlns="{SVG_NS}"><circle id="a" r="3"/></svg>"#);
+        let large = format!(r#"<svg xmlns="{SVG_NS}"><g id="a">{}</g></svg>"#, "<rect/>".repeat(200));
+        let read = |path: &str| {
+            let text = if path.ends_with("icon.svg") { &icon } else { &large };
+            Some((text.clone().into_bytes(), LinkInfo::new(path)))
+        };
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let uses = ["icon", "one", "two"].map(|name| format!(r##"<use href="{name}.svg#a"/>"##)).concat();
+        let main = format!(r#"<svg xmlns="{SVG_NS}">{uses}</svg>"#);
+        let tried = std::cell::RefCell::new(vec![]);
+        let attempt = |_: Before, joined: &str| {
+            let has = ["<rect", "<circle"].map(|name| joined.contains(name));
+            tried.borrow_mut().push(has);
+            (!has[0]).then_some(has)
+        };
+        // Below the object limit of an import, each subset is imported to check it.
+        let search = || chunks::reading(&main, || (imported(&main, &opts, 5, attempt), chunks::most(1)));
+        let (found, most) = with_free(Some(u64::MAX), None, || chunks::with_chunks_of(100, u64::MAX, search));
+        assert_eq!(found, Some([false, true]));
+        assert_eq!(tried.into_inner().last(), Some(&[true, true]), "the last subset tried does not import");
+        assert_eq!(most, (main.len() + icon.len()).div_ceil(100) as u64);
     }
 
     #[test]

@@ -240,8 +240,8 @@ fn a_linked_file_gone_before_the_second_run_stays_in_the_result() {
     }
 }
 
-/// The first result stands when linked art that it shows doesn't fit in the second, or an image nests too deep in it,
-/// as the file is another by then.
+/// The first result stands when linked art that it shows doesn't fit in the second, or an image nests too deep in it or
+/// isn't well-formed, as the file is another by then.
 #[test]
 fn linked_art_that_does_not_fit_the_second_time_stays_in_the_result() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -249,7 +249,8 @@ fn linked_art_that_does_not_fit_the_second_time_stays_in_the_result() {
     let rect = r#"<rect width="1" height="1"/>"#;
     let art = |body: &str| svg(&format!(r#"<g id="art">{body}</g>"#));
     let deep = format!("{}{rect}{}", "<g>".repeat(MAX_ELEMENT_DEPTH), "</g>".repeat(MAX_ELEMENT_DEPTH));
-    for (second, by_then) in [(r##"<use href="b.svg#art"/>"##, rect.repeat(500)), (r#"<image href="b.svg" width="1" height="1"/>"#, deep)] {
+    let image = r#"<image href="b.svg" width="1" height="1"/>"#;
+    for (second, by_then) in [(r##"<use href="b.svg#art"/>"##, rect.repeat(500)), (image, deep), (image, "<rect".to_string())] {
         let main = svg(&format!(r##"<use href="a.svg#art"/>{second}"##));
         let reads = AtomicUsize::new(0);
         let read = |path: &str| {
@@ -268,6 +269,37 @@ fn linked_art_that_does_not_fit_the_second_time_stays_in_the_result() {
         assert_eq!((shapes, warnings), (2, vec![]), "{second}");
         assert_eq!(reads.into_inner(), 4, "{second}");
     }
+}
+
+/// The first result stands when the second has lost an image to the limit on nested SVG images, which the file before
+/// it reaches by then. The images in that file don't stand for the one that is lost.
+#[test]
+fn an_image_past_the_nested_image_limit_the_second_time_stays_in_the_result() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rect = r#"<rect width="1" height="1"/>"#;
+    let nested = format!(r#"<image href="data:image/svg+xml;base64,{}" width="1" height="1"/>"#, crate::base64_encode(svg(rect).as_bytes()));
+    // Each group shows the one before it twice: 1,024 images, more than the three chunks here allow. The files count by
+    // their lengths in the first run.
+    let groups: String = (1..=10).map(|i| format!(r##"<g id="g{i}"><use href="#g{0}"/><use href="#g{0}"/></g>"##, i - 1)).collect();
+    let many = format!(r##"<defs><g id="g0">{nested}</g>{groups}</defs><use href="#g10"/>"##);
+    let main = svg(r#"<image href="a.svg" width="1" height="1"/><image href="b.svg" width="1" height="1"/>"#);
+    let reads = AtomicUsize::new(0);
+    let read = |path: &str| {
+        let count = reads.fetch_add(1, Ordering::Relaxed);
+        if count == 0 {
+            crate::chunks::note_short(1, 1);
+        }
+        let is_changed = count >= 2 && path.ends_with("a.svg");
+        Some((svg(if is_changed { &many } else { rect }).into_bytes(), vectorcraft_doc::LinkInfo::new(path)))
+    };
+    let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+    let import = || crate::import::import(&main, &opts, MAX_NODES);
+    let (doc, warnings) = with_free(Some(u64::MAX), None, || with_chunks_of(main.len() as u64, u64::MAX, import)).unwrap();
+    let mut shapes = 0;
+    doc.walk(|n| shapes += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!((shapes, warnings), (2, vec![]));
+    assert_eq!(reads.into_inner(), 4);
 }
 
 /// Hidden art left out as the values it inherits are past one chunk's limit comes in once a linked file makes room.
