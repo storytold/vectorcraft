@@ -514,7 +514,12 @@ impl Session {
             // Objects given as `ids` (or `id`) stand in for the selection: the command is enabled
             // as it is with them selected (#1575). Insert then leaves the Type tool's caret alone.
             Some(objects) => {
-                let enabled: cmd::Enabled = if id == "type.insert" { cmd::typemenu::has_selected_text } else { spec.enabled };
+                let enabled: cmd::Enabled = match id {
+                    "type.insert" => cmd::typemenu::has_selected_text,
+                    // These commands walk named objects without replacing a guide with its compound.
+                    "addon.pathtools.expandDashes" | "object.path.smooth" => cmd::has_selected_path_itself,
+                    _ => spec.enabled,
+                };
                 self.enabled_with_selection(enabled, Selection { objects, ..Selection::default() })
             }
             None => (spec.enabled)(self),

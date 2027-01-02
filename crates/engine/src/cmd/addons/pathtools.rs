@@ -41,8 +41,8 @@ use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, 
 use super::super::draw2::{pieces_in_place, replace_with_pieces, usize_opt};
 use super::super::pathops::{Beside, as_one_key};
 use super::super::{
-    CommandSpec, bad, checked_id, checked_ids_or_selection, cmd, finite_numbers, has_doc, has_selected_path, has_selection, number_or, switch_or,
-    text_param,
+    CommandSpec, bad, checked_id, checked_ids_or_selection, cmd, finite_numbers, has_anchors, has_doc, has_selected_path, has_selection, number_or,
+    switch_or, text_param,
 };
 use crate::{EngineError, Result, Session};
 
@@ -134,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{} remove the direct-selected anchors, refitting the handles beside each so the outline keeps its shape as best it can, as one undo step; open ends stay → {removed}",
-            has_selected_path,
+            has_anchors_to_remove,
             remove_keep_shape
         ),
         cmd!(
@@ -610,11 +610,18 @@ fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "anchors": n }))
 }
 
+const PICK_ANCHORS_TO_REMOVE: &str = "direct-select the anchor points to remove";
+
+fn has_anchors_to_remove(s: &Session) -> std::result::Result<(), String> {
+    has_anchors(s)?;
+    if picked_anchors(s, false).map_err(|err| err.to_string())?.is_empty() { Err(PICK_ANCHORS_TO_REMOVE.into()) } else { Ok(()) }
+}
+
 fn remove_keep_shape(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.removeKeepShape";
     let picked = picked_anchors(s, false)?;
     if picked.is_empty() {
-        return Err(bad(C, "direct-select the anchor points to remove"));
+        return Err(bad(C, PICK_ANCHORS_TO_REMOVE));
     }
     let d = &s.doc()?.doc;
     check_size(picked.iter().filter_map(|(id, _)| d.node(*id)?.path_data()), C)?;

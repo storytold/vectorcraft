@@ -34598,11 +34598,15 @@ toolbars, after the Knife, and `ui.tool.list` lists it there. A toolbar edited b
 until Reset Toolbar. None has a shortcut; one can be set in Edit › Keyboard Shortcuts › Tools. Each edit is one undo
 step, and an edit that changes nothing makes no step.
 
-`addon.pathtools.setAnchor`, `smooth`, `corner`, `equalize`, `removeKeepShape`, `addPoints`, `close`, `divideDashes`,
+`addon.pathtools.setAnchor`, `smooth`, `corner`, `equalize`, `addPoints`, `close`, `divideDashes`,
 `expandDashes`, `shape.convert`, `shape.reverseSlice` and `shape.duplicateReverseSlice` are off with the reason "select a
 path" while no path is selected, alone or inside a selected group; guides do not count. `tangentCircle`, `commonTangents`
-and `centerline` are off in the same way, and a guide counts for them. For a command that takes `ids`, the objects given
-count instead of the selection.
+and `centerline` are off in the same way, and a guide counts for them. A selected guide or clipping path that is part of a
+compound path stands for the whole compound path in commands that edit it as one object, including `path.mirrorCut`,
+`path.lineCut`, `path.rectCut` and `view.guides.make`. The parametric shape commands leave a selected guide member
+disabled. `addon.pathtools.removeKeepShape` requires direct-selected anchors on an editable non-guide path. For a command
+that takes `ids`, the objects given count instead of the selection. For `addon.pathtools.expandDashes` and
+`object.path.smooth`, an ID naming a guide member targets the guide itself.
 
 Tools:
 

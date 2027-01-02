@@ -18,8 +18,9 @@ use super::object::{PlacedAnchors, placed_anchors};
 use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
 use super::pathops::Beside;
 use super::{
-    CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
-    has_selected_path_or_guide, has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
+    CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc,
+    has_selected_path_itself, has_selected_path_or_guide, has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or,
+    targets,
 };
 use crate::EngineError;
 use crate::history::TransformAgain;
@@ -108,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             None,
             "{ids?|id?, subpath?: usize (reverse only this subpath of each path, 0 included; default: every subpath), reversed?: bool (true: every subpath runs counter-clockwise on screen, false: clockwise, the Attributes panel's Reverse Path Direction On / Off; omitted: flip each path; with subpath, the direction is not read: that subpath is flipped)} the paths in ids or the selection (groups and compound paths: the paths inside), as one undo step; when every subpath of a path or compound path turns alike, its strokes' width profiles (sides swapped) and pen pressure, tilt, bearing and rotation turn with it, so they draw as before → {changed: paths}",
-            has_selected_path,
+            has_selected_path_itself,
             reverse
         ),
         cmd!(
@@ -117,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             Some("Cmd+J"),
             "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the path that is kept), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected; when one of the others is the clipping path of a group or layer, or is in it, that one is kept instead; paths of different clipping paths, neither inside the other, are an error), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
-            has_selected_path,
+            has_selected_path_itself,
             join
         ),
         cmd!(
@@ -126,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             Some("Cmd+Alt+J"),
             "{axis?: \"horizontal\" (level: only y changes)|\"vertical\" (only x changes)|\"both\" (default)} move the direct-selected anchors, or every anchor of the selected paths, to their average place, their handles with them, as one undo step; anchors of a blend key that the blend turns along its spine are averaged and moved where the canvas shows them, and the key keeps its turn and its other points; anchors that are there already change nothing and record no undo step",
-            has_selected_path,
+            has_selected_path_itself,
             average
         ),
         cmd!(
@@ -135,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
             "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection, whose closed paths are skipped; a compound path ID expands to its open member paths; a path without an open subpath, or one listed twice, also as a member of a listed compound path, is an error)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open subpaths of the paths in ids or the selection (or both ends of a single one of three or more anchors, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them; path.join says which path is kept → the joined path stays selected",
-            has_selected_path,
+            has_selected_path_itself,
             average_join
         ),
         cmd!(
@@ -2293,7 +2294,7 @@ fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
 
 /// Whether the selection can use Join from a menu. Explicit command arguments have their own validation.
 pub fn can_join_selection(s: &Session) -> std::result::Result<(), String> {
-    has_selected_path(s)?;
+    has_selected_path_itself(s)?;
     let st = s.active().ok_or("no document open")?;
     let can_merge = st.selection.anchors.iter().any(|(id, picked)| {
         let Some(path) = st.doc.node(*id).and_then(Node::path_data) else { return false };

@@ -45,15 +45,14 @@ const PATH_COMMANDS: &[&str] = &[
     "addon.pathtools.smooth",
     "addon.pathtools.corner",
     "addon.pathtools.equalize",
-    "addon.pathtools.removeKeepShape",
     "addon.pathtools.addPoints",
     "addon.pathtools.close",
     "addon.pathtools.divideDashes",
     "addon.pathtools.expandDashes",
-    "addon.pathtools.shape.convert",
-    "addon.pathtools.shape.reverseSlice",
-    "addon.pathtools.shape.duplicateReverseSlice",
 ];
+
+const PARAMETRIC_SHAPE_COMMANDS: &[&str] =
+    &["addon.pathtools.shape.convert", "addon.pathtools.shape.reverseSlice", "addon.pathtools.shape.duplicateReverseSlice"];
 
 /// Commands that work on paths and are also on for a guide path.
 const PATH_OR_GUIDE_COMMANDS: &[&str] = &[
@@ -87,7 +86,7 @@ fn path_commands_are_off_until_the_selection_holds_a_path() {
     let image = placed_image(&mut s);
     let text = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
     let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    let all = [PATH_COMMANDS, PATH_OR_GUIDE_COMMANDS].concat();
+    let all = [PATH_COMMANDS, PARAMETRIC_SHAPE_COMMANDS, PATH_OR_GUIDE_COMMANDS].concat();
     let rows: [(&str, &[u64], Option<&str>); _] = [
         ("nothing", &[], Some("nothing selected")),
         ("an image", &[image], Some("select a path")),
@@ -117,7 +116,7 @@ fn a_guide_path_counts_only_for_the_commands_that_take_guides() {
     let guide = s.execute("path.create", &json!({"d": "M10 10 L50 10 L50 30 L10 30 Z"})).unwrap()["id"].as_u64().unwrap();
     assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 1);
     select(&mut s, &[guide]);
-    for id in PATH_COMMANDS {
+    for id in PATH_COMMANDS.iter().chain(PARAMETRIC_SHAPE_COMMANDS) {
         assert_eq!(why_off(&s, id).as_deref(), Some("select a path"), "{id}");
     }
     for id in PATH_OR_GUIDE_COMMANDS {
@@ -158,6 +157,75 @@ fn a_compound_path_of_guides_can_be_cut_and_take_a_fold_line_role() {
     }
     let role = |ids: u64| json!({"role": "cut", "ids": [ids]});
     assert_eq!(s.execute("addon.packaging.setRole", &role(members[0])).unwrap()["ids"], json!([compound]), "a member stands for its compound path");
+}
+
+/// A compound containing one guide and one ordinary rectangular path, with just the guide selected.
+fn mixed_compound() -> (Session, u64, u64) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let [guide, path] = ["M10 10 L90 10 L90 90 L10 90 Z", "M30 30 L60 30 L60 60 L30 60 Z"]
+        .map(|d| s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[guide, path]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 2);
+    s.execute("view.guides.release", &json!({"ids": [path]})).unwrap();
+    select(&mut s, &[guide]);
+    (s, guide, path)
+}
+
+/// A selected guide stands for its compound for commands that act on the whole compound.
+#[test]
+fn a_guide_in_a_compound_path_with_a_path_counts_as_the_compound_path() {
+    let (mut s, guide, _) = mixed_compound();
+    for id in PATH_COMMANDS.iter().chain(&PATH_ITEMS[4..]) {
+        assert_eq!(why_off(&s, id), None, "{id}");
+    }
+    for id in &PATH_ITEMS[..4] {
+        assert_eq!(why_off(&s, id).as_deref(), Some("select a path"), "{id}");
+    }
+    assert_eq!(s.execute("addon.pathtools.addPoints", &json!({"count": 1})).unwrap()["added"], 4, "the path's segments");
+    select(&mut s, &[guide]);
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 1);
+}
+
+#[test]
+fn parametric_shape_commands_are_disabled_for_a_selected_guide_member() {
+    let (mut s, guide, _) = mixed_compound();
+    for &id in PARAMETRIC_SHAPE_COMMANDS {
+        assert_eq!(why_off(&s, id).as_deref(), Some("select a path"), "{id}");
+        let result = s.execute(id, &json!({"ids": [guide]}));
+        assert!(matches!(&result, Err(EngineError::Disabled(cmd, why)) if cmd == id && why == "select a path"), "{id}: {result:?}");
+    }
+}
+
+#[test]
+fn a_named_guide_member_does_not_enable_expand_dashes_or_smooth() {
+    let (mut s, guide, _) = mixed_compound();
+    let compound = s.doc().unwrap().doc.parent_of(NodeId(guide)).unwrap().0;
+    select(&mut s, &[compound]);
+    s.execute("stroke.set", &json!({"weight": 2, "dash": [10, 5]})).unwrap();
+    select(&mut s, &[guide]);
+    for id in ["addon.pathtools.expandDashes", "object.path.smooth"] {
+        assert_eq!(why_off(&s, id), None, "{id} uses the compound for the default selection");
+        let result = s.execute(id, &json!({"ids": [guide]}));
+        assert!(matches!(&result, Err(EngineError::Disabled(cmd, why)) if cmd == id && why == "select a path"), "{id}: {result:?}");
+    }
+    let expanded = s.execute("addon.pathtools.expandDashes", &json!({})).unwrap();
+    assert!(expanded["dashes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn remove_points_requires_picked_anchors_on_an_ordinary_path() {
+    const REMOVE: &str = "addon.pathtools.removeKeepShape";
+    let (mut s, guide, path) = mixed_compound();
+    s.execute("select.anchors", &json!({"id": guide, "anchors": [[0, 1]]})).unwrap();
+    assert!(s.doc().unwrap().selection.anchors.contains_key(&NodeId(guide)));
+    assert_eq!(why_off(&s, REMOVE).as_deref(), Some("direct-select the anchor points to remove"));
+    select(&mut s, &[path]);
+    assert!(why_off(&s, REMOVE).is_some(), "whole paths have no picked anchors");
+    s.execute("select.anchors", &json!({"id": path, "anchors": [[0, 1]]})).unwrap();
+    assert_eq!(why_off(&s, REMOVE), None);
+    assert_eq!(s.execute(REMOVE, &json!({})).unwrap()["removed"], 1);
 }
 
 #[test]

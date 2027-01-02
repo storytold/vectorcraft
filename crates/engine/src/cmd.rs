@@ -336,13 +336,19 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
 /// A path is selected, or inside a selected group or compound path: Object › Path's items that
 /// work on paths (not on text, images or other objects alone).
 pub fn has_selected_path(s: &Session) -> std::result::Result<(), String> {
+    has_selected_path_where(s, holds_path)
+}
+/// [`has_selected_path`] for commands that take a selected or explicitly named compound path
+/// member on its own.
+pub fn has_selected_path_itself(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    // Stops at the first path: menus ask this every frame, and a selected group can hold many.
-    fn holds_path(n: &vectorcraft_doc::Node) -> bool {
-        matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_path(c)))
-    }
     if st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(holds_path) { Ok(()) } else { Err("select a path".into()) }
+}
+/// `n` is a path that is no guide, or holds one. It stops at the first path: menus ask this every
+/// frame, and a selected group can hold many.
+fn holds_path(n: &vectorcraft_doc::Node) -> bool {
+    matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_path(c)))
 }
 /// Objects or ruler guides are selected, or the Artboard tool is chosen (what Copy and Cut take).
 pub fn has_selection_guides_or_artboard_tool(s: &Session) -> std::result::Result<(), String> {
@@ -361,12 +367,27 @@ pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
 }
-/// `holds` is true for a selected object; else the reason is "select a path".
-pub(crate) fn has_selected_path_where(s: &Session, holds: fn(&vectorcraft_doc::Node) -> bool) -> std::result::Result<(), String> {
+/// `holds` is true for a selected object, or for the compound path that it is a member of: the commands
+/// with these checks change a compound path as one object. Else the reason is "select a path".
+pub(crate) fn has_selected_path_where(s: &Session, holds: fn(&Node) -> bool) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    if st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(holds) { Ok(()) } else { Err("select a path".into()) }
+    let mut checked_compounds = std::collections::HashSet::new();
+    let counts = |id: &NodeId| {
+        let Some(n) = st.doc.node(*id) else { return false };
+        let compound = if matches!(n.kind, NodeKind::Compound { .. }) {
+            Some(n)
+        } else {
+            if holds(n) {
+                return true;
+            }
+            st.doc.parent_of(*id).and_then(|id| st.doc.node(id)).filter(|parent| matches!(parent.kind, NodeKind::Compound { .. }))
+        };
+        compound.is_some_and(|n| checked_compounds.insert(n.id) && holds(n))
+    };
+    if st.selection.objects.iter().any(counts) { Ok(()) } else { Err("select a path".into()) }
 }
+
 /// A path or a guide path is selected, or inside a selected group or compound path: commands that
 /// also take the outline of a guide.
 pub fn has_selected_path_or_guide(s: &Session) -> std::result::Result<(), String> {
