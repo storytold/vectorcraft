@@ -1078,8 +1078,9 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     gp.angle = f64_or(g, "angle", 0.0);
     gp.swatch = swatch_name(g)?.map(str::to_string);
     let geom = GeomEdit::parse(g)?;
-    // The aspect ratio of a whole gradient is the one it has, also past the limits of an edit.
-    let aspect = aspect_ratio(g)?.map(|a| aspect_for(kind, a)).transpose()?;
+    // The aspect ratio of a whole gradient is the one it has, also past the limits of an edit, as long as
+    // it can be drawn.
+    let aspect = aspect_ratio(g)?.map(|a| aspect_for(kind, GradientGeom::clamp_drawn_aspect(a))).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }

@@ -111,6 +111,14 @@ fn an_aspect_past_the_limits_of_an_edit_round_trips_through_params() {
             assert!(near(got.aspect, aspect), "{kind:?} at {aspect}, placed: {placed}: {got:?}");
         }
     }
+    // A ratio whose extent would be flat or not finite is held to the nearest one that is drawn.
+    for (kind, percent, held) in [("radial", 1e300, 1e12), ("diamond", 1e300, 1e12), ("diamond", 0.0, 1e-12), ("conic", -1e300, -1e12)] {
+        let params = json!({"kind": kind, "aspect": percent, "start": [150, 150], "end": [250, 150]});
+        s.execute("paint.setFill", &json!({"gradient": params})).unwrap();
+        let got = geom(&s, id);
+        assert!(near(got.aspect, held), "{kind} at {percent}%: {got:?}");
+        assert!(got.diamond_frame().is_some(), "{kind} at {percent}%: {got:?} has an extent");
+    }
     for (command, aspect, held) in [("paint.editGradient", -0.1, -0.005), ("paint.setGradientGeom", -1.0e6, -327.67)] {
         s.execute(command, &json!({"aspect": aspect})).unwrap();
         assert!(near(geom(&s, id).aspect, held), "{command}: {:?}", geom(&s, id));

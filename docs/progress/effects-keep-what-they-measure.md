@@ -32,7 +32,8 @@
   `crates/engine/src/cmd/rasterfx/spots_tests.rs`.
 - A gradient whose aspect ratio is past what an edit can set, as stretched art or a file can have one, keeps it
   when the gradient is dragged onto other art or made into a swatch. The edits of a gradient hold the ratio to
-  0.5% to 32,767%. The map that places a radial gradient has finite numbers at any ratio. Tests:
+  0.5% to 32,767%, and a whole gradient holds it to ratios from 1e-12 to 1e12, which can be drawn. The map that
+  places a radial gradient has finite numbers at any ratio. Tests:
   `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
   `crates/engine-tests-paint/src/tests/focal.rs` and `a_radial_is_squashed_by_finite_numbers_at_any_aspect` in
   `crates/color/src/gradient/tests.rs`.
