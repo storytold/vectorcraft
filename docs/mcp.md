@@ -14544,6 +14544,8 @@ path. On type that holds inline graphics, those effects are drawn and exported o
 or perspective of its own. A geometry or Pathfinder effect or perspective that reshapes the characters of the type, set on
 the type itself or on the group, layer or symbol instance that holds it, makes its characters paths. The `warnings` of
 an SVG or PDF export then give the number of type objects that are exported as outlines, unless `outlineText` is on.
+Type that the file holds only as an image does not count. Where the characters have no paint and raster effects make
+each fill and stroke of the type an image, the type still counts when it has visible color glyphs made of vector art.
 Type that Transform effects only move or copy can stay text. Its characters become paths when they have gradients,
 patterns, an underline, a strikethrough or inline graphics, when the type has fills or strokes of its own that paint,
 when the copies overlap or are too many, and when a scaled or sheared type object has character strokes. Type in a

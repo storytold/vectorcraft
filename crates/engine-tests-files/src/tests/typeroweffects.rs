@@ -340,18 +340,21 @@ fn a_file_tells_how_much_type_its_effects_turn_into_outlines() {
 }
 
 /// Warped type whose characters have no paint and whose only fill becomes an image still has the vector art of its
-/// color glyphs in the file, so it counts as outlines. Color glyphs that are bitmaps are not outlines.
+/// color glyphs in the file, so it counts as outlines. Color glyphs that are bitmaps or transparent do not count.
 #[test]
 fn warped_type_without_paint_counts_when_its_color_glyphs_are_vector_art() {
-    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_alpha_font, colr_family, colr_font};
+    const CLEAR: &str = "Typerowtest Clear";
     const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
     let _fonts = crate::adding_fonts();
     let db = vectorcraft_text::FontDb::global();
     db.add_font(colr_font(false).expect("the font with layers builds"));
     db.add_font(colour_bitmap_font(true).expect("the font with bitmaps builds"));
+    db.add_font(colr_alpha_font(CLEAR, 0.0).expect("the font with a transparent layer builds"));
     let with_color = format!("{COLOUR_CHAR}F");
-    let cases: [(&str, &str, &str, &[&str]); 3] = [
+    let cases: [(&str, &str, &str, &[&str]); 4] = [
         ("a glyph of layers", colr_family(false), &with_color, &[ONE]),
+        ("a glyph with a transparent layer", CLEAR, &with_color, &[]),
         ("letters of the font with layers", colr_family(false), "F", &[]),
         ("a bitmap glyph", colour_bitmap_family(true), &with_color, &[]),
     ];
