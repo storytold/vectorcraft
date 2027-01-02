@@ -397,6 +397,7 @@ impl Renderer {
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
         let push = |ctx: &mut RenderContext, mode: BlendMode| {
@@ -440,7 +441,7 @@ impl Renderer {
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.
             Some(b) => {
-                let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
+                let alone = self.drawing_again_from(made, &placements, |s| s.offscreen(r, &sub, None, draw));
                 push(ctx, blend_mode(blend));
                 self.draw_picture(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
             }
@@ -733,8 +734,10 @@ impl Renderer {
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
-        let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
+        let shape =
+            self.drawing_again_from(made, &placements, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
         self.draw_picture(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));

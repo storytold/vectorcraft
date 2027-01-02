@@ -2811,8 +2811,9 @@ impl Renderer {
             self.knockout_pass(ctx, f, c, Compose::SrcOver);
         } else {
             let made = self.made_art();
+            let placements = self.placed_expanded.snapshot();
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop));
+            self.drawing_again_from(made, &placements, |r| r.knockout_add(ctx, f, c, backdrop));
         }
         self.knockout_passes -= u32::from(nests);
     }
@@ -2878,8 +2879,9 @@ impl Renderer {
         // What the context holds is rendered before the layers open.
         self.render_queued(ctx);
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         self.faded_knockout(ctx, f, &shown, Compose::DestOut);
-        self.drawing_again(made, |r| r.faded_knockout(ctx, f, &shown, Compose::Plus));
+        self.drawing_again_from(made, &placements, |r| r.faded_knockout(ctx, f, &shown, Compose::Plus));
         self.isolation_settled = settled;
     }
 
@@ -2962,8 +2964,9 @@ impl Renderer {
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
             let made = self.made_art();
+            let placements = self.placed_expanded.snapshot();
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
+            self.drawing_again_from(made, &placements, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }
         self.in_warp_run = outer;
         self.nested -= 1;

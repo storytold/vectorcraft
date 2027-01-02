@@ -3013,3 +3013,67 @@ fn rendering_more_than_a_frames_nested_placements_reports_the_drawing_limit() {
         }
     }
 }
+
+#[test]
+fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Artboard, Effect};
+
+    let dir = Folder::new("nested-placement-print-scope");
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    source(&leaf, 40.0, 20.0, BLUE, 0);
+    let mut nested = session();
+    let id = place(&mut nested, &leaf);
+    {
+        let d = Arc::make_mut(&mut nested.doc_mut().unwrap().doc);
+        let placement = d.node(id).unwrap().clone();
+        for i in 1..10 {
+            let mut copy = placement.clone();
+            copy.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+    }
+    save(&mut nested, &card);
+
+    let mut host = session();
+    let id = place(&mut host, &card);
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let second = Artboard { id: 2, rect: Rect::new(1000.0, 0.0, 1400.0, 300.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut placement = (*d.remove(id).unwrap()).clone();
+        let NodeKind::PlacedDocument(p) = &mut placement.kind else { panic!("expected placement") };
+        p.xf = Affine::translate((1000.0, 0.0)) * p.xf;
+        // One effect raster draws 410 cards of ten nested placements each. Its image
+        // only reaches the second artboard, well outside the first page's bleed.
+        let children = (0..410)
+            .map(|_| {
+                let mut copy = placement.clone();
+                copy.id = d.alloc_id();
+                Arc::new(copy)
+            })
+            .collect();
+        let mut group = Node::group(d.alloc_id(), children);
+        group.appearance.effects.push(Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 3, "y": 3, "blur": 2, "opacity": 75}),
+            visible: true,
+        });
+        let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 50.0)), look(BLUE));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, rect).unwrap();
+        d.insert(Some(layer), 1, group).unwrap();
+    }
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("file.print", &json!({"format": "pdf", "settings": {"artboards": "range", "range": range}})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document preparation reached the drawing limit");
+        assert_eq!(result["pages"], 1);
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 prints an affected raster: {}", result["warnings"]);
+    }
+}

@@ -413,7 +413,8 @@ pub struct FrameStats {
     /// with larger cells because the view shows more than one picture holds or takes too long to
     /// sample, patterns squeezed so far that a large frame draws their tiles averaged down, and every
     /// filter layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen
-    /// in a group or an effect's raster. A part of the frame rendered on its own can draw that art
+    /// in a group or an effect's raster. It also counts nested placements refused by the drawing
+    /// allowance. A part of the frame rendered on its own can draw that art
     /// with other pixels than the whole frame does.
     pub view_sized: usize,
     bounded_view_sized: usize,

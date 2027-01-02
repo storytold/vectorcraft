@@ -2605,6 +2605,7 @@ impl Renderer {
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         let made_start = self.made_art();
+        let placement_start = self.placed_expanded.snapshot();
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
@@ -2629,7 +2630,7 @@ impl Renderer {
         });
         let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             let outer_casting = std::mem::replace(&mut r.fx_casting, true);
-            r.drawing_again(made_start, |r| match plates {
+            r.drawing_again_from(made_start, &placement_start, |r| match plates {
                 Some(plates) => r.paint_on_plates(c, fr, plates, paint),
                 None => paint(r, c, fr),
             });
@@ -2671,7 +2672,9 @@ impl Renderer {
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
                 // Each raster is measured from where the content starts, so it is reused from the same count.
                 content.cache.and_then(|slot| {
-                    self.drawing_again(made_start, |r| r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                    self.drawing_again_from(made_start, &placement_start, |r| {
+                        r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art)
+                    })
                 })
             };
             if effects::render_allowance::refused()
@@ -2693,7 +2696,7 @@ impl Renderer {
         }
         if let Some(f) = shadows_only {
             // Then those that the content paints below its art.
-            return self.drawing_again(made_start, |r| paint(r, ctx, f));
+            return self.drawing_again_from(made_start, &placement_start, |r| paint(r, ctx, f));
         }
         // Discard grids recorded while drawing the content for shadows.
         content.set_seen_letters_grid(None);
@@ -2707,13 +2710,13 @@ impl Renderer {
             if blended {
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(blend_mode(content.blend)), None, None, None);
-                self.drawing_again(made_start, |r| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)));
+                self.drawing_again_from(made_start, &placement_start, |r| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)));
                 ctx.pop_layer();
             } else {
-                self.drawing_again(made_start, |r| r.pixel_content(ctx, f, content, rfx, paint));
+                self.drawing_again_from(made_start, &placement_start, |r| r.pixel_content(ctx, f, content, rfx, paint));
             }
         } else {
-            self.drawing_again(made_start, |r| paint(r, ctx, f));
+            self.drawing_again_from(made_start, &placement_start, |r| paint(r, ctx, f));
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
@@ -2774,7 +2777,7 @@ impl Renderer {
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
                     let outer_casting = std::mem::replace(&mut r.fx_casting, true);
                     let source = Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr };
-                    r.drawing_again(made_start, |r| r.in_filter_layer(|r| paint(r, c, &source)));
+                    r.drawing_again_from(made_start, &placement_start, |r| r.in_filter_layer(|r| paint(r, c, &source)));
                     r.fx_casting = outer_casting;
                     if !*center {
                         c.pop_layer();
@@ -2828,7 +2831,9 @@ impl Renderer {
                     None => {
                         // What earlier effects painted comes from the image that the glow's source drew.
                         let outer_casting = std::mem::replace(&mut self.fx_casting, casting || painted);
-                        self.drawing_again(made_start, |r| r.inside_layer(|r| r.layer_content(ctx, &Frame { opts, ..*f }, paint)));
+                        self.drawing_again_from(made_start, &placement_start, |r| {
+                            r.inside_layer(|r| r.layer_content(ctx, &Frame { opts, ..*f }, paint))
+                        });
                         self.fx_casting = outer_casting;
                     }
                 }

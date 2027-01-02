@@ -1169,6 +1169,35 @@ fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, al
     false
 }
 
+/// Whether preparing raster effects of the source art reaching these printed regions refuses
+/// any nested placement. The complete effects and their used resources must be kept, even when
+/// only their raster padding reaches a region. Do not add warnings from this diagnostic draw.
+pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geom::Rect], set: &vectorcraft_pdf::PrintSettings) -> bool {
+    if regions.is_empty() {
+        return false;
+    }
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, HiddenArtwork::Omitted);
+    let artwork = used.as_ref().unwrap_or(&artwork);
+    let refused = vectorcraft_render::refused_placed_expansions();
+    let flatten = || super::super::rasterfx::flatten_raster_effects_for_print(artwork, set);
+    vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        without_lobe_fallback(|| {
+            if set.output.mode == vectorcraft_pdf::OutputMode::Separations {
+                vectorcraft_render::effects::keeping_spot_blends(flatten)
+            } else {
+                flatten()
+            }
+        })
+    });
+    let drew_refusal = vectorcraft_render::refused_placed_expansions() != refused;
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    drew_refusal
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An

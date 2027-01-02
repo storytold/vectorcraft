@@ -5905,3 +5905,54 @@ fn inline_bitmap_refusal_draws_exactly_instead_of_a_placeholder() {
     assert_eq!(admitted, 2);
     assert!(refused > 0, "the exact fallback itself reaches the limit");
 }
+
+#[test]
+fn repeated_knockout_and_blending_groups_share_placement_admissions() {
+    let _serial = serial();
+    for knockout in [true, false] {
+        let key = format!("placement-budget-repeated-group-{knockout}");
+        let d = doc_with(&key, b"wide 3");
+        let d = remade(d, |d, placed| {
+            let mut placed = Arc::unwrap_or_clone(placed);
+            placed.opacity = 0.6;
+            if !knockout {
+                placed.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+            let back = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 55.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.8, 0.7, 0.1)), Paint::None, 0.0),
+            );
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(back), Arc::new(placed)]);
+            if knockout {
+                group.knockout = vectorcraft_doc::Knockout::On;
+            } else {
+                group.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+            group
+        });
+        let d = d.with_placed_art();
+        let limit = placed_document::PLACEMENT_LIMIT.replace(3);
+        let before = placed_document::refused_placed_expansions();
+        placed_document::EXPANDED.set(0);
+        let capped = render(&d, false);
+        assert!(placed_document::EXPANDED.get() >= 6, "both group passes draw the nested placements");
+        assert_eq!(placed_document::refused_placed_expansions(), before, "the repeated pass does not spend the allowance twice");
+        placed_document::PLACEMENT_LIMIT.set(limit);
+        assert_eq!(capped.pixels, render(&d, false).pixels);
+    }
+}
+
+#[test]
+fn nested_placement_refusal_marks_the_canvas_frame_as_view_sized() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-view-sized", b"wide 3");
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before);
+    assert!(r.stats.view_sized > 0, "a refused frame cannot be reused for newly visible strips");
+}

@@ -486,7 +486,7 @@ pub(super) struct Shadow {
 impl ShadowEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>()
+        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>() + self.charge.placement_bytes()
     }
 }
 

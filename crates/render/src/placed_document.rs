@@ -161,11 +161,18 @@ fn placement_limit() -> u32 {
 /// A bounded footprint of visits made by a complete raster. Complex repeated
 /// draws whose net visits do not describe all their admission work stay uncached.
 #[derive(Clone, Default)]
-pub(crate) struct PlacementCharge(Vec<(u64, u32)>);
+pub(crate) struct PlacementCharge {
+    path: u64,
+    visits: Vec<(u64, u32)>,
+}
 
 impl PlacementCharge {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.visits.is_empty()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.visits.capacity() * std::mem::size_of::<(u64, u32)>()
     }
 }
 
@@ -175,7 +182,6 @@ impl Expansions {
             return Some(PlacementCharge::default());
         }
         let mut keys = Vec::new();
-        let mut total = 0;
         for (&key, &(allowed, seen)) in self.visits.iter() {
             let (old_allowed, old_seen) = before.visits.get(&key).copied().unwrap_or_default();
             let n = seen.checked_sub(old_seen)?;
@@ -183,20 +189,20 @@ impl Expansions {
                 return None;
             }
             if n != 0 {
-                // Raster caches have pixel budgets, so keep the auxiliary footprint small.
-                if keys.len() == 128 {
-                    return None;
-                }
                 keys.push((key, n));
-                total += u64::from(n);
             }
         }
-        (total == visits).then_some(PlacementCharge(keys))
+        // Repeated draws finish with the maximum multiplicity of each visit, not
+        // the sum of their raw visits. The frame cap also bounds this vector.
+        Some(PlacementCharge { path: placement_path(), visits: keys })
     }
 
     pub(crate) fn admits_footprint(&self, footprint: &PlacementCharge) -> bool {
+        if !footprint.is_empty() && footprint.path != placement_path() {
+            return false;
+        }
         let needed: u32 = footprint
-            .0
+            .visits
             .iter()
             .map(|&(key, count)| {
                 let (allowed, seen) = self.visits.get(&key).copied().unwrap_or_default();
@@ -207,7 +213,7 @@ impl Expansions {
     }
 
     pub(crate) fn replay_footprint(&mut self, footprint: &PlacementCharge) {
-        for &(key, count) in &footprint.0 {
+        for &(key, count) in &footprint.visits {
             for _ in 0..count {
                 let admitted = self.admit(key);
                 debug_assert!(admitted, "a raster footprint must fit before reuse");
@@ -318,6 +324,33 @@ fn a_raster_footprint_can_replay_only_if_all_its_visits_fit() {
     assert!(short.admit(11));
     assert!(!short.admits_footprint(&footprint));
     assert_eq!(short.admitted(), 2, "a rejected cache hit spends nothing");
+    PLACEMENT_LIMIT.set(limit);
+}
+
+#[test]
+fn footprint_counts_repeated_visits_once_and_keeps_more_than_128_keys() {
+    let limit = PLACEMENT_LIMIT.replace(140);
+    let mut budget = Expansions::default();
+    let before = budget.snapshot();
+    let visits = placement_expansion_visits();
+    for key in 0..140 {
+        assert!(budget.admit(key));
+    }
+    let first = budget.snapshot();
+    budget.replay_from(&before);
+    for key in 0..140 {
+        assert!(budget.admit(key));
+    }
+    budget.finish_repeat(&first);
+    let charge = budget.footprint(&before, placement_expansion_visits() - visits).unwrap();
+    assert_eq!(charge.visits.len(), 140);
+    let mut warm = Expansions::default();
+    assert!(warm.admits_footprint(&charge));
+    warm.replay_footprint(&charge);
+    assert_eq!(warm.admitted(), 140);
+    let was = PLACEMENT_PATH.replace(99);
+    assert!(!Expansions::default().admits_footprint(&charge), "a raster for another placement ancestry must be redrawn");
+    PLACEMENT_PATH.set(was);
     PLACEMENT_LIMIT.set(limit);
 }
 
@@ -1016,6 +1049,7 @@ fn preview_density(object: &PlacedDocument, bytes: &[u8]) -> f64 {
 thread_local! {
     /// How deep inside placed documents this thread is drawing.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PLACEMENT_PATH: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1043,28 +1077,31 @@ pub(crate) fn deepest() -> usize {
 }
 
 /// While alive: drawing inside a placed document, one level deeper.
-struct Inside;
+struct Inside(u64);
 
 impl Inside {
     /// Inside placed file `key`, whose key is kept while it is the outermost one ([`HOST`]).
-    fn of(key: &str) -> Self {
+    fn of(key: &str, identity: u64) -> Self {
         if depth() == 0 {
             HOST.set(Some(key.to_string()));
         }
-        Self::enter()
+        let before = Self::enter();
+        PLACEMENT_PATH.set(identity);
+        before
     }
 
     fn enter() -> Self {
         DEPTH.with(|d| d.set(d.get() + 1));
         #[cfg(test)]
         DEEPEST.with(|d| d.set(d.get().max(depth())));
-        Inside
+        Inside(placement_path())
     }
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
         DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        PLACEMENT_PATH.set(self.0);
         if depth() == 0 {
             HOST.set(None);
         }
@@ -1502,6 +1539,19 @@ fn read_nested(mut job: NestedJob) {
         };
         hosts.iter().for_each(|host| made(host));
     }
+}
+
+fn placement_path() -> u64 {
+    PLACEMENT_PATH.get()
+}
+
+fn placement_identity(n: &Node, p: &PlacedDocument) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    (placement_path(), depth(), n.id, &p.key, p.link.page, p.bounding, p.page_box as u8).hash(&mut key);
+    // The file-local placement transform survives shadow/knockout raster origins.
+    p.xf.as_coeffs().map(f64::to_bits).hash(&mut key);
+    key.finish()
 }
 
 fn depth() -> usize {
@@ -3351,24 +3401,9 @@ impl Renderer {
         // Placed documents inside placed documents are drawn only within [`MAX_PLACED_EXPANSIONS`]
         // a frame; past it, from their saved previews, as at the depth limit.
         let expands = depth() > 0 && (depth() < MAX_DEPTH || mounted.is_some());
-        let spent = expands && {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut key = DefaultHasher::new();
-            (depth(), &p.key, p.link.page, p.bounding, p.page_box as u8).hash(&mut key);
-            // Offscreen Rasterize bands translate the view to their own pixel origin.
-            // Its visible rectangle still describes the whole image, so use that origin
-            // within the band instead. Normal frames retain the absolute placement.
-            let view = if self.rasterize_band.is_some() {
-                let mut coeffs = f.view.as_coeffs();
-                coeffs[4] = 0.0;
-                coeffs[5] = 0.0;
-                Affine::new(coeffs) * Affine::translate((-f.visible.x0, -f.visible.y0))
-            } else {
-                f.view
-            };
-            (view * p.xf).as_coeffs().map(f64::to_bits).hash(&mut key);
-            !self.placed_expanded.admit(key.finish())
-        };
+        let identity = placement_identity(n, p);
+        let spent = expands && !self.placed_expanded.admit(identity);
+        self.stats.view_sized += usize::from(spent);
         #[cfg(test)]
         if expands {
             EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
@@ -3408,7 +3443,7 @@ impl Renderer {
             let source = source.map(|art| crate::frame::SourceArt::new(art));
             let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
             let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
-            return self.draw_art_inside(ctx, f, &inner, n, (&p.key, art));
+            return self.draw_art_inside(ctx, f, &inner, n, (&p.key, identity, art));
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
@@ -3486,7 +3521,7 @@ impl Renderer {
         // can be replaced between draws in a frame, so clear new input addresses after its draw
         // while keeping the inputs for comparison in later frames.
         let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
-        self.draw_art_inside(ctx, f, &inner, n, (&p.key, art));
+        self.draw_art_inside(ctx, f, &inner, n, (&p.key, identity, art));
         self.clear_placed_input_addresses(input_keys);
         if !separates && proof_doc.is_some() {
             // The cache can evict this document, or its size may have kept it out of the cache.
@@ -3531,8 +3566,8 @@ impl Renderer {
 
     /// Draw `art`, that of the placed document `n` of file `key` in frame `f`, in frame `inner`. The
     /// images that it places count those around `n`.
-    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, n: &Node, (key, art): (&str, &Arc<Node>)) {
-        let _inside = Inside::of(key);
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, n: &Node, (key, identity, art): (&str, u64, &Arc<Node>)) {
+        let _inside = Inside::of(key, identity);
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
         // The placed document has its own node IDs. Save the host's image hash too.

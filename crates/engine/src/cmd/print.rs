@@ -517,9 +517,10 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let refused = vectorcraft_render::refused_placed_expansions();
     let (result, notes) = with_draw_notes(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
-    add_draw_notes(&mut preview, notes);
+    add_draw_notes(&mut preview, notes.into_iter().chain([super::rasterfx::nested_placement_warning(refused)]));
     Ok((preview, art))
 }
 
@@ -870,22 +871,15 @@ pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&Previe
 }
 
 /// The drawing warnings carried out of a print job or preview.
-type DrawNotes = [Option<&'static str>; 3];
+type DrawNotes = [Option<&'static str>; 2];
 
 /// What `run` returns, with [`STROKE_OUTLINE_LOBES`] when an outline kept its inner lobes and
-/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit, and the nested-placement drawing limit.
+/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit.
+/// The nested-placement warning of a print job is scoped to its printed sheets in [`compose`].
 fn with_draw_notes<R>(run: impl FnOnce() -> R) -> (R, DrawNotes) {
     let cut_before = vectorcraft_brush::strokes_cut();
-    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let (result, fallback) = with_lobe_fallback(run);
-    (
-        result,
-        [
-            fallback.then_some(STROKE_OUTLINE_LOBES),
-            super::rasterfx::cut_brush_warning(cut_before),
-            super::rasterfx::nested_placement_warning(refused_placements),
-        ],
-    )
+    (result, [fallback.then_some(STROKE_OUTLINE_LOBES), super::rasterfx::cut_brush_warning(cut_before)])
 }
 
 /// Report what [`with_draw_notes`] finds during preparation or writing once, preserving a writer's
@@ -898,7 +892,7 @@ fn with_print_drawing_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Va
 }
 
 /// Add to the `warnings` of `result` those of `notes` that it does not have.
-fn add_draw_notes(result: &mut Value, notes: DrawNotes) {
+fn add_draw_notes(result: &mut Value, notes: impl IntoIterator<Item = Option<&'static str>>) {
     let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for note in notes.into_iter().flatten() {
         if !warnings.iter().any(|w| w.as_str() == Some(note)) {
@@ -1165,6 +1159,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             return Ok(pages_only(pages));
         }
     }
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let (full, color_notes) = match &preview_art {
         Some(art) => (Cow::Borrowed(art.doc.as_ref()), art.color_notes.clone()),
         None => {
@@ -1187,6 +1182,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let (flat, mut lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
     keep_spot_ink_notes(&mut lost, warning_art, &set, (!postscript).then_some(colors), bitmap);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_flattened = vectorcraft_render::refused_placed_expansions();
     let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
@@ -1250,6 +1246,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
+        warnings.extend(printed_placement_warning(warning_art, &printed_areas, refused_placements, refused_flattened, bitmap, &options.settings));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
@@ -1348,6 +1345,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     prepared_losses.extend(lost.unturned_from(&found.objects));
     let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
+    warnings.extend(printed_placement_warning(warning_art, &areas, refused_placements, refused_flattened, bitmap, &options.settings));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
@@ -1449,6 +1447,18 @@ fn printed_resolution_warnings(
         });
         used.contains(key)
     })
+}
+
+/// A nested placement refused while preparing raster effects of the entire document counts
+/// only when such a refusal occurs in preparing the source art that reaches the printed sheets.
+/// Later drawing refusals (including Print as Bitmap) already come from printing those sheets.
+fn printed_placement_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool, set: &PrintSettings) -> Option<String> {
+    if areas.is_empty() {
+        return None;
+    }
+    let printed = vectorcraft_render::refused_placed_expansions() != flattened
+        || flattened != before && super::fileio::nested_placement_refusal_over(art, &shown_areas(areas, bitmap), set);
+    super::rasterfx::nested_placement_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`

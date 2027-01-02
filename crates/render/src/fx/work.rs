@@ -260,6 +260,10 @@ pub(super) struct WorkState {
 }
 
 impl RasterCharge {
+    pub(super) fn placement_bytes(&self) -> usize {
+        self.placements.as_ref().map_or(0, PlacementCharge::bytes)
+    }
+
     pub(super) fn reusable(&self) -> bool {
         self.placements.is_some()
     }
