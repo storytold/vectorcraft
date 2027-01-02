@@ -654,6 +654,191 @@ impl SearchReplaceUi {
         self.cache = None;
     }
 
+    /// Populates up to [`MAX_CONDITIONS`] common traits across `nodes` linked with `AND`.
+    /// When a single node is given, delegates to [`Self::populate_from_node`]. When multiple nodes
+    /// share no common trait (default `100%` opacity is excluded so unrelated opaque objects do not
+    /// trivially match), falls back to up to [`MAX_CONDITIONS`] deduplicated per-object traits
+    /// linked with `OR`.
+    pub fn populate_from_nodes(&mut self, nodes: &[&Node]) {
+        const NUM_EPS: f64 = 1e-6;
+        const OPACITY_EPS: f64 = 1e-4;
+
+        let Some(&first) = nodes.first() else { return };
+        if nodes.len() == 1 {
+            self.populate_from_node(first);
+            return;
+        }
+
+        let mut rows: Vec<ConditionRow> = Vec::new();
+        let mut alloc = |field: ConditionField| {
+            let id = self.next_id;
+            self.next_id += 1;
+            ConditionRow::new(id, field)
+        };
+        let paints_of = |node: &Node| {
+            if supports_paint(node) { crate::color_fields::paints(node) } else { (Paint::None, Paint::None) }
+        };
+        fn primary_run(node: &Node) -> Option<(&vectorcraft_doc::TextObject, &vectorcraft_doc::TextRun)> {
+            match &node.kind {
+                NodeKind::Text(t) => t.runs.iter().find(|r| !r.text.is_empty()).or_else(|| t.runs.first()).map(|r| (t.as_ref(), r)),
+                _ => None,
+            }
+        }
+
+        // 1. Common traits across all selected objects (`AND`, capped at `MAX_CONDITIONS`).
+        if let Some(kind) = ObjectKind::from_node(first)
+            && nodes[1..].iter().all(|n| ObjectKind::from_node(n) == Some(kind))
+        {
+            let mut r = alloc(ConditionField::Type);
+            r.object_type = kind;
+            rows.push(r);
+        }
+
+        let (first_fill, first_stroke) = paints_of(first);
+        let first_stroke_w = stroke_width_shown(first);
+        if rows.len() < MAX_CONDITIONS
+            && supports_paint(first)
+            && let Some(c) = first_fill.color()
+            && nodes[1..].iter().all(|n| supports_paint(n) && paints_of(n).0.color() == Some(c))
+        {
+            let mut r = alloc(ConditionField::FillColor);
+            r.color = Some(c);
+            rows.push(r);
+        }
+
+        if rows.len() < MAX_CONDITIONS
+            && supports_paint(first)
+            && let Some(sc) = first_stroke.color()
+            && nodes[1..].iter().all(|n| supports_paint(n) && paints_of(n).1.color() == Some(sc))
+        {
+            let mut r = alloc(ConditionField::StrokeColor);
+            r.color = Some(sc);
+            rows.push(r);
+        }
+
+        if rows.len() < MAX_CONDITIONS
+            && supports_paint(first)
+            && !first_stroke.is_none()
+            && first_stroke_w > 0.0
+            && nodes[1..].iter().all(|n| supports_paint(n) && !paints_of(n).1.is_none() && (stroke_width_shown(n) - first_stroke_w).abs() <= NUM_EPS)
+        {
+            let mut r = alloc(ConditionField::StrokeWeight);
+            r.number = Some(first_stroke_w);
+            rows.push(r);
+        }
+
+        if rows.len() < MAX_CONDITIONS
+            && let Some((_, first_run)) = primary_run(first)
+            && !first_run.style.font_family.trim().is_empty()
+            && nodes[1..]
+                .iter()
+                .all(|n| primary_run(n).is_some_and(|(_, r)| r.style.font_family.eq_ignore_ascii_case(first_run.style.font_family.trim())))
+        {
+            let mut r = alloc(ConditionField::Font);
+            r.font = first_run.style.font_family.clone();
+            rows.push(r);
+        }
+
+        if rows.len() < MAX_CONDITIONS
+            && let Some((first_text, first_run)) = primary_run(first)
+        {
+            let shown_size =
+                |t: &vectorcraft_doc::TextObject, r: &vectorcraft_doc::TextRun| r.style.size * t.style_scale().map_or(1.0, |sc| sc.points);
+            let first_size = shown_size(first_text, first_run);
+            if nodes[1..].iter().all(|n| primary_run(n).is_some_and(|(t, r)| (shown_size(t, r) - first_size).abs() <= NUM_EPS)) {
+                let mut r = alloc(ConditionField::FontSize);
+                r.number = Some(first_size);
+                rows.push(r);
+            }
+        }
+
+        if rows.len() < MAX_CONDITIONS
+            && let Some(first_name) = first.name.as_deref().filter(|s| !s.is_empty())
+            && nodes[1..].iter().all(|n| n.name.as_deref().is_some_and(|s| s.to_lowercase() == first_name.to_lowercase()))
+        {
+            let mut r = alloc(ConditionField::Name);
+            r.op = ConditionOp::Equals;
+            r.text = first_name.to_string();
+            rows.push(r);
+        }
+
+        let first_op = f64::from(first.opacity) * 100.0;
+        if rows.len() < MAX_CONDITIONS
+            && (first_op - 100.0).abs() > OPACITY_EPS
+            && nodes[1..].iter().all(|n| (f64::from(n.opacity) * 100.0 - first_op).abs() <= OPACITY_EPS)
+        {
+            let mut r = alloc(ConditionField::Opacity);
+            r.number = Some(first_op);
+            rows.push(r);
+        }
+
+        let joiner = if !rows.is_empty() {
+            LogicOp::And
+        } else {
+            // 2. No shared trait found: build deduplicated per-object alternatives (`OR`).
+            for &node in nodes {
+                if rows.len() >= MAX_CONDITIONS {
+                    break;
+                }
+                let candidate = if let Some(kind) = ObjectKind::from_node(node) {
+                    let mut r = alloc(ConditionField::Type);
+                    r.object_type = kind;
+                    r
+                } else {
+                    let (fill, stroke) = paints_of(node);
+                    let stroke_w = stroke_width_shown(node);
+                    if let Some(c) = fill.color() {
+                        let mut r = alloc(ConditionField::FillColor);
+                        r.color = Some(c);
+                        r
+                    } else if let Some((_, run)) = primary_run(node)
+                        && !run.style.font_family.trim().is_empty()
+                    {
+                        let mut r = alloc(ConditionField::Font);
+                        r.font = run.style.font_family.clone();
+                        r
+                    } else if let Some(sc) = stroke.color() {
+                        let mut r = alloc(ConditionField::StrokeColor);
+                        r.color = Some(sc);
+                        r
+                    } else if !stroke.is_none() && stroke_w > 0.0 {
+                        let mut r = alloc(ConditionField::StrokeWeight);
+                        r.number = Some(stroke_w);
+                        r
+                    } else {
+                        let mut r = alloc(ConditionField::Opacity);
+                        r.number = Some(f64::from(node.opacity) * 100.0);
+                        r
+                    }
+                };
+                let dup = rows.iter().any(|existing| {
+                    existing.field == candidate.field
+                        && existing.op == candidate.op
+                        && match candidate.field {
+                            ConditionField::Type => existing.object_type == candidate.object_type,
+                            ConditionField::FillColor | ConditionField::StrokeColor => existing.color == candidate.color,
+                            ConditionField::Font => existing.font.eq_ignore_ascii_case(&candidate.font),
+                            ConditionField::StrokeWeight | ConditionField::FontSize => {
+                                existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= NUM_EPS)
+                            }
+                            ConditionField::Opacity => existing.number.zip(candidate.number).is_some_and(|(a, b)| (a - b).abs() <= OPACITY_EPS),
+                            ConditionField::Name => existing.text.to_lowercase() == candidate.text.to_lowercase(),
+                            ConditionField::Text => existing.text == candidate.text,
+                        }
+                });
+                if !dup {
+                    rows.push(candidate);
+                }
+            }
+            LogicOp::Or
+        };
+
+        self.joiners = vec![joiner; rows.len().saturating_sub(1)];
+        self.conditions = rows;
+        self.status = None;
+        self.invalidate_cache();
+    }
+
     /// Populates up to 3 core traits (`Type`, `Fill Color`, and `Stroke Color` / `Stroke Weight` / `Font`)
     /// from the primary selected node, linked with `AND`. Stores exact `Color` values so CMYK, Gray,
     /// Spot, and RGB colors match identically without lossy hex conversion. A group, an image and other art that paint
@@ -1951,10 +2136,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         repaint = true;
     }
     if body_clicks.from_selection {
-        let primary =
-            app.session.active().and_then(|st| st.selection.objects.first().copied()).and_then(|id| app.session.active()?.doc.node(id).cloned());
-        if let Some(node) = primary {
-            app.ui.search_replace_panel.populate_from_node(&node);
+        let nodes: Vec<Node> =
+            app.session.active().map(|st| st.selection.objects.iter().filter_map(|&id| st.doc.node(id).cloned()).collect()).unwrap_or_default();
+        let refs: Vec<&Node> = nodes.iter().collect();
+        if !refs.is_empty() {
+            app.ui.search_replace_panel.populate_from_nodes(&refs);
             repaint = true;
         }
     }
@@ -2633,5 +2819,72 @@ mod tests {
         };
         assert_points(min, 72.0, "Min:");
         assert_points(max, 144.0, "Max:");
+    }
+
+    #[test]
+    fn from_selection_finds_common_properties_or_falls_back_to_or() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let make_rect = |s: &mut Session, x: f64, fill: &str, stroke: &str, weight: f64, opacity: f64| {
+            let id = NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"ids": [id.0], "color": fill})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": stroke})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [id.0], "weight": weight})).unwrap();
+            s.execute("object.setProps", &json!({"ids": [id.0], "opacity": opacity})).unwrap();
+            id
+        };
+        let tol = color_tolerance_max(s.doc().unwrap().doc.color_mode);
+
+        // 1. Two rectangles sharing 5 common properties (Type, Fill, Stroke, Stroke Weight, non-default Opacity).
+        let r1 = make_rect(&mut s, 10.0, "#e53935", "#000000", 2.0, 75.0);
+        let r2 = make_rect(&mut s, 70.0, "#e53935", "#000000", 2.0, 75.0);
+        let _r_other = make_rect(&mut s, 130.0, "#1e88e5", "#000000", 2.0, 75.0);
+        let mut ui = SearchReplaceUi::default();
+        let n1 = s.doc().unwrap().doc.node(r1).unwrap().clone();
+        let n2 = s.doc().unwrap().doc.node(r2).unwrap().clone();
+        ui.populate_from_nodes(&[&n1, &n2]);
+        assert_eq!(
+            ui.conditions.iter().map(|r| r.field).collect::<Vec<_>>(),
+            vec![ConditionField::Type, ConditionField::FillColor, ConditionField::StrokeColor, ConditionField::StrokeWeight, ConditionField::Opacity,]
+        );
+        assert_eq!(ui.joiners, vec![LogicOp::And; 4]);
+        assert_eq!(evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap(), vec![r1, r2]);
+
+        // 2. Partial overlap keeps only the shared properties (`Type` + `StrokeColor`) linked with `AND`.
+        let r3 = make_rect(&mut s, 190.0, "#43a047", "#000000", 4.0, 100.0);
+        let n3 = s.doc().unwrap().doc.node(r3).unwrap().clone();
+        ui.populate_from_nodes(&[&n1, &n3]);
+        assert_eq!(ui.conditions.iter().map(|r| r.field).collect::<Vec<_>>(), vec![ConditionField::Type, ConditionField::StrokeColor]);
+        assert_eq!(ui.joiners, vec![LogicOp::And]);
+
+        // 3. No common traits (default 100% opacity excluded): falls back to deduplicated `OR` alternatives.
+        let r_opaque = make_rect(&mut s, 250.0, "#e53935", "#ff0000", 1.0, 100.0);
+        let t_pt = NodeId(s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Hello", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [t_pt.0], "color": "#1e88e5"})).unwrap();
+        let nr = s.doc().unwrap().doc.node(r_opaque).unwrap().clone();
+        let nt = s.doc().unwrap().doc.node(t_pt).unwrap().clone();
+        ui.populate_from_nodes(&[&nr, &nt]);
+        assert_eq!(
+            ui.conditions.iter().map(|r| (r.field, r.object_type)).collect::<Vec<_>>(),
+            vec![(ConditionField::Type, ObjectKind::Path), (ConditionField::Type, ObjectKind::PointText),]
+        );
+        assert_eq!(ui.joiners, vec![LogicOp::Or]);
+        let matched = evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap();
+        assert!(matched.contains(&r_opaque) && matched.contains(&t_pt));
+        assert_eq!(matched.len(), 6); // 5 paths + 1 point text
+
+        // 4. Multiple distinct text objects sharing Type + Font + FontSize (including scaled text).
+        let t1 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 150, "text": "A", "size": 12.0})).unwrap()["id"].as_u64().unwrap());
+        let t2 = NodeId(s.execute("text.create", &json!({"x": 10, "y": 200, "text": "B", "size": 6.0})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.scale", &json!({"ids": [t2.0], "sx": 200, "sy": 200, "strokes": true})).unwrap();
+        let nt1 = s.doc().unwrap().doc.node(t1).unwrap().clone();
+        let nt2 = s.doc().unwrap().doc.node(t2).unwrap().clone();
+        ui.populate_from_nodes(&[&nt1, &nt2]);
+        assert!(ui.joiners.iter().all(|&j| j == LogicOp::And));
+        assert!(ui.conditions.iter().any(|r| r.field == ConditionField::Type && r.object_type == ObjectKind::PointText));
+        assert!(ui.conditions.iter().any(|r| r.field == ConditionField::Font));
+        assert!(ui.conditions.iter().any(|r| r.field == ConditionField::FontSize && r.number.is_some_and(|v| (v - 12.0).abs() < 1e-6)));
+        let matched_text = evaluate_query(&s, &ui.build_query(0, tol).unwrap()).unwrap();
+        assert!(matched_text.contains(&t1) && matched_text.contains(&t2));
     }
 }
