@@ -6,12 +6,13 @@
 //!
 //! A field stops being active when it is no longer shown, another document becomes active, or a press lands outside
 //! its active areas. The release that ends a pick in the document, a color that the field takes from a panel and OK in
-//! its Color Picker turn the eyedropper off. Escape turns off an armed eyedropper first, then ends the field. Picking a
-//! color records no undo step.
+//! its Color Picker turn the eyedropper off. Escape turns off an armed eyedropper first, then ends the field. An
+//! eyedropper that turns off without its button is announced. Picking a color records no undo step.
 
 use craft::color_ui::ui::ScreenPickGesture;
 use craft::keymap::{Chord, Key};
 use craft::theme::Srgba;
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::keys;
 use craft_geom::Point;
 use egui::{Context, Event, LayerId, Pos2, Rect, Ui, ViewportId};
@@ -179,6 +180,8 @@ pub(crate) struct ColorFields {
     areas: Vec<Area>,
     /// The frames counted by [`begin_frame`].
     frame: u64,
+    /// Whether the eyedropper was on and has not been announced as off since ([`announce_off`]).
+    was_on: bool,
     /// The window and its frame whose input was followed last.
     followed: Option<(ViewportId, u64)>,
 }
@@ -196,10 +199,22 @@ struct Active {
     press: Option<Press>,
 }
 
+impl Active {
+    /// Ends a press that gets no release on its canvas. An eyedropper that is on stays on for the next press, unless the field
+    /// took a color during this one.
+    fn lose_press(&mut self) {
+        if let Some(press) = self.press.take() {
+            self.sampling &= !press.spent;
+        }
+    }
+}
+
 /// A press that a canvas gives the eyedropper. Its release turns the eyedropper off.
 #[derive(Clone, Copy, Debug)]
 struct Press {
     canvas: egui::Id,
+    /// The last frame that showed the canvas.
+    shown: u64,
     /// Whether the field took a color from elsewhere during the press. The rest of it samples nothing, and no tool gets it.
     spent: bool,
 }
@@ -258,6 +273,7 @@ pub(crate) fn set_sampling(app: &mut VectorcraftApp, field: ColorField, on: bool
     }
     if let Some(active) = app.ui.color_fields.active.as_mut().filter(|active| active.field == field) {
         (active.sampling, active.press) = (on, None);
+        app.ui.color_fields.was_on = on;
     }
 }
 
@@ -269,16 +285,18 @@ pub(crate) fn stop_sampling(app: &mut VectorcraftApp) {
 }
 
 /// Follows the press that `canvas` gives the eyedropper. It starts in the first pass that `sampled` a point. Without a
-/// release on the canvas ([`sample_released`]) it ends when the button is no longer `down` in the canvas's window.
+/// release on the canvas ([`sample_released`]) it ends when the button is no longer `down` in the canvas's window, or when
+/// that canvas is no longer shown ([`begin_frame`]).
 pub(crate) fn follow_press(app: &mut VectorcraftApp, canvas: egui::Id, sampled: bool, down: bool) {
-    let Some(active) = &mut app.ui.color_fields.active else { return };
+    let fields = &mut app.ui.color_fields;
+    let Some(active) = &mut fields.active else { return };
     match active.press {
         Some(press) if press.canvas == canvas => {
             if !sampled && !down {
-                (active.sampling, active.press) = (!press.spent, None);
+                active.lose_press();
             }
         }
-        _ if sampled => active.press = Some(Press { canvas, spent: false }),
+        _ if sampled => active.press = Some(Press { canvas, shown: fields.frame, spent: false }),
         _ => {}
     }
 }
@@ -290,11 +308,13 @@ pub(crate) fn note_area(app: &mut VectorcraftApp, ui: &Ui, of: AreaOf, rect: Rec
     }
     let ctx = ui.ctx();
     let fields = &mut app.ui.color_fields;
-    if let (AreaOf::Field(field), Some(active)) = (of, &mut fields.active)
-        && active.field == field
-    {
-        active.shown = fields.frame;
-        hold_escape(app, ctx);
+    match (of, &mut fields.active) {
+        (AreaOf::Field(field), Some(active)) if active.field == field => {
+            active.shown = fields.frame;
+            hold_escape(app, ctx);
+        }
+        (AreaOf::Canvas(canvas), Some(Active { press: Some(press), .. })) if press.canvas == canvas => press.shown = fields.frame,
+        _ => {}
     }
     let fields = &mut app.ui.color_fields;
     let (viewport, frame) = (ctx.viewport_id(), ctx.cumulative_frame_nr());
@@ -302,8 +322,8 @@ pub(crate) fn note_area(app: &mut VectorcraftApp, ui: &Ui, of: AreaOf, rect: Rec
     fields.areas.push(Area { of, viewport, layer: ui.layer_id(), rect, frame });
 }
 
-/// Once a frame, before the UI shows: ends the active field when it is due ([the module](self)), and gives a finished
-/// screen pick to its field.
+/// Once a frame, before the UI shows: ends the active field when it is due ([the module](self)) and a press whose canvas is
+/// no longer shown, and gives a finished screen pick to its field.
 pub(crate) fn begin_frame(app: &mut VectorcraftApp, ctx: &Context) {
     if ctx.current_pass_index() != 0 {
         return;
@@ -314,7 +334,13 @@ pub(crate) fn begin_frame(app: &mut VectorcraftApp, ctx: &Context) {
     if current(app).is_none_or(|active| active.shown + 1 < frame) {
         app.ui.color_fields.active = None;
     }
+    if let Some(active) = &mut app.ui.color_fields.active
+        && active.press.is_some_and(|press| press.shown + 1 < frame)
+    {
+        active.lose_press();
+    }
     follow_input(app, ctx);
+    announce_off(app, ctx);
 }
 
 /// Follows the input of the window `ctx` runs a pass for, when that is not the main window, which [`begin_frame`]
@@ -322,6 +348,19 @@ pub(crate) fn begin_frame(app: &mut VectorcraftApp, ctx: &Context) {
 pub(crate) fn follow_window(app: &mut VectorcraftApp, ctx: &Context) {
     if ctx.viewport_id() != ViewportId::ROOT && ctx.current_pass_index() == 0 {
         follow_input(app, ctx);
+        announce_off(app, ctx);
+    }
+}
+
+/// Announces an eyedropper that turned off without its button, in the window that has the focus.
+fn announce_off(app: &mut VectorcraftApp, ctx: &Context) {
+    let on = sampling(app);
+    let was_on = &mut app.ui.color_fields.was_on;
+    if on {
+        *was_on = true;
+    } else if *was_on && ctx.input(|i| i.focused) {
+        *was_on = false;
+        announce(ctx, tl!("The eyedropper is off."), Politeness::Polite);
     }
 }
 

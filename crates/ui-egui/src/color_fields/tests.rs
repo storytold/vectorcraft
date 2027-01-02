@@ -913,6 +913,11 @@ fn a_press_on_a_panel_does_not_hold_the_eyedropper() {
     assert_eq!(art(&panel), before);
 }
 
+/// Whether the field took a color from elsewhere during the press that the eyedropper has; `None` without a press.
+fn spent(app: &VectorcraftApp) -> Option<bool> {
+    app.ui.color_fields.active.as_ref()?.press.map(|press| press.spent)
+}
+
 /// The canvas can lose a press without its release, such as when a dialog opens. The press then ends with the button up in
 /// that canvas's window. A canvas in another window, whose button is never down, ends nothing.
 #[test]
@@ -928,11 +933,96 @@ fn a_press_without_a_release_on_the_canvas_ends() {
         follow_press(&mut app, canvas, false, true);
         follow_press(&mut app, other, false, false);
         assert!(sampling(&app), "the button is down, picked: {picked}");
-        let spent = app.ui.color_fields.active.as_ref().and_then(|active| active.press).map(|press| press.spent);
-        assert_eq!(spent, Some(picked), "the canvas has the press");
+        assert_eq!(spent(&app), Some(picked), "the canvas has the press");
         follow_press(&mut app, canvas, false, false);
         assert_eq!(sampling(&app), on, "picked: {picked}");
     }
+}
+
+/// A press ends when another view of the document takes the place of its canvas while the button is down. A color from a
+/// panel then turns the eyedropper off at once, and a click on the canvas leaves that color alone.
+#[test]
+fn a_press_ends_when_another_view_replaces_its_canvas() {
+    let warm = Color::cmyk(0.0, 0.4, 0.8, 0.0);
+    let art_at = |panel: &Panel| panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+    for picked in [false, true] {
+        let mut app = app();
+        app.run("window.newWindow", json!({})).unwrap();
+        let mut panel = window(app);
+        panel.click("Take the Replace color from the art");
+        let at = art_at(&panel);
+        panel.press_at_next_frame(at);
+        panel.frame();
+        if picked {
+            assert!(take_color(&mut panel.app(), warm));
+        }
+        assert_eq!(spent(&panel.app()), Some(picked), "the canvas has the press");
+
+        panel.app().run("window.nextDocument", json!({})).unwrap();
+        (0..2).for_each(|_| panel.frame());
+        {
+            let app = panel.app();
+            assert_eq!((spent(&app), sampling(&app)), (None, !picked), "picked: {picked}");
+        }
+        assert!(take_color(&mut panel.app(), warm));
+        assert!(!sampling(&panel.app()), "picked: {picked}");
+        panel.release();
+        let at = art_at(&panel);
+        panel.click_at(at);
+        assert_eq!(texts(&panel).1, "cmyk 0 40 80 0", "picked: {picked}");
+    }
+}
+
+/// An eyedropper that turns off without its button is announced once: after a pick in the document or in a panel, with
+/// Escape and with the end of its field.
+#[test]
+fn an_eyedropper_that_turns_off_is_announced() {
+    const DROPPER: &str = "Take the Replace color from the art";
+    type End = fn(&mut Panel);
+    let pick: End = |panel| {
+        let at = panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+        panel.click_at(at);
+    };
+    let ends: [(&str, End, usize); _] = [
+        ("a pick in the document", pick, 1),
+        ("a swatch", |panel| click_swatch(panel, STRIP, "Warm"), 1),
+        ("Escape", |panel| panel.key(Key::Escape, Modifiers::NONE), 1),
+        ("its button", |panel| panel.click(DROPPER), 0),
+        ("another document", |panel| _ = panel.app().run("file.new", json!({"width": 200, "height": 200})).unwrap(), 1),
+    ];
+    let mut panel = window(app());
+    for (case, end, times) in ends {
+        panel.click(DROPPER);
+        assert!(sampling(&panel.app()), "{case}");
+        panel.take_said();
+        end(&mut panel);
+        (0..2).for_each(|_| panel.frame());
+        assert!(!sampling(&panel.app()), "{case}");
+        let said = panel.take_said();
+        assert_eq!(said.iter().filter(|text| *text == "The eyedropper is off.").count(), times, "{case}: {said:?}");
+    }
+}
+
+/// The window that has the focus announces it, such as a floating document window.
+#[test]
+fn the_focused_window_announces_that_the_eyedropper_is_off() {
+    use craft::ui::runtime::frame::take_output;
+
+    let ctx = crate::testing::ui_context();
+    let mut app = app();
+    set_sampling(&mut app, REPLACE, true);
+    stop_sampling(&mut app);
+    let mut said = |window: ViewportId, focused: bool| {
+        let viewports = [(window, egui::ViewportInfo::default())].into_iter().collect();
+        let input = egui::RawInput { viewport_id: window, viewports, focused, ..Default::default() };
+        let follow = if window == ViewportId::ROOT { begin_frame } else { follow_window };
+        ctx.run_ui(input, |ui| follow(&mut app, ui.ctx())).textures_delta.clear();
+        take_output(&ctx).announcements
+    };
+    let floating = ViewportId::from_hash_of("floating document window");
+    assert!(said(ViewportId::ROOT, false).is_empty());
+    assert_eq!(said(floating, true), ["The eyedropper is off."]);
+    assert!(said(ViewportId::ROOT, true).is_empty(), "the other window said it");
 }
 
 #[test]
