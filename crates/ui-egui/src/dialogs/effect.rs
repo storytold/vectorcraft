@@ -1145,6 +1145,53 @@ mod tests {
     }
 
     #[test]
+    fn generic_effect_fields_take_the_documented_upper_bound() {
+        for (effect, key, end, outside) in
+            [(DROP_SHADOW, "blur", 1000.0, 1001.0), ("stylize.feather", "radius", 1000.0, 1001.0), ("path.offsetPath", "miterLimit", 500.0, 501.0)]
+        {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+            let original = number(&mut app, key).unwrap();
+            let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+            let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, key, json!(outside)));
+            assert!(result.is_err(), "{effect}.{key} accepted {outside}");
+            assert_eq!(number(&mut app, key), Some(original), "{effect}.{key}");
+            set(&mut app, key, json!(end));
+            assert_eq!(number(&mut app, key), Some(end), "{effect}.{key}");
+
+            // A small blur or radius keeps raster work down when OK applies the effect.
+            let applied = if key == "miterLimit" { end } else { 6.0 };
+            if applied != end {
+                set(&mut app, key, json!(applied));
+            }
+            ok(&mut app);
+            assert_eq!(params(&app, node)[key].as_f64(), Some(applied), "{effect}.{key}");
+        }
+    }
+
+    #[test]
+    fn feather_keeps_an_unedited_radius_outside_the_dialog_range() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        let effect = "stylize.feather";
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        let stored = json!({"radius": 1500.0});
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        doc.node_mut(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params = stored.clone();
+        let before = steps(&app);
+
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "radius"), Some(1500.0));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none());
+        assert_eq!(params(&app, node), stored);
+        assert_eq!(steps(&app), before);
+    }
+
+    #[test]
     fn halftone_dialog_normalizes_stored_style_case() {
         let mut app = app();
         let node = rect(&mut app, 10);
