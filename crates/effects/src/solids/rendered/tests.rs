@@ -109,6 +109,24 @@ fn rotate_rendered_eligibility_checks_every_fill() {
     }
 }
 
+/// A 3D effect of an object is drawn in place of one of its fill. When only the one of the fill is in rendered mode, an
+/// offset of a group around the object gives no warning.
+#[test]
+fn a_rendered_effect_of_a_fill_that_is_not_drawn_gives_no_warning_in_a_group() {
+    for (shaded, want) in [(true, vec![]), (false, vec![PATHS_ONLY.to_owned()])] {
+        let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+        let mut n = solid_square(super::super::EXTRUDE, Color::BLACK, json!({}));
+        n.id = doc.alloc_id();
+        n.appearance.effects[0].visible = shaded;
+        let rendered = crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
+        n.appearance.fill_mut().unwrap().effects.push(rendered);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n.clone())]);
+        group.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({})).unwrap());
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        assert_eq!(rendered_warnings(&doc, &n), want, "a shaded effect of the object: {shaded}");
+    }
+}
+
 #[test]
 fn later_pathfinder_uses_shaded_faces_and_reports_the_fallback() {
     let doc = vectorcraft_doc::Document::new(400.0, 400.0);

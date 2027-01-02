@@ -634,14 +634,21 @@ fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
 }
 
 /// An incomplete effect of an object at 0% opacity gives a picture no warning, whether the object, its group or its layer
-/// has that opacity. In a page knockout group the object still hides what is behind it, so it counts.
+/// has that opacity. In a knockout group or page the object still hides what is behind it, so it counts.
 #[test]
 fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
+    use vectorcraft_doc::Knockout;
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
 
-    for (clear, knockout, want) in
-        [("nothing", false, 1), ("the object", false, 0), ("the group", false, 0), ("the layer", false, 0), ("the object", true, 1)]
-    {
+    for (clear, knockout, want) in [
+        ("nothing", "nothing", 1),
+        ("the object", "nothing", 0),
+        ("the group", "nothing", 0),
+        ("the layer", "nothing", 0),
+        ("the object", "the page", 1),
+        ("the object", "the group", 1),
+        ("the object", "another group", 0),
+    ] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
         let [object, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
@@ -655,7 +662,18 @@ fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
                 _ => d.layers[0].id,
             };
             d.node_mut(id).unwrap().opacity = if clear == "nothing" { 1.0 } else { 0.0 };
-            d.page_knockout = knockout;
+            d.page_knockout = knockout == "the page";
+            if knockout == "the group" {
+                d.node_mut(NodeId(group)).unwrap().knockout = Knockout::On;
+            }
+            if knockout == "another group" {
+                let mut beside = Node::group(d.alloc_id(), vec![]);
+                beside.knockout = Knockout::On;
+                let mut member = d.node(other).unwrap().clone();
+                member.id = d.alloc_id();
+                beside.children_mut().unwrap().push(Arc::new(member));
+                d.insert(Some(d.layers[0].id), 0, beside).unwrap();
+            }
             Ok(())
         })
         .unwrap();
@@ -664,7 +682,42 @@ fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
             let out = s.execute(command, &params).unwrap();
             let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
             let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
-            assert_eq!(got, want, "0% opacity: {clear}, page knockout: {knockout}, {command}");
+            assert_eq!(got, want, "0% opacity: {clear}, knockout: {knockout}, {command}");
+        }
+    }
+}
+
+/// An incomplete effect of a member of a group with a Transform effect counts in a picture where the group draws the
+/// member. With a Warp, which bends the members together, it counts wherever the member is.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_in_a_group_where_its_effect_draws_it() {
+    use vectorcraft_render::effects::{INCOMPLETE_EFFECTS, new_effect};
+
+    for (x, effect, params, want) in [
+        (400.0, "distort.transform", json!({"moveH": 5}), 0),
+        (400.0, "distort.transform", json!({"moveH": -350}), 1),
+        (20.0, "distort.transform", json!({"moveH": 5}), 1),
+        (400.0, "warp.arc", json!({"bend": 10}), 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // The long object shows on the artboard wherever the effect moves it.
+        let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+        let object = super::rect(&mut s, x, 20.0, 20.0, 20.0);
+        let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            d.node_mut(object).unwrap().appearance.effects = vec![absent];
+            d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect(effect, &params).unwrap()];
+            Ok(())
+        })
+        .unwrap();
+        for (command, export) in [("document.export", json!({"format": "png", "artboard": 0})), ("document.exportForWeb", json!({"format": "png24"}))]
+        {
+            let out = s.execute(command, &export).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "a member at {x}, {effect} {params}, {command}");
         }
     }
 }

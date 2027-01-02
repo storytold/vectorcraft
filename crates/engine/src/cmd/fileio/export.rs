@@ -523,7 +523,7 @@ pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: Hi
 /// [`shown_art`], where `masked` says whether the file draws opacity masks. Then the art leaves out the objects
 /// that a mask hides in all of `regions`.
 pub(super) fn shown_art_in(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, masked: bool) -> Document {
-    shown_art_cropped(doc, regions, hidden, ArtboardCrop::Shown { masked, trims_effects: false })
+    shown_art_cropped(doc, regions, hidden, ArtboardCrop::Shown { masked, elsewhere: MembersElsewhere::Whole })
 }
 
 /// [`shown_art`] with the art over `regions` that `crop` keeps.
@@ -1233,7 +1233,7 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
     if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
         return vec![];
     }
-    let crop = ArtboardCrop::Shown { masked: held.masks, trims_effects: true };
+    let crop = ArtboardCrop::Shown { masked: held.masks, elsewhere: MembersElsewhere::FacesOut };
     let mut shown = shown_art_cropped(&with_rendered_instances(doc).without_template_layers(), regions, held.hidden, crop);
     let in_images = if held.non_printing { None } else { empty_non_printing_layers(&mut shown, held) };
     let mut warnings = shaded_faces_warnings_in(&shown, held);
@@ -1537,13 +1537,15 @@ pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mu
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    loses_effect_in(&scoped, &held_art_over(&raster_art_over_any(&scoped, regions), &[], held), held)
+    let over = raster_art_over_any(&scoped, regions);
+    loses_effect_in(&scoped, &held_art_over(&over, &[], held, MembersElsewhere::Whole), held)
 }
 
 /// `doc` with the art shown in `regions` ([`shown_art_in`]) that `held` lets a file hold. Template layers are left
-/// out. An empty region list includes the whole document.
-fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
-    let mut shown = shown_art_in(doc, regions, held.hidden, held.masks);
+/// out. `elsewhere` is for the members that a group draws outside the regions. An empty region list includes the whole
+/// document.
+fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, elsewhere: MembersElsewhere) -> Document {
+    let mut shown = shown_art_cropped(doc, regions, held.hidden, ArtboardCrop::Shown { masked: held.masks, elsewhere });
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
@@ -1557,9 +1559,10 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) ->
 /// files it uses. Each live object may make as much as when it is drawn, and an effect that does not fit in the
 /// limit on the whole check counts as incomplete ([`leaves_drawn_effect_incomplete`]).
 /// The art of one picture takes nothing from what the effects in another may make. Members of a clip
-/// group outside its clipping path do not count, and neither do objects at 0% opacity that a picture without them
-/// leaves out ([`leave_out_clear_art`]). The art of a brush counts for the strokes that draw with it. `None` checks
-/// the whole document, and an empty list no art ([`Encoded::areas`]).
+/// group outside its clipping path do not count. Neither do the effects of a member that its group draws outside the
+/// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
+/// opacity do not count in a picture that leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
+/// strokes that draw with it. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1572,7 +1575,7 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         let doc = &*doc.without_template_sublayers();
         let scoped = vectorcraft_brush::with_placed_brushes(doc);
         let shows_in = |regions: &[craft_geom::Rect]| {
-            let mut shown = held_art_over(&scoped, regions, held);
+            let mut shown = held_art_over(&scoped, regions, held, MembersElsewhere::EffectsOff);
             if !held.clear {
                 leave_out_clear_art(&mut shown);
             }
@@ -1587,17 +1590,17 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
 }
 
 /// Leaves out of the layers of `doc` the objects at 0% opacity that a picture shows nothing of. They stay where they
-/// can change other art: in a document with a knockout, as clipping paths, and in live objects and in groups and layers
-/// with a look of their own.
+/// can change other art: as members of a knockout group or page, unless their knockout shape follows their opacity, as
+/// clipping paths, and in live objects and in groups and layers with a look of their own.
 fn leave_out_clear_art(doc: &mut Document) {
-    use vectorcraft_doc::Knockout;
     use vectorcraft_render::effects::holds_or_clips_members;
 
-    /// `art` without these objects. Nothing is copied where there are none.
-    fn leave_out(art: &mut Vec<Arc<Node>>, clip: Option<usize>) {
+    /// `art`, whose objects knock each other out with `knockout`, without these objects. Nothing is copied where there
+    /// are none.
+    fn leave_out(art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: bool) {
         let mut at = 0;
         art.retain(|n| {
-            let stays = clip == Some(at) || n.opacity > 0.0 || n.opacity.is_nan();
+            let stays = clip == Some(at) || n.opacity > 0.0 || n.opacity.is_nan() || knockout && !n.knockout_shape;
             at += 1;
             stays
         });
@@ -1609,15 +1612,13 @@ fn leave_out_clear_art(doc: &mut Document) {
             {
                 continue;
             }
-            let clip = n.clipping_path_index();
+            let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout));
             if let Some(members) = Arc::make_mut(n).children_mut() {
-                leave_out(members, clip);
+                leave_out(members, clip, knockout);
             }
         }
     }
-    if !doc.page_knockout && !doc.any_node(|n| n.knockout == Knockout::On || n.knockout_shape) {
-        leave_out(&mut doc.layers, None);
-    }
+    leave_out(&mut doc.layers, None, doc.page_knockout);
 }
 
 /// `doc` with the art of the brushes that its strokes draw with, in a file that holds `held`. `None` when no
@@ -2472,12 +2473,22 @@ enum ArtboardCrop {
     Shown {
         /// Whether opacity masks are drawn and can hide the objects that have them.
         masked: bool,
-        /// Whether the 3D members that the effects of a group draw elsewhere come out of it.
-        trims_effects: bool,
+        elsewhere: MembersElsewhere,
     },
     BeforeRasterEffects {
         raster_symbols: bool,
     },
+}
+
+/// What becomes of the members that the effects of a group or layer draw outside the regions.
+#[derive(Clone, Copy)]
+enum MembersElsewhere {
+    /// They stay as they are.
+    Whole,
+    /// Those that can have 3D effects in Rendered mode come out of the group.
+    FacesOut,
+    /// They stay with their own effects turned off, so that the effects of the group still have all the members.
+    EffectsOff,
 }
 
 fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_raster_effects: bool) -> Cow<'a, Document> {
@@ -2615,8 +2626,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         if !reaches(n, symbols, regions, renderer, crop) {
             return None;
         }
-        let trims = matches!(crop, ArtboardCrop::Shown { trims_effects: true, .. });
-        let shown = if trims { members_kept(n, &mut vec![], symbols, regions, renderer, crop) } else { n.clone() };
+        let whole = !matches!(crop, ArtboardCrop::Shown { elsewhere: MembersElsewhere::FacesOut | MembersElsewhere::EffectsOff, .. });
+        let shown = if whole { n.clone() } else { members_kept(n, &mut vec![], symbols, regions, renderer, crop) };
         mask_kept(shown, symbols, regions, renderer, crop, masks)
     }
     /// A group or layer around the objects that [`members_kept`] looks at.
@@ -2627,9 +2638,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         map: craft_geom::Affine,
         clip: Option<&'a Arc<Node>>,
     }
-    /// `n` without the members that can have 3D effects and that its effects, and those of the groups and layers
-    /// `around` it, draw outside `regions`. The members stay when such an effect reads them together
-    /// ([`members_map`]). The effects around a hidden member leave it in its place.
+    /// `n` without what `crop` takes from the members ([`MembersElsewhere`]) that its effects, and those of the groups
+    /// and layers `around` it, draw outside `regions`. The members stay as they are when such an effect reads them
+    /// together ([`members_map`]). The effects around a hidden member leave it in its place.
     fn members_kept<'a>(
         n: &'a Arc<Node>,
         around: &mut Vec<Around<'a>>,
@@ -2640,6 +2651,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     ) -> Arc<Node> {
         let Some(children) = n.children().filter(|_| n.visible) else { return n.clone() };
         let Some(map) = members_map(symbols.document(), n) else { return n.clone() };
+        let effects_off = matches!(crop, ArtboardCrop::Shown { elsewhere: MembersElsewhere::EffectsOff, .. });
         let clip = n.clipping_path_index();
         let skipped = if clip.is_some() { 0 } else { children.len().saturating_sub(n.editing_children().len()) };
         let mut empty = Node::clone(n);
@@ -2651,14 +2663,16 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         around.push(Around { empty, map, clip: clip.and_then(|at| children.get(at)) });
         let mut left = Vec::with_capacity(children.len());
         for (i, c) in children.iter().enumerate() {
-            if i < skipped || clip == Some(i) || !can_have_faces(c) {
+            if i < skipped || clip == Some(i) || !effects_off && !can_have_faces(c) {
                 left.push(c.clone());
-            } else if !c.visible {
-                if reaches(c, symbols, regions, renderer, crop) {
-                    left.push(c.clone());
-                }
-            } else if reaches_around(c, around, symbols, regions, renderer, crop) {
+                continue;
+            }
+            let shows =
+                if c.visible { reaches_around(c, around, symbols, regions, renderer, crop) } else { reaches(c, symbols, regions, renderer, crop) };
+            if shows {
                 left.push(members_kept(c, around, symbols, regions, renderer, crop));
+            } else if effects_off {
+                left.push(Arc::new(with_effects_off(c)));
             }
         }
         around.pop();
@@ -2667,6 +2681,16 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             *members = left;
         }
         Arc::new(out)
+    }
+    /// `n` with its effects and those of the objects in it turned off, and without their opacity masks.
+    fn with_effects_off(n: &Node) -> Node {
+        let mut n = n.clone().with_mask(None);
+        n.appearance.effects.iter_mut().for_each(|fx| fx.visible = false);
+        n.appearance.items.iter_mut().for_each(|item| item.effects_mut().iter_mut().for_each(|fx| fx.visible = false));
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(with_effects_off(c));
+        }
+        n
     }
     /// Can `n`, an object in it, or a symbol, a pattern or a brush that they draw with have a 3D effect in Rendered
     /// mode?
