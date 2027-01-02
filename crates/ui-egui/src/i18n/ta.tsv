@@ -7,6 +7,8 @@
 # The 167 rows added on 2026-12-08 for strings the European catalogs gained were reviewed by a native
 # speaker the same day, and so were the 13 rows main's translation tests asked for.
 # The 31 Language Packs rows (25 added on 2026-12-08, 6 on 2026-12-19) were reviewed by a native speaker.
+# The 200 menu rows added on 2027-01-02 were reviewed by native speakers the same day, who also chose the words of
+# the 133 older rows changed with them.
 # Product names, file extensions, keyboard keys, units, placeholders, command ids and parameter names stay unchanged.
 # Tamil integer plurals: 1 uses one, everything else other (craft-i18n's plural rule for `ta`).
 # @plural and @msgplural translations have two forms separated by |.
@@ -38,8 +40,8 @@
 	 right or left to zoom in or out  |  	 பெரிதாக்க அல்லது சிறிதாக்க வலது அல்லது இடது  |  
 	 selects several, or draws one inside an artboard)	 பலவற்றைத் தேர்ந்தெடுக்கும், அல்லது ஒரு கலைப்பலகைக்குள் ஒன்றை வரையும்)
 	 the art to add a pin  |  	 முள் சேர்க்க ஓவியத்தில்  |  
-	 the object to duplicate	 நகலெடுக்க பொருளை
-	 the object to select  |  	 தேர்ந்தெடுக்க பொருளில்  |  
+	 the object to duplicate	 பொருளை நகலெடுக்க
+	 the object to select  |  	 பொருளைத் தேர்ந்தெடுக்க  |  
 	 to add	 சேர்க்க
 	 to add a corner point  |  	 மூலைப் புள்ளி சேர்க்க  |  
 	 to add a smooth point  |  	 மென்மையான புள்ளி சேர்க்க  |  
@@ -158,6 +160,8 @@
 	3D and Materials	3D மற்றும் பொருட்கள்
 	Add as Single Graphic	ஒற்றை வரைகலையாகச் சேர்
 	Add art with Add as Single Graphic, or drop art here.	ஒற்றை வரைகலையாகச் சேர் மூலம் ஓவியத்தைச் சேர்க்கவும், அல்லது ஓவியத்தை இங்கே விடவும்.
+	Add Artboard Guides	கலைப்பலகை வழிகாட்டிகளைச் சேர்
+	Add Artboard Guides…	கலைப்பலகை வழிகாட்டிகளைச் சேர்…
 	Expand as Wireframes	கம்பிச்சட்டங்களாக விரிவாக்கு
 	Face	முகம்
 	Graphics map onto planar faces: pick the Plane or Extrude object type.	வரைகலைகள் தட்டையான முகங்களில் மட்டுமே பொருத்தப்படும்: தளம் அல்லது வெளித்தள்ளு பொருள் வகையைத் தேர்ந்தெடுக்கவும்.
@@ -225,6 +229,7 @@
 	Action Options	செயல் விருப்பங்கள்
 	Action Options…	செயல் விருப்பங்கள்…
 	Action Set:	செயல் தொகுப்பு:
+	Action Studio	செயல் கூடம்
 	Choose Align To at playback	இயக்கும்போது எதற்கு ஏற்ப சீரமைப்பது எனத் தேர்ந்தெடு
 	Align steps use the key object, key anchor or key guide when one is set.	முக்கியப் பொருள், முக்கிய நங்கூரப் புள்ளி அல்லது முக்கிய வழிகாட்டி அமைக்கப்பட்டிருந்தால், சீரமைப்புப் படிகள் அதைப் பயன்படுத்தும்.
 	With one whole object selected and no key, they use the artboard.	ஒரே ஒரு முழுப் பொருள் தேர்ந்தெடுக்கப்பட்டு, முக்கியமானது எதுவும் அமைக்கப்படாவிட்டால், அவை கலைப்பலகையைப் பயன்படுத்தும்.
@@ -249,11 +254,13 @@
 	Add Event	நிகழ்வைச் சேர்
 	Add filters from the list above	மேலே உள்ள பட்டியலிலிருந்து வடிகட்டிகளைச் சேர்க்கவும்
 	Add Font Files	எழுத்துரு கோப்புகளைச் சேர்
+	Add Font Files…	எழுத்துரு கோப்புகளைச் சேர்…
 	Add Fonts	எழுத்துருக்களைச் சேர்
 	Add Freeform Line	கட்டற்ற கோட்டைச் சேர்
 	Add Freeform Point	கட்டற்ற புள்ளியைச் சேர்
 	Add Guide	வழிகாட்டி கோட்டைச் சேர்
 	Add Guides	வழிகாட்டிகளைச் சேர்
+	Add Inscribed Circle	உள்வட்டத்தைச் சேர்
 	Add JavaScript File	JavaScript கோப்பைச் சேர்
 	Add Light	ஒளியைச் சேர்
 	Add Mesh Line	வலைக் கோட்டைச் சேர்
@@ -265,6 +272,7 @@
 	Add Points at Crossings	குறுக்கிடும் இடங்களில் புள்ளிகளைச் சேர்
 	Add Points to Segments	பகுதிகளில் புள்ளிகளைச் சேர்
 	Add Points to Segments…	பகுதிகளில் புள்ளிகளைச் சேர்…
+	Add Registration Marks	பதிவுக் குறிகளைச் சேர்
 	Add Selected Artwork (Alt: as one asset)	தேர்ந்த ஓவியத்தைச் சேர் (Alt: ஒரே சொத்தாக)
 	Add Selected Artwork as Multiple Assets	தேர்ந்த ஓவியத்தை பல சொத்துகளாகச் சேர்
 	Add Selected Artwork as One Asset	தேர்ந்த ஓவியத்தை ஒரு சொத்தாகச் சேர்
@@ -282,7 +290,11 @@
 	Add to Symbols	சின்னங்களில் சேர்
 	Add to the Current Shortcuts	தற்போதைய குறுக்குவழிகளில் சேர்
 	Add Used Colors	பயன்படுத்திய நிறங்களைச் சேர்
+	Added Fonts	சேர்த்த எழுத்துருக்கள்
+	Added Fonts…	சேர்த்த எழுத்துருக்கள்…
 	Add Selected Colors	தேர்ந்த நிறங்களைச் சேர்
+	Add Selection as Characters	தேர்வை எழுத்துகளாகச் சேர்
+	Add Selection as Characters…	தேர்வை எழுத்துகளாகச் சேர்…
 	Additional Fonts Folder	கூடுதல் எழுத்துருக் கோப்புறை
 	Additional Plug-ins Folder	கூடுதல் செருகுநிரல்கள் கோப்புறை
 	Plug-in Instruction Budget	செருகுநிரல் அறிவுறுத்தல் ஒதுக்கீடு
@@ -366,11 +378,14 @@
 	Anchor Point Tool	நங்கூரப் புள்ளி கருவி
 	Anchor Points	நங்கூரப் புள்ளிகள்
 	Anchor Points, Handle, and Bounding Box Display	நங்கூரப் புள்ளிகள், கைப்பிடி மற்றும் எல்லைப்பெட்டிக் காட்சி
-	Anchor/Path Labels	நங்கூரம்/பாதை லேபிள்கள்
+	Anchor/Path Labels	நங்கூரம்/பாதைப் பெயர்க்குறிகள்
 	Anchors	நங்கூரங்கள்
 	Anchors selected: {count}	தேர்ந்த நங்கூரங்கள்: {count}
 	Anchors:	நங்கூரங்கள்:
 	Angle	கோணம்
+	Angle Tick Step	கோண அளவுக்குறிப் படி
+	Angle Ticks for Type on a Path	பாதையில் உள்ள உரைக்கான கோண அளவுக்குறிகள்
+	Angle Ticks While Rotating	சுழற்றும்போது கோண அளவுக்குறிகள்
 	Angle:	கோணம்:
 	Angled Strokes	கோணக் தீற்றுகள்
 	Angled Strokes…	கோண தீற்றுகள்…
@@ -412,6 +427,7 @@ antiAlias	Sharp	கூர்மையான
 	Apply Graphic Style	வரைகலை பாணியைப் பயன்படுத்து
 	Apply Last Color	கடைசி நிறத்தைப் பயன்படுத்து
 	Apply Last Effect	கடைசி விளைவைப் பயன்படுத்து
+	Apply Last Filter	கடைசி வடிகட்டியைப் பயன்படுத்து
 	Apply Last Gradient	கடைசி சாய்வைப் பயன்படுத்து
 	Apply Nearest Swatch	மிக அருகிலுள்ள வண்ண மாதிரியைப் பயன்படுத்து
 	Apply Numbers	எண்களைப் பயன்படுத்து
@@ -455,6 +471,7 @@ antiAlias	Sharp	கூர்மையான
 	Arrange: Bring to Front	ஒழுங்கமை: முன்னுக்குக் கொண்டுவா
 	Arrow	அம்புக்குறி
 	Arrow (open)	அம்புக்குறி (திறந்த)
+	Arrow Marks	அம்புக்குறிகள்
 	Arrow Scale:	அம்புக்குறி அளவு விகிதம்:
 	Arrow Style:	அம்புக்குறி பாணி:
 	Arrowheads:	அம்புத் தலைகள்:
@@ -498,6 +515,7 @@ antiAlias	Sharp	கூர்மையான
 	Artwork	ஓவியம்
 	Artwork Cleanup	ஓவியச் சுத்திகரிப்பு
 	Artwork Colors	ஓவிய நிறங்கள்
+	Artwork Libraries	ஓவிய நூலகங்கள்
 	As Multiple Assets	பல சொத்துகளாக
 	As Single Asset	ஒரே சொத்தாக
 	Ascender	ஏறுமுகம்
@@ -521,6 +539,7 @@ antiAlias	Sharp	கூர்மையான
 	Author Title:	ஆசிரியர் பதவி:
 	Author:	ஆசிரியர்:
 	Auto	தானியங்கி
+	Auto Add/Delete	தானாகச் சேர்/நீக்கு
 	Auto Color	தானியங்கி நிறம்
 	Auto Grouping	தானியங்கு குழுவாக்கம்
 	Auto Leading:	தானியங்கு வரியிடைவெளி:
@@ -554,7 +573,7 @@ antiAlias	Sharp	கூர்மையான
 	B5	B5
 	Back	பின்புறம்
 	Background Color:	பின்னணி நிறம்:
-	Guide Label:	வழிகாட்டி லேபிள்:
+	Guide Label:	வழிகாட்டிப் பெயர்க்குறி:
 	Background Contents	பின்னணி உள்ளடக்கம்
 	Background Level	பின்னணி நிலை
 	Background:	பின்னணி:
@@ -675,6 +694,7 @@ arrowhead	Feather	இறகு
 	Break Link	இணைப்பைத் துண்டி
 	Break Link to Graphic Style	வரைகலை பாணியுடனான இணைப்பை உடை
 	Break Link to Symbol	சின்னத்துடனான இணைப்பை உடை
+	Break Path Text Apart	பாதை உரையைப் பிரி
 	Break Text	உரையைத் துண்டாக்கு
 	Break Text into Glyphs	உரையைக் குறியெழுத்துகளாகப் பிரி
 	Break Text into Lines	உரையை வரிகளாகப் பிரி
@@ -834,8 +854,8 @@ arrowhead	Feather	இறகு
 	Check Document	ஆவணத்தைச் சரிபார்
 	Check for Updates…	புதுப்பிப்புகளைச் சரிபார்…
 	Check Links	இணைப்புகளைச் சரிபார்
-	Check Script	ஸ்கிரிப்டைச் சரிபார்
-	Check Script…	ஸ்கிரிப்டைச் சரிபார்…
+	Check Script	நிரல்தொடரைச் சரிபார்
+	Check Script…	நிரல்தொடரைச் சரிபார்…
 	Check Selection	தேர்வைச் சரிபார்
 	Check Spelling…	எழுத்துப்பிழையைச் சரிபார்…
 	Checked	தேர்ந்தெடுக்கப்பட்டது
@@ -920,6 +940,7 @@ arrowhead	Feather	இறகு
 	Close Path…	பாதையை மூடு…
 	Close paths when ends are within	முனைகள் இதற்குள் இருக்கும்போது பாதைகளை மூடு
 	Closed	மூடியது
+	Closed Document	மூடிய ஆவணம்
 	Closing bracket with no opening one	திறக்கும் அடைப்புக்குறி இல்லாத மூடும் அடைப்புக்குறி
 	Clumped	கொத்தாக
 	Cmd	Cmd
@@ -973,6 +994,7 @@ arrowhead	Feather	இறகு
 	Color blindness – Protanopia-type	நிறக்குருடு – புரோட்டனோப்பியா வகை
 	Color blindness – Tritanopia-type	நிறக்குருடு – டிரிட்டனோப்பியா வகை
 	Show Color Vision Preview	நிறப் பார்வை முன்காட்சியைக் காட்டு
+	Show Contour Gradient Type	வெளிக்கோட்டு நிறச்சாய்வு வகையைக் காட்டு
 	Show Contrast	மாறுபாட்டைக் காட்டு
 	Protanopia	புரோட்டனோப்பியா
 	Deuteranopia	டியூட்டரனோப்பியா
@@ -1016,6 +1038,7 @@ arrowhead	Feather	இறகு
 	Color Table (4 colors)	நிற அட்டவணை (4 நிறங்கள்)
 	Color Theme	நிறத் தீம்
 	Color Themes	நிறக் கருப்பொருள்கள்
+	Color Tools	நிறக் கருவிகள்
 	Color Wheel	நிற வட்டம்
 	Hue ring	சாயல் வளையம்
 	Saturation and brightness	செறிவு மற்றும் பிரகாசம்
@@ -1024,6 +1047,7 @@ arrowhead	Feather	இறகு
 	Wheel View	வட்டக் காட்சி
 	Box View	பெட்டிக் காட்சி
 	Show Out-of-Gamut Colors	நிற வரம்புக்கு வெளியே உள்ள நிறங்களைக் காட்டு
+	Show Outside Edge Align Buttons	வெளி விளிம்புச் சீரமைப்புப் பொத்தான்களைக் காட்டு
 	Box Channel	பெட்டிச் சேனல்
 	Color box	நிறப் பெட்டி
 	Color Wheel Options	நிற வட்ட விருப்பங்கள்
@@ -1060,6 +1084,7 @@ arrowhead	Feather	இறகு
 @plural	{shown} of {n} result. Keep typing to narrow them.|{shown} of {n} results. Keep typing to narrow them.	{n} முடிவில் {shown} காட்டப்படுகிறது. குறைக்கத் தொடர்ந்து தட்டச்சு செய்யவும்.|{n} முடிவுகளில் {shown} காட்டப்படுகின்றன. அவற்றைக் குறைக்கத் தொடர்ந்து தட்டச்சு செய்யவும்.
 	Recent Commands	சமீபத்திய கட்டளைகள்
 	No recent commands	சமீபத்திய கட்டளைகள் இல்லை
+	No Recent Fonts	சமீபத்திய எழுத்துருக்கள் இல்லை
 	Type to search commands, tools, panels and effects	கட்டளைகள், கருவிகள், பலகங்கள், விளைவுகளைத் தேட தட்டச்சு செய்யவும்
 	Clear Recent Commands	சமீபத்திய கட்டளைகளை அழி
 	Search commands	கட்டளைகளைத் தேடு
@@ -1070,11 +1095,14 @@ arrowhead	Feather	இறகு
 	Commenting, filling in form fields and signing	கருத்திடுதல், படிவப் புலங்களை நிரப்புதல் மற்றும் கையொப்பமிடுதல்
 	Commits	கமிட்கள்
 	Community	சமூகம்
+	Compact Tools	நெருக்கமான கருவிகள்
 	Company	நிறுவனம்
+	Compare Fonts	எழுத்துருக்களை ஒப்பிடு
+	Compare Fonts…	எழுத்துருக்களை ஒப்பிடு…
 	Compatibility:	இணக்கத்தன்மை:
 	Compatible Gradient and Gradient Mesh Printing	சாய்வு மற்றும் சாய்வு வலை அச்சுக்கு இணக்கம்
 	Compiled or not text	தொகுக்கப்பட்ட அல்லது உரை அல்லாதது
-	Compiled script: ask its author for the .jsx file	தொகுக்கப்பட்ட ஸ்கிரிப்ட்: .jsx கோப்பை அதன் ஆசிரியரிடம் கேளுங்கள்
+	Compiled script: ask its author for the .jsx file	தொகுக்கப்பட்ட நிரல்தொடர்: .jsx கோப்பை அதன் ஆசிரியரிடம் கேளுங்கள்
 	Complement	நிரப்பு நிறம்
 	Complementary	நிரப்பு நிறங்கள்
 	Complementary 2	நிரப்பு நிறங்கள் 2
@@ -1094,6 +1122,8 @@ arrowhead	Feather	இறகு
 	Compression:	அழுத்தம்:
 	Concave	குழிவான
 	Concentric Dividers:	மையவட்டப் பிரிப்பான்கள்:
+	Concept to Vector	கருத்துருவைத் திசையனாக்கு
+	Concept to Vector…	கருத்துருவைத் திசையனாக்கு…
 	Condition identifier:	நிபந்தனை அடையாளங்காட்டி:
 	Configure Shape	வடிவத்தை உள்ளமை
 	Conflict {n} of {count}	முரண்பாடு {n} / {count}
@@ -1104,6 +1134,7 @@ arrowhead	Feather	இறகு
 	Constrain	கட்டுப்படுத்து
 	Constrain Angle	கோணத்தைக் கட்டுப்படுத்து
 	Constrain Width and Height Proportions	அகலம் மற்றும் உயர விகிதங்களைக் கட்டுப்படுத்து
+	Construction Guide Angles	கட்டுமான வழிகாட்டிக் கோணங்கள்
 	Copy Width to Height	அகலத்தை உயரத்துக்கு நகலெடு
 	Construction Guides	கட்டுமான வழிகாட்டிகள்
 	Conté Crayon	கோன்டே க்ரேயான்
@@ -1136,6 +1167,7 @@ arrowhead	Feather	இறகு
 	Convert text to outlines	உரையை வெளிரேகைகளாக மாற்று
 	Convert To Area Type	பரப்பு உரையாக மாற்று
 	Convert to Artboards	கலைப்பலகைகளாக மாற்று
+	Convert to CMY	CMY ஆக மாற்று
 	Convert to CMYK	CMYK ஆக மாற்று
 	Convert to destination	இலக்குக்கு மாற்று
 	Convert to destination (preserve numbers)	இலக்குக்கு மாற்று (எண்களைப் பாதுகாக்க)
@@ -1150,6 +1182,7 @@ arrowhead	Feather	இறகு
 	Convert to Shape	வடிவமாக மாற்றியமை
 	Convert to sRGB	sRGB ஆக மாற்றியமை
 	Convert to Straight Lines	நேர் கோடுகளாக மாற்று
+	Convert to Symbol Set	சின்னத் தொகுப்பாக மாற்று
 	Convert to Text	உரையாக மாற்று
 	Convert:	மாற்று:
 	Convex	குவிவான
@@ -1218,6 +1251,10 @@ arrowhead	Feather	இறகு
 	Create Clipping Mask	வெட்டு மறைப்பை உருவாக்கு
 	Create Compound Path From Ellipses	நீள்வட்டங்களிலிருந்து கூட்டுப் பாதை உருவாக்கு
 	Create Dimension	அளவீடு உருவாக்கு
+	Create Font	எழுத்துருவை உருவாக்கு
+	Create Font Sheet	எழுத்துரு மாதிரித் தாளை உருவாக்கு
+	Create Font Sheet…	எழுத்துரு மாதிரித் தாளை உருவாக்கு…
+	Create Font…	எழுத்துருவை உருவாக்கு…
 	Create from Guides	வழிகாட்டிகளிலிருந்து உருவாக்கு
 	Create from Selection	தேர்விலிருந்து உருவாக்கு
 	Create From:	இதிலிருந்து உருவாக்கு:
@@ -1243,10 +1280,12 @@ arrowhead	Feather	இறகு
 	Number of Tiles:	ஓடுகளின் எண்ணிக்கை:
 	Constrain Ratio:	விகிதத்தைக் கட்டுப்படுத்து:
 	Result:	முடிவாக:
+	Resume Recording	பதிவை மீண்டும் தொடங்கு
 	Resize Using Percentages	சதவீதங்களைப் பயன்படுத்தி அளவை மாற்று
 	Delete Raster	ராஸ்டரை நீக்கு
 	Delete Removes Anchor Points and Keeps Paths Joined	நீக்கு, நங்கூரப் புள்ளிகளை அகற்றி பாதைகளை இணைந்தபடியே வைத்திருக்கும்
 	Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there.	நீக்கு, தேர்ந்தெடுத்த நங்கூரப் புள்ளிகளை அகற்றி, ஒவ்வொன்றையும் சுற்றியுள்ள வளைவுக்கோட்டை மீண்டும் பொருத்தும்; அங்கே பாதையைத் திறக்காது.
+	Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there. Edit › Clear and other tools follow this setting too.	நீக்கு, தேர்ந்த நங்கூரப் புள்ளிகளை அகற்றி, அங்கே பாதையைத் திறப்பதற்குப் பதிலாக ஒவ்வொன்றையும் சுற்றியுள்ள வளைவுக்கோட்டை மீண்டும் பொருத்தும். திருத்து › அழி என்பதும் பிற கருவிகளும் இந்த அமைப்பைப் பின்பற்றும்.
 	Use Ratio	விகிதத்தைப் பயன்படுத்து
 	Create Object Mosaic…	பொருள் மொசைக் உருவாக்கு…
 	Create Outlines	வெளிரேகைகளை உருவாக்கு
@@ -1255,6 +1294,8 @@ arrowhead	Feather	இறகு
 	Create PDF layers from top-level layers	மேல்நிலை அடுக்குகளிலிருந்து PDF அடுக்குகளை உருவாக்கு
 	Create PDF-Compatible File	PDF-இணக்கமான கோப்பை உருவாக்கு
 	Create Report	அறிக்கை உருவாக்கு
+	Create Screen Print Marks	திரை அச்சுக் குறிகளை உருவாக்கு
+	Create Screen Print Marks…	திரை அச்சுக் குறிகளை உருவாக்கு…
 	Create Slice	துண்டை உருவாக்கு
 	Create Slice from Selection	தேர்விலிருந்து துண்டை உருவாக்கு
 	Create Slices from Guides	வழிகாட்டிகளிலிருந்து துண்டுகளை உருவாக்கு
@@ -1301,7 +1342,9 @@ page-box	Trim	இறுதி அளவு
 	Crystallize…	படிகமாக்கு…
 	CSS Properties	CSS பண்புகள்
 	Ctrl	Ctrl
+	Ctrl Locks the Rotation Line to an Axis	Ctrl சுழற்சிக் கோட்டை ஓர் அச்சில் நிலைநிறுத்தும்
 	Currency & Symbols	நாணயங்களும் குறியீடுகளும்
+	Currency Tokens	நாணய வில்லைகள்
 	Current Brush	தற்போதைய தூரிகை
 	Current Color	தற்போதைய நிறம்
 	Current Colors	தற்போதைய நிறங்கள்
@@ -1324,6 +1367,7 @@ page-box	Trim	இறுதி அளவு
 	Cut Path at Selected Anchor Points	தேர்ந்த நங்கூரப் புள்ளிகளில் பாதையை வெட்டு
 	Cutout	வெட்டுருவம்
 	Cutout…	வெட்டுப்பகுதி…
+	Cutting	வெட்டுதல்
 	Cyan	சியான்
 	Czech	செக்
 	Danish	டேனிஷ்
@@ -1480,6 +1524,7 @@ page-box	Trim	இறுதி அளவு
 	Detail:	விவரம்:
 	Devices	சாதனங்கள்
 	Dialog	உரையாடல் பெட்டி
+	Dialogue UI	உரையாடல் இடைமுகம்
 	Diameter:	விட்டம்:
 	Diamond	சாய்சதுரம்
 	Diamond (open)	வைரம் (திறந்த)
@@ -1558,6 +1603,8 @@ page-box	Trim	இறுதி அளவு
 	Dock to Right	வலப்புறம் நிலைநிறுத்து
 	Dock Toolbar	கருவிப்பட்டியை நிலைநிறுத்து
 	Float Toolbar	கருவிப்பட்டியை மிதக்கவிடு
+	Flood Fill Artboards	கலைப்பலகைகளை முழுவதும் நிரப்பு
+	Flood Fill Artboards…	கலைப்பலகைகளை முழுவதும் நிரப்பு…
 	Control Bar Options	கட்டுப்பாட்டுப் பட்டி விருப்பங்கள்
 	Tool Options	கருவி விருப்பங்கள்
 	Object Options	பொருள் விருப்பங்கள்
@@ -1567,6 +1614,7 @@ page-box	Trim	இறுதி அளவு
 	Document Options	ஆவண விருப்பங்கள்
 	Dock Control Bar	கட்டுப்பாட்டுப் பட்டியை நிலைநிறுத்து
 	Document	ஆவணம்
+	Document Bar	ஆவணப் பட்டி
 	Document Color Mode	ஆவண நிறப் பயன்முறை
 	Document Health Check	ஆவண நலச் சரிபார்ப்பு
 	Document Info	ஆவணத் தகவல்
@@ -1607,12 +1655,14 @@ page-box	Trim	இறுதி அளவு
 	Double Right Quotation Marks	இரட்டை வலது மேற்கோள் குறிகள்
 	Double Slash	இரட்டைச் சாய்வு
 	Double-click	இருமுறை சொடுக்கு
+	Double-Click Adds Anchor Points	இருமுறை சொடுக்கினால் நங்கூரப் புள்ளிகள் சேரும்
 	Double-click to edit	திருத்த இருமுறை சொடுக்கவும்
 	Double-click to edit the characters' paint	எழுத்துகளின் வண்ணத்தைத் திருத்த இருமுறை சொடுக்கு
 	Double-click to insert	செருக இருமுறை சொடுக்கு
 	Double-click to rename	பெயர் மாற்ற இருமுறை சொடுக்கு
 	Double-click to replace	மாற்ற இருமுறை சொடுக்கவும்
 	Click to replace	மாற்றிட சொடுக்கவும்
+	Click to Select	தேர்ந்தெடுக்கச் சொடுக்கு
 	Show all alternates in the Glyphs panel	வரியுருக்கள் பலகத்தில் எல்லா மாற்றுகளையும் காட்டு
 	Show Character Alternates	எழுத்து மாற்றுகளைக் காட்டு
 	Double-click to target the contents	உள்ளடக்கத்தை இலக்காக்க இருமுறை சொடுக்கு
@@ -1639,8 +1689,9 @@ page-box	Trim	இறுதி அளவு
 	Drag to float as a toolbar	கருவிப்பட்டியாக மிதக்க இழுக்கவும்
 	Drag to float the toolbar	கருவிப்பட்டியை மிதக்க இழுக்கவும்
 	Drag to move	நகர்த்த இழுக்கவும்
+	Drag to the right to select only the objects fully inside the box, or to the left to select every object it touches.	பெட்டிக்குள் முழுமையாக உள்ள பொருட்களை மட்டும் தேர்ந்தெடுக்க வலப்பக்கம் இழுக்கவும்; பெட்டி தொடும் ஒவ்வொரு பொருளையும் தேர்ந்தெடுக்க இடப்பக்கம் இழுக்கவும்.
 	Drag to the window's left or right edge to dock	நிலைநிறுத்த, சாளரத்தின் இடது அல்லது வலது விளிம்புக்கு இழுக்கவும்
-	Drag values or labels. Double-click a value to type.	மதிப்புகளையோ லேபிள்களையோ இழுக்கவும். தட்டச்சு செய்ய மதிப்பின் மீது இருமுறை சொடுக்கு.
+	Drag values or labels. Double-click a value to type.	மதிப்புகளையோ பெயர்க்குறிகளையோ இழுக்கவும். தட்டச்சு செய்ய மதிப்பின் மீது இருமுறை சொடுக்கு.
 	Draw	வரை
 	Draw Behind	பின்னால் வரை
 	Draw Dashed Lines as Solid Lines	கோடிட்ட வரிகளைத் திடமான வரிகளாக வரை
@@ -1652,6 +1703,7 @@ page-box	Trim	இறுதி அளவு
 	Drawer menu	டிராயர் மெனு
 	Drawing : real size — 1:10 labels 1 unit on the page as 10.	வரைதல்: உண்மை அளவு — 1:10 பக்கத்தின் 1 அலகை 10 எனக் குறிக்கும்.
 	Drawing Mode	வரைதல் பயன்முறை
+	Drawing Spacing Guides	வரைதல் இடைவெளி வழிகாட்டிகள்
 	Drop	விடு
 	Drop Artwork	ஓவியத்தை இழுத்து விடு
 	Drop here to take it out of its group	அதன் குழுவிலிருந்து வெளியே எடுக்க இங்கே விடவும்
@@ -1678,6 +1730,7 @@ page-box	Trim	இறுதி அளவு
 	Duplicate Graphic Style	வரைகலை பாணியை நகலெடு
 	Duplicate Item	உருப்படியை நகலெடு
 	Duplicate Layer	அடுக்கை நகலாக்கு
+	Duplicate Linked	இணைப்புடன் நகலாக்கு
 	Duplicate Objects	நகல் பொருட்கள்
 	Duplicate Paragraph Style	பத்தி பாணியை நகலெடு
 	Duplicate Rows	வரிசைகளை நகலெடு
@@ -1741,6 +1794,7 @@ page-box	Trim	இறுதி அளவு
 	Edit Data Set…	தரவுத் தொகுப்பைத் திருத்து…
 	Edit Envelope	உறையைத் திருத்து
 	Edit Freeform Point	கட்டற்ற புள்ளியைத் திருத்து
+	Edit Generated Art…	உருவாக்கப்பட்ட ஓவியத்தைத் திருத்து…
 	Edit Gradient	சாய்வைத் திருத்து
 	Edit Opacity Mask	ஒளிபுகாநிலை முகமூடியைத் திருத்து
 	Edit or Apply Color Group	வண்ணக் குழுவைத் திருத்து அல்லது பயன்படுத்து
@@ -1752,6 +1806,8 @@ page-box	Trim	இறுதி அளவு
 	Edit Pattern	வடிவமாதிரியைத் திருத்து
 	Edit PDF Preset	PDF முன்னமைவைத் திருத்து
 	Edit Perspective Grid	முன்னோக்குக் கட்டத்தைத் திருத்து
+	Edit Points Only	புள்ளிகளை மட்டும் திருத்து
+	Edit Points Only…	புள்ளிகளை மட்டும் திருத்து…
 	Edit Print Preset	அச்சு முன்னமைவைத் திருத்து
 	Edit selected paths	தேர்ந்த பாதைகளைத் திருத்து
 	Edit selected paths within	தேர்ந்த பாதைகளை இதற்குள் திருத்து
@@ -1859,6 +1915,7 @@ page-box	Trim	இறுதி அளவு
 	Eraser Tool	அழிப்பான் கருவி
 	Error	பிழை
 	Esc	Esc
+	Essentials	அடிப்படைகள்
 	estimated memory {memory}	மதிப்பிடப்பட்ட நினைவகம் {memory}
 	Even	சம
 	Even Fields	இரட்டைப் புலங்கள்
@@ -1953,11 +2010,14 @@ page-box	Trim	இறுதி அளவு
 	Export Perspective Grid Presets	முன்னோக்குக் கட்ட முன்னமைவுகளை ஏற்றுமதி செய்
 	Export Preset:	ஏற்றுமதி முன்னமைவு:
 	Export Preset…	முன்னமைவை ஏற்றுமதி செய்…
+	Export Print and Cut PDFs	அச்சு மற்றும் வெட்டு PDF-களை ஏற்றுமதி செய்
+	Export Print and Cut PDFs…	அச்சு மற்றும் வெட்டு PDF-களை ஏற்றுமதி செய்…
 	Export Presets	முன்னமைவுகளை ஏற்றுமதி செய்
 	Export Print Presets	அச்சு முன்னமைவுகளை ஏற்றுமதி செய்
 	Export Selected Art Only	தேர்ந்த ஓவியத்தை மட்டும் ஏற்றுமதி செய்
 	Export Selected CSS…	தேர்ந்த CSS ஐ ஏற்றுமதி செய்…
 	Export Selection	தேர்வை ஏற்றுமதி செய்
+	Export Selection as Multiple Assets…	தேர்வைப் பல சொத்துகளாக ஏற்றுமதி செய்…
 	Export Selection…	தேர்வை ஏற்றுமதி செய்…
 	Export Settings	அமைப்புகளை ஏற்றுமதி செய்
 	Export the selected assets (else all of them)	தேர்ந்த சொத்துகளை ஏற்றுமதி செய் (இல்லையெனில் அனைத்தையும்)
@@ -2071,7 +2131,10 @@ page-box	Trim	இறுதி அளவு
 	Replace With:	இதனால் மாற்று:
 	Replace & Find	மாற்றிக் கண்டுபிடி
 	Replace All	அனைத்தையும் மாற்று
+	Replace Artwork	ஓவியத்தை மாற்று
 	Match Case	பெரிய/சிறிய எழுத்தைப் பொருத்து
+	Match Objects	பொருட்களை ஒத்ததாக்கு
+	Match Objects…	பொருட்களை ஒத்ததாக்கு…
 	Find Whole Word	முழுச் சொல்லைக் கண்டுபிடி
 	Search Backwards	பின்னோக்கித் தேடு
 	Check Hidden Layers	மறைக்கப்பட்ட அடுக்குகளைச் சரிபார்
@@ -2092,6 +2155,7 @@ page-box	Trim	இறுதி அளவு
 	Reset Retype Panel	மறுதட்டச்சு பலகத்தை மீட்டமை
 	List Matching Fonts	பொருந்தும் எழுத்துருக்களைப் பட்டியலிடு
 	Retype Preview	மறுதட்டச்சு முன்காட்சி
+	Retype to Editable Text	திருத்தக்கூடிய உரையாக மறுதட்டச்சு செய்
 @msg	`count` must be a whole number from 1 to 96	`count` 1 முதல் 96 வரையிலான ஒரு முழு எண்ணாக இருக்க வேண்டும்
 @msg	`size` must be small, medium or large	`size` small, medium அல்லது large ஆக இருக்க வேண்டும்
 @msg	`text` must be a string of at most 100 characters	`text` அதிகபட்சம் 100 எழுத்துகள் கொண்ட உரைச்சரமாக இருக்க வேண்டும்
@@ -2126,6 +2190,7 @@ page-box	Trim	இறுதி அளவு
 	Fit in View	காட்சிக்குள் பொருத்து
 	Fit in Window	சாளரத்தில் பொருத்து
 	Fit on Screen	திரைக்குப் பொருத்து
+	Fit Text to Path	உரையைப் பாதைக்குப் பொருத்து
 	Fit to Artwork Bounds	ஓவிய எல்லைகளுக்கு ஏற்ப பொருத்து
 	Fit to Corners and Ends	மூலைகளுக்கும் முனைகளுக்கும் பொருத்து
 	Fit to Page	பக்கத்திற்கு ஏற்ப பொருத்து
@@ -2238,6 +2303,7 @@ page-box	Trim	இறுதி அளவு
 	Retry	மீண்டும் முயல்
 	Show License Text	உரிம உரையைக் காட்டு
 	Show Notice	சட்ட அறிவிப்பைக் காட்டு
+	Show Object Centers	பொருள் மையங்களைக் காட்டு
 @plural	{n} style|{n} styles	{n} பாணி|{n} பாணிகள்
 	{styles}, {size}	{styles}, {size}
 @plural	{n} style installed|{n} styles installed	{n} பாணி நிறுவப்பட்டுள்ளது|{n} பாணிகள் நிறுவப்பட்டுள்ளன
@@ -2273,6 +2339,7 @@ page-box	Trim	இறுதி அளவு
 	Any language	எந்த மொழியும்
 	Any script	எந்த எழுத்துமுறையும்
 	Apply {family}	{family} எழுத்துருவைப் பயன்படுத்து
+	Apply {filter}	“{filter}” வடிகட்டியைப் பயன்படுத்து
 	Cancel the download of {family}	{family} பதிவிறக்கத்தை ரத்துசெய்
 	Families	குடும்பங்கள்
 	Clear Filters	வடிகட்டிகளை அழி
@@ -2303,6 +2370,7 @@ page-box	Trim	இறுதி அளவு
 	Couldn't check for a newer font list. Showing the list from {date}.	புதிய எழுத்துருப் பட்டியல் உள்ளதா எனப் பார்க்க இயலவில்லை. {date} தேதியிட்ட பட்டியல் காட்டப்படுகிறது.
 	Loading fonts…	எழுத்துருக்களை ஏற்றுகிறது…
 	Looking for installed fonts…	நிறுவப்பட்ட எழுத்துருக்களைத் தேடுகிறது…
+	Loot Chests	புதையல் பெட்டிகள்
 	More options for {family}	{family} எழுத்துருவுக்கான மேலும் விருப்பங்கள்
 	{shown} of {total} families	குடும்பங்கள்: {total} இல் {shown}
 	No installed fonts match	நிறுவப்பட்ட எழுத்துருக்கள் எதுவும் பொருந்தவில்லை
@@ -2347,6 +2415,7 @@ page-box	Trim	இறுதி அளவு
 	Allow font downloads?	எழுத்துருப் பதிவிறக்கங்களை அனுமதிக்கவா?
 	Downloads stay allowed until you turn them off.	நீங்கள் முடக்கும் வரை பதிவிறக்கங்கள் அனுமதிக்கப்பட்டிருக்கும்.
 	Craft Font Manager downloads {family} ({size}) from {source}, and checks every file before using it.	Craft Font Manager {source} மூலத்திலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
+	Crafting Stations	கைவினை நிலையங்கள்
 	Craft Font Manager downloads {family} ({size}) from {host}, the server of {source}, a source you added, and checks every file before using it.	Craft Font Manager, நீங்கள் சேர்த்த மூலமான {source} இன் சேவையகம் {host} இலிருந்து {family} ({size}) எழுத்துருவைப் பதிவிறக்கி, பயன்படுத்தும் முன் ஒவ்வொரு கோப்பையும் சரிபார்க்கும்.
 	Download from {source}?	{source} மூலத்திலிருந்து பதிவிறக்கவா?
 	The Craft apps only setting couldn't be applied: {error}	“Craft செயலிகள் மட்டும்” அமைப்பைப் பயன்படுத்த இயலவில்லை: {error}
@@ -2378,6 +2447,7 @@ page-box	Trim	இறுதி அளவு
 	Fonts whose licence doesn't allow embedding are not copied.	உட்பொதிக்க உரிமம் அனுமதிக்காத எழுத்துருக்கள் நகலெடுக்கப்படாது.
 	For Fractions:	பின்ன எண்களுக்கு:
 	Force	கட்டாயப்படுத்து
+	Force Snap to Grid	கட்டத்துடன் பொருத்துவதைக் கட்டாயமாக்கு
 	Forced Line Break	கட்டாய வரி முறிவு
 	Foreground Level	முன்புற நிலை
 	Forget Import Matches	இறக்குமதிப் பொருத்தங்களை மறந்துவிடு
@@ -2461,11 +2531,13 @@ page-box	Trim	இறுதி அளவு
 	Select Similar Options	ஒத்தவற்றைத் தேர்ந்தெடுக்கும் விருப்பங்கள்
 	Global Process Color	பொது செயல்முறை நிறம்
 	Global Process Color, CMYK	பொது செயல்முறை நிறம், CMYK
+	Global Rulers	பொது அளவுகோல்கள்
 	Glow Amount	ஒளிர்வு அளவு
 	Glow Brightness	ஒளிர்வுப் பிரகாசம்
 	Glow Size	ஒளிர்வு அளவு
 	Glowing Edges	ஒளிரும் விளிம்புகள்
 	Glowing Edges…	ஒளிரும் ஓரங்கள்…
+	Glyph	குறியெழுத்து
 	glyph {id}	குறியெழுத்து {id}
 	Glyph Bounds	குறியெழுத்து எல்லைகள்
 	Glyph Scaling:	குறியெழுத்து அளவாக்கம்:
@@ -2527,8 +2599,8 @@ page-box	Trim	இறுதி அளவு
 	Divisions	பிரிவுகள்
 	Tick Marks	அளவுக்குறிகள்
 	Tick Marks per Division	ஒரு பிரிவுக்கான அளவுக்குறிகள்
-	Draw Tick Marks Between Labels	லேபிள்களுக்கு இடையே அளவுக்குறிகளை வரை
-	Add Labels	லேபிள்களைச் சேர்
+	Draw Tick Marks Between Labels	பெயர்க்குறிகளுக்கு இடையே அளவுக்குறிகளை வரை
+	Add Labels	பெயர்க்குறிகளைச் சேர்
 	Maximum must be more than Minimum.	அதிகபட்சம் குறைந்தபட்சத்தை விட அதிகமாக இருக்க வேண்டும்.
 	Column Graph	நெடுவரிசை வரைபடம்
 	Stacked Column Graph	அடுக்கிய நெடுவரிசை வரைபடம்
@@ -2579,8 +2651,11 @@ page-box	Trim	இறுதி அளவு
 	Gridline every	ஒவ்வொரு கட்டக்கோடும்
 	Gridline every:	கட்டக் கோடு ஒவ்வொரு:
 	Grids In Back	கட்டங்கள் பின்னால்
+	Grids in Back	கட்டங்கள் பின்னால்
 	Grit Textures	சொரசொரப்பு இழையமைப்புகள்
 	Group	குழுவாக்கு
+	Group by Row	வரிசை வாரியாகக் குழுவாக்கு
+	Group by Row…	வரிசை வாரியாகக் குழுவாக்கு…
 	Group Overlapping Objects	ஒன்றின்மேல் ஒன்றான பொருட்களைக் குழுவாக்கு
 	Group Selection	குழுத் தேர்வு
 	Group Selection Tool	குழுத் தேர்வு கருவி
@@ -2589,6 +2664,8 @@ page-box	Trim	இறுதி அளவு
 	Grout Width	சாந்து அகலம்
 	Growth:	வளர்ச்சி:
 	Guide	வழிகாட்டி
+	Guide Grid	வழிகாட்டிக் கட்டம்
+	Guide Grid…	வழிகாட்டிக் கட்டம்…
 	Guides	வழிகாட்டி கோடுகள்
 	Guides & Grid	வழிகாட்டிகளும் கட்டமும்
 	Gujarati	குஜராத்தி
@@ -2598,6 +2675,8 @@ page-box	Trim	இறுதி அளவு
 	H:	கி:
 	Ha	Ha
 	Hair Space	மயிரிழை இடைவெளி
+	Hairline Slivers	மயிரிழைக் கீற்றுகள்
+	Hairline Slivers…	மயிரிழைக் கீற்றுகள்…
 	Half Arrow (left)	அரை அம்புக்குறி (இடது)
 	Half Arrow (right)	அரை அம்புக்குறி (வலது)
 	Half Circle	அரை வட்டம்
@@ -2622,11 +2701,18 @@ page-box	Trim	இறுதி அளவு
 	Harmony Rules	இணக்க விதிகள்
 	Harmony Rules:	இணக்க விதிகள்:
 	Harmony Sets	இணக்கத் தொகுப்புகள்
+	Has no effect while Allow Snapping is off.	“பொருத்துதலை அனுமதி” அணைக்கப்பட்டிருக்கும்போது இதனால் எந்த விளைவும் இல்லை.
+	Has no effect while Constrain Angle is not 0.	“கோணத்தைக் கட்டுப்படுத்து” 0 ஆக இல்லாதபோது இதனால் எந்த விளைவும் இல்லை.
+	Has no effect while Pixel Preview is off.	பிக்சல் முன்காட்சி அணைக்கப்பட்டிருக்கும்போது இதனால் எந்த விளைவும் இல்லை.
+	Has no effect while Smart Guides is off.	திறன்மிகு வழிகாட்டி கோடுகள் அணைக்கப்பட்டிருக்கும்போது இதனால் எந்த விளைவும் இல்லை.
+	Has no effect while Snap to Grid is off.	“கட்டத்துடன் பொருத்து” அணைக்கப்பட்டிருக்கும்போது இதனால் எந்த விளைவும் இல்லை.
+	Hazard Signs	அபாயக் குறிகள்
 	HDTV 1080p	HDTV 1080p
 	HDTV 720p	HDTV 720p
 	Head:	தலை:
 	Health Check	நலச் சரிபார்ப்பு
 	Heart	இதயம்
+	Heavy Blur	அதிக மங்கல்
 	Heavy Ink	அடர் மை
 	Height	உயரம்
 	Height:	உயரம்:
@@ -2648,23 +2734,32 @@ page-box	Trim	இறுதி அளவு
 	Hide Bar	பட்டையை மறை
 	Hide Bounding Box	எல்லைப்பெட்டியை மறை
 	Hide Code	குறியீட்டை மறை
+	Hide Contour Gradient Type	வெளிக்கோட்டு நிறச்சாய்வு வகையை மறை
 	Hide Corner Widget	மூலை விட்ஜெட்டை மறை
 	Hide Shape Widgets	வடிவ விட்ஜெட்டுகளை மறை
 	Show Shape Widgets	வடிவ விட்ஜெட்டுகளைக் காட்டு
 	Hide Corner Widget for angles greater than	இதைவிடப் பெரிய கோணங்களுக்கு மூலை விட்ஜெட்டை மறை
+	Hide Curvature Comb	வளைவுத்தன்மைச் சீப்பை மறை
+	Hide East Asian Options	கிழக்கு ஆசிய விருப்பங்களை மறை
 	Hide Edges	ஓரங்களை மறை
 	Hide Extension Lines	நீட்டிப்புக் கோடுகளை மறை
 	Hide Font Height Options	எழுத்துரு உயர விருப்பங்களை மறை
+	Hide Font Metric Guides	எழுத்துரு அளவீட்டு வழிகாட்டிகளை மறை
 	Hide Gradient Annotator	சாய்வு குறிப்பானை மறை
 	Hide Grid	கட்டத்தை மறை
 	Hide Guides	வழிகாட்டிகளை மறை
 	Hide Hidden Characters	மறைக்கப்பட்ட எழுத்துகளை மறை
+	Hide Indic Options	இந்திய விருப்பங்களை மறை
 	Hide Live Paint Gaps	நேரடி வண்ண இடைவெளிகளை மறை
+	Hide Missing Links	விடுபட்ட இணைப்புகளை மறை
 	Hide Note	குறிப்பை மறை
+	Hide Object Centers	பொருள் மையங்களை மறை
 	Hide Options	விருப்பங்களை மறை
 	Hide Others	மற்றவற்றை மறை
+	Hide Outside Edge Align Buttons	வெளி விளிம்புச் சீரமைப்புப் பொத்தான்களை மறை
 	Hide Presets	முன்னமைவுகளை மறை
 	Hide Print Tiling	அச்சு ஓடு அமைப்பை மறை
+	Hide Push Together Buttons	ஒன்றாகத் தள்ளும் பொத்தான்களை மறை
 	Hide Rulers	அளவுகோல்களை மறை
 	Hide Slices	துண்டுகளை மறை
 	Hide Snap to Glyph Options	குறியெழுத்துடன் பொருத்தும் விருப்பங்களை மறை
@@ -2703,6 +2798,8 @@ page-box	Trim	இறுதி அளவு
 	Highlight:	முன்னிலைப்படுத்தல்:
 	Hindi	இந்தி
 	History	வரலாறு
+	History Limit	வரலாற்று வரம்பு
+	History Limit…	வரலாற்று வரம்பு…
 	History Options…	வரலாற்று விருப்பங்கள்…
 	History States	வரலாற்று நிலைகள்
 	Hold	பிடி
@@ -2765,6 +2862,7 @@ page-box	Trim	இறுதி அளவு
 	Images Only	படங்கள் மட்டும்
 	Images:	படங்கள்:
 	Images: link to the file instead of only embedding it.	படங்கள்: உட்பொதிப்பதற்குப் பதிலாக கோப்புடன் இணைக்கவும்.
+	Impact Bursts	தாக்க வெடிப்புகள்
 	Import Data Sets…	தரவுத் தொகுப்புகளை இறக்குமதி செய்…
 	Import Data…	தரவை இறக்குமதி செய்…
 	Import Export Presets	ஏற்றுமதி முன்னமைவுகளை இறக்குமதி செய்
@@ -2912,8 +3010,10 @@ page-box	Trim	இறுதி அளவு
 	Kashidas	காஷிதாக்கள்
 	Keep a link to an image file instead of only embedding it	படக் கோப்பை உட்பொதிப்பதற்குப் பதிலாக அதற்கான இணைப்பை வைத்திருக்கவும்
 	Keep both sides the same width	இரு பக்கங்களையும் ஒரே அகலத்தில் வைத்திரு
+	Keep Bounding Box Square to the Page	எல்லைப்பெட்டியைப் பக்கத்திற்கு நேராக வைத்திரு
 	Keep Formatting	வடிவமைப்பை வைத்திரு
 	Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required.	எந்த ஆவணத்திலும் பயன்படுத்த வரைகலைகள், நிறங்கள் மற்றும் உரை பாணிகளை இங்கே வைத்திருக்கவும். நூலகங்கள் இந்தக் கணினியில் சேமிக்கப்படுகின்றன — கணக்கு தேவையில்லை.
+	Keep Handle Angles When Reshaping Segments	பகுதிகளை மறுவடிவமைக்கும்போது கைப்பிடிக் கோணங்களை வைத்திரு
 	Keep Handles	கைப்பிடிகளை வைத்திரு
 	Keep Original	அசலை வைத்திரு
 	Keep Plain Text	எளிய உரையை வைத்திரு
@@ -2971,6 +3071,7 @@ page-box	Trim	இறுதி அளவு
 	Lasso Tool	லாசோ கருவி
 	Last	கடைசி
 	Last Artboard	கடைசிக் கலைப்பலகை
+	Last Closed	கடைசியாக மூடியது
 	Status Bar Show	நிலைப்பட்டியில் காட்டு
 	Artboard Name	கலைப்பலகைப் பெயர்
 	Current Tool	தற்போதைய கருவி
@@ -2983,6 +3084,7 @@ page-box	Trim	இறுதி அளவு
 	Last Effect: {}	கடைசி விளைவு: {}
 	Last Effect: {name}	கடைசி விளைவு: {name}
 	Last Effect…	கடைசி விளைவு…
+	Last Filter…	கடைசி வடிகட்டி…
 	Last Page	கடைசிப் பக்கம்
 	Latin	லத்தீன்
 	Latin Extended	நீட்டிக்கப்பட்ட லத்தீன்
@@ -3030,6 +3132,7 @@ page-box	Trim	இறுதி அளவு
 	Letterhead A4	லெட்டர்ஹெட் A4
 	Letterhead Letter	லெட்டர்ஹெட் லெட்டர்
 	letters	எழுத்துகள்
+	Level Guides While Rotating	சுழற்றும்போது சமநிலை வழிகாட்டிகள்
 	Levels	மட்டங்கள்
 	Levels…	மட்டங்கள்…
 	LF (macOS, Linux)	LF (macOS, Linux)
@@ -3139,6 +3242,8 @@ page-box	Trim	இறுதி அளவு
 	Reset Actions	செயல்களை மீட்டமை
 	Replace the current actions with the default set?	தற்போதைய செயல்களை இயல்புநிலைத் தொகுப்பால் மாற்றவா?
 	Append adds the default set after the current sets instead.	பின்சேர், அதற்குப் பதிலாக, இயல்புநிலைத் தொகுப்பைத் தற்போதைய தொகுப்புகளுக்குப் பிறகு சேர்க்கும்.
+	Application Bar	செயலிப் பட்டி
+	Application Frame	செயலிச் சட்டகம்
 	Append	பின்சேர்
 	Load Color Profile…	நிற சுயவிவரத்தை ஏற்று…
 	Load EPS into Clipboard	EPS ஐ கிளிப்போர்டுக்கு ஏற்று
@@ -3215,6 +3320,8 @@ page-box	Trim	இறுதி அளவு
 	Make Intertwine	பின்னிப்பிணைப்பை உருவாக்கு
 	Make Live Paint	நேரடி வண்ணத்தை உருவாக்கு
 	Make Mask	முகமூடியை உருவாக்கு
+	Make Numbers Sequence	எண் தொடரை உருவாக்கு
+	Make Numbers Sequence…	எண் தொடரை உருவாக்கு…
 	Make Opacity Mask	ஒளிபுகாநிலை முகமூடியை உருவாக்கு
 	Make Pattern	வடிவமாதிரியை உருவாக்கு
 	Make Pixel Perfect	பிக்சல் துல்லியமாக்கு
@@ -3240,11 +3347,14 @@ page-box	Trim	இறுதி அளவு
 	Manually	கைமுறையாக
 	Marathi	மராத்தி
 	Mark as trapped	கவ்வப்பட்டதாகக் குறி
+	Mark Bounds of Each	ஒவ்வொன்றின் எல்லைகளையும் குறி
+	Mark Bounds of Each…	ஒவ்வொன்றின் எல்லைகளையும் குறி…
 	Mark Older Files as [Converted] When Opened	திறக்கும்போது பழைய கோப்புகளை [மாற்றப்பட்டது] எனக் குறி
 	Marker…	குறியீடு…
 	Marks	குறிகள்
 	Marks and Bleed	குறிகளும் வெட்டுக்கு வெளிப் பகுதியும்
 	Marks and Bleeds	குறிகளும் வெட்டுக்கு வெளிப் பகுதிகளும்
+	Marks the nearest point that a click could cut, even while the pointer is not on it.	சுட்டி அதன் மேல் இல்லாதபோதும், ஒரு சொடுக்கு வெட்டக்கூடிய மிக அருகிலுள்ள புள்ளியைக் குறித்துக் காட்டும்.
 	Mask	மறைப்பு
 	Match	பொருத்தம்
 	Match User Interface Brightness	பயனர் இடைமுகப் பிரகாசத்துடன் பொருத்து
@@ -3262,8 +3372,9 @@ page-box	Trim	இறுதி அளவு
 	Measure	அளவிடு
 	Measure & Inspect	அளவிடு & ஆய்வுசெய்
 	Measure & Inspect Tool	அளவீடு & ஆய்வுக் கருவி
+	Measure Closest Distance	மிகக் குறைந்த தூரத்தை அளவிடு
 	Measure Tool	அளவீட்டுக் கருவி
-	Measurement Labels	அளவீட்டு லேபிள்கள்
+	Measurement Labels	அளவீட்டுப் பெயர்க்குறிகள்
 	Media	ஊடகம்
 	Medium	நடுத்தர
 	Medium (150 ppi)	நடுத்தர (150 ppi)
@@ -3331,6 +3442,7 @@ page-box	Trim	இறுதி அளவு
 	Mixed line endings	கலந்த வரி முடிவுகள்
 	Mixed Objects	கலந்த பொருட்கள்
 	Mobile	கைப்பேசி
+	Mockup	மாதிரிக் காட்சி
 	Mode	முறை
 	Mode:	முறை:
 	Model	மாதிரி
@@ -3342,6 +3454,8 @@ page-box	Trim	இறுதி அளவு
 	Modify	திருத்தியமை
 	Mojikumi	Mojikumi
 	Mojikumi Set	Mojikumi தொகுப்பு
+	Mojikumi Settings	Mojikumi அமைப்புகள்
+	Mojikumi Settings…	Mojikumi அமைப்புகள்…
 	YakumonoHankaku	YakumonoHankaku
 	GyomatsuYakumonoHankaku	GyomatsuYakumonoHankaku
 	GyomatsuYakumonoZenkaku	GyomatsuYakumonoZenkaku
@@ -3414,7 +3528,7 @@ page-box	Trim	இறுதி அளவு
 	Name:	பெயர்:
 	Name* @ 66.67 % (RGB/Preview)	பெயர்* @ 66.67 % (RGB/முன்காட்சி)
 	Name* @ 66.67% (RGB/Preview)	பெயர்* @ 66.67% (RGB/முன்காட்சி)
-	Names the script builds as it runs: {count}	ஸ்கிரிப்ட் இயங்கும்போது உருவாக்கும் பெயர்கள்: {count}
+	Names the script builds as it runs: {count}	நிரல்தொடர் இயங்கும்போது உருவாக்கும் பெயர்கள்: {count}
 	Navigate	வழிநடத்து
 	Navigator	வழிசெலுத்தி
 	Navigator Panel Options	வழிசெலுத்தி பலக விருப்பங்கள்
@@ -3436,8 +3550,9 @@ page-box	Trim	இறுதி அளவு
 	Needs nothing beyond plain JavaScript	வெறும் JavaScript தவிர வேறெதுவும் தேவையில்லை
 	Needs the desktop app	கணினிச் செயலி தேவை
 	Needs the document model	ஆவண மாதிரி தேவை
-	Needs the script language's own objects or directives	ஸ்கிரிப்ட் மொழியின் சொந்தப் பொருட்கள் அல்லது உத்தரவுகள் தேவை
+	Needs the script language's own objects or directives	நிரல்தொடர் மொழியின் சொந்தப் பொருட்கள் அல்லது உத்தரவுகள் தேவை
 	Negative	எதிர்மறை
+	Neon & Glow	நியான் & ஒளிர்வு
 	Neon Glow	நியான் ஒளிர்வு
 	Neon Glow…	நியான் ஒளிர்வு…
 	Nesting too deep to follow	பின்தொடர முடியாத அளவுக்கு ஆழமான உள்ளமைவு
@@ -3556,7 +3671,7 @@ page-box	Trim	இறுதி அளவு
 	No results	முடிவுகள் இல்லை
 	No saved themes	சேமிக்கப்பட்ட கருப்பொருள்கள் இல்லை
 	No saved views (View → New View…)	சேமிக்கப்பட்ட காட்சிகள் இல்லை (காட்சி → புதிய காட்சி…)
-	No script has kept file access.	எந்த ஸ்கிரிப்டும் கோப்பு அணுகலை வைத்திருக்கவில்லை.
+	No script has kept file access.	எந்த நிரல்தொடரும் கோப்பு அணுகலை வைத்திருக்கவில்லை.
 	No selection	தேர்வு இல்லை
 	No Selection	தேர்வு இல்லை
 	No Slices	துண்டுகள் இல்லை
@@ -3577,8 +3692,8 @@ page-box	Trim	இறுதி அளவு
 	Normal Screen Mode	சாதாரண திரைப் பயன்முறை
 	Normal Text	இயல்பான உரை
 	Norwegian	நார்வேஜியன்
-	Not a script for the reference app	குறிப்புச் செயலிக்கான ஸ்கிரிப்ட் அல்ல
-	Not followed: outside the script's folder	பின்பற்றப்படவில்லை: ஸ்கிரிப்ட் கோப்புறைக்கு வெளியே
+	Not a script for the reference app	குறிப்புச் செயலிக்கான நிரல்தொடர் அல்ல
+	Not followed: outside the script's folder	பின்பற்றப்படவில்லை: நிரல்தொடர் கோப்புறைக்கு வெளியே
 	Not found	கிடைக்கவில்லை
 	not known yet	இன்னும் தெரியவில்லை
 	Not read	படிக்கப்படவில்லை
@@ -3611,6 +3726,7 @@ page-box	Trim	இறுதி அளவு
 	Object Name	பொருளின் பெயர்
 	Object Properties	பொருளின் பண்புகள்
 	Object Selection by Path Only	பாதை மூலம் மட்டும் பொருள் தேர்வு
+	Object Tools	பொருள் கருவிகள்
 	Object types: {names}	பொருள் வகைகள்: {names}
 	Objects	பொருட்கள்
 	Objects on Path	பாதையிலுள்ள பொருட்கள்
@@ -3645,6 +3761,7 @@ page-box	Trim	இறுதி அளவு
 	OK	சரி
 	Omit	தவிர்
 	On	இயக்கம்
+	On a selected path, a click on a segment adds an anchor point, and a click on an anchor point deletes it.	தேர்ந்த பாதையில், ஒரு பகுதியைச் சொடுக்கினால் நங்கூரப் புள்ளி சேரும்; ஒரு நங்கூரப் புள்ளியைச் சொடுக்கினால் அது நீக்கப்படும்.
 	On Artboards	கலைப்பலகைகளில்
 	On Both Sides	இரு பக்கங்களிலும்
 	On Copy	நகலெடுக்கும்போது
@@ -3688,6 +3805,7 @@ page-box	Trim	இறுதி அளவு
 	Open a document to see its graphic styles.	அதன் வரைகலை பாணிகளைக் காண ஓர் ஆவணத்தைத் திறக்கவும்.
 	Open a document to see its history.	அதன் வரலாற்றைக் காண ஓர் ஆவணத்தைத் திறக்கவும்.
 	Open a document to see its swatches.	அதன் வண்ண மாதிரிகளைக் காண ஓர் ஆவணத்தைத் திறக்கவும்.
+	Open Action Studio	செயல் கூடத்தைத் திற
 	Open Brush Library	தூரிகை நூலகத்தைத் திற
 	Open Document	ஆவணத்தைத் திற
 	Open Documents As Tabs	ஆவணங்களைத் தாவல்களாகத் திற
@@ -3761,10 +3879,12 @@ page-box	Trim	இறுதி அளவு
 	Original	மூலம்
 	Original: click to restore	அசல்: மீட்டெடுக்க சொடுக்கவும்
 	Other	மற்றவை
+	Other Angle Tick Step…	வேறு கோண அளவுக்குறிப் படி…
 	Other Layers	பிற அடுக்குகள்
 	Other Libraries	பிற நூலகங்கள்
 	Other Library…	பிற நூலகம்…
-	Other Script…	பிற ஸ்கிரிப்ட்…
+	Other Script…	பிற நிரல்தொடர்…
+	Other Shift Step While Rotating…	சுழற்றும்போது வேறு Shift படி…
 	Out of Gamut Warning	வரம்புக்கு வெளியே எச்சரிக்கை
 	Out of Web Color Warning	இணைய நிறத்திற்கு வெளியே எச்சரிக்கை
 	Out Tangent Handles	வெளி தொடுகோடு கைப்பிடிகள்
@@ -3853,6 +3973,8 @@ page-box	Trim	இறுதி அளவு
 	Paragraph Styles	பத்திப் பாணிகள்
 	Paragraph Symbol	பத்தி குறியீடு
 	Paragraph:	பத்தி:
+	Parallel Offset	இணைநகல்
+	Parallel Offset Tool	இணைநகல் கருவி
 	Parametric Shape	அளவுரு சார்ந்த வடிவம்
 	Parametric Shape Tool	அளவுருசார் வடிவக் கருவி
 	Parse Color	நிறத்தைப் பாகுபடுத்து
@@ -3929,6 +4051,7 @@ page-box	Trim	இறுதி அளவு
 	Pattern Type	வடிவமாதிரி வகை
 	Patterns	வடிவமாதிரிகள்
 	Pause For	இடைநிறுத்தம்
+	Pause Recording	பதிவை இடைநிறுத்து
 	PDF	PDF
 	PDF 1.3 files have no transparency: the preset flattens it.	PDF 1.3 கோப்புகளில் வெளிப்படைத்தன்மை இல்லை: முன்னமைவு அதைத் தட்டையாக்கும்.
 	PDF 1.7	PDF 1.7
@@ -4030,6 +4153,7 @@ page-box	Trim	இறுதி அளவு
 	Insert Stop…	நிறுத்தத்தைச் செருகு…
 	Insert Stop	நிறுத்தத்தைச் செருகு
 	Record Stop	நிறுத்தத்தைப் பதிவுசெய்
+	Recorded Operations	பதிவுசெய்த செயல்பாடுகள்
 	Allow Continue	தொடர அனுமதி
 	Continue	தொடர்
 	Continue Action	செயலைத் தொடர்
@@ -4077,6 +4201,8 @@ page-box	Trim	இறுதி அளவு
 	Plug-in…	செருகுநிரல்…
 	Plug-ins	செருகுநிரல்கள்
 	Plug-ins & Scratch Disks	செருகுநிரல்கள் & தற்காலிக வட்டுகள்
+	Plug-ins That Didn't Load	ஏற்றப்படாத செருகுநிரல்கள்
+	Plug-ins That Didn't Load…	ஏற்றப்படாத செருகுநிரல்கள்…
 	Plus	கூட்டல் குறி
 	Point Sample	புள்ளி மாதிரி
 	Point Text	புள்ளி உரை
@@ -4162,6 +4288,8 @@ page-box	Trim	இறுதி அளவு
 	Pressure	அழுத்தம்
 	Preview	முன்காட்சி
 	Preview:	முன்காட்சி:
+	Previews the curve to the pointer before you place the next point.	நீங்கள் அடுத்த புள்ளியை வைக்கும் முன், சுட்டி வரையிலான வளைவுக்கோட்டை முன்காட்சியாகக் காட்டும்.
+	Previews the next segment from the last anchor to the pointer before you click. The Quick Pen and Smart Pen tools use this setting too.	நீங்கள் சொடுக்கும் முன், கடைசி நங்கூரத்திலிருந்து சுட்டி வரையிலான அடுத்த பகுதியை முன்காட்சியாகக் காட்டும். விரைவுப் பேனா, திறன்மிகு பேனா கருவிகளும் இந்த அமைப்பைப் பயன்படுத்தும்.
 	Preview (1 inch on the page)	முன்காட்சி (பக்கத்தில் 1 அங்குலம்)
 	Preview All Layers	அனைத்து அடுக்குகளையும் முன்காட்சி காண்
 	Preview in Browser	உலாவியில் முன்காட்சி காண்
@@ -4205,6 +4333,7 @@ page-box	Trim	இறுதி அளவு
 	Print Tiling Pages	அச்சு ஓடு அமைப்புப் பக்கங்கள்
 	Print Tiling Tool	அச்சு ஓடு அமைப்புக் கருவி
 	Print…	அச்சிடு…
+	Prioritize Snap Targets Over Grid	கட்டத்தைவிடப் பொருத்தும் இலக்குகளுக்கு முன்னுரிமை கொடு
 	Printer	அச்சுப்பொறி
 	Printer mark type:	அச்சுப்பொறிக் குறி வகை:
 	Printer profile:	அச்சுப்பொறி சுயவிவரம்:
@@ -4216,6 +4345,7 @@ page-box	Trim	இறுதி அளவு
 	Printing allowed:	அச்சிட அனுமதி:
 	Problems	சிக்கல்கள்
 	Process Color	செயல்முறை நிறம்
+	Production Preflight	உற்பத்தி முன்சோதனை
 	Profile Cover 1500×500	சுயவிவர அட்டை 1500×500
 	Profile inclusion:	சுயவிவரச் சேர்க்கை:
 	Profile:	சுயவிவரம்:
@@ -4254,6 +4384,7 @@ page-box	Trim	இறுதி அளவு
 	Quality {quality}	தரம் {quality}
 	Quality:	தரம்:
 	Quarter Space	கால் இடைவெளி
+	Quest Marks	சாகசப் பணிக் குறிகள்
 	Quick Actions	விரைவுச் செயல்கள்
 	Quickly start a new file	புதிய கோப்பை விரைவாகத் தொடங்கு
 	Quit VectorCraft	VectorCraft இலிருந்து வெளியேறு
@@ -4278,6 +4409,8 @@ page-box	Trim	இறுதி அளவு
 	Ramp:	ஏற்றம்:
 	Random	சீரற்ற
 	Randomize Colors	நிறங்களை சீரற்றதாக்கு
+	Randomize Fill Colors	நிரப்பு நிறங்களைச் சீரற்றதாக்கு
+	Randomize Fill Colors…	நிரப்பு நிறங்களைச் சீரற்றதாக்கு…
 	Randomize Opacity	ஒளிபுகாமையைச் சீரற்றதாக்கு
 	Randomize Opacity…	ஒளிபுகாநிலையைச் சீரற்றதாக்கு…
 	Randomly change color order	நிறங்களின் வரிசையை சீரற்ற முறையில் மாற்று
@@ -4401,6 +4534,8 @@ page-box	Trim	இறுதி அளவு
 	Relative	சார்புநிலை
 	Relative Colorimetric	சார்புநிலை நிற அளவியல்
 	Release	விடுவி
+	Release All Containers	அனைத்துக் கொள்கலன்களையும் விடுவி
+	Release All Containers…	அனைத்துக் கொள்கலன்களையும் விடுவி…
 	Release Blend	கலப்பை விடுவி
 	Release Clipping Mask	வெட்டி எடுத்தல் மறைப்பை விடுவி
 	Release Compound Path	கூட்டுப் பாதையை விடுவி
@@ -4429,7 +4564,7 @@ page-box	Trim	இறுதி அளவு
 	Each Link Separately	ஒவ்வொரு இணைப்பையும் தனித்தனியாக
 	Selected Instances	தேர்ந்த நிகழ்வுகள்
 	All Instances	அனைத்து நிகழ்வுகளும்
-	Missing Links from This Folder	இந்தக் கோப்புறையிலிருந்து காணாத இணைப்புகள்
+	Missing Links from This Folder	இந்தக் கோப்புறையிலிருந்து விடுபட்ட இணைப்புகள்
 @msg	scope {v} is not each|selected|all|missingInFolder	scope {v} என்பது each|selected|all|missingInFolder இல் ஒன்றல்ல
 @msg	scope each and paths go together: paths lists entries of ids and path, in place of ids, path and folder	scope each உம் paths உம் சேர்ந்தே வர வேண்டும்: ids, path, folder ஆகியவற்றுக்குப் பதிலாக, paths ஆனது ids, path கொண்ட பதிவுகளைப் பட்டியலிடும்
 @msg	paths entry {i} needs path and ids (object ids no other entry has)	paths இல் உள்ள {i} ஆம் பதிவுக்கு path, ids இரண்டும் தேவை (வேறு எந்தப் பதிவிலும் இல்லாத பொருள் ids)
@@ -4495,12 +4630,14 @@ page-box	Trim	இறுதி அளவு
 	Rename…	பெயர்மாற்று…
 	Render Threads (-1 = Automatic)	காட்சியாக்கும் இழைகள் (-1 = தானியங்கு)
 	Rendering intent:	காட்சியாக்க நோக்கம்:
+	Reopen Closed Document	மூடிய ஆவணத்தை மீண்டும் திற
 	Reorder	மறுவரிசைப்படுத்து
 	Reorder Appearance	தோற்றத்தை மறுவரிசைப்படுத்து
 	Reorder Appearance Item	தோற்ற உருப்படியை மறுவரிசைப்படுத்து
 	Reorder Artboards	கலைப்பலகைகளை மறுவரிசைப்படுத்து
 	Repeat	திரும்பச் செய்
 	Repeat {name}	{name} ஐ மீண்டும் செய்
+	Repeater	மீள்செய்கையாக்கி
 	Repeat Objects	மீள்செய்கைப் பொருட்கள்
 	Repeat Options	மீள்செய்கை விருப்பங்கள்
 	Repeat Pathfinder	வழிகாட்டியை மீண்டும் செய்
@@ -4525,17 +4662,19 @@ page-box	Trim	இறுதி அளவு
 	Replace with Top Object…	மேல் பொருளைக் கொண்டு மாற்று…
 	Replace:	மாற்று:
 	Replace…	மாற்று…
+	Replay Recorded Operation	பதிவுசெய்த செயல்பாட்டை மீண்டும் இயக்கு
+	Replay {name}	“{name}” மீண்டும் இயக்கு
 	Replaces the saved preset of that name.	அந்தப் பெயரிலுள்ள சேமிக்கப்பட்ட முன்னமைவை மாற்றும்.
 	Report copied	அறிக்கை நகலெடுக்கப்பட்டது
 	Require a password to open the document	ஆவணத்தைத் திறக்க கடவுச்சொல் தேவை
 	Reselect	மீண்டும் தேர்ந்தெடு
 	Reset	மீட்டமை
 	Reset {}	{} ஐ மீட்டமை
-	Reset {name}	{name} ஐ மீட்டமை
+	Reset {name}	மீட்டமை: {name}
 	Reset all	அனைத்தையும் மீட்டமை
 	Reset all 3D settings to their defaults.	அனைத்து 3D அமைப்புகளையும் அவற்றின் இயல்புநிலைக்கு மீட்டமை.
 	Reset all Revolve settings to their defaults.	அனைத்து சுழற்சி அமைப்புகளையும் அவற்றின் இயல்புநிலைக்கு மீட்டமை.
-	Reset Automation	Automation ஐ மீட்டமை
+	Reset Automation	தானியக்கத்தை மீட்டமை
 	Reset Bar Position	பட்டை நிலையை மீட்டமை
 	Bar Actions	பட்டைச் செயல்கள்
 	Reset Bar Actions	பட்டைச் செயல்களை மீட்டமை
@@ -4544,14 +4683,14 @@ page-box	Trim	இறுதி அளவு
 	Rotate Bounding Box…	எல்லைப்பெட்டியைச் சுழற்று…
 	Reset Envelope Mesh	உறை வலையை மீட்டமை
 	Reset Envelope Shape	உறை வடிவத்தை மீட்டமை
-	Reset Essentials	Essentials ஐ மீட்டமை
-	Reset Essentials Classic	Essentials Classic ஐ மீட்டமை
+	Reset Essentials	அடிப்படைகளை மீட்டமை
+	Reset Essentials Classic	பாரம்பரிய அடிப்படைகளை மீட்டமை
 	Reset Fold Angle	மடிப்புக் கோணத்தை மீட்டமை
 	Reset Horizontal Scale	கிடைமட்ட அளவை மீட்டமை
 	Reset Keyboard Shortcuts	விசைப்பலகை குறுக்குவழிகளை மீட்டமை
-	Reset Layout	Layout ஐ மீட்டமை
+	Reset Layout	அமைப்பை மீட்டமை
 	Reset OpenType Features	OpenType அம்சங்களை மீட்டமை
-	Reset Painting	Painting ஐ மீட்டமை
+	Reset Painting	ஓவியத்தை மீட்டமை
 	Reset Panel	பலகத்தை மீட்டமை
 	Reset Preferences	விருப்பத்தேர்வுகளை மீட்டமை
 	Export Preferences…	ஏற்றுமதி விருப்பத்தேர்வுகள்…
@@ -4562,7 +4701,7 @@ page-box	Trim	இறுதி அளவு
 	Import Preferences	விருப்பத்தேர்வுகளை இறக்குமதி செய்
 	Search Preferences	விருப்பத்தேர்வுகளில் தேடு
 	No settings found	அமைப்புகள் எதுவும் கிடைக்கவில்லை
-	Reset Printing and Proofing	Printing and Proofing ஐ மீட்டமை
+	Reset Printing and Proofing	அச்சிடுதலையும் சரிபார்ப்பையும் மீட்டமை
 	Reset Profiles	சுயவிவரங்களை மீட்டமை
 	Arrowheads	அம்புத் தலைகள்
 	Edit Arrowheads	அம்புத் தலைகளைத் திருத்து
@@ -4593,11 +4732,11 @@ page-box	Trim	இறுதி அளவு
 	Reset to Inverse	தலைகீழுக்கு மீட்டமை
 	Reset to Linear	நேரியலுக்கு மீட்டமை
 	Reset to White, Black	வெள்ளை, கறுப்புக்கு மீட்டமை
-	Reset Tracing	Tracing ஐ மீட்டமை
+	Reset Tracing	தடமறிதலை மீட்டமை
 	Reset Tracking and Kerning	எழுத்துவரிசை இடைவெளியையும் எழுத்திடைவெளியையும் மீட்டமை
 	Reset Transform	உருமாற்றத்தை மீட்டமை
-	Reset Typography	Typography ஐ மீட்டமை
-	Reset Web	Web ஐ மீட்டமை
+	Reset Typography	அச்சுக்கலையை மீட்டமை
+	Reset Web	இணையத்தை மீட்டமை
 	Reset with Mesh	வலையுடன் மீட்டமை
 	Reset with Mesh…	வலையுடன் மீட்டமை…
 	Reset with Warp	சிதைவுடன் மீட்டமை
@@ -4619,6 +4758,7 @@ page-box	Trim	இறுதி அளவு
 	Resize Slice	துண்டின் அளவை மாற்று
 	Resize Type Area	உரைப் பரப்பின் அளவை மாற்று
 	Resolution:	தெளிவுத்திறன்:
+	Resource Nodes	வள இடங்கள்
 	Responsive	பதிலளிக்கும்
 	Restore	மீளமை
 	Restore every preference to its default (applied on OK)	ஒவ்வொரு விருப்பத்தேர்வையும் அதன் இயல்புநிலைக்கு மீட்டெடு (சரி என்பதில் பயன்படுத்தப்படும்)
@@ -4626,17 +4766,19 @@ page-box	Trim	இறுதி அளவு
 	How far an arrow key moves the selection; with Shift, it moves ten times as far.	ஓர் அம்புக்குறி விசை தேர்வை எவ்வளவு தூரம் நகர்த்தும் என்பது; Shift உடன், அது பத்து மடங்கு தூரம் நகர்த்தும்.
 	The angle of the axes that arrow keys move along and that Shift holds drawing and moving to.	அம்புக்குறி விசைகள் எந்த அச்சுகளின் வழியே நகர்த்துமோ, Shift எந்த அச்சுகளுக்கு வரைதலையும் நகர்த்துதலையும் கட்டுப்படுத்துமோ, அந்த அச்சுகளின் கோணம்.
 	The corner radius the Rounded Rectangle tool draws with; changing the radius while drawing changes this value too.	வட்ட மூலை செவ்வகக் கருவி வரையும் மூலை ஆரம்; வரையும்போது ஆரத்தை மாற்றினால் இந்த மதிப்பும் மாறும்.
-	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	ஸ்கிரிப்டிலிருந்து வருவது போல நிலை எதுவும் கொடுக்கப்படாதபோது, ஒட்டு நகலை வலப்புறமும் கீழேயும் எவ்வளவு தூரம் நகர்த்தும் என்பது; செயலியில் உள்ள ஒட்டு அதைக் காட்சியின் மையத்தில் வைக்கும்.
+	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	நிரல்தொடரிலிருந்து வருவது போல நிலை எதுவும் கொடுக்கப்படாதபோது, ஒட்டு நகலை வலப்புறமும் கீழேயும் எவ்வளவு தூரம் நகர்த்தும் என்பது; செயலியில் உள்ள ஒட்டு அதைக் காட்சியின் மையத்தில் வைக்கும்.
 	Stops the Pen tool from deleting the anchor you click on a selected path, or adding one where you click its segment.	தேர்ந்தெடுத்த பாதையில் நீங்கள் சொடுக்கும் நங்கூரத்தைப் பேனா கருவி நீக்குவதையும், அதன் பகுதியில் நீங்கள் சொடுக்கும் இடத்தில் ஒன்றைச் சேர்ப்பதையும் தடுக்கும்.
 	Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on.	வரைதல் கருவிகள் அவற்றின் ஐகானுக்குப் பதிலாகக் குறுக்குக்கோட்டுச் சுட்டியைக் காட்டும்; Caps Lock இயக்கத்தில் இருக்கும்போதும் இதுவே நடக்கும்.
 	Shows a tip when the pointer rests on a button or field that has one.	கருவிக்குறிப்பு உள்ள பொத்தான் அல்லது புலத்தின் மீது சுட்டி நிற்கும்போது அந்தக் கருவிக்குறிப்பைக் காட்டும்.
-	Shows a warning before a script you choose runs.	நீங்கள் தேர்ந்தெடுக்கும் ஸ்கிரிப்ட் இயங்கும் முன் எச்சரிக்கையைக் காட்டும்.
+	Shows a warning before a script you choose runs.	நீங்கள் தேர்ந்தெடுக்கும் நிரல்தொடர் இயங்கும் முன் எச்சரிக்கையைக் காட்டும்.
+	Shows direction handles when more than one anchor is selected; off, only the handles of selected segments show, and those of an anchor selected on its own with the ones that face it. The Anchor Point tool and the Pen tool with Alt/Option follow this setting too.	ஒன்றுக்கு மேற்பட்ட நங்கூரங்கள் தேர்ந்தெடுக்கப்படும்போது திசைக் கைப்பிடிகளைக் காட்டும்; அணைத்தால், தேர்ந்த பகுதிகளின் கைப்பிடிகளும், தனியாகத் தேர்ந்த நங்கூரத்தின் கைப்பிடிகளும், அதை நோக்கிய கைப்பிடிகளும் மட்டுமே தெரியும். நங்கூரப் புள்ளி கருவியும், Alt/Option உடன் பேனா கருவியும் இந்த அமைப்பைப் பின்பற்றும்.
 	Smooths the edges of artwork on the canvas.	வரைபரப்பில் உள்ள ஓவியத்தின் விளிம்புகளை மென்மையாக்கும்.
 	Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.	தேர்ந்தெடு › அதே › நிரப்பு நிறம், தீற்று நிறம், நிரப்பு மற்றும் தீற்று ஆகியவை பொது அல்லது புள்ளி வண்ண மாதிரியின் அதே நிழலை மட்டுமே பொருத்தும், அதன் எந்த நிழலையும் அல்ல.
 	Shows the Home screen when no document is open; off, the window stays empty until you click Home.	எந்த ஆவணமும் திறக்கப்படாதபோது முகப்புத் திரையைக் காட்டும்; முடக்கப்பட்டிருந்தால், நீங்கள் முகப்பைச் சொடுக்கும் வரை சாளரம் காலியாக இருக்கும்.
 	Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.	அளவு, நிலை, சீரமைப்பு ஆகியவற்றுக்குப் பொருட்களை அவற்றின் தீற்றுகளுடனும் வடிவத்தை மாற்றும் விளைவுகளுடனும் அளவிடும்; நிழல்கள், ஒளிர்வுகள், மங்கல்கள் அளவிடப்படுவதில்லை.
 	At 100% zoom, one inch of the document takes 96 screen points instead of 72.	100% பெரிதாக்கலில், ஆவணத்தின் ஓர் அங்குலம் 72-க்குப் பதிலாக 96 திரைப் புள்ளிகளை எடுத்துக்கொள்ளும்.
 	Double-clicking a group, path or image with the Selection tool opens it in isolation mode.	தேர்வுக் கருவியால் ஒரு குழு, பாதை அல்லது படத்தை இருமுறை சொடுக்கினால், அது தனிமைப்படுத்தும் பயன்முறையில் திறக்கும்.
+	Double-clicking a path segment with the Direct Selection tool adds an anchor point there.	நேரடித் தேர்வுக் கருவியால் ஒரு பாதைப் பகுதியை இருமுறை சொடுக்கினால், அங்கே ஒரு நங்கூரப் புள்ளி சேரும்.
 	Pattern fills and strokes transform with the art, unless a transform or the Transform panel's menu chooses otherwise.	ஓர் உருமாற்றமோ உருமாற்றப் பலகத்தின் மெனுவோ வேறுவிதமாகத் தேர்ந்தெடுக்காவிட்டால், வடிவமாதிரி நிரப்புகளும் தீற்றுகளும் ஓவியத்துடன் உருமாறும்.
 	Live corner radii scale with the art, unless the scale chooses otherwise.	அளவிடுதல் வேறுவிதமாகத் தேர்ந்தெடுக்காவிட்டால், நேரடி மூலை ஆரங்கள் ஓவியத்துடன் அளவிடப்படும்.
 	Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise.	அளவிடுதல் வேறுவிதமாகத் தேர்ந்தெடுக்காவிட்டால், தீற்று எடைகள், துண்டுகள், விளைவுத் தூரங்கள் ஆகியவை ஓவியத்துடன் அளவிடப்படும்.
@@ -4654,6 +4796,8 @@ page-box	Trim	இறுதி அளவு
 	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	உருமாற்றப் பலகம், பண்புகள் பலகம் அல்லது கட்டுப்பாட்டுப் பட்டியில் அகலத்தையோ உயரத்தையோ மாற்றினால், மற்றொன்றும் விகிதப்படி மாறும்.
 	A live rectangle's properties show one Corner Radius field for all four corners; off, each corner has its own field.	நேரடிச் செவ்வகத்தின் பண்புகள் நான்கு மூலைகளுக்கும் ஒரே மூலை ஆரம் புலத்தைக் காட்டும்; முடக்கப்பட்டிருந்தால், ஒவ்வொரு மூலைக்கும் தனிப் புலம் இருக்கும்.
 	What edits in the Transform panel transform: the object, its pattern tiles or both; Default follows Transform Pattern Tiles.	உருமாற்றப் பலகத்தில் செய்யும் திருத்தங்கள் எதை உருமாற்றும் என்பது: பொருளை, அதன் வடிவமாதிரி ஓடுகளை அல்லது இரண்டையும்; இயல்புநிலை, வடிவமாதிரி ஓடுகளை உருமாற்று என்பதைப் பின்பற்றும்.
+	What's New	புதியவை
+	What's New…	புதியவை…
 	With one symbol instance selected, the Transform panel uses the symbol's registration point as its reference point.	ஒரு சின்ன நிகழ்வு தேர்ந்தெடுக்கப்பட்டிருக்கும்போது, உருமாற்றப் பலகம் சின்னத்தின் பதிவுப் புள்ளியைத் தன் குறிப்புப் புள்ளியாகப் பயன்படுத்தும்.
 	Drawing a rectangle, ellipse, polygon, star or line opens the Transform panel if it is closed.	செவ்வகம், நீள்வட்டம், பலகோணம், நட்சத்திரம் அல்லது கோட்டை வரைந்தால், உருமாற்றப் பலகம் மூடியிருந்தால் அது திறக்கும்.
 	Darkens the canvas outside the artboards while the Artboard tool is active.	கலைப்பலகைக் கருவி செயலில் இருக்கும்போது கலைப்பலகைகளுக்கு வெளியே உள்ள வரைபரப்பை இருட்டாக்கும்.
@@ -4691,18 +4835,20 @@ page-box	Trim	இறுதி அளவு
 	How tall each row is in the font lists of font fields, such as the Character panel's, and so how large each sample is.	எழுத்துப் பலகத்தில் உள்ளவை போன்ற எழுத்துருப் புலங்களின் எழுத்துருப் பட்டியல்களில் ஒவ்வொரு வரிசையும் எவ்வளவு உயரம், அதனால் ஒவ்வொரு மாதிரியும் எவ்வளவு பெரியது.
 	How many of the fonts used last, from 1 to 15, Type › Recent Fonts and the font lists show, newest first.	கடைசியாகப் பயன்படுத்திய எழுத்துருக்களில் எத்தனையை (1 முதல் 15 வரை) உரை › சமீபத்திய எழுத்துருக்கள் மற்றும் எழுத்துருப் பட்டியல்கள் காட்டும், புதியவை முதலில்.
 	When you change the font or font style of text, characters the new font has no glyph for keep the font they had.	உரையின் எழுத்துருவையோ எழுத்துரு பாணியையோ மாற்றும்போது, புதிய எழுத்துருவில் குறியெழுத்து இல்லாத எழுத்துகள் முன்பிருந்த எழுத்துருவையே வைத்திருக்கும்.
+	When you drag a curved segment, both of its handles keep their directions and only change length; Shift-drag overrides this. The Anchor Point tool and the Pen tool with Alt/Option follow this setting too.	வளைந்த பகுதியை இழுக்கும்போது, அதன் இரு கைப்பிடிகளும் தங்கள் திசையை மாற்றாமல் நீளத்தை மட்டும் மாற்றும்; Shift அழுத்தி இழுத்தால் இது பொருந்தாது. நங்கூரப் புள்ளி கருவியும், Alt/Option உடன் பேனா கருவியும் இந்த அமைப்பைப் பின்பற்றும்.
 	A pink highlight on the canvas marks glyphs that OpenType features replaced, such as ligatures; it does not print or export.	இணைப்பெழுத்துகள் போன்று OpenType அம்சங்கள் மாற்றிய குறியெழுத்துகளை வரைபரப்பில் இளஞ்சிவப்பு முன்னிலைப்படுத்தல் குறிக்கும்; அது அச்சிடப்படாது, ஏற்றுமதியும் ஆகாது.
 	With the Type tool, selecting one character shows a row of its alternate glyphs beside it on the canvas to choose from.	உரைக் கருவியுடன் ஓர் எழுத்தைத் தேர்ந்தெடுத்தால், தேர்வுசெய்வதற்காக அதன் மாற்றுக் குறியெழுத்துகளின் வரிசை வரைபரப்பில் அதன் அருகில் காட்டப்படும்.
 	A pink highlight on the canvas marks text drawn in a substitute font because its font is missing; it does not print or export.	எழுத்துரு காணாமல் போனதால் மாற்று எழுத்துருவில் வரையப்பட்ட உரையை வரைபரப்பில் இளஞ்சிவப்பு முன்னிலைப்படுத்தல் குறிக்கும்; அது அச்சிடப்படாது, ஏற்றுமதியும் ஆகாது.
 	New type made with a Type tool starts with placeholder text, selected, so typing replaces it.	ஓர் உரைக் கருவியால் உருவாக்கப்படும் புதிய உரை, தேர்ந்தெடுக்கப்பட்ட மாதிரி உரையுடன் தொடங்கும்; எனவே தட்டச்சு செய்தால் அது மாற்றப்படும்.
 	Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list.	பத்தியின் தொடக்கத்தில் 1. அல்லது * போன்ற பட்டியல் குறிப்பானைத் தட்டச்சு செய்து பிறகு இடைவெளி விட்டால், அந்தப் பத்தி பட்டியலாக மாறும்.
+	UI Badges	இடைமுகப் பதக்கங்கள்
 	Fonts in this folder show in the font menus and can be used without being installed.	இந்தக் கோப்புறையில் உள்ள எழுத்துருக்கள் எழுத்துரு மெனுக்களில் காட்டப்படும், அவற்றை நிறுவாமலேயே பயன்படுத்தலாம்.
 	Applying a graphic style to type removes the characters' own fill or stroke where the style has one, so the style's paint shows.	உரைக்கு வரைகலை பாணியைப் பயன்படுத்தும்போது, பாணியில் நிரப்பு அல்லது தீற்று இருக்கும் இடத்தில் எழுத்துகளின் சொந்த நிரப்பு அல்லது தீற்று நீக்கப்படும்; அதனால் பாணியின் வண்ணம் தெரியும்.
 	Align and Distribute measure point type by the ink of its glyphs instead of its em box.	சீரமை, சமமாகப் பகிர் ஆகியவை புள்ளி உரையை அதன் Em பெட்டிக்குப் பதிலாக அதன் குறியெழுத்துகளின் மையைக் கொண்டு அளவிடும்.
 	Align and Distribute measure area type by the ink of its glyphs instead of its frame.	சீரமை, சமமாகப் பகிர் ஆகியவை பரப்பு உரையை அதன் சட்டகத்துக்குப் பதிலாக அதன் குறியெழுத்துகளின் மையைக் கொண்டு அளவிடும்.
 	The bounding box and the Transform panel measure point type by the ink of its glyphs instead of its em box.	எல்லைப்பெட்டியும் உருமாற்றப் பலகமும் புள்ளி உரையை அதன் Em பெட்டிக்குப் பதிலாக அதன் குறியெழுத்துகளின் மையைக் கொண்டு அளவிடும்.
 	Snaps drawing, moving and scaling to the grid's subdivisions, even while the grid is hidden; while it is on, Snap to Pixel does not apply.	கட்டம் மறைக்கப்பட்டிருந்தாலும், வரைதல், நகர்த்துதல், அளவாக்குதல் ஆகியவற்றைக் கட்டத்தின் உட்பிரிவுகளுடன் பொருத்தும்; இது இயக்கத்தில் இருக்கும்போது பிக்சலுடன் பொருத்து செயல்படாது.
-	The color of guides that are not selected; an artboard with a Guide Label draws its own guides in the label's color instead.	தேர்ந்தெடுக்கப்படாத வழிகாட்டிகளின் நிறம்; வழிகாட்டி லேபிள் உள்ள கலைப்பலகை தன் சொந்த வழிகாட்டிகளை அதற்குப் பதிலாக லேபிளின் நிறத்தில் வரையும்.
+	The color of guides that are not selected; an artboard with a Guide Label draws its own guides in the label's color instead.	தேர்ந்தெடுக்கப்படாத வழிகாட்டிகளின் நிறம்; வழிகாட்டிப் பெயர்க்குறி உள்ள கலைப்பலகை தன் சொந்த வழிகாட்டிகளை அதற்குப் பதிலாகப் பெயர்க்குறியின் நிறத்தில் வரையும்.
 	Draws guides as solid lines or as dots, including the guides already in the document.	ஆவணத்தில் ஏற்கெனவே உள்ள வழிகாட்டிகள் உட்பட, வழிகாட்டிகளைத் திடக் கோடுகளாகவோ புள்ளிகளாகவோ வரையும்.
 	With this on, guides are locked when VectorCraft starts; changing this option locks or unlocks them at once, and View › Guides › Lock Guides still changes the lock.	இதை இயக்கினால், VectorCraft தொடங்கும்போது வழிகாட்டிகள் பூட்டப்பட்டிருக்கும்; இந்த விருப்பத்தை மாற்றினால் அவை உடனே பூட்டப்படும் அல்லது திறக்கப்படும், பார்வை › வழிகாட்டி கோடுகள் › வழிகாட்டி கோடுகளை நிலைநிறுத்து அப்போதும் பூட்டை மாற்றும்.
 	With this on, holding Cmd/Ctrl as you start dragging from a ruler makes a guide on the active artboard only, or a canvas guide with the Artboard tool.	இதை இயக்கினால், அளவுகோலிலிருந்து இழுக்கத் தொடங்கும்போது Cmd/Ctrl ஐப் பிடித்திருந்தால், செயலில் உள்ள கலைப்பலகையில் மட்டும் ஒரு வழிகாட்டி உருவாகும்; கலைப்பலகைக் கருவியுடன் வரைபரப்பு வழிகாட்டி உருவாகும்.
@@ -4713,8 +4859,8 @@ page-box	Trim	இறுதி அளவு
 	Draws the grid behind the artwork; off, the grid is drawn over it.	கட்டத்தை ஓவியத்துக்குப் பின்னால் வரையும்; முடக்கினால், கட்டம் அதன் மேல் வரையப்படும்.
 	In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork.	600% அல்லது அதற்கு மேல் பெரிதாக்கிய பிக்சல் முன்காட்சியில், செயலில் உள்ள பார்வை ஓவியத்தின் மேல் ஒவ்வொரு ஆவணப் பிக்சலின் விளிம்பிலும் ஒரு கோட்டைக் காட்டும்.
 	The color of the tile edge and the dashed swatch bounds shown while you edit a pattern.	வடிவமாதிரியைத் திருத்தும்போது காட்டப்படும் ஓட்டு ஓரத்தின் நிறமும் கீற்றுக்கோட்டு வண்ண மாதிரி எல்லைகளின் நிறமும்.
-	Snaps drawing, moving and transforming to nearby art and shows guides and labels; Pixel Preview turns them off, and Snap to Grid snaps to the grid instead.	வரைதல், நகர்த்துதல், உருமாற்றுதல் ஆகியவற்றை அருகிலுள்ள ஓவியத்துடன் பொருத்தி, வழிகாட்டிகளையும் லேபிள்களையும் காட்டும்; பிக்சல் முன்காட்சி அவற்றை முடக்கும், கட்டத்துடன் பொருத்து அதற்குப் பதிலாகக் கட்டத்துடன் பொருத்தும்.
-	The color of Smart Guide lines and labels.	திறன்மிகு வழிகாட்டிக் கோடுகள் மற்றும் லேபிள்களின் நிறம்.
+	Snaps drawing, moving and transforming to nearby art and shows guides and labels; Pixel Preview turns them off, and Snap to Grid snaps to the grid instead.	வரைதல், நகர்த்துதல், உருமாற்றுதல் ஆகியவற்றை அருகிலுள்ள ஓவியத்துடன் பொருத்தி, வழிகாட்டிகளையும் பெயர்க்குறிகளையும் காட்டும்; பிக்சல் முன்காட்சி அவற்றை முடக்கும், கட்டத்துடன் பொருத்து அதற்குப் பதிலாகக் கட்டத்துடன் பொருத்தும்.
+	The color of Smart Guide lines and labels.	திறன்மிகு வழிகாட்டிக் கோடுகள் மற்றும் பெயர்க்குறிகளின் நிறம்.
 	Shows a line along the edge or center that art lines up with; off, art still lines up without the line, and Snap to Glyph does not apply.	ஓவியம் சீரமையும் விளிம்பு அல்லது மையத்தின் வழியே ஒரு கோட்டைக் காட்டும்; முடக்கினால், கோடு இல்லாமலேயே ஓவியம் சீரமையும், குறியெழுத்துடன் பொருத்து செயல்படாது.
 	With a selection tool, outlines the unselected object under the pointer in its layer color while you are not dragging.	தேர்வுக் கருவியுடன், நீங்கள் இழுக்காதபோது, சுட்டிக்குக் கீழே உள்ள தேர்ந்தெடுக்கப்படாத பொருளின் புறவரியை அதன் அடுக்கு நிறத்தில் காட்டும்.
 	Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art.	ஓவியத்தை அளவாக்கும்போது, சுழற்றும்போது, சாய்வடிக்கும்போது அல்லது பிரதிபலிக்கும்போது சுட்டிக்கு அருகில் அளவையோ கோணத்தையோ காட்டும்.
@@ -4753,6 +4899,7 @@ page-box	Trim	இறுதி அளவு
 	From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.	அடுத்த தொடக்கத்திலிருந்து, VectorCraft இல்லையெனில் தன் சொந்தத் தலைப்புப் பட்டையை வரையும் இடங்களில் கணினியே சாளரத்தின் தலைப்புப் பட்டையை வரையும்; Linux மற்றும் BSD அமைப்புகளில் VECTORCRAFT_TITLEBAR மாறி முன்னுரிமை பெறும்.
 	From the next start, VectorCraft draws the window's title bar even where the desktop would draw it, unless System Title Bar is on or the VECTORCRAFT_TITLEBAR variable chooses it.	அடுத்த தொடக்கத்திலிருந்து, கணினி தலைப்புப் பட்டை இயக்கத்தில் இருந்தாலோ VECTORCRAFT_TITLEBAR மாறி அதைத் தீர்மானித்தாலோ தவிர, டெஸ்க்டாப் வரையக்கூடிய இடங்களிலும் VectorCraft சாளரத்தின் தலைப்புப் பட்டையை வரையும்.
 	Makes the interface larger or smaller; art on the canvas keeps its size at the same zoom.	இடைமுகத்தைப் பெரிதாக்கும் அல்லது சிறிதாக்கும்; அதே பெரிதாக்க நிலையில் வரைபரப்பில் உள்ள ஓவியம் தன் அளவை வைத்திருக்கும்.
+	Make…	உருவாக்கு…
 	The tool pointers VectorCraft draws grow and shrink with UI Scaling; off, they keep their size.	VectorCraft வரையும் கருவிச் சுட்டிகள் இடைமுக அளவாக்கத்துடன் பெரிதாகும், சிறிதாகும்; முடக்கினால், அவை தங்கள் அளவை வைத்திருக்கும்.
 	The language of the interface; Auto uses the system's language. The dialog switches language as soon as you choose one.	இடைமுகத்தின் மொழி; தானியங்கி என்பது கணினியின் மொழியைப் பயன்படுத்தும். நீங்கள் ஒரு மொழியைத் தேர்ந்தெடுத்தவுடன் உரையாடல் பெட்டி அந்த மொழிக்கு மாறும்.
 	Animated Zoom works only while this is on; off, Animated Zoom is dimmed and zooming does not animate.	இது இயக்கத்தில் இருக்கும்போது மட்டுமே அனிமேஷன் பெரிதாக்கல் வேலை செய்யும்; முடக்கினால், அனிமேஷன் பெரிதாக்கல் மங்கலாக்கப்படும், பெரிதாக்கும்போது அசைவூட்டம் இருக்காது.
@@ -4792,8 +4939,8 @@ page-box	Trim	இறுதி அளவு
 	Keep Formatting keeps the styles of text copied from VectorCraft type when it is pasted into type; Keep Plain Text gives it the style where it lands.	VectorCraft உரையிலிருந்து நகலெடுத்த உரை வேறொரு உரைக்குள் ஒட்டப்படும்போது, வடிவமைப்பை வைத்திரு என்பது அதன் பாணிகளைத் தக்கவைக்கும்; எளிய உரையை வைத்திரு என்பது, அது சேரும் இடத்தின் பாணியை அதற்கு வழங்கும்.
 	Display All Blacks as Rich Black shows pure CMYK black (black ink alone at 100%) as RGB black on the canvas; Display All Blacks Accurately converts it through the CMYK working space.	அனைத்துக் கருப்பையும் ரிச் பிளாக்காகக் காட்டு என்பது தூய CMYK கருப்பை (100% இல் கருப்பு மை மட்டும்) வரைபரப்பில் RGB கருப்பாகக் காட்டும்; அனைத்துக் கருப்பையும் துல்லியமாகக் காட்டு என்பது அதை CMYK பணி நிறவெளி வழியாக மாற்றும்.
 	Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports and Print as Bitmap; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.	அனைத்துக் கறுப்பையும் ரிச் பிளாக்காக வெளியீடு செய் என்பது RGB மற்றும் சாம்பல் அளவு ராஸ்டர் ஏற்றுமதிகளிலும் பிட்மேப்பாக அச்சிடுவதிலும் தூய CMYK கருப்பை RGB கருப்பாக வரையும்; திசையன் ஏற்றுமதிகள், CMYK JPEG, TIFF, PSD அல்லது பிற அச்சிடுதல்களை அது மாற்றாது.
-	On a touch screen, switches to the Touch workspace; turning this off, or losing the touch screen, goes back to the workspace it switched from.	தொடுதிரையில், Touch பணியிடத்துக்கு மாறும்; இதை முடக்கினாலோ தொடுதிரை இல்லாமல் போனாலோ, மாறுவதற்கு முன் இருந்த பணியிடத்துக்குத் திரும்பும்.
-	A two-finger tap on the canvas undoes, or switches between selection and drawing tools in the Touch workspace, and a three-finger tap redoes; neither works in Presentation Mode.	வரைபரப்பில் இரு விரல் தட்டல் செயல்தவிர்க்கும், அல்லது Touch பணியிடத்தில் தேர்வுக் கருவிகளுக்கும் வரைதல் கருவிகளுக்கும் இடையே மாற்றும்; மூன்று விரல் தட்டல் மீண்டும் செய்யும்; இரண்டும் விளக்கப் பயன்முறையில் வேலை செய்யாது.
+	On a touch screen, switches to the Touch workspace; turning this off, or losing the touch screen, goes back to the workspace it switched from.	தொடுதிரையில், தொடு பணியிடத்துக்கு மாறும்; இதை முடக்கினாலோ தொடுதிரை இல்லாமல் போனாலோ, மாறுவதற்கு முன் இருந்த பணியிடத்துக்குத் திரும்பும்.
+	A two-finger tap on the canvas undoes, or switches between selection and drawing tools in the Touch workspace, and a three-finger tap redoes; neither works in Presentation Mode.	வரைபரப்பில் இரு விரல் தட்டல் செயல்தவிர்க்கும், அல்லது தொடு பணியிடத்தில் தேர்வுக் கருவிகளுக்கும் வரைதல் கருவிகளுக்கும் இடையே மாற்றும்; மூன்று விரல் தட்டல் மீண்டும் செய்யும்; இரண்டும் விளக்கப் பயன்முறையில் வேலை செய்யாது.
 	In paragraphs with Hyphenate on, a listed word breaks only at the hyphens typed in it, or nowhere when it has none, whatever its case; Korean words take no hyphen, and Indian-language words do not break inside a character cluster.	சுருக்கக்குறி இடு இயக்கத்தில் உள்ள பத்திகளில், பட்டியலிடப்பட்ட சொல், பெரிய/சிறிய எழுத்து எதுவாக இருந்தாலும், அதில் தட்டச்சு செய்த சுருக்கக்குறிகளில் மட்டுமே முறியும், அவை இல்லையெனில் எங்கும் முறியாது; கொரியச் சொற்களுக்குச் சுருக்கக்குறி இடப்படாது, இந்திய மொழிச் சொற்கள் ஓர் எழுத்துக் கொத்துக்குள் முறியாது.
 	Reset all preferences to their defaults?	அனைத்து விருப்பத்தேர்வுகளையும் அவற்றின் இயல்புநிலைகளுக்கு மீட்டமைக்கவா?
 	The defaults are applied when you click OK in Preferences. Cancel there keeps your current preferences.	விருப்பத்தேர்வுகளில் சரி என்பதைச் சொடுக்கும்போது இயல்புநிலைகள் பயன்படுத்தப்படும். அங்கே ரத்துசெய் என்பதைச் சொடுக்கினால் உங்கள் தற்போதைய விருப்பத்தேர்வுகள் அப்படியே இருக்கும்.
@@ -4819,7 +4966,7 @@ page-box	Trim	இறுதி அளவு
 	Revert	முந்தைய நிலைக்குத் திரும்பு
 	Revert to the saved version of “{name}”?	“{name}” இன் சேமித்த பதிப்புக்குத் திரும்பவா?
 	Revoke	திரும்பப் பெறு
-	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	திரும்பப் பெறு, ஸ்கிரிப்டின் ஒவ்வொரு பதிப்புக்கும் வைத்திருந்த அணுகலை நீக்கும். ஒரு கோப்புறையின் அணுகல் அதிலுள்ள அனைத்தையும் உள்ளடக்கும்.
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	திரும்பப் பெறு, நிரல்தொடரின் ஒவ்வொரு பதிப்புக்கும் வைத்திருந்த அணுகலை நீக்கும். ஒரு கோப்புறையின் அணுகல் அதிலுள்ள அனைத்தையும் உள்ளடக்கும்.
 	Revolve angle	சுழற்சிக் கோணம்
 	Revolve…	சுழற்றி உருவாக்கு…
 	RGB	RGB
@@ -4862,6 +5009,7 @@ page-box	Trim	இறுதி அளவு
 	Rotation Y	Y சுழற்சி
 	Rotation Z	Z சுழற்சி
 	Rotation:	சுழற்சி:
+	Rough Edges	கரடுமுரடான விளிம்புகள்
 	Rough Pastels	கரடுமுரடான பேஸ்டல்கள்
 	Rough Pastels…	கரடுமுரடான பேஸ்டல்கள்…
 	Roughen…	கரடுமுரடாக்கு…
@@ -4882,6 +5030,7 @@ page-box	Trim	இறுதி அளவு
 	Row Size:	வரிசை அளவு:
 	Rows	வரிசைகள்
 	Rows:	வரிசைகள்:
+	Rubber Band	ரப்பர் பட்டை
 	Ruby	ஒலிப்பு உரை
 	Ruby…	ஒலிப்பு உரை…
 	Rule:	கோடு:
@@ -4922,6 +5071,7 @@ page-box	Trim	இறுதி அளவு
 	Save Brush Library…	தூரிகை நூலகத்தைச் சேமி…
 	Save Brushes…	தூரிகைகளைச் சேமி…
 	Save Changes	மாற்றங்களைச் சேமி
+	Save Changes to File Automatically	மாற்றங்களைக் கோப்பில் தானாகச் சேமி
 	Save changes to {name}	{name} இல் மாற்றங்களைச் சேமி
 	Save color group to Swatch panel	வண்ணக் குழுவை வண்ண மாதிரிப் பலகத்தில் சேமி
 	Save Colors as Swatches	நிறங்களை வண்ண மாதிரிகளாகச் சேமி
@@ -4982,6 +5132,7 @@ page-box	Trim	இறுதி அளவு
 	Saved {n} files beside {path}	{path} அருகில் {n} கோப்புகள் சேமிக்கப்பட்டன
 	Saved {path}	{path} சேமிக்கப்பட்டது
 	Saved recovery data for {title}	{title} க்கான மீட்புத் தரவு சேமிக்கப்பட்டது
+	Saved Selection	சேமித்த தேர்வு
 	Saved Selection 1	சேமித்த தேர்வு 1
 	Saved Selection 10	சேமித்த தேர்வு 10
 	Saved Selection 11	சேமித்த தேர்வு 11
@@ -5009,6 +5160,7 @@ page-box	Trim	இறுதி அளவு
 	Saved Selection 9	சேமித்த தேர்வு 9
 	Saved Selections	சேமித்த தேர்வுகள்
 	Saved to User Defined: {}	பயனர் வரையறுத்ததில் சேமிக்கப்பட்டது: {}
+	Saved View	சேமித்த காட்சி
 	Saved View 1	சேமித்த காட்சி 1
 	Saved View 10	சேமித்த காட்சி 10
 	Saved View 11	சேமித்த காட்சி 11
@@ -5081,7 +5233,7 @@ page-box	Trim	இறுதி அளவு
 	Screens	திரைகள்
 	Scribble…	கிறுக்கல்…
 	Script / Brush	ஸ்கிரிப்ட் / தூரிகை
-	Scripts	ஸ்கிரிப்ட்கள்
+	Scripts	நிரல்தொடர்கள்
 	Scrub Numeric Fields by Dragging	இழுத்து எண் புலங்களைச் சரிசெய்
 	Search	தேடு
 	Search All	அனைத்திலும் தேடு
@@ -5120,6 +5272,7 @@ page-box	Trim	இறுதி அளவு
 	Select art and use New Brush to make one.	ஓவியத்தைத் தேர்ந்தெடுத்து ஒன்றை உருவாக்க புதிய தூரிகையைப் பயன்படுத்தவும்.
 	Select art to make a scatter, art or pattern brush.	சிதறல், ஓவிய அல்லது வடிவமாதிரித் தூரிகையை உருவாக்க ஓவியத்தைத் தேர்ந்தெடுக்கவும்.
 	Select artwork to apply effects	விளைவுகளைப் பயன்படுத்த ஓவியத்தைத் தேர்ந்தெடுக்கவும்
+	Select Blends and Envelopes by Artwork	கலப்புகளையும் உறைகளையும் ஓவியத்தின் மூலம் தேர்ந்தெடு
 	Select Bound Object	இணைக்கப்பட்ட பொருளைத் தேர்ந்தெடு
 	Select by Artboards	கலைப்பலகைகளின்படி தேர்ந்தெடு
 	Select by Artboards…	கலைப்பலகைகள் வாரியாகத் தேர்ந்தெடு…
@@ -5133,6 +5286,7 @@ page-box	Trim	இறுதி அளவு
 	Select Freeform Point	கட்டற்ற புள்ளியைத் தேர்ந்தெடு
 	Select Gradient Stop	சாய்வு நிறுத்தத்தைத் தேர்ந்தெடு
 	Select Guides	வழிகாட்டிகளைத் தேர்ந்தெடு
+	Select Inside Unfilled Shapes	நிரப்பாத வடிவங்களுக்குள் தேர்ந்தெடு
 	Select Linked	இணைக்கப்பட்டவற்றைத் தேர்ந்தெடு
 	Select Missing	காணாதவற்றைத் தேர்ந்தெடு
 	Select Modified	மாற்றப்பட்டவற்றைத் தேர்ந்தெடு
@@ -5165,9 +5319,11 @@ page-box	Trim	இறுதி அளவு
 	Selected Swatches Only	தேர்ந்த வண்ண மாதிரிகள் மட்டும்
 	Selected Swatches Only (0)	தேர்ந்த வண்ண மாதிரிகள் மட்டும் (0)
 	Selected Symbols Only	தேர்ந்த சின்னங்கள் மட்டும்
+	Selected Text	தேர்ந்தெடுத்த உரை
 	Selected: {n}, Total number of files to export: {m}	தேர்ந்தவை: {n}, ஏற்றுமதி செய்ய வேண்டிய மொத்தக் கோப்புகள்: {m}
 	Selection	தேர்வு
 	Selection & Anchor Display	தேர்வு மற்றும் நங்கூரக் காட்சி
+	Selection Box	தேர்வுப் பெட்டி
 	Selection Only	தேர்வு மட்டும்
 	Selection Tool	தேர்வுக் கருவி
 	Selection Tools	தேர்வுக் கருவிகள்
@@ -5236,6 +5392,7 @@ page-box	Trim	இறுதி அளவு
 	Coin Shine	நாணயப் பளபளப்பு
 	Boss Alert	தலைமை எதிரி எச்சரிக்கை
 	Status Effects	நிலை விளைவுகள்
+	Status Pips	நிலைப் புள்ளிகள்
 	Poison Tint	நச்சுச் சாயல்
 	Freeze Edge	உறைபனி விளிம்பு
 	Burn Aura	எரியும் ஒளிவட்டம்
@@ -5249,6 +5406,7 @@ page-box	Trim	இறுதி அளவு
 	Cracked Glaze	விரிசல் மெருகு
 	Mosaic Floor	மொசைக் தரை
 	Quilted Squares	ஒட்டுத்தையல் சதுரங்கள்
+	Quit	வெளியேறு
 	Leaded Glass	ஈயச்சட்டக் கண்ணாடி
 	Damp Paper	ஈரத் தாள்
 	Shaft:	தண்டு:
@@ -5279,6 +5437,7 @@ page-box	Trim	இறுதி அளவு
 	Shell Lower…	கீழ் ஓடு…
 	Shell Upper…	மேல் ஓடு…
 	Shift	நகர்த்து
+	Shift Step While Rotating	சுழற்றும்போது Shift படி
 	Shift to Color…	நிறத்திற்கு மாற்று…
 	Shift-click: break into paragraphs	Shift-சொடுக்கு: பத்திகளாகப் பிரி
 	Shift:	நகர்வு:
@@ -5299,6 +5458,7 @@ page-box	Trim	இறுதி அளவு
 	Show All Hidden Attributes	மறைக்கப்பட்ட அனைத்துப் பண்புகளையும் காட்டு
 	Show All Layers	அனைத்து அடுக்குகளையும் காட்டு
 	Show all open documents	திறந்துள்ள அனைத்து ஆவணங்களையும் காட்டு
+	Show All Panels in One List	அனைத்துப் பலகங்களையும் ஒரே பட்டியலில் காட்டு
 	Show all plates	அனைத்துத் தகடுகளையும் காட்டு
 	Show All Plates	அனைத்துத் தகடுகளையும் காட்டு
 	Show All Swatches	அனைத்து வண்ண மாதிரிகளையும் காட்டு
@@ -5327,17 +5487,21 @@ page-box	Trim	இறுதி அளவு
 	Show Color Swatches	வண்ண மாதிரிகளைக் காட்டு
 	Show Corner Widget	மூலை விட்ஜெட்டைக் காட்டு
 	Show Cross Hairs	குறுக்குக்கோடுகளைக் காட்டு
+	Show Curvature Comb	வளைவுத்தன்மைச் சீப்பைக் காட்டு
 	Show East Asian Options	கிழக்கு ஆசிய விருப்பங்களைக் காட்டு
 	Show Edges	ஓரங்களைக் காட்டு
 	Show Embedded	உட்பொதிக்கப்பட்டவற்றைக் காட்டு
 	Show Find Field	கண்டுபிடி புலத்தைக் காட்டு
 	Show Font Height Options	எழுத்துரு உயர விருப்பங்களைக் காட்டு
+	Show Font Metric Guides	எழுத்துரு அளவீட்டு வழிகாட்டிகளைக் காட்டு
 	Show Font Names in English	எழுத்துருப் பெயர்களை ஆங்கிலத்தில் காட்டு
 	Show Gradient Annotator	சாய்வு குறிப்பானைக் காட்டு
 	Show Gradient Swatches	சாய்வு வண்ண மாதிரிகளைக் காட்டு
 	Show Grid	கட்டத்தைக் காட்டு
 	Show Grid (⌘')	கட்டத்தைக் காட்டு (⌘')
+	Show Grid as Dots	கட்டத்தைப் புள்ளிகளாகக் காட்டு
 	Show Guides	வழிகாட்டி கோடுகளை காட்டு
+	Show Handles When Multiple Anchors Are Selected	பல நங்கூரங்கள் தேர்ந்தெடுக்கப்படும்போது கைப்பிடிகளைக் காட்டு
 	Show handles when multiple anchors are selected	பல நங்கூரங்கள் தேர்ந்தெடுக்கப்படும்போது கைப்பிடிகளைக் காட்டு
 	Show Hidden Characters	மறைக்கப்பட்ட எழுத்துகளைக் காட்டு
 	Show Images in Outline Mode	வெளிரேகைப் பயன்முறையில் படங்களைக் காட்டு
@@ -5351,7 +5515,9 @@ page-box	Trim	இறுதி அளவு
 	Show Live Paint Gaps	நேரடி வண்ண இடைவெளிகளைக் காட்டு
 	Show Mesh	வலைப்பின்னலைக் காட்டு
 	Show Missing	காணாதவற்றைக் காட்டு
+	Show Missing Links	விடுபட்ட இணைப்புகளைக் காட்டு
 	Show Modified	மாற்றப்பட்டவற்றைக் காட்டு
+	Show Nearest Cut Point	மிக அருகிலுள்ள வெட்டுப் புள்ளியைக் காட்டு
 	Show Note	குறிப்பைக் காட்டு
 	Show Options	விருப்பங்களைக் காட்டு
 	Show on Shape Creation	வடிவம் உருவாக்கும்போது காட்டு
@@ -5364,9 +5530,11 @@ page-box	Trim	இறுதி அளவு
 	Show Pattern Swatches	வடிவமாதிரி வண்ண மாதிரிகளைக் காட்டு
 	Show Perspective Grid	முன்னோக்குக் கட்டத்தைக் காட்டு
 	Show Pixel Grid (Above 600% Zoom)	பிக்சல் கட்டத்தைக் காட்டு (600% பெரிதாக்கலுக்கு மேல்)
+	Show Pixel Grid Above 600% Zoom	600% பெரிதாக்கலுக்கு மேல் பிக்சல் கட்டத்தைக் காட்டு
 	Show Presets	முன்னமைவுகளைக் காட்டு
 	Show Print Tiling	அச்சு ஓடு அமைப்பைக் காட்டு
 	Show Properties Panel	பண்புகள் பலகத்தைக் காட்டு
+	Show Push Together Buttons	ஒன்றாகத் தள்ளும் பொத்தான்களைக் காட்டு
 	Show Rulers	அளவுகோல்களைக் காட்டு
 	Show Rulers (⌘R)	அளவுகோல்களைக் காட்டு (⌘R)
 	Show segmented color wheel	பிரிவுகளாக்கப்பட்ட நிற வட்டத்தைக் காட்டு
@@ -5379,6 +5547,7 @@ page-box	Trim	இறுதி அளவு
 	Snap to Pixel While Moving	நகர்த்தும்போது பிக்சலுடன் பொருத்து
 	Snap to Pixel While Scaling	அளவு மாற்றும்போது பிக்சலுடன் பொருத்து
 	These options take effect when View › Snap to Pixel is on.	பார்வை › பிக்சலுடன் பொருத்து இயக்கத்தில் இருக்கும்போது இந்த விருப்பங்கள் செயல்படும்.
+	Thicken	தடிமனாக்கு
 	Show Snap to Glyph Options	குறியெழுத்துடன் பொருத்தும் விருப்பங்களைக் காட்டு
 	Show Swatch Bounds	வண்ண மாதிரி எல்லைகளைக் காட்டு
 	Show Swatch Kinds	வண்ண மாதிரி வகைகளைக் காட்டு
@@ -5391,7 +5560,7 @@ page-box	Trim	இறுதி அளவு
 	Show Tile Edge	ஓடு ஓரத்தைக் காட்டு
 	Show Tints/Shades	நிழல்கள்/நிழல்களின் நிழல்களைக் காட்டு
 	Show Tool Cards	கருவி அட்டைகளைக் காட்டு
-	Show Tool Group Labels	கருவிக் குழு லேபிள்களைக் காட்டு
+	Show Tool Group Labels	கருவிக் குழுப் பெயர்க்குறிகளைக் காட்டு
 	Show Tool Tips	கருவிக்குறிப்புகளைக் காட்டு
 	Show Toolbar	கருவிப்பட்டியைக் காட்டு
 	Show Transparency Grid	வெளிப்படைத்தன்மைக் கட்டத்தைக் காட்டு
@@ -5475,6 +5644,7 @@ page-box	Trim	இறுதி அளவு
 	Smart Blur…	திறன்மிகு மங்கல்…
 	Smart Guides	திறன்மிகு வழிகாட்டி கோடுகள்
 	Smart Guides (⌘U)	ஸ்மார்ட் வழிகாட்டிகள் (⌘U)
+	Smart Guides Preferences…	திறன்மிகு வழிகாட்டி கோடுகளின் விருப்பத்தேர்வுகள்…
 	Smart Guides (View → Smart Guides)	ஸ்மார்ட் வழிகாட்டிகள் (காட்சி → ஸ்மார்ட் வழிகாட்டிகள்)
 	Smart Pen	திறன்மிகு பேனா
 	Smart Pen Panel	திறன்மிகு பேனா பலகம்
@@ -5502,16 +5672,22 @@ page-box	Trim	இறுதி அளவு
 	Smudge Stick	தேய்ப்புக் குச்சி
 	Smudge Stick…	தேய்ப்புக் குச்சி…
 	Snap Curves To Lines	வளைவுக்கோடுகளைக் கோடுகளுடன் பொருத்து
+	Snap Keyboard Nudges to Grid	விசைப்பலகைச் சிறு நகர்வுகளைக் கட்டத்துடன் பொருத்து
+	Snap Only Inside the Isolated Group	தனிமைப்படுத்திய குழுவுக்குள் மட்டும் பொருத்து
+	Snap Only to the Active Artboard	செயலில் உள்ள கலைப்பலகையுடன் மட்டும் பொருத்து
 	Snap Options	பொருத்தும் விருப்பங்கள்
 	Snap to Glyph	குறியெழுத்துடன் பொருத்து
 	Snap to Glyph Options	குறியெழுத்துடன் பொருத்து விருப்பங்கள்
+	Snap to Glyph Options…	குறியெழுத்துடன் பொருத்து விருப்பங்கள்…
 	Snap to Grid	கட்டத்துடன் பொருத்து
 	Snap to Perpendicular	செங்குத்துடன் பொருத்து
 	Snap to Pixel	பிக்சலுடன் பொருத்து
 	Snap to Point	புள்ளியுடன் பொருத்து
 	Snap to Tangent	தொடுகோட்டுடன் பொருத்து
 	Snap to Unit	அலகுடன் பொருத்து
-	Snapping	ஒட்டுதல்
+	Snapping	பொருத்துதல்
+	Snapping Preset	பொருத்துதல் முன்னமைவு
+	Snapping Scope	பொருத்துதல் வரம்பு
 	Snapping Tolerance	பொருத்தும் சகிப்புத்தன்மை
 	Social	சமூக ஊடகம்
 	Social Landscape Post 1200×630	சமூக ஊடக கிடைவாட்டப் பதிவு 1200×630
@@ -5625,6 +5801,8 @@ page-box	Trim	இறுதி அளவு
 	Static Symbol	நிலையான சின்னம்
 	Status	நிலைமை
 	Step	படி
+	Step and Repeat	சீரான இடைவெளியில் நகலெடு
+	Step and Repeat…	சீரான இடைவெளியில் நகலெடு…
 	Step Backward	பின்னோக்கிச் செல்
 	Step by Step	படிப்படியாக
 	Step Forward	முன்னோக்கிச் செல்
@@ -5689,6 +5867,7 @@ page-box	Trim	இறுதி அளவு
 	Subset fonts below:	இதற்குக் கீழே எழுத்துருக்களின் துணைத்தொகுப்பு:
 	Subtract	கழி
 	Suffix	பின்னொட்டு
+	Suggestion	பரிந்துரை
 	Sumi-e	சுமி-இ
 	Sumi-e…	சுமி-இ…
 	Summary	சுருக்கவுரை
@@ -5701,6 +5880,7 @@ page-box	Trim	இறுதி அளவு
 	SVG Interactivity	SVG ஊடாடல்
 	SVG Options	SVG விருப்பங்கள்
 	SVG Profile:	SVG சுயவிவரம்:
+	SVG Source	SVG மூலநிரல்
 	Swallowtail	பறவை வால்
 	Swap Fill and Stroke	நிரப்பையும் தீற்றையும் மாற்று
 	Swap Fill and Stroke (Shift+X)	நிரப்பையும் தீற்றையும் மாற்று (Shift+X)
@@ -5720,6 +5900,7 @@ page-box	Trim	இறுதி அளவு
 	Swatch Name:	வண்ண மாதிரியின் பெயர்:
 	Swatch Options	வண்ண மாதிரி விருப்பங்கள்
 	Swatch Options…	வண்ண மாதிரி விருப்பங்கள்…
+	Swatch Strip	வண்ண மாதிரிப் பட்டை
 	Swatch Tiles	வண்ண மாதிரி ஓடுகள்
 	Swatches	வண்ண மாதிரிகள்
 	Swedish	ஸ்வீடிஷ்
@@ -5896,6 +6077,8 @@ page-box	Trim	இறுதி அளவு
 	The art keeps its own colors.	ஓவியம் அதன் சொந்த நிறங்களையே வைத்திருக்கும்.
 	The background is read at the center of the selection.	பின்னணி, தேர்வின் மையத்தில் படிக்கப்படுகிறது.
 	The bounds of the visible art.	தெரியும் ஓவியத்தின் எல்லைகள்.
+	The box selects every object it touches.	பெட்டி, தான் தொடும் ஒவ்வொரு பொருளையும் தேர்ந்தெடுக்கும்.
+	The box selects only the objects that are fully inside it.	பெட்டி, தனக்குள் முழுமையாக உள்ள பொருட்களை மட்டும் தேர்ந்தெடுக்கும்.
 	The cell shows the type object's text as HTML.	கலம் உரைப் பொருளின் உரையை HTML ஆகக் காட்டுகிறது.
 	The closest color that passes {level}: click to apply it.	{level} இல் தேர்ச்சி பெறும் மிக நெருக்கமான நிறம்: இதைப் பயன்படுத்த சொடுக்கவும்.
 	The dialog was closed before its file dialog answered	அதன் கோப்பு உரையாடல் பதிலளிப்பதற்கு முன்பே உரையாடல் பெட்டி மூடப்பட்டது
@@ -5920,6 +6103,7 @@ page-box	Trim	இறுதி அளவு
 	These fonts aren't available. Their text shows in another font.	இந்த எழுத்துருக்கள் கிடைக்கவில்லை. அவற்றின் உரை வேறொரு எழுத்துருவில் காட்டப்படும்.
 	Thickness	தடிமன்
 	Thickness:	தடிமன்:
+	Thin	மெல்லியதாக்கு
 	Thin Space	மெல்லிய இடைவெளி
 	Third Space	மூன்றில் ஒரு இடைவெளி
 	Third Vanishing Point:	மூன்றாவது மறையும் புள்ளி:
@@ -5991,6 +6175,7 @@ page-box	Trim	இறுதி அளவு
 	Tone 4	தொனி 4
 	Too large to check	சரிபார்க்க மிகப் பெரியது
 	Tool	கருவி
+	Tool Icons	கருவிப் படவுருக்கள்
 	Tool Option	கருவி விருப்பம்
 	Tool Options…	கருவி விருப்பங்கள்…
 	Toolbar: Add Tool	கருவிப்பட்டி: கருவியைச் சேர்
@@ -6019,6 +6204,7 @@ page-box	Trim	இறுதி அளவு
 	Torn Edges…	கிழிந்த விளிம்புகள்…
 	Total Width:	மொத்த அகலம்:
 	Total:	மொத்தம்:
+	Touch	தொடு
 	Touch Type	தொடு உரை
 	Touch Type Tool	தொடு உரைக் கருவி
 	Trace	தடமறி
@@ -6192,6 +6378,7 @@ page-box	Trim	இறுதி அளவு
 	Use Precise Cursors	துல்லியமான சுட்டிகளைப் பயன்படுத்து
 	Use Pressure Pen	அழுத்த உணர் பேனாவைப் பயன்படுத்து
 	Use Preview Bounds	முன்காட்சி எல்லைகளைப் பயன்படுத்து
+	Use Profile Defaults	சுயவிவர இயல்புநிலைகளைப் பயன்படுத்து
 	Use Registration Point for Symbol	சின்னத்திற்குப் பதிவுப் புள்ளியைப் பயன்படுத்து
 	Use Square for Previews	முன்காட்சிகளுக்குச் சதுரத்தைப் பயன்படுத்து
 	Use System Defaults for Edit Original	மூலத்தைத் திருத்துவதற்குக் கணினி இயல்புநிலைகளைப் பயன்படுத்து
@@ -6263,7 +6450,7 @@ page-box	Trim	இறுதி அளவு
 	Vector Effects	திசையன் விளைவுகள்
 	Vector Halftone	திசையன் அரைத்தொனி
 	Vector Halftone…	திசையன் அரைத்தொனி…
-	Vector illustration — fast, open, scriptable.	திசையன் ஓவியம் — விரைவான, திறந்த, ஸ்கிரிப்ட் செய்யக்கூடியது.
+	Vector illustration — fast, open, scriptable.	திசையன் ஓவியம் — விரைவான, திறந்த, நிரல்தொடரால் இயக்கக்கூடியது.
 	VectorCraft {release} and later (version {n})	VectorCraft {release} மற்றும் அதற்குப் பிந்தையவை (பதிப்பு {n})
 	VectorCraft copies the fonts to {folder}.	VectorCraft எழுத்துருக்களை {folder} க்கு நகலெடுக்கும்.
 	VectorCraft Default	VectorCraft இயல்புநிலை
@@ -6274,10 +6461,11 @@ page-box	Trim	இறுதி அளவு
 	VectorCraft Help…	VectorCraft உதவி…
 	VectorCraft on getartcraft.com	getartcraft.com இல் VectorCraft
 	VectorCraft on GitHub	GitHub இல் VectorCraft
-	VectorCraft read this script without running it.	VectorCraft இந்த ஸ்கிரிப்டை இயக்காமல் படித்தது.
+	VectorCraft read this script without running it.	VectorCraft இந்த நிரல்தொடரை இயக்காமல் படித்தது.
 	VectorCraft Swatches (.vcswatches)	VectorCraft வண்ண மாதிரிகள் (.vcswatches)
 	VectorCraft Updates	VectorCraft புதுப்பிப்புகள்
 	Vectors	திசையன்கள்
+	Vehicle Icons	வாகனப் படவுருக்கள்
 	Version	பதிப்பு
 	Version {version} — open-source vector illustration in pure Rust.	பதிப்பு {version}: தூய Rust இல் திறந்த மூல திசையன் ஓவியம்.
 	Version:	பதிப்பு:
@@ -6346,6 +6534,7 @@ page-box	Trim	இறுதி அளவு
 	Web 1440×900	இணையம் 1440×900
 	Web 1600×900	இணையம் 1600×900
 	Web 1920×1080	இணையம் 1920×1080
+	Web and Scripting	இணையமும் நிரல்தொடராக்கமும்
 	Web Safe 216	இணையத்திற்குப் பாதுகாப்பான 216
 	Web Safe RGB	இணையத்திற்குப் பாதுகாப்பான RGB
 	Web Shift	இணைய மாற்றம்
@@ -6381,7 +6570,10 @@ page-box	Trim	இறுதி அளவு
 	Working CMYK: {name}	பணி CMYK: {name}
 	Working RGB	பணி RGB
 	Workspace	பணியிடம்
+	Workspace Options	பணியிட விருப்பங்கள்
+	Workspace Options…	பணியிட விருப்பங்கள்…
 	Workspace {i}	பணியிடம் {i}
+	World Props	உலகக் காட்சிப் பொருட்கள்
 	Wrinkle	சுருக்கம்
 	Wrinkle Tool	சுருக்கக் கருவி
 	Write Layers	அடுக்குகளை எழுது
@@ -6726,7 +6918,7 @@ page-box	Trim	இறுதி அளவு
 @msg	{label} produced an empty result: a line or other open path encloses no area; to include it, apply Object › Path › Outline Stroke to it first	{label} வெற்று முடிவைத் தந்தது: நேர்கோடு அல்லது பிற திறந்த பாதை எந்தப் பரப்பையும் மூடுவதில்லை; அதைச் சேர்க்க, முதலில் அதற்குப் பொருள் › பாதை › தீற்றை வெளிரேகையாக்கு என்பதைப் பயன்படுத்தவும்
 @msg	{label}…	{label}…
 	{language} spelling and hyphenation need a Language pack.	{language} எழுத்துக்கூட்டலுக்கும் சொல் பிரிப்புக்கும் ஒரு மொழித் தொகுப்பு தேவை.
-@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} ஸ்கிரிப்ட் பலகை நிகழ்வுகள் ஏற்கெனவே காத்திருக்கின்றன; இது வைக்கப்படவில்லை
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} நிரல்தொடர் பலகை நிகழ்வுகள் ஏற்கெனவே காத்திருக்கின்றன; இது வைக்கப்படவில்லை
 @msg	{name} `{s}`: {ids}	{name} `{s}`: {ids}
 @msg	{name} is built in and can't be deleted	{name} உள்ளமைந்தது, அதை நீக்க முடியாது
 @msg	{name}: {e}	{name}: {e}
@@ -6859,7 +7051,7 @@ page-box	Trim	இறுதி அளவு
 @msg	not an action set file ({e})	செயல் தொகுப்புக் கோப்பு அல்ல ({e})
 @msg	profile colour space {other} is not RGB, CMYK or Gray	சுயவிவரத்தின் நிற வெளி {other} RGB, CMYK அல்லது Gray அல்ல
 @msg	regular expression too large	வழக்கமான வெளிப்பாடு மிகப் பெரியது
-@msg	script file is not UTF-8 text: {value}	ஸ்கிரிப்ட் கோப்பு UTF-8 உரை அல்ல: {value}
+@msg	script file is not UTF-8 text: {value}	நிரல்தொடர் கோப்பு UTF-8 உரை அல்ல: {value}
 @msg	stop {i}: {e}	நிறுத்தம் {i}: {e}
 @msg	swatch exchange version {major}.{minor} isn't supported (only 1.x)	வண்ண மாதிரி பரிமாற்றப் பதிப்பு {major}.{minor} ஆதரிக்கப்படவில்லை (1.x மட்டும்)
 @msg	the art of a graph design in a graph series is drawn again from the design: edit the design to change it	வரைபடத் தொடரில் உள்ள வரைபட வடிவமைப்பின் கலைப்படைப்பு அந்த வடிவமைப்பிலிருந்து மீண்டும் வரையப்படுகிறது: அதை மாற்ற வடிவமைப்பைத் திருத்தவும்
@@ -6925,6 +7117,7 @@ page-box	Trim	இறுதி அளவு
 	Cut Line	வெட்டுக் கோடு
 	Crease Line	அழுத்தி மடிக் கோடு
 	Partial Cut Line	பகுதி வெட்டுக் கோடு
+	Party Roles	அணிப் பங்குகள்
 	Pass	தேர்ச்சி
 	Perforation Line	துளையிடல் கோடு
 	No objects are selected.	எந்தப் பொருளும் தேர்ந்தெடுக்கப்படவில்லை.
@@ -7821,62 +8014,63 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	Convert to Artboards: selection has no area	கலைப்பலகைகளாக மாற்று: தேர்வுக்கு பரப்பு இல்லை
 @msg	Convert to Shape: no rectangles or ellipses selected	வடிவமாக மாற்று: செவ்வகங்களோ நீள்வட்டங்களோ தேர்ந்தெடுக்கப்படவில்லை
 	Run	இயக்கு
-	Run Script	ஸ்கிரிப்டை இயக்கு
-	Stop Script	ஸ்கிரிப்டை நிறுத்து
-	Show External Script Warning	வெளிப்புற ஸ்கிரிப்ட் எச்சரிக்கையைக் காட்டு
-	A Script Is Running	ஒரு ஸ்கிரிப்ட் இயங்கிக்கொண்டிருக்கிறது
-	Script Alert	ஸ்கிரிப்ட் எச்சரிக்கை
-	Script File Access	ஸ்கிரிப்ட் கோப்பு அணுகல்
-	The script asks to read a file you choose.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்பைப் படிக்க ஸ்கிரிப்ட் அனுமதி கேட்கிறது.
-	The script asks to read and write a file you choose.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்பைப் படிக்கவும் எழுதவும் ஸ்கிரிப்ட் அனுமதி கேட்கிறது.
-	The script asks to read and write a folder you choose, with everything in it.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்புறையையும் அதிலுள்ள அனைத்தையும் படிக்கவும் எழுதவும் ஸ்கிரிப்ட் அனுமதி கேட்கிறது.
+	Run Script	நிரல்தொடரை இயக்கு
+	Stop Script	நிரல்தொடரை நிறுத்து
+	Show External Script Warning	வெளிப்புற நிரல்தொடர் எச்சரிக்கையைக் காட்டு
+	A Script Is Running	ஒரு நிரல்தொடர் இயங்கிக்கொண்டிருக்கிறது
+	Script Alert	நிரல்தொடர் எச்சரிக்கை
+	Script File Access	நிரல்தொடர் கோப்பு அணுகல்
+	The script asks to read a file you choose.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்பைப் படிக்க நிரல்தொடர் அனுமதி கேட்கிறது.
+	The script asks to read and write a file you choose.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்பைப் படிக்கவும் எழுதவும் நிரல்தொடர் அனுமதி கேட்கிறது.
+	The script asks to read and write a folder you choose, with everything in it.	நீங்கள் தேர்ந்தெடுக்கும் ஒரு கோப்புறையையும் அதிலுள்ள அனைத்தையும் படிக்கவும் எழுதவும் நிரல்தொடர் அனுமதி கேட்கிறது.
 	Allow Once	ஒருமுறை அனுமதி
-	Always Allow This Script	இந்த ஸ்கிரிப்டை எப்போதும் அனுமதி
+	Allow Snapping	பொருத்துதலை அனுமதி
+	Always Allow This Script	இந்த நிரல்தொடரை எப்போதும் அனுமதி
 	Deny	மறு
-	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	ஒரு ஸ்கிரிப்ட் திறந்துள்ள ஆவணங்களை மாற்றலாம், அது இயக்கும் கட்டளைகள் மூலம் கோப்புகளை எழுதலாம். நீங்கள் நம்பும் ஸ்கிரிப்ட்களை மட்டும் இயக்கவும்.
+	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	ஒரு நிரல்தொடர் திறந்துள்ள ஆவணங்களை மாற்றலாம், அது இயக்கும் கட்டளைகள் மூலம் கோப்புகளை எழுதலாம். நீங்கள் நம்பும் நிரல்தொடர்களை மட்டும் இயக்கவும்.
 	Do not show this warning again	இந்த எச்சரிக்கையை மீண்டும் காட்ட வேண்டாம்
-	Stop the script and undo what it did? Then quit again.	ஸ்கிரிப்டை நிறுத்தி, அது செய்ததைச் செயல்தவிர்க்கவா? பிறகு மீண்டும் வெளியேறவும்.
-	This script has added a great many objects. Continue, or stop it and undo what it did?	இந்த ஸ்கிரிப்ட் மிக அதிகமான பொருட்களைச் சேர்த்துள்ளது. தொடரவா, அல்லது அதை நிறுத்தி அது செய்ததைச் செயல்தவிர்க்கவா?
+	Stop the script and undo what it did? Then quit again.	நிரல்தொடரை நிறுத்தி, அது செய்ததைச் செயல்தவிர்க்கவா? பிறகு மீண்டும் வெளியேறவும்.
+	This script has added a great many objects. Continue, or stop it and undo what it did?	இந்த நிரல்தொடர் மிக அதிகமான பொருட்களைச் சேர்த்துள்ளது. தொடரவா, அல்லது அதை நிறுத்தி அது செய்ததைச் செயல்தவிர்க்கவா?
 @msg	Choose a .js or .jsx script	ஒரு .js அல்லது .jsx ஸ்கிரிப்டைத் தேர்ந்தெடுக்கவும்
-@msg	Choose a .js, .mjs or .jsx script	.js, .mjs அல்லது .jsx ஸ்கிரிப்டைத் தேர்ந்தெடுக்கவும்
+@msg	Choose a .js, .mjs or .jsx script	.js, .mjs அல்லது .jsx நிரல்தொடரைத் தேர்ந்தெடுக்கவும்
 @msg	Ran {name}	{name} இயக்கப்பட்டது
-@msg	The script was stopped and its changes were undone	ஸ்கிரிப்ட் நிறுத்தப்பட்டு, அதன் மாற்றங்கள் செயல்தவிர்க்கப்பட்டன
-@msg	a script is running: stop it or wait for it to finish	ஒரு ஸ்கிரிப்ட் இயங்கிக்கொண்டிருக்கிறது: அதை நிறுத்தவும் அல்லது அது முடியும் வரை காத்திருக்கவும்
-@msg	this is a compiled script, which cannot be run; use its source text	இது தொகுக்கப்பட்ட ஸ்கிரிப்ட், இதை இயக்க முடியாது; அதன் மூல உரையைப் பயன்படுத்தவும்
-@msg	the script is not UTF-8 text	ஸ்கிரிப்ட் UTF-8 உரை அல்ல
-@msg	the script is too large to run	ஸ்கிரிப்ட் இயக்க முடியாத அளவுக்குப் பெரியது
-@msg	a drag or an undo group is open; finish it before running a script	ஓர் இழுத்தல் அல்லது செயல்தவிர் குழு திறந்துள்ளது; ஸ்கிரிப்டை இயக்கும் முன் அதை முடிக்கவும்
-@msg	the script left a document that cannot be kept	ஸ்கிரிப்ட் வைத்துக்கொள்ள முடியாத ஓர் ஆவணத்தை விட்டுச் சென்றது
-@msg	the script is no longer in the Scripts folder	ஸ்கிரிப்ட் இனி Scripts கோப்புறையில் இல்லை
-	Some scripts were not listed	சில ஸ்கிரிப்ட்கள் பட்டியலிடப்படவில்லை
+@msg	The script was stopped and its changes were undone	நிரல்தொடர் நிறுத்தப்பட்டு, அதன் மாற்றங்கள் செயல்தவிர்க்கப்பட்டன
+@msg	a script is running: stop it or wait for it to finish	ஒரு நிரல்தொடர் இயங்கிக்கொண்டிருக்கிறது: அதை நிறுத்தவும் அல்லது அது முடியும் வரை காத்திருக்கவும்
+@msg	this is a compiled script, which cannot be run; use its source text	இது தொகுக்கப்பட்ட நிரல்தொடர், இதை இயக்க முடியாது; அதன் மூல உரையைப் பயன்படுத்தவும்
+@msg	the script is not UTF-8 text	நிரல்தொடர் UTF-8 உரை அல்ல
+@msg	the script is too large to run	நிரல்தொடர் இயக்க முடியாத அளவுக்குப் பெரியது
+@msg	a drag or an undo group is open; finish it before running a script	ஓர் இழுத்தல் அல்லது செயல்தவிர் குழு திறந்துள்ளது; நிரல்தொடரை இயக்கும் முன் அதை முடிக்கவும்
+@msg	the script left a document that cannot be kept	நிரல்தொடர் வைத்துக்கொள்ள முடியாத ஓர் ஆவணத்தை விட்டுச் சென்றது
+@msg	the script is no longer in the Scripts folder	நிரல்தொடர் இனி Scripts கோப்புறையில் இல்லை
+	Some scripts were not listed	சில நிரல்தொடர்கள் பட்டியலிடப்படவில்லை
 	The Scripts folder cannot be read	Scripts கோப்புறையைப் படிக்க முடியவில்லை
-	Loading scripts…	ஸ்கிரிப்ட்களை ஏற்றுகிறது…
-	The Scripts folder is still being read	ஸ்கிரிப்ட்கள் கோப்புறை இன்னும் படிக்கப்படுகிறது
-@msg	the script's run is no longer available	ஸ்கிரிப்டின் இயக்கம் இனி கிடைக்காது
-@msg	a failed command changed undo steps that could not be put back, so the script was stopped	தோல்வியடைந்த ஒரு கட்டளை, மீட்டமைக்க முடியாத செயல்தவிர் படிகளை மாற்றிவிட்டது; எனவே ஸ்கிரிப்ட் நிறுத்தப்பட்டது
-@msg	a recovery copy could not be written, so the script was not run	மீட்பு நகலை எழுத முடியவில்லை; எனவே ஸ்கிரிப்ட் இயக்கப்படவில்லை
+	Loading scripts…	நிரல்தொடர்களை ஏற்றுகிறது…
+	The Scripts folder is still being read	Scripts கோப்புறை இன்னும் படிக்கப்படுகிறது
+@msg	the script's run is no longer available	நிரல்தொடரின் இயக்கம் இனி கிடைக்காது
+@msg	a failed command changed undo steps that could not be put back, so the script was stopped	தோல்வியடைந்த ஒரு கட்டளை, மீட்டமைக்க முடியாத செயல்தவிர் படிகளை மாற்றிவிட்டது; எனவே நிரல்தொடர் நிறுத்தப்பட்டது
+@msg	a recovery copy could not be written, so the script was not run	மீட்பு நகலை எழுத முடியவில்லை; எனவே நிரல்தொடர் இயக்கப்படவில்லை
 @msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	ஒரு முடிவு அதிகபட்சம் {MAX_RESULT_EFFECTS} விளைவுப் பதிவுகளைக் கொண்டிருக்கும்
-@msg	Script file access denied	ஸ்கிரிப்ட் கோப்பு அணுகல் மறுக்கப்பட்டது
-@msg	Script file exceeds 8 MiB	ஸ்கிரிப்ட் கோப்பு 8 MiB ஐத் தாண்டுகிறது
-@msg	Script file is not open	ஸ்கிரிப்ட் கோப்பு திறக்கப்படவில்லை
-@msg	Script file cannot be decoded	ஸ்கிரிப்ட் கோப்பைக் குறிவிலக்க முடியாது
-@msg	Script file is not a regular file	ஸ்கிரிப்ட் கோப்பு ஒரு சாதாரணக் கோப்பு அல்ல
-@msg	Script file does not exist	ஸ்கிரிப்ட் கோப்பு இல்லை
-@msg	Script file could not be read	ஸ்கிரிப்ட் கோப்பைப் படிக்க முடியவில்லை
-@msg	Script folder has more than 2,048 entries	ஸ்கிரிப்ட் கோப்புறையில் 2,048 க்கும் அதிகமான உள்ளீடுகள் உள்ளன
-@msg	Script file open mode must be r, w, e or a	ஸ்கிரிப்ட் கோப்பைத் திறக்கும் பயன்முறை r, w, e அல்லது a ஆக இருக்க வேண்டும்
-@msg	Script files cannot be opened in another application	ஸ்கிரிப்ட் கோப்புகளை வேறொரு செயலியில் திறக்க முடியாது
-@msg	Script file access is unavailable on the web	இணையத்தில் ஸ்கிரிப்ட் கோப்பு அணுகல் கிடைக்காது
-@msg	Script file access revoked	ஸ்கிரிப்ட் கோப்பு அணுகல் திரும்பப் பெறப்பட்டது
-@msg	Script has 256 files open	ஸ்கிரிப்டில் ஏற்கெனவே 256 கோப்புகள் திறந்துள்ளன
-@msg	Script file path exceeds 32,767 characters	ஸ்கிரிப்ட் கோப்புப் பாதை 32,767 எழுத்துகளைத் தாண்டுகிறது
-@msg	Script folder mask takes too many steps to match	ஸ்கிரிப்ட் கோப்புறையின் கோப்புப் பெயர் வடிகட்டியைப் பொருத்த மிக அதிகமான படிகள் தேவைப்படுகின்றன
-@msg	the script opened more file data than one run may open (32 MiB)	ஓர் இயக்கம் திறக்கக்கூடியதை விட அதிகமான கோப்புத் தரவை ஸ்கிரிப்ட் திறந்தது (32 MiB)
+@msg	Script file access denied	நிரல்தொடர் கோப்பு அணுகல் மறுக்கப்பட்டது
+@msg	Script file exceeds 8 MiB	நிரல்தொடர் கோப்பு 8 MiB ஐத் தாண்டுகிறது
+@msg	Script file is not open	நிரல்தொடர் கோப்பு திறக்கப்படவில்லை
+@msg	Script file cannot be decoded	நிரல்தொடர் கோப்பைக் குறிவிலக்க முடியாது
+@msg	Script file is not a regular file	நிரல்தொடர் கோப்பு ஒரு சாதாரணக் கோப்பு அல்ல
+@msg	Script file does not exist	நிரல்தொடர் கோப்பு இல்லை
+@msg	Script file could not be read	நிரல்தொடர் கோப்பைப் படிக்க முடியவில்லை
+@msg	Script folder has more than 2,048 entries	நிரல்தொடர் கோப்புறையில் 2,048 க்கும் அதிகமான உள்ளீடுகள் உள்ளன
+@msg	Script file open mode must be r, w, e or a	நிரல்தொடர் கோப்பைத் திறக்கும் பயன்முறை r, w, e அல்லது a ஆக இருக்க வேண்டும்
+@msg	Script files cannot be opened in another application	நிரல்தொடர் கோப்புகளை வேறொரு செயலியில் திறக்க முடியாது
+@msg	Script file access is unavailable on the web	இணையத்தில் நிரல்தொடர் கோப்பு அணுகல் கிடைக்காது
+@msg	Script file access revoked	நிரல்தொடர் கோப்பு அணுகல் திரும்பப் பெறப்பட்டது
+@msg	Script has 256 files open	நிரல்தொடரில் ஏற்கெனவே 256 கோப்புகள் திறந்துள்ளன
+@msg	Script file path exceeds 32,767 characters	நிரல்தொடர் கோப்புப் பாதை 32,767 எழுத்துகளைத் தாண்டுகிறது
+@msg	Script folder mask takes too many steps to match	நிரல்தொடர் கோப்புறையின் கோப்புப் பெயர் வடிகட்டியைப் பொருத்த மிக அதிகமான படிகள் தேவைப்படுகின்றன
+@msg	the script opened more file data than one run may open (32 MiB)	ஓர் இயக்கம் திறக்கக்கூடியதை விட அதிகமான கோப்புத் தரவை நிரல்தொடர் திறந்தது (32 MiB)
 @msg	File.seek: takes a position and a mode	File.seek: ஓர் இடநிலையையும் ஒரு பயன்முறையையும் ஏற்கும்
 @msg	vc.run: give a command id, as a string	vc.run: ஒரு கட்டளை அடையாளத்தை உரைச்சரமாகக் கொடுக்கவும்
 @msg	vc.run: takes a command id and an object of parameters	vc.run: ஒரு கட்டளை அடையாளத்தையும் அளவுருக்களின் ஒரு பொருளையும் ஏற்கும்
 @msg	vc.run: the parameters must be an object	vc.run: அளவுருக்கள் ஒரு பொருளாக இருக்க வேண்டும்
-@msg	vc.run: the result{place} is too large for a script	vc.run: முடிவு{place} ஒரு ஸ்கிரிப்டுக்கு மிகப் பெரியது
+@msg	vc.run: the result{place} is too large for a script	vc.run: முடிவு{place} ஒரு நிரல்தொடருக்கு மிகப் பெரியது
 @msg	$.evalFile requires a file path	$.evalFile க்கு ஒரு கோப்புப் பாதை தேவை
 @msg	$.evalFile: the timeout must be a finite number of milliseconds, 0 or more	$.evalFile: காலக்கெடு 0 அல்லது அதற்கு மேற்பட்ட, முடிவுள்ள மில்லிவினாடிகளின் எண்ணாக இருக்க வேண்டும்
 @msg	$.evalFile: takes a file path and a timeout	$.evalFile: ஒரு கோப்புப் பாதையையும் ஒரு காலக்கெடுவையும் ஏற்கும்
@@ -7926,7 +8120,7 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	$.localize: give true or false	$.localize: true அல்லது false ஐக் கொடுக்கவும்
 @msg	$.flags: only 512, which turns localization on, or 0 can be set	$.flags: 512 (உள்ளூர்மயமாக்கலை இயக்கும்) அல்லது 0 ஐ மட்டுமே அமைக்க முடியும்
 @msg	$.flags: give a number	$.flags: ஓர் எண்ணைக் கொடுக்கவும்
-@msg	$.appEncoding: scripts here read and write UTF-8 only	$.appEncoding: இங்கே ஸ்கிரிப்ட்கள் UTF-8 ஐ மட்டுமே படிக்கும், எழுதும்
+@msg	$.appEncoding: scripts here read and write UTF-8 only	$.appEncoding: இங்கே நிரல்தொடர்கள் UTF-8 ஐ மட்டுமே படிக்கும், எழுதும்
 @msg	$.appEncoding: give an encoding's name, as a string	$.appEncoding: ஒரு குறியாக்கத்தின் பெயரை உரைச்சரமாகக் கொடுக்கவும்
 @msg	$.memCache: the memory cache size cannot be set	$.memCache: நினைவகத் தற்காலிகச் சேமிப்பின் அளவை அமைக்க முடியாது
 @msg	$.setenv: give a value, as a string	$.setenv: ஒரு மதிப்பை உரைச்சரமாகக் கொடுக்கவும்
@@ -7934,18 +8128,18 @@ file-filter	Composite fonts	கூட்டு எழுத்துருக்
 @msg	$.setenv: a value has at most {MAX_ENV_BYTES} letters, digits and _ . - @	$.setenv: ஒரு மதிப்பில் அதிகபட்சம் {MAX_ENV_BYTES} எழுத்துகள், இலக்கங்கள், _ . - @ மட்டுமே இருக்கலாம்
 @msg	$.sleep: give a number of milliseconds from 0 to {MAX_SLEEP_MS}	$.sleep: 0 முதல் {MAX_SLEEP_MS} வரையிலான மில்லிவினாடிகளின் எண்ணிக்கையைக் கொடுக்கவும்
 @msg	$.sleep: give a number of milliseconds	$.sleep: மில்லிவினாடிகளின் எண்ணிக்கையைக் கொடுக்கவும்
-@msg	$.sleep: a run cannot wait inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	$.sleep: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் இயக்கம் காத்திருக்க முடியாது; ஸ்கிரிப்டின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
-@msg	$.bp: scripts here have no debugger	$.bp: இங்கே ஸ்கிரிப்ட்களுக்குப் பிழைத்திருத்தி இல்லை
-@msg	$.colorPicker: scripts cannot show a dialog yet	$.colorPicker: ஸ்கிரிப்ட்களால் இன்னும் உரையாடல் பெட்டியைக் காட்ட முடியாது
+@msg	$.sleep: a run cannot wait inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	$.sleep: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் இயக்கம் காத்திருக்க முடியாது; நிரல்தொடரின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
+@msg	$.bp: scripts here have no debugger	$.bp: இங்கே நிரல்தொடர்களுக்குப் பிழைத்திருத்தி இல்லை
+@msg	$.colorPicker: scripts cannot show a dialog yet	$.colorPicker: நிரல்தொடர்களால் இன்னும் உரையாடல் பெட்டியைக் காட்ட முடியாது
 @msg	{name}: give a message	{name}: ஒரு செய்தியைக் கொடுக்கவும்
 @msg	{name}: give the text the field starts with	{name}: புலம் தொடங்கும் உரையைக் கொடுக்கவும்
 @msg	{name}: the message is longer than 16 KiB	{name}: செய்தி 16 KiB ஐ விட நீளமானது
 @msg	{name}: the title is longer than 256 bytes	{name}: தலைப்பு 256 பைட்டுகளை விட நீளமானது
 @msg	{name}: the text the field starts with is longer than 16 KiB	{name}: புலம் தொடங்கும் உரை 16 KiB ஐ விட நீளமானது
-@msg	{name}: a dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் உரையாடல் பெட்டியைத் திறக்க முடியாது; ஸ்கிரிப்டின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
+@msg	{name}: a dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் உரையாடல் பெட்டியைத் திறக்க முடியாது; நிரல்தொடரின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
 @msg	{name}: the next answer in `answers` is for {_1}, not {name}	{name}: `answers` இல் உள்ள அடுத்த பதில் {name} க்கானது அல்ல, {_1} க்கானது
 @msg	{name}: `answers` has no answer left for this dialog	{name}: இந்த உரையாடல் பெட்டிக்கு `answers` இல் பதில் எதுவும் மீதமில்லை
-@msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	`answers` இல் ஸ்கிரிப்ட் பயன்படுத்தாத {n} பதில் உள்ளது|`answers` இல் ஸ்கிரிப்ட் பயன்படுத்தாத {n} பதில்கள் உள்ளன
+@msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	`answers` இல் நிரல்தொடர் பயன்படுத்தாத {n} பதில் உள்ளது|`answers` இல் நிரல்தொடர் பயன்படுத்தாத {n} பதில்கள் உள்ளன
 @msgplural	{_1} left {n} object under the brush as it was ({_2}): it reshapes paths only|{_1} left {n} objects under the brush as they were ({_2}): it reshapes paths only	{_1} தூரிகைக்குக் கீழுள்ள {n} பொருளை மாற்றாமல் விட்டது ({_2}): அது பாதைகளை மட்டுமே மறுவடிவமைக்கும்|{_1} தூரிகைக்குக் கீழுள்ள {n} பொருட்களை மாற்றாமல் விட்டது ({_2}): அது பாதைகளை மட்டுமே மறுவடிவமைக்கும்
 liquify-tool	Warp	வளைத்திரி
 liquify-tool	Twirl	சுழல்
@@ -7966,50 +8160,50 @@ liquify-kind	blends	கலப்புகள்
 liquify-list-two	{0}, {1}	{0}, {1}
 liquify-list-middle	{0}, {1}	{0}, {1}
 liquify-list-end	{0}, {1}	{0}, {1}
-@msg	vc.document{place} is too large for a script	vc.document{place} ஒரு ஸ்கிரிப்டுக்கு மிகப் பெரியது
+@msg	vc.document{place} is too large for a script	vc.document{place} ஒரு நிரல்தொடருக்கு மிகப் பெரியது
 @msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) ஒரு நிலையையும் (0 (பிழை), 1 (எச்சரிக்கை), 2 (தகவல்) அல்லது 3 (பிழைத்திருத்தம்)) ஒரு சரத்தையும் ஏற்கும்
 @msg	vc.log: the log of this run is full	vc.log: இந்த இயக்கத்தின் பதிவு நிரம்பிவிட்டது
 @msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) இரண்டு எண்களை ஏற்கும்
-@msg	this function's script run has ended	இந்தச் செயல்பாட்டுக்குரிய ஸ்கிரிப்ட் இயக்கம் முடிந்துவிட்டது
+@msg	this function's script run has ended	இந்தச் செயல்பாட்டுக்குரிய நிரல்தொடர் இயக்கம் முடிந்துவிட்டது
 @msg	this host takes no effects here	இந்தப் புரவலன் இங்கே விளைவுகளை ஏற்பதில்லை
-@msg	the script made more host calls than one run may make	ஓர் இயக்கம் செய்யக்கூடியதை விட அதிகமான ஹோஸ்ட் அழைப்புகளை ஸ்கிரிப்ட் செய்தது
-@msg	the script passed more data to and from commands than one run may pass	ஓர் இயக்கம் கட்டளைகளுக்கு அனுப்பவும் அவற்றிடமிருந்து பெறவும் கூடியதை விட அதிகமான தரவை ஸ்கிரிப்ட் பரிமாறியது
-@msg	the script added more objects and data to the documents than one run may add	ஓர் இயக்கம் சேர்க்கக்கூடியதை விட அதிகமான பொருட்களையும் தரவையும் ஸ்கிரிப்ட் ஆவணங்களில் சேர்த்தது
-@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	கோப்பு › ஸ்கிரிப்ட்கள் › பிற ஸ்கிரிப்ட்… மூலம் தேர்ந்தெடுக்கப்படும் ஸ்கிரிப்ட் இயங்கும் முன் காட்டப்படும் எச்சரிக்கையை முடக்க இந்த ஸ்கிரிப்ட் கேட்கிறது. அதன் பிறகு தேர்ந்தெடுக்கப்படும் ஸ்கிரிப்ட்கள் அந்த எச்சரிக்கை இல்லாமல் இயங்கும். எச்சரிக்கையை முடக்கவா?
-@msg	The script file access was already revoked	ஸ்கிரிப்ட் கோப்பு அணுகல் ஏற்கெனவே திரும்பப் பெறப்பட்டது
-@msg	the script file permissions could not be read: {e}	ஸ்கிரிப்ட் கோப்பு அனுமதிகளைப் படிக்க முடியவில்லை: {e}
+@msg	the script made more host calls than one run may make	ஓர் இயக்கம் செய்யக்கூடியதை விட அதிகமான ஹோஸ்ட் அழைப்புகளை நிரல்தொடர் செய்தது
+@msg	the script passed more data to and from commands than one run may pass	ஓர் இயக்கம் கட்டளைகளுக்கு அனுப்பவும் அவற்றிடமிருந்து பெறவும் கூடியதை விட அதிகமான தரவை நிரல்தொடர் பரிமாறியது
+@msg	the script added more objects and data to the documents than one run may add	ஓர் இயக்கம் சேர்க்கக்கூடியதை விட அதிகமான பொருட்களையும் தரவையும் நிரல்தொடர் ஆவணங்களில் சேர்த்தது
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	கோப்பு › நிரல்தொடர்கள் › பிற நிரல்தொடர்… மூலம் தேர்ந்தெடுக்கப்படும் நிரல்தொடர் இயங்கும் முன் காட்டப்படும் எச்சரிக்கையை முடக்க இந்த நிரல்தொடர் கேட்கிறது. அதன் பிறகு தேர்ந்தெடுக்கப்படும் நிரல்தொடர்கள் அந்த எச்சரிக்கை இல்லாமல் இயங்கும். எச்சரிக்கையை முடக்கவா?
+@msg	The script file access was already revoked	நிரல்தொடர் கோப்பு அணுகல் ஏற்கெனவே திரும்பப் பெறப்பட்டது
+@msg	the script file permissions could not be read: {e}	நிரல்தொடர் கோப்பு அனுமதிகளைப் படிக்க முடியவில்லை: {e}
 @msg	{what}: the object is not a File or a Folder	{what}: பொருள் ஒரு File அல்லது Folder அல்ல
 @msg	{what}: the count must be a finite number, 0 or more	{what}: எண்ணிக்கை 0 அல்லது அதற்கு மேற்பட்ட, முடிவுள்ள எண்ணாக இருக்க வேண்டும்
 @msg	File.seek: the position must be a finite number	File.seek: இடநிலை ஒரு முடிவுள்ள எண்ணாக இருக்க வேண்டும்
 @msg	File.seek: the mode must be 0, 1 or 2	File.seek: பயன்முறை 0, 1 அல்லது 2 ஆக இருக்க வேண்டும்
-@msg	script file is compiled: {value}	ஸ்கிரிப்ட் கோப்பு தொகுக்கப்பட்ட வடிவில் உள்ளது: {value}
-@msg	`name` must be the name of a script engine	`name` ஒரு ஸ்கிரிப்ட் எஞ்சினின் பெயராக இருக்க வேண்டும்
-@msg	the main script engine is new for each run and is never kept, so it cannot be dropped	முதன்மை ஸ்கிரிப்ட் எஞ்சின் ஒவ்வோர் இயக்கத்துக்கும் புதிதாக உருவாகிறது, ஒருபோதும் வைத்திருக்கப்படுவதில்லை; எனவே அதைக் கைவிட முடியாது
+@msg	script file is compiled: {value}	நிரல்தொடர் கோப்பு தொகுக்கப்பட்ட வடிவில் உள்ளது: {value}
+@msg	`name` must be the name of a script engine	`name` ஒரு நிரல்தொடர் எஞ்சினின் பெயராக இருக்க வேண்டும்
+@msg	the main script engine is new for each run and is never kept, so it cannot be dropped	முதன்மை நிரல்தொடர் எஞ்சின் ஒவ்வோர் இயக்கத்துக்கும் புதிதாக உருவாகிறது, ஒருபோதும் வைத்திருக்கப்படுவதில்லை; எனவே அதைக் கைவிட முடியாது
 @msg	the manifest in the `{MANIFEST_SECTION}` custom section must give `abi` as {ABI_VERSION}, the ABI version this host implements	`{MANIFEST_SECTION}` தனிப்பயன் பிரிவில் உள்ள விவரப் பட்டியல் `abi`-ஐ {ABI_VERSION} எனக் கொடுக்க வேண்டும்; இந்தப் புரவலன் செயல்படுத்தும் ABI பதிப்பு அதுவே
-@msg	there is no script engine named {name}	{name} என்ற பெயரில் ஸ்கிரிப்ட் எஞ்சின் எதுவும் இல்லை
-@msg	Running a script	ஸ்கிரிப்ட் இயங்குகிறது
-@msg	Copied the script report	ஸ்கிரிப்ட் அறிக்கை நகலெடுக்கப்பட்டது
-@msg	Script file access denied: {path}	ஸ்கிரிப்ட் கோப்பு அணுகல் மறுக்கப்பட்டது: {path}
-@msg	Script file access to the app's own folders is not allowed	செயலியின் சொந்தக் கோப்புறைகளுக்கு ஸ்கிரிப்ட் கோப்பு அணுகல் அனுமதிக்கப்படவில்லை
-@msg	Script file cannot encode the text	ஸ்கிரிப்ட் கோப்பால் உரையைக் குறியாக்க முடியாது
-@msg	Script file could not be written	ஸ்கிரிப்ட் கோப்பை எழுத முடியவில்லை
-@msg	Script file dialogs need a person to answer them	ஸ்கிரிப்ட் கோப்பு உரையாடல் பெட்டிகளுக்கு ஒருவர் பதிலளிக்க வேண்டும்
-@msg	Script file is not open for writing	ஸ்கிரிப்ட் கோப்பு எழுதுவதற்காகத் திறக்கப்படவில்லை
-@msg	Script file name is already in use	ஸ்கிரிப்ட் கோப்பின் பெயர் ஏற்கனவே பயன்பாட்டில் உள்ளது
-@msg	Script file name must be a name without a folder	ஸ்கிரிப்ட் கோப்பின் பெயர் கோப்புறை இல்லாத பெயராக இருக்க வேண்டும்
-@msg	Script file permission can be kept only for a script run from a file	கோப்பிலிருந்து இயக்கப்படும் ஸ்கிரிப்டுக்கு மட்டுமே ஸ்கிரிப்ட் கோப்பு அனுமதியை வைத்திருக்க முடியும்
-@msg	Script file permission could not be saved	ஸ்கிரிப்ட் கோப்பு அனுமதியைச் சேமிக்க முடியவில்லை
-@msg	Script folder is not empty	ஸ்கிரிப்ட் கோப்புறை காலியாக இல்லை
-@msg	Script files cannot make aliases	ஸ்கிரிப்ட் கோப்புகளால் மாற்றுப்பெயர்களை உருவாக்க முடியாது
-@msg	Script file hidden setting cannot be changed	ஸ்கிரிப்ட் கோப்பின் மறைநிலை அமைப்பை மாற்ற முடியாது
-@msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் கோப்பு உரையாடல் பெட்டியைத் திறக்க முடியாது; ஸ்கிரிப்டின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
-@msg	the script wrote more file data than one run may write (32 MiB)	ஓர் இயக்கம் எழுதக்கூடிய அளவை விட அதிகமான கோப்புத் தரவை ஸ்கிரிப்ட் எழுதியது (32 MiB)
-@msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	ஸ்கிரிப்டின் கோப்பு உரையாடல் பெட்டிக்கான `answer` இவற்றில் ஒன்றாக இருக்க வேண்டும்: once, always, deny, stop
+@msg	there is no script engine named {name}	{name} என்ற பெயரில் நிரல்தொடர் எஞ்சின் எதுவும் இல்லை
+@msg	Running a script	நிரல்தொடர் இயங்குகிறது
+@msg	Copied the script report	நிரல்தொடர் அறிக்கை நகலெடுக்கப்பட்டது
+@msg	Script file access denied: {path}	நிரல்தொடர் கோப்பு அணுகல் மறுக்கப்பட்டது: {path}
+@msg	Script file access to the app's own folders is not allowed	செயலியின் சொந்தக் கோப்புறைகளுக்கு நிரல்தொடர் கோப்பு அணுகல் அனுமதிக்கப்படவில்லை
+@msg	Script file cannot encode the text	நிரல்தொடர் கோப்பால் உரையைக் குறியாக்க முடியாது
+@msg	Script file could not be written	நிரல்தொடர் கோப்பை எழுத முடியவில்லை
+@msg	Script file dialogs need a person to answer them	நிரல்தொடர் கோப்பு உரையாடல் பெட்டிகளுக்கு ஒருவர் பதிலளிக்க வேண்டும்
+@msg	Script file is not open for writing	நிரல்தொடர் கோப்பு எழுதுவதற்காகத் திறக்கப்படவில்லை
+@msg	Script file name is already in use	நிரல்தொடர் கோப்பின் பெயர் ஏற்கனவே பயன்பாட்டில் உள்ளது
+@msg	Script file name must be a name without a folder	நிரல்தொடர் கோப்பின் பெயர் கோப்புறை இல்லாத பெயராக இருக்க வேண்டும்
+@msg	Script file permission can be kept only for a script run from a file	கோப்பிலிருந்து இயக்கப்படும் நிரல்தொடருக்கு மட்டுமே நிரல்தொடர் கோப்பு அனுமதியை வைத்திருக்க முடியும்
+@msg	Script file permission could not be saved	நிரல்தொடர் கோப்பு அனுமதியைச் சேமிக்க முடியவில்லை
+@msg	Script folder is not empty	நிரல்தொடர் கோப்புறை காலியாக இல்லை
+@msg	Script files cannot make aliases	நிரல்தொடர் கோப்புகளால் மாற்றுப்பெயர்களை உருவாக்க முடியாது
+@msg	Script file hidden setting cannot be changed	நிரல்தொடர் கோப்பின் மறைநிலை அமைப்பை மாற்ற முடியாது
+@msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: ஓர் உள்ளமைந்த செயல்பாட்டின் callback, ஒரு getter, ஒரு வகை மாற்றம் அல்லது $.evalFile இயக்கும் ஒரு கோப்பு ஆகியவற்றுக்குள் கோப்பு உரையாடல் பெட்டியைத் திறக்க முடியாது; நிரல்தொடரின் சொந்தக் குறியீட்டிலிருந்து இதை அழைக்கவும்
+@msg	the script wrote more file data than one run may write (32 MiB)	ஓர் இயக்கம் எழுதக்கூடிய அளவை விட அதிகமான கோப்புத் தரவை நிரல்தொடர் எழுதியது (32 MiB)
+@msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	நிரல்தொடரின் கோப்பு உரையாடல் பெட்டிக்கான `answer` இவற்றில் ஒன்றாக இருக்க வேண்டும்: once, always, deny, stop
 @msg	choose a file or folder first, or deny	முதலில் ஒரு கோப்பையோ கோப்புறையையோ தேர்ந்தெடுக்கவும், அல்லது மறுக்கவும்
-@msg	the script file permissions could not be saved: {e}	ஸ்கிரிப்ட் கோப்பு அனுமதிகளைச் சேமிக்க முடியவில்லை: {e}
+@msg	the script file permissions could not be saved: {e}	நிரல்தொடர் கோப்பு அனுமதிகளைச் சேமிக்க முடியவில்லை: {e}
 @msg	this script's file access can be allowed only once	இந்த ஸ்கிரிப்டின் கோப்பு அணுகலை ஒருமுறை மட்டுமே அனுமதிக்க முடியும்
-@msg	Only the person at the keyboard can allow a script's file access	விசைப்பலகையில் இருப்பவர் மட்டுமே ஸ்கிரிப்டின் கோப்பு அணுகலை அனுமதிக்க முடியும்
-@msg	A script is given at most 2,048 files: the files picked after them were left out	ஒரு ஸ்கிரிப்டுக்கு அதிகபட்சம் 2,048 கோப்புகள் மட்டுமே வழங்கப்படும்: அவற்றுக்குப் பின் தேர்ந்தெடுக்கப்பட்ட கோப்புகள் விடப்பட்டன
+@msg	Only the person at the keyboard can allow a script's file access	விசைப்பலகையில் இருப்பவர் மட்டுமே நிரல்தொடரின் கோப்பு அணுகலை அனுமதிக்க முடியும்
+@msg	A script is given at most 2,048 files: the files picked after them were left out	ஒரு நிரல்தொடருக்கு அதிகபட்சம் 2,048 கோப்புகள் மட்டுமே வழங்கப்படும்: அவற்றுக்குப் பின் தேர்ந்தெடுக்கப்பட்ட கோப்புகள் விடப்பட்டன
 @msg	Copied the link info	இணைப்புத் தகவல் நகலெடுக்கப்பட்டது
 @msg	copy needs path: the file to copy into the document's folder	copy க்கு path தேவை: ஆவணத்தின் கோப்புறைக்குள் நகலெடுக்க வேண்டிய கோப்பு
 @msg	copy takes images only: relink placed documents where their files are	copy படங்களை மட்டுமே ஏற்கும்: இடப்பட்ட ஆவணங்களை அவற்றின் கோப்புகள் உள்ள இடத்திலேயே மீண்டும் இணைக்கவும்
@@ -9318,6 +9512,7 @@ liquify-list-end	{0}, {1}	{0}, {1}
 	Common Tangents	பொதுத் தொடுகோடுகள்
 	Tangents	தொடுகோடுகள்
 	Centerline	மையக்கோடு
+	Centerline…	மையக்கோடு…
 	External	வெளிப்புறம்
 	Internal	உட்புறம்
 @msg	select two closed paths	இரண்டு மூடிய பாதைகளைத் தேர்ந்தெடுக்கவும்
@@ -10379,9 +10574,9 @@ theme	Appearance	தோற்றப்பாணி
 	No Suggestions	பரிந்துரைகள் இல்லை
 	Edit Custom Dictionary	தனிப்பயன் அகராதியைத் திருத்து
 	Entry:	உள்ளீடு:
-	Script Console	ஸ்கிரிப்ட் கன்சோல்
-	Clear Script Console	ஸ்கிரிப்ட் கன்சோலை அழி
-	Copy Script Console	ஸ்கிரிப்ட் கன்சோலை நகலெடு
+	Script Console	நிரல்தொடர் முனையம்
+	Clear Script Console	நிரல்தொடர் முனையத்தை அழி
+	Copy Script Console	நிரல்தொடர் முனையத்தை நகலெடு
 	Copy All	அனைத்தையும் நகலெடு
 	Copy Selected	தேர்ந்தவற்றை நகலெடு
 	Finished	முடிந்தது
@@ -10399,7 +10594,7 @@ theme	Appearance	தோற்றப்பாணி
 @plural	{n} host call|{n} host calls	{n} ஹோஸ்ட் அழைப்பு|{n} ஹோஸ்ட் அழைப்புகள்
 @plural	{n} earlier line dropped|{n} earlier lines dropped	{n} முந்தைய வரி கைவிடப்பட்டது|{n} முந்தைய வரிகள் கைவிடப்பட்டன
 @plural	{n} line cut|{n} lines cut	{n} வரி சுருக்கப்பட்டது|{n} வரிகள் சுருக்கப்பட்டன
-@msg	`first` and `last` must be numbers of lines the console holds, first before last	`first`, `last` ஆகியவை கன்சோலில் உள்ள வரிகளின் எண்களாக இருக்க வேண்டும், first ஆனது last க்கு முன் வர வேண்டும்
+@msg	`first` and `last` must be numbers of lines the console holds, first before last	`first`, `last` ஆகியவை முனையத்தில் உள்ள வரிகளின் எண்களாக இருக்க வேண்டும், first ஆனது last க்கு முன் வர வேண்டும்
 	Learn	கற்றல்
 	Explore tutorials	பயிற்சிகளை ஆராய்
 	For you	உங்களுக்காக
@@ -10440,6 +10635,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	no plug-in effect is deferred	எந்தச் செருகுநிரல் விளைவும் ஒத்திவைக்கப்படவில்லை
 @msgplural	Opened with {n} plug-in effect deferred. Effect › Refresh Deferred Effects runs it.|Opened with {n} plug-in effects deferred. Effect › Refresh Deferred Effects runs them.	{n} செருகுநிரல் விளைவு ஒத்திவைக்கப்பட்டு ஆவணம் திறக்கப்பட்டது. விளைவு › ஒத்திவைக்கப்பட்ட விளைவுகளைப் புதுப்பி அதை இயக்கும்.|{n} செருகுநிரல் விளைவுகள் ஒத்திவைக்கப்பட்டு ஆவணம் திறக்கப்பட்டது. விளைவு › ஒத்திவைக்கப்பட்ட விளைவுகளைப் புதுப்பி அவற்றை இயக்கும்.
 	Cutting Tools	வெட்டும் கருவிகள்
+	Cut…	வெட்டு…
 	Stencil Bridges…	ஸ்டென்சில் பாலங்கள்…
 	Stencil Bridges	ஸ்டென்சில் பாலங்கள்
 	Shortest Crossing	மிகக் குறுகிய கடப்பு
@@ -10470,7 +10666,7 @@ theme	Appearance	தோற்றப்பாணி
 	Delete from Custom Dictionary	தனிப்பயன் அகராதியிலிருந்து நீக்கு
 	Import SVG Filter…	SVG வடிகட்டியை இறக்குமதி செய்…
 	Keep Tools Beside the Canvas	கருவிகளை வரைபரப்புக்கு அருகில் வை
-	List Installed Scripts	நிறுவப்பட்ட ஸ்கிரிப்ட்களைப் பட்டியலிடு
+	List Installed Scripts	நிறுவப்பட்ட நிரல்தொடர்களைப் பட்டியலிடு
 	Load All Styles…	அனைத்துப் பாணிகளையும் ஏற்று…
 	Load Character Styles…	எழுத்துப் பாணிகளை ஏற்று…
 	Load Paragraph Styles…	பத்திப் பாணிகளை ஏற்று…
@@ -10479,6 +10675,7 @@ theme	Appearance	தோற்றப்பாணி
 	SVG Filter	SVG வடிகட்டி
 	Sanskrit	சமஸ்கிருதம்
 	Nepali	நேபாளி
+	Nest Repeat	உள்ளமை மீள்செய்கை
 	Scroll Sideways with Cmd/Ctrl + Wheel	Cmd/Ctrl + சக்கரம் மூலம் பக்கவாட்டில் உருட்டு
 	Select Symbol Instance Part	சின்ன நிகழ்வின் பகுதியைத் தேர்ந்தெடு
 	Spelling Suggestions	எழுத்துப்பிழைப் பரிந்துரைகள்
@@ -10626,6 +10823,7 @@ theme	Appearance	தோற்றப்பாணி
 	Soft Cyan	மென்மையான சியான்
 	Soft Azure	மென்மையான வான நீலம்
 	Soft Blue	மென்மையான நீலம்
+	Soft Blur	மென்மையான மங்கல்
 	Soft Violet	மென்மையான வயலட்
 	Soft Magenta	மென்மையான மெஜந்தா
 	Vivid Red	துடிப்பான சிவப்பு
@@ -10783,10 +10981,13 @@ theme	Appearance	தோற்றப்பாணி
 	Dashed Border	கீற்று எல்லை
 	Dotted Border	புள்ளி எல்லை
 	Offset Keyline	வெளிவிலகிய சுற்றுக்கோடு
+	Offset Objects	பொருட்களை இடைவெளியிட்டு வை
+	Offset Objects…	பொருட்களை இடைவெளியிட்டு வை…
 	Inset Keyline	உள்வாங்கிய சுற்றுக்கோடு
 	Outside Stroke	வெளிப்புறக் தீற்று
 	Pointer	சுட்டுக்குறி
 	Highlighter	முன்னிலைப்படுத்தி
+	Highlights and Labels	முன்னிலைப்படுத்தலும் பெயர்க்குறிகளும்
 	Sketchy Line	தோராய வரைவுக் கோடு
 	Scribble Fill	கிறுக்கல் நிரப்பு
 	Wobble	தள்ளாட்டம்
@@ -10935,7 +11136,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	`side` must be "left", "right", "top" or "bottom"	`side` "left", "right", "top" அல்லது "bottom" ஆக இருக்க வேண்டும்
 @msg	`side` places the artboard: leave out x, y, width and height	`side` கலைப்பலகையின் இடத்தைத் தீர்மானிக்கும்: x, y, width, height ஆகியவற்றை விட்டுவிடவும்
 @msg	`source` is the only path in series group `target`	`target` என்ற தொடர் குழுவில் உள்ள ஒரே பாதை `source` தான்
-@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` என்பது ஸ்கிரிப்டின் உரை; plugin.install-இன் dataBase64 ஏற்கும் JSON-இல் மட்டுமே அது கொடுக்கப்படும்: ஒரு .vcplugin கோப்பு தனது ஸ்கிரிப்டை `script`-இல் குறிப்பிடும்
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` என்பது நிரல்தொடரின் உரை; plugin.install-இன் dataBase64 ஏற்கும் JSON-இல் மட்டுமே அது கொடுக்கப்படும்: ஒரு .vcplugin கோப்பு தனது நிரல்தொடரை `script`-இல் குறிப்பிடும்
 @msg	`spacing` makes more than {MAX_COUNT} lines across the box	`spacing` பெட்டியின் குறுக்கே {MAX_COUNT} க்கும் மேற்பட்ட கோடுகளை உருவாக்குகிறது
 @msg	`spacing` must be more than 0 and at most {MAX_DISTANCE} pt	`spacing` 0 ஐ விட அதிகமாகவும் அதிகபட்சம் {MAX_DISTANCE} pt ஆகவும் இருக்க வேண்டும்
 @msg	`target` must be an object of the same Objects on Path group as `member`	`target` என்பது `member` உள்ள அதே பாதையில் பொருட்கள் குழுவின் பொருளாக இருக்க வேண்டும்
@@ -11275,6 +11476,7 @@ theme	Appearance	தோற்றப்பாணி
 @msg	{what} would print more than {MAX_COPIES_PER_SHEET} copies on a sheet: scale it up	{what} ஒரு தாளில் {MAX_COPIES_PER_SHEET} க்கும் அதிகமான நகல்களை அச்சிடும்: அதன் அளவைப் பெரிதாக்கவும்
 @msg	{what} {i} out of range	{what} {i} வரம்பிற்கு வெளியே உள்ளது
 	Double-click to insert {base} (U+{code}) instead: a presentation form does not join, the letter does.	அதற்குப் பதிலாக {base} (U+{code}) ஐச் செருக இருமுறை சொடுக்கவும்: காட்சி வடிவம் இணையாது, எழுத்து இணையும்.
+	Double-Click to Isolate	தனிமைப்படுத்த இருமுறை சொடுக்கு
 	Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.	காட்சி வடிவத்துக்குப் பதிலாக {base} (U+{code}) செருகப்பட்டது: எழுத்துரு அதை நிலைக்கேற்ப அருகிலுள்ள எழுத்துகளுடன் இணைக்கும்.
 	No OpenType feature draws this glyph here, so it replaces the character's glyph and may not join its neighbors.	இங்கே எந்த OpenType அம்சமும் இந்த வரியுருவை வரையாது, எனவே அது எழுத்தின் வரியுருவை மாற்றுகிறது; அருகிலுள்ள எழுத்துகளுடன் இணையாமல் போகலாம்.
 	Pad	நீட்டு
