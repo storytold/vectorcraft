@@ -3813,7 +3813,9 @@ The approximation warning appears when the importer falls back to the nearest li
 including when that fallback leaves no effect.
 It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
 that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
-its last filter. A filter that cannot be imported is left out and listed in `warnings`.
+its last filter, and when a kept filter moves art more than 10,000 pt past the object, which is as far as it draws.
+An Inner Glow after a region that cuts a blur, a shadow or a glow becomes an `svg.filter` effect. Where it can't, it
+stays live with the warning. A filter that cannot be imported is left out and listed in `warnings`.
 A glow painted from the alpha of partly transparent art, not made solid, becomes a Drop Shadow with no offset, because
 an Outer Glow follows a solid silhouette.
 In a fallback, a blur that differs by direction gets an even blur, primitive cuts are dropped, a moved solid silhouette
@@ -3830,7 +3832,8 @@ can't be read becomes a placeholder in its box, named in `warnings` and, in `doc
 A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
 a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB without its images, whose
 data URLs take at most 1 MB together, and the files in the filters of all objects, with the other images of filters longer
-than 64 KB, take at most 64 MB for each chunk of the SVG (see the import limits below). A filter whose files are elsewhere, can't be read, aren't
+than 64 KB, take at most 64 MB for each chunk of the SVG (see the import limits below). The same limit holds for the
+files and the repeated data URLs that the `<filter>` elements hold. A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
 (`icons.svg#leaf`). A link without a fragment (`icon.svg`) shows the whole file, in the `width` and `height` of the

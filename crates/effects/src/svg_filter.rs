@@ -3048,7 +3048,7 @@ fn over(s: [u8; 4], d: [u8; 4], linear: bool) -> [u8; 4] {
 }
 
 /// The farthest a filter's region reaches beyond the object, in points.
-const MAX_OUTSET: f64 = 10_000.0;
+pub const MAX_OUTSET: f64 = 10_000.0;
 
 /// The box of the pixels of `data` (`w` wide) that aren't transparent: columns x0..x1, rows y0..y1.
 fn drawn_box(data: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {

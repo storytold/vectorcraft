@@ -2472,8 +2472,24 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     // those whose union takes more steps than are left for 3D geometry.
     match united {
         Some(Ok(united)) => united.to_bezpath(),
-        _ => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
+        _ => side_by_side(shapes),
     }
+}
+
+/// `shapes` as the subpaths of one path to fill non-zero. Those that run backward are reversed, so that where
+/// two shapes overlap they don't cancel out.
+fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
+    let mut all = BezPath::new();
+    for (bp, _) in shapes {
+        let mut path = PathData::from_bezpath(bp);
+        if path.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() < 0.0 {
+            path.reverse();
+            all.extend(path.to_bezpath());
+        } else {
+            all.extend(bp.elements().iter().copied());
+        }
+    }
+    all
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
@@ -2536,6 +2552,36 @@ mod tests {
     use craft_geom::{Rect, shapes};
 
     use super::*;
+
+    /// Shapes that are not united still cover what any of them covers, in whichever direction each runs, and the
+    /// hole of one stays open.
+    #[test]
+    fn shapes_side_by_side_do_not_cancel_out() {
+        let square = |x0: f64, x1: f64| shapes::rectangle(Rect::new(x0, 0.0, x1, x1 - x0));
+        let ring = || {
+            let mut hole = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+            hole.reverse();
+            let mut ring = square(0.0, 40.0);
+            ring.subpaths.extend(hole.subpaths);
+            ring
+        };
+        let reversed = |mut path: PathData| {
+            path.reverse();
+            path
+        };
+        let other = || square(35.0, 75.0);
+        for (what, paths) in [
+            ("both forward", [ring(), other()]),
+            ("the second backward", [ring(), reversed(other())]),
+            ("the first backward", [reversed(ring()), other()]),
+            ("both backward", [reversed(ring()), reversed(other())]),
+        ] {
+            let all = side_by_side(&paths.map(|path| (path.to_bezpath(), FillRule::NonZero)));
+            let covers = |x: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, 20.0)) != 0;
+            let found = [5.0, 20.0, 37.0, 60.0, 90.0].map(covers);
+            assert_eq!(found, [true, false, true, true, false], "{what}: {all:?}");
+        }
+    }
 
     /// The refusal of the two halves counts like that of all the regions, and once none are left the
     /// halves are not tried.

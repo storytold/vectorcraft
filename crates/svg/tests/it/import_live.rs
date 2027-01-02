@@ -1010,6 +1010,45 @@ fn both_uses_of_a_box_unit_filter_are_cut() {
     }
 }
 
+/// The region of a `<filter>` cuts the art in an SVG image as in the drawing, also when the element reads as the
+/// CSS function `blur()` does. The function has no region.
+#[test]
+fn the_region_of_a_filter_in_an_svg_image_cuts_its_art() {
+    for (filter, outside) in [("url(#f)", [255, 255, 255]), ("url(#f) blur(1px)", [255, 255, 255]), ("blur(1px)", [255, 0, 0])] {
+        let drawing = format!(
+            r#"<defs><filter id="f" filterUnits="userSpaceOnUse" x="20" y="20" width="30" height="80"><feGaussianBlur stdDeviation="1" result="result"/></filter></defs>
+            <rect x="30" y="30" width="40" height="60" fill="red" filter="{filter}"/>"#
+        );
+        for (what, body) in [("the drawing", drawing.clone()), ("an SVG image", as_image(&svg(&drawing)))] {
+            let (d, warnings) = open(&body);
+            assert!(warnings.is_empty(), "{filter} in {what}: {warnings:?}");
+            let canvas = render_artboard(&d);
+            assert!(canvas.over_white(40, 60)[1] < 30, "{filter} in {what}: inside the region");
+            let found = canvas.over_white(60, 60);
+            assert!((0..3).all(|i| found[i].abs_diff(outside[i]) < 30), "{filter} in {what}: {found:?} outside the region");
+        }
+    }
+}
+
+/// An Inner Glow after the region of a blur cut the art follows the blurred alpha, as an SVG filter, and not the
+/// outline of the group that the region cuts.
+#[test]
+fn an_inner_glow_after_a_cut_blur_follows_the_blurred_alpha() {
+    let [(_, raw), ..] = inside_effects();
+    let body = format!(
+        r#"<defs><filter id="b" filterUnits="userSpaceOnUse" x="70" y="0" width="130" height="120"><feGaussianBlur stdDeviation="3"/></filter>{raw}</defs>
+        <rect x="50" y="30" width="60" height="60" fill-opacity="0.5" filter="url(#b) url(#f)"/>"#
+    );
+    let (d, warnings) = open(&body);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["blur.gaussian", "svg.filter"]);
+    assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 40.0, 0.02);
+    // In an SVG image, whose filters aren't kept, the glow stays live, with a warning.
+    let (d, warnings) = open(&as_image(&svg(&body)));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated") && vectorcraft_svg::is_loss(w)), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["blur.gaussian", "stylize.innerGlow"]);
+}
+
 /// A zero-opacity shadow contributes no paint to the filter region check.
 #[test]
 fn a_zero_opacity_shadow_adds_no_clip_group() {
@@ -1491,6 +1530,28 @@ fn a_shadow_past_the_live_offset_stays_a_filter() {
     let p = &fx[0].params;
     assert_eq!((&p["x"], &p["y"], &p["blur"]), (&json!(8.0), &json!(vectorcraft_effects::SHADOW_MAX_OFFSET), &json!(8.0)));
     assert_eq!((&p["shade"], &p["darkness"]), (&json!("darkness"), &json!(100.0)));
+}
+
+/// A shadow that its filter's region shows farther from the art than an SVG filter draws gives a warning.
+#[test]
+fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
+    let wide = r#"filterUnits="userSpaceOnUse" x="-20000" y="-20000" width="40000" height="40000""#;
+    let narrow = r#"filterUnits="userSpaceOnUse" x="0" y="0" width="5000" height="120""#;
+    for (what, region, primitive, scale, warns) in [
+        ("a far shadow", wide, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2"/>"#, 1, true),
+        ("a far shadow above", wide, r#"<feDropShadow dx="0" dy="-12000" stdDeviation="2"/>"#, 1, true),
+        ("art moved far", wide, r#"<feOffset dx="12000" dy="0"/>"#, 1, true),
+        ("a shadow that the drawing enlarges", wide, r#"<feDropShadow dx="6000" dy="0" stdDeviation="2"/>"#, 2, true),
+        ("a far shadow that the region cuts", narrow, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2"/>"#, 1, false),
+        ("art moved a little in a large region", wide, r#"<feOffset dx="120" dy="0"/>"#, 1, false),
+    ] {
+        let (d, warnings) = open(&format!(
+            r#"<defs><filter id="s" {region}>{primitive}</filter></defs><rect x="50" y="30" width="60" height="40" transform="scale({scale})" filter="url(#s)"/>"#
+        ));
+        assert_eq!(effect_ids(&d), ["svg.filter"], "{what}");
+        let told = warnings.iter().any(|w| w.contains("approximated") && vectorcraft_svg::is_loss(w));
+        assert_eq!((told, warnings.len()), (warns, usize::from(warns)), "{what}: {warnings:?}");
+    }
 }
 
 #[test]

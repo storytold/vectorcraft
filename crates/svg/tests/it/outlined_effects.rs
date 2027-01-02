@@ -675,6 +675,24 @@ fn a_changed_outlined_group_is_not_reopened() {
     }
 }
 
+/// The filter of a changed Inner Glow in an SVG image is kept with the image it holds, as in the drawing.
+#[test]
+fn a_changed_outlined_filter_keeps_its_image_in_an_svg_image() {
+    /// A picture of one pixel.
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let glowing = export(&doc(square(StrokeAlign::Center, vec![glow(12.0, "edge", "normal")])), &ExportOptions::default());
+    let first = "<feComponentTransfer in=\"SourceAlpha\"";
+    let changed = glowing.replacen(first, &format!("<feImage href=\"{PIXEL}\" result=\"unused\"/>{first}"), 1);
+    assert_ne!(glowing, changed, "the filter starts otherwise: {glowing}");
+    for (what, source) in [("the drawing", changed.clone()), ("an SVG image", as_image(&changed))] {
+        let (back, warnings) = import_with_report(&source).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("filter")), "{what}: {warnings:?}");
+        let holds_pixel = |fx: &RasterFx| matches!(fx, RasterFx::Pixel(PixelFx::Svg(f)) if f.xml().contains(PIXEL));
+        assert!(live(&back).iter().any(holds_pixel), "{what}: {:?}", live(&back));
+        assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&changed), 40.0, 0.02);
+    }
+}
+
 /// The effect of a symbol instance reopens live while the symbol has the art it was written with.
 #[test]
 fn a_changed_symbol_keeps_the_outlined_effect_of_its_instance() {

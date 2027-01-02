@@ -15,6 +15,7 @@ use kurbo::BezPath;
 use std::collections::HashSet;
 use vectorcraft_color::GradientSpread;
 use vectorcraft_doc::SymbolBoxes;
+use vectorcraft_effects::svg_filter::MAX_OUTSET;
 
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
@@ -139,6 +140,31 @@ fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
     [(painted.x0, painted.y0), (painted.x1, painted.y0), (painted.x1, painted.y1), (painted.x0, painted.y1)].into_iter().all(|(x, y)| {
         let p = to_user * Point::new(x, y);
         p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
+    })
+}
+
+/// Does a filter of group `g`, whose user space `ts` maps to the document, move a copy of the art to where its
+/// region shows it and an SVG Filters effect doesn't: more than [`MAX_OUTSET`] points past the art?
+fn moves_past_reach(g: &usvg::Group, ts: Affine) -> bool {
+    use usvg::filter::Kind;
+    let b = g.stroke_bounding_box();
+    let object = Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into());
+    let art = ts.transform_rect_bbox(object);
+    g.filters().iter().any(|f| {
+        let region = region_rect(f.rect());
+        f.primitives().iter().any(|p| {
+            let (dx, dy) = match p.kind() {
+                Kind::Offset(o) => (o.dx(), o.dy()),
+                Kind::DropShadow(d) => (d.dx(), d.dy()),
+                _ => return false,
+            };
+            let moved = object + Vec2::new(dx.into(), dy.into());
+            if !moved.overlaps(region) {
+                return false;
+            }
+            let shown = ts.transform_rect_bbox(moved.intersect(region));
+            [art.x0 - shown.x0, art.y0 - shown.y0, shown.x1 - art.x1, shown.y1 - art.y1].into_iter().any(|reach| reach > MAX_OUTSET)
+        })
     })
 }
 
@@ -714,7 +740,7 @@ impl Importer {
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
-        let filter_budget = std::mem::take(&mut self.filter_budget);
+        let filter_budget = self.filter_budget.start_over();
         convert(self);
         // Only the filter observations survive this pass. Restore allocation, assets and naming
         // so the real import charges each object once and retains its original finding order.
@@ -723,7 +749,7 @@ impl Importer {
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.discovering = false;
-        self.filter_budget = filter_budget;
+        self.filter_budget.go_back_to(filter_budget);
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -1126,6 +1152,9 @@ impl Importer {
             self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
         } else {
             self.keep_filter_images(filters);
+            if moves_past_reach(g, ts) {
+                self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+            }
         }
         effects
     }
@@ -1180,9 +1209,10 @@ impl Importer {
     /// The art of group `g` (whose user space `ts` maps to the document) and the effects still to go on it,
     /// from its `children` and the effects its filters became. Each filter runs on what the region of the one
     /// before it leaves, so where live effects paint outside a region, they go on a group of the
-    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. The regions past
-    /// [`MAX_STEP_CUTS`] cut nothing, with a warning that names the art by `label`. `None` only past the
-    /// object limit.
+    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. An Inner Glow on a clip group follows
+    /// the outline of the art in it, so after an effect that painted a silhouette of its own there the glow becomes
+    /// an SVG Filters effect. A glow that can't, and the regions past [`MAX_STEP_CUTS`], which cut nothing, give a
+    /// warning that names the art by `label`. `None` only past the object limit.
     fn filter_steps(
         &mut self,
         g: &usvg::Group,
@@ -1199,9 +1229,20 @@ impl Importer {
         let mut art = Node::new(NodeId(0), NodeKind::Group { children, clip: false });
         let mut painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true);
         let mut cuts = 0;
+        // Whether an effect in the clip group painted a silhouette of its own.
+        let mut reshaped = false;
+        let mut approximated = false;
+        let paints = |n: &Node| vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&n.appearance.effects));
         for (at, (step, f)) in steps.into_iter().zip(filters).enumerate() {
-            if let Some(effect) = step {
+            if let Some(mut effect) = step {
                 painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
+                if reshaped && effect.id == "stylize.innerGlow" && !paints(&art) {
+                    let take = |held| self.filter_budget.take(held);
+                    match fx::kept_later(f, ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), take) {
+                        Some(kept) => effect = kept,
+                        None => approximated = true,
+                    }
+                }
                 art.appearance.effects.push(effect);
             }
             let last = at + 1 == filters.len();
@@ -1213,6 +1254,7 @@ impl Importer {
                 continue;
             }
             art.id = self.alloc_id()?;
+            reshaped |= paints(&art);
             let cut = Arc::new(self.cut_to_region(art, f.rect(), ts)?);
             art = Node::new(NodeId(0), NodeKind::Group { children: vec![cut], clip: false });
             // The clip group can measure as the whole region, including empty space.
@@ -1221,7 +1263,7 @@ impl Importer {
                 .and_then(|(before, after)| before.overlaps(after).then(|| before.intersect(after)));
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
-        if cuts > MAX_STEP_CUTS {
+        if approximated || cuts > MAX_STEP_CUTS {
             self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
         }
         let effects = std::mem::take(&mut art.appearance.effects);

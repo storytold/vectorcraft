@@ -2020,6 +2020,7 @@ impl Files {
             changes.extend(warnings);
         }
         self.take_data_urls(&xml, &HashMap::new(), &mut edits);
+        super::fx::rename_function_results(&xml, &mut edits);
         let kept = super::outlined::reopen(text, &xml, &mut edits, self.stretches.load(Ordering::Relaxed));
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
@@ -2047,7 +2048,7 @@ impl Files {
         };
         let read = edited.as_ref().unwrap_or(&xml);
         let filters = Arc::new(super::fx::filter_metadata(read, text));
-        let filter_sources = super::fx::outlined_sources(read, &kept);
+        let filter_sources = super::fx::outlined_sources(read, &kept, |h| self.data_href(h));
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
