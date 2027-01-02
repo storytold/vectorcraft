@@ -192,9 +192,9 @@ pub(crate) fn safe_file_name(s: &str) -> String {
     name_without_device(&file_part(s))
 }
 
-/// The most bytes [`written_stem`] keeps: file systems hold 255 in a name, with the extension and
-/// what a command adds to the stem (a date, a number).
-const MAX_WRITTEN_STEM: usize = 200;
+/// The most bytes [`written_stem`] and [`super::short_name`] keep: file systems hold 255 in a name, with the
+/// extension and what a command adds to the stem (a date, a number).
+pub(super) const MAX_WRITTEN_STEM: usize = 200;
 
 /// The name without an extension that a document's title `stem` gives a file written without asking
 /// for a name: its first [`MAX_WRITTEN_STEM`] bytes through [`safe_file_name`], or `Untitled` when

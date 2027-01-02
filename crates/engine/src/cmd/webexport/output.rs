@@ -13,7 +13,7 @@ use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeKind, SliceKind};
 use super::markup::{self, RAW_ELEMENTS};
 use super::{Cell, WebSettings, hex};
 use crate::cmd::fileio::imagemap::attr;
-use crate::cmd::fileio::{self, FileNameParts, fold, name_characters, render_file_name, safe_file_name};
+use crate::cmd::fileio::{self, FileNameParts, fold, name_characters, render_file_name, safe_file_name, short_name};
 use crate::cmd::unique_name_from;
 use crate::cmd::variablecmds::percent_decoded;
 
@@ -655,7 +655,9 @@ impl<'a> Names<'a> {
             name = self.pattern(&self.o.file_name, &name, number);
         }
         let name = if dots(&name) { default } else { name };
-        self.unique(&name_characters(&name, "-_.", "-"), self.ext)
+        let file = name_characters(&name, "-_.", "-");
+        // The number at the end of an unnamed slice stays, after a long name of the page too.
+        self.unique(if own { short_name(&file) } else { file.as_str() }, self.ext)
     }
 
     /// The copy of the background file `name`.

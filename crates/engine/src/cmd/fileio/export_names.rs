@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::access::write_file;
+use super::screens::MAX_WRITTEN_STEM;
 use super::{Encoded, EngineError, Result, Session, Value, json};
 
 /// `name` with each character that a file name does not take from a name in the drawing as `instead`. It
@@ -24,6 +25,12 @@ pub(crate) fn name_characters(name: &str, others: &str, instead: &str) -> String
         }
     }
     kept
+}
+
+/// The characters of `name` within its first [`MAX_WRITTEN_STEM`] bytes, for a name in the drawing that
+/// [`name_characters`] made a file name's. A joiner whose next letter is cut off goes too.
+pub(crate) fn short_name(name: &str) -> &str {
+    name[..name.floor_char_boundary(MAX_WRITTEN_STEM)].trim_end_matches(['\u{200C}', '\u{200D}'])
 }
 
 /// File-name parts for artboards `boards` of `doc`: the artboard's name with unsafe characters as
@@ -50,7 +57,7 @@ fn artboard_names<'a>(doc: &'a vectorcraft_doc::Document, boards: &'a [usize]) -
 fn unique_file_names<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> Vec<String> {
     distinct_names(names.into_iter().map(|(name, fallback)| {
         let base = name_characters(name, "-_", "-");
-        if base.is_empty() { fallback } else { base }
+        if base.is_empty() { fallback } else { short_name(&base).to_string() }
     }))
 }
 
@@ -64,6 +71,7 @@ pub(crate) fn unique_file_names_keeping_dots<'a>(names: impl IntoIterator<Item =
         if base.trim_matches('.').is_empty() {
             return fallback;
         }
+        let base = short_name(&base);
         // A leading dot would hide the file or folder on Unix-like systems: it is a dash, as before.
         let rest = base.trim_start_matches('.');
         format!("{}{rest}", "-".repeat(base.len() - rest.len()))
@@ -504,6 +512,23 @@ mod tests {
             assert_eq!(unique_file_names_keeping_dots([(name, String::new())]), [file], "{name:?}");
         }
         assert_eq!(name_characters("a b\u{301}.c", ".", ""), "ab\u{301}.c");
+    }
+
+    /// Many file systems take 255 bytes for a name, its extension and number included.
+    #[test]
+    fn a_long_name_is_cut_before_it_is_numbered() {
+        let accents = |count: usize| "e\u{301}".repeat(count);
+        let (long, file) = (accents(100), format!("{}e", accents(66)));
+        assert_eq!((short_name(&long), file.len()), (file.as_str(), 199));
+        let other = format!("{long}x");
+        let names = || [&long, &other].map(|name| (name.as_str(), String::new()));
+        let numbered = [file.clone(), format!("{file}-2")];
+        assert_eq!(unique_file_names(names()), numbered);
+        assert_eq!(unique_file_names_keeping_dots(names()), numbered);
+        let whole = "a".repeat(200);
+        assert_eq!(short_name(&whole), whole);
+        let joined = format!("{}\u{200D}b", "a".repeat(197));
+        assert_eq!(short_name(&joined), "a".repeat(197), "a joiner at the end joins nothing");
     }
 
     /// The composed and the decomposed spelling of a name are one name to some file systems.

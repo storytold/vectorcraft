@@ -1251,12 +1251,13 @@ pub(crate) fn refuse_folder_path(path: &str) -> Result<()> {
 
 /// An error when `path` is written as the path of a folder or a folder is there: for a writer that names its
 /// files after `path`, and for one outside the engine's commands. [`refuse_read_only`] asks the same about the
-/// file of a path that is written itself. A path that [`may_write`] refuses is not looked at: the caller asks
-/// about each file that it writes.
+/// file of a path that is written itself. A path that may not be written is not looked at: the caller asks
+/// about each file that it writes. Nothing is written here, so a script does not report the path as written.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refuse_folder(path: &str) -> Result<()> {
     refuse_folder_path(path)?;
-    if may_write(path).is_ok() && std::path::Path::new(path).is_dir() { Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}"))) } else { Ok(()) }
+    let allowed = crate::file_access::check_write_unrecorded(path).is_ok();
+    if allowed && std::path::Path::new(path).is_dir() { Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}"))) } else { Ok(()) }
 }
 
 /// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only, and an error when `path` is the path
@@ -1896,6 +1897,22 @@ mod tests {
         write_file(checked.to_str().unwrap(), b"after").unwrap();
         assert_eq!(*seen.borrow(), [same, new]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An export of slices or artboards names its files after the path, and a file at the path itself stays as it is.
+    #[test]
+    fn a_path_that_is_only_checked_for_a_folder_is_not_reported_as_written() {
+        use crate::file_access::{finish_recording_writes, start_recording_writes};
+
+        let dir = vectorcraft_testkit::TempDir::new("access-folder-check");
+        let (base, slice) = (dir.join("site.png"), dir.join("site_01.png"));
+        std::fs::write(&base, b"old").unwrap();
+        let (base, slice) = (base.to_str().unwrap(), slice.to_str().unwrap());
+        start_recording_writes();
+        let checked = refuse_folder(base).and_then(|()| write_file(slice, b"new"));
+        let written = finish_recording_writes(true);
+        checked.unwrap();
+        assert_eq!(written, [slice]);
     }
 
     /// A write that fails while it overwrites the file makes a batch forget the contents noted for the

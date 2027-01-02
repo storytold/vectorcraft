@@ -297,8 +297,8 @@ pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, name_characters, replaces_reply, unique_file_names_keeping_dots, write_kept_or_return,
-    write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, name_characters, replaces_reply, short_name, unique_file_names_keeping_dots,
+    write_kept_or_return, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
