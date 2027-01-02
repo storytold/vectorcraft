@@ -5802,6 +5802,14 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     assert!(near(got, 3.0 * copy * 0.1, 1e-6), "{got}");
     let got = random_reach(&turned, &path, &stroke(1.0), with_effect).unwrap();
     assert!(near(got, 3.0 * copy + effect, 1e-6), "{got}");
+
+    // An effect that reflects the art, 4 pt high, at its lower edge and moves it 100 pt up takes the smallest
+    // copy the farthest.
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.size = (100.0, 1000.0);
+    let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 - 100.0, b.x1, b.y1 + b.height() - 100.0));
+    let got = random_reach(&turned, &path, &stroke(1.0), reflected).unwrap();
+    assert!(near(got, 10.0 * copy + 96.0, 1e-6), "{got}");
 }
 
 /// A coordinate next to the middle between two steps of the random values takes the same step in the document

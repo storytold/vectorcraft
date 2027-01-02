@@ -1502,7 +1502,7 @@ impl BrushLookup {
         path: &BezPath,
         stroke: &StrokeLayer,
         left: &mut usize,
-        art_box: impl FnOnce(&Node) -> Option<Rect>,
+        art_box: impl Fn(&Node) -> Option<Rect>,
     ) -> Option<f64> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         random_reach_measured(&brush, path, &stroke, Some(doc), Some(left), art_box)
@@ -2540,21 +2540,15 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// The farthest that `brush` can paint past `bp` with any random values: they come from where the
 /// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
 /// scatter brush with its effects, and gives `None` for artwork that paints nothing. It gets the
-/// artwork at the size of the largest copy, and for a stroke of a placed file as the placement scales it. The stroke's
-/// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
-/// when the brush draws nothing along `bp`.
-pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+/// artwork at the sizes of the smallest and the largest copy, scaled by the placement for a stroke of a
+/// placed file. The stroke's own brush settings apply as in [`stroke_pieces`]. `None` for a brush without
+/// random values and when the brush draws nothing along `bp`.
+pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl Fn(&Node) -> Option<Rect>) -> Option<f64> {
     random_reach_measured(brush, bp, stroke, None, None, art_box)
 }
 
 /// [`random_reach`] with inline graphics in brush art sized by `doc`.
-pub fn random_reach_in(
-    doc: &Document,
-    brush: &Brush,
-    bp: &BezPath,
-    stroke: &StrokeLayer,
-    art_box: impl FnOnce(&Node) -> Option<Rect>,
-) -> Option<f64> {
+pub fn random_reach_in(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl Fn(&Node) -> Option<Rect>) -> Option<f64> {
     random_reach_measured(brush, bp, stroke, Some(doc), None, art_box)
 }
 
@@ -2564,7 +2558,7 @@ fn random_reach_measured(
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     left: Option<&mut usize>,
-    art_box: impl FnOnce(&Node) -> Option<Rect>,
+    art_box: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let Some((stroke, placed)) = file_stroke(stroke) else {
         return own_random_reach(brush, bp, stroke, doc, left, art_box);
@@ -2586,7 +2580,7 @@ fn own_random_reach(
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     left: Option<&mut usize>,
-    art_box: impl FnOnce(&Node) -> Option<Rect>,
+    art_box: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);

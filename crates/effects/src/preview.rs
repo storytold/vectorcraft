@@ -189,7 +189,7 @@ impl BrushBoxes {
     /// What the brush of `st` draws along `path` in `doc`. The objects and anchors count when they are
     /// made, once in a measurement. `None` for a stroke that paints nothing, without a brush and when
     /// what is left does not cover the path. `art_box` measures the art of a brush on the page.
-    fn drawn(&self, doc: &Document, path: &BezPath, st: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rc<MadeBrushArt>> {
+    fn drawn(&self, doc: &Document, path: &BezPath, st: &StrokeLayer, art_box: impl Fn(&Node) -> Option<Rect>) -> Option<Rc<MadeBrushArt>> {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
         if st.opacity <= 0.0 || st.width <= 0.0 {

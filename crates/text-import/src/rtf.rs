@@ -415,6 +415,8 @@ struct Flow {
     cell_depth: usize,
     /// The cell being read has placed text or an end of a paragraph.
     cell_text: bool,
+    /// How deep in tables the paragraph of the last placed character was when it was placed.
+    text_depth: usize,
     /// The formatting of the text around the last note in the cell being read, for a cell without text.
     cell_note: Option<Chars>,
     /// The formatting at the end of the last cell that isn't covered, for the tab to a blank one. A cell
@@ -909,6 +911,7 @@ impl Reader {
         }
         // The end of a paragraph before the table isn't in a cell.
         self.flow.cell_text = c != '\n' || self.flow.last.table;
+        self.flow.text_depth = self.table_depth();
         if !self.flow.cell_text {
             self.flow.cell_note = None;
         }
@@ -1041,7 +1044,7 @@ impl Reader {
         self.cell_tab();
         self.begin_line();
         let at = self.span().map(|s| s.len());
-        self.flow.cell_text = true;
+        (self.flow.cell_text, self.flow.text_depth) = (true, self.table_depth());
         self.reference = self.flow.spans.len().checked_sub(1).zip(at);
     }
 

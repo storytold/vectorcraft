@@ -40,7 +40,7 @@
 //!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
 
 use super::super::cells::{Contents, Merge, RowCell, Sets};
-use super::{Chars, Dest, Group, Para, Reader};
+use super::{Chars, Dest, Group, Reader};
 
 /// The most cells of a row whose definitions are read.
 const MAX_CELLS: usize = 1024;
@@ -333,11 +333,6 @@ impl Cells {
     }
 }
 
-/// How deep a paragraph with the formatting `para` is in tables.
-fn depth_of(para: &Para) -> usize {
-    if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
-}
-
 /// May the RTF text `bytes` have a covered or a deleted cell?
 fn has_covered_cells(bytes: &[u8]) -> bool {
     let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
@@ -368,14 +363,15 @@ impl Reader {
     }
 
     /// How deep the paragraph being read is in tables.
-    fn table_depth(&self) -> usize {
-        depth_of(&self.group.para)
+    pub(super) fn table_depth(&self) -> usize {
+        let para = &self.group.para;
+        if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
     }
 
     /// Was text placed in the row that ends at control word `w` since its last cell? Text before a nested
     /// row is that of the cell around it.
     fn row_has_text(&self, w: &str) -> bool {
-        let in_row = w != "nestrow" || depth_of(&self.flow.last) >= self.table_depth();
+        let in_row = w != "nestrow" || self.flow.text_depth >= self.table_depth();
         self.flow.cell_text && in_row && !self.covered()
     }
 
