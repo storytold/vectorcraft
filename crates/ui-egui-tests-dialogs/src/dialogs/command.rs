@@ -1390,6 +1390,16 @@ mod tests {
         frame(&mut app, vec![Event::Text(crate::testing::regional_text("22.5"))]);
         frame(&mut app, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
         frame(&mut app, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+        let nodes = frame(&mut app, vec![]).platform_output.accesskit_update.unwrap().nodes;
+        let shown_angle = nodes
+            .iter()
+            .map(|(_, node)| node)
+            .filter(|node| node.role() == Role::SpinButton && node.label() == Some("Angle"))
+            .filter_map(|node| node.bounds().filter(|b| b.y1 <= note_bounds.y0).map(|b| (b.y0, node.value())))
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .and_then(|(_, v)| v.map(str::to_owned));
+        let want = crate::testing::regional_text("22.5");
+        assert_eq!(shown_angle.as_deref(), Some(want.as_str()), "expected dialog Angle field to show {want:?}");
         let (ok_pos, _) = locate(&mut app, "OK", Role::Button);
         click(&mut app, ok_pos);
         frame(&mut app, vec![]);
