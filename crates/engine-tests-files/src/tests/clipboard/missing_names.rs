@@ -1,8 +1,6 @@
 //! Names that art gives for a resource its document does not have: a pasted resource gets another name. Also the
 //! random variation of a brush that is pasted under another name.
 
-use std::sync::Arc;
-
 use serde_json::Map;
 use vectorcraft_brush::{seed_name, set_seed_name};
 use vectorcraft_doc::TextStyleDef;
@@ -28,7 +26,8 @@ struct Kind {
 fn kinds() -> [Kind; 4] {
     let image = Kind {
         id: "image",
-        name: "raster",
+        // The first image that Rasterize makes in a document.
+        name: "raster-1",
         make: |s, size| {
             let r = rect(s, 20.0, 20.0, size, size);
             sel(s, &[r]);
@@ -234,31 +233,35 @@ fn a_pasted_resource_takes_no_name_that_the_copied_art_gives_for_a_missing_one()
     }
 }
 
-/// A symbol whose art is painted with a pattern whose tile shows the symbol. An object here names a missing symbol of
-/// that name, so the symbol gets a number, and the tile of the pattern shows it under the new name.
+/// A symbol whose type is set in a character style that paints with a pattern whose tile shows the symbol. An object here
+/// names a missing symbol of that name, so the symbol gets a number, and the tile of the pattern shows it under the new
+/// name. The commands do not make that loop, so the style is edited directly.
 #[test]
 fn definitions_that_use_each_other_take_no_name_that_an_object_gives_for_a_missing_one() {
     let [_, symbol, pattern, _] = kinds();
     let mut s = session();
-    let painted = (pattern.make)(&mut s, 10.0);
-    sel(&mut s, &[painted]);
+    let t = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Tile"})).unwrap());
+    s.execute("charStyle.new", &json!({"name": "Accent", "attrs": {"kerning": 40}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Accent", "id": t.0})).unwrap();
+    sel(&mut s, &[t]);
     let mark = id_of(&s.execute("symbol.new", &json!({"name": "Mark"})).unwrap());
-    let mut in_tile = node(&s, mark);
-    let d = doc_mut(&mut s);
-    in_tile.id = d.alloc_id();
-    d.patterns[0].art.push(Arc::new(in_tile));
+    s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [mark.0]})).unwrap();
+    let accent = doc_mut(&mut s).char_styles.iter_mut().find(|x| x.name == "Accent").unwrap();
+    accent.attrs.insert("fill".to_string(), serde_json::to_value(pattern_paint("Dots")).unwrap());
     copy(&mut s, &[mark]);
     new_doc(&mut s);
     let ours = (symbol.make)(&mut s, 30.0);
     (symbol.delete)(doc_mut(&mut s));
-    for added in [2, 0] {
+    for added in [3, 0] {
         let v = paste(&mut s);
         assert_eq!((v["added"].as_u64(), renamed(&v)), (Some(added), vec![entry("symbol", "Mark", "Mark 2")]), "{v}");
         let named = [ids_of(&v)[0], ours].map(|id| (symbol.named)(&node(&s, id)));
         assert_eq!(named, [Some("Mark 2".to_string()), Some("Mark".to_string())], "{v}");
         let d = doc(&s);
         assert_eq!(((symbol.defined)(d), (pattern.defined)(d)), (vec!["Mark 2".to_string()], vec!["Dots".to_string()]), "{v}");
-        assert_eq!(fill_of(&d.symbols[0].art).as_deref(), Some("Dots"), "{v}");
+        let NodeKind::Text(type_in_it) = &d.symbols[0].art.kind else { panic!("the symbol is type") };
+        assert_eq!(type_in_it.runs[0].style.style_name.as_deref(), Some("Accent"), "{v}");
+        assert_eq!(style_pattern(&s, "Accent").as_deref(), Some("Dots"), "{v}");
         let in_tile: Vec<String> = d.patterns[0].art.iter().filter_map(|n| (symbol.named)(n)).collect();
         assert_eq!(in_tile, ["Mark 2"], "{v}");
     }

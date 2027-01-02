@@ -32,11 +32,12 @@ const KEPT: usize = 8;
 
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
-/// the object draws as it is), with the trimming key, warnings from sampling, the local and mounted
-/// brush libraries, and whether open paths draw without their fills in the library and in the
-/// object. The pattern tiles sampled tell where the art can be used again ([`Nesting::serves`]).
+/// the object draws as it is), with the trimming key, warnings from sampling, the local brushes as
+/// stored ([`vectorcraft_brush::stored_look`]) and the mounted brush libraries, and whether open
+/// paths draw without their fills in the library and in the object. The pattern tiles sampled tell
+/// where the art can be used again ([`Nesting::serves`]).
 type Kept =
-    (Node, Found, bool, Option<Node>, u64, bool, crate::paint::DrawWarnings, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
+    (Node, Found, bool, Option<Node>, u64, bool, crate::paint::DrawWarnings, ([Option<Value>; 2], bool, bool), Option<PlacedBrushIdentity>, Nesting);
 
 #[cfg(not(test))]
 static CACHE: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
@@ -372,9 +373,9 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let mut found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     hash_placed_reads(&mut found);
     let trim = trim_key();
-    // The library, whether its open paths draw without their fills, and whether those of the object
-    // do: an object of a document made ready to draw has the marks for them already.
-    let brushes = (doc.unknown.get(vectorcraft_brush::DOC_KEY), doc.hides_open_fills(), doc.setup.dont_fill_open_paths);
+    // The brushes as stored, whether the library's open paths draw without their fills, and whether
+    // those of the object do: an object of a document made ready to draw has the marks for them already.
+    let brushes = (vectorcraft_brush::stored_look(doc), doc.hides_open_fills(), doc.setup.dont_fill_open_paths);
     let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
     let same = |(node, was, drafted, _, key, _, _, (stored, hidden, unfilled), mounts, nesting): &Kept| {
@@ -383,7 +384,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
             && *key == trim
             && nesting.serves(depth)
             && node == n
-            && (stored.as_ref(), *hidden, *unfilled) == brushes
+            && (stored.each_ref().map(Option::as_ref), *hidden, *unfilled) == brushes
             && *mounts == mounted
     };
     let found_art = with_cache(|cache| {
@@ -411,7 +412,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
         return art;
     }
     let warnings = warnings.warnings();
-    let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
+    let brushes = (brushes.0.map(|stored| stored.cloned()), brushes.1, brushes.2);
     with_cache(|cache| {
         cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, warnings, brushes, mounted, nesting));
         cache.truncate(KEPT);

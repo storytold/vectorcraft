@@ -2103,6 +2103,12 @@ pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
     doc.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name)
 }
 
+/// What `doc` stores that decides how its brushes draw: the library ([`DOC_KEY`]) and the names that their random
+/// variation starts from ([`SEED_NAMES`]). Art kept from drawing with the brushes serves only while both are equal.
+pub fn stored_look(doc: &Document) -> [Option<&serde_json::Value>; 2] {
+    [DOC_KEY, SEED_NAMES].map(|key| doc.unknown.get(key))
+}
+
 /// Make the random variation of `doc`'s brush `name` start from `seed` ([`seed_name`]).
 pub fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
     if seed_name(doc, name) == seed {

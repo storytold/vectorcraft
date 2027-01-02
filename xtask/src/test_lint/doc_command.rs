@@ -98,11 +98,10 @@ fn head(id: &str) -> &str {
 
 /// [`check`] for the text `page`, where `no_commands` are the names that are no commands.
 fn problems(page: &str, names: &Names, no_commands: &[&str]) -> Vec<String> {
-    let mut found = vec![];
+    let mut unknown: Vec<(usize, &str)> = example_ids(page).filter(|(_, id)| names.known.lacks_command(id)).collect();
     let mut used = HashSet::new();
     let mut in_block = false;
     for (line, text) in page.lines().enumerate() {
-        found.extend(example_ids(text).filter(|id| names.known.lacks_command(id)).map(|id| names.problem(line + 1, id)));
         if text.trim_start().starts_with("```") {
             in_block = !in_block;
             continue;
@@ -114,20 +113,27 @@ fn problems(page: &str, names: &Names, no_commands: &[&str]) -> Vec<String> {
             if no_commands.contains(&id) {
                 used.insert(id);
             } else {
-                found.push(names.problem(line + 1, id));
+                unknown.push((line + 1, id));
             }
         }
     }
+    unknown.sort_by_key(|(line, _)| *line);
+    let mut found: Vec<String> = unknown.into_iter().map(|(line, id)| names.problem(line, id)).collect();
     let unused = no_commands.iter().filter(|name| !used.contains(*name));
     found.extend(unused.map(|name| format!("{}: {PAGE} no longer names `{name}`, or it is a command now: remove it from `NO_COMMANDS`", file!())));
     found
 }
 
-/// The texts after `"command":` in a line.
-fn example_ids(line: &str) -> impl Iterator<Item = &str> {
-    line.split("\"command\"").skip(1).filter_map(|rest| {
-        let text = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-        Some(text.split_once('"')?.0)
+/// The texts after `"command":` on the page, each with the number of the line that it starts on. Spaces and line breaks can
+/// stand on both sides of the colon.
+fn example_ids(page: &str) -> impl Iterator<Item = (usize, &str)> {
+    let (mut line, mut counted) = (1, 0);
+    page.match_indices("\"command\"").filter_map(move |(at, key)| {
+        let text = page[at + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        let start = page.len() - text.len();
+        line += page[counted..start].matches('\n').count();
+        counted = start;
+        Some((line, text.split_once('"')?.0))
     })
 }
 
@@ -169,6 +175,12 @@ mod tests {
         );
         let over_two_lines = "The text `{a,\nb}` goes on, and `ui.links.sort` is on its second line.\n";
         assert_eq!(told(over_two_lines, &[]), [missing(2, "ui.links.sort")]);
+        // The key and the value of an example can be on different lines, and the line of the value is the one reported.
+        let split = "```json\n{\"command\":\n  \"ui.links.sort\"}\n{\"command\"\r\n\r\n: \"file.sort\"}\n{\"command\":\n\"ui.links.show\"}\n```\n`window.previous`, {\"command\": \"ui.links.sort\"}\n";
+        assert_eq!(
+            told(split, &[]),
+            [missing(3, "ui.links.sort"), missing(6, "file.sort"), missing(10, "ui.links.sort"), missing(10, "window.previous")]
+        );
         // An example runs a command, and the control channel's methods and the effects are none.
         for id in ["ui.click", "threeD.extrude", "app.undo"] {
             assert_eq!(told(&format!("{{\"command\": \"{id}\"}}"), &[]), [missing(1, id)]);
