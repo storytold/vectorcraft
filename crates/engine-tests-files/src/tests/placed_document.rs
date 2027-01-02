@@ -1470,40 +1470,36 @@ fn an_older_save_recovers_placed_art_in_the_original_pattern() {
     for masked in [false, true] {
         let dir = Folder::new(if masked { "placed-original-mask" } else { "placed-original-tile" });
         let (linked, parent, older) = (dir.file("source.vectorcraft"), dir.file("parent.vectorcraft"), dir.file("older.vectorcraft"));
-        // Bytes of a file read before stay at hand in the process, so each case has a file of its own.
-        source(&linked, 100.0, 50.0, if masked { BLUE } else { RED }, 1);
+        source(&linked, 100.0, 50.0, RED, 1);
 
         let mut s = session();
         let id = place(&mut s, &linked);
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let placed = d.remove(id).unwrap();
+        // The layer shows the file too, so the saved document holds only its preview. A file that only the original
+        // tile links is saved whole.
+        let mut placed = d.node(id).unwrap().clone();
+        placed.id = d.alloc_id();
+        let in_tile = placed.id;
         let tile = if masked {
             let owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(BLUE));
-            Arc::new(owner.with_mask(Some(Box::new(OpacityMask::new((*placed).clone(), true)))))
+            Arc::new(owner.with_mask(Some(Box::new(OpacityMask::new(placed, true)))))
         } else {
-            placed
+            Arc::new(placed)
         };
         let layer = d.add_layer(Some("Pattern edit"));
         d.patterns.push(PatternDef::new("Tile", vec![]));
         d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original: Some(PatternDef::new("Tile", vec![tile])) });
         s.execute("document.save", &json!({"path": parent, "preview": false, "pdfCompatible": false})).unwrap();
 
+        s = session();
+        open(&mut s, &parent);
+        let mut found = vec![];
+        let d = &s.doc().unwrap().doc;
+        d.visit_placed(|node, placed| found.push((node.id, d.images[&placed.key].is_proxy())));
+        assert_eq!(found, [(id, true), (in_tile, true)]);
         let params = json!({
             "path": older, "version": vectorcraft_format::MIN_VERSION, "preview": false, "pdfCompatible": false, "includeLinked": false
         });
-        // While the file is missing, the copy has its preview.
-        let bytes = std::fs::read(&linked).unwrap();
-        std::fs::remove_file(&linked).unwrap();
-        s = session();
-        open(&mut s, &parent);
-        assert_eq!(s.execute("file.saveCopy", &params).unwrap()["warnings"], json!([PLACED_AS_PREVIEW]));
-
-        write(&linked, &bytes);
-        s = session();
-        open(&mut s, &parent);
-        let mut ids = vec![];
-        s.doc().unwrap().doc.visit_placed(|node, _| ids.push(node.id));
-        assert_eq!(ids, [id]);
         let saved = s.execute("file.saveCopy", &params).unwrap();
         assert_eq!(saved["warnings"], json!([]));
         let saved = vectorcraft_format::load(&std::fs::read(&older).unwrap()).unwrap();
@@ -1518,9 +1514,8 @@ fn an_older_save_recovers_placed_art_in_the_original_pattern() {
         }
         assert!(paths >= 2 && images == 0, "the original tile holds {paths} paths and {images} images");
 
-        // The art that was read stays at hand once the file is gone.
         std::fs::remove_file(&linked).unwrap();
-        assert_eq!(s.execute("file.saveCopy", &params).unwrap()["warnings"], json!([]));
+        assert_eq!(s.execute("file.saveCopy", &params).unwrap()["warnings"], json!([PLACED_AS_PREVIEW]));
     }
 }
 
