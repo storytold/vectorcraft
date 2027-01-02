@@ -1,7 +1,10 @@
 //! The characters type uses from each font, and the fonts that a file with embedded fonts holds with their
 //! layout features for them.
 
-use super::{Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs};
+use super::{
+    Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, shown_text, standard_paragraphs,
+    without_soft_hyphens, xml_text_char,
+};
 use vectorcraft_doc::Document;
 use vectorcraft_text::embed::{Embedding, variation_sequences};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
@@ -13,9 +16,11 @@ pub(super) struct FontChars {
     pub(super) written: BTreeSet<char>,
     /// The characters the font composes those from ([`FontFace::composed_in_cluster`]).
     pub(super) composed: BTreeSet<char>,
-    /// The characters written with a variation selector after them, and the selector
+    /// The characters drawn in the form that a variation selector after them picks, and the selector
     /// ([`vectorcraft_text::embed::variation_sequences`]).
     pub(super) sequences: BTreeSet<(char, char)>,
+    /// The sequences of characters that a Standard composer draws in their usual form.
+    pub(super) plain_sequences: BTreeSet<(char, char)>,
     /// The characters of `written` and `composed` in the type that may use the font's layout features: all
     /// but `unshaped`.
     shaped: BTreeSet<char>,
@@ -39,7 +44,6 @@ impl FontChars {
             set.insert(c);
         }
         self.parts_apart |= !rtl && !self.parts_apart && !shown.chars().any(unshaped) && face.needs_layout_for_cluster(shown);
-        self.sequences.extend(variation_sequences(shown));
         self.written.extend(shown.chars());
         self.composed.extend(parts);
     }
@@ -50,6 +54,7 @@ impl FontChars {
         self.written.extend(more.written);
         self.composed.extend(more.composed);
         self.sequences.extend(more.sequences);
+        self.plain_sequences.extend(more.plain_sequences);
         self.shaped.extend(more.shaped);
         self.unshaped.extend(more.unshaped);
         self.parts_apart |= more.parts_apart;
@@ -99,6 +104,15 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     let plain = t.plain_text();
     let standard_paragraphs = standard_paragraphs(t, &plain);
     let first = first_runs(t);
+    // Where each run ends in the text, in bytes.
+    let run_ends: Vec<usize> = t
+        .runs
+        .iter()
+        .scan(0, |end, r| {
+            *end += r.text.len();
+            Some(*end)
+        })
+        .collect();
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
@@ -117,10 +131,31 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         let src = lay
             .marker_text(i)
             .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
-        let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
+        let printable: String = without_soft_hyphens(src).map(|(_, c)| c).filter(|c| !c.is_control()).collect();
         let paragraph = standard_paragraphs.get(standard_paragraphs.partition_point(|p| p.end <= g.byte));
         let standard = paragraph.is_some_and(|p| p.contains(&g.byte));
-        chars.add(face, &vectorcraft_text::cased_text(&src, st.digits, st.all_caps), standard, g.rtl);
+        let shown = vectorcraft_text::cased_text(&printable, st.digits, st.all_caps);
+        chars.add(face, &shown, standard, g.rtl);
+        for (c, selector) in variation_sequences(&shown) {
+            let usual_form = standard && g.gid == face.glyph_for(c);
+            let set = if usual_form { &mut chars.plain_sequences } else { &mut chars.sequences };
+            set.insert((c, selector));
+        }
+        // A selector in its own cluster follows the last character written on the same line.
+        if standard
+            && let Some(selector) = without_soft_hyphens(src).find_map(|(_, c)| xml_text_char(c))
+            && let Some(line) = lay.lines.get(g.line)
+            && let Some(before) = plain.get(line.start..g.byte)
+            && let Some((offset, base)) = without_soft_hyphens(before).rev().find_map(|(offset, c)| xml_text_char(c).map(|c| (offset, c)))
+        {
+            let pair: String = [base, selector].into_iter().collect();
+            if variation_sequences(&pair).next().is_some()
+                && let Some(run) = t.runs.get(run_ends.partition_point(|&end| end <= line.start + offset))
+                && let Some(base) = shown_text(base.encode_utf8(&mut [0; 4]), &run.style).chars().next_back()
+            {
+                chars.plain_sequences.insert((base, selector));
+            }
+        }
     }
     used
 }

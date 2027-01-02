@@ -1,5 +1,5 @@
 use super::nodes::OutlineScale;
-use super::output::{xml_attr_escape, xml_text};
+use super::output::{xml_attr_escape, xml_text, xml_text_char};
 use super::{
     Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
     Justify, Node, NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode,
@@ -1134,6 +1134,17 @@ impl Writer<'_> {
                 self.warn_of_layout(used, &name, by_layout);
             }
         }
+        // The copy maps a character and its selector for all type in the font, also for type that the layout
+        // draws in the usual form.
+        let picks = |&(c, selector): &(char, char)| {
+            (!font.subset || used.chars.sequences.contains(&(c, selector)))
+                && face.glyph_for_sequence(c, selector).is_some_and(|gid| gid != face.glyph_for(c))
+        };
+        if used.chars.plain_sequences.iter().any(picks) {
+            self.warn(&format!(
+                "type in {name} is set by a Standard composer, which doesn't draw the forms that variation selectors pick: viewers show those forms"
+            ));
+        }
         Some(font)
     }
 
@@ -1365,8 +1376,12 @@ fn lacks_printable_hyphen(g: &vectorcraft_text::PositionedGlyph) -> bool {
 
 /// The characters `text` is drawn as: mapped digits, capitals for All Caps, and no soft hyphens.
 fn shown_text(text: &str, st: &CharStyle) -> String {
-    let shown: String = text.chars().filter(|c| *c != '\u{ad}').map(|c| st.digits.map(c)).collect();
+    let shown: String = without_soft_hyphens(text).map(|(_, c)| st.digits.map(c)).collect();
     if st.all_caps { shown.to_uppercase() } else { shown }
+}
+
+fn without_soft_hyphens(text: &str) -> impl DoubleEndedIterator<Item = (usize, char)> + '_ {
+    text.char_indices().filter(|&(_, c)| c != '\u{ad}')
 }
 
 /// Does style `st` draw capitals for All Caps with tracking or manual kerning after each character?

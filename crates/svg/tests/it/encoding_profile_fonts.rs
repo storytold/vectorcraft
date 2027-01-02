@@ -707,7 +707,7 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
 fn a_carried_font_keeps_type_with_a_variation_selector_live() {
     use skrifa::MetadataProvider;
     use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
-    let font = limited_font(CARRIED, "CarriedSequences-Regular", "HIhx").unwrap();
+    let font = limited_font(CARRIED, "CarriedSequences-Regular", "HIXhx").unwrap();
     let font = with_variation_sequences(&font, &[('H', '\u{e0100}', source_sans_gid('n'))]).unwrap();
     for (written, all_caps) in [("xH\u{e0100}", false), ("xh\u{e0100}", true)] {
         let st = CharStyle { all_caps, ..style(CARRIED, "Regular") };
@@ -717,6 +717,114 @@ fn a_carried_font_keeps_type_with_a_variation_selector_live() {
         assert_eq!(fonts.len(), 1, "{written:?}");
         let copy = skrifa::FontRef::new(&fonts[0].2).unwrap();
         assert!(copy.charmap().map_variant('H', '\u{e0100}').is_some(), "{written:?}");
+    }
+}
+
+/// A Standard composer draws a letter of a complex script in its usual form, also with a variation selector after
+/// it, so the embedded subset lists no form for the two. Where other type in the font is drawn in that form, the
+/// subset has it for all the type, and a warning says so. Digits that the type's numeral system draws get the form
+/// from that composer as well.
+#[test]
+fn a_variation_selector_picks_no_form_for_a_standard_composer() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_doc::{Composer, Digits};
+    use vectorcraft_text::test_fonts::{one_glyph_font, source_sans_gid, with_variation_sequences};
+    /// The text of a type object and its composer.
+    type Written = (&'static str, Composer);
+    const FAMILY: &str = "Selected Form Test Sans";
+    let form = source_sans_gid('n');
+    let font = one_glyph_font(FAMILY, "SelectedFormTestSans-Regular", "क१").unwrap();
+    let font = with_variation_sequences(&font, &[('क', '\u{fe00}', form), ('१', '\u{fe00}', form)]).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let (letter, digit) = ("क\u{fe00}", "1\u{fe00}");
+    let (standard, every_line) = (Composer::StandardEveryLine, Composer::EveryLine);
+    let cases: [(&[Written], char, bool, usize); 4] = [
+        (&[(letter, standard)], 'क', false, 0),
+        (&[(letter, every_line)], 'क', true, 0),
+        (&[(letter, standard), (letter, every_line)], 'क', true, 1),
+        (&[(digit, standard)], '१', true, 0),
+    ];
+    for (type_objects, drawn, listed, warnings) in cases {
+        let mut d = Document::new(300.0, 200.0);
+        for (i, &(written, composer)) in type_objects.iter().enumerate() {
+            let st = CharStyle { digits: Digits::Devanagari, ..style(FAMILY, "Regular") };
+            let mut n = text(Point::new(20.0, 60.0 + 60.0 * i as f64), &[(written, st)]);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.edit_paras(Some(0..1), |p| p.composer = composer);
+            add(&mut d, n);
+        }
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let fonts = embedded(&o.svg);
+        assert_eq!(fonts.len(), 1, "{type_objects:?}: {:?}: {}", o.warnings, o.svg);
+        let copy = skrifa::FontRef::new(&fonts[0].2).unwrap();
+        assert_eq!(copy.charmap().map_variant(drawn, '\u{fe00}').is_some(), listed, "{type_objects:?}");
+        let warned = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
+        assert_eq!(warned, warnings, "{type_objects:?}: {:?}", o.warnings);
+    }
+}
+
+#[test]
+fn standard_variation_warning_skips_a_soft_hyphen() {
+    use vectorcraft_doc::Composer;
+    use vectorcraft_text::test_fonts::{one_glyph_font, source_sans_gid, with_variation_sequences};
+    const FAMILY: &str = "Soft Hyphen Variation Test";
+    let font = one_glyph_font(FAMILY, "SoftHyphenVariationTest-Regular", "क").unwrap();
+    let font = with_variation_sequences(&font, &[('क', '\u{fe00}', source_sans_gid('n'))]).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+
+    let st = style(FAMILY, "Regular");
+    let embed = ExportOptions { embed_fonts: true, ..Default::default() };
+    for written in ["क\u{fe00}", "क\u{ad}\u{fe00}"] {
+        let mut d = Document::new(300.0, 200.0);
+        let mut standard = text(Point::new(20.0, 60.0), &[(written, st.clone())]);
+        let NodeKind::Text(t) = &mut standard.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::StandardEveryLine);
+        add(&mut d, standard);
+        let mut shaped = text(Point::new(20.0, 120.0), &[("क\u{fe00}", st.clone())]);
+        let NodeKind::Text(t) = &mut shaped.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
+        add(&mut d, shaped);
+
+        let o = export_full(&d, &embed, None);
+        assert_eq!(o.svg.matches("क\u{fe00}").count(), 2, "{}", o.svg);
+        assert!(o.warnings.iter().any(|w| w.contains(FAMILY) && w.contains("variation selectors")), "{written:?}: {:?}", o.warnings);
+    }
+}
+
+#[test]
+fn standard_variation_warning_uses_the_base_characters_style() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_doc::Composer;
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    const FAMILY: &str = "Split Style Variation Test";
+    let form = source_sans_gid('n');
+    let font = limited_font(FAMILY, "SplitStyleVariationTest-Regular", "aA ").unwrap();
+    let font = with_variation_sequences(&font, &[('a', '\u{fe00}', form), ('A', '\u{fe00}', form)]).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+
+    let st = style(FAMILY, "Regular");
+    let caps = CharStyle { all_caps: true, ..st.clone() };
+    let embed = ExportOptions { embed_fonts: true, ..Default::default() };
+    for (shaped_pair, lowercase) in [("A\u{fe00}", false), ("a\u{fe00}", true)] {
+        let mut d = Document::new(300.0, 200.0);
+        let mut standard = text(Point::new(20.0, 60.0), &[("a", st.clone()), ("\u{fe00}", caps.clone())]);
+        let NodeKind::Text(t) = &mut standard.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::StandardEveryLine);
+        add(&mut d, standard);
+        let mut shaped = text(Point::new(20.0, 120.0), &[(shaped_pair, st.clone())]);
+        let NodeKind::Text(t) = &mut shaped.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
+        add(&mut d, shaped);
+
+        let o = export_full(&d, &embed, None);
+        assert_eq!(o.svg.matches("<text ").count(), 2, "{}", o.svg);
+        let fonts = embedded(&o.svg);
+        assert_eq!(fonts.len(), 1, "{:?}", o.warnings);
+        let copy = skrifa::FontRef::new(&fonts[0].2).unwrap();
+        assert_eq!(copy.charmap().map_variant('a', '\u{fe00}').is_some(), lowercase);
+        assert_eq!(copy.charmap().map_variant('A', '\u{fe00}').is_some(), !lowercase);
+        let warned = o.warnings.iter().any(|w| w.contains(FAMILY) && w.contains("variation selectors"));
+        assert_eq!(warned, lowercase, "{shaped_pair:?}: {:?}", o.warnings);
     }
 }
 
