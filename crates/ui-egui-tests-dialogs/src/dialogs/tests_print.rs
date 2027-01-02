@@ -2,6 +2,7 @@
 //! print service it prints through (a mock here) and the PDF it saves without one.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
@@ -2843,11 +2844,10 @@ fn the_printer_options_follow_the_window_width() {
     for (width, choice, row) in [(1400.0, "GlossA", format!("{NAME} (GlossA)")), (800.0, "GlossB", "Heavy card stock for full… (GlossB)".to_string())]
     {
         window_texts_in(&mut app, egui::vec2(width, 1300.0));
-        let names = printer_option_names(&mut app);
-        for key in KEYS {
-            let whole = format!("{NAME} ({key})");
-            assert!(names.contains(&whole), "{whole} at {width} points: {names:?}");
-        }
+        let mut names = printer_option_names(&mut app);
+        names.retain(|name| KEYS.iter().any(|key| name.ends_with(&format!("({key})"))));
+        let names: BTreeSet<String> = names.into_iter().collect();
+        assert_eq!(names, KEYS.map(|key| format!("{NAME} ({key})")).into(), "the names of the options at {width} points");
         press_control(&mut app, json!({"name": format!("{NAME} (StockA)"), "role": "ComboBox"}));
         press(&mut app, &row);
         assert_eq!(fields(&app)["printerOptions"], json!({"StockA": choice}), "the choice pressed at {width} points");
@@ -2949,7 +2949,7 @@ fn the_rows_above_the_sections_follow_the_interface_language() {
 }
 
 /// A choice that is set from outside and that the printer does not have stays when the width of the window or the language
-/// of the interface changes, so Print still refuses it.
+/// of the interface changes, so Print still refuses it. The reason stands under the section that has the choice.
 #[test]
 fn a_choice_the_printer_lacks_stays_until_print_refuses_it() {
     let (mut app, jobs) = driver_app();
@@ -2957,6 +2957,7 @@ fn a_choice_the_printer_lacks_stays_until_print_refuses_it() {
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
     set(&mut app, "printer", json!("Office"));
+    set(&mut app, "section", json!("Printer Options"));
     pump(&mut app);
     let choice = json!({"InputSlot": "Tray9"});
     set(&mut app, "printerOptions", choice.clone());
