@@ -1856,6 +1856,60 @@ impl PrintService for SetupPrint {
     }
 }
 
+/// A print service that notes how many recovery copies `store` has when its printer settings open. With `waits` the
+/// settings hold the app.
+struct NotedSetup {
+    waits: bool,
+    store: std::sync::Arc<vectorcraft_engine::cmd::recovery::MemoryStore>,
+    copies: Rc<Cell<Option<usize>>>,
+}
+
+impl PrintService for NotedSetup {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true)]
+    }
+
+    fn print(&mut self, _job: &PrintJob) -> Result<String, String> {
+        Ok("Sent".into())
+    }
+
+    fn has_setup(&self) -> bool {
+        true
+    }
+
+    fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
+        let names = vectorcraft_engine::cmd::recovery::RecoveryStore::list(self.store.as_ref())?;
+        self.copies.set(Some(names.iter().filter(|name| name.ends_with(".vectorcraft")).count()));
+        Ok(DriverSheet::default())
+    }
+
+    fn setup_waits(&self) -> bool {
+        self.waits
+    }
+}
+
+/// While a driver's dialog holds the app, no frame can write recovery copies, and the session can end. A changed
+/// document has its copy before such a dialog opens, also with Data Recovery turned off.
+#[test]
+fn printer_settings_that_hold_the_app_open_after_the_changes_have_their_recovery_copies() {
+    for (waits, edited, recovery, copies) in
+        [(true, true, true, 1), (true, true, false, 1), (true, false, true, 0), (false, true, true, 0), (false, true, false, 0)]
+    {
+        let store = std::sync::Arc::<vectorcraft_engine::cmd::recovery::MemoryStore>::default();
+        let noted = Rc::new(Cell::new(None));
+        let services = Services { print: Some(Box::new(NotedSetup { waits, store: store.clone(), copies: noted.clone() })), ..Default::default() };
+        let mut app = VectorcraftApp::new(Session::new(), services);
+        app.session.recovery.set_store(store);
+        app.session.prefs.autosave_recovery = recovery;
+        app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+        if edited {
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        }
+        app.run("print.printerSetup", json!({})).unwrap();
+        assert_eq!(noted.get(), Some(copies), "waits: {waits}, edited: {edited}, Data Recovery: {recovery}");
+    }
+}
+
 /// What the drivers of [`SheetPrint`] answer.
 struct SheetDriver {
     /// The paper and orientation changed in Setup…; `None`: the driver refuses to open it.

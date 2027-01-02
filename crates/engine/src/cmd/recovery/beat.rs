@@ -144,14 +144,20 @@ enum Found {
 
 /// Start a heartbeat, which refreshes this session's hold on its area (the app does this every
 /// [`super::HEARTBEAT_EVERY`] seconds, so also on its first frame after its timers were paused). `None` while the one
-/// before has no answer yet.
+/// before has no answer yet. In a session that leaves work on copies to another thread, the work that failed is due again
+/// also then: the folder that does not answer can be another one than the folder that the work is for.
 pub fn heartbeat_work(s: &mut Session) -> Option<Heartbeat> {
+    let apart = s.recovery.apart.on();
+    if apart {
+        // This asks no store.
+        drop_left_done(s);
+        tend(s);
+    }
     if s.recovery.beat.runs.strong_count() > 0 {
         return None;
     }
-    drop_left_done(s);
-    if s.recovery.apart.on() {
-        tend(s);
+    if !apart {
+        drop_left_done(s);
     }
     let at = s.recovery.own.as_ref().map(|own| At {
         store: own.store.clone(),

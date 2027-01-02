@@ -283,7 +283,8 @@ fn of_running_app(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether a running app holds the [`AREA_LOCK`] of the folder `entry` of the settings folder `from`: the Data Recovery
-/// copies in it are of documents that are open there. Such a folder has the [`AREA_MARK`], or it is in the
+/// copies in it are of documents that are open there, or a crash left them and that app looks at them for a moment, which
+/// the lock doesn't tell. Such a folder has the [`AREA_MARK`], or it is in the
 /// [`RECOVERY_DIR`] and has an area's name ([`FolderStore::area_name`]): versions before the mark made areas with the lock
 /// file alone. Any other folder is not held, and neither is one whose lock file is missing or can't be tried.
 fn held_by_running_app(from: &Path, entry: &Path) -> bool {
@@ -402,7 +403,13 @@ fn copy_settings(previous: &Path, data: &Path, copy: &CopyFile<'_>, lock: &CopyL
     };
     let copied = copy_dir(previous, data, only.as_deref(), copy);
     match &copied.first {
-        None => log::info!("portable mode: copied the settings from {} to {}", previous.display(), data.display()),
+        None if copied.again.is_empty() => log::info!("portable mode: copied the settings from {} to {}", previous.display(), data.display()),
+        None => log::info!(
+            "portable mode: copied the settings from {} to {}, without the Data Recovery copies that a running app holds ({}), which the next start looks at again",
+            previous.display(),
+            data.display(),
+            copied.again.len()
+        ),
         Some(why) => log::warn!(
             "portable mode: the settings in {} were only partly copied to {}: {} skipped, the first because {why}; {} to be tried again at the next start",
             previous.display(),
@@ -565,7 +572,8 @@ struct SettingsCopy {
     skipped: usize,
     /// Why the first one was.
     first: Option<String>,
-    /// The skipped entries that a later start may be able to copy.
+    /// The entries that a later start may be able to copy: skipped ones, and what a running app holds
+    /// ([`held_by_running_app`]).
     again: Vec<PathBuf>,
 }
 
@@ -633,13 +641,17 @@ struct CopyRun<'a> {
 }
 
 impl CopyRun<'_> {
+    /// Leaves `entry` to a later start. The record holds text: a path that isn't Unicode has this one try.
+    fn leave(&mut self, entry: &Path) {
+        if entry.to_str().is_some() {
+            self.done.again.push(entry.to_path_buf());
+        }
+    }
+
     fn skip(&mut self, entry: &Path, why: Skip) {
         let why = match why {
             Skip::Now(e) => {
-                // The record holds text: a path that isn't Unicode has this one try.
-                if entry.to_str().is_some() {
-                    self.done.again.push(entry.to_path_buf());
-                }
+                self.leave(entry);
                 e.to_string()
             }
             Skip::Always(why) => why,
@@ -688,10 +700,11 @@ impl CopyRun<'_> {
     }
 
     /// The copy keeps the folder's permissions (a private recovery folder stays private):
-    /// owner-only while it fills, then the source's. The folder of a running app's Data Recovery
-    /// copies is left out: the copy would offer documents that are open there.
+    /// owner-only while it fills, then the source's. A folder of Data Recovery copies that a running
+    /// app holds is left to a later start: the copy would offer documents that are open there.
     fn folder(&mut self, entry: &Path) -> Result<(), Skip> {
         if held_by_running_app(self.from, entry) {
+            self.leave(entry);
             return Ok(());
         }
         let dst = self.to.join(entry);
@@ -736,13 +749,17 @@ impl CopyRun<'_> {
     }
 
     /// Copies the `entries` an earlier start left. A folder with nothing left to copy into it then
-    /// gets its source's permissions. What belongs to an app that is running in the source is left
-    /// out, as in a first copy.
+    /// gets its source's permissions. The files about an app that is running in the source are left
+    /// out, and the Data Recovery copies that such an app holds are left again, as in a first copy.
     fn left(&mut self, entries: &[PathBuf]) {
         for entry in entries {
             let folder = entry.parent().unwrap_or(Path::new(""));
             self.remove_part(folder);
-            if of_running_app(entry.as_os_str()) || folders_of(entry).any(|folder| held_by_running_app(self.from, folder)) {
+            if of_running_app(entry.as_os_str()) {
+                continue;
+            }
+            if folders_of(entry).any(|folder| held_by_running_app(self.from, folder)) {
+                self.leave(entry);
                 continue;
             }
             match self.check_left_folders(folder) {
@@ -1136,17 +1153,44 @@ mod tests {
         assert_eq!(there(&apps_own), [false; 4]);
         // The user's own files stay, and so do the copies that an app which is gone left.
         assert_eq!(there(&["ui.json", "instance.notes.tmp", "Scripts/instance.json", "Data Recovery/10-1/art.json"]), [true; 4]);
-        assert!(!data.join(COPY_DIR).exists(), "nothing is left for a later start");
+        let left = |entry: &str| assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(Some(vec![entry.into()])))), "{entry}");
+        left("Data Recovery/20-1");
 
-        // A start that goes on with a recorded list leaves the same files out.
-        let recorded = [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", "Data Recovery/20-1/art.json", "late.json"].map(PathBuf::from);
+        // A start that goes on with a recorded list leaves the same files out. Only what the app holds stays in the list.
         std::fs::write(previous.join("late.json"), b"previous").unwrap();
-        write_copy_record(&data, &previous, Some(&recorded)).unwrap();
-        portable_dir_in(&exe, Some(&previous)).unwrap();
-        assert_eq!(there(&apps_own), [false; 4]);
+        for entry in ["Data Recovery/20-1/art.json", "Data Recovery/20-1"] {
+            let recorded = [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", entry, "late.json"].map(PathBuf::from);
+            write_copy_record(&data, &previous, Some(&recorded)).unwrap();
+            portable_dir_in(&exe, Some(&previous)).unwrap();
+            assert_eq!(there(&apps_own), [false; 4], "{entry}");
+            left(entry);
+        }
         assert_eq!(std::fs::read(data.join("late.json")).unwrap(), b"previous");
         looks.unlock().unwrap();
         held.unlock().unwrap();
+    }
+
+    /// An app that lists the copies of a crash locks their folder for that moment. A start at that moment leaves the folder,
+    /// and the next one copies it.
+    #[test]
+    fn a_later_start_copies_the_recovery_copies_that_another_app_looked_at() {
+        let exe = temp("looked-at-install");
+        let previous = temp("looked-at-source");
+        std::fs::write(exe.join("portable.txt"), b"").unwrap();
+        let area = previous.join("Data Recovery/10-1");
+        std::fs::create_dir_all(&area).unwrap();
+        for name in [AREA_LOCK, AREA_MARK, "art.json"] {
+            std::fs::write(area.join(name), b"copy").unwrap();
+        }
+        let looks = std::fs::File::open(area.join(AREA_LOCK)).unwrap();
+        looks.try_lock().unwrap();
+        let data = portable_dir_in(&exe, Some(&previous)).unwrap().unwrap();
+        assert!(!data.join("Data Recovery/10-1").exists());
+        looks.unlock().unwrap();
+
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(data.join("Data Recovery/10-1/art.json")).unwrap(), b"copy");
+        assert!(!data.join(COPY_DIR).exists(), "nothing is left for a later start");
     }
 
     /// An area of a version that made no mark is held by its lock alone. Another folder with a locked file of that name is

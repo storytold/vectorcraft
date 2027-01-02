@@ -649,11 +649,21 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
 }
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
-/// question about them. The recovery folder may never answer, and a copy still being written in the
-/// background may never end: they wait for `left` at most, and the time they waited comes off it.
+/// question about them or can't write any for a while. The recovery folder may never answer, and a copy
+/// still being written in the background may never end: they wait for `left` at most, and the time they
+/// waited comes off it.
 fn copy_changes(app: &mut VectorcraftApp, left: &mut std::time::Duration) {
     if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, left) {
-        log::warn!("vectorcraft: no recovery copies before quitting: {e}");
+        log::warn!("vectorcraft: no recovery copies of the unsaved changes: {e}");
+    }
+}
+
+/// Writes recovery copies of the changes made since the last ones before a dialog of the system holds the app until the
+/// user closes it, also with Data Recovery turned off. The session can end meanwhile, and the app can't write copies then.
+pub(crate) fn keep_before_a_wait(app: &mut VectorcraftApp) {
+    if any_dirty(app) {
+        let mut left = crate::recovery::store_wait(app);
+        copy_changes(app, &mut left);
     }
 }
 

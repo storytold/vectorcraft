@@ -266,6 +266,10 @@ impl PrintService for SystemPrint {
             system::setup(printer).map(|()| DriverSheet::default())
         }
     }
+    fn setup_waits(&self) -> bool {
+        // The driver's own dialog. The other systems open a program of their own.
+        cfg!(windows)
+    }
     fn scripts_may_print(&self) -> bool {
         true
     }

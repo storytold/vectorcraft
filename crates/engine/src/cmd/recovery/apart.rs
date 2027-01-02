@@ -308,7 +308,7 @@ pub(super) mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::cmd::recovery::{DOC_EXT, FolderStore, Hold, MemoryStore, forget_all, heartbeat, jobs, list_within, save_within};
+    use crate::cmd::recovery::{DOC_EXT, FolderStore, Hold, MemoryStore, forget_all, heartbeat, heartbeat_work, jobs, list_within, save_within};
 
     /// Longer than any test takes.
     const LONG: Duration = Duration::from_secs(600);
@@ -526,6 +526,28 @@ pub(super) mod tests {
         store.refuses.store(false, Ordering::SeqCst);
         heartbeat(&mut s);
         assert_eq!((work(&mut s), copies(&store).len()), (1, 0));
+    }
+
+    /// A removal that failed is done again at the next heartbeat also while the one before still waits for another folder.
+    #[test]
+    fn a_removal_that_failed_is_done_again_while_another_folder_does_not_answer() {
+        let files = TempDir::new("apart-other-folder");
+        let (before, store) = (answering(MemoryStore::default()), answering(MemoryStore::default()));
+        let mut s = app(&before, &files);
+        // Nothing runs it, as on a thread that waits for an answer of the folder `before`.
+        let waits = heartbeat_work(&mut s).unwrap();
+        s.recovery.set_store(store.clone());
+        draw(&mut s);
+        run(&mut s, "file.recovery.save", json!({}));
+        assert_eq!(copies(&store).len(), 1);
+        store.refuses.store(true, Ordering::SeqCst);
+        run(&mut s, "document.save", json!({}));
+        work(&mut s);
+        store.refuses.store(false, Ordering::SeqCst);
+        assert_eq!((work(&mut s), copies(&store).len()), (0, 1), "once until the heartbeat");
+        assert!(heartbeat_work(&mut s).is_none(), "a second heartbeat");
+        assert_eq!((work(&mut s), copies(&store).len()), (1, 0));
+        drop(waits);
     }
 
     /// A session that has no other thread for the work removes the copy as it saves.

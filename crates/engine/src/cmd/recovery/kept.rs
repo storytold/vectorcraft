@@ -879,7 +879,7 @@ mod tests {
         run(&mut s, "document.save", json!({}));
         assert_eq!(copies(&recovery), Vec::<String>::new(), "the folder has been flushed");
         let (area, _) = late.file.split_once('/').unwrap();
-        late.store_copy(late.store.as_ref(), area, late.meta.clone(), &BTreeMap::new(), &bytes).unwrap();
+        late.store_copy(late.store.as_ref(), area, recovery::Encoded { bytes, meta: late.meta.clone(), images: BTreeMap::new() }).unwrap();
         assert_eq!(copies(&recovery), [late.file.as_str()]);
         late.finish(&mut s);
         assert_eq!(copies(&recovery), Vec::<String>::new());
