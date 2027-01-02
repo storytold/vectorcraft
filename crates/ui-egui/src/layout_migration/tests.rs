@@ -273,7 +273,7 @@ fn removed_panels_and_settings_are_left_out_without_a_report() {
 
     let read = read(&saved);
     assert!(read.intact && !read.converted && read.unread.is_empty(), "{:?}", read.unread);
-    app.ui = read.ui.sanitized();
+    *app.ui = read.ui.sanitized();
     for workspace in [None, Some("Essentials"), Some("Studio")] {
         if let Some(name) = workspace {
             crate::workspaces::switch(&mut app, name).unwrap();

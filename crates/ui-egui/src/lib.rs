@@ -215,8 +215,10 @@ pub use services::{
 pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
 pub struct VectorcraftApp {
-    pub session: Session,
-    pub ui: UiState,
+    /// The documents and what edits them. Boxed: it is large, and this struct can lie on the stack.
+    pub session: Box<Session>,
+    /// The interface's state. Boxed: it is large, and this struct can lie on the stack.
+    pub ui: Box<UiState>,
     pub views: Vec<View>,
     /// The document ([`vectorcraft_engine::DocState::uid`]) each of `views` belonged to at the last
     /// [`VectorcraftApp::sync_views`], which puts the views back with their documents after
@@ -292,7 +294,7 @@ pub struct VectorcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) updates_rt: updates_ui::Runtime,
+    pub(crate) updates_rt: Box<updates_ui::Runtime>,
     /// The What's New list.
     whats_new: whats_new::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).
@@ -364,8 +366,8 @@ pub struct VectorcraftApp {
     pub opening: opening::Opening,
     /// Heavy plug-in filters running off the UI thread ([`plugin_runs`]).
     pub plugin_runs: plugin_runs::PluginRuns,
-    /// Files being read off the UI thread for Place ([`placing`]).
-    pub placing: placing::Placing,
+    /// Files being read off the UI thread for Place ([`placing`]). Boxed: it is large.
+    pub placing: Box<placing::Placing>,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
@@ -408,8 +410,8 @@ pub struct VectorcraftApp {
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
     pub(crate) applied_prefs: Option<prefs_dialog::Applied>,
-    /// The menu bar's model and the command states the frame publishes.
-    pub(crate) menus: menus::model::Menus,
+    /// The menu bar's model and the command states the frame publishes. Boxed: it is large.
+    pub(crate) menus: Box<menus::model::Menus>,
     /// The Keyboard Shortcuts dialog, while it is open.
     pub(crate) shortcuts_dialog: Option<Box<shortcut_editor::ShortcutsDialogState>>,
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
@@ -439,8 +441,8 @@ pub struct VectorcraftApp {
     pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
-    /// The open dialogs of the Effect menu.
-    pub(crate) effect_dialogs: dialogs::effect::EffectDialogs,
+    /// The open dialogs of the Effect menu. Boxed: they are large.
+    pub(crate) effect_dialogs: Box<dialogs::effect::EffectDialogs>,
     /// The 3D and Materials dialog, while it is open.
     pub(crate) three_d_dialog: Option<dialogs::three_d::Session>,
     /// The 3D and Materials panel's model.
@@ -457,8 +459,8 @@ pub struct VectorcraftApp {
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
     pub(crate) web_export: dialogs::save_for_web::WebExport,
-    /// The Flattener Preview panel's model.
-    pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
+    /// The Flattener Preview panel's model. Boxed: it is large.
+    pub(crate) flattener_preview: Box<panels::flattener_preview::FlattenerPreviewModel>,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
     /// The Print dialogs' records. Boxed: they are large.
@@ -467,8 +469,8 @@ pub struct VectorcraftApp {
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
     pub(crate) pdf_checks_settling: dialogs::save_pdf::SettlingChecks,
-    /// The open dialogs of the Object menu.
-    pub(crate) object_dialogs: dialogs::object_dialogs::ObjectDialogs,
+    /// The open dialogs of the Object menu. Boxed: they are large.
+    pub(crate) object_dialogs: Box<dialogs::object_dialogs::ObjectDialogs>,
     /// The open dialogs of the colour area.
     pub(crate) color_dialogs: dialogs::color_picker::ColorDialogs,
     /// The plug-in dialog, while one is open.

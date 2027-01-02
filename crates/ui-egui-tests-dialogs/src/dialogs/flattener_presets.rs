@@ -81,7 +81,7 @@ mod tests {
         crate::prefs_dialog::snapshot(&mut app);
         let saved = serde_json::to_vec(&app.ui).unwrap();
         let mut back = VectorcraftApp::new(Session::new(), Default::default());
-        back.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+        *back.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
         crate::prefs_dialog::restore(&mut back);
         assert_eq!(back.session.prefs.flattener_presets, app.session.prefs.flattener_presets);
         assert_eq!(back.session.flatten_options(&json!({"preset": "Kept"})).unwrap().line_art_ppi, 600.0);

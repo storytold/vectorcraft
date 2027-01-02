@@ -608,7 +608,7 @@ fn a_tab_closed_together_with_an_unknown_panel_reopens_without_it() {
         }
         let load = || serde_json::from_value::<UiState>(saved.clone()).unwrap().sanitized();
         for with_shortcut in [false, true] {
-            h.app.ui = load();
+            *h.app.ui = load();
             let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
             let hidden = hidden.as_array().unwrap();
             assert!(hidden.contains(&json!("layers")) && !hidden.contains(&json!(removed)), "{hidden:?}");
@@ -675,7 +675,7 @@ fn fitting_a_layout_closes_gone_toolbars_and_waits_for_plugin_tools() {
     let open = |h: &Harness| panels.map(|panel| h.layout().contains(panel));
 
     let mut h = opened();
-    h.app.ui = std::mem::take(&mut h.app.ui).sanitized();
+    *h.app.ui = std::mem::take(&mut h.app.ui).sanitized();
     assert_eq!(open(&h), [false, false, true], "loaded");
 
     let mut h = opened();

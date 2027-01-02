@@ -124,8 +124,8 @@ impl VectorcraftApp {
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
-            session,
-            ui: UiState::default(),
+            session: Box::new(session),
+            ui: UiState::boxed(),
             views,
             view_uids,
             clipboard_probe: None,
@@ -429,8 +429,8 @@ impl VectorcraftApp {
         }
     }
 
-    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
-    /// own stack frame. Constructing the app still uses about 100 KB of stack.
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the app without storing it in its own stack frame.
+    /// Constructing the app still puts `session` and the app on the stack.
     #[inline(never)]
     pub fn boxed(session: Session, services: Services) -> Box<Self> {
         Box::new(Self::new(session, services))

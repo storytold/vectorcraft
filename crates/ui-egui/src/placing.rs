@@ -474,7 +474,7 @@ impl Reading {
 /// disk when no other file is read, and leaves its result for [`poll`].
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
-    let Placing { pending, lane, .. } = &mut app.placing;
+    let Placing { pending, lane, .. } = &mut *app.placing;
     match pending.first_mut() {
         Some(p) => wait_read(p, lane),
         None => wait_update(app),
@@ -484,7 +484,7 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
 /// Unit tests: waits for the first update of linked files that changed on disk and leaves its result for [`poll`].
 #[cfg(any(test, feature = "testing"))]
 fn wait_update(app: &mut VectorcraftApp) {
-    let Placing { updates, update_lanes, .. } = &mut app.placing;
+    let Placing { updates, update_lanes, .. } = &mut *app.placing;
     if let Some(p) = updates.first_mut() {
         let lane = update_lanes.entry(p.doc).or_default();
         wait_read(p, lane);
@@ -1979,7 +1979,7 @@ pub(crate) fn confirm_swatch_paste(
 /// Paste Profile Mismatch question is not queued: that question's answer or Cancel decides it. Linked files that
 /// changed on disk ([`update_changed`]) are read on: they are canceled only when nothing else is being read.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
-    let Placing { pending, updates, .. } = &mut app.placing;
+    let Placing { pending, updates, .. } = &mut *app.placing;
     let pending = std::mem::take(if pending.is_empty() { updates } else { pending });
     let cancelled = pending.len();
     for mut p in pending {

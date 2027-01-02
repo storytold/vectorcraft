@@ -3518,7 +3518,7 @@ mod plate_cache_tests {
         let changed = print_sheet(&mut app, &mut open, &preview, 0, &settings).unwrap();
         let SheetContent::Image { picture: changed_picture, .. } = changed.content else { panic!("expected artwork") };
         assert_ne!(picture.id, changed_picture.id, "a new grid requires a new texture");
-        app.session = Session::new();
+        *app.session = Session::new();
         assert!(print_sheet(&mut app, &mut open, &preview, 0, &settings).is_none(), "a closed document cannot reuse the grid");
     }
 
@@ -3742,7 +3742,7 @@ mod plate_cache_tests {
         assert!(texture(&app, &mut open, &set, None, true).is_none(), "a different composite mode requires a rebuilt texture");
         assert_eq!(texture(&app, &mut open, &set, None, false), Some(composite), "a failed upload preserves the cached composite");
         assert!(texture(&app, &mut open, &set, Some("Cyan"), false).is_none(), "no context cannot upload a new plate");
-        app.session = Session::new();
+        *app.session = Session::new();
         assert!(texture(&app, &mut open, &set, None, false).is_none(), "no document cannot reuse stale art");
     }
 }

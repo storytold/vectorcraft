@@ -503,7 +503,7 @@ mod tests {
         panel.app().run("window.workspace", json!({"name": "Painting"})).unwrap();
         panel.app().run("window.workspace", json!({"name": ESSENTIALS})).unwrap();
         let saved = serde_json::to_value(&panel.app().ui).unwrap();
-        panel.app().ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+        *panel.app().ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
         panel.click("OK");
         assert!(units(&panel.app()).is_empty(), "reloading must not validate the old opening");
         assert!(panel.value_role("Type", Role::COMBO_BOX).is_some(), "the refused dialog stays open");

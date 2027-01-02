@@ -91,7 +91,7 @@ fn playback_app(recording: &CenterRecording, only_a: bool, key: bool) -> Vectorc
     session.add_document(recording.document.clone(), None);
     let mut app = VectorcraftApp::new(session, Default::default());
     // Real UiState serialization/deserialization, not a separately authored Center action.
-    app.ui = serde_json::from_slice::<UiState>(&serde_json::to_vec(&recording.ui).unwrap()).unwrap();
+    *app.ui = serde_json::from_slice::<UiState>(&serde_json::to_vec(&recording.ui).unwrap()).unwrap();
     let ids = if only_a { vec![recording.a.0] } else { vec![recording.a.0, recording.b.0] };
     app.run("select.set", json!({"ids": ids})).unwrap();
     if key {
