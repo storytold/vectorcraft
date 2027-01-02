@@ -1443,7 +1443,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
 /// id, and type elsewhere that no thread lists, such as an opacity mask made from a frame. It returns
 /// `None` when there is no such type.
 pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
-    use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
+    use vectorcraft_doc::{ChangedMasks, edit_branches_where, swatches::walk_with_masks};
     use vectorcraft_text::thread::{alone, holds_frame_state};
 
     let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
@@ -1463,9 +1463,9 @@ pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Documen
             **t = own;
         }
     };
-    let mut out = doc.clone();
+    let (mut out, mut masks) = (doc.clone(), ChangedMasks::default());
     for art in out.symbols.iter_mut().map(|s| &mut s.art).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-        edit_branches_where(art, &frame, &mut apart);
+        edit_branches_where(art, &frame, &mut apart, &mut masks);
     }
     out.edit_nodes_where(unlisted, apart);
     Some(out)
