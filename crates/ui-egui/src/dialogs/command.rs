@@ -4,9 +4,12 @@
 
 use std::{ops::Range, sync::Arc};
 
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::display::{Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::style::TypeRole;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -226,9 +229,21 @@ fn open_with_spacing(
     let dialog = {
         let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
         HostedParamDialog::command(&ctx, command, fields, move |fields| {
-            ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
+            let dialog = ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
                 .previews_on(previews, canvas)
-                .values(craft::ui::contract::Bind::bound(fields))
+                .values(Bind::bound(fields));
+            if key == ROTATE_BOUNDING_BOX {
+                dialog.below(|ui, _| {
+                    Text::new(tl!(
+                        "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button."
+                    ))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                })
+            } else {
+                dialog
+            }
         })
         // The Preview box starts off, as production's dialogs did (#5360).
         .preview_off()
@@ -936,6 +951,8 @@ const STEP_COUNTS: &[&str] = &[
     "warichuLines",
 ];
 
+const ROTATE_BOUNDING_BOX: &str = "object.rotateBoundingBox";
+
 /// The params that hold text a person writes ([`step_rows`]).
 const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
 
@@ -984,6 +1001,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             let decimals = match range {
                 Some(_) if crate::menus::smart_guides::step(command).is_some() => 3,
                 Some(_) => u32::try_from(crate::addons::packaging::angle_places(n.as_f64())).unwrap_or(u32::MAX),
+                None if (command, key) == (ROTATE_BOUNDING_BOX, "angle") => 3,
                 None if whole => 0,
                 None => 3,
             };
