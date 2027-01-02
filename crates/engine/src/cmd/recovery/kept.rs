@@ -212,7 +212,18 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
             }
         }
     }
+    choose_late_job(s, uid, path, item);
     settle(s);
+}
+
+/// Document `uid` was saved to the file at `path`, as its item `item`, for which an earlier save may have kept a
+/// copy. Of the jobs for that copy that are not done, only the last one with the work saved now still writes it.
+fn choose_late_job(s: &Session, uid: u64, path: &str, item: Option<&EditedItem>) {
+    let save = s.recovery.unflushed.iter().find(|save| save.path == path && save.item.as_ref() == item);
+    let Some(copy) = save.and_then(|save| save.copy.as_ref()) else { return };
+    let Some(slot) = slot_of(s, copy.store.as_ref(), &copy.file) else { return };
+    let saved = s.documents().iter().find(|st| st.uid == uid);
+    slot.saved_job.store(saved.map_or(0, |st| slot.job_with_saved_work(st)), Ordering::SeqCst);
 }
 
 /// Document `uid` needs its copy `file` in `store` no more. The copy goes, unless the folder of the
@@ -694,6 +705,39 @@ mod tests {
         assert_eq!(late.write().unwrap()["superseded"], true);
         late.finish(&mut s);
         assert!(std::fs::read(&kept).unwrap() == before, "the kept copy is as it was");
+    }
+
+    /// A second save of the same file before its folder has been flushed decides anew whether a late job still writes
+    /// the kept copy. The next launch offers the work of the second save when the older file is back.
+    #[test]
+    fn the_last_save_decides_whether_a_late_job_writes_the_kept_copy() {
+        // The steps before the first save and before the second one, and whether the job has the work saved last.
+        for (first, second, writes) in [(None, "edit.undo", false), (Some("edit.undo"), "edit.redo", true)] {
+            let (recovery, files) = (TempDir::new("kept-saved-twice"), TempDir::new("kept-saved-twice-files"));
+            let (mut s, path) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            let older = std::fs::read(&path).unwrap();
+            draw(&mut s);
+            let late = job(&mut s);
+            let _folder = HeldFolder::new(&files).unwrap();
+            if let Some(step) = first {
+                run(&mut s, step, json!({}));
+            }
+            run(&mut s, "document.save", json!({}));
+            run(&mut s, second, json!({}));
+            assert!(s.doc().unwrap().has_unsaved_work(), "{second} changes the saved document");
+            run(&mut s, "document.save", json!({}));
+            let saved = recovery::object_count(&s.doc().unwrap().doc);
+            assert_eq!(copies(&recovery), [late.file.as_str()], "{second}: the copy is kept");
+            assert_eq!(late.write().unwrap().get("superseded").is_none(), writes, "{second}");
+            late.finish(&mut s);
+            forget_all(&mut s);
+            drop(s);
+            std::fs::write(&path, &older).unwrap();
+            let mut next = app(&recovery);
+            let restored = run(&mut next, "file.recovery.restore", json!({}));
+            assert_eq!(restored["restored"].as_array().unwrap().len(), 1, "{second}: {restored}");
+            assert_eq!(recovery::object_count(&next.doc().unwrap().doc), saved, "{second}");
+        }
     }
 
     /// Work that is newer than the save gets a copy beside the kept one. A job from before the save writes only
