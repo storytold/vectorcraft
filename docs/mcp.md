@@ -13970,7 +13970,9 @@ starts and again each time VectorCraft saves it; `threeD.bevels.reload` reads it
 not read, at most 256 symbols are read, and a symbol that is not one open path, has more than 4,096 anchors, is cut
 into more than 8,192 straight lines, needs more point-to-line distances to simplify than are left of the 40,000,000
 the file may take, has ends that are not apart both across and down, or repeats an earlier name is
-listed in `skipped`. `threeD.bevels.list`
+listed in `skipped`. The `warnings` of a finished save of this file name the first 20 of these symbols with the reason
+and count the rest, or say why the file could not be read back. A save that replies before the file is written does not
+list them; when it ends, the status bar shows the first warning and their number. `threeD.bevels.list`
 returns each bevel's `name` and `points`, the `file` path, the `skipped` symbols and any read `error`.
 
 Under automation read roots, the bevels file counts as a path the client did not give. `threeD.bevels.list` returns
@@ -17504,14 +17506,19 @@ in runs with `VECTORCRAFT_NO_PREFS`). `stroke.arrowheads.edit` (Stroke panel men
 first creates it with one example head when it is missing. Each symbol in the file is one head, named after the
 symbol and listed after the built-in heads in both arrowhead menus. These rules are VectorCraft's own: a head points
 right, the symbol's registration point is its tip, and the art's height is drawn as wide as the built-in heads (four
-head weights). The visible fills and the outlined visible strokes of its paths, compound paths and groups, and its
+head weights). The head has the proportions that the art has at the symbol's own size, its strokes and effects
+included: art 80 pt long and 40 pt high is a head eight head weights long.
+The visible fills and the outlined visible strokes of its paths, compound paths and groups, and its
 gradient meshes, make the head, with geometry effects applied and clip groups clipped, and the line stops halfway along its length. A head is
 one solid shape in the stroke's paint: art at 0 % opacity is left out, and other opacities, blend modes and opacity
 masks do not change the shape. The file is read when the app starts and again from disk each time VectorCraft saves it;
 `stroke.arrowheads.reload` reads it again. A file larger than 64 MB, or whose document or images unpack to more than 64 MB, is
 not read, at most 256 symbols are read, and a symbol that paints nothing, reaches more than 64 head weights from its
-tip, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
-or has more than 4,096 anchors once united is listed in `skipped`. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
+tip along the line, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
+or has more than 4,096 anchors once united is listed in `skipped`. The `warnings` of a finished save of
+this file name the first 20 of these symbols with the reason and count the rest, or say why the file could not be read
+back. A save that replies before the file is written does not list them; when it ends, the status bar shows the first
+warning and their number. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
 path, the `skipped` symbols and any read `error`.
 
 Under automation read roots (see the automation roots section above), the arrowheads file counts as a path the client

@@ -5,8 +5,9 @@
 //! at the side wall: across the page is across the bevel's width and down the page is along its
 //! height, whichever way the path is drawn, and points past its ends are held to them. Curves are
 //! cut into straight lines, at most [`BevelProfile::MAX_POINTS`] points in all. Saving the file
-//! reloads the bevels. An effect that uses a custom bevel carries a copy of its points
-//! (`bevelProfile`), so its document draws it anywhere.
+//! reloads the bevels, and the warnings of the save name the symbols that are no bevels. An effect
+//! that uses a custom bevel carries a copy of its points (`bevelProfile`), so its document draws it
+//! anywhere.
 
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol};
 use vectorcraft_render::effects::{BEVEL_NAME, BEVEL_PROFILE, BevelProfile};
 
-use super::arrowheads::{may_reach, read, same_file, shown_error};
+use super::arrowheads::{left_out, may_reach, read, same_file, shown_error};
 use super::{CommandSpec, Result, Session, always, bad, cmd};
 
 /// The bevels file's name, in the folder of the preferences.
@@ -47,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Bevels",
             [],
             None,
-            "{} open the bevels file (a native document next to the preferences; created first with one example bevel when it is missing). Each symbol in it whose art is one open path is one custom bevel named after the symbol: the path runs from its first anchor at the cap's edge to its last at the side wall, across the page across the bevel's width and down the page along its height. Saving the file reloads the bevels → {path, created: whether the file was made now}",
+            "{} open the bevels file (a native document next to the preferences; created first with one example bevel when it is missing). Each symbol in it whose art is one open path is one custom bevel named after the symbol: the path runs from its first anchor at the cap's edge to its last at the side wall, across the page across the bevel's width and down the page along its height. Saving the file reloads the bevels, and the `warnings` of a finished save name the symbols that are no bevels (a save that replies before the file is written does not list them) → {path, created: whether the file was made now}",
             has_file,
             edit
         ),
@@ -281,11 +282,22 @@ impl Session {
     }
 
     /// A document was saved to `path`: when that is the bevels file, its bevels are read back from
-    /// what was written.
-    pub(crate) fn bevels_saved(&mut self, path: &str) {
-        if self.bevels.path.as_deref().is_some_and(|b| same_file(b, path)) {
-            self.reload_bevels();
+    /// what was written. Returns the warnings about the symbols that the Bevel Shape menus do not list
+    /// ([`left_out`]).
+    pub(crate) fn bevels_saved(&mut self, path: &str) -> Vec<String> {
+        if !self.bevels.path.as_deref().is_some_and(|b| same_file(b, path)) {
+            return vec![];
         }
+        self.reload_bevels();
+        let Bevels { path, error, skipped, .. } = &self.bevels;
+        if let Some(error) = error {
+            return vec![format!("the Bevel Shape menus leave out every symbol of this file: {}", shown_error(error, path.as_deref()))];
+        }
+        left_out(
+            skipped,
+            |name, reason| format!("the Bevel Shape menus leave out the symbol “{name}”: {reason}"),
+            |more| format!("the Bevel Shape menus leave out {more} more of this file's symbols"),
+        )
     }
 }
 

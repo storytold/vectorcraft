@@ -3,11 +3,13 @@
 //! is one arrowhead, listed by the symbol's name after the built-in heads in the Stroke panel's
 //! arrowhead menus. A head points right (+x): the symbol's registration point is its tip, and the
 //! art's height (its extent across the line) is drawn as wide as the built-in heads, four times
-//! the head's weight. A head covers what its art paints: the visible fills, and the visible
+//! the head's weight. The head has the proportions of the art at the symbol's natural size
+//! ([`Document::symbol_natural_xf`]). A head covers what its art paints: the visible fills, and the visible
 //! strokes outlined, of the paths, compound paths and groups in it, and its gradient meshes, with
 //! their geometry effects applied and clip groups clipped. A head is one solid shape in the stroke's paint: art at 0 %
 //! opacity is left out, and other opacities, blend modes and opacity masks do not change the
-//! shape. Saving the file reloads the heads. A stroke that uses a custom head carries a copy of its art
+//! shape. Saving the file reloads the heads, and the warnings of the save name the symbols that make no
+//! head. A stroke that uses a custom head carries a copy of its art
 //! ([`vectorcraft_doc::CustomArrowhead`]), so its document draws it anywhere.
 
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::symbol_overrides::root_shown;
-use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
+use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolRegistration};
 use vectorcraft_flatten::gradient_inks::in_one_set;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
@@ -48,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Arrowheads",
             [],
             None,
-            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads; its visible fills and outlined strokes make the head. Saving the file reloads the heads. Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
+            "{} open the arrowheads file (a native document next to the preferences; created first with one example head when it is missing). Each symbol in it is one custom arrowhead named after the symbol: it points right, its registration point is the tip, and its height is drawn as wide as the built-in heads, with its length in proportion; its visible fills and outlined strokes make the head. Saving the file reloads the heads, and the `warnings` of a finished save name the symbols that make no head (a save that replies before the file is written does not list them). Under automation read roots, a file outside them is an error, and nothing is made or opened → {path, created: whether the file was made now}",
             has_file,
             edit
         ),
@@ -133,9 +135,17 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     if art_anchors(&sym.art) > MAX_ART_ANCHORS {
         return Err(TOO_DETAILED);
     }
-    let art = baked_art(d, sym);
-    let mut shapes = Shapes::default();
-    painted(d, brushes, &art, &mut shapes);
+    let scale = shape_scale(d, sym);
+    // Baking the art outlines strokes too, for its Outline Stroke effects.
+    let shapes = vectorcraft_render::effects::with_outlines_placed(Affine::scale(scale), || {
+        vectorcraft_brush::with_placement_scale(scale, || {
+            let art = baked_art(d, sym)?;
+            let mut shapes = Shapes::new(scale);
+            painted(d, brushes, &art, &mut shapes);
+            Some(shapes)
+        })
+    });
+    let shapes = shapes.ok_or(TOO_DETAILED)?;
     if shapes.too_detailed {
         return Err(TOO_DETAILED);
     }
@@ -155,6 +165,16 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     Ok(h)
 }
 
+/// How much larger the shapes of `sym` are when strokes are outlined and shapes clipped and united than
+/// in the art at its natural size. These steps drop what is thinner than 0.01 pt, so the shapes of art
+/// with a side shorter than that of the 20 × 20 square that New Symbol stores it in are at least as
+/// large as in that square. The art keeps its natural size because effects, the least weight of a
+/// stroke's arrowhead and the random variation of a brush depend on it.
+fn shape_scale(d: &Document, sym: &Symbol) -> f64 {
+    let [x, _, _, y, ..] = d.symbol_natural_xf(&sym.name).as_coeffs();
+    (1.0 / x.min(y)).clamp(1.0, 20.0)
+}
+
 /// The anchors of the paths in `n` and of the pieces of its gradient meshes ([`mesh_anchors`]), its
 /// members' included.
 fn art_anchors(n: &Node) -> usize {
@@ -166,24 +186,29 @@ fn art_anchors(n: &Node) -> usize {
 }
 
 /// The art of symbol `sym` of `d` with every geometry effect in it applied (its objects', fills',
-/// strokes' and groups'), as an instance draws it on the canvas: the art with a visible root
-/// ([`root_shown`]), baked as for export on a copy of `d`.
-fn baked_art(d: &Document, sym: &Symbol) -> Node {
-    let art = root_shown(&sym.art);
+/// strokes' and groups'), as an instance at the symbol's natural size draws it on the canvas: the
+/// art with a visible root ([`root_shown`]), placed at that size with its strokes and effects at
+/// their own ([`Document::place_symbol_art`]), then baked as for export on a copy of `d`. `None`
+/// when the art cannot be placed.
+fn baked_art(d: &Document, sym: &Symbol) -> Option<Node> {
+    let art = Arc::new(d.place_symbol_art(&sym.name, &root_shown(&sym.art), d.symbol_natural_xf(&sym.name))?);
     // A plain new layer, so the file's own layers' effects stay out of the art.
     let mut tmp = d.clone();
     tmp.layers = Document::new(1.0, 1.0).layers;
-    let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return Arc::unwrap_or_clone(art) };
-    *children = vec![art.clone()];
+    if let Some(children) = tmp.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        *children = vec![art.clone()];
+    }
     let baked = vectorcraft_render::effects::bake_document(&tmp);
-    baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone())).unwrap_or_else(|| Arc::unwrap_or_clone(art))
+    let baked = baked.as_ref().and_then(|b| b.layers.first()?.children()?.first().map(|c| (**c).clone()));
+    Some(baked.unwrap_or_else(|| Arc::unwrap_or_clone(art)))
 }
 
 /// The shapes a symbol's art paints, up to [`MAX_ART_ANCHORS`] anchors in all.
-#[derive(Default)]
 struct Shapes {
     list: Vec<(PathData, FillRule)>,
     anchors: usize,
+    /// How much larger than in the art the shapes are ([`shape_scale`]).
+    scale: f64,
     /// More anchors were asked for than fit; the shapes past the limit were not made.
     too_detailed: bool,
     /// A stroke outline or clip group operation failed, leaving a painted shape missing.
@@ -191,12 +216,27 @@ struct Shapes {
 }
 
 impl Shapes {
+    /// An empty set, for shapes `scale` times as large as in the art.
+    fn new(scale: f64) -> Self {
+        Self { list: Vec::new(), anchors: 0, scale, too_detailed: false, failed: false }
+    }
+    /// An empty set for the art of a clip group, which is clipped before it joins these shapes. It
+    /// counts against the same anchor limit.
+    fn for_clipped_art(&self) -> Self {
+        Self { anchors: self.anchors, ..Self::new(self.scale) }
+    }
     /// Whether `anchors` more fit; when they do not, the shapes are too detailed.
     fn room(&mut self, anchors: usize) -> bool {
         self.too_detailed |= self.anchors.saturating_add(anchors) > MAX_ART_ANCHORS;
         !self.too_detailed
     }
-    fn push(&mut self, shape: (PathData, FillRule)) {
+    /// Enlarge a shape of the art by `scale` and add it.
+    fn push(&mut self, (path, rule): (PathData, FillRule)) {
+        let path = if self.scale > 1.0 { path.transformed(Affine::scale(self.scale)) } else { path };
+        self.push_scaled((path, rule));
+    }
+    /// Add `shape`, which already is `scale` times as large as in the art.
+    fn push_scaled(&mut self, shape: (PathData, FillRule)) {
         if self.room(shape.0.anchor_count()) {
             self.anchors += shape.0.anchor_count();
             self.list.push(shape);
@@ -222,7 +262,7 @@ impl Shapes {
             return;
         };
         if !clipped.subpaths.is_empty() {
-            self.push((clipped, FillRule::NonZero));
+            self.push_scaled((clipped, FillRule::NonZero));
         }
     }
 }
@@ -253,16 +293,31 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
             let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| painted(d, brushes, part, out));
             // Nothing to clip by hides the clipped art, as on the canvas.
-            let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
-            let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
+            let Some((outline, rule)) = clip_outline(clip, out.scale) else { return };
+            let mut inside = out.for_clipped_art();
             rest.for_each(|c| painted(d, brushes, c, &mut inside));
             inside.anchors -= out.anchors;
-            out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
+            out.push_clipped(inside, &outline, rule);
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| painted(d, brushes, c, out)),
         NodeKind::Mesh(_) => mesh_area(n, out),
         _ => {}
     }
+}
+
+/// The area that clipping path `clip` clips to, with its fill rule, `scale` times as large as in the
+/// art. The clipping path itself is enlarged, so a narrow overlap of its members stays.
+fn clip_outline(clip: &Node, scale: f64) -> Option<(PathData, FillRule)> {
+    let mut scaled;
+    let clip = if scale > 1.0 {
+        scaled = clip.clone();
+        scaled.transform(Affine::scale(scale), Scaling { effects: Some(vectorcraft_render::effects::scale_effect), ..true.into() });
+        &scaled
+    } else {
+        clip
+    };
+    let (outline, rule) = vectorcraft_render::effects::clip_outline(clip)?;
+    Some((PathData::from_bezpath(&outline), rule))
 }
 
 /// What clipping path `clip` paints ([`Node::clip_paint`]): its fills and its strokes, each as a
@@ -285,11 +340,11 @@ fn fills_in(n: &Node, out: &mut Shapes) {
         NodeKind::Group { children, clip: true } => {
             let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| fills_in(part, out));
-            let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
-            let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
+            let Some((outline, rule)) = clip_outline(clip, out.scale) else { return };
+            let mut inside = out.for_clipped_art();
             rest.for_each(|c| fills_in(c, &mut inside));
             inside.anchors -= out.anchors;
-            out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
+            out.push_clipped(inside, &outline, rule);
         }
         _ => match n.children() {
             Some(children) => children.iter().for_each(|c| fills_in(c, out)),
@@ -381,12 +436,37 @@ impl Session {
     }
 
     /// A document was saved to `path`: when that is the arrowheads file, its heads are read back
-    /// from what was written.
-    pub(crate) fn arrowheads_saved(&mut self, path: &str) {
-        if self.arrowheads.path.as_deref().is_some_and(|a| same_file(a, path)) {
-            self.reload_arrowheads();
+    /// from what was written. Returns the warnings about the symbols that the arrowhead menus do not
+    /// list ([`left_out`]).
+    pub(crate) fn arrowheads_saved(&mut self, path: &str) -> Vec<String> {
+        if !self.arrowheads.path.as_deref().is_some_and(|a| same_file(a, path)) {
+            return vec![];
         }
+        self.reload_arrowheads();
+        let Arrowheads { path, error, skipped, .. } = &self.arrowheads;
+        if let Some(error) = error {
+            return vec![format!("the arrowhead menus leave out every symbol of this file: {}", shown_error(error, path.as_deref()))];
+        }
+        left_out(
+            skipped,
+            |name, reason| format!("the arrowhead menus leave out the symbol “{name}”: {reason}"),
+            |more| format!("the arrowhead menus leave out {more} more of this file's symbols"),
+        )
     }
+}
+
+/// The most symbols that the warnings of a save name.
+const MAX_NAMED: usize = 20;
+
+/// The warnings of a save about the symbols `skipped` when its file was read back: `symbol` of the name
+/// and the reason of each of the first [`MAX_NAMED`], then `more` of how many others there are.
+pub(super) fn left_out(skipped: &[(String, String)], symbol: impl Fn(&str, &str) -> String, more: impl Fn(usize) -> String) -> Vec<String> {
+    let (named, others) = skipped.split_at(skipped.len().min(MAX_NAMED));
+    let mut warnings: Vec<String> = named.iter().map(|(name, reason)| symbol(name, reason)).collect();
+    if !others.is_empty() {
+        warnings.push(more(others.len()));
+    }
+    warnings
 }
 
 pub(super) fn same_file(a: &str, b: &str) -> bool {
