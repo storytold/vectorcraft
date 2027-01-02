@@ -1150,6 +1150,13 @@ download's fields below is Add Fonts: it copies the files in `chosen` (`text.add
 Fonts is refused while a font download runs. `ui.dialog.cancel` (Close) closes it and stops its search and its download.
 After Find Fonts or Close, the dialog doesn't open again for that open.
 
+A font that the page or service hosting VectorCraft supplies has `hostFont` in its row of `fonts`, as in
+`text.missingFonts`: `pending` while its file is on its way, `failed` when it couldn't be loaded. The dialog shows which,
+with Try Again for a failed one; `text.retryHostFont {family, style?}` does the same. While the dialog lists such a font,
+`fonts` follows the fonts that arrive, fail or are no longer supplied, and the dialog closes once none is missing.
+A font that fails opens the dialog of each document set in it. After Find Fonts or Close, only a font asked for again with
+Try Again does. On the web, opening a document opens the dialog only when one of its supplied fonts couldn't be loaded.
+
 In the desktop app the dialog also downloads missing fonts into the font store the Craft apps share. These rules are
 VectorCraft's own. It looks each missing font up in the font list on this computer (the one the Fonts panel shows, with
 the sources the person added), by its exact family and style or its PostScript name, and offers no similar family. A
@@ -1184,8 +1191,9 @@ Confirming a download returns an error until the person has turned downloads on,
 running. It also returns an error under automation roots because the font store is outside them.
 `ui.missingFontsDialog {folder?}` opens the dialog for the active document, searching `folder` when given.
 `ui.findFontsInFolder {folder?}` (Find in Folder… in Type › Find Font…, shown when the document misses fonts) asks for a
-folder, then opens the dialog searching it. The web shows a status line instead of the dialog, and both commands are
-disabled there. The line is updated, or goes away, when fonts arrive while it shows.
+folder, then opens the dialog searching it. On the web, a status line says how many fonts a document that opens misses,
+and is updated, or goes away, when fonts arrive while it shows. `ui.missingFontsDialog` is disabled there unless the page
+supplies fonts, and `ui.findFontsInFolder` always is.
 
 Added Fonts (web only): `type.addedFonts` opens the `addedFonts` dialog, which lists the font files the browser keeps
 from Type › Add Font Files…. Fields: `selected` (the `id` of a listed font, or null) and, read only, `fonts` (`[{id,

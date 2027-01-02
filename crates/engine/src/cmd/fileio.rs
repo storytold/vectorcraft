@@ -100,6 +100,7 @@ pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use action_batch::normalized_absolute_path;
+pub(crate) use batch::runs_on_its_own;
 pub(crate) use batch::{
     CONTINUES_ACTION, DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
     REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, can_switch_document, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,

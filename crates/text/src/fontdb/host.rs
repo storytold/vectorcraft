@@ -64,6 +64,10 @@ pub enum Refusal {
     Mismatch(store::VerifyError),
 }
 
+mod retry;
+
+pub use retry::HostFaceState;
+
 /// Why [`FontDb::set_host_indexes`] refused a set of indexes: it changes nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum HostIndexError {
@@ -132,6 +136,8 @@ pub(super) struct HostFonts {
     queue: std::collections::VecDeque<FaceKey>,
     /// The takes so far: the next take's number.
     takes: u64,
+    /// How often a face was asked for, failed or arrived ([`FontDb::host_face_changes`]).
+    states_changed: u64,
 }
 
 impl HostFonts {
@@ -254,6 +260,7 @@ impl FontDb {
             Ok(Ok(bytes)) => {
                 let added = self.add_font(bytes);
                 host.faces.insert(key, (State::Loaded, req.style.clone()));
+                host.states_changed += 1;
                 return Settled::Added(added);
             }
             Ok(Err(why)) => Refusal::Mismatch(why),
@@ -263,6 +270,7 @@ impl FontDb {
             return Settled::Stale;
         }
         host.faces.insert(key, (State::Failed, req.style.clone()));
+        host.states_changed += 1;
         Settled::Refused(refusal)
     }
 
@@ -293,6 +301,7 @@ impl FontDb {
         if let std::collections::hash_map::Entry::Vacant(e) = host.faces.entry(key.clone()) {
             e.insert((State::Queued, style.to_string()));
             host.queue.push_back(key);
+            host.states_changed += 1;
         }
     }
 }

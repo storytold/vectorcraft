@@ -72,6 +72,7 @@ pub use file_font::{
     build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
+pub use fontdb::HostFaceState;
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,

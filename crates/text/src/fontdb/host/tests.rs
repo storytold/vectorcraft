@@ -3,17 +3,17 @@ use write_fonts::FontBuilder;
 use write_fonts::types::Tag;
 
 /// A database with the bundled fonts only, none installed: what a host's index adds is its own.
-fn db() -> FontDb {
+pub(super) fn db() -> FontDb {
     FontDb::with_font_dirs(vec![])
 }
 
 /// Type set in `family` and `style` takes its face, as layout does ([`FontDb::style_face`]).
-fn draw(db: &FontDb, family: &str, style: &str) -> Option<Arc<FontFace>> {
+pub(super) fn draw(db: &FontDb, family: &str, style: &str) -> Option<Arc<FontFace>> {
     db.style_face(&vectorcraft_doc::CharStyle { font_family: family.into(), font_style: style.into(), ..Default::default() })
 }
 
 /// Every face type has asked for, taken.
-fn take(db: &FontDb) -> Vec<FaceRequest> {
+pub(super) fn take(db: &FontDb) -> Vec<FaceRequest> {
     db.take_face_requests(usize::MAX)
 }
 
@@ -82,7 +82,7 @@ fn index(families: &[(&str, &[File<'_>])]) -> Vec<u8> {
 }
 
 /// An index of `family` with a Regular and a Bold file, and their bytes.
-fn two_styles(family: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+pub(super) fn two_styles(family: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let (regular, bold) = (face(family, "Regular", 400), face(family, "Bold", 700));
     let index =
         index(&[(family, &[File { path: "f/Regular.ttf", bytes: &regular, weight: 400 }, File { path: "f/Bold.ttf", bytes: &bold, weight: 700 }])]);

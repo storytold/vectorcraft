@@ -856,6 +856,7 @@ pub(super) const DENIED: &[&str] = &[
     "stroke.arrowheads.edit",
     "stroke.arrowheads.list",
     "text.newTypeStyle",
+    "text.retryHostFont",
     "text.similarFonts",
     "threeD.bevels.edit",
     "threeD.bevels.list",

@@ -525,6 +525,12 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     Ok(json!({ "results": results }))
 }
 
+/// Commands that are no step of a batch: they change what the whole app uses, and a batch played back
+/// later would fail over them (a host's font that hasn't failed then has nothing to retry).
+pub(crate) fn runs_on_its_own(id: &str) -> bool {
+    matches!(id, "prefs.import" | "text.retryHostFont")
+}
+
 /// `discard: true`: the commands run directly in a panel's preview that a cancel or the next preview
 /// dropped, as the journal records them ([`Session::journal_dropped_preview_commands`]). The steps
 /// run in an interaction of the active document, after `preview` when given, and the interaction is
@@ -536,10 +542,10 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let steps = p.get("commands").and_then(Value::as_array).filter(|steps| !steps.is_empty());
     let steps = steps.ok_or_else(|| bad("command.batch", "`discard: true` requires a nonempty `commands`"))?;
-    // Bookmark changes, `prefs.import` and undo group commands cannot run in a discarded batch, and a step
+    // Bookmark changes, commands that run on their own and undo group commands cannot run in a discarded batch, and a step
     // is no batch. A shape trail and a panel event end a preview they run in, which keeps it, so the
     // journal never records one as dropped; they are refused before they run.
-    let unpreviewed = |id: &str| id == "prefs.import" || id.starts_with("edit.undoGroup.") || super::super::bookmarks::changes_bookmarks(id);
+    let unpreviewed = |id: &str| runs_on_its_own(id) || id.starts_with("edit.undoGroup.") || super::super::bookmarks::changes_bookmarks(id);
     let refused = |id: &str| matches!(id, "command.batch" | "shape.drawTrail" | "plugin.panelEvent") || unpreviewed(id);
     // An unknown command fails before the batch ends a preview that is open, unless a `plugin.*`
     // command runs before it, which may add a plug-in's commands.
@@ -903,8 +909,8 @@ fn run_steps(
         if id == "command.batch" {
             return Err(bad("command.batch", "batches cannot nest"));
         }
-        if id == "prefs.import" {
-            return Err(bad("command.batch", "`prefs.import` runs on its own, not as a batch step"));
+        if runs_on_its_own(&id) {
+            return Err(bad("command.batch", format!("`{id}` runs on its own, not as a batch step")));
         }
         if s.active().is_some() {
             s.begin_interaction(label)?;

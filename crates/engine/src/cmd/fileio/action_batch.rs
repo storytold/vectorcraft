@@ -697,8 +697,8 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(refuse("batches cannot nest"));
         }
         // `command.batch` refuses the batch when it reaches this step, which would fail every file or data set it plays.
-        if id == "prefs.import" {
-            return Err(refuse("`prefs.import` runs on its own, not as a batch step"));
+        if super::batch::runs_on_its_own(id) {
+            return Err(refuse(&format!("`{id}` runs on its own, not as a batch step")));
         }
         if find_command(id).is_none() {
             return Err(refuse(&super::super::params::unknown_command(id).to_string()));

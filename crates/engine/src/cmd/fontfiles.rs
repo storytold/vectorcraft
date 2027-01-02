@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
+use vectorcraft_text::{FontDb, FontFace, FontMatch, HostFaceState, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, openfont, recorded_switch_or};
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Missing Fonts",
             [],
             None,
-            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
+            "{} → {fonts: [{family, style, status: missing|substitute, resolved: {family, style}, hostFont?: pending|failed, type1?: the PostScript name of the font when it is installed only as a Type 1 file (.pfb, .pfa, .t1), which can't be read}] (sorted by name; at most 1000), count, fontsNextToDocument?} the fonts the active document's type uses, in its layers, its symbols, its patterns and its graph designs, opacity masks included (for type in a composite font, the fonts of the parts its characters are drawn in), that aren't available as named: missing (the family is unknown and the fallback family stands in) or substitute (the family is there but not the style; resolved names the stand-in), as text.fonts says. CSS generic families such as sans-serif and names longer than 256 bytes are left out. hostFont: for a font the page or service hosting the app supplies, pending while its file is on its way and failed when it couldn't be loaded (text.retryHostFont asks for it again). fontsNextToDocument: the Fonts folder next to the saved document (File › Package writes it), when there is one and a search may start there (not in another app's folders, such as a mail app's attachments)",
             has_doc,
             missing
         ),
@@ -72,6 +72,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             add
         ),
+        cmd!(
+            query "text.retryHostFont",
+            "Retry Host Font",
+            [],
+            None,
+            "{family, style?: Regular} ask again for a font that the page or service hosting the app supplies and that couldn't be loaded (`hostFont: failed` in text.missingFonts); an error for any other font. The answer doesn't wait for the font: text.missingFonts gives it as pending until it arrives, when the type set in it redraws, or fails again. No undo step, and a saved document stays saved → {}",
+            always,
+            retry_host_font
+        ),
     ]
 }
 
@@ -84,6 +93,8 @@ pub struct MissingFont {
     pub status: FontMatch,
     /// The family and style of the face shown instead.
     pub resolved: Option<(String, String)>,
+    /// Where it is when a host's font index lists it and type asked for it.
+    pub host: Option<HostFaceState>,
 }
 
 /// Whether a font a document names is one to list or look for: not a CSS generic family, a name
@@ -131,6 +142,7 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
             let resolved = db.resolve(&family, &style);
             let status = resolved.as_ref().map_or(FontMatch::Missing, |(_, m)| *m);
             (status != FontMatch::Exact).then(|| MissingFont {
+                host: db.host_face_state(&family, &style),
                 family,
                 style,
                 status,
@@ -181,6 +193,9 @@ fn missing_font_row(m: &MissingFont, type1: Option<&str>) -> Value {
         "family": m.family, "style": m.style, "status": m.status.as_str(),
         "resolved": m.resolved.as_ref().map(|(family, style)| json!({ "family": family, "style": style })),
     });
+    if let Some(host) = m.host {
+        row["hostFont"] = json!(host.as_str());
+    }
     if let Some(name) = type1 {
         row["type1"] = json!(name);
     }
@@ -214,6 +229,25 @@ pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(missing_fonts_of(s.doc()?, s.search_rules.as_ref()))
+}
+
+/// `text.retryHostFont`: the host takes the font again with the faces type asks for
+/// ([`FontDb::take_face_requests`]).
+fn retry_host_font(_: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.retryHostFont";
+    let name = |key: &str| match p.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_str().filter(|s| s.len() <= MAX_NAME) {
+            Some(s) => Ok(Some(s)),
+            None => Err(bad(C, format!("`{key}` must be a name of at most {MAX_NAME} bytes"))),
+        },
+    };
+    let family = name("family")?.filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(C, "give `family`, the font's family"))?;
+    let style = name("style")?.unwrap_or("Regular");
+    if !FontDb::global().retry_host_face(family, style) {
+        return Err(EngineError::Other(format!("{family} {style} is not a host's font that couldn't be loaded")));
+    }
+    Ok(json!({}))
 }
 
 /// A font a search looks for.

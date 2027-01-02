@@ -2620,10 +2620,10 @@ impl Session {
         // With no handle left the command does not run, so what it refuses in the params is refused here.
         let unmoved = no_handles.then(|| self.check_unmoved_handles(cmd, params));
         let params = filtered.as_ref().unwrap_or(params);
-        let (rw, rewrite_error) = if cmd == "prefs.import" {
+        let (rw, rewrite_error) = if cmd::fileio::runs_on_its_own(cmd) {
             // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
             // step. The refusal fails the preview as any other error does.
-            (None, Some(cmd::bad(cmd, "`prefs.import` runs on its own, not as a preview")))
+            (None, Some(cmd::bad(cmd, format!("`{cmd}` runs on its own, not as a preview"))))
         } else if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
             (Some((c, p, false, None)), None)
         } else {

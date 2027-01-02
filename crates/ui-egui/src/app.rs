@@ -328,6 +328,7 @@ impl VectorcraftApp {
             session_fonts_seen: crate::session_fonts::changes(),
             kept_fonts: Default::default(),
             missing_fonts_notice: None,
+            host_font_failures: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             scan_retry: Default::default(),
             font_preview_owner: None,

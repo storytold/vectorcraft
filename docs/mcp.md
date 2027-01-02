@@ -8843,7 +8843,7 @@ change anything outside the documents or send a network request: `script.*` exce
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `text.useDocumentFonts`, `text.spelling.addWord`, `text.spelling.removeWord`, `text.spelling.changeWord`,
+`text.rescanFonts`, `text.retryHostFont`, `text.useDocumentFonts`, `text.spelling.addWord`, `text.spelling.removeWord`, `text.spelling.changeWord`,
 `text.spelling.editDictionary`, `text.spelling.importDictionary` without `preview: true`, `material.library.save`, `material.library.remove`,
 `material.source.search`, `material.source.preview`, `material.source.install`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
 `color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
@@ -20728,7 +20728,7 @@ message shows it. The contents are compared right before the log is written. The
 includes the reason. In the dialog, Log Errors to File shows an Error
 Log row with Browse… to name the file. The log's layout is VectorCraft's own. Before any file is opened, `action.batch`
 refuses a step without a command, with a command the engine does not have, with params its command refuses, or with
-`command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
+`command.batch`, `action.batch` (batches cannot nest), `prefs.import` or `text.retryHostFont`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.
 Batch checks explicit options for `document.exportFont` and `document.exportFontSpecimen`, including the font format,
@@ -32519,8 +32519,12 @@ parameters it opens Type › Compare Fonts….
 
 `text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
 swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
-`{fonts: [{family, style, status, resolved, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
-`substitute`, as in `text.fonts`. `type1` is the font's PostScript name when it is installed only as a Type 1 file
+`{fonts: [{family, style, status, resolved, hostFont?, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
+`substitute`, as in `text.fonts`. `hostFont` is for a font that the page or service
+hosting VectorCraft supplies: `pending` while its file is on its way, `failed` when it couldn't be loaded.
+`text.retryHostFont {family, style?}` asks for a failed one again (`style` is `Regular` when left out) and returns `{}`
+at once; the font is `pending` until it arrives, when the type set in it redraws, or fails again. For any other font it
+is an error. It makes no undo step. Scripts and plug-ins can't run it, and it is no step of a batch. `type1` is the font's PostScript name when it is installed only as a Type 1 file
 (`.pfb`, `.pfa`, `.t1`), which VectorCraft can't read. CSS generic families such as `sans-serif`, which no font file provides, and names
 longer than 256 bytes are left out. `fontsNextToDocument` is the `Fonts` folder next to the saved document
 (File › Package writes it), when there is one and a search may start there. `text.findFontFiles {folder}` looks for

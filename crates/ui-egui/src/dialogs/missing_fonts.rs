@@ -21,6 +21,9 @@
 //!
 //! On the desktop, Download gets fonts from the internet using the built-in font list. See `download` for its fields.
 //!
+//! A font that the page or service hosting the app supplies says where it is, with Try Again when it
+//! couldn't be loaded. See `host_fonts`.
+//!
 //! Confirming runs Find Fonts if `discard` is set. Otherwise it handles `download` or `stopDownload`, then
 //! `useForDocument`, then `searchFolder`. With none of those requests, confirming adds the chosen files if
 //! Add Fonts is enabled. Starting or stopping a download or starting a search keeps the dialog open. The dialog
@@ -57,8 +60,10 @@ pub(crate) mod download;
 #[cfg(target_arch = "wasm32")]
 #[path = "missing_fonts/no_download.rs"]
 mod download;
+mod host_fonts;
 
 pub(crate) use beside::Reading;
+pub(crate) use host_fonts::Failures as HostFontFailures;
 
 /// The dialog's key and kind: the fonts a document opened without.
 pub const KIND: &str = "missingFonts";
@@ -102,6 +107,8 @@ struct State {
     beside: beside::Part,
     /// The fonts that can be downloaded, and their download.
     download: download::Part,
+    /// The fonts a host supplies.
+    host_fonts: host_fonts::Part,
 }
 
 impl State {
@@ -120,6 +127,7 @@ impl State {
             search_folder: None,
             discard: false,
             download: Default::default(),
+            host_fonts: Default::default(),
         }
     }
 
@@ -213,6 +221,8 @@ enum Act {
     /// Use the fonts next to the document while it is open: the dialog closes, and comes back once
     /// they are read if fonts are still missing.
     Beside(ScopeHandle),
+    /// Ask again for the host's font of this row, and stay open.
+    RetryHostFont(Value),
     /// Download fonts, stop doing so, or allow it, and stay open.
     Download(download::Ask),
 }
@@ -351,6 +361,9 @@ impl StackDialog for MissingFontsDialog {
                         let (note, tone) = crate::find_font::font_note(f);
                         let (family, style) = (f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
                         Text::new(format!("{family} {style}{note}")).tone(tone).show(ui);
+                        if host_fonts::row(ui, f) {
+                            act = Some(Act::RetryHostFont(f.clone()));
+                        }
                         let files = found.of(f);
                         for file in files {
                             let path = file.as_str().unwrap_or_default();
@@ -428,7 +441,8 @@ impl StackDialog for MissingFontsDialog {
 
 /// After a document opened (`document.open`'s result `r`): its Missing Fonts dialog waits for no other
 /// dialog to be open ([`open_next`]). On the web the status line shows how many fonts are missing
-/// instead, unless it shows the open's notes, and follows the fonts that arrive ([`follow_notice`]).
+/// instead, unless it shows the open's notes, and follows the fonts that arrive ([`follow_notice`]);
+/// the dialog opens when one of them is a host's font that couldn't be loaded.
 pub fn after_open(app: &mut VectorcraftApp, r: &Value) {
     after_open_for(app, r, cfg!(target_arch = "wasm32"));
 }
@@ -439,7 +453,12 @@ fn after_open_for(app: &mut VectorcraftApp, r: &Value, web: bool) {
     if web {
         // Read first: fonts that arrive meanwhile are counted again by the next frame.
         let generation = vectorcraft_text::FontDb::global().generation();
-        let n = vectorcraft_engine::cmd::fontfiles::missing_fonts(&st.doc).len();
+        let missing = vectorcraft_engine::cmd::fontfiles::missing_fonts(&st.doc);
+        // A host's font that failed before asks as one that fails from now on does.
+        if missing.iter().any(|f| f.host == Some(vectorcraft_text::HostFaceState::Failed)) && !app.ui.pending_fonts.contains(&uid) {
+            app.ui.pending_fonts.push(uid);
+        }
+        let n = missing.len();
         if n > 0 && r["warnings"].as_array().is_none_or(Vec::is_empty) {
             show_notice(app, uid, n, generation);
         }
@@ -481,6 +500,7 @@ fn show_notice(app: &mut VectorcraftApp, uid: u64, n: usize, generation: u64) {
 /// Clears the notice when its document closes. While the document is open and the notice is still
 /// showing, counts missing fonts again only after the font generation changes.
 pub(crate) fn follow_notice(app: &mut VectorcraftApp) {
+    host_fonts::follow_notice(app);
     let Some(notice) = &app.missing_fonts_notice else { return };
     if notice.status_sets != app.ui.status_sets || notice.text != app.ui.status {
         app.missing_fonts_notice = None;
@@ -563,6 +583,14 @@ thread_local! {
     static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What the rows of the document `st` are worked out from: its content, the fonts and where the
+/// fonts a host supplies are. Neither count goes down, so their sum is new when one changes.
+fn rows_key(st: &vectorcraft_engine::DocState) -> FontsKey {
+    let db = vectorcraft_text::FontDb::global();
+    let generation = db.generation().wrapping_add(db.host_face_changes());
+    FontsKey { uid: st.uid, doc: std::sync::Arc::downgrade(&st.doc), generation }
+}
+
 /// The `text.missingFonts` rows of the open document `uid` (`None` when it is closed), kept in
 /// [`crate::CanvasCache::missing_fonts`] and worked out again only for another version of its
 /// content or another font generation.
@@ -570,7 +598,7 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     // The generation is read first: fonts loaded while the rows are worked out leave the entry
     // under the older generation, so the next look works them out again.
-    let key = FontsKey { uid, doc: std::sync::Arc::downgrade(&st.doc), generation: vectorcraft_text::FontDb::global().generation() };
+    let key = rows_key(st);
     let cache = &mut app.canvas.missing_fonts;
     if let Some(i) = cache.iter().position(|c| c.key == key) {
         return Some(&cache[i].fonts);
@@ -597,8 +625,10 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
         // Releasing a canceled question must wake reads even when it changed no document.
         ctx.request_repaint();
     }
-    if let Some(answer) = answered.and_then(DialogResult::ok) {
-        settle(app, answer);
+    match answered.map(DialogResult::ok) {
+        Some(Some(answer)) => settle(app, answer),
+        Some(None) => host_fonts::dismissed(app),
+        None => {}
     }
     let finished = beside::finish(app);
     if !finished.is_empty() {
@@ -608,6 +638,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     }
     download::finish(app);
     follow_open(app);
+    host_fonts::follow(app);
     stop_when_closed(app);
     while !app.dialog_has_keys()
         && let Some(uid) = askable(app).first().copied()
@@ -620,6 +651,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
             queue_first(app, uid);
         } else {
             app.ui.pending_font_answer = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
+            host_fonts::shown(app, uid);
         }
         break;
     }
@@ -667,13 +699,17 @@ fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
     state.beside.asked = None;
     let done = match act {
         Act::Add => add_fonts(app, &state.chosen).map(|_| false),
-        Act::Find => find_fonts(app, state.uid).map(|()| false),
+        Act::Find => {
+            host_fonts::dismissed(app);
+            find_fonts(app, state.uid).map(|()| false)
+        }
         Act::Beside(scope) => scope.run(|| beside::start(app, state.uid)).map(|()| false),
         // The folder is searched once: one that doesn't start leaves the dialog without it.
         Act::Search(folder, scope) => scope.run(|| start_search(app, &mut state, &folder)).map(|()| true),
         // The app asks for the folder, as Type › Find Font's Find in Folder… does; the dialog comes back
         // searching it. A question that is cancelled leaves the dialog closed.
         Act::Pick => find_in_folder_for(app, state.uid, None).map(|_| false),
+        Act::RetryHostFont(f) => host_fonts::retry(app, &mut state, &f),
         Act::Stop => app.run("text.findFontFiles", json!({ "stop": true })).map(|_| {
             if let Ok(r) = app.session.execute("text.findFontFiles", &json!({})) {
                 let error = follow(&mut state, &r);
@@ -772,6 +808,7 @@ fn show_for(app: &mut VectorcraftApp, uid: u64, dialog: MissingFontsDialog) {
         queue_first(app, uid);
     } else {
         app.ui.pending_font_answer = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
+        host_fonts::shown(app, uid);
     }
 }
 
