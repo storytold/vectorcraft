@@ -131,8 +131,13 @@ impl Code<'_> {
             Some((_, Some(Source::Param(callee, index)))) if !way.contains(&(callee, Some(index))) => {
                 let way = [way, [(callee, Some(index))].as_slice()].concat();
                 let calls = calls_of(self.file, &self.all, callee).into_iter();
-                let given = calls.filter_map(|(call, arguments)| Some((call, *arguments.get(index)?)));
-                let texts = given.flat_map(|(call, text)| passed_on(self.translated(text, call, &way), &[call])).collect();
+                let given = calls.filter_map(|(call, arguments)| {
+                    let text = self.translated(*arguments.get(index)?, call, &way);
+                    // The order of the arguments decides which one the parameter gets.
+                    let starts = arguments.iter().map(|argument| skip_ws(self.m, argument.0));
+                    Some(passed_on(text, &[call].into_iter().chain(starts).collect::<Vec<_>>()))
+                });
+                let texts = given.flatten().collect();
                 passed_on(texts, &[self.parameter_lines(callee), vec![from]].concat())
             }
             _ => Some(self.in_expression((from, to), way)).filter(|places| !places.is_empty()).into_iter().collect(),
@@ -178,8 +183,10 @@ impl Code<'_> {
         let (from, to) = code_of(self.m, own);
         let leaves =
             |&at: &usize| holder(&self.all, at) == Some(callee) && unnamed(self.m, &self.all, at).is_none() && !in_async_block(self.m, from, at);
-        let early = words(self.m, b"return", from, to).into_iter().filter(leaves).map(|at| return_value(self.m, at, to));
-        early.chain([(block_tail_start(self.m, from, to), to)]).flat_map(|value| self.translated(value, value.0, &way).concat()).collect()
+        let early = words(self.m, b"return", from, to).into_iter().filter(leaves).map(|at| (return_value(self.m, at, to), Some(at)));
+        let tail = ((block_tail_start(self.m, from, to), to), None);
+        let texts = early.chain([tail]).map(|(value, at)| passed_on(self.translated(value, value.0, &way), at.as_slice()));
+        texts.flat_map(|texts| texts.concat()).collect()
     }
 
     /// Whether the function or the closure returns a text. A closure that does not name its return type can return one.
@@ -566,7 +573,22 @@ mod tests {
             "    }\n",
             "}\n",
         );
-        for (src, lines) in [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6])] {
+        // The `return` is on another line than the translation.
+        let wrapped = concat!(
+            "fn close(app: &mut App) {\n",
+            "    app.status(label(app));\n",
+            "}\n",
+            "fn label(app: &App) -> String {\n",
+            "    if app.busy() {\n",
+            "        return crate::i18n::fmt(\n",
+            "            tl!(\"{name} is open\"),\n",
+            "            &[(\"name\", app.name())],\n",
+            "        );\n",
+            "    }\n",
+            "    \"Ready\".into()\n",
+            "}\n",
+        );
+        for (src, lines) in [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7])] {
             assert_eq!(counting(src), lines, "{src}");
         }
         for (src, english) in
@@ -612,7 +634,21 @@ mod tests {
             "    tell(app, tl!(\"No document\"));\n",
             "}\n",
         );
-        for (src, lines) in [(function, [1, 2, 3, 4, 6, 9].as_slice()), (closure, &[2, 3, 4, 6, 8]), (used, &[1, 2, 3, 7])] {
+        let arguments = concat!(
+            "fn tell(app: &mut App, first: &str, then: &str) {\n",
+            "    app.status(first);\n",
+            "}\n",
+            "fn close(app: &mut App) {\n",
+            "    tell(\n",
+            "        app,\n",
+            "        tl!(\"No document\"),\n",
+            "        \"Ready\",\n",
+            "    );\n",
+            "}\n",
+        );
+        for (src, lines) in
+            [(function, [1, 2, 3, 4, 6, 9].as_slice()), (closure, &[2, 3, 4, 6, 8]), (used, &[1, 2, 3, 7]), (arguments, &[1, 2, 5, 6, 7, 8])]
+        {
             assert_eq!(counting(src), lines, "{src}");
         }
         let swapped = function.replace("    then: &str,\n    first: &str,\n", "    first: &str,\n    then: &str,\n");
