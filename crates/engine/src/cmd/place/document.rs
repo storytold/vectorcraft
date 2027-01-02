@@ -869,6 +869,13 @@ impl ColorsShown {
         let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
         Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
     }
+
+    /// Those of the color settings `cms` for the inks of a CMYK image, which show the same colors with
+    /// any RGB profile: without the identity of that profile.
+    pub(crate) fn of_inks(cms: &cms::Cms) -> Self {
+        let profiles = [None, cms.source_profile_identity(ProfileKind::Cmyk)];
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
 }
 
 /// Whether the preview of a file shows the same colors in the color settings `a` and `b`.

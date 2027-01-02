@@ -209,9 +209,30 @@ fn an_embedded_rgb_profile_is_stored_with_the_files_numbers() {
     assert_eq!(img.icc.as_deref(), Some(&wide[..]));
     assert_eq!(img.to_rgba8(), COLORS.concat());
     assert_eq!(shown(&img).last(), Some(&[255; 4]));
+    // A profile with a perceptual table alone, which shows the red of a color as its lightness.
+    let perceptual = super::tests_psdread::perceptual_only(super::tests_psdread::one_way_rgb_profile());
+    let img = stored(&with_profile(&perceptual));
+    assert_eq!(img.icc.as_deref(), Some(&perceptual[..]));
+    assert_eq!(img.to_rgba8(), COLORS.concat());
+    assert_eq!(shown(&img), COLORS.map(|[r, _, _, a]| [r, r, r, a]));
     // Without a profile there is none to store.
     let plain = stored(JP2);
     assert_eq!((plain.icc.as_deref(), plain.to_rgba8()), (None, COLORS.concat()));
+}
+
+/// A profile that no image can be tagged with, as it is longer than its header says, converts the
+/// file's numbers to sRGB, with its perceptual table when it has no colorimetric one. A file whose
+/// profile has a saturation table alone is refused.
+#[test]
+fn a_profile_that_cannot_be_stored_converts_the_files_numbers() {
+    let perceptual = super::tests_psdread::perceptual_only(super::tests_psdread::one_way_rgb_profile());
+    let img = stored(&with_profile(&[&perceptual[..], &[0; 4]].concat()));
+    assert_eq!(img.icc, None);
+    assert_eq!(img.to_rgba8(), COLORS.map(|[r, _, _, a]| [r, r, r, a]).concat());
+    let mut saturation = perceptual;
+    assert_eq!(&saturation[132..136], b"A2B0");
+    saturation[132..136].copy_from_slice(b"A2B2");
+    assert!(load::raster_image(&with_profile(&saturation)).err().unwrap().to_string().contains("unsupported color space"));
 }
 
 /// A texture has no profile, so it holds the colors its image shows.

@@ -254,6 +254,97 @@ fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
     }
 }
 
+/// An image that Rasterize or Crop Image draws or resamples declares the resolution it is made at, so
+/// a file with as many pixels at that resolution takes its place at the same size.
+#[test]
+fn replacing_a_rasterized_or_cropped_image_keeps_its_size() {
+    // 144 × 72 pt with a corner at (100, 100), 0.24 pt a pixel. The crops are on the pixel grid and
+    // between pixels.
+    let source = png(600, 300, [200, 40, 90, 255], Some(300.0));
+    let cases = [
+        ("object.rasterize", json!({"ppi": 200, "addAround": 0}), 200.0),
+        ("object.cropImage", json!({"rect": [124, 112, 48, 24], "ppi": 150}), 150.0),
+        ("object.cropImage", json!({"rect": [124.1, 112.1, 48, 24], "ppi": 150}), 150.0),
+        ("object.cropImage", json!({"rect": [124.1, 112.1, 48, 24]}), 300.0),
+    ];
+    for (command, params, ppi) in cases {
+        let mut s = session();
+        place(&mut s, "a.png", &source, json!({"rect": [100, 100, 144, 72]}));
+        let made = s.execute(command, &params).unwrap();
+        let before = node(&s, &made["id"]).geometric_bounds().unwrap();
+        let (w, h) = (made["width"].as_u64().unwrap() as u32, made["height"].as_u64().unwrap() as u32);
+        let r = place(&mut s, "b.png", &png(w, h, [0, 0, 255, 255], Some(ppi)), json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{command} {params}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{command} {params}: {after:?}");
+    }
+}
+
+/// A crop box that holds no whole number of pixels at the resolution asked for is filled by whole ones,
+/// and the image declares the resolution those have across and down. Art with the size of the box at
+/// its own resolution takes the image's place without a change of its shape. A crop drawn without a
+/// resolution has whole pixels of the image's density and the size that they take.
+#[test]
+fn a_crop_fitted_to_its_box_declares_the_resolution_of_its_pixels() {
+    let source = png(100, 100, [200, 40, 90, 255], Some(72.0));
+    let declared = |s: &Session, made: &Value| {
+        let NodeKind::Image(im) = &node(s, &made["id"]).kind else { panic!("an image") };
+        vectorcraft_doc::ppi::resolution(&s.doc().unwrap().doc.images[&im.key].bytes)
+    };
+    // On the image's pixel grid, and between its pixels.
+    for rect in [[20.0, 20.0, 4.0, 8.0], [20.5, 20.5, 4.0, 8.0]] {
+        let mut s = session();
+        place(&mut s, "a.png", &source, json!({"rect": [0, 0, 100, 100]}));
+        // 4 × 8 pt at 30 pixels an inch are 1.67 × 3.33 pixels.
+        let made = s.execute("object.cropImage", &json!({"rect": rect, "ppi": 30})).unwrap();
+        assert_eq!((&made["width"], &made["height"]), (&json!(2), &json!(3)), "{rect:?}");
+        assert_eq!(declared(&s, &made), Some((36.0, 27.0)), "{rect:?}");
+        let r = place(&mut s, "b.png", &png(4, 8, [0, 0, 255, 255], Some(72.0)), json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        let want = Rect::new(rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]);
+        let sides = [(after.x0, want.x0), (after.y0, want.y0), (after.x1, want.x1), (after.y1, want.y1)];
+        assert!(sides.iter().all(|&(got, want)| close(got, want)), "{after:?}, not {want:?}");
+    }
+    for at in [10.0, 10.5] {
+        let mut s = session();
+        place(&mut s, "a.png", &source, json!({"rect": [0, 0, 100, 100]}));
+        let made = s.execute("object.cropImage", &json!({"rect": [at, at, 73, 73], "ppi": 1})).unwrap();
+        assert_eq!((&made["width"], &made["height"]), (&json!(1), &json!(1)), "{at}");
+        let bounds = node(&s, &made["id"]).geometric_bounds().unwrap();
+        assert!(close(bounds.width(), 73.0) && close(bounds.height(), 73.0), "{bounds:?}");
+        // One pixel across 73 pt is below the minimum resolution the file can declare.
+        assert_eq!(declared(&s, &made), None, "{at}");
+    }
+    // Without a resolution, a drawn crop is not fitted to the box: it has the density of the image over the box
+    // around it, along its denser side, and its size is rounded to whole pixels, at least one.
+    let stretched = ("object.scale", json!({"sx": 200, "sy": 100, "origin": [0, 0]}));
+    let turned = ("object.rotate", json!({"angle": 45}));
+    for (change, rect, (w, h), ppi) in [
+        (None, [20.0, 20.0, 4.4, 8.6], (4, 9), 72.0),
+        (None, [20.5, 20.5, 0.3, 4.0], (1, 4), 72.0),
+        // Cut to the image, which ends at 100 pt.
+        (None, [98.0, 20.0, 4.4, 8.6], (2, 9), 72.0),
+        (Some(stretched), [20.5, 20.5, 4.4, 8.6], (4, 9), 72.0),
+        (Some(turned), [40.0, 40.0, 4.4, 8.6], (3, 6), 72.0 / std::f64::consts::SQRT_2),
+    ] {
+        let what = format!("{change:?}, {rect:?}");
+        let mut s = session();
+        place(&mut s, "a.png", &source, json!({"rect": [0, 0, 100, 100]}));
+        if let Some((command, params)) = change {
+            s.execute(command, &params).unwrap();
+        }
+        let made = s.execute("object.cropImage", &json!({"rect": rect})).unwrap();
+        assert_eq!((&made["width"], &made["height"]), (&json!(w), &json!(h)), "{what}");
+        let (across, down) = declared(&s, &made).unwrap();
+        // The file stores whole pixels per meter.
+        assert!((across - ppi).abs() < 0.02 && (down - ppi).abs() < 0.02, "{what}: {across} × {down}, not {ppi}");
+        let bounds = node(&s, &made["id"]).geometric_bounds().unwrap();
+        let pt = 72.0 / ppi;
+        let sides = [(bounds.x0, rect[0]), (bounds.y0, rect[1]), (bounds.width(), f64::from(w) * pt), (bounds.height(), f64::from(h) * pt)];
+        assert!(sides.iter().all(|&(got, want)| close(got, want)), "{what}: {bounds:?}");
+    }
+}
+
 #[test]
 fn replace_needs_exactly_one_selected_object() {
     let mut s = session();

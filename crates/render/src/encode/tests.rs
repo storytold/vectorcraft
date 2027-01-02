@@ -142,7 +142,7 @@ fn gray_and_bilevel_images_store_gray() {
     assert_eq!(header(&file), (8, 0), "8-bit grey");
     assert_eq!(gray(&file), levels);
     let (mime, file) = img.to_bilevel(150.0).unwrap();
-    assert_eq!(mime, "image/tiff");
+    assert_eq!((mime, vectorcraft_doc::ppi::resolution(&file)), ("image/tiff", Some((150.0, 150.0))));
     let tiff = craft_tiff::Tiff::parse(&file).unwrap();
     let ifd = &tiff.ifds[0];
     assert_eq!(ifd.u16(craft_tiff::tags::SAMPLES_PER_PIXEL), Some(1));
@@ -157,6 +157,7 @@ fn gray_and_bilevel_images_store_gray() {
     assert_eq!(gray(&file), [0, 255, 54, 255, 255, 100, 255, 255, 128, 255, 255, 0]);
     let (mime, file) = img.to_bilevel(150.0).unwrap();
     assert_eq!((mime, header(&file)), ("image/png", (8, 4)), "no 1-bit grey with alpha");
+    assert_eq!(vectorcraft_doc::ppi::resolution(&file), Some((150.0, 150.0)), "the PNG declares the resolution too");
     assert_eq!(gray(&file), [0, 255, 0, 255, 255, 100, 255, 255, 255, 255, 255, 0], "still black and white");
     assert!(super::png::encode_gray(&levels[..10], 3, 2, &PngOptions::default()).is_err());
 }

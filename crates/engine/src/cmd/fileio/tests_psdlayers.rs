@@ -2074,11 +2074,11 @@ fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
 /// or in a faded group. A merge without such a fill, or with one that is hidden (at 0 opacity, in a
 /// group at 0 opacity or whose mask hides the fill, though the mask shows other pixels, or clipped to
 /// a layer it doesn't overlap or whose mask hides it), keeps the file's numbers and its profile. The
-/// profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119.
+/// profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119, also with a perceptual table alone.
 #[test]
 fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
-    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
-    let icc = one_way_rgb_profile();
+    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, perceptual_only, tagged_png};
+    let (icc, perceptual) = (one_way_rgb_profile(), perceptual_only(one_way_rgb_profile()));
     let pixels = || layer("Pixels", [0, 0, 1, 2], [128, 40, 90, 255]);
     // A fill whose layer mask shows it on the left pixel only.
     let fill = |values: &[(&[u8], f64)]| L {
@@ -2208,8 +2208,12 @@ fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
             [[128, 128, 128, 255], shown],
         ),
     ];
-    for (what, layers, tagged, want) in cases {
-        let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    // Each case with both tables, and the first one and the RGB fill with the perceptual one alone.
+    let perceptual_cases = cases.iter().filter(|(what, ..)| ["clipped", "an RGB fill"].contains(what)).map(|case| (&perceptual, case));
+    let all: Vec<_> = cases.iter().map(|case| (&icc, case)).chain(perceptual_cases).collect();
+    assert_eq!(all.len(), cases.len() + 2);
+    for (icc, (what, layers, tagged, want)) in all {
+        let (s, r) = open(&file_in(2, 1, layers, 8, (false, false), 3, &icc_resource(icc)), json!({}));
         let d = &s.doc().unwrap().doc;
         // A group that is kept holds the merge.
         let merged = if name(&d.layers[0]) == "Group" { &d.layers[0].children().unwrap()[0] } else { &d.layers[0] };

@@ -675,14 +675,15 @@ impl Rendered {
     pub fn to_gray_png(&self) -> Result<Vec<u8>, String> {
         encode::png::encode_gray(&self.gray_alpha(false), self.width, self.height, &encode::png::PngOptions::default())
     }
-    /// Encode in black and white (Object › Rasterize's Bitmap colour model): a 1-bit TIFF at `ppi`
+    /// Encode in black and white (Object › Rasterize's Bitmap colour model) at `ppi`: a 1-bit TIFF
     /// when every pixel is opaque, else a grey PNG with alpha of only black and white (one-bit grey
     /// with alpha is no format readers take). Returns the media type and the file.
     pub fn to_bilevel(&self, ppi: f64) -> Result<(&'static str, Vec<u8>), String> {
         let gray_alpha = self.gray_alpha(true);
         let px = gray_alpha.as_chunks::<2>().0;
         if !px.iter().all(|p| p[1] == 255) {
-            return Ok(("image/png", encode::png::encode_gray(&gray_alpha, self.width, self.height, &encode::png::PngOptions::default())?));
+            let options = encode::png::PngOptions { ppi: Some(ppi), ..Default::default() };
+            return Ok(("image/png", encode::png::encode_gray(&gray_alpha, self.width, self.height, &options)?));
         }
         // WhiteIsZero: a set bit is black. Each row starts on a byte.
         let mut bits = Vec::with_capacity(px.len() / 8 + self.height as usize);

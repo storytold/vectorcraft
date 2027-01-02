@@ -1764,7 +1764,7 @@ impl Importer {
         }
         #[cfg(test)]
         tests::PREVIEWS.set(tests::PREVIEWS.get() + 1);
-        blob.with_proxy()
+        ink_preview(&blob).unwrap_or_else(|| blob.with_proxy())
     }
 
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
@@ -1785,7 +1785,9 @@ impl Importer {
         }
         #[cfg(test)]
         tests::PIXEL_CHECKS.set(tests::PIXEL_CHECKS.get() + 1);
-        if let Some(read) = blob.clone().checked_with_proxy(preview) {
+        // The inks decoded for a preview are checked with it.
+        let read = if preview { ink_preview(&blob) } else { None };
+        if let Some(read) = read.or_else(|| blob.clone().checked_with_proxy(preview)) {
             return read;
         }
         self.warn(UNREADABLE_PIXELS.into());
@@ -1880,6 +1882,12 @@ impl Importer {
         ) = outer;
         art
     }
+}
+
+/// CMYK image `blob`, linked, with a preview in the colors the canvas shows its inks in. `None` for
+/// other images, an image no larger than a preview and inks that can't be read.
+fn ink_preview(blob: &ImageBlob) -> Option<ImageBlob> {
+    vectorcraft_render::with_ink_preview(blob, false).ok().flatten()
 }
 
 #[cfg(test)]
@@ -2309,6 +2317,33 @@ mod tests {
             let objects = image_objects(&doc);
             assert_eq!(objects.len(), 1, "{file}");
             assert!(doc.images[&objects[0].key].proxy.is_some(), "{file}");
+        }
+    }
+
+    /// The preview of a linked CMYK image has the colors the canvas shows its inks in: that of a JPEG,
+    /// which is stored as its file, and that of a TIFF, which is stored as a CMYK TIFF.
+    #[test]
+    fn a_linked_cmyk_image_has_a_preview_in_the_colors_of_its_inks() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+
+        let width = vectorcraft_doc::links::PROXY_SIZE + 1;
+        let magenta = [0, 200, 0, 0].repeat(width as usize * 8);
+        let img = Image::from_raw(width, 8, ChannelLayout::Cmyk, SampleType::U8, magenta).unwrap();
+        let file = |format| craft_image_codecs::encode(&img, format, &EncodeOptions { jpeg_quality: 100, ..Default::default() }).unwrap();
+        let want = vectorcraft_color::cms::active().cmyk_to_srgb([0.0, 200.0 / 255.0, 0.0, 0.0], false).map(|v| v * 255.0);
+        for (name, bytes) in [("a.jpg", file(Format::Jpeg)), ("a.tif", file(Format::Tiff))] {
+            let read = |path: &str| path.ends_with(name).then(|| (bytes.clone(), vectorcraft_doc::LinkInfo::new(path)));
+            let opts = crate::ImportOptions { folder: Some("/f"), file: None, read: Some(&read) };
+            let svg = svg_of(&format!(r#"<image href="{name}" width="100" height="10"/>"#));
+            let (doc, _) = crate::import::import(&svg, &opts, crate::MAX_NODES).unwrap();
+            let objects = image_objects(&doc);
+            assert_eq!(objects.len(), 1, "{name}");
+            let blob = &doc.images[&objects[0].key];
+            assert!(blob.is_cmyk(), "{name}: stored with its inks");
+            let preview = image::load_from_memory(blob.proxy.as_ref().expect("a preview")).unwrap().to_rgb8();
+            let got = preview.get_pixel(9, 4).0;
+            let near = got.iter().zip(want).all(|(got, want)| (f32::from(*got) - want).abs() <= 6.0);
+            assert!(near, "{name}: {got:?}, not {want:?}");
         }
     }
 

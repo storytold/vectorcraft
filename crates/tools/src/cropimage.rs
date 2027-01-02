@@ -39,22 +39,26 @@ pub const LINKED_MAX_PPI: f64 = 300.0;
 /// [`craft_geom::reference_point`], left to right and top to bottom).
 pub const CENTER: usize = 4;
 
-/// An image's own resolution in pixels per inch (along its denser side, measured on its pixel
-/// grid, so turning it changes nothing), and the highest resolution it can be cropped to: its own,
-/// or [`LINKED_MAX_PPI`] for a linked image.
+/// The pixels per inch, across and down, of an image whose pixels `xf` maps into the document,
+/// measured on its pixel grid, so turning it changes nothing.
+pub fn resolution(xf: craft_geom::Affine) -> (f64, f64) {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    (72.0 / a.hypot(b).max(1e-9), 72.0 / c.hypot(d).max(1e-9))
+}
+
+/// An image's own resolution in pixels per inch (along its denser side, as [`resolution`] measures
+/// it), and the highest resolution it can be cropped to: its own, or [`LINKED_MAX_PPI`] for a linked
+/// image.
 pub fn image_ppi(im: &ImageObject) -> (f64, f64) {
-    let [a, b, c, d, _, _] = im.xf.as_coeffs();
-    // The document lengths of one pixel's sides.
-    let (sx, sy) = (a.hypot(b), c.hypot(d));
-    let own = 72.0 / sx.min(sy).max(1e-9);
+    let (x, y) = resolution(im.xf);
+    let own = x.max(y);
     (own, if im.link.is_some() { LINKED_MAX_PPI } else { own })
 }
 
 /// Whether cropping `im` at `ppi` keeps its pixels as they are: its pixels are square (the same
 /// resolution across and down) and at that resolution, within `tolerance` ppi.
 pub fn keeps_resolution(im: &ImageObject, ppi: f64, tolerance: f64) -> bool {
-    let [a, b, c, d, _, _] = im.xf.as_coeffs();
-    let (x, y) = (72.0 / a.hypot(b).max(1e-9), 72.0 / c.hypot(d).max(1e-9));
+    let (x, y) = resolution(im.xf);
     (x - ppi).abs() <= tolerance && (y - ppi).abs() <= tolerance
 }
 
@@ -731,6 +735,7 @@ mod tests {
         assert!((image_ppi(&turned).0 - 36.0).abs() < 1e-9);
         // Stretched to 3 pt a pixel across, its denser side counts.
         let stretched = ImageObject { xf: Affine::scale_non_uniform(3.0, 2.0), ..(*im).clone() };
+        assert_eq!(resolution(stretched.xf), (24.0, 36.0));
         assert_eq!(image_ppi(&stretched).0, 36.0);
         // Its own resolution keeps its pixels; pixels that are not square are resampled at any resolution.
         assert!(keeps_resolution(&im, 36.0, 1e-6) && !keeps_resolution(&im, 18.0, 1e-6));

@@ -417,29 +417,140 @@ fn assumed_srgb_and_tagged_srgb_match_in_the_shadows_of_a_loaded_press_profile()
 }
 
 fn raised_black_rgb() -> IccProfile {
+    IccProfile::from_profile(None, raised_black_tables(3).with_encoded_bytes()).unwrap()
+}
+
+/// An RGB or gray profile with a table for each intent, which show its black as the sRGB grays 0.45
+/// (perceptual), 0.35 (colorimetric) and 0.55 (saturation), and with none from Lab.
+fn raised_black_tables(channels: usize) -> craft_cms::Profile {
     use craft_cms::pipeline::Stage;
     use craft_cms::profile::{Lut, LutKind};
 
     // Each intent has a different black point, so reusing another intent's measurement is visible.
     let table = |black| {
-        let clut = (0..8)
+        let clut = (0..(1 << channels))
             .flat_map(|i| {
-                let rgb = [2, 1, 0].map(|bit| if (i >> bit) & 1 == 0 { black } else { 1.0 });
+                let bits = if channels == 1 { [0; 3] } else { [2, 1, 0] };
+                let rgb = bits.map(|bit| if (i >> bit) & 1 == 0 { black } else { 1.0 });
                 let lab = lab::srgb_to_lab(rgb);
                 [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0]
             })
             .collect();
-        let clut = craft_cms::Clut::new(vec![2; 3], 3, clut).unwrap();
-        let identity = || Stage::Curves(vec![craft_cms::Curve::Identity; 3]);
-        Some(Lut { kind: LutKind::Ab, inputs: 3, outputs: 3, stages: vec![identity(), Stage::Clut(clut), identity()] })
+        let clut = craft_cms::Clut::new(vec![2; channels], 3, clut).unwrap();
+        let identity = |n| Stage::Curves(vec![craft_cms::Curve::Identity; n]);
+        Some(Lut { kind: LutKind::Ab, inputs: channels, outputs: 3, stages: vec![identity(channels), Stage::Clut(clut), identity(3)] })
     };
     let mut profile = craft_cms::builtin::srgb().clone();
     profile.class = craft_cms::ProfileClass::Input;
+    if channels == 1 {
+        profile.color_space = craft_cms::ColorSpace::Gray;
+    }
     profile.pcs = craft_cms::Pcs::Lab;
     (profile.matrix, profile.trc) = (None, None);
     profile.a2b = [table(0.45), table(0.35), table(0.55)];
-    let profile = profile.with_encoded_bytes();
-    IccProfile::from_profile(None, profile).unwrap()
+    profile
+}
+
+/// Images and tagged colors in a profile without a table for the intent asked for convert with its
+/// perceptual table, and not at all with a saturation table alone.
+#[test]
+fn a_profile_without_a_table_for_the_intent_converts_with_its_perceptual_one() {
+    // With every table, or with one alone.
+    let with = |channels: usize, kept: Option<usize>| {
+        let mut profile = raised_black_tables(channels);
+        for (_, table) in profile.a2b.iter_mut().enumerate().filter(|(i, _)| kept.is_some_and(|kept| kept != *i)) {
+            *table = None;
+        }
+        IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap()
+    };
+    let asked = [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation];
+    for channels in [1, 3] {
+        let sample = &[0.0; 3][..channels];
+        let shown = |profile: IccProfile| asked.map(|intent| profile.to_srgb(sample, intent).map(|[red, ..]| (red * 100.0).round() as u8));
+        assert_eq!(shown(with(channels, None)), [Some(45), Some(35), Some(55)]);
+        assert_eq!(shown(with(channels, Some(0))), [Some(45); 3]);
+        assert_eq!(shown(with(channels, Some(2))), [None, None, Some(55)]);
+    }
+    let [red, green, blue] = with(1, Some(0)).to_srgb(&[0.5], Intent::RelativeColorimetric).unwrap();
+    assert!(red.min(green).min(blue) > 0.6, "the gray table lightens the midtone: {red}, {green}, {blue}");
+
+    let (every, perceptual, saturation) = (raised_black_rgb(), with(3, Some(0)), with(3, Some(2)));
+    // The red, in hundredths, that black shows as in an image, and in a tagged color and a tagged
+    // pixel with the intent of the settings.
+    let black = |profile: &IccProfile, intent| {
+        let cms = Cms::new(&ColorSettings { intent, bpc: false, ..ColorSettings::default() }).unwrap();
+        let (mut image, mut pixel) = ([0.0; 3], [0.0; 3]);
+        cms.rgb_pixels_to_rgb(Some(profile), &[0.0; 3], &mut image)?;
+        cms.tagged_to_rgb_pixels(profile, &[0.0; 3], &mut pixel)?;
+        Some([image, cms.tagged_to_rgb(profile, &[0.0; 3])?, pixel].map(|[red, ..]| (red * 100.0).round() as u8))
+    };
+    assert_eq!(black(&every, Intent::Saturation), Some([35, 55, 55]));
+    assert_eq!(black(&perceptual, Intent::Saturation), Some([45; 3]));
+    assert_eq!(black(&saturation, Intent::RelativeColorimetric), None);
+
+    // A color space converts out of its profile with a colorimetric table, where the profile has tables.
+    let mut space = raised_black_tables(3);
+    space.b2a = space.a2b.clone();
+    let usable = |space: &craft_cms::Profile| IccProfile::from_profile(None, space.clone().with_encoded_bytes()).unwrap().usable();
+    assert!(usable(&space));
+    space.a2b[1] = None;
+    assert!(!usable(&space));
+}
+
+/// Colors of a profile with a perceptual table alone enter another RGB profile and a press with the
+/// intent asked for, so they convert as those of a profile with that same table for every intent.
+#[test]
+fn a_perceptual_table_alone_leaves_the_destination_the_intent_asked_for() {
+    let source = |every: bool| {
+        let mut profile = raised_black_tables(3);
+        profile.white_point = [0.8, 0.85, 0.6];
+        let perceptual = profile.a2b[0].clone();
+        let other = perceptual.clone().filter(|_| every);
+        profile.a2b = [perceptual, other.clone(), other];
+        IccProfile::from_profile(None, profile.with_encoded_bytes()).unwrap()
+    };
+    let (alone, every) = (source(false), source(true));
+    // An RGB space whose tables differ by intent, read as Lab to RGB.
+    let mut tables = parse(&raised_black_rgb().bytes().unwrap());
+    tables.class = craft_cms::ProfileClass::Display;
+    tables.b2a = tables.a2b.clone();
+    let tables = Arc::new(IccProfile::from_profile(None, tables.with_encoded_bytes()).unwrap());
+    // A press whose saturation table takes half the ink of its perceptual one.
+    let mut press = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    press.description = "Some Press".into();
+    let half = craft_cms::Curve::Table(vec![0.0, 0.5]);
+    press.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![half; 4]));
+    let press = Arc::new(IccProfile::from_profile(None, press).unwrap());
+    let color = [0.24, 0.71, 0.43];
+    // The color in that RGB space, alone and in a run of pixels, and in the inks of a built-in press, of
+    // a loaded one and of a device.
+    let converted = |source: &IccProfile, intent: Intent| -> [Vec<f32>; 5] {
+        let with = |cmyk: &str| Cms::new(&ColorSettings { cmyk: cmyk.into(), intent, ..ColorSettings::default() }).unwrap();
+        let (builtin, device) = (with(GENERIC_CMYK), with(DEVICE_CMYK));
+        let loaded = builtin.with_cmyk_profile(Arc::clone(&press)).unwrap();
+        let rgb = Cms { rgb: RgbSpace::Icc(Arc::clone(&tables)), ..builtin.clone() };
+        let mut pixel = vec![0.0; 3];
+        rgb.tagged_to_rgb_pixels(source, &color, &mut pixel).unwrap();
+        let [builtin, loaded, device] = [builtin, loaded, device].map(|cms| cms.profile_to_cmyk(source, &color, intent).unwrap().to_vec());
+        [rgb.tagged_to_rgb(source, &color).unwrap().to_vec(), pixel, builtin, loaded, device]
+    };
+    let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    for intent in [Intent::RelativeColorimetric, Intent::Saturation, Intent::AbsoluteColorimetric] {
+        for (i, (got, want)) in converted(&alone, intent).iter().zip(&converted(&every, intent)).enumerate() {
+            assert_eq!([got.len(), want.len()], [if i < 2 { 3 } else { 4 }; 2], "destination {i}: RGB, then inks");
+            assert!(apart(got, want) < 0.005, "{intent:?}, destination {i}: {got:?}, not {want:?}");
+        }
+    }
+    let [perceptual, saturation] = [Intent::Perceptual, Intent::Saturation].map(|intent| converted(&alone, intent));
+    for (i, (a, b)) in perceptual.iter().zip(&saturation).enumerate().take(4) {
+        assert!(apart(a, b) > 0.005, "destination {i} shows the intents differently");
+    }
+    let matrix = icc::builtin_rgb(SRGB).unwrap();
+    for dest in [&matrix, tables.as_ref()] {
+        let [relative, absolute] =
+            [Intent::RelativeColorimetric, Intent::AbsoluteColorimetric].map(|intent| alone.to_rgb_of(dest, &color, intent, false).unwrap());
+        assert!(apart(&relative, &absolute) > 0.005, "the source media white changes {relative:?} to {absolute:?}");
+    }
 }
 
 #[test]
