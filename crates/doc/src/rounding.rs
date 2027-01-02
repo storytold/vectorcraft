@@ -3,7 +3,7 @@
 //! A command that computes a value the art already has gets it back with a rounding error. It compares both with these
 //! functions and leaves the art as it is when they are the same.
 
-use craft_geom::{Anchor, Point};
+use craft_geom::{Anchor, Point, Rect};
 
 /// The largest difference that arithmetic leaves between two results for one coordinate, length or angle near `at`.
 pub fn rounding(at: f64) -> f64 {
@@ -18,6 +18,11 @@ pub fn same(a: f64, b: f64) -> bool {
 /// Whether `a` and `b` are the same point but for [`rounding`].
 pub fn same_point(a: Point, b: Point) -> bool {
     same(a.x, b.x) && same(a.y, b.y)
+}
+
+/// Whether each edge of `a` is the same as that of `b` but for [`rounding`].
+pub fn same_rect(a: Rect, b: Rect) -> bool {
+    same(a.x0, b.x0) && same(a.y0, b.y0) && same(a.x1, b.x1) && same(a.y1, b.y1)
 }
 
 /// Whether `a` and `b` are anchors of one kind whose points and handles are the same but for [`rounding`].
@@ -50,6 +55,21 @@ mod tests {
         }
         let at = Point::new(1.0, 2.0);
         assert_eq!([Point::new(1.0, 2.0 + 1e-12), Point::new(1.0, 2.1), Point::new(1.1, 2.0)].map(|q| same_point(at, q)), [true, false, false]);
+    }
+
+    #[test]
+    fn rectangles_are_the_same_when_each_of_their_edges_is() {
+        let r = Rect::new(1.0, 2.0, 30.0, 40.0);
+        let others = [
+            (Rect::new(1.0 + 1e-12, 2.0 - 1e-12, 30.0 + 1e-12, 40.0 - 1e-12), true),
+            (Rect { x0: 1.1, ..r }, false),
+            (Rect { y0: 2.1, ..r }, false),
+            (Rect { x1: 30.1, ..r }, false),
+            (Rect { y1: 40.1, ..r }, false),
+        ];
+        for (other, want) in others {
+            assert_eq!(same_rect(r, other), want, "{other:?}");
+        }
     }
 
     #[test]

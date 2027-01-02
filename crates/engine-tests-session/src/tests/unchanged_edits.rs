@@ -417,6 +417,49 @@ fn a_whole_turn_records_nothing_without_a_copy() {
     assert_eq!(steps(&s), (count.0 + 1, 0), "Random turns the rectangle by a share of a whole turn");
 }
 
+/// An artboard that is given the position or the size that it has keeps its exact rectangle, the undo steps and the step
+/// that Redo brings back. Another value given with them changes that value alone.
+#[test]
+fn an_artboard_given_its_own_rectangle_keeps_it_and_records_nothing() {
+    let mut s = session();
+    let square = rect(&mut s, 10.0);
+    run(&mut s, "artboard.setProps", json!({"index": 0, "x": 0, "y": 0, "width": 612, "height": 792}));
+    // Three moves by 0.1 leave the edges a rounding error away from 0.3, 612.3 and 792.3.
+    for _ in 0..3 {
+        run(&mut s, "artboard.move", json!({"index": 0, "dx": 0.1, "dy": 0.1}));
+    }
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    assert!(board.x0 != 0.3 && board.width() != 612.0 && board.height() != 792.0, "{board:?}");
+    select(&mut s, &[square]);
+    run(&mut s, "object.nudge", json!({"dx": 3, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+    assert_eq!(count.1, 1, "the nudge can be redone");
+    for (params, value) in [
+        (json!({"index": 0, "x": 0.3}), "x"),
+        (json!({"index": 0, "y": 0.3, "moveArt": true}), "y"),
+        (json!({"index": 0, "width": 612, "height": 792}), "height"),
+        (json!({"index": 0, "x": 0.3, "y": 0.3, "width": 612, "height": 792, "scaleArt": true}), "width"),
+    ] {
+        run(&mut s, "artboard.setProps", params.clone());
+        assert!(s.doc().unwrap().same_content(&before), "{params}");
+        assert_eq!(steps(&s), count, "{params}");
+        let mut other = Session::new();
+        other.add_document((*before).clone(), None);
+        let start = steps(&other).0;
+        let mut named = params.clone();
+        named["name"] = json!("Cover");
+        run(&mut other, "artboard.setProps", named);
+        let artboard = &other.doc().unwrap().doc.artboards[0];
+        assert_eq!((artboard.name.as_str(), artboard.rect), ("Cover", board), "{params} with a name");
+        let mut changed = params;
+        changed[value] = json!(changed[value].as_f64().unwrap() + 1e-5);
+        run(&mut other, "artboard.setProps", changed);
+        assert_ne!(other.doc().unwrap().doc.artboards[0].rect, board, "another {value}");
+        assert_eq!(steps(&other), (start + 2, 0), "another {value}");
+    }
+}
+
 /// OK in a dialog, or the end of a panel's edit, whose preview left the document as it was records no undo
 /// step, and one whose preview changed it does.
 #[test]

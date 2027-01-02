@@ -23684,7 +23684,8 @@ Anything else (a preset's index, another letter case, `#rrggbbaa`) is refused wi
 color's name or #rrggbb", and a list with a bad value anywhere changes nothing. Duplicates and copies keep it, the
 native format writes it only when set (a preset index past the layer colors opens as none), and `inspect_document` adds
 `guideLabel` (the name or `#rrggbb`) to an artboard that has one. `artboard.setProps` adds no undo step when nothing it
-is given differs from the artboard.
+is given differs from the artboard. A position and a size that differ from the artboard's by a rounding error only leave
+its rectangle as it is.
 
 Artboard Options' Global checkboxes are application preferences, not artboard properties: `fadeRegionOutsideArtboard`
 (Fade Region Outside Artboard) and `artboardUpdateWhileDragging` (Update While Dragging), both on by default

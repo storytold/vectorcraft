@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
 use serde_json::{Value, json};
+use vectorcraft_doc::rounding::same_rect;
 use vectorcraft_doc::{Appearance, Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
 use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
@@ -1793,9 +1794,9 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
             super::panelcmds::refuse_locked(d, &[index])?;
         }
         // Values within 1e-6 pt of a locked artboard's (as Artboard Options passes them) leave its
-        // rectangle exactly as it is.
+        // rectangle exactly as it is. So do values that any artboard has already but for rounding.
         let held = lock != Some(false) && d.artboards.get(index).is_some_and(|a| a.locked);
-        let now = if held { was } else { now };
+        let now = if held || same_rect(now, was) { was } else { now };
         let resized = (now.width() - was.width()).abs() > 1e-6 || (now.height() - was.height()).abs() > 1e-6;
         let fit = if scale_art && resized { rect_map(was, now) } else { None };
         // Position fields honor Move Artwork independently of Scale Artwork. A resize still
