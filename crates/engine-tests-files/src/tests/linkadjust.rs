@@ -758,19 +758,23 @@ fn the_fill_of_a_group_expands_beside_an_instance_that_stays() {
 
 /// Expand Appearance leaves type as it is while an inline graphic of it shows an adjusted linked image that isn't
 /// loaded, whether the type, its group or the graphic's symbol has the adjustment, and names the file. Type expands when
-/// the image is loaded, and when it has no graphic.
+/// the image is loaded, when its frame has no room for the graphic, and when it has no graphic.
 #[test]
 fn expand_leaves_type_whose_inline_graphic_waits_for_its_file() {
     let hue = json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}});
     let shadow = json!({"effect": "stylize.dropShadow", "params": {}});
-    // The file's name, whether it is loaded, whether the type has the graphic, where the adjustment is, and whether the
-    // type expands.
-    for (name, loaded, graphic, adjusted, expands) in [
-        ("adjust-inline-type", false, true, "type", false),
-        ("adjust-inline-group", false, true, "group", false),
-        ("adjust-inline-symbol", false, true, "symbol", false),
-        ("adjust-inline-loaded", true, true, "type", true),
-        ("adjust-inline-none", false, false, "type", true),
+    let point = json!({"x": 20, "y": 40, "text": "Hi", "size": 24});
+    let words = "More words than the frame has room for";
+    let area = json!({"x": 20, "y": 40, "text": words, "size": 12, "area": {"width": 60, "height": 20}});
+    // The file's name, whether it is loaded, the type, the place of the graphic in it, where the adjustment is, and
+    // whether the type expands.
+    for (name, loaded, made, graphic, adjusted, expands) in [
+        ("adjust-inline-type", false, &point, Some(1), "type", false),
+        ("adjust-inline-group", false, &point, Some(1), "group", false),
+        ("adjust-inline-symbol", false, &point, Some(1), "symbol", false),
+        ("adjust-inline-loaded", true, &point, Some(1), "type", true),
+        ("adjust-inline-overset", false, &area, Some(words.len()), "type", true),
+        ("adjust-inline-none", false, &point, None, "type", true),
     ] {
         let dir = Folder::new(name);
         let pic = dir.file(&format!("{name}.png"));
@@ -785,9 +789,9 @@ fn expand_leaves_type_whose_inline_graphic_waits_for_its_file() {
             s.execute("effect.apply", &hue).unwrap();
         }
         s.execute("symbol.new", &json!({"ids": [id.0], "name": "Photo"})).unwrap();
-        let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Hi", "size": 24})).unwrap()["id"].as_u64().unwrap();
-        if graphic {
-            s.execute("text.insertInline", &json!({"id": text, "at": 1, "symbol": "Photo"})).unwrap();
+        let text = s.execute("text.create", made).unwrap()["id"].as_u64().unwrap();
+        if let Some(at) = graphic {
+            s.execute("text.insertInline", &json!({"id": text, "at": at, "symbol": "Photo"})).unwrap();
         }
         s.execute("select.set", &json!({"ids": [text]})).unwrap();
         if adjusted == "group" {

@@ -1066,9 +1066,10 @@ pub(crate) fn edit_keys_outside_actions(plays: &[(String, craft::keymap::Chord)]
 /// The bindings that the framework's copies of Select All and Clear win among the application commands of the linked
 /// framework sets, in the order in which the window's keymap has those commands. `copy_keys` holds the keys of the copies
 /// ([`crate::type_editing::app_keys`]), of which those that `keep` takes count. The other commands have the keys that
-/// `overrides` gives them. Without any, Undo, Redo, Cut, Copy and Paste have their defaults, those in `defs` included, and
-/// the others have none, as the framework's window commands give up a default that another command has. Each binding is
-/// matched with its own scope active.
+/// `overrides` gives them, or else their defaults, those in `defs` included. A command other than an edit command has its
+/// defaults only when it has an entry in `overrides` of which the keymap can use nothing: without an entry, the
+/// framework's window commands give up a default that another command has. Each binding is matched with its own scope
+/// active.
 pub(crate) fn shown_framework_edits(
     (defs, overrides): (&[CommandDef], &Overrides),
     copy_keys: &[(&'static str, Vec<Binding>)],
@@ -1080,7 +1081,7 @@ pub(crate) fn shown_framework_edits(
             def.defaults = keys.iter().filter(|b| keep(b)).cloned().collect();
         } else if let Some(keys) = crate::type_editing::given_keys(overrides, &def.command.key_text()) {
             def.defaults = keys;
-        } else if EditCommands::from_ref(&def.command).is_some() {
+        } else if EditCommands::from_ref(&def.command).is_some() || overrides.get(&def.command.id).is_some() {
             for key in defs.iter().filter(|own| own.command == def.command).flat_map(|own| &own.defaults) {
                 if !def.defaults.contains(key) {
                     def.defaults.push(key.clone());

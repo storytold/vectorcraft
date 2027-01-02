@@ -2748,6 +2748,9 @@ mod tests {
         shows_only_where_it_runs("Cmd+Z", &[("edit.clear", "Cmd+Z"), ("edit.undo", other)], "edit.delete");
         shows_only_where_it_runs(free, &[("edit.clear", free), ("edit.undo", free)], "edit.undo");
         shows_only_where_it_runs(free, &[("select.all", free), (panels.as_str(), free)], &panels);
+        // Show or Hide Panels gives up Tab, its default, unless the set has an entry for it.
+        shows_only_where_it_runs("Tab", &[("select.all", "Tab")], "edit.select_all");
+        shows_only_where_it_runs("Tab", &[("select.all", "Tab"), (panels.as_str(), "no shortcut")], &panels);
     }
 
     /// With the shortcuts `given`, `shortcut` runs the framework's command `runs`. Each of Select All and Clear that

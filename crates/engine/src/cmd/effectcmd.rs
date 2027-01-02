@@ -4909,11 +4909,15 @@ fn written_out(n: &Node, keep: &HashSet<NodeId>) -> bool {
     }
 }
 
-/// The names of the symbols that `n` itself shows: that of an instance, or those of the inline graphics of type.
-fn symbols_shown(n: &Node) -> Vec<&str> {
+/// The names of the symbols that object `n` of `d` itself shows: that of an instance, or those of the inline graphics
+/// of type that its layout places. A graphic in overset type is not placed.
+fn symbols_shown<'a>(d: &Document, n: &'a Node) -> Vec<&'a str> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => vec![symbol.as_str()],
-        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str()).collect(),
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => {
+            let layout = vectorcraft_text::laid_out(&d.inline_resolved(t));
+            layout.inlines.iter().filter_map(|graphic| Some(t.runs.get(graphic.run)?.inline.as_ref()?.symbol.as_str())).collect()
+        }
         _ => vec![],
     }
 }
@@ -4947,7 +4951,7 @@ fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, keep: &HashSet<NodeI
                 }
             }
             NodeKind::SymbolInstance { .. } | NodeKind::Text(_) if inside || written_out(n, keep) => {
-                let new = symbols_shown(n).into_iter().rev().filter(|name| {
+                let new = symbols_shown(d, n).into_iter().rev().filter(|name| {
                     let shown = (*name, adjusted, drawn);
                     !clean.contains(&shown) && seen.insert(shown)
                 });
