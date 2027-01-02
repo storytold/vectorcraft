@@ -1897,7 +1897,7 @@ the active document that the edits would join, such as a number being dragged in
 to that group or step, and `joined` is its number. The number stays the same until the group or step ends.
 `edit.undoGroup.begin {joined: n}`, with that number and without `label` and `owner`, begins nothing and returns
 `{began: false, open}`: `open` says whether that group or step is still open, whichever document is active by then.
-Typing, a drag with a tool, the preview of a dialog and a field of the Character panel are no
+Typing, a drag with a tool other than the Quick Pen, the preview of a dialog and a field of the Character panel are no
 such steps: the edits do not join them, and the begin opens a group. An end with an owner leaves the open group open when
 that group has another owner or none, and it leaves a step that the person is making open. A second
 begin with the owner of the open group returns `{began: false, joined}` too, and the next end with that owner closes the group.
