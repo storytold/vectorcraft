@@ -29110,7 +29110,8 @@ leftover distance in it is smaller by more than 7.5% of the tolerance.
 
 Bars and dots one below the other can fit a line that runs downward, as two bars fit two turned hyphens. When the first
 of them started the line as an upright glyph, such a line stays only if a letter continues it. Otherwise, and when the
-line holds more than 16 shapes, each shape continues the upright line before it or starts a line of its own. An I in the
+line holds more than 16 shapes, each shape continues the upright line before it or starts a line of its own. The first
+of them can then become type next to the line before it, as the letter of one contour above does. An I in the
 row above the word IVORY is therefore a separate line, and two I's that are turned by a quarter and have no other letter
 beside them become two dashes. When shapes are read again, the center of a bar or a dot has to lie more than 5% of the
 type size farther along the line than that of a bar or a dot before it, so two dots one above the other do not start one
