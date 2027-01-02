@@ -168,6 +168,43 @@ fn top_level_text_joins_the_layer_below_it() {
     assert!(matches!(only[0].kind, NodeKind::Text(_)) && matches!(only[1].kind, NodeKind::Path { .. }));
 }
 
+/// A `<use>` that shows a text is an object as the text is, with an id or without one, whatever it
+/// passes on and through however many `<use>`s: it joins the layer below it.
+#[test]
+fn a_top_level_use_of_a_text_joins_the_layer_below_it() {
+    let layer = |id: &str| format!(r#"<g id="{id}"><rect width="5" height="5"/></g>"#);
+    let layer_names = |d: &Document| d.layers.iter().filter_map(|l| l.name.clone()).collect::<Vec<_>>();
+    let defs = r##"<defs><text id="t" y="20">Note</text><use id="u" href="#t"/></defs>"##;
+    for shown in [
+        r##"<use id="Shown" href="#t"/>"##,
+        r##"<use href="#t"/>"##,
+        r##"<use id="Shown" href="#t" font-size="30"/>"##,
+        r##"<use href="#t" font-size="30"/>"##,
+        r##"<use id="Shown" href="#u"/>"##,
+        r##"<use href="#u"/>"##,
+    ] {
+        for (open_art, close_art) in [("", ""), (r#"<g transform="translate(5 5)">"#, "</g>")] {
+            let d = open(&format!("{defs}{open_art}{}{shown}{}{close_art}", layer("Back"), layer("Front")));
+            assert_eq!(layer_names(&d), ["Back", "Front"], "{shown}");
+            let back = d.layers[0].children().unwrap();
+            assert_eq!(back.len(), 2, "{shown}");
+            let mut texts = vec![];
+            back[1].walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    texts.push(t.plain_text());
+                }
+            });
+            assert_eq!(texts, ["Note"], "{shown}");
+            let name = shown.contains("Shown").then_some("Shown");
+            assert!(name.is_none() || back[1].name.as_deref() == name, "{shown}: {:?}", back[1].name);
+        }
+    }
+    // With nothing else beside them there are no layers in the file.
+    let d = open(&format!(r##"{defs}<use id="A" href="#t"/><use id="B" href="#t" y="40"/>"##));
+    assert_eq!(layer_names(&d), ["Layer 1"]);
+    assert_eq!(d.layers[0].children().unwrap().len(), 2);
+}
+
 #[test]
 fn hidden_text_is_skipped_and_use_instances_are_kept() {
     let d = open(
@@ -377,6 +414,215 @@ fn a_use_passes_its_white_space_on_to_the_text() {
     );
     let t: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
     assert_eq!(t, ["a b", "a  b", "a  b"]);
+}
+
+/// Where each text of `d` starts and the top left corner of each path, in paint order, in what symbol instances
+/// show too.
+fn starts(d: &Document) -> (Vec<Point>, Vec<Point>) {
+    fn visit(d: &Document, n: &Node, xf: Affine, texts: &mut Vec<Point>, corners: &mut Vec<Point>) {
+        match &n.kind {
+            NodeKind::Text(t) => texts.push((xf * t.xf).translation().to_point()),
+            NodeKind::Path { .. } => corners.push(xf * n.geometric_bounds().unwrap().origin()),
+            NodeKind::SymbolInstance { symbol, xf: placed } => {
+                let shown = d.symbols.iter().find(|s| s.name == *symbol).unwrap();
+                visit(d, &shown.art, xf * *placed, texts, corners);
+            }
+            _ => n.children().into_iter().flatten().for_each(|c| visit(d, c, xf, texts, corners)),
+        }
+    }
+    let (mut texts, mut corners) = (vec![], vec![]);
+    d.layers.iter().for_each(|l| visit(d, l, Affine::IDENTITY, &mut texts, &mut corners));
+    (texts, corners)
+}
+
+/// Style sheets match a text in a symbol by the attributes that the file has: an `<svg>` around it that takes
+/// its size from the symbol's `viewBox` has no `width` attribute.
+#[test]
+fn symbol_viewport_lengths_leave_text_selectors_unchanged() {
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255));
+    for (rule, fill) in [("svg[width] > text", blue), (r#"text[x="50%"]"#, red())] {
+        let d = open(&format!(
+            r##"<style>{rule} {{ fill: #f00 }}</style>
+            <symbol id="s" viewBox="0 0 100 80"><svg><text x="50%" y="25%" fill="#00f">HI</text></svg></symbol>
+            <use href="#s" width="200" height="160"/>"##
+        ));
+        let mut fills: Vec<_> = texts(&d).into_iter().map(|t| t.first_style().fill.clone()).collect();
+        for symbol in &d.symbols {
+            symbol.art.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    fills.push(t.first_style().fill.clone());
+                }
+            });
+        }
+        assert!(!fills.is_empty(), "{rule}");
+        assert!(fills.iter().all(|f| *f == fill), "{rule}: {fills:?}");
+        let (positions, _) = starts(&d);
+        assert_eq!(positions.len(), 1, "{rule}");
+        assert!(positions[0].distance(Point::new(100.0, 40.0)) < 1e-3, "{rule}: {positions:?}");
+    }
+}
+
+/// The lengths that place a text in percent are of the viewport around it where it shows (SVG 2 §8.9,
+/// https://www.w3.org/TR/SVG2/coords.html#Units): that of a nested `<svg>`, or of a `<symbol>` as its `<use>`
+/// sizes it. The text stands where a shape with the same lengths does.
+#[test]
+fn percentages_place_a_text_in_the_viewport_around_it() {
+    for (open_art, close_art, at) in [
+        ("", "", (200.0, 150.0)),
+        (r#"<svg x="10" y="20" width="100" height="80" overflow="visible">"#, "</svg>", (60.0, 60.0)),
+        (r#"<svg width="100" height="80" viewBox="0 0 50 20" overflow="visible">"#, "</svg>", (50.0, 40.0)),
+        (r#"<svg width="100" overflow="visible">"#, "</svg>", (50.0, 150.0)),
+        (r#"<svg width="5em" height="4em" font-size="20" overflow="visible">"#, "</svg>", (50.0, 40.0)),
+        (r#"<svg width="50%" height="50%" overflow="visible"><svg width="50%" height="50%" overflow="visible">"#, "</svg></svg>", (50.0, 37.5)),
+        // What a `<use>` shows is in the viewport around the `<use>`.
+        (r#"<defs><g id="g">"#, r##"</g></defs><svg width="100" height="80" overflow="visible"><use href="#g"/></svg>"##, (50.0, 40.0)),
+        (
+            r##"<defs><use id="u" href="#g"/><g id="g">"##,
+            r##"</g></defs><svg width="100" height="80" overflow="visible"><use href="#u"/></svg>"##,
+            (50.0, 40.0),
+        ),
+        // A `<use>` sizes a `<symbol>`, and each side it has of an `<svg>`.
+        (r#"<symbol id="s" overflow="visible">"#, r##"</symbol><use href="#s" x="10"/>"##, (210.0, 150.0)),
+        (r#"<symbol id="s" overflow="visible">"#, r##"</symbol><use href="#s" x="10" width="100" height="80"/>"##, (60.0, 40.0)),
+        (r#"<symbol id="s" viewBox="0 0 50 20" overflow="visible">"#, r##"</symbol><use href="#s" width="100" height="80"/>"##, (50.0, 40.0)),
+        // Its `viewBox` sizes the `<svg>`s and the other symbols in it, also those without a size.
+        (
+            r#"<symbol id="s" viewBox="0 0 100 80" overflow="visible"><svg x="10%" width="50%" height="50%" overflow="visible">"#,
+            r##"</svg></symbol><use href="#s" width="200" height="160"/>"##,
+            (70.0, 40.0),
+        ),
+        (
+            r#"<symbol id="s" viewBox="0 0 100 80" overflow="visible"><svg viewBox="0 0 50 40">"#,
+            r##"</svg></symbol><use href="#s" width="200" height="160"/>"##,
+            (100.0, 80.0),
+        ),
+        (
+            r#"<symbol id="s" viewBox="0 0 100 80" overflow="visible"><svg width="bad" height="80" overflow="visible">"#,
+            r##"</svg></symbol><use href="#s" width="200" height="160"/>"##,
+            (100.0, 80.0),
+        ),
+        (
+            r#"<symbol id="s" viewBox="0 0 100 80" overflow="visible"><svg width="50 %" height="80" overflow="visible">"#,
+            r##"</svg></symbol><use href="#s" width="200" height="160"/>"##,
+            (100.0, 80.0),
+        ),
+        (
+            r##"<symbol id="s" viewBox="0 0 100 80" overflow="visible"><use href="#i"/></symbol><symbol id="i" overflow="visible">"##,
+            r##"</symbol><use href="#s" width="200" height="160"/>"##,
+            (100.0, 80.0),
+        ),
+        (r#"<defs><svg id="s" width="50" height="50" overflow="visible">"#, r##"</svg></defs><use href="#s" width="100"/>"##, (50.0, 25.0)),
+        (r#"<defs><svg id="s" width="50" height="50" overflow="visible">"#, r##"</svg></defs><use href="#s" width="bad"/>"##, (200.0, 25.0)),
+        (
+            r#"<defs><svg id="s" width="60" height="60" overflow="visible">"#,
+            r##"</svg></defs><svg width="200" height="100" overflow="visible"><use href="#s" width="50%" height="50%"/></svg>"##,
+            (50.0, 25.0),
+        ),
+    ] {
+        for text in [
+            r#"<text x="50%" y="50%">HI</text>"#,
+            r#"<text><tspan x="50%" y="50%">HI</tspan></text>"#,
+            r#"<text dx="50%" dy="50%">HI</text>"#,
+            r##"<use href="#t" x="50%" y="50%"/>"##,
+            r##"<use href="#t" x="50%" y="50%" font-size="30"/>"##,
+        ] {
+            let d = open(&format!(r#"<defs><text id="t">HI</text></defs>{open_art}{text}<rect x="50%" y="50%" width="9" height="9"/>{close_art}"#));
+            let (texts, corners) = starts(&d);
+            assert_eq!((texts.len(), corners.len()), (1, 1), "{text} in {open_art}");
+            assert!(corners[0].distance(Point::from(at)) < 1e-3, "the shape beside {text} in {open_art}: {corners:?}, not {at:?}");
+            assert!(texts[0].distance(Point::from(at)) < 1e-3, "{text} in {open_art}: {texts:?}, not {at:?}");
+        }
+    }
+}
+
+/// Each `<use>` of a container, or of a `<symbol>` at a size of its own, places the texts in it by its viewport.
+#[test]
+fn percentages_place_a_text_in_each_viewport_that_shows_it() {
+    for (open_art, close_art, at) in [
+        (
+            r#"<defs><g id="g">"#,
+            r##"</g></defs><svg width="100" height="80" overflow="visible"><use href="#g"/></svg><use href="#g"/>"##,
+            [(50.0, 40.0), (200.0, 150.0)],
+        ),
+        (r#"<svg width="100" height="80" overflow="visible"><g id="g">"#, r##"</g></svg><use href="#g"/>"##, [(50.0, 40.0), (200.0, 150.0)]),
+        (
+            r#"<symbol id="g" overflow="visible">"#,
+            r##"</symbol><use href="#g" width="100" height="80"/><use href="#g" width="200" height="160"/>"##,
+            [(50.0, 40.0), (100.0, 80.0)],
+        ),
+    ] {
+        for text in [r#"<text x="50%" y="50%">HI</text>"#, r##"<use href="#t" x="50%" y="50%" font-size="30"/>"##] {
+            let d = open(&format!(r#"<defs><text id="t">HI</text></defs>{open_art}{text}<rect x="50%" y="50%" width="9" height="9"/>{close_art}"#));
+            let (texts, corners) = starts(&d);
+            assert_eq!((texts.len(), corners.len()), (2, 2), "{text} in {open_art}");
+            for (i, at) in at.into_iter().map(Point::from).enumerate() {
+                assert!(corners[i].distance(at) < 1e-3, "the shape beside {text} in {open_art}: {corners:?}, not {at:?}");
+                assert!(texts[i].distance(at) < 1e-3, "{text} in {open_art}: {texts:?}, not {at:?}");
+            }
+        }
+    }
+}
+
+/// A text in a `<symbol>` with a `viewBox` has the places it gives in percent in that `viewBox` where the symbol
+/// shows, and in the viewport around the `<use>` where one shows the text by itself.
+#[test]
+fn percentages_place_a_text_shown_by_itself_outside_its_symbol() {
+    let (symbol, text) = (r##"<use href="#s" width="100" height="80"/>"##, r##"<use href="#t"/>"##);
+    for (shown, at) in [
+        (symbol.to_string(), &[(50.0, 40.0)][..]),
+        (text.to_string(), &[(200.0, 150.0)]),
+        (format!("{symbol}{text}"), &[(50.0, 40.0), (200.0, 150.0)]),
+    ] {
+        let d = open(&format!(r#"<symbol id="s" viewBox="0 0 100 100" overflow="visible"><text id="t" x="50%" y="50%">HI</text></symbol>{shown}"#));
+        let texts = starts(&d).0;
+        assert_eq!(texts.len(), at.len(), "{shown}");
+        for (start, at) in texts.iter().zip(at.iter().copied().map(Point::from)) {
+            assert!(start.distance(at) < 1e-3, "{shown}: {texts:?}, not {at:?}");
+        }
+    }
+}
+
+/// The lengths of a text's stroke in percent are of the diagonal of the viewport divided by the square root of two
+/// (SVG 2 §13.5.2, https://www.w3.org/TR/SVG2/painting.html#StrokeWidth), as those of a shape's stroke are.
+#[test]
+fn percentages_stroke_a_text_by_the_viewport_around_it() {
+    for (sheet, look) in [
+        ("", r##"stroke="#f00" stroke-width="1%" stroke-dasharray="4% 2%" stroke-dashoffset="3%""##),
+        ("", r##"style="stroke:#f00;stroke-width:1%;stroke-dasharray:4% 2%;stroke-dashoffset:3%""##),
+        ("<style>.s{stroke:#f00;stroke-width:1%;stroke-dasharray:4% 2%;stroke-dashoffset:3%}</style>", r#"class="s""#),
+    ] {
+        let d = open(&format!(
+            r##"{sheet}<defs><g id="g" {look}><text y="50">HI</text><rect width="9" height="9"/></g></defs><use href="#g"/>
+            <svg width="100" height="100" overflow="visible"><use href="#g"/></svg>"##
+        ));
+        let strokes: Vec<_> = art(&d)
+            .into_iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Text(t) => Some((t.first_style().stroke_width, t.first_style().stroke_dash)),
+                NodeKind::Path { .. } => n.appearance.stroke().map(|s| (s.width, s.dash.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 4, "{look}: {strokes:?}");
+        // The text and the rectangle in the 400 × 300 of the root, then in the 100 × 100 of the nested `<svg>`.
+        for ((width, dash), across) in strokes.into_iter().zip([125_000.0_f64.sqrt(), 125_000.0_f64.sqrt(), 100.0, 100.0]) {
+            let dash = dash.unwrap();
+            assert_eq!(dash.pattern.len(), 2, "{look}: {dash:?}");
+            for (length, part) in [(width, 0.01), (dash.pattern[0], 0.04), (dash.pattern[1], 0.02), (dash.offset, 0.03)] {
+                assert!(close(length, part * across, 1e-3), "{look}: {width} and {dash:?} across {across}");
+            }
+        }
+    }
+    // A style can write the name of a property in capitals.
+    for (sheet, look) in [("", r#"style="STROKE-WIDTH:1%""#), ("<style>.s{STROKE-WIDTH:1%}</style>", r#"class="s""#)] {
+        let d = open(&format!(
+            r##"{sheet}<defs><g id="g" stroke="#f00" {look}><text y="50">HI</text></g></defs><use href="#g"/>
+            <svg width="100" height="100" overflow="visible"><use href="#g"/></svg>"##
+        ));
+        let widths: Vec<f64> = texts(&d).iter().map(|t| t.first_style().stroke_width).collect();
+        assert_eq!(widths.len(), 2, "{look}: {widths:?}");
+        assert!(close(widths[0], 0.01 * 125_000.0_f64.sqrt(), 1e-3) && close(widths[1], 1.0, 1e-3), "{look}: {widths:?}");
+    }
 }
 
 /// A `<use>` in the container it shows is left out, and the container opens as it stands.
@@ -3059,6 +3305,24 @@ fn text_path_follows_basic_shapes_as_their_equivalent_paths() {
     assert_eq!(t[0].plain_text(), "TEXT ON A CIRCLE");
 }
 
+/// A shape that type follows is measured where it stands, in the viewport and the font size there, also where a
+/// `<use>` shows the type somewhere else.
+#[test]
+fn text_path_follows_a_shape_measured_where_it_stands() {
+    let d = open(
+        r##"<svg width="100" height="80" overflow="visible"><line id="l" font-size="20" x1="1em" y1="50%" x2="90%" y2="50%"/>
+        <text id="t" font-size="10"><textPath href="#l">HI</textPath></text></svg>
+        <use href="#t" y="100"/><use href="#t" y="200" fill="red"/>"##,
+    );
+    let t = texts(&d);
+    assert_eq!(t.len(), 3, "{t:?}");
+    for (t, y) in t.into_iter().zip([40.0, 140.0, 240.0]) {
+        let TextKind::OnPath { path, .. } = &t.kind else { panic!("{:?}", t.kind) };
+        let b = t.xf.transform_rect_bbox(path.bounds().unwrap());
+        assert!(close(b.x0, 20.0, 1e-6) && close(b.x1, 90.0, 1e-6) && close(b.y0, y, 1e-6) && close(b.y1, y, 1e-6), "{b:?} at {y}");
+    }
+}
+
 #[test]
 fn text_path_to_an_empty_shape_still_falls_back_to_point_type() {
     let (d, w) =
@@ -3094,6 +3358,19 @@ fn flowed_text_becomes_area_type() {
     assert!(close(b.x0, 20.0, 1e-6) && close(b.y0, 30.0, 1e-6) && close(b.x1, 120.0, 1e-6) && close(b.y1, 190.0, 1e-6), "{b:?}");
     assert!(close(t.runs[0].style.size * t.xf.determinant().abs().sqrt(), 16.0, 1e-6));
     assert!(w.iter().any(|w| w.contains("flowRoot")), "{w:?}");
+}
+
+/// The rectangle of flowed text is measured in the viewport and the font size around it.
+#[test]
+fn the_frame_of_flowed_text_is_measured_where_it_stands() {
+    let d = open(
+        r#"<svg x="5" width="200" height="100" overflow="visible"><flowRoot font-size="10"><flowRegion>
+        <rect x="1em" y="20%" width="50%" height="50%"/></flowRegion><flowPara>Note</flowPara></flowRoot></svg>"#,
+    );
+    let t = only_text(&d);
+    let TextKind::Area { frame } = &t.kind else { panic!("{:?}", t.kind) };
+    let b = t.xf.transform_rect_bbox(frame.bounds().unwrap());
+    assert!(close(b.x0, 15.0, 1e-6) && close(b.y0, 20.0, 1e-6) && close(b.x1, 115.0, 1e-6) && close(b.y1, 70.0, 1e-6), "{b:?}");
 }
 
 /// Flowed text keeps the language of each paragraph and span, with white space collapsed across
@@ -3171,6 +3448,10 @@ fn text_length_fits_the_advance() {
     let lay = layout(FontDb::global(), t);
     let span: f64 = lay.glyphs.iter().filter(|g| (3..8).contains(&g.byte)).map(|g| g.advance).sum();
     assert!(close(span, 100.0, 0.05), "{span}");
+    // The viewport of a nested `<svg>`, where the text is in one.
+    let t = open(r#"<svg width="300" height="100" overflow="visible"><text x="20" y="80" font-size="20" textLength="50%">Hello World</text></svg>"#);
+    let got = advance(only_text(&t));
+    assert!(close(got, 150.0, 0.05), "{got}");
     // A negative length is ignored.
     let t = open(r#"<text x="20" y="100" font-size="20" textLength="-5">Hello World</text>"#);
     assert!(close(advance(only_text(&t)), natural, 1e-6));

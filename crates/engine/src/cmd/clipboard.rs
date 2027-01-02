@@ -653,6 +653,13 @@ fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
         .reduce(|a, b| a.union(b))
 }
 
+/// The bounds that the pasted objects `ids` have in `d`, measured as [`Clipboard::pasted_bounds`] measures the copies
+/// before they go in.
+pub(crate) fn placed_bounds(d: &Document, ids: &[NodeId], shown: bool) -> Option<Rect> {
+    let art = || shown_bounds_in(d.clone(), &ids.iter().filter_map(|id| d.node(*id).cloned()).collect::<Vec<_>>());
+    shown.then(art).flatten().or_else(|| d.bounds_of(ids, true))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: how many documents [`Clipboard::linked_document`] made on this thread.

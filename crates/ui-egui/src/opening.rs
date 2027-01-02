@@ -16,11 +16,13 @@
 //! tests it opens at once ([`available`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft::platform::open::same_file;
 use serde_json::{Value, json};
 use vectorcraft_doc::source::READ_STEP;
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
@@ -46,6 +48,8 @@ pub struct Pending {
     /// The automation roots in force where the open started: the document is installed under
     /// them too (its links are read as it opens).
     scope: ScopeHandle,
+    /// A request of automation opens it, so the notice about an update does not hold it back.
+    automated: bool,
     /// Raised by Cancel, on the thread reading the file: an importer plug-in stops.
     token: CancelToken,
     /// Continue in Background: the progress window no longer shows it.
@@ -167,6 +171,9 @@ pub struct Converting {
     token: CancelToken,
     /// The automation roots in force where the open or place started.
     scope: ScopeHandle,
+    /// A request of automation opens it, so the notice about an update does not hold it back.
+    /// Not set for a drawing being placed.
+    automated: bool,
     /// Continue in Background: the progress window no longer shows it.
     hidden: bool,
     /// [`crate::export_progress::now`] when the conversion started.
@@ -504,6 +511,7 @@ fn convert_drawing_with(
     let label = if converts { format!("Converting {name}", name = name_only) } else { format!("Opening {name}", name = name_only) };
     app.status(format!("{label}…"));
     let started = crate::export_progress::now(app);
+    let automated = place.is_none() && app.automation_is_acting();
     app.opening.converting.push(Converting {
         label,
         path,
@@ -514,6 +522,7 @@ fn convert_drawing_with(
         done,
         token,
         scope,
+        automated,
         hidden: false,
         started,
     });
@@ -525,8 +534,9 @@ fn track(app: &mut VectorcraftApp, path: &str, reading: Reading, scope: ScopeHan
     let Reading { done, token, pages } = reading;
     // Named `{name}`, as in `convert_drawing`.
     let label = format!("Opening {name}", name = fileio::file_name(path));
-    let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), template, done, scope, token, hidden, started, then, pages });
+    let (started, automated) = (crate::export_progress::now(app), app.automation_is_acting());
+    let path = path.to_string();
+    app.opening.pending.push(Pending { path, label: label.clone(), template, done, scope, automated, token, hidden, started, then, pages });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })
@@ -534,32 +544,56 @@ fn track(app: &mut VectorcraftApp, path: &str, reading: Reading, scope: ScopeHan
 
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
+    !app.asking_dialog_open() && nothing_holds_document(app)
+}
+
+/// [`may_switch`] for a command that automation sends, which the dialogs about the app's own update do not stop
+/// ([`VectorcraftApp::dialog_stops_automation`]).
+pub(crate) fn may_switch_for_automation(app: &mut VectorcraftApp) -> bool {
+    !app.dialog_stops_automation() && nothing_holds_document(app)
+}
+
+/// Whether a file may open now: [`may_switch_for_automation`] for one that a request of automation opens (`automated`), else
+/// [`may_switch`].
+fn may_open(app: &mut VectorcraftApp, automated: bool) -> bool {
+    if automated { may_switch_for_automation(app) } else { may_switch(app) }
+}
+
+/// Whether no question that is not shown yet, and no edit in progress, holds the active document in place.
+fn nothing_holds_document(app: &mut VectorcraftApp) -> bool {
     // Deferred questions and unconsumed answers still belong to the current file, even when
     // no dialog is visibly asking.
     if app.file_asks.waiting_for_pick()
         || app.plugin_dialog.is_some()
         || app.pending_plugin_install.is_some()
         || !app.import_opens.is_empty()
-        || asks_about_file(app)
+        || file_question_waits(app)
     {
         return false;
     }
     !crate::canvas::edit_in_progress(app)
 }
 
-/// Whether a dialog asks something, or an opened file's question about its profile or fonts waits to be asked or for
-/// its answer to be used.
+/// Whether a dialog asks something, or an opened file's question waits ([`file_question_waits`]).
 fn asks_about_file(app: &mut VectorcraftApp) -> bool {
-    app.asking_dialog_open()
-        || app.pending_profile_open.is_some()
-        || !app.queued_profile_opens.is_empty()
-        || crate::dialogs::missing_fonts::waiting(app)
+    app.asking_dialog_open() || file_question_waits(app)
+}
+
+/// Whether an opened file's question about its profile or fonts waits to be asked or for its answer to be used.
+fn file_question_waits(app: &mut VectorcraftApp) -> bool {
+    app.pending_profile_open.is_some() || !app.queued_profile_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app)
 }
 
 /// Whether files are being read, wait their turn or have questions left to answer, so that a message about one of them
 /// may still come.
 pub(crate) fn under_way(app: &mut VectorcraftApp) -> bool {
     can_cancel(app) || !app.opening.activate.is_empty() || asks_about_file(app)
+}
+
+/// Takes the requests that wait to show the file at `path` off the list. `canonical` is that path with its links
+/// resolved. Requests for other files stay.
+pub(crate) fn drop_waiting(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) {
+    app.opening.activate.retain(|(waiting, _)| !same_file(Path::new(waiting), Path::new(path), canonical));
 }
 
 /// Replays queued activations in order and returns whether the active document may still change.
@@ -597,15 +631,21 @@ pub(crate) fn drain_activations(app: &mut VectorcraftApp) -> bool {
 /// cancels it. A tool that is busy while the button is not held and no interaction is open is
 /// waiting between its clicks (the Dimension tool after its first point): the file opens, and the
 /// tool starts afresh, as when the user switches documents. A file sent back to a job
-/// ([`continue_read`]) opens in a later frame, even when that job has ended by now.
+/// ([`continue_read`]) opens in a later frame, even when that job has ended by now. While the notice about an
+/// update is the only dialog, the files that a request of automation opens go ahead and the others wait ([`may_open`]).
 pub fn poll(app: &mut VectorcraftApp) {
-    if !drain_activations(app) {
+    let all = drain_activations(app);
+    if !all && (app.session.script_running() || !may_switch_for_automation(app)) {
         return;
     }
-    // A drawing that has been converted or read asks for its import options. `drain_activations` returned
-    // above while another file asks for its own or waits to, so no open dialog is replaced.
+    // A drawing that has been converted or read asks for its import options. This returned above while
+    // another file asks for its own or waits to, so no open dialog is replaced.
     let mut i = 0;
     while let Some(c) = app.opening.converting.get(i) {
+        if !all && !c.automated {
+            i += 1;
+            continue;
+        }
         let r = match c.done.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => {
@@ -635,7 +675,7 @@ pub fn poll(app: &mut VectorcraftApp) {
             }
         }
         c.scope.run(|| crate::dialogs::dxf_import::converted(app, &c.name, r, (c.path, c.origin), c.place.as_ref(), c.placed_in, c.hidden));
-        if !may_switch(app) {
+        if !may_open(app, c.automated) {
             return;
         }
     }
@@ -645,6 +685,10 @@ pub fn poll(app: &mut VectorcraftApp) {
     while i < listed
         && let Some(p) = app.opening.pending.get(i)
     {
+        if !all && !p.automated {
+            i += 1;
+            continue;
+        }
         let r = match p.done.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => {
@@ -659,9 +703,14 @@ pub fn poll(app: &mut VectorcraftApp) {
         if app.ui.status == format!("{}…", p.label) {
             app.ui.status.clear();
         }
+        let remaining = app.opening.pending.len();
         p.scope.run(|| finish(app, &p.path, r, p.hidden, p.then));
+        // A read sent back to a job keeps its origin.
+        for next in app.opening.pending.iter_mut().skip(remaining) {
+            next.automated = p.automated;
+        }
         // A file that opened and asks about its links or fonts holds back the others too.
-        if !may_switch(app) {
+        if !may_open(app, p.automated) {
             return;
         }
     }

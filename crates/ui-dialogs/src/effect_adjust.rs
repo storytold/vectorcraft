@@ -98,7 +98,7 @@ pub(crate) fn json_value(fields: &DialogFields, key: &str) -> Option<Value> {
 }
 
 /// The rows of adjustment `cx.id`: its slider table, then the channel, the curve, the target colour,
-/// the gamma and the options, each when the effect's values have the key.
+/// the gamma and the options. The colour shows when the effect has one, and each of the others when `fields` has its key.
 pub(crate) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let effect = cx.id.as_str();
     let defaults = default_params(effect).unwrap_or_default();
@@ -124,7 +124,8 @@ pub(crate) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     if fields.contains(CURVE_ROW) {
         rows.push(curve_row());
     }
-    if fields.contains("color") {
+    // A dialog reads its values with the rows that it has before it has any values.
+    if defaults.get("color").is_some() {
         rows.push(Param::new("color", tl!("Color"), ParamKind::color(None)));
     }
     if fields.contains("gamma") {

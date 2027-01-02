@@ -114,8 +114,8 @@ impl<'a> Entry<'a> {
         let dir = file.parent()?;
         let area = marker(dir)?;
         let name: String = file.file_name()?.to_str()?.nfc().collect();
-        let key = Sha256::new().chain_update(area).chain_update(name).finalize();
-        Some(Self { file, receipt: dir.join(format!(".vc-{key:x}")), key: key.into() })
+        let key: [u8; 32] = Sha256::new().chain_update(area).chain_update(name).finalize().into();
+        Some(Self { file, receipt: dir.join(format!(".vc-{}", vectorcraft_engine_base::to_hex(&key))), key })
     }
 
     pub(super) fn available(&self) -> bool {

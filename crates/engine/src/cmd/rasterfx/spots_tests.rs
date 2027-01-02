@@ -9,8 +9,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node, NodeId,
-    NodeKind, OpacityMask, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, CharStyle, ColorMode, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node,
+    NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
 };
 use vectorcraft_flatten::inks::InkPixels;
 use vectorcraft_flatten::spots::{FlattenedSpots, Process, SpotPlate, SpotPlates, Spots, coverage, group, other_plates, uncolor};
@@ -1048,12 +1048,36 @@ fn plates(ink: u8) -> ImageBlob {
     ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap()
 }
 
-/// The images of raster effects show such an image in its composite colors, whether or not other art
-/// is painted in the ink of its spot plate.
+/// The images of raster effects keep the spot plate of such an image on its ink, out of the process
+/// colors. In an RGB document those hold ink amounts for a job that separates them, as the image's
+/// process plates do, and stay RGB for any other.
 #[test]
-fn raster_effects_show_separated_images_in_their_composite_colors() {
+fn raster_effects_keep_the_spot_plates_of_separated_images() {
     let mut d = document();
     let image = separated_image(&mut d, plates(128));
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    for (job, mode) in [(None, ColorMode::Rgb), (Some(&separate), ColorMode::Cmyk)] {
+        let found = Spots::for_plates(&d, &image, job).unwrap();
+        assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
+        let (plate, plate_art) = found.plate(&d, &image, "Ink");
+        assert!(coverage_at(&plate, plate_art).abs_diff(128) <= 2);
+        let (process, process_art) = found.process(&d, &image);
+        let NodeKind::Image(im) = &process_art.kind else { panic!("an image") };
+        assert_eq!(process.image_blob(im).unwrap().cmyk().unwrap().data, [51, 0, 0, 102]);
+        assert_eq!((process.color_mode, found.holds_inks()), (mode, mode == ColorMode::Cmyk));
+    }
+    let blank = separated_image(&mut d, plates(0));
+    assert!(Spots::of(&d, &blank).is_none(), "a plate without ink");
+}
+
+/// The images of raster effects show an image whose spot plates can't be read in its composite colors,
+/// beside art in their ink.
+#[test]
+fn raster_effects_show_an_image_with_damaged_spot_plates_in_its_composite_colors() {
+    let mut d = document();
+    // The file holds the composite first, then the plates of Cyan, Ink and Unknown.
+    let damaged = vectorcraft_testkit::tiff::with_damaged_strips(&plates(128).bytes, &[2]);
+    let image = separated_image(&mut d, ImageBlob::new("image/tiff", damaged));
     assert!(Spots::of(&d, &image).is_none());
     let art = Node::group(NodeId(110), vec![Arc::new(square(ink())), Arc::new(image.clone())]);
     let found = Spots::of(&d, &art).unwrap();
@@ -1061,6 +1085,161 @@ fn raster_effects_show_separated_images_in_their_composite_colors() {
     assert_eq!(*process.children().unwrap()[1], image);
     let (plate, plate_art) = found.plate(&d, &art, "Ink");
     assert_eq!(coverage_at(&plate, (*plate_art.children().unwrap()[1]).clone()), 0, "no ink on the plate");
+}
+
+/// Whether each image in `art` is colored in an ink, and its center pixel.
+fn raster_image_pixels(d: &Document, art: &Node) -> Vec<(bool, [u8; 4])> {
+    let mut found = vec![];
+    art.walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            let (width, height, pixels) = d.image_blob(im).unwrap().rgba().unwrap();
+            let center = (height / 2 * width + width / 2) as usize;
+            found.push((n.extras().colorize.is_some(), pixels.as_chunks::<4>().0[center]));
+        }
+    });
+    found
+}
+
+/// An opacity mask masks by the brightness of its art, so a raster effect in it makes one image of the
+/// composite colors of such an image, also in a symbol that the page shows with the spot plate.
+#[test]
+fn raster_effects_in_an_opacity_mask_show_images_in_their_composite_colors() {
+    let instance = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Shown".into(), xf: Affine::IDENTITY });
+    let masked = |id: u64, mask: Node| {
+        let mut n = Node { id: NodeId(id), ..square(Paint::solid(Color::BLACK)) };
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        n
+    };
+    let images = |d: &Document, n: &Node| {
+        let art: &Node = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => &d.symbols.iter().find(|s| s.name == *symbol).unwrap().art,
+            _ => n,
+        };
+        raster_image_pixels(d, art)
+    };
+    let flattened = |blob: ImageBlob| {
+        let mut d = document();
+        let mut art = separated_image(&mut d, blob);
+        art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        d.symbols.push(Symbol { name: "Shown".into(), art: Arc::new(Node { id: NodeId(121), ..art.clone() }), dynamic: false });
+        let layer = d.layers[0].id;
+        for n in [masked(122, art), masked(123, instance(124)), instance(125)] {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let flat = super::flatten_raster_effects(&d).unwrap();
+        let in_masks = [122, 123].map(|id| images(&flat, &flat.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art));
+        (in_masks, images(&flat, flat.node(NodeId(125)).unwrap()))
+    };
+    let separated = plates(128);
+    let composite = ImageBlob::cmyk_tiff(&separated.separated().unwrap().composite()).unwrap();
+    let (in_masks, shown) = flattened(separated);
+    let [direct, in_symbol] = &in_masks;
+    assert!(matches!((&direct[..], &in_symbol[..]), ([(false, _)], [(false, _)])), "one image in each mask: {in_masks:?}");
+    assert_eq!(in_masks, flattened(composite).0);
+    assert_eq!(shown.iter().filter(|(inked, _)| *inked).count(), 1, "the page shows the spot plate: {shown:?}");
+}
+
+/// The page keeps the spot plate of a placed file's blurred image, while an opacity mask gets
+/// the same pixels as it would from the image's composite.
+#[test]
+fn raster_effects_in_a_masks_placed_file_show_the_composite_colors() {
+    let flattened = |key: &str, bytes: u8, blob: ImageBlob| {
+        let mut file = document();
+        let mut image = separated_image(&mut file, blob);
+        image.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        let (mut d, placed) = super::tests::placing(key, bytes, file, vec![image]);
+        assert_eq!(d.images.len(), 1, "the image with the plates is in the file alone");
+        let id = d.alloc_id();
+        let masked = Node { id, ..square(Paint::solid(Color::BLACK)) }.with_mask(Some(Box::new(OpacityMask::new(placed, true))));
+        d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+
+        let flat = super::flatten_raster_effects(&d).unwrap();
+        let mask = flat.node(id).unwrap().extras().mask.as_ref().unwrap();
+        let NodeKind::PlacedDocument(p) = &mask.art.kind else { panic!("a placed file in the mask") };
+        let pixels = |key: &str| raster_image_pixels(&flat, &flat.placed_art_of(key).unwrap());
+        (pixels(&p.key), pixels(key))
+    };
+    let separated = plates(128);
+    let composite = ImageBlob::cmyk_tiff(&separated.separated().unwrap().composite()).unwrap();
+    let (masked, shown) = flattened("masked-separated-file", 67, separated);
+    assert!(matches!(&masked[..], [(false, _)]), "one composite image in the mask: {masked:?}");
+    assert_eq!(masked, flattened("masked-composite-file", 68, composite).0);
+    assert_eq!(shown.iter().filter(|(inked, _)| *inked).count(), 1, "the page shows the spot plate: {shown:?}");
+}
+
+/// A PDF file holds the image of the composite colors for an opacity mask that shows a symbol, beside the
+/// images of the process plates and the spot plate that the page shows.
+#[test]
+fn a_pdf_holds_an_image_of_its_own_for_an_opacity_mask() {
+    let mut d = document();
+    let mut art = separated_image(&mut d, plates(128));
+    art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    d.symbols.push(Symbol { name: "Shown".into(), art: Arc::new(art), dynamic: false });
+    let instance = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Shown".into(), xf: Affine::IDENTITY });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance(125)).unwrap();
+    let images = |d: &Document| {
+        let pdf = super::export_pdf(d, &Default::default()).unwrap();
+        String::from_utf8_lossy(&pdf).matches("/Subtype/Image").count()
+    };
+    let on_page = images(&d);
+    let mask = OpacityMask::new(instance(124), true);
+    let masked = Node { id: NodeId(122), ..square(Paint::solid(Color::BLACK)) }.with_mask(Some(Box::new(mask)));
+    d.insert(Some(layer), 0, masked).unwrap();
+    let with_mask = images(&d);
+    assert!(with_mask > on_page, "{with_mask} images with the mask, {on_page} on the page alone");
+}
+
+/// The paint that stands in for the tiles of a pattern, where a file can't hold them, stays that of the
+/// pattern's art when a raster effect makes an image of it.
+#[test]
+fn a_pattern_whose_art_has_a_raster_effect_keeps_the_paint_that_stands_in_for_it() {
+    let mut d = document();
+    let mut blurred = square(ink());
+    blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(blurred)]));
+    d.patterns.push(PatternDef::new("Plain", vec![Arc::new(square(ink()))]));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, Node { id: NodeId(111), ..square(pattern()) }).unwrap();
+
+    let flat = super::flatten_raster_effects(&d).unwrap();
+    let tile = flat.pattern("Tile").unwrap();
+    let mut images = 0;
+    tile.art[0].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    assert!(images > 0, "the art is an image");
+    assert_eq!(tile.stand_in_paint(false, &|_| false).unwrap().paint, ink());
+    assert_eq!(flat.pattern("Plain"), d.pattern("Plain"), "the art has no raster effect");
+}
+
+/// The spot ink of the paint that stands in for a pattern's tiles is found where the art has no such ink,
+/// and is on its plate, out of the process colors. The first stop of a gradient keeps its ink there, also
+/// where the hues up to the next stop mix it.
+#[test]
+fn the_ink_that_stands_in_for_a_pattern_is_on_its_plate() {
+    let mut d = document();
+    let first = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(0.0, Color::rgb(0.8, 0.0, 0.4)) };
+    let stops = vec![first, GradientStop::new(1.0, Color::rgb(0.0, 0.2, 0.9))];
+    let hues = Gradient { method: GradientMethod::HueClockwise, ..Gradient::new(GradientKind::Linear, stops) };
+    let hues = Paint::Gradient(Box::new(GradientPaint::new(hues)));
+    assert!(Spots::of(&d, &square(hues.clone())).is_none(), "drawn whole, the gradient mixes the ink");
+    let painted = square(pattern());
+    let brightness = |d: &Document| {
+        let paint = d.pattern("Tile").unwrap().stand_in_paint(false, &|_| false).unwrap().paint;
+        let Paint::Solid { color, swatch: None, .. } = paint else { panic!("a color without a swatch: {paint:?}") };
+        let [r, g, b] = color.to_rgb();
+        (r + g + b) / 3.0
+    };
+    for (case, paint) in [("a solid paint", ink()), ("a gradient", hues)] {
+        let mut tile = PatternDef::new("Tile", vec![Arc::new(square(paint))]);
+        tile.stand_in_art = tile.art_to_stand_in(&|_| false);
+        tile.art = vec![Arc::new(square(Paint::solid(Color::WHITE)))];
+        d.patterns = vec![tile];
+        let found = Spots::of(&d, &painted).unwrap_or_else(|| panic!("{case}: the pattern shows the ink"));
+        let (plate, _) = found.plate(&d, &painted, "Ink");
+        let (process, _) = found.process(&d, &painted);
+        let (plate, process) = (brightness(&plate), brightness(&process));
+        assert!(plate < 0.01 && process > 0.99, "{case}: {plate} {process}");
+    }
 }
 
 /// Flattening keeps the spot plate of an image on its ink, out of the process inks.

@@ -2,19 +2,27 @@
 //! planes. The files are written here from scratch.
 
 use craft_geom::Point;
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_testkit::ai;
+use vectorcraft_testkit::invariants::json_approx_eq;
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane, attached_roots, attachment};
 
 use crate::*;
 
+/// The file `bytes`, opened under the name `name` with the parameters `params`, and the command's reply.
+fn opened_file(name: &str, bytes: &[u8], mut params: Value) -> (Session, Value) {
+    params["name"] = json!(name);
+    params["dataBase64"] = json!(vectorcraft_format::base64_encode(bytes));
+    let mut s = Session::new();
+    let r = s.execute("document.open", &params).unwrap();
+    (s, r)
+}
+
 /// A `.ai` with the editing data `data` whose page draws `page` (PDF content).
 fn opened_beside(data: &str, page: &str) -> Session {
-    let bytes = ai::ai(data.as_bytes(), page);
-    let mut s = Session::new();
-    s.execute("document.open", &json!({"name": "grid.ai", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
-    s
+    opened_file("grid.ai", &ai::ai(data.as_bytes(), page), json!({})).0
 }
 
 /// A `.ai` with the editing data `data`, saved without its PDF part.
@@ -348,4 +356,67 @@ fn the_grid_opens_beside_the_files_page() {
     assert_eq!(grid(&s).map(|g| g.origin), Some([100.0, 80.0]));
     let found = objects(&s);
     assert_eq!(found.iter().map(attachment).collect::<Vec<_>>(), [Some((Plane::Right, 0.0))]);
+}
+
+/// A file whose layers can't be read opens from its page, with the grid where its layers would have it: a
+/// `.ai`, one whose page is in units of 10 points, each also with its type as outlines, and an EPS.
+#[test]
+fn a_file_that_opens_from_its_page_has_the_grid_of_its_layers() {
+    let data = |art: &str| ai::perspective_file(&ai::two_point_grid(), art).into_bytes();
+    let (readable, unreadable) = (data(&square(10.0, "")), data("/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n"));
+    let (page, units) = ("1 0 0 rg 10 50 5 5 re f", "/UserUnit 10");
+    let typed = format!("{page} 0 g BT /F1 12 Tf 100 50 Td (Hi) Tj ET");
+    let program = "1 0 0 setrgbcolor 10 50 5 5 rectfill\n";
+    let files = [
+        ("points.ai", 1.0, ai::ai(&readable, page), ai::ai(&unreadable, &typed)),
+        ("units.ai", 10.0, ai::ai_with(&readable, page, units), ai::ai_with(&unreadable, &typed, units)),
+        ("page.eps", 1.0, ai::eps(&readable, program), ai::eps(&unreadable, program)),
+    ];
+    for (name, scale, layered, paged) in files {
+        for params in [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})] {
+            let grid_in = |file: &[u8], from_page: bool| {
+                let (s, r) = opened_file(name, file, params.clone());
+                assert_eq!(r["warnings"].to_string().contains("layers weren't read"), from_page, "{name} {params}: {r}");
+                s.doc().unwrap().doc.unknown.get("perspectiveGrid").cloned().unwrap_or_default()
+            };
+            let (want, got) = (grid_in(&layered, false), grid_in(&paged, true));
+            assert_eq!(want["kind"], 2, "{name}: the layers have the grid");
+            near(want["horizon"].as_f64().unwrap(), 30.0 * scale, name);
+            assert!(json_approx_eq(&got, &want, 1e-9), "{name} {params}: {got}, not {want}");
+        }
+    }
+}
+
+/// A file of several pages that opens from them has its grid only when the trim box is at one place in all of
+/// them: the grid is the whole document's.
+#[test]
+fn a_file_that_opens_from_several_pages_has_a_grid_when_their_trim_boxes_are_at_one_place() {
+    let board = |x: u32| {
+        let right = x + 200;
+        format!(
+            "%_/Dictionary :\n%_{x} 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n\
+             %_{right} 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n"
+        )
+    };
+    let start = "%_/Document :\n%_/Dictionary :\n";
+    let boards = format!("{start}%_/Array :\n{}{}%_; (ArtboardArray) ,\n", board(0), board(300));
+    let data = ai::perspective_file(&ai::two_point_grid(), "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n").replacen(start, &boards, 1);
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let private = format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2));
+    // A page whose art box is as large as its trim box and `by` points to the right of it.
+    let page = |by: f64, entries: &str| PdfPage {
+        trim: Some([30.0, 30.0, 230.0, 130.0]),
+        art: Some([30.0 + by, 30.0, 230.0 + by, 130.0]),
+        entries: entries.into(),
+        ..PdfPage::new(260.0, 160.0, "1 0 0 rg 60 70 5 5 re f")
+    };
+    let origin = |second: f64| {
+        let file = pdf_with(&[page(10.0, &private), page(second, "")], &[&stream], None);
+        let (s, r) = opened_file("pages.ai", &file, json!({"cropTo": "art"}));
+        assert!(r["warnings"].to_string().contains("layers weren't read"), "{r}");
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+        grid(&s).map(|g| Point::new(g.origin[0], g.origin[1]))
+    };
+    near_point(origin(10.0), (90.0, 80.0), "the grid's origin, moved as the art");
+    assert_eq!(origin(-10.0), None, "the grid would be 20 points off the art of the second page");
 }

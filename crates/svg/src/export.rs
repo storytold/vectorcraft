@@ -42,7 +42,7 @@ pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
 use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
-pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
+pub(crate) use outlined::{FEATHER, GLOW, OUTLINED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 pub use paint::{CMYK_IMAGES, CMYK_NO_MEMORY, SHARED_IMAGE_SIZE};
@@ -129,11 +129,15 @@ fn export_scoped(
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     }
+    // The marks of outlined effects hash the finished art. The hash for the knockouts takes in the marks.
+    let outlined = out.svg.contains(OUTLINED).then(|| crate::import::hashed_outlines(&parse(&out.svg)?)).flatten();
+    let has_outlined = outlined.is_some();
+    out.svg = outlined.unwrap_or(out.svg);
     let knockouts = knockouts_value(&out.svg).and_then(|_| knockout_hash(&parse(&out.svg)?));
     if let Some((at, hash)) = &knockouts {
         out.svg.replace_range(at.clone(), hash);
     }
-    if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
+    if (unique || has_outlined || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
     (out, ids, false)
@@ -185,7 +189,7 @@ pub(crate) fn knockouts_intact(xml: &usvg::roxmltree::Document) -> bool {
     knockout_hash(xml).is_some_and(|(at, hash)| xml.input_text().get(at) == Some(&*hash))
 }
 
-/// After replacing the unique placeholder prefix or the value of [`KNOCKOUTS`], recompute the
+/// After replacing the unique placeholder prefix or the value of [`OUTLINED`] or [`KNOCKOUTS`], recompute the
 /// editing body hash so that `editing(&svg).unwrap().intact` remains valid when
 /// `preserve_editing` is enabled.
 fn update_editing_hash(svg: &mut String) {
@@ -330,6 +334,8 @@ fn write(
         inline_graphic: None,
         fonts: Vec::new(),
         font_places: HashMap::new(),
+        layout_fonts: Default::default(),
+        whole_fonts: Default::default(),
         face_names: HashMap::new(),
         carried: Vec::new(),
         images: ImageLog::default(),
@@ -958,6 +964,12 @@ struct Writer<'a> {
     fonts: Vec<FontUse>,
     /// Where each face and description is in [`Self::fonts`].
     font_places: HashMap<FontPlace, usize>,
+    /// The ids of the fonts whose layout features some type of the document needs, once one is looked up
+    /// ([`Writer::fonts_with_layout`]).
+    layout_fonts: std::cell::OnceCell<BTreeSet<u32>>,
+    /// Whether the file can hold each font whole, by font id, once it has been tried
+    /// ([`Writer::can_hold_whole_font`]).
+    whole_fonts: std::cell::RefCell<HashMap<u32, bool>>,
     /// How each font that type names is written ([`Writer::face_names`]).
     face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
     /// The fonts only the document carries that draw the type being written.

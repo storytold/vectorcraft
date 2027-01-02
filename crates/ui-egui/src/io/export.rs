@@ -252,7 +252,7 @@ fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) ->
     } else {
         before_write_at_once(app, uid, path, several);
     }
-    let own_file = if several { OwnTarget::capture(app, uid, false) } else { OwnTarget::of(app, uid, path, false)? };
+    let own_file = if several { OwnTarget::capture(app, uid) } else { OwnTarget::of(app, uid, path)? };
     Ok((own_file, export_may_replace(app, uid, path, several)))
 }
 
@@ -453,6 +453,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
             let output_format = |at| (at < enc.files.len()).then_some(f.id);
             named.iter().enumerate().try_for_each(|(at, (p, _))| asks.check_drawing(p, output_format(at)))?;
+            refuse_read_only_among(named.iter().map(|(p, _)| p))?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             // The names are known only now. One that leads to the document's file is compared as that file until
             // it is written.
@@ -1438,6 +1439,13 @@ impl Prepared {
     }
 }
 
+/// Refuses the files at `paths`, which are written together, when one of them is read-only
+/// ([`fileio::refuse_read_only`]): before the first of them is written, and before the question that asks to
+/// replace those that are there.
+fn refuse_read_only_among<'a>(paths: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    paths.into_iter().try_for_each(|path| fileio::refuse_read_only(path)).map_err(|e| e.to_string())
+}
+
 /// Makes the folder that staged mesh files go into.
 fn create_export_folder(folder: &str) -> Result<(), String> {
     vectorcraft_engine::file_access::check_write(folder)?;
@@ -1647,6 +1655,7 @@ fn write_prepared(
             // Encoding can create parents or outlive a change to directory aliases.
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
             validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+            refuse_read_only_among(&paths[prepared.written..])?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -1880,14 +1889,16 @@ impl JointAssets {
         if self.between_meshes() { Ok(()) } else { cancel::check().map_err(|e| e.to_string()) }
     }
 
-    /// Refuse two outputs at one path: the files made so far, and the pictures still to encode.
+    /// Refuse two outputs at one path, and a read-only file at a path still to write: the files made so far, and
+    /// the pictures still to encode.
     fn validate_destinations(&self) -> Result<(), String> {
         let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
         let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         if let Some(export) = &self.export {
             paths.extend(export.replaced(all.as_ref()));
         }
-        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))
+        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))?;
+        refuse_read_only_among(&paths[self.written..])
     }
 
     /// Make, encode and write the files, on the background thread when exports run there. Before the
@@ -2252,6 +2263,7 @@ impl OutputBatch {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
         paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
+        refuse_read_only_among(&paths[self.written..])?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));

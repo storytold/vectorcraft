@@ -265,10 +265,10 @@ fn without_a_folder_the_zip_has_the_same_files() {
 
 /// The reply of a prepared package's [`cmd::package::Package::write`] and the files it gave the
 /// writer, by path.
-fn write_prepared(package: cmd::package::Package) -> (Value, BTreeMap<String, Vec<u8>>) {
+fn write_prepared(package: cmd::package::Package) -> (Value, BTreeMap<std::path::PathBuf, Vec<u8>>) {
     let mut files = BTreeMap::new();
     let mut write = |path: &str, bytes: &[u8]| {
-        files.insert(path.to_string(), bytes.to_vec());
+        files.insert(path.into(), bytes.to_vec());
         Ok(())
     };
     let r = package.write(&mut write).unwrap_or_else(|e| panic!("{e}"));
@@ -287,13 +287,9 @@ fn a_prepared_package_writes_what_file_package_writes() {
     let want = run(&mut s, "file.package", p.clone());
     assert_eq!((want["missingLinks"].clone(), want["skippedFonts"][0]["font"].clone()), (json!(["blue.png"]), json!("No Such Font Family Regular")));
     let root = std::path::Path::new(&dir.file("out")).join("poster Folder");
-    let on_disk: BTreeMap<String, Vec<u8>> = want["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| root.join(f.as_str().unwrap()))
-        .map(|f| (f.to_string_lossy().into_owned(), std::fs::read(&f).unwrap()))
-        .collect();
+    // The reply names each file with `/`, and the writer gets the path of the platform, so both are compared as paths.
+    let on_disk: BTreeMap<std::path::PathBuf, Vec<u8>> =
+        want["files"].as_array().unwrap().iter().map(|f| root.join(f.as_str().unwrap())).map(|f| (f.clone(), std::fs::read(&f).unwrap())).collect();
     assert_eq!(on_disk.len(), 4, "{want}");
     std::fs::remove_dir_all(&root).unwrap();
     // A prepared package is journaled as the command, and nothing is written until `Package::write` runs.
@@ -305,7 +301,7 @@ fn a_prepared_package_writes_what_file_package_writes() {
     assert_eq!(got, want);
     assert_eq!(files.keys().collect::<Vec<_>>(), on_disk.keys().collect::<Vec<_>>());
     for (path, bytes) in &on_disk {
-        assert!(files[path] == *bytes, "{path} differs");
+        assert!(files[path] == *bytes, "{} differs", path.display());
     }
     // Without a folder, the package is the same zip and no file is written.
     let want = run(&mut s, "file.package", json!({}));

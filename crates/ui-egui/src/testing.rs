@@ -377,6 +377,29 @@ pub fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool {
     false
 }
 
+/// Adds a line of type at (`x`, `y`) to the active document → its id. Its bounds are those of a font that stands in for
+/// its own, as type has until the first scan of the installed fonts ends. [`lay_type_out_again`] measures it.
+pub fn add_stand_in_type(app: &mut crate::VectorcraftApp, x: f64, y: f64) -> vectorcraft_doc::NodeId {
+    let made = app.run("text.create", serde_json::json!({"x": x, "y": y, "text": "Type"})).unwrap();
+    let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) else { panic!("no type was made: {made}") };
+    let own = text.cached_bounds.unwrap();
+    text.cached_bounds = Some(craft_geom::Rect::new(own.x0, own.y0, own.center().x, own.y1));
+    id
+}
+
+/// Lays out the type of the open documents again, as the app does after the first scan of the installed fonts. Each
+/// document with type has a new revision then, and the active one has to be among them.
+pub fn lay_type_out_again(app: &mut crate::VectorcraftApp) {
+    let revision = app.session.doc().unwrap().revision;
+    for st in app.session.documents() {
+        st.doc.type_measured.set(u64::MAX);
+    }
+    assert!(!app.session.poll_fonts(), "an edit under way keeps the type as it is");
+    assert!(app.session.doc().unwrap().revision > revision, "the active document has no type");
+}
+
 /// Writes forty fonts, "Menu Face 00" to "Menu Face 39", to a folder of their own and has the font scan read it, so that
 /// a font menu has more rows than it shows. Each has the letter H alone, 500 thousandths of an em wide and ten more for
 /// each family after the first. The folder lasts as long as what this returns. The scanned folders are the whole

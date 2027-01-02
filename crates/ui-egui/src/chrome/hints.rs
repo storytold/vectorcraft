@@ -938,6 +938,12 @@ pub(crate) fn tool_hint(tool: &str, animated_zoom: bool) -> Option<Vec<(Cow<'sta
     hint_for(tool).map(shown_segments)
 }
 
+/// A hint's key or gesture word. The `key` context keeps a key apart from a command or an object of the same
+/// name: `Delete` and `Tab` are keys here, and `Type` is what to do.
+fn key_word(text: &'static str) -> &'static str {
+    crate::i18n::tr_ctx(crate::i18n::current(), "key", text)
+}
+
 fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, bool)> {
     segments
         .iter()
@@ -959,11 +965,11 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
                     }
                     if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
                         pretty.truncate(prefix_len);
-                        pretty.push_str(tl!(key));
+                        pretty.push_str(key_word(key));
                     }
                     (Cow::Owned(pretty), bold)
                 }
-                _ => (Cow::Owned(crate::keymap::chord_text(tl!(text))), bold),
+                _ => (Cow::Owned(crate::keymap::chord_text(key_word(text))), bold),
             }
         })
         .collect()

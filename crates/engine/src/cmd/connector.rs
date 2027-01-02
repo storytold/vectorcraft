@@ -404,7 +404,8 @@ fn actual_size(doc: &Document, name: &str) -> Affine {
 }
 
 /// [`with_stored_routes`] for the art of the brushes that `next` stores. An entry that does not parse, or
-/// that has no connector to route, stays as it was read.
+/// that has no connector to route, stays as it was read, and a changed one keeps the fields that its brush
+/// doesn't have ([`vectorcraft_brush::update_entry`]).
 fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks, wrap: &mut WrapRefreshBudget) -> Result<bool> {
     if !next.unknown.get(vectorcraft_brush::DOC_KEY).is_some_and(names_connector) {
         return Ok(false);
@@ -412,9 +413,9 @@ fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks,
     let Some(stored) = next.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(false) };
     let mut wrapped = WrappedMasks::default();
     let mut changed = false;
-    for raw in stored.iter_mut().filter(|raw| names_connector(raw)) {
-        let Ok(mut brush) = vectorcraft_brush::Brush::from_json(raw.clone()) else { continue };
-        let base = json!(brush);
+    for entry in stored.iter_mut().filter(|entry| names_connector(entry)) {
+        let Ok(was) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+        let mut brush = was.clone();
         let mut routed_any = false;
         for art in brush.art_mut() {
             let old = Arc::new(art.clone());
@@ -424,7 +425,7 @@ fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks,
             }
         }
         if routed_any {
-            *raw = super::swatch::merge_stored(raw.take(), &base, json!(brush));
+            vectorcraft_brush::update_entry(entry, &was, &brush);
             changed = true;
         }
     }

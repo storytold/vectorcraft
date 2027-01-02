@@ -290,6 +290,29 @@ fn the_producer_in_an_xmp_packet_is_a_name_of_this_app() {
     }
 }
 
+/// A PDF/A file is told by the part of the standard in its XMP packet, as an attribute or an element, and
+/// only where it is the file's own.
+#[test]
+fn a_pdf_a_file_is_told_by_its_xmp_packet() {
+    let is_pdf_a = |xmp: Option<&str>| crate::file_info::is_pdf_a(&crate::pages::open(&pdf(None, xmp), None).unwrap());
+    let namespace = "xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"";
+    let element = description(namespace, "<pdfaid:part>2</pdfaid:part>");
+    let of_a_part = format!("{}{}", about("rdf:about=\"urn:example:part\"", &element), description("", ""));
+    for (case, body, told) in [
+        ("an element", element.clone(), true),
+        ("an attribute", description(&format!("{namespace} pdfaid:part=\"1\""), ""), true),
+        ("another prefix", element.replace("pdfaid", "a"), true),
+        ("another namespace", element.replace("www.aiim.org", "example.com"), false),
+        ("another resource beside the file's own without a part", of_a_part, false),
+        ("the namespace alone", description(namespace, ""), false),
+        ("unknown part", description(namespace, "<pdfaid:part>unknown</pdfaid:part>"), false),
+        ("part zero", description(namespace, "<pdfaid:part>0</pdfaid:part>"), false),
+    ] {
+        assert_eq!(is_pdf_a(Some(&packet(&body))), told, "{case}");
+    }
+    assert!(!is_pdf_a(None), "no packet");
+}
+
 #[test]
 fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
     // The creator's `rdf:li` is 6 deep (`x:xmpmeta`, `rdf:RDF`, `rdf:Description`, `dc:creator`,

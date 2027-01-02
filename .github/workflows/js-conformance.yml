@@ -1,0 +1,75 @@
+name: JavaScript conformance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/js/**"
+      - "xtask/Cargo.toml"
+      - "xtask/test262-failures.txt"
+      - "xtask/src/main.rs"
+      - "xtask/src/sha256.rs"
+      - "xtask/src/test262.rs"
+      - "xtask/src/test262/**"
+      - ".github/workflows/js-conformance.yml"
+  # A label starts a pull request's tests (start-ci.yml).
+  pull_request:
+    types: [synchronize, labeled]
+    paths:
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/js/**"
+      - "xtask/Cargo.toml"
+      - "xtask/test262-failures.txt"
+      - "xtask/src/main.rs"
+      - "xtask/src/sha256.rs"
+      - "xtask/src/test262.rs"
+      - "xtask/src/test262/**"
+      - ".github/workflows/js-conformance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
+concurrency:
+  group: js-conformance-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
+  test262:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # The command builds xtask and vectorcraft-js, and no other crate of the workspace.
+      timeout-minutes: 20
+      # No craft-fonts, wasm target or nextest.
+      craft-fonts-ref: ""
+      targets: ""
+      tools: ""
+      dev-debug: "0"
+      # Its own cache, apart from ci.yml's gate.
+      cache-version: v1-js
+      # Downloads the pinned suite, runs its tests and compares the runs that fail with
+      # xtask/test262-failures.txt (docs/development.md › JavaScript conformance tests).
+      command: cargo xtask test262
+      # Block Harden-Runner egress to the shared list plus the hosts of the suite and of json2.js.
+      egress-policy: block
+      allowed-endpoints: >
+        codeload.github.com:443
+        raw.githubusercontent.com:443

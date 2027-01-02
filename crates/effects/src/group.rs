@@ -38,6 +38,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, generation_refusals, restore_generation, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
+use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::path_outline;
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, TextObject, WovenPart};
@@ -45,6 +46,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
 use crate::open_operands::close_filled;
+use crate::placement::{ShownGradients, piece_look};
 use crate::reshape::{ArtOf, MarkedCharacterStrokes, MeasuredArt, SymbolNodes};
 use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precision, may_leave_gaps};
 
@@ -238,6 +240,21 @@ pub fn holds_pathfinder(n: &Node) -> bool {
 /// hidden members, at any depth of its groups, are not among the art that replaces them.
 pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(replaces_members))
+}
+
+/// Does `n` draw other art in place of everything in it: that of a Pathfinder operation
+/// ([`cuts_members`]), a 3D effect that takes its art ([`crate::takes_three_d_art`], with the symbols of
+/// `doc`) or a Vector Halftone? None of it comes from the hidden objects in `n`.
+/// An operation or a halftone past its limits that leaves the members as they are counts too.
+pub fn remakes_members(doc: Option<&Document>, n: &Node) -> bool {
+    cuts_members(n) || crate::addons::halftone::has_halftone(n) || crate::takes_three_d_art(doc, n)
+}
+
+/// [`remakes_members`] when the appearance of `n` is expanded. A raster effect of `n`, or of a fill or
+/// stroke that it paints, makes one image of everything in it then, unless it paints below the art
+/// ([`crate::RasterFx::is_below`]).
+pub fn remakes_members_expanded(doc: Option<&Document>, n: &Node) -> bool {
+    crate::raster_fx_below(n, n.appearance.items.len()).iter().any(|fx| !fx.is_below()) || remakes_members(doc, n)
 }
 
 /// Is `e` a visible Pathfinder effect whose operation gives the members other shapes? Trap does not, and
@@ -2895,13 +2912,28 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     Some(reshaped(&m, &m, doc))
 }
 
-/// A result path styled like `src` (its appearance, opacity, blend mode and Isolate Blending).
-fn styled(src: &Node, path: PathData, outline: bool) -> Node {
-    let mut appearance = Appearance { items: src.appearance.items.clone(), ..Default::default() };
+/// Outline draws its edges in the paint of a stroke and not with the brush of that stroke. Where the paint is a
+/// white that Discard White Overprint knocks out, the edges of `sources` cover what is below them, also when the
+/// art of the brush shows overprinting ([`StrokeLayer::darkened`]). Where only some plates show, that is the paint
+/// the stroke had before they changed it ([`StrokeLayer::plate_source`]).
+fn cover_with_white_edges(op: PathfinderOp, doc: Option<&Document>, sources: &mut [Node]) {
+    let Some(doc) = doc.filter(|_| op == PathfinderOp::Outline) else { return };
+    for item in sources.iter_mut().flat_map(|source| &mut source.appearance.items) {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        let own = s.plate_source.as_deref().unwrap_or(&s.paint);
+        if s.darkened && s.brush.is_some() && is_white(own) && DiscardWhite::of(doc).discards(own) {
+            (s.blend, s.darkened) = (BlendMode::Normal, false);
+        }
+    }
+}
+
+/// A result path with the fills and strokes of `look` and the opacity, blend mode and Isolate Blending of `src`.
+fn styled(src: &Node, look: &Appearance, path: PathData, outline: bool) -> Node {
+    let mut appearance = Appearance { items: look.items.clone(), ..Default::default() };
     if outline {
         // The edges are hairlines with the paint, opacity, blend mode and overprint of the top fill
         // that paints, or of the top stroke that paints when no fill does.
-        let layer = shown_item(&src.appearance);
+        let layer = shown_item(&appearance);
         let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), HAIRLINE);
         if let Some(i) = layer {
             (stroke.opacity, stroke.blend) = (i.opacity(), i.blend());
@@ -3077,7 +3109,7 @@ fn filled_front_object(leaves: &[Node], style_of: impl Fn(&Node) -> Option<Node>
     let shapes = leaves.iter().skip(front_shapes_at(leaves)).filter(|l| filled(l) && !stroke(l));
     let kept = shapes.filter_map(|l| {
         let (path, path_rule) = geometry(l)?;
-        let mut shape = styled(l, tidy(path), false);
+        let mut shape = styled(l, &l.appearance, tidy(path), false);
         if let NodeKind::Path { rule, .. } = &mut shape.kind {
             *rule = path_rule;
         }
@@ -3445,6 +3477,100 @@ fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Jo
 fn shown_source(piece: &PathData, joined: &[Joined]) -> Option<usize> {
     let p = po::interior_point(piece)?;
     joined.iter().rev().find(|j| j.bounds.contains(p) && craft_geom::hit::fill_contains(&j.path, j.rule, p)).map(|j| j.source)
+}
+
+/// The places in `shapes` of those that show in each of `pieces`, which Merge leaves of them with `weaves` and
+/// `precision`, in ascending order. A shape with the key of the piece that lies under others there, or beside it,
+/// is not among them. A strip thinner than `craft_pathops::DEFAULT_PRECISION` does not count as showing.
+/// Fails for a precision that is not finite, when the path operations can't tell where one of the shapes shows, and
+/// when finding the pieces takes too many steps, which [`spend_geometry_work`] counts.
+pub fn merged_from(shapes: &[po::Shape], weaves: &[po::Weave], precision: f64, pieces: &[po::Shape]) -> Result<Vec<Vec<usize>>, po::PathOpsError> {
+    if !precision.is_finite() {
+        return Err(po::PathOpsError::NonFinite);
+    }
+    // Merge joins the shapes of one key. With a key of its own, each shape gives the areas where it shows, also those
+    // that are thinner than the precision of Merge, which are a part of a piece when others adjoin them.
+    let apart: Vec<po::Shape> = shapes.iter().zip(0..).map(|(s, key)| po::Shape { key, ..s.clone() }).collect();
+    let areas = po::try_pathfinder_woven(PathfinderOp::Merge, &apart, weaves, precision.min(po::DEFAULT_PRECISION))?;
+    let points = areas.iter().filter_map(|a| Some((a.key as usize, po::interior_point(&a.path)?))).collect();
+    contributors_at(shapes, pieces, points, MAX_CONTRIBUTOR_SCAN)
+}
+
+/// Most steps that [`merged_from`] takes to find the pieces that hold its points. A step is one edge compared with
+/// one point.
+const MAX_CONTRIBUTOR_SCAN: usize = 1 << 24;
+
+/// For each of `pieces`, the places in `shapes` of those with a point in it, in ascending order. `points` has the
+/// place of a shape with each point, which only counts for pieces with the key of that shape. The points and the
+/// edges of the pieces are gone through together, from top to bottom or from left to right, whichever has fewer
+/// edges beside each other. Returns an error if the scan exceeds `limit` edge visits.
+fn contributors_at(
+    shapes: &[po::Shape],
+    pieces: &[po::Shape],
+    mut points: Vec<(usize, kurbo::Point)>,
+    limit: usize,
+) -> Result<Vec<Vec<usize>>, po::PathOpsError> {
+    use kurbo::{Affine, BezPath, ParamCurve as _, PathEl, Shape as _};
+
+    let mut edges = vec![];
+    for (at, piece) in pieces.iter().enumerate() {
+        let mut outline = BezPath::new();
+        for part in &piece.path.subpaths {
+            if part.closed {
+                part.to_bezpath_into(&mut outline);
+            } else {
+                part.closed_for_fill().to_bezpath_into(&mut outline);
+            }
+        }
+        edges.extend(outline.segments().map(|seg| (at, seg.bounding_box(), seg)));
+    }
+    let all = edges.iter().map(|(_, b, _)| *b).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let beside = |length: fn(&Rect) -> f64| edges.iter().map(|(_, b, _)| length(b)).sum::<f64>() / length(&all).max(f64::MIN_POSITIVE);
+    if beside(Rect::width) < beside(Rect::height) {
+        // Swapping the axes reverses each winding number and preserves both fill rules.
+        let swap = Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        for (_, bounds, seg) in &mut edges {
+            *bounds = swap.transform_rect_bbox(*bounds);
+            *seg = swap * *seg;
+        }
+        for (_, p) in &mut points {
+            *p = swap * *p;
+        }
+    }
+
+    edges.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+    points.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut found = vec![BTreeSet::new(); pieces.len()];
+    let (mut pending, mut active, mut left) = (edges.as_slice(), Vec::new(), limit);
+    for (source, p) in points {
+        let reached = pending.partition_point(|(_, b, _)| b.y0 <= p.y);
+        let visits = active.len() + reached;
+        left = left.checked_sub(visits).ok_or(po::PathOpsError::TooComplex)?;
+        if !spend_geometry_work(visits) {
+            return Err(po::PathOpsError::TooComplex);
+        }
+        let (new, rest) = pending.split_at(reached);
+        pending = rest;
+        active.extend_from_slice(new);
+        active.retain(|(_, b, _)| b.y1 >= p.y);
+
+        let key = shapes[source].key;
+        let mut winding = BTreeMap::new();
+        for &(at, bounds, seg) in &active {
+            if pieces[at].key == key && bounds.x0 <= p.x {
+                let w = [PathEl::MoveTo(seg.start()), seg.as_path_el()].winding(p);
+                *winding.entry(at).or_insert(0) += w;
+            }
+        }
+        let contains = |&(at, w): &(usize, i32)| match pieces[at].rule {
+            FillRule::NonZero => w != 0,
+            FillRule::EvenOdd => w % 2 != 0,
+        };
+        if let Some((at, _)) = winding.into_iter().find(contains) {
+            found[at].insert(source);
+        }
+    }
+    Ok(found.into_iter().map(|shapes| shapes.into_iter().collect()).collect())
 }
 
 /// Most segments a live Pathfinder effect takes in, as for the Shape Builder.
@@ -3874,9 +4000,10 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
             return past_budget(nodes, taken_in);
         };
-        let Some(taken) = taken else { return Some(vec![]) };
+        let Some(mut taken) = taken else { return Some(vec![]) };
+        cover_with_white_edges(op, doc, &mut taken.sources);
         let weaves = weaves_of_shapes(op, &raised, by_paint, &taken.shapes, &taken.sources);
-        let Some(faces) = faces_of(e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
+        let Some(faces) = faces_of(doc, e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
         stack = faces;
     }
     Some(stack)
@@ -3902,7 +4029,8 @@ fn traps_over(doc: Option<&Document>, members: &[Arc<Node>], hook: Option<Outlin
         .iter()
         .filter_map(|l| {
             let (path, rule) = geometry(l)?;
-            let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
+            let shown = ShownGradients::of(doc, l);
+            let source = crate::trap::TrapSource::of(path, rule, l, shown.as_ref().map_or(&*l.appearance, |s| &s.placed), doc);
             let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
             Some((l, crate::trap::TrapSource { cover, ..source }))
         })
@@ -3919,9 +4047,11 @@ fn traps_over(doc: Option<&Document>, members: &[Arc<Node>], hook: Option<Outlin
 
 /// The faces that Pathfinder effect `e`, operation `op`, makes of `taken`, woven by `weaves`, for
 /// [`pathfinder_pieces`]. `own_fill`: the group has a visible fill of its own. `style_of` gives the look of the
-/// area of a compound shape. `None` when the path operations refuse the shapes.
+/// area of a compound shape. `None` when the path operations refuse the shapes, or the steps left for 3D geometry
+/// run out.
 #[inline(never)]
 fn faces_of(
+    doc: Option<&Document>,
     e: &Effect,
     op: PathfinderOp,
     taken: OperandShapes,
@@ -3931,7 +4061,14 @@ fn faces_of(
 ) -> Option<Vec<Arc<Node>>> {
     let options = PathfinderEffectOptions::from_params(&e.params);
     let tidy = |path: PathData| tidied(path, &options);
-    let OperandShapes { mut shapes, sources } = taken;
+    let OperandShapes { mut shapes, mut sources } = taken;
+    if matches!(op, PathfinderOp::SoftMix | PathfinderOp::HardMix) {
+        for source in &mut sources {
+            if let Some(shown) = ShownGradients::of(doc, source) {
+                source.appearance = shown.placed.into();
+            }
+        }
+    }
     if op == PathfinderOp::SoftMix {
         let rate = mixing_rate(&e.params);
         let regions = po::regions_woven(&shapes, weaves, options.precision, po::WovenSplit::Order).into_iter();
@@ -3943,6 +4080,7 @@ fn faces_of(
         let faces = regions.filter(|r| !r.path.is_empty()).map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)));
         return Some(faces.collect());
     }
+    let own: Vec<u64> = shapes.iter().map(|s| s.key).collect();
     let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
     // Combine the original shapes if gap closing stops, and report the effect as incomplete.
     if close_shape_gaps(op, &mut shapes, options.precision).is_err() {
@@ -3961,18 +4099,73 @@ fn faces_of(
         };
     let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
     let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
-    let kept = faces.into_iter().filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))));
-    let pieces = kept.map(|r| {
-        let outline = op == PathfinderOp::Outline;
+    let outline = op == PathfinderOp::Outline;
+    // The gradients that fit the sources stay where these show them. The one shape that a shape mode makes is new, so
+    // they fit it.
+    let shown_by = |(source, area_style): (&Node, Option<&Node>)| {
+        if is_shape_mode(op) {
+            return None;
+        }
+        let Some(style) = area_style.filter(|_| outline) else { return ShownGradients::of(doc, source) };
+        let mut area = source.clone();
+        area.appearance = style.appearance.clone();
+        ShownGradients::of(doc, &area)
+    };
+    let shown: Vec<Option<ShownGradients>> = sources.iter().zip(fill_sources.iter().map(Option::as_ref)).map(shown_by).collect();
+    let showing = || {
+        let areas = weaves.iter().flat_map(|w| &w.raised).map(|r| &r.area);
+        let paths: Vec<&PathData> = shapes.iter().map(|s| &s.path).chain(areas).collect();
+        if !spend_union_work(&paths) {
+            return None;
+        }
+        let merged = merged_from(&shapes, weaves, options.precision, &faces);
+        if !spend_geometry_work(0) {
+            return None;
+        }
+        Some(merged.unwrap_or_else(|_| {
+            // The gradients then fit each piece.
+            crate::note_incomplete_effect();
+            vec![vec![]; faces.len()]
+        }))
+    };
+    let shown_in = face_gradients(&faces, &own, &joined, &shown, showing)?;
+    let kept = faces.into_iter().zip(shown_in).filter(|(r, _)| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))));
+    let pieces = kept.map(|(r, gradients)| {
         let src = if outline { fill_source(r.key) } else { &sources[r.key as usize] };
-        let shown = joined.get(&r.key).and_then(|j| sources.get(shown_source(&r.path, j)?));
-        let mut piece = styled(shown.unwrap_or(src), tidy(r.path), outline);
+        let front = joined.get(&r.key).and_then(|j| sources.get(shown_source(&r.path, j)?)).unwrap_or(src);
+        let path = tidy(r.path);
+        let look = piece_look(doc, &front.appearance, &gradients, &path, outline, options.precision);
+        let mut piece = styled(front, &look, path, outline);
         // A stroke that Divide cuts up stays one for a later effect that removes strokes.
         let stroke = op == PathfinderOp::Divide && src.extras().shape_source.is_some_and(|s| s.stroke);
         crate::reshape::keep_source(&mut piece, None, stroke);
         Arc::new(piece)
     });
     Some(pieces.collect())
+}
+
+/// The gradients in `shown` of the shapes that each of `faces`, what a Pathfinder operation leaves of some shapes, is
+/// a piece of: of one shape, or of those that show in it when Merge joins several. `shown` has those of each source,
+/// `own` the source of each shape, and `joined` the keys that several shapes share. `showing` gives the places of the
+/// shapes that show in each face ([`merged_from`]). It is called only when a face of several shapes has such
+/// gradients, and `None` from it is `None` here.
+fn face_gradients<'a>(
+    faces: &[po::Shape],
+    own: &[u64],
+    joined: &HashMap<u64, Vec<Joined>>,
+    shown: &'a [Option<ShownGradients>],
+    showing: impl FnOnce() -> Option<Vec<Vec<usize>>>,
+) -> Option<Vec<Vec<&'a ShownGradients>>> {
+    let of_source = |k: u64| shown.get(k as usize).and_then(Option::as_ref);
+    let spans = |face: &po::Shape| joined.contains_key(&face.key) && of_source(face.key).is_some();
+    let showing = if faces.iter().any(spans) { showing()? } else { vec![] };
+    let of_face = |(at, face): (usize, &po::Shape)| -> Vec<&'a ShownGradients> {
+        if !spans(face) {
+            return of_source(face.key).into_iter().collect();
+        }
+        showing.get(at).into_iter().flatten().filter_map(|i| of_source(*own.get(*i)?)).collect()
+    };
+    Some(faces.iter().enumerate().map(of_face).collect())
 }
 
 /// `path`, a result of a Pathfinder effect with `options`. With Remove Redundant Points it loses the anchors
@@ -4040,23 +4233,14 @@ impl MixModel {
 
 /// The fill of a mixed face: the fills of the shapes `covering` it, back to front, in solid colors,
 /// mixed by `mix` from their amounts of ink. A face with one fill keeps it, and so does one with a
-/// gradient or pattern in front. A gradient keeps its place on the whole shape it comes from.
+/// gradient or pattern in front.
 fn mixed_fill(covering: &[usize], shapes: &[po::Shape], sources: &[Node], mix: impl Fn(&[[f32; 4]]) -> [f32; 4]) -> Paint {
-    let painting = |&si: &usize| {
-        let src = &sources[shapes[si].key as usize];
-        top_painting_fill(&src.appearance).map(|fill| (src, fill.paint()))
-    };
-    let fills: Vec<(&Node, &Paint)> = covering.iter().filter_map(painting).collect();
-    let Some((src, front)) = fills.last() else { return Paint::None };
-    let colors: Vec<Color> = fills.iter().filter_map(|(_, p)| tinted_color(p)).collect();
+    let painting = |&si: &usize| top_painting_fill(&sources[shapes[si].key as usize].appearance).map(AppearanceItem::paint);
+    let fills: Vec<&Paint> = covering.iter().filter_map(painting).collect();
+    let Some(front) = fills.last() else { return Paint::None };
+    let colors: Vec<Color> = fills.iter().filter_map(|p| tinted_color(p)).collect();
     if colors.len() < 2 || front.color().is_none() {
-        let mut paint = (*front).clone();
-        if let Paint::Gradient(g) = &mut paint
-            && let Some(bounds) = src.geometric_bounds()
-        {
-            g.pin(bounds);
-        }
-        return paint;
+        return (*front).clone();
     }
     let model = MixModel::of(&colors);
     let inks: Vec<[f32; 4]> = colors.iter().map(|c| model.inks(*c)).collect();

@@ -1,11 +1,12 @@
 //! Exports whose files would replace the file the document was opened from, when opening it left
-//! things out: the question about replacing files says what is lost, and only its OK writes.
+//! things out: the question about replacing files says what is lost, and only its OK writes. An export
+//! with a read-only file among its files is refused.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{READ_ONLY_LOCATION, Session};
 use vectorcraft_testkit::TempDir;
 
 use super::picks::{answer_dialog, answer_replace, open_dialogs, poll, scripted};
@@ -45,17 +46,21 @@ fn app(background: bool) -> VectorcraftApp {
     app
 }
 
-/// Runs the export `id` to its end: its files are written, or it asks.
-fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
-    let r = match id {
+/// Starts the export `id`.
+fn start(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<(), String> {
+    match id {
         JOINT => stage_joint_assets(app, p.clone(), ("assets.export", p.clone())).and_then(|staged| {
             let asking = ReplaceAsk::new(app, "");
             staged.write(app, asking)
         }),
         "assets.export" | "assets.export3D" => export_files(app, id, p.clone()).map(drop),
         _ => app.run(id, p.clone()).map(drop),
-    };
-    r.unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    }
+}
+
+/// Runs the export `id` to its end: its files are written, or it asks.
+fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
+    start(app, id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     crate::background::wait_all(app);
 }
 
@@ -155,9 +160,58 @@ const REPLACES_DRAWING: &str = "would replace the drawing with another format";
 
 /// Runs `id` with `p` → the error of the command, or of the work it left to the background.
 fn refusal(app: &mut VectorcraftApp, id: &str, p: &Value) -> String {
-    let error = app.run(id, p.clone()).err().unwrap_or_default();
+    let error = start(app, id, p).err().unwrap_or_default();
     crate::background::wait_all(app);
     if error.is_empty() { app.ui.status.clone() } else { error }
+}
+
+/// An export of one file, and one of several files with a read-only file among them, is refused before it writes
+/// anything and without the question about replacing files.
+#[test]
+fn an_export_refuses_a_read_only_file_without_asking() {
+    let rows = json!([{"format": "png", "scale": "1x", "suffix": ""}]);
+    let cases = [
+        ("file.exportAs", json!({"format": "png"}), Some("Art.png")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+        ("file.exportForScreens", json!({"formats": rows, "artboards": [1]}), None),
+        ("file.exportForScreens", json!({"formats": rows}), None),
+        ("assets.export3D", json!({}), None),
+        (JOINT, json!({}), None),
+        ("file.saveForWeb", json!({"format": "png24", "output": "html"}), Some("page.html")),
+    ];
+    for background in [false, true] {
+        for (id, p, file) in &cases {
+            let case = format!("{id} {p}, in the background: {background}");
+            let dir = TempDir::new("read-only-exports-ui");
+            let out = dir.join("out");
+            std::fs::create_dir(&out).unwrap();
+            let mut p = p.clone();
+            match file {
+                Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+                None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let kept = files.last().unwrap_or_else(|| panic!("{case}: {}", app.ui.status)).clone();
+
+            // Only `kept` is there.
+            std::fs::remove_dir_all(&out).unwrap();
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, b"kept").unwrap();
+            let writable = std::fs::metadata(&kept).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(&kept, read_only).unwrap();
+            let error = refusal(&mut app, id, &p);
+            std::fs::set_permissions(&kept, writable).unwrap();
+            let name = kept.file_name().unwrap().to_string_lossy();
+            assert!(error.contains(READ_ONLY_LOCATION) && error.contains(&*name), "{case}: {error}");
+            assert!(open_replace_files(&app).is_none() && open_question(&app).is_none(), "{case}");
+            assert_eq!(files_under(&out), [kept.as_path()], "{case}: nothing is written before the check");
+            assert_eq!(std::fs::read(&kept).unwrap(), b"kept", "{case}");
+        }
+    }
 }
 
 /// A file of an export that is a link to the open drawing under a name of another format is

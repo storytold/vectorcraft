@@ -2362,7 +2362,7 @@ fn folded_anchors(sp: &SubPath) -> usize {
 /// draws more. A one-anchor path has no segments, open or closed, so none of its handles count; an
 /// open path's first incoming and last outgoing handles draw nothing and are not counted either. A
 /// path with no anchors is a point at the origin.
-fn point_of(sp: &SubPath) -> Option<Point> {
+pub fn point_of(sp: &SubPath) -> Option<Point> {
     let Some(f) = sp.anchors.first() else {
         return Some(Point::ZERO);
     };

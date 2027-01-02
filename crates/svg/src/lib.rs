@@ -117,7 +117,9 @@
 //! `<textPath>` becomes type on a path (`startOffset`, `side`), vertical `writing-mode` type on a
 //! vertical path; per-character `x`/`y`/`dx`/`dy`/`rotate`, `baseline-shift`, numeric weights,
 //! letter and word spacing become character attributes (line breaks, kerning, baseline shift,
-//! rotation and style names).
+//! rotation and style names). Positions, `textLength` and stroke lengths in percent are of the
+//! viewport around the text, including a nested `<svg>` or a `<symbol>` sized by its `<use>`. A top-level
+//! `<use>` that shows a text joins the layer below it, as a top-level `<text>` does.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -360,9 +362,10 @@ pub struct ExportOptions {
     pub encoding: Encoding,
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
-    /// its licence allows (whole where it forbids subsetting or the type has the marks of Thai, Lao,
-    /// Khmer, Myanmar, Tibetan or an Indic script or the joined letters of Mongolian or Phags-pa,
-    /// which a subset can't set, left out where it forbids embedding). Not with outlined text or the
+    /// its licence allows (whole where it forbids subsetting or the type has the marks of a script
+    /// written from left to right, such as Thai or an Indic script, the joined letters of Mongolian or
+    /// Phags-pa, an accent on a letter the font has no composed form for, or an old Korean syllable in
+    /// jamo, which a subset can't set, left out where it forbids embedding). Not with outlined text or the
     /// Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
     /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs
     /// the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a

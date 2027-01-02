@@ -1276,7 +1276,9 @@ fn row_id_owned(s: &mut Session, name: &str, kind: &str) -> u64 {
 }
 
 /// A document saved with links in its stored brushes opens with them reported by the ids the list
-/// gives them, and a library entry that does not read as a brush is kept as it was.
+/// gives them, and a library entry that does not read as a brush is kept as it was. So are the fields of
+/// the other entries that their brushes do not have, in an entry whose art gets ids on opening and in one
+/// whose link changes.
 #[test]
 fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let dir = Folder::new("brush-open");
@@ -1284,6 +1286,10 @@ fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let odd = json!({"name": "Odd", "type": "unknown", "art": {"id": 3}});
     s.edit("Odd brush", |d, _| {
         if let Some(list) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+            for entry in list.iter_mut().filter(|entry| entry["name"] == "Specks" || entry["name"] == "Band") {
+                entry["later"] = json!(1);
+                entry["art"]["later"] = json!(2);
+            }
             list.push(odd.clone());
         }
         Ok(())
@@ -1301,6 +1307,10 @@ fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     let doc = &s.doc().unwrap().doc;
     let stored = doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap();
     assert_eq!(stored.last(), Some(&odd), "the unreadable entry is left as it was");
+    for name in ["Specks", "Band"] {
+        let entry = stored.iter().find(|entry| entry["name"] == name).unwrap();
+        assert_eq!([&entry["later"], &entry["art"]["later"]], [&json!(1), &json!(2)], "{name}");
+    }
     assert!(doc.mounted_art.is_empty());
 }
 
@@ -2176,33 +2186,43 @@ fn an_svg_warns_only_of_the_links_that_still_show_a_placeholder() {
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
 /// under a path that no longer exists → its path.
 fn imported_with_placed_file(dir: &Folder) -> String {
-    imported_with_placed_file_on(dir, "0.56 0.56 0.87 rg 20 50 60 30 re f")
+    imported_with_placed_file_on(dir, "0.56 0.56 0.87 rg 20 50 60 30 re f", true)
 }
 
-/// [`imported_with_placed_file`] whose PDF part draws `page`.
-fn imported_with_placed_file_on(dir: &Folder, page: &str) -> String {
+/// [`imported_with_placed_file`] whose PDF part draws `page`, and whose data keeps a preview of the
+/// placed file or none (`preview`).
+fn imported_with_placed_file_on(dir: &Folder, page: &str, preview: bool) -> String {
     use vectorcraft_testkit::ai;
     std::fs::create_dir_all(dir.0.join("src")).unwrap();
-    let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n(/no/such/folder/src/photo.png)`\n\
+    let pixels = "%AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n";
+    let place = format!(
+        "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n(/no/such/folder/src/photo.png)`\n\
          %%IncludeFile:/no/such/folder/src/photo.png\n%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n(src/)\n\
-         %AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content\n%AI26_BeginPlacedObjectPreview\n\
-         2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
+         %AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content\n{}~\n%AI5_EndPlace\n",
+        if preview { pixels } else { "" }
+    );
     let doc_path = dir.file("poster.ai");
-    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", place));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &place));
     write(&doc_path, &ai::ai(data.as_bytes(), page));
     doc_path
 }
 
-/// A picture an imported `.ai` file links to shows its PDF part's copy while the file is missing,
-/// also after the document is saved and opened again. Once the file is found its pixels show, and
-/// the document keeps a preview of the usual size, not the copy.
+/// A picture an imported `.ai` file links to, with a preview or without one, shows its PDF part's
+/// copy while the file is missing, also after the document is saved and opened again. Once the file is
+/// found its pixels show, and the document keeps a preview of the usual size, not the copy.
 #[test]
 fn a_missing_link_of_an_imported_file_shows_the_pdf_parts_copy_until_it_is_found() {
+    for preview in [true, false] {
+        shows_the_pdf_parts_copy_until_it_is_found(preview);
+    }
+}
+
+fn shows_the_pdf_parts_copy_until_it_is_found(preview: bool) {
     let dir = Folder::new("imported-page-copy");
     // The PDF part draws 300 × 150 pixels where the picture is.
     let samples = "0f".repeat(38 * 150);
     let page = format!("q 60 0 0 30 20 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q");
-    let doc_path = imported_with_placed_file_on(&dir, &page);
+    let doc_path = imported_with_placed_file_on(&dir, &page, preview);
     let shown = |s: &Session| {
         let doc = &s.doc().unwrap().doc;
         let mut found = vec![];

@@ -1953,6 +1953,35 @@ fn resizing_outside_or_straddling_artboard_keeps_fixed_edge_and_never_collapses(
     assert!((x1 - da.x1).abs() < 1e-4, "moving right edge clamps to da.x1: {x1} vs {}", da.x1);
 }
 
+/// A resize that Shift keeps in proportion stops at the edge of the drawing area with its proportions. One that
+/// Alt makes from the center stops on both sides once either side reaches the edge.
+#[test]
+fn a_proportional_or_centered_resize_stops_whole_at_the_edge_of_the_drawing_area() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let right = d.drawing_area().x1;
+    // 300 × 200 pt, its right side 100 pt from the edge.
+    let board = Rect::new(right - 400.0, 0.0, right - 100.0, 200.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: board, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { allow_snapping: false, ..cx(&d, &s, &p) };
+    let keys = |shift, alt| Mods { shift, alt, ..Default::default() };
+    let wide = Rect::new(right - 500.0, 0.0, right, 200.0);
+    for (handle, mods, by, want) in [
+        (Handle::BottomRight, keys(true, false), Vec2::new(600.0, 400.0), Rect::new(right - 400.0, 0.0, right, 800.0 / 3.0)),
+        (Handle::Right, keys(false, true), Vec2::new(600.0, 0.0), wide),
+        (Handle::Left, keys(false, true), Vec2::new(-600.0, 0.0), wide),
+        (Handle::BottomRight, keys(true, true), Vec2::new(600.0, 400.0), Rect::from_center_size(wide.center(), (500.0, 1000.0 / 3.0))),
+    ] {
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        let from = handle.pos(board);
+        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+        let to = from + by;
+        let got = preview_rect(&t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods)));
+        let apart = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(apart.iter().all(|d| d.abs() < 1e-6), "{handle:?} with {mods:?}: {got:?}, not {want:?}");
+    }
+}
+
 #[test]
 fn moving_wide_artboards_clamps_fitting_axis_independently() {
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);

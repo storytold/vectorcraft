@@ -13,14 +13,14 @@ use super::{add, doc, rect_node};
 use crate::*;
 
 /// A rectangle over `r` linking to `url`.
-fn linked(r: Rect, url: &str) -> Node {
+pub(super) fn linked(r: Rect, url: &str) -> Node {
     let mut n = rect_node(r, Color::rgb(1.0, 0.0, 0.0));
     n.edit_attrs(|a| a.url = url.into());
     n
 }
 
 /// Each link annotation of each page: its URI and its rectangle (PDF space, y up).
-fn links(pdf: &[u8]) -> Vec<Vec<(String, [f32; 4])>> {
+pub(super) fn links(pdf: &[u8]) -> Vec<Vec<(String, [f32; 4])>> {
     let file = Pdf::new(Arc::new(pdf.to_vec())).unwrap();
     file.pages()
         .iter()
@@ -41,7 +41,7 @@ fn links(pdf: &[u8]) -> Vec<Vec<(String, [f32; 4])>> {
         .collect()
 }
 
-fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+pub(super) fn near(a: [f32; 4], b: [f32; 4]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
 }
 

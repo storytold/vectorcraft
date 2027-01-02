@@ -101,14 +101,30 @@ thread_local! {
     static BAND_FALLBACK_IMAGES: std::cell::RefCell<Option<BandFallbackImages>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Images that hold a Rasterize band fallback, by the address of their encoded bytes, how many
-/// fallbacks were given to them, and the ones drawn since. A weak pointer keeps an address from
-/// being reused for other bytes while the scope runs.
-#[derive(Default)]
-struct BandFallbackImages {
-    images: std::collections::HashMap<*const Vec<u8>, std::sync::Weak<Vec<u8>>>,
+/// Images that hold a Rasterize band fallback, by the address of their encoded bytes (as a number, so
+/// that the scope can be carried to another thread: [`band_fallback_images`]), how many fallbacks were
+/// given to them, and the ones drawn since. A weak pointer keeps an address from being reused for other
+/// bytes while the scope runs.
+#[derive(Clone, Default)]
+pub(crate) struct BandFallbackImages {
+    images: std::collections::HashMap<usize, std::sync::Weak<Vec<u8>>>,
     given: u64,
-    drawn: std::collections::HashSet<*const Vec<u8>>,
+    drawn: std::collections::HashSet<usize>,
+}
+
+/// The address of `bytes`, as a key of [`BandFallbackImages`].
+fn band_key(bytes: &std::sync::Arc<Vec<u8>>) -> usize {
+    std::sync::Arc::as_ptr(bytes) as usize
+}
+
+/// The band fallback images of this thread ([`with_band_fallback_images`]), for [`crate::carry`].
+pub(crate) fn band_fallback_images() -> Option<BandFallbackImages> {
+    BAND_FALLBACK_IMAGES.with_borrow(|images| images.clone())
+}
+
+/// Sets the band fallback images of this thread ([`band_fallback_images`]).
+pub(crate) fn set_band_fallback_images(images: Option<BandFallbackImages>) {
+    BAND_FALLBACK_IMAGES.replace(images);
 }
 
 /// Runs `f` while the images made in it record whether they hold a Rasterize band fallback
@@ -131,10 +147,10 @@ pub fn with_band_fallback_images<R>(f: impl FnOnce() -> R) -> R {
 fn carry_band_fallback(from: &std::sync::Arc<Vec<u8>>, to: &std::sync::Arc<Vec<u8>>) {
     BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
         if let Some(s) = scope
-            && s.images.contains_key(&std::sync::Arc::as_ptr(from))
+            && s.images.contains_key(&band_key(from))
         {
-            s.drawn.insert(std::sync::Arc::as_ptr(from));
-            s.images.entry(std::sync::Arc::as_ptr(to)).or_insert_with(|| std::sync::Arc::downgrade(to));
+            s.drawn.insert(band_key(from));
+            s.images.entry(band_key(to)).or_insert_with(|| std::sync::Arc::downgrade(to));
         }
     });
 }
@@ -159,7 +175,7 @@ pub fn give_band_fallbacks<'a>(count: u64, images: impl IntoIterator<Item = &'a 
         {
             scope.given = scope.given.wrapping_add(count);
             for bytes in images {
-                scope.images.entry(std::sync::Arc::as_ptr(bytes)).or_insert_with(|| std::sync::Arc::downgrade(bytes));
+                scope.images.entry(band_key(bytes)).or_insert_with(|| std::sync::Arc::downgrade(bytes));
             }
         }
     });
@@ -168,7 +184,7 @@ pub fn give_band_fallbacks<'a>(count: u64, images: impl IntoIterator<Item = &'a 
 /// Whether the image whose encoded bytes are `bytes` holds a Rasterize band fallback
 /// ([`give_band_fallbacks`]).
 pub fn holds_band_fallback(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.contains_key(&std::sync::Arc::as_ptr(bytes))))
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.contains_key(&band_key(bytes))))
 }
 
 /// Forgets the images whose encoded bytes are `images`, which the export leaves out: they hold no
@@ -178,7 +194,7 @@ pub fn leave_out_band_fallback_images<'a>(images: impl IntoIterator<Item = &'a s
     BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
         if let Some(scope) = scope {
             for bytes in images {
-                scope.images.remove(&std::sync::Arc::as_ptr(bytes));
+                scope.images.remove(&band_key(bytes));
             }
         }
     });
@@ -188,7 +204,9 @@ pub fn leave_out_band_fallback_images<'a>(images: impl IntoIterator<Item = &'a s
 /// drawn nor has its bytes among `present`: its pixels went into an image the scope did not
 /// record. `false` outside [`with_band_fallback_images`].
 pub fn band_fallback_image_lost(present: &std::collections::HashSet<*const Vec<u8>>) -> bool {
-    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.keys().any(|k| !s.drawn.contains(k) && !present.contains(k))))
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| {
+        scope.as_ref().is_some_and(|s| s.images.keys().any(|k| !s.drawn.contains(k) && !present.contains(&(*k as *const Vec<u8>))))
+    })
 }
 
 /// Counts a Rasterize band fallback when the image drawn holds one ([`holds_band_fallback`]).
@@ -199,7 +217,7 @@ pub(crate) fn note_band_fallback_image<'a>(bytes: impl FnOnce() -> Option<&'a st
     let Some(bytes) = bytes() else { return };
     let held = BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
         scope.as_mut().is_some_and(|s| {
-            let key = std::sync::Arc::as_ptr(bytes);
+            let key = band_key(bytes);
             s.images.contains_key(&key) && {
                 s.drawn.insert(key);
                 true

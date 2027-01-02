@@ -10,13 +10,13 @@ use std::str::Chars;
 use std::sync::Arc;
 use vectorcraft_color::Paint;
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_doc::clipnest::Clip;
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
 use super::cid::{Base, Known, Unsure, extends_unicode};
-use super::graphics::{GState, MAX_APART, paint_bytes};
+use super::graphics::{ColorCounts, GState, MAX_APART, ends_key, paint_bytes};
 use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Live, Obj, Op, PsError, Res, ps_err};
 use super::predefined_cmap::Decoded;
@@ -1440,8 +1440,9 @@ impl Interp<'_> {
     /// the codes `kshow` gives its procedure, one for each code. When `made` draws [`Draw::Path`] the
     /// type's glyph outlines are added to the current path, placed as the type would be
     /// (`charpath`). Moves along the baseline are kept as tracking, in one text object, but for
-    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts. → whether type
-    /// shows: a mesh pattern doesn't paint type.
+    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts. Each letter is a
+    /// text object when `kshow`'s procedure gives letters that show another matrix, paint or clip. →
+    /// whether type shows: a mesh pattern doesn't paint type.
     fn show_codes<C: Copy + Into<i64>>(
         &mut self,
         codes: &Decoded,
@@ -1464,8 +1465,6 @@ impl Interp<'_> {
             // the fallback font keep the Kerning of 0 their widths are measured with.
             set_kerning(&mut t, None);
         }
-        // `kshow`'s procedure can change it, and the type keeps the paint it has now.
-        let shading = self.g.shading.clone();
         let paints = !self.g.paint.is_none() && !self.g.null;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let natural = MeasuredCodes::new(&typed, &layout, widths, size);
@@ -1484,17 +1483,16 @@ impl Interp<'_> {
         if !(total.x.is_finite() && total.y.is_finite()) {
             return ps_err("undefinedresult", "a show");
         }
-        let across = moves.iter().any(|m| m.2.abs() > size * 1e-3);
+        let apart = appearances.differ() || moves.iter().any(|m| m.2.abs() > size * 1e-3);
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
         let line = CodeLine { at, vertical, widths, moves: &moves, xf };
-        let pushed = if across {
-            // Each code is set as type of its own.
+        let pushed = if apart {
             drop(t);
-            self.place_codes_across(codes, line, appearances, Made { draw, shown }, &mut painted)?
+            self.place_codes_apart(codes, line, appearances, Made { draw, shown }, &mut painted)?
         } else {
-            let visible = appearances.into_visibility(draw);
+            let (visible, first) = appearances.into_visibility(draw);
             // Codes without a character, and unread names read as spaces, count where they have paint. The
             // other codes count once the type they are in is made.
             let mut chars = text.chars();
@@ -1505,7 +1503,9 @@ impl Interp<'_> {
                 }
             }
             if painted && !text.trim().is_empty() {
-                self.place_code_stretches(line, (t, natural, typed), shading, &visible, Made { draw, shown })?
+                KernAppearance::apply_if(first, self, |interp| {
+                    interp.place_code_stretches(line, (t, natural, typed), &visible, Made { draw, shown })
+                })?
             } else {
                 0
             }
@@ -1537,6 +1537,7 @@ impl Interp<'_> {
         let mut moves = Vec::with_capacity(codes.codes.len());
         let mut appearances = KernAppearances::new();
         let kerned = spacing.runs_between(codes);
+        let mut chars = codes.text.chars();
         let mut k = 0;
         let mut pen = at;
         for (i, &(code, n)) in codes.codes.iter().enumerate() {
@@ -1548,6 +1549,7 @@ impl Interp<'_> {
             let mut d = spacing.advance(i, i64::from(code), em(own));
             if kerned {
                 appearances.capture(self)?;
+                self.note_kshow_letter(take_chars(&mut chars, n), pen, f1)?;
             }
             d += self.kern(spacing, kern, i, pen + d)?;
             pen += d;
@@ -1561,8 +1563,19 @@ impl Interp<'_> {
         Ok((moves, appearances))
     }
 
-    /// Place codes whose moves cross the baseline.
-    fn place_codes_across(
+    /// Note `letter`, which `kshow` paints at `pen` before its procedure runs, though it is placed later. `em`
+    /// takes text space to user space. Glyphs are looked for as far as an em around their em square.
+    fn note_kshow_letter(&mut self, letter: &str, pen: Point, em: Affine) -> Res {
+        if !self.awaits_first_art() || letter.trim().is_empty() || self.g.paint.is_none() {
+            return Ok(());
+        }
+        let xf = self.xf() * Affine::translate(pen.to_vec2()) * em;
+        self.painted_clips(xf.transform_rect_bbox(Rect::new(-1.0, -1.0, 2.0, 2.0))).map(drop)
+    }
+
+    /// Place each code as type of its own, in the state its letter was shown in: codes whose moves cross the
+    /// baseline, or whose letters differ ([`KernAppearances::differ`]).
+    fn place_codes_apart(
         &mut self,
         codes: &Decoded,
         line: CodeLine<'_>,
@@ -1573,13 +1586,14 @@ impl Interp<'_> {
         let CodeLine { at, vertical, widths, moves, .. } = line;
         let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept.is_some());
+        let noted = !appearances.states.is_empty();
         let mut pushed = 0;
-        // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
+        // Where the file puts the next character.
         let mut pen = at;
         let mut chars = codes.text.chars();
         for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
             let c: String = chars.by_ref().take(n).collect();
-            let mut place = |interp: &mut Self| -> Res<bool> {
+            let place = |interp: &mut Self| -> Res<bool> {
                 let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
                 *painted |= visible;
                 if !visible || c.trim().is_empty() {
@@ -1595,7 +1609,7 @@ impl Interp<'_> {
                 }
                 let bytes = run_paint_bytes(&t);
                 interp.keep(bytes)?;
-                let added = interp.push_type(t, interp.g.shading.clone())?;
+                let added = interp.push_type(t, noted)?;
                 if added {
                     pushed += 1;
                 } else {
@@ -1603,10 +1617,7 @@ impl Interp<'_> {
                 }
                 Ok(added)
             };
-            let placed = match appearances.next() {
-                Some(appearance) => appearance.apply(self, place),
-                None => place(self),
-            }?;
+            let placed = KernAppearance::apply_if(appearances.next(), self, place)?;
             if placed {
                 shown.push(i..i + 1);
             }
@@ -1615,15 +1626,8 @@ impl Interp<'_> {
         Ok(pushed)
     }
 
-    /// Place stretches along the baseline.
-    fn place_code_stretches(
-        &mut self,
-        line: CodeLine<'_>,
-        set: (TextObject, MeasuredCodes, Typed<'_>),
-        shading: Option<(DictRef, Affine)>,
-        visible: &[bool],
-        made: Made,
-    ) -> Res<usize> {
+    /// Place stretches along the baseline, in the state in force: for a `kshow`, that of its first letter.
+    fn place_code_stretches(&mut self, line: CodeLine<'_>, set: (TextObject, MeasuredCodes, Typed<'_>), visible: &[bool], made: Made) -> Res<usize> {
         let CodeLine { vertical, widths, moves, xf, .. } = line;
         let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept.is_some());
@@ -1631,10 +1635,9 @@ impl Interp<'_> {
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let typed_text = typed.shown();
         let codes = typed.codes;
-        let stretches = ordered_stretches(&typed, moves, &natural.advances, size, vertical, kept);
+        let stretches = ordered_stretches(&typed, moves, visible, &natural.advances, size, vertical, kept);
         let mut pushed = 0;
-        // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
-        // have changed the paint and the matrix since.
+        // The whole type, or its style and transform for each stretch.
         let (mut whole, blank) = if stretches.len() == 1 {
             (Some((t, natural, typed)), None)
         } else {
@@ -1652,7 +1655,7 @@ impl Interp<'_> {
         let mut chars = typed_text.chars();
         for stretch in stretches {
             let part = take_chars(&mut chars, stretch.chars);
-            if part.trim().is_empty() {
+            if stretch.hidden || part.trim().is_empty() {
                 continue;
             }
             let own = codes.get(stretch.codes.clone()).unwrap_or_default();
@@ -1694,7 +1697,7 @@ impl Interp<'_> {
                 // The path has only the outlines of the type.
                 self.unalloc(kept_bytes);
                 true
-            } else if self.push_type(t, shading.clone())? {
+            } else if self.push_type(t, !visible.is_empty())? {
                 pushed += 1;
                 true
             } else {
@@ -1713,9 +1716,11 @@ impl Interp<'_> {
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
-    /// characters are placed in the type's own space. `shading`: the graphics state's when it was
-    /// painted. Whether it was added.
-    fn push_type(&mut self, mut t: TextObject, shading: Option<(DictRef, Affine)>) -> Res<bool> {
+    /// characters are placed in the type's own space. `noted`: whether its letters were noted as art
+    /// when they were painted ([`Self::code_moves`]). Whether it was added.
+    fn push_type(&mut self, mut t: TextObject, noted: bool) -> Res<bool> {
+        // All of its runs are in the same paint.
+        let colors = t.runs.first().map(|run| ColorCounts::of_paint(&run.style.fill)).unwrap_or_default();
         let to_type = t.xf.inverse();
         if to_type.is_finite() {
             for run in &mut t.runs {
@@ -1728,15 +1733,19 @@ impl Interp<'_> {
         let node = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
         let clips = match node.visual_bounds() {
             Some(area) => {
-                let now = std::mem::replace(&mut self.g.shading, shading);
+                let transfer = self.g.transfer.clone();
+                // The functions set now can be newer than the letters.
+                if noted {
+                    self.g.transfer = None;
+                }
                 let clips = self.painted_clips(area.inflate(reach, reach));
-                self.g.shading = now;
+                self.g.transfer = transfer;
                 clips?
             }
             None => Some(self.g.clips.clone()),
         };
         let Some(clips) = clips else { return Ok(false) };
-        Ok(self.out.push(node, &clips).is_some())
+        Ok(self.out.push_colored(node, &clips, colors).is_some())
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).
@@ -2120,6 +2129,28 @@ impl KernAppearance {
         })
     }
 
+    /// Does a letter drawn in this state show?
+    fn shows(&self) -> bool {
+        !self.paint.is_none() && !self.null
+    }
+
+    /// Are the matrix, the paint, the ends of its gradient and the clips of this state those of `other`?
+    fn draws_as(&self, other: &Self) -> bool {
+        let ends = |state: &Self| state.shading.as_ref().map(|(sh, m)| (ends_key(sh), *m));
+        self.ctm == other.ctm
+            && self.paint == other.paint
+            && ends(self) == ends(other)
+            && self.clips.iter().map(|c| c.id).eq(other.clips.iter().map(|c| c.id))
+    }
+
+    /// Run `f` in the state `appearance`, or in the state `interp` is in when that is `None`.
+    fn apply_if<'a, R>(appearance: Option<Self>, interp: &mut Interp<'a>, f: impl FnOnce(&mut Interp<'a>) -> R) -> R {
+        match appearance {
+            Some(appearance) => appearance.apply(interp, f),
+            None => f(interp),
+        }
+    }
+
     fn apply<'a, R>(mut self, interp: &mut Interp<'a>, f: impl FnOnce(&mut Interp<'a>) -> R) -> R {
         self.swap(&mut interp.g);
         let result = f(interp);
@@ -2148,9 +2179,18 @@ impl KernAppearances {
         Self { states: VecDeque::new(), room: Live::new(0) }
     }
 
-    /// Release the captured states and keep whether each code has paint or adds an outline.
-    fn into_visibility(self, draw: Draw) -> Vec<bool> {
-        self.states.into_iter().map(|state| draw == Draw::Path || (!state.paint.is_none() && !state.null)).collect()
+    /// Whether each code has paint or adds an outline, and the state of the first letter. The other states
+    /// are released.
+    fn into_visibility(mut self, draw: Draw) -> (Vec<bool>, Option<KernAppearance>) {
+        let visible = self.states.iter().map(|state| draw == Draw::Path || state.shows()).collect();
+        (visible, self.states.pop_front())
+    }
+
+    /// Does a letter that shows have another matrix, paint or clip than the first one, or is the first one
+    /// hidden? Letters in one text object have the state of the first.
+    fn differ(&self) -> bool {
+        let Some(first) = self.states.front() else { return false };
+        self.states.iter().any(|letter| letter.shows() && !(first.shows() && letter.draws_as(first)))
     }
 
     /// Keep the state that `interp` is in for the next letter.
@@ -3409,15 +3449,18 @@ struct Stretch {
     chars: usize,
     /// How far the codes before them move the point (user space).
     lead: Vec2,
+    /// Do they paint nothing? `kshow`'s procedure can hide a letter.
+    hidden: bool,
 }
 
 /// The codes `codes` (each a value and how many characters it stands for), moving the point as
 /// `moves` says, in stretches whose characters tracking keeps in their places at size `size`:
-/// another starts at a character farther from the one before it than [`TRACKING`] reaches.
+/// another starts at a character farther from the one before it than [`TRACKING`] reaches, and
+/// where characters that show meet hidden ones (`visible`: whether each code of a `kshow` shows).
 /// In text with right-to-left characters, split after a backward move.
-fn stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64) -> Vec<Stretch> {
+fn stretches(typed: &Typed, moves: &[Move], visible: &[bool], natural: &[f64], size: f64) -> Vec<Stretch> {
     let mut out = Vec::new();
-    let mut stretch = Stretch { codes: 0..0, chars: 0, lead: Vec2::ZERO };
+    let mut stretch = Stretch { codes: 0..0, chars: 0, lead: Vec2::ZERO, hidden: false };
     let mut pen = Vec2::ZERO;
     // The characters before this code, and how far the last one's place is from its advance.
     let (mut k, mut extra) = (0, 0.0);
@@ -3426,9 +3469,11 @@ fn stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64) -> Vec<S
         if n > 0 {
             let joins_mark = typed.is_turned() && mark;
             let back = typed.is_turned() && !mark && group_along < 0.0;
-            if stretch.chars > 0 && (back || !TRACKING.contains(&tracking(extra, size))) {
-                out.push(std::mem::replace(&mut stretch, Stretch { codes: i..i, chars: 0, lead: pen }));
+            let hidden = visible.get(i) == Some(&false);
+            if stretch.chars > 0 && (back || hidden != stretch.hidden || !TRACKING.contains(&tracking(extra, size))) {
+                out.push(std::mem::replace(&mut stretch, Stretch { codes: i..i, chars: 0, lead: pen, hidden }));
             }
+            stretch.hidden = hidden;
             if !joins_mark || stretch.chars == 0 {
                 (group_along, extra) = (0.0, 0.0);
             }
@@ -3447,8 +3492,8 @@ fn stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64) -> Vec<S
 }
 
 /// Split reordered stretches into groups that can keep their drawn order.
-fn ordered_stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64, vertical: bool, kept: bool) -> Vec<Stretch> {
-    let stretches = stretches(typed, moves, natural, size);
+fn ordered_stretches(typed: &Typed, moves: &[Move], visible: &[bool], natural: &[f64], size: f64, vertical: bool, kept: bool) -> Vec<Stretch> {
+    let stretches = stretches(typed, moves, visible, natural, size);
     if !typed.is_turned() {
         return stretches;
     }
@@ -3481,9 +3526,9 @@ fn one_by_one<'a>(stretch: Stretch, part: &'a str, codes: &'a [(u32, usize)], mo
     code_groups(part, codes).map(move |(own, chars)| {
         let codes = start + own.start..start + own.end;
         let moved: Vec2 = moves.get(codes.clone()).unwrap_or_default().iter().map(|m| m.0).sum();
-        let stretch = Stretch { codes, chars, lead };
+        let group = Stretch { codes, chars, lead, hidden: stretch.hidden };
         lead += moved;
-        stretch
+        group
     })
 }
 

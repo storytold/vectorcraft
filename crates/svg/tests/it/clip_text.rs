@@ -210,6 +210,14 @@ fn a_use_of_a_text_in_a_clip_path_clips_where_the_use_places_it() {
     let (clip, _) = clip_group(&top(&d)[0]);
     let NodeKind::Text(t) = &clip.kind else { panic!("only the displayed use: {:?}", clip.kind) };
     assert!(t.xf.translation().to_point().distance(Point::new(80.0, 120.0)) < 1e-9, "{:?}", t.xf);
+    // Positions in percent are of the viewport around the clip path, here that of a nested `<svg>`.
+    let d = open(
+        r##"<defs><text id="t" font-size="50">HI</text></defs><svg width="200" height="100" overflow="visible">
+        <clipPath id="c"><use href="#t" x="50%" y="80%"/></clipPath><rect width="200" height="100" clip-path="url(#c)"/></svg>"##,
+    );
+    let (clip, _) = clip_group(&top(&d)[0]);
+    let NodeKind::Text(t) = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert!(t.xf.translation().to_point().distance(Point::new(100.0, 80.0)) < 1e-9, "{:?}", t.xf);
     // The same text drawn as well as used in a clip path.
     let d = open(
         r##"<text id="t" x="0" y="100" font-size="50">HI</text>

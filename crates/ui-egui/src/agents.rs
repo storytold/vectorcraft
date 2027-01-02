@@ -263,6 +263,12 @@ impl Agents {
         self.switch.allows(self.connect_agents)
     }
 
+    /// Whether the settings let automation control the window: agents may use VectorCraft ([`Self::allowed`]) and Allow
+    /// Agent Control is on.
+    pub(crate) fn lets_control(&self) -> bool {
+        self.allowed() && self.settings.allow_agent_control
+    }
+
     /// The saved settings with “Let AI agents use this window”, as `prefs.agents` answers and Preferences edits them.
     fn saved(&self) -> Value {
         let mut value = serde_json::to_value(&self.settings).unwrap_or_else(|_| json!({}));
@@ -278,6 +284,14 @@ impl Agents {
         self.settings = settings;
         self.connect_agents = connect_agents;
         Ok(())
+    }
+
+    /// Takes the settings that another window saved since the last read ([`Self::with_reload`]).
+    fn follow_settings(&mut self) {
+        if let Some((settings, connect_agents)) = self.reload.as_ref().and_then(|reload| reload()) {
+            self.settings = settings;
+            self.connect_agents = connect_agents;
+        }
     }
 }
 
@@ -339,16 +353,15 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     app.end_any_file(ctx);
     let Some(agents) = app.agents.as_mut() else { return };
-    if let Some((settings, connect_agents)) = agents.reload.as_ref().and_then(|reload| reload()) {
-        agents.settings = settings;
-        agents.connect_agents = connect_agents;
-    }
+    agents.follow_settings();
     let allowed = agents.allowed();
     let Some(link) = agents.link.as_mut() else { return };
     let update = link.sync(allowed.then_some(&agents.settings), &WindowHost::of(ctx));
     if update.stopped {
         app.channel = None;
         app.deferred_control = None;
+        // The next frame stops a script that automation started ([`stop_refused_script`]), also one that waits for an answer.
+        ctx.request_repaint();
     }
     if let Some(requests) = update.requests {
         app.channel = Some(ControlChannel::new(requests));
@@ -364,6 +377,22 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     app.set_agent_folders(folders);
+}
+
+/// Before each slice of a script: stops a script that automation started once the saved settings no longer let automation
+/// control the window, and the slice ends the run with its changes undone. While the link manages the control channel,
+/// every request of automation runs under automation roots, so the scripts that automation started are the ones that
+/// started under them ([`vectorcraft_engine::Session::script_started_confined`]). A window started with `--control` keeps
+/// its scripts.
+pub(crate) fn stop_refused_script(app: &mut VectorcraftApp) {
+    if !app.session.script_started_confined() {
+        return;
+    }
+    let Some(agents) = app.agents.as_mut().filter(|agents| agents.link.is_some()) else { return };
+    agents.follow_settings();
+    if !agents.lets_control() {
+        app.session.script_request_stop();
+    }
 }
 
 /// Turns “Let agents use files outside their folders” on or off and saves it: Preferences calls this for what a person

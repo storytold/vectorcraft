@@ -129,7 +129,7 @@ fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
     members.for_each(|c| note_reshaped_instances(c, inside, out));
 }
 
-/// Counts the objects of type with visible characters that art shows.
+/// Counts the objects of type that draw something ([`texts::draws`]) that art shows.
 struct ShownType<'a> {
     /// The art of the document's symbols, by name.
     art: HashMap<&'a str, &'a Node>,
@@ -165,7 +165,7 @@ impl<'a> ShownType<'a> {
             return 1;
         }
         match &n.kind {
-            NodeKind::Text(t) => usize::from(!t.plain_text().trim().is_empty()),
+            NodeKind::Text(t) => usize::from(texts::draws(n, t)),
             NodeKind::SymbolInstance { symbol, .. } => self.in_symbol(symbol, nest),
             _ => {
                 let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
@@ -496,6 +496,7 @@ impl<'a> Writer<'a> {
     /// had a piece of it, and that charge falls to what baking made of the pieces that there are.
     /// Art placed at the document's own size ([`Self::places_at_full_size`]) is looked through with its
     /// opacity masks ([`Self::node_on_canvas`]), which count then too.
+    #[inline(never)]
     fn place_expanded_instance(&mut self, n: &Node, symbol: &str, xf: Affine, source: &Arc<Node>, on_layers: bool) -> Option<(Arc<Node>, StyledMap)> {
         let live = self.placing_doc(symbol);
         let full = self.places_at_full_size(symbol);
@@ -668,7 +669,8 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// `art` baked with live and mounted symbols, keeping hidden members.
+    /// `art` baked with live and mounted symbols, keeping hidden members. The containers whose hidden members
+    /// are without the effects of the others then are added to [`Self::hidden_moved`].
     /// Returns `None` when baking doesn't change the art. If baking leaves out copies at the anchor
     /// limit, the whole room counts as made and the writer warns. Blend steps that were made and then
     /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]). It warns too
@@ -679,10 +681,15 @@ impl<'a> Writer<'a> {
         let doc = self.scratch_doc();
         let group = Arc::new(Node::group(NodeId(0), vec![art.clone()]));
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
-        let bake = || with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
-        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
+        let bake = || {
+            let mut moved = HashSet::new();
+            let art = with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST, &mut moved));
+            (art, moved)
+        };
+        let (((baked, copies), moved), incomplete) = noting_incomplete_effects_as_drawn(bake);
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
         self.live_symbols = Some(live_symbols);
+        self.hidden_moved.extend(moved);
         if incomplete {
             self.warn(INCOMPLETE_EFFECTS);
         }
@@ -1161,26 +1168,37 @@ mod tests {
         assert_eq!(kept, [true, true, true, false, false, false]);
     }
 
-    /// The hidden member that a Pathfinder effect leaves out of the art it makes is kept beside it in an
-    /// instance's art baked where it is placed.
+    /// The hidden member that a Pathfinder or 3D effect or a Vector Halftone leaves out of the art it makes is
+    /// kept beside it in an instance's art baked where it is placed. Its group is noted for the warning when the
+    /// effect reshapes the other members.
     #[test]
-    fn a_hidden_member_of_a_pathfinder_group_stays_in_an_instances_baked_art() {
-        let boxes = [Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(40.0, 40.0, 100.0, 100.0)];
-        let mut doc = badge(&boxes, fx("pathfinder.add", serde_json::json!({})));
-        let mut hidden = square(&mut doc, Rect::new(5.0, 5.0, 10.0, 10.0));
-        hidden.name = Some("Unseen".into());
-        hidden.visible = false;
-        Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
-        let art = (*doc.symbols[0].art).clone();
-        let baked = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)).baked_where_placed(art, true);
-        assert!(!vectorcraft_effects::needs_bake(&baked), "{baked:?}");
-        let mut unseen = vec![];
-        baked.walk(&mut |n| {
-            if n.name.as_deref() == Some("Unseen") {
-                unseen.push(n.visible);
-            }
-        });
-        assert_eq!(unseen, [false], "{baked:?}");
+    fn a_hidden_member_of_a_group_drawn_as_other_art_stays_in_an_instances_baked_art() {
+        use vectorcraft_effects::addons::halftone;
+        halftone::set_art(vectorcraft_render::addons::halftone::art);
+        for (effect, params) in [
+            ("pathfinder.add", serde_json::json!({})),
+            ("threeD.extrude", serde_json::json!({})),
+            (halftone::HALFTONE, serde_json::json!({"frequency": 10.0})),
+        ] {
+            let boxes = [Rect::new(0.0, 0.0, 60.0, 60.0), Rect::new(40.0, 40.0, 100.0, 100.0)];
+            let mut doc = badge(&boxes, fx(effect, params));
+            let mut hidden = square(&mut doc, Rect::new(5.0, 5.0, 10.0, 10.0));
+            hidden.name = Some("Unseen".into());
+            hidden.visible = false;
+            Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
+            let art = (*doc.symbols[0].art).clone();
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            let baked = w.baked_where_placed(art, true);
+            assert_eq!(w.hidden_moved.contains(&doc.symbols[0].art.id), effect != "pathfinder.add", "{effect}");
+            assert!(!vectorcraft_effects::needs_bake(&baked), "{effect}: {baked:?}");
+            let mut unseen = vec![];
+            baked.walk(&mut |n| {
+                if n.name.as_deref() == Some("Unseen") {
+                    unseen.push(n.visible);
+                }
+            });
+            assert_eq!(unseen, [false], "{effect}: {baked:?}");
+        }
     }
 
     /// Baking a Pathfinder group in placed art keeps its hidden group and the hidden member of that

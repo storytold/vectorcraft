@@ -1972,12 +1972,17 @@ pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>, mirrored: &Mirro
 /// composed with their marks ([`crate::coverage`]) and the cluster is `whole`, in one run. Otherwise
 /// it is the first fallback face of one of its characters that draws all of it, else any loaded face
 /// that does, so that a letter's marks are shaped with it and attach to it (#4491); when there is
-/// none, the face its first character takes on its own.
+/// none, the face its first character takes on its own. When that face does not draw and shape all of
+/// it, a web build is asked for one ([`FontDb::ask_for_cluster`]).
 fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
     let draws = |face: &FontFace, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, Some(face), has).is_empty();
     if draws(primary, &|c| in_face(pmap, c)) {
         return primary.clone();
     }
+    let take = |face: Arc<FontFace>| {
+        db.ask_for_cluster(drawn, whole, &face);
+        face
+    };
     let fallback = |c| db.fallback_for_style(c, primary.id(), primary.weight, primary.italic);
     let typed: Vec<char> = drawn_chars(drawn, Digits::Default).collect();
     // A face with the composed letter alone is found by that letter, and one that draws the cluster with
@@ -1992,17 +1997,17 @@ fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap
     let tried = RefCell::new(HashSet::new());
     let draws_all = |face: &FontFace| tried.borrow_mut().insert(face.id()) && draws(face, &|c| face.covers(c));
     if let Some(face) = candidates.filter(|c| seen.insert(*c)).inspect(|&c| wanted.push(c)).filter_map(fallback).find(|face| draws_all(face)) {
-        return face;
+        return take(face);
     }
     // The fonts of the single characters can each have only a part of the cluster while another
     // loaded font has all of it. Such a font has the cluster's letter in one of its forms.
     let whole_face = |c| db.loaded_fallback_matching(c, primary.id(), primary.weight, primary.italic, &draws_all);
     let letters = wanted.into_iter().enumerate().filter(|&(i, c)| typed.len() > 1 && (i == 0 || !is_mark(c)));
     if let Some(face) = letters.map(|(_, c)| c).find_map(whole_face) {
-        return face;
+        return take(face);
     }
     let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);
-    own.unwrap_or_else(|| primary.clone())
+    take(own.unwrap_or_else(|| primary.clone()))
 }
 
 /// The glyphs of `text` without shaping: each character's own, in numeral system `digits` and in

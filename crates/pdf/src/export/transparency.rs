@@ -17,7 +17,7 @@ use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, 
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::{address, covers, rects_share_area};
-use super::nodes::{OPACITY_KNOCKS_OUT, character_overprints};
+use super::nodes::{OPACITY_KNOCKS_OUT, art_overprint_paint, character_overprints};
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::parts::{Whole, marker_runs, run_paints};
 use super::{
@@ -744,7 +744,7 @@ impl<'s, 'a> Search<'s, 'a> {
         let image = matches!(n.kind, NodeKind::Image(_));
         // A symbol instance's fill stains its art and is not drawn.
         let rows = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
-        rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(i))
+        rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(n, i))
             || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if self.type_overprints(t)))
             || (ex.overprint
                 && n.colorize_overprints()
@@ -752,28 +752,38 @@ impl<'s, 'a> Search<'s, 'a> {
                 && !refuses_colorize(n, &ex.doc.images))
     }
 
-    /// Whether the overprinting fill or stroke `row` overprints where it is drawn
+    /// Whether the overprinting fill or stroke `row` of `n` overprints where it is drawn
     /// ([`Exporter::overprinting`]). A brushed stroke does so on a plate through its brush art, in the
-    /// inks of its own paint and not in the plate's gray, which can be white.
-    fn row_overprints(&mut self, row: &AppearanceItem) -> bool {
+    /// inks of its own paint and not in the plate's gray, which can be white. Under a white stroke, the marks of
+    /// the brush can decide ([`super::nodes::art_overprint_paint`]).
+    fn row_overprints(&mut self, n: &Node, row: &AppearanceItem) -> bool {
         let ex = self.ex;
         if !row.visible() || row.opacity() <= 0.0 {
             return false;
         }
+        let mut paint = Cow::Borrowed(row.paint());
         if let AppearanceItem::Stroke(st) = row {
             if st.width <= 0.0 {
                 return false;
             }
-            if ex.brush_plate.is_some() && ex.brushes.stroke(ex.doc, st).is_some() {
-                return !st.plate_source.as_deref().unwrap_or(&st.paint).is_none();
+            if let Some(brush) = ex.brushes.stroke(ex.doc, st) {
+                if ex.brush_plate.is_some() {
+                    return !st.plate_source.as_deref().unwrap_or(&st.paint).is_none();
+                }
+                let marks = |white: &mut dyn FnMut(&Paint) -> bool| brush.marks_overprint(ex.doc, n, st, white);
+                paint = art_overprint_paint(st, &mut |p| self.discards_white(p), marks);
             }
         }
-        ex.overprint && !row.paint().is_none() && !self.discards_white(row.paint())
+        ex.overprint && !paint.is_none() && !self.discards_white(&paint)
     }
 
     /// Whether the characters, decorations or a list marker of `t` overprint. A run that paints no
-    /// characters or decorations can overprint through its paragraph's list marker.
+    /// characters or decorations can overprint through its paragraph's list marker. Type in which color
+    /// glyphs and inline graphics darken what is below them counts whether or not it has any.
     fn type_overprints(&mut self, t: &TextObject) -> bool {
+        if t.runs.iter().any(|r| r.style.outlines_darken) {
+            return true;
+        }
         let mut may_overprint_marker = false;
         for r in t.runs.iter().filter(|r| self.style_overprints(&r.style)) {
             if run_paints(r) {

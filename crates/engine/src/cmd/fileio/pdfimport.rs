@@ -293,6 +293,8 @@ impl LoadOptions {
             layers: self.layers,
             uncalibrated_rgb: editor_document,
             embedded_fonts: self.embedded_fonts,
+            // For the reader of the file, which may take the editor's copy of the art.
+            links: false,
             ..Default::default()
         })
     }
@@ -330,8 +332,9 @@ fn choice<T: Choice + Default>(cmd: &str, key: &str, id: Option<&str>) -> Result
 }
 
 /// Import the pages `o` pick of `opened`, the PDF `bytes` already read
-/// ([`vectorcraft_pdf::open_pdf`]) → the document, import notes and what else the import tells.
-/// `editor_document`: a `.ai` file.
+/// ([`vectorcraft_pdf::open_pdf`]) → the document, import notes and what else the import tells. The
+/// links of the pages, and the warning for those left out, are only in
+/// [`vectorcraft_pdf::ImportReport::links`]. `editor_document`: a `.ai` file.
 pub(super) fn import(
     bytes: &[u8],
     opened: &vectorcraft_pdf::Opened,

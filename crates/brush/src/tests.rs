@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, O
 use super::*;
 
 mod placed_libraries;
+mod stored_entries;
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {
     let mut bp = BezPath::new();
@@ -2238,7 +2239,7 @@ fn library_defaults_store_and_find() {
     store(&mut d, &lib);
     assert!(find(&d, "Chain").is_none());
     assert_eq!(library(&d).len(), lib.len());
-    assert_eq!(unique_name(&lib, "Arrow"), "Arrow 2");
+    assert_eq!(unique_name(&d, &lib, "Arrow"), "Arrow 2");
 }
 
 /// A stored library that repeats a name reads with the first brush of that name as stored and each
@@ -2311,7 +2312,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
         list.insert(1, odd.clone());
     }
     let stored = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     let owners: Vec<&serde_json::Value> = d.mounted_art.iter().map(|(_, o)| o).collect();
     assert_eq!(
@@ -2341,7 +2342,7 @@ fn stored_brush_art_mounts_and_writes_back_only_what_changed() {
     assert_eq!(find(&d, "Dots").unwrap().art()[0].name.as_deref(), Some("changed"));
     // Mounting again gives the same ids and changes nothing, so writing back leaves the library as it is.
     let again = d.unknown[DOC_KEY].clone();
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art.iter().map(|(n, _)| n.id).collect::<Vec<_>>(), ids);
     art.write_back(&mut d);
@@ -2422,7 +2423,7 @@ fn brush_art_written_back_finds_its_renamed_entry_and_numbers_added_art() {
         |n: &str| Brush { name: n.into(), kind: BrushKind::Scatter(Scatter { art: numbered(linked_art(2.0, 2.0), &mut 50), ..Default::default() }) };
     // Two brushes the same apart from the ids mounting gives the second.
     d.unknown.insert(DOC_KEY.into(), serde_json::to_value([scatter("Dots"), scatter("Dots")]).unwrap());
-    let art = StoredArt::read(&d);
+    let mut art = StoredArt::read(&d);
     art.mount(&mut d);
     assert_eq!(d.mounted_art[0].0.id, NodeId(50));
     let second = d.mounted_art[1].0.id;
@@ -4921,6 +4922,115 @@ fn tile_colors_follow_the_stroke_and_its_brush_settings() {
     own.brush_options = json!({"colorization": {"method": "tints"}}).as_object().unwrap().clone();
     assert_eq!(fill(&keeps, &own), Some(Paint::solid(Color::gray(0.0))), "the stroke's own setting");
     assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
+}
+
+/// Under a white stroke the marks of a brush decide where they paint anything but whites in the colors that the
+/// stroke gives them. Pattern tiles count only where the path can draw them.
+#[test]
+fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
+    let doc = Document::new(100.0, 100.0);
+    let white = Paint::solid(Color::gray(0.0));
+    let stroke = StrokeLayer::new(white.clone(), 1.0);
+    let marks_overprint = |brush: &Brush, path: &BezPath, stroke: &StrokeLayer| {
+        let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+        brush.marks_overprint(&doc, &n, stroke, &mut |p| *p == white)
+    };
+    let straight = line(0.0, 0.0, 100.0, 0.0);
+    let black = |colorization: Colorization, brightness_jitter: f64| {
+        let marks = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "a".into(), kind: BrushKind::Scatter(marks) }
+    };
+    for (name, brush, want) in [
+        ("marks in their own colors", black(Colorization::None, 0.0), true),
+        ("tints of the white", black(Colorization::Tints, 0.0), false),
+        ("tints that can get darker", black(Colorization::Tints, 25.0), true),
+        ("a pen", calli(0.0, 1.0, 4.0), false),
+    ] {
+        assert_eq!(marks_overprint(&brush, &straight, &stroke), want, "{name}");
+    }
+    let mut side = rect_art(4.0, 4.0);
+    side.appearance.fill_mut().unwrap().paint = white.clone();
+    let pattern = Brush {
+        name: "Corners".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side,
+            outer_corner: Some(rect_art(4.0, 4.0)),
+            colorization: Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let corner = BezPath::from_svg("M0 50 L50 50 L50 0").unwrap();
+    assert!(!marks_overprint(&pattern, &straight, &stroke));
+    let dash = vectorcraft_doc::Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false };
+    let dashed = StrokeLayer { dash: Some(dash), ..stroke.clone() };
+    assert!(!marks_overprint(&pattern, &straight, &dashed));
+    assert!(marks_overprint(&pattern, &corner, &stroke));
+}
+
+/// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, also in a symbol, so the
+/// copies along the path decide and not its tile. Like other art, they count as ink past a limit. Where effects can change
+/// the path, the tile counts too.
+#[test]
+fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let white = Paint::solid(Color::gray(0.0));
+    let mut hidden = rect_art(4.0, 4.0);
+    hidden.visible = false;
+    let mut shown = rect_art(4.0, 4.0);
+    shown.appearance.fill_mut().unwrap().paint = white.clone();
+    // From `first` to a white mark 10 pt beside it.
+    let blend = |first: &Node, distance: f64| {
+        let mut second = shown.clone();
+        second.transform(Affine::translate((10.0, 0.0)), false);
+        let children = vec![Arc::new(first.clone()), Arc::new(second)];
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(distance), ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(spec) })
+    };
+    for distance in [5.0, 10.0] {
+        doc.symbols.push(Symbol { name: format!("{distance} pt"), art: Arc::new(blend(&hidden, distance)), dynamic: false });
+    }
+    // Scattered at a `size` in percent.
+    let scattered =
+        |art: Node, size: f64| Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) };
+    let brush = |first: &Node, distance: f64, size: f64| scattered(blend(first, distance), size);
+    let along = |path: &BezPath| Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+    let path = |length: f64| along(&line(0.0, 0.0, length, 0.0));
+    let marks_overprint =
+        |brush: &Brush, n: &Node, width: f64| brush.marks_overprint(&doc, n, &StrokeLayer::new(white.clone(), width), &mut |p| *p == white);
+    for (distance, size, width, want) in [
+        (10.0, 100.0, 1.0, false),
+        (10.0, 200.0, 1.0, true),
+        (10.0, 100.0, 2.0, true),
+        (5.0, 100.0, 1.0, true),
+        (5.0, 50.0, 1.0, false),
+        (5.0, 50.0, 2.0, true),
+    ] {
+        let symbol = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("{distance} pt"), xf: Affine::IDENTITY });
+        for (name, art) in [("a blend", blend(&hidden, distance)), ("a symbol", symbol)] {
+            let brush = scattered(art, size);
+            assert_eq!(marks_overprint(&brush, &path(100.0), width), want, "{name}, steps of {distance} pt, {size}% at {width} pt");
+        }
+    }
+    for (length, want) in [(100.0, false), (20_000.0, true)] {
+        assert_eq!(marks_overprint(&brush(&shown, 10.0, 100.0), &path(length), 1.0), want, "white marks along {length} pt");
+    }
+    let mut offset = path(100.0);
+    offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible: true });
+    for (distance, size, want) in [(5.0, 50.0, true), (10.0, 50.0, false), (10.0, 200.0, true)] {
+        assert_eq!(marks_overprint(&brush(&hidden, distance, size), &offset, 1.0), want, "an effect, steps of {distance} pt, {size}%");
+    }
+    // White sides, with the blend at the corners. The path without a corner has more sides than are looked at.
+    let (outer_corner, colorization) = (Some(blend(&hidden, 10.0)), Colorization::None);
+    let sides = PatternBrush { side: shown.clone(), outer_corner, colorization, ..Default::default() };
+    let pattern = Brush { name: "b".into(), kind: BrushKind::Pattern(sides) };
+    let corner = along(&BezPath::from_svg("M0 50 L50 50 L50 0").unwrap());
+    for (name, n, width, want) in
+        [("no corner", &path(20_000.0), 1.0, false), ("a corner", &corner, 1.0, false), ("a larger corner", &corner, 2.0, true)]
+    {
+        assert_eq!(marks_overprint(&pattern, n, width), want, "{name}");
+    }
 }
 
 #[test]
@@ -7559,7 +7669,8 @@ fn tapered_stroke_scales_proportionally_at_100_50_and_10_percent() {
 }
 
 /// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
-/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+/// tile has a color of its own here. Dashes in the stroke change neither. All tiles count without a path or for a
+/// stroke with an effect.
 #[test]
 fn drawn_art_is_the_tiles_that_the_path_takes() {
     let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
@@ -7606,6 +7717,11 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
+            let dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
+            let dashed = StrokeLayer { dash, ..stroke(1.0) };
+            let shown: Vec<usize> = brush.drawn_art(&n, &dashed, || n.stroke_path()).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(shown, seen, "{what}, with dashes");
+            assert_eq!(art_colors(&stroke_pieces(&doc, &brush, path, &dashed)), pieces, "{what}, with dashes");
             // The path as a placed file that is reflected shows it, where its turns go the other way.
             let flip = Affine::scale_non_uniform(-1.0, 1.0);
             let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };

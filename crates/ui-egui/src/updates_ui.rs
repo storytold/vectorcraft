@@ -5,6 +5,8 @@ use serde_json::Value;
 
 use crate::VectorcraftApp;
 
+#[cfg(not(target_arch = "wasm32"))]
+use craft::ui::dialog::DialogHost;
 use craft::ui::dialog::{Alert, HostedAlert};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog, UpdatePromptDialog};
@@ -210,6 +212,30 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let _ = (app, ctx);
 }
 
+/// How many of the update's own dialogs, the startup prompt and the check's result, are open.
+#[cfg(not(target_arch = "wasm32"))]
+fn own_dialogs(h: &DialogHost) -> usize {
+    usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>())
+}
+
+/// Whether the update's own dialogs are the only ones open on the dialog host. A script's palettes, which stay open
+/// beside the documents, are left out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn alone_on_host(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| {
+        d.with(|h| {
+            let own = own_dialogs(h);
+            own > 0 && h.open_dialogs().iter().filter(|open| open.key.as_deref() != Some(crate::script_palettes::KIND)).count() == own
+        })
+    })
+}
+
+/// The web build has no dialogs about updates of its own.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn alone_on_host(_: &VectorcraftApp) -> bool {
+    false
+}
+
 /// Whether an update may install and close the app: no document holds unsaved work, no save,
 /// export, file opening, plug-in filter or Image Trace is running, no close waits, no action is playing, no
 /// dialog (the update's own aside) or file dialog is open, no color is being picked on the screen,
@@ -218,9 +244,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
 fn safe_to_close(app: &VectorcraftApp) -> bool {
     let session = &app.session;
     // The update's own dialogs would hold the install back forever.
-    let others_open = app.dialogs().is_some_and(|d| {
-        d.with(|h| h.open_dialogs().len() > usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>()))
-    });
+    let others_open = app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().len() > own_dialogs(h)));
     !crate::unsaved::any_dirty(app)
         && app.background.idle()
         && !app.close_waits.any()
@@ -285,6 +309,19 @@ pub(crate) fn open_prompt_for_test(app: &mut VectorcraftApp) {
     tests::offer(app);
 }
 
+/// Opens the update prompt at once, with no updater behind it, for a test in another module. It stays open until the test
+/// closes it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn show_prompt_for_test(app: &VectorcraftApp) {
+    tests::show_prompt(app);
+}
+
+/// Opens the result dialog of a check as [`show_prompt_for_test`] opens the prompt. It shows a check that goes on.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn show_check_for_test(app: &VectorcraftApp) {
+    tests::show_check(app);
+}
+
 /// Closes the update prompt and the result dialog for a test in another module.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn close_dialogs_for_test(app: &mut VectorcraftApp) {
@@ -321,6 +358,20 @@ mod tests {
             .with_source(std::sync::Arc::new(|| Ok(None)))
             .with_paths(craft::update::Paths::under(&root))
             .with_pins_path(root.join("pins.json"))
+    }
+
+    /// Opens the prompt about a new version on the dialog host itself. No updater runs, so nothing but the test closes it,
+    /// unlike the one that [`offer`] finds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_prompt(app: &VectorcraftApp) {
+        let prompt = UpdatePromptDialog::new(release_99(), env!("CARGO_PKG_VERSION"), false);
+        app.dialogs().unwrap().with(|h| h.open(prompt));
+    }
+
+    /// Opens the result dialog of a check on the dialog host itself, as [`show_prompt`] opens the prompt.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn show_check(app: &VectorcraftApp) {
+        app.dialogs().unwrap().with(|h| h.open(check_dialog()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

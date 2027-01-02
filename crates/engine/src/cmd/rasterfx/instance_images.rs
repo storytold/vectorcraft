@@ -13,7 +13,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Knockout, Node, NodeExtras, NodeId, NodeKind};
 
-use super::report::FlattenReport;
+use super::report::{FlattenReport, KeptPlates};
 use super::{LeftOut, RasterFx, effects};
 
 /// The most raster effects whose images are kept.
@@ -40,7 +40,7 @@ struct Key {
 struct Context {
     knocked_out: bool,
     keeps_live: bool,
-    separates: bool,
+    plates: KeptPlates,
 }
 
 impl Key {
@@ -163,7 +163,7 @@ fn part_of_pixel(v: f64, pixel: f64) -> Option<f64> {
 /// Symbol instance `n` as the group [`super::placed_symbol`] makes of it, with its raster effects as
 /// images that equal instances can share. `None` for other objects.
 pub(super) fn prepared(d: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
-    let context = Context { knocked_out: report.knocked_out, keeps_live: report.keeps_live, separates: !report.spot_plates.is_empty() };
+    let context = Context { knocked_out: report.knocked_out, keeps_live: report.keeps_live, plates: report.kept_plates() };
     let placement = report.instance_images.placement(d, n, context);
     let near_origin = placement.as_ref().map(|placement| Node { kind: placement.key.look.kind.clone(), ..n.clone() });
     let shift = placement.as_ref().map_or(Vec2::ZERO, |placement| placement.shift);
@@ -552,18 +552,24 @@ mod tests {
     fn the_place_and_the_limits_keep_images_apart() {
         let mut d = doc(ColorMode::Rgb, red(), None);
         let n = instance(&mut d, Affine::translate((20.0, 30.0)), &effect(SHADOW, json!({})));
-        let plain = Context { knocked_out: false, keeps_live: false, separates: false };
+        let plain = Context { knocked_out: false, keeps_live: false, plates: KeptPlates::All };
         let mut kept = InstanceImages::default();
         kept.current = kept.placement(&d, &n, plain);
         let slot = kept.next_slot().unwrap();
         kept.keep(slot, vec![]);
-        let contexts = [plain, Context { knocked_out: true, ..plain }, Context { keeps_live: true, ..plain }, Context { separates: true, ..plain }];
+        let contexts = [
+            plain,
+            Context { knocked_out: true, ..plain },
+            Context { keeps_live: true, ..plain },
+            Context { plates: KeptPlates::OfJob, ..plain },
+            Context { plates: KeptPlates::Composite, ..plain },
+        ];
         let found = contexts.map(|context| {
             kept.current = kept.placement(&d, &n, context);
             let slot = kept.next_slot().unwrap();
             kept.get(&slot).is_some()
         });
-        assert_eq!(found, [true, false, false, false]);
+        assert_eq!(found, [true, false, false, false, false]);
 
         let allowance = effects::render_allowance::Allowance { images: 9, pixels: u64::MAX, refused: false };
         let (rendered, _) = effects::render_allowance::with_allowance(allowance, || kept.placement(&d, &n, plain).is_some());
@@ -586,7 +592,7 @@ mod tests {
             let mut d = doc(ColorMode::Rgb, red(), None);
             let n = instance(&mut d, Affine::translate((20.0, 30.0)), &effect(SHADOW, json!({})));
             let mut report = FlattenReport::new(Which::All, &d);
-            let context = Context { knocked_out: false, keeps_live: false, separates: false };
+            let context = Context { knocked_out: false, keeps_live: false, plates: KeptPlates::All };
             let placement = report.instance_images.placement(&d, &n, context);
             report.instance_images.current = placement;
             let token = CancelToken::new();
@@ -637,7 +643,7 @@ mod tests {
         let mut d = doc(ColorMode::Rgb, red(), None);
         let n = instance(&mut d, Affine::translate((20.0, 30.0)), &effect(SHADOW, json!({})));
         let mut kept = InstanceImages::default();
-        let context = Context { knocked_out: false, keeps_live: false, separates: false };
+        let context = Context { knocked_out: false, keeps_live: false, plates: KeptPlates::All };
         kept.current = kept.placement(&d, &n, context);
         for id in 0..=MAX_ENTRIES {
             let slot = kept.next_slot().unwrap();

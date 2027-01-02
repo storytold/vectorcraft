@@ -7167,19 +7167,14 @@ impl<'a> StrokeTest<'a> {
     }
 }
 
-/// `bp` with every open subpath closed, as a fill draws it.
-pub(crate) fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
+/// `bp` with every open subpath closed, as a fill draws it. A line or a curve after a `ClosePath` opens the closed
+/// subpath again at its start.
+pub fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
     let mut open = false;
     let mut needs = false;
     for el in bp.elements() {
-        match el {
-            PathEl::MoveTo(_) => {
-                needs |= open;
-                open = true;
-            }
-            PathEl::ClosePath => open = false,
-            _ => {}
-        }
+        needs |= open && matches!(el, PathEl::MoveTo(_));
+        open = !matches!(el, PathEl::ClosePath);
     }
     if !(needs || open) {
         return Cow::Borrowed(bp);
@@ -7187,16 +7182,10 @@ pub(crate) fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
     let mut out = BezPath::new();
     let mut open = false;
     for &el in bp.elements() {
-        match el {
-            PathEl::MoveTo(_) => {
-                if open {
-                    out.close_path();
-                }
-                open = true;
-            }
-            PathEl::ClosePath => open = false,
-            _ => {}
+        if open && matches!(el, PathEl::MoveTo(_)) {
+            out.close_path();
         }
+        open = !matches!(el, PathEl::ClosePath);
         out.push(el);
     }
     if open {

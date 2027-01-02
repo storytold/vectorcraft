@@ -147,11 +147,12 @@ impl VectorcraftApp {
     }
 
     /// Whether new fonts wait, so that the layout stays as it is: while a script or a plug-in holds the documents, a filter
-    /// runs, or a font menu or a wheel run over a font field shows its preview on the selected type.
+    /// runs, or a font menu or a wheel run over a font field shows its preview on the selected type. A filter that still
+    /// waits for the fonts itself ([`crate::plugin_runs`]) does not hold them.
     pub(crate) fn fonts_held(&self) -> bool {
         self.session.script_running()
             || self.session.plugin_calls_open()
-            || crate::plugin_runs::any_running(self)
+            || crate::plugin_runs::any_computing(self)
             || crate::font_menu::owns_preview(self)
             || crate::font_menu::wheel_previews(self)
     }

@@ -1,6 +1,6 @@
 //! Exports that name their files themselves (after an artboard, an asset, an image…) don't write
 //! over the file the document was read from when reading it left things out, unless
-//! `acknowledgeLoss` is given.
+//! `acknowledgeLoss` is given. No export writes over a read-only file.
 
 use std::path::{Path, PathBuf};
 
@@ -117,7 +117,7 @@ fn saved_session(dir: &TempDir) -> (Session, PathBuf) {
     (s, drawing)
 }
 
-const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+pub(super) const REPLACES_DRAWING: &str = "would replace the drawing with another format";
 
 /// A writer that makes the target a link to the drawing as it receives the first bytes.
 struct LinkOnWrite<'a> {
@@ -415,6 +415,55 @@ fn an_export_does_not_replace_the_open_drawing_through_a_link() {
     }
 }
 
+/// An export of one file, and one of several files with a read-only file among them, is refused before it writes
+/// anything. Without the read-only mark the same export replaces the file.
+#[test]
+fn an_export_does_not_replace_a_read_only_file() {
+    let cases = [
+        ("document.export", "Art.svg", json!({"format": "svg"})),
+        ("document.export", "Art.vectorcraft", json!({"format": "vectorcraft"})),
+        (SCREENS, "", json!({"formats": [{"format": "svg"}]})),
+        (SCREENS, "", json!({"formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]})),
+        ("css.export", "page.css", json!({"scope": "all", "rasterize": true})),
+        ("document.exportForWeb", "page.html", json!({"format": "png24", "output": "html"})),
+        ("assets.export3D", "", json!({})),
+        ("file.package", "", json!({})),
+    ];
+    for (id, name, mut p) in cases {
+        let dir = TempDir::new("exports-read-only");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        p[if name.is_empty() { "folder" } else { "path" }] = json!(out.join(name).to_string_lossy());
+        let (mut s, _) = saved_session(&dir);
+        let written = run(&mut s, id, &p);
+        let listed = written["files"].is_array() || written["images"].is_array();
+        let file = if listed { last_file(&written) } else { written["path"].as_str().expect("the export wrote a file").into() };
+        // A package lists its files by their paths in its folder.
+        let file = Path::new(written["folder"].as_str().unwrap_or_default()).join(file);
+        assert!(file.is_file(), "{id}: {written}");
+
+        // The last file that the export writes is the only one there.
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"kept").unwrap();
+        let writable = std::fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&file, read_only).unwrap();
+        let refused = s.execute(id, &p);
+        let files = files_under(&out);
+        std::fs::set_permissions(&file, writable).unwrap();
+        let error = refused.expect_err(id);
+        let name = file.file_name().unwrap().to_string_lossy();
+        assert!(matches!(&error, EngineError::ReadOnlyLocation(why) if why.contains(&*name)), "{id} {p}: {error}");
+        assert_eq!(files, [file.as_path()], "{id} {p}: nothing is written before the check");
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept", "{id} {p}");
+
+        run(&mut s, id, &p);
+        assert_ne!(std::fs::read(&file).unwrap(), b"kept", "{id} {p}");
+    }
+}
+
 /// Another session with the document of [`saved_session`], everything selected, whose saves leave
 /// that session's file alone.
 fn session_like(dir: &TempDir) -> Session {
@@ -452,6 +501,29 @@ fn an_export_protects_the_file_a_document_was_converted_from() {
         run(&mut s, "document.export", &json!({"path": path.to_string_lossy()}));
         assert!(std::fs::read_to_string(path).unwrap().contains("<svg"), "{}", path.display());
     }
+}
+
+/// Save a Copy can give the file a document was converted from another format. A link to that file is
+/// then protected from the format it had before, and may get the new one.
+#[test]
+fn an_export_protects_the_format_a_save_a_copy_gave_the_converted_file() {
+    let dir = TempDir::new("exports-converted-replaced");
+    let (photo, link, plain) = (dir.join("photo.png"), dir.join("alias.png"), dir.join("alias"));
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).save(&photo).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "document.open", &json!({"path": photo}));
+    assert_eq!(s.doc().unwrap().converted_from().map(|from| from.format.as_str()), Some("png"));
+    run(&mut s, "file.saveCopy", &json!({"path": photo, "format": "pdf"}));
+    let pdf = std::fs::read(&photo).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"), "the file has the new format");
+    std::fs::hard_link(&photo, &link).unwrap();
+    std::fs::hard_link(&photo, &plain).unwrap();
+
+    let e = s.execute("document.export", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), pdf);
+
+    run(&mut s, "document.export", &json!({"path": plain, "format": "pdf"}));
 }
 
 /// An export in a different format is refused even when the link has the drawing's extension.

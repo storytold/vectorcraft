@@ -8,7 +8,7 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::kurbo::{ParamCurveDeriv, Shape};
 use craft_geom::{BezPath, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 
 /// How far an area goes under the ones over it, in points: a pixel at 72 ppi.
@@ -36,6 +36,15 @@ const LEAST: f64 = 0.02;
 
 /// How far the outline under other areas can be from the places it is made of, in points.
 const HIDDEN: f64 = 0.03;
+
+/// How far before the middle of a hole, in points, each of its sides can end and still meet the other:
+/// what stays between them is as wide as the outline there can be off.
+const SEAM: f64 = HIDDEN / 2.0;
+
+/// The largest radius, in points, of the spot that the sides of a round hole leave in its middle: each
+/// goes up to a ninth less far there, as a line near it lies inside the curve. Less than the least
+/// margin an area keeps from an outer edge, so nothing in such a spot is free.
+const SPOT: f64 = 0.125;
 
 /// The most straight lines the outlines of all areas are made into, which take a few hundred
 /// megabytes.
@@ -141,7 +150,7 @@ fn with_room<T>(most: usize, items: impl Iterator<Item = T>) -> Vec<T> {
 }
 
 /// Takes `n` of `work`. When there is less, all of it is used up.
-fn spend(work: &mut usize, n: usize) -> bool {
+pub(super) fn spend(work: &mut usize, n: usize) -> bool {
     let left = work.checked_sub(n);
     *work = left.unwrap_or(0);
     left.is_some()
@@ -457,6 +466,13 @@ impl Outline {
         }
     }
 
+    /// Whether `contour` goes around a place that isn't in the area.
+    fn is_hole(&self, contour: usize) -> bool {
+        let lines = self.contours.get(contour).and_then(|lines| self.lines.get(lines.clone())).unwrap_or_default();
+        let Some(from) = lines.first().map(|l| l.a) else { return false };
+        lines.iter().map(|l| (l.a - from).cross(l.b - from)).sum::<f64>() * self.outward < 0.0
+    }
+
     /// The point of `curve` at `t` and the direction out of the area there.
     fn side(&self, curve: usize, t: f64) -> (Point, Vec2) {
         let Some(c) = self.curves.get(curve) else { return Default::default() };
@@ -563,13 +579,15 @@ struct Spot {
     p: Point,
     /// How far from it the outline can pass.
     off: f64,
+    /// Whether another side of the same contour comes as far as this place and meets it there.
+    met: bool,
 }
 
 impl Spot {
     /// The place `p`, which is `depth` away from the part of the outline that shows. The outline
     /// passes near enough to stay under the other areas: less than halfway to that part.
     fn new(p: Point, depth: f64) -> Self {
-        Self { p, off: (depth / 2.0).clamp(1e-3, HIDDEN) }
+        Self { p, off: (depth / 2.0).clamp(1e-3, HIDDEN), met: false }
     }
 }
 
@@ -917,17 +935,14 @@ struct Own {
     /// Whether all of it counts, or only its ends: where the outline goes on from the edge in a
     /// curve, the straight lines of that lie a little beside it.
     whole: bool,
+    /// Whether it is on the same contour as the edge.
+    same: bool,
 }
 
 impl Own {
-    /// How far the way from `p` in direction `out` is nearer to `p` than to this line. What lies
-    /// further is reached from there, so strips from two sides meet and don't cross.
-    fn halfway(&self, p: Point, out: Vec2) -> f64 {
-        self.way(p, out).0
-    }
-
-    /// [`Self::halfway`], and whether a place between the ends of this line sets it. Along a straight
-    /// edge it then grows or shrinks evenly.
+    /// How far the way from `p` in direction `out` is nearer to `p` than to this line, and whether a
+    /// place between the ends of this line sets that: along a straight edge it then grows or shrinks
+    /// evenly. What lies further is reached from there, so strips from two sides meet and don't cross.
     fn way(&self, p: Point, out: Vec2) -> (f64, bool) {
         /// The sine of the least angle between a line and an edge that it leaves.
         const ASIDE: f64 = 0.02;
@@ -989,6 +1004,16 @@ pub fn beside(p: Point, a: Point, b: Point) -> f64 {
     if along.is_nan() { p.distance(a) } else { p.distance(a.lerp(b, along)) }
 }
 
+/// How far an edge goes from `p` in direction `out`, up to `clear`. Also gives the line that sets
+/// the depth or meets the edge, with the other part of [`Own::way`], and whether the sides meet.
+fn goes(own: &[Own], p: Point, out: Vec2, clear: f64) -> (f64, Option<(&Own, bool)>, bool) {
+    let nearest = own.iter().map(|o| (o.way(p, out), o)).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+    let Some(((way, even), o)) = nearest else { return (clear, None, false) };
+    let met = o.same && way <= clear + SEAM;
+    let sets = way < clear;
+    (if sets { way } else { clear }, (sets || met).then_some((o, even)), met)
+}
+
 /// A place on an edge.
 #[derive(Clone, Copy)]
 struct Place {
@@ -1000,8 +1025,11 @@ struct Place {
     clear: f64,
     /// How far the edge goes out there.
     depth: f64,
-    /// The line that sets `depth`, where that changes evenly along the edge ([`Own::way`]).
+    /// The line that sets `depth` or meets the edge, where the way to it changes evenly along a
+    /// straight edge ([`Own::way`]).
     by: Option<Own>,
+    /// Whether the edge meets a side of its own contour there.
+    met: bool,
 }
 
 /// What can be in the way of an edge.
@@ -1014,14 +1042,17 @@ struct Ahead {
 }
 
 impl Ahead {
-    /// Whether an edge goes out evenly from `a` to `b`: one line sets how far it goes at both, and no
-    /// other one is nearer to a place between them.
+    /// Whether an edge goes out evenly from `a` to `b`. One line sets the depth at both, or the edge goes
+    /// as far as [`REACH`] at both and that line is no nearer. No other line is nearer between them.
     fn evenly(&self, a: &Place, b: &Place, work: &mut usize) -> bool {
         /// The part of how far the edge goes that the end of another line can take from it.
         const OFF: f64 = 0.01;
-        let sets = |o: &Own, place: &Place| {
-            let (depth, even) = o.way(place.p, place.out);
-            even && (depth - place.depth).abs() <= 1e-9
+        let limits = |o: &Own| {
+            let (first, even_a) = o.way(a.p, a.out);
+            let (last, even_b) = o.way(b.p, b.out);
+            let sets_depth = (first - a.depth).abs() <= 1e-9 && (last - b.depth).abs() <= 1e-9;
+            let full_reach = a.depth == REACH && b.depth == REACH && first >= REACH - 1e-9 && last >= REACH - 1e-9;
+            even_a && even_b && (sets_depth || full_reach)
         };
         let same_side = |o: &Own| {
             let along = o.b - o.a;
@@ -1030,9 +1061,8 @@ impl Ahead {
             // The depth drops to zero where the line crosses the edge.
             side(a.p) * side(b.p) > -1e-9
         };
-        let Some(by) = [a.by, b.by].into_iter().flatten().find(|o| sets(o, a) && sets(o, b) && same_side(o)) else { return false };
-        // The circles that touch the edge between `a` and `b` and also touch `by` have their middles on
-        // one line and grow evenly along it.
+        let Some(by) = [a.by, b.by].into_iter().flatten().find(|o| limits(o) && same_side(o)) else { return false };
+        // The circles along the edge have their middles on one line and grow evenly along it.
         let (from, to) = (a.p + a.out * a.depth, b.p + b.out * b.depth);
         let (along, more, length) = (to - from, b.depth - a.depth, a.p.distance(b.p));
         // One that is in a circle by a part of how far it is from the edge takes about that part from
@@ -1043,7 +1073,6 @@ impl Ahead {
             let s = ((v.dot(along) + more * v.cross(along).abs() / length) / along.hypot2()).clamp(0.0, 1.0);
             (v - along * s).hypot() < a.depth + more * s - OFF * (q - a.p).dot(a.out).max(0.0) - 1e-9
         };
-        // The circles all touch `by` from one side, so it goes past their middles.
         let free = |o: &Own| !(inside(o.a) || inside(o.b)) && ((o.a, o.b) == (by.a, by.b) || !across((o.a, o.b), (from, to)));
         let taken = self.own.iter().position(|o| !free(o));
         spend(work, taken.map_or(self.own.len(), |i| i + 1));
@@ -1052,9 +1081,10 @@ impl Ahead {
 }
 
 /// Where a line of an area can be nearer than the reach to what the area gains from `r`, in any
-/// direction.
+/// direction, or no more than [`SEAM`] further.
 fn around(r: Rect) -> Rect {
-    r.inflate(2.0 * REACH, 2.0 * REACH)
+    let far = 2.0 * (REACH + SEAM);
+    r.inflate(far, far)
 }
 
 /// The `walls` that meet `window`.
@@ -1128,7 +1158,7 @@ impl Outline {
         let (from, to) = (self.place(e.curve, e.t.0, walls, &near, work), self.place(e.curve, e.t.1, walls, &near, work));
         let mut places = vec![from];
         self.measure(e.curve, from, to, walls, &near, &mut places, work);
-        let under = |place: Place| (place.p, Spot::new(place.p + place.out * place.depth, place.depth));
+        let under = |place: Place| (place.p, Spot { met: place.met, ..Spot::new(place.p + place.out * place.depth, place.depth) });
         let blocked = |place: Place| place.clear <= LEAST.max(gap) || (gap > 0.0 && place.depth <= LEAST.max(gap));
         let mut strip: Option<Strip> = None;
         for pair in places.windows(2) {
@@ -1150,8 +1180,9 @@ impl Outline {
         pieces.extend(strip.map(Piece::Under));
     }
 
-    /// Where a line can be nearer than the reach to what edge `e` gains: [`Own::halfway`] is less than
-    /// the reach only for lines that meet the circle of that radius that touches the edge from outside.
+    /// Where a line can be nearer than the reach to what edge `e` gains, or no more than [`SEAM`]
+    /// further: [`Own::way`] is less than that only for lines that meet the circle of that radius that
+    /// touches the edge from outside.
     fn ahead_of(&self, e: &Edge) -> Rect {
         /// How far the middles of the circles can be from the line between those at the ends.
         const BESIDE: f64 = 0.2 * REACH;
@@ -1159,7 +1190,7 @@ impl Outline {
         if p_out.dot(q_out) < 0.8 {
             return around(Rect::from_points(e.a, e.b));
         }
-        let far = REACH + BESIDE;
+        let far = REACH + 2.0 * SEAM + BESIDE;
         Rect::from_points(p + p_out * REACH, q + q_out * REACH).inflate(far, far)
     }
 
@@ -1171,7 +1202,7 @@ impl Outline {
         let own = |i: usize| {
             let l = self.lines.get(i).filter(|l| meet(window, Rect::from_points(l.a, l.b)))?;
             let straight = self.curves.get(l.curve).is_some_and(|c| c.straight);
-            Some(Own { a: l.a, b: l.b, whole: straight || ![before, line, next].contains(&i) })
+            Some(Own { a: l.a, b: l.b, whole: straight || ![before, line, next].contains(&i), same: lines.contains(&i) })
         };
         match &self.cells {
             Some(cells) => {
@@ -1191,14 +1222,9 @@ impl Outline {
         let (p, out) = self.side(curve, t);
         let clear = walls.clear(p, out, REACH, &near.walls);
         let straight = self.curves.get(curve).is_some_and(|c| c.straight);
-        let mut place = Place { t, p, out, clear, depth: clear, by: None };
-        for o in &near.own {
-            let (depth, even) = o.way(p, out);
-            if depth < place.depth {
-                (place.depth, place.by) = (depth, (even && straight).then_some(*o));
-            }
-        }
-        place
+        let (depth, set, met) = goes(&near.own, p, out, clear);
+        let by = set.filter(|(_, even)| *even && straight).map(|(o, _)| *o);
+        Place { t, p, out, clear, depth, by, met }
     }
 
     /// Adds places on `curve` after `from` up to `to`: close enough together that nothing in the way
@@ -1208,6 +1234,8 @@ impl Outline {
     fn measure(&self, curve: usize, from: Place, to: Place, walls: &Walls, near: &Ahead, places: &mut Vec<Place>, work: &mut usize) {
         /// The part of the reach that is kept free of the outline, less how far that can be off.
         const FREE: f64 = 0.99 * REACH;
+        /// How far the side opposite in the same contour can be from what the edge reaches when the two meet.
+        const SIDE: f64 = REACH + 2.0 * SEAM;
         let (p, q) = (from.p, to.p);
         let base = p.distance(q);
         let length = base.max((p + from.out * from.depth).distance(q + to.out * to.depth));
@@ -1224,14 +1252,16 @@ impl Outline {
             return;
         }
         // A line that is further than the reach from the places that far out is nearer to none of
-        // what the edge reaches.
+        // what the edge reaches. The side opposite in the same contour can still meet the edge there.
         let out = (p + from.out * REACH, q + to.out * REACH);
         spend(work, near.own.len());
-        let window = Rect::from_points(out.0, out.1).inflate(FREE, FREE);
+        let window = Rect::from_points(out.0, out.1).inflate(SIDE, SIDE);
         let nearer = |o: &Own| {
-            // A line that sets the depth at an end can still limit the places between.
+            let opposite = || o.same && [from, to].iter().any(|at| [o.a, o.b].into_iter().any(|end| (end - at.p).dot(at.out) > REACH));
+            let near_enough = |away: f64| away < FREE || (away < SIDE && opposite());
+            // A line that sets the depth or meets the edge at an end can still limit the places between.
             (near.sparse && [from.by, to.by].into_iter().flatten().any(|by| (by.a, by.b) == (o.a, o.b)))
-                || (meet(window, Rect::from_points(o.a, o.b)) && apart((o.a, o.b), out) < FREE)
+                || (meet(window, Rect::from_points(o.a, o.b)) && near_enough(apart((o.a, o.b), out)))
         };
         let near = Ahead { walls: outer, own: with_room(near.own.len(), near.own.iter().copied().filter(nearer)), sparse: near.sparse };
         if (near.walls.is_empty() && near.own.is_empty()) || *work == 0 {
@@ -1261,8 +1291,10 @@ impl Outline {
                 let (sin, cos) = (turn.abs() * self.outward * i as f64 / steps as f64).sin_cos();
                 Vec2::new(from.x * cos - from.y * sin, from.x * sin + from.y * cos)
             };
-            let depth = |out: Vec2| own.iter().map(|o| o.halfway(p, out)).fold(walls.clear(p, out, REACH, &near), f64::min);
-            let spot = |out: Vec2| Spot::new(p + out * depth(out), depth(out));
+            let spot = |out: Vec2| {
+                let (depth, _, met) = goes(&own, p, out, walls.clear(p, out, REACH, &near));
+                Spot { met, ..Spot::new(p + out * depth, depth) }
+            };
             return Corner::Around((1..steps).map(turned).map(spot).collect());
         }
         // The two meet where they are as far from the corner as this. A strip can end that way at
@@ -1284,8 +1316,8 @@ impl Outline {
         Corner::Around(vec![])
     }
 
-    /// The contour that the `pieces` of `contour` make, and the strips with a gap before them as
-    /// contours of their own.
+    /// The contour that the `pieces` of `contour` make, none when it is a hole that they close, and
+    /// the strips with a gap before them as contours of their own.
     fn drawn(&self, contour: usize, mut pieces: Vec<Piece>, walls: &Walls, work: &mut usize) -> PathData {
         let n = pieces.len();
         let joined = |p: Option<&Piece>| matches!(p, Some(Piece::Under(s)) if s.gap == 0.0);
@@ -1297,8 +1329,9 @@ impl Outline {
                 _ => None,
             };
             if let Some(Corner::At(p, along)) = corner {
-                // The places up to there, which reach only as far as the other strip lets them.
-                let end = Spot::new(p, REACH);
+                // The places up to there, which reach only as far as the other strip lets them. The two
+                // sides meet there.
+                let end = Spot { met: true, ..Spot::new(p, REACH) };
                 let beside = |from: Option<Point>| move |q: &&Point| from.is_some_and(|p| p.distance(**q) <= along + 1e-9);
                 if let Some(Piece::Under(a)) = pieces.get_mut(i) {
                     let short = a.base.iter().rev().take_while(beside(a.base.last().copied())).count();
@@ -1312,6 +1345,12 @@ impl Outline {
             }
             corners.push(corner);
         }
+        // Whether this is a hole whose sides meet everywhere, also around its corners. Around an island in
+        // it they meet the sides of that, which has to stay in a hole.
+        let met = |spots: &[Spot]| spots.iter().all(|s| s.met);
+        let closed = pieces.iter().all(|p| matches!(p, Piece::Under(s) if s.gap == 0.0 && met(&s.top)))
+            && corners.iter().all(|c| !matches!(c, Some(Corner::Around(points)) if !met(points)))
+            && self.is_hole(contour);
         let start = pieces.iter().position(|p| !joined(Some(p))).unwrap_or(0);
         let (mut path, mut apart) = (BezPath::new(), BezPath::new());
         let mut top: Vec<Spot> = vec![];
@@ -1355,6 +1394,11 @@ impl Outline {
         }
         continue_with(&top, &mut path, work);
         path.close_path();
+        // What the lines leave between sides that meet is a seam, or a spot in the middle of a round hole.
+        // Nothing in it is free: each side would have ended at a margin from that.
+        if closed && 2.0 * path.area().abs() <= SPOT * path.perimeter(HIDDEN) {
+            path = BezPath::new();
+        }
         path.extend(apart);
         PathData::from_bezpath(&path)
     }
@@ -1468,7 +1512,7 @@ mod tests {
                     (ahead, all) = (ahead + few.len(), all + many.len());
                     for i in 0..=8 {
                         let (p, out) = outline.side(l.curve, l.t.0 + (l.t.1 - l.t.0) * f64::from(i) / 8.0);
-                        let depth = |own: &[Own]| own.iter().map(|o| o.halfway(p, out)).fold(REACH, f64::min);
+                        let depth = |own: &[Own]| own.iter().map(|o| o.way(p, out).0).fold(REACH + SEAM, f64::min);
                         assert_eq!(depth(&few), depth(&many), "{what}, line {line} at {p:?}");
                         near += usize::from(depth(&many) < REACH);
                     }
@@ -1476,6 +1520,51 @@ mod tests {
             }
             assert!(near > 0, "{what}: some edges come near others");
             assert!(4 * ahead < 3 * all, "{what}: {ahead} lines of {all}");
+        }
+    }
+
+    /// The places on an edge with no walls, and the work spent finding them after looking up its lines.
+    fn measured_edge(outline: &Outline, contour: usize, line: usize, sparse: bool) -> (Vec<Place>, usize) {
+        let l = &outline.lines[line];
+        let edge = Edge { contour, line, curve: l.curve, t: l.t, a: l.a, b: l.b, beyond: None };
+        let walls = Walls::new(vec![], 0.25);
+        let most = 1_000_000;
+        let near = Ahead { walls: vec![], own: outline.own(contour, line, outline.ahead_of(&edge), &mut { most }), sparse };
+        let mut work = most;
+        let [from, to] = [l.t.0, l.t.1].map(|t| outline.place(l.curve, t, &walls, &near, &mut work));
+        let mut places = vec![from];
+        outline.measure(l.curve, from, to, &walls, &near, &mut places, &mut work);
+        (places, most - work)
+    }
+
+    #[test]
+    fn a_long_edge_with_nothing_ahead_adds_only_its_end() {
+        let outline = Outline::new(&shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 10.0)), MAX_LINES).unwrap();
+        let line = outline.contours[0].clone().find(|&i| outline.lines[i].a.y == outline.lines[i].b.y).unwrap();
+        let (places, _) = measured_edge(&outline, 0, line, true);
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[1].t, outline.lines[line].t.1);
+    }
+
+    #[test]
+    fn the_long_sides_of_a_narrow_hole_are_looked_at_in_few_places() {
+        for (width, meet) in [(2.0, true), (2.02, true), (2.035, false), (2.1, false)] {
+            let mut path = shapes::rectangle(Rect::new(-10.0, -10.0, 410.0, 10.0));
+            let mut hole = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, width));
+            hole.reverse();
+            path.subpaths.extend(hole.subpaths);
+            let outline = Outline::new(&path, MAX_LINES).unwrap();
+            let sides = outline.contours[1].clone().filter(|&i| outline.lines[i].a.y == outline.lines[i].b.y);
+            assert_eq!(sides.clone().count(), 2);
+            for line in sides {
+                let (places, _) = measured_edge(&outline, 1, line, true);
+                let added = places.len() - 1;
+                assert!(added < 100, "width {width}, line {line}: {added} places");
+                // Near its ends a side meets the short ones.
+                let middle: Vec<_> = places.iter().filter(|p| (2.0..398.0).contains(&p.p.x)).collect();
+                assert!(!middle.is_empty(), "width {width}, line {line}");
+                assert!(middle.iter().all(|p| p.met == meet && (p.depth - REACH).abs() < 1e-9), "width {width}, line {line}");
+            }
         }
     }
 
@@ -1497,20 +1586,10 @@ mod tests {
                 let turned = |(x, y): &(f64, f64)| Point::new(x * cos - y * sin, x * sin + y * cos);
                 let subpath = |points: &Vec<(f64, f64)>| SubPath::polyline(&points.iter().map(turned).collect::<Vec<_>>(), true);
                 let outline = Outline::new(&PathData::new(polygons.iter().map(subpath).collect()), MAX_LINES).unwrap();
-                let walls = Walls::new(vec![], 0.25);
                 let (mut few, mut many, mut worked) = (0, 0, (0, 0));
                 for (contour, lines) in outline.contours.iter().enumerate() {
                     for line in lines.clone() {
-                        let l = &outline.lines[line];
-                        let edge = Edge { contour, line, curve: l.curve, t: l.t, a: l.a, b: l.b, beyond: None };
-                        let measured = |sparse: bool| {
-                            let (most, mut work) = (1_000_000, 1_000_000);
-                            let near = Ahead { walls: vec![], own: outline.own(contour, line, outline.ahead_of(&edge), &mut { most }), sparse };
-                            let [from, to] = [l.t.0, l.t.1].map(|t| outline.place(l.curve, t, &walls, &near, &mut work));
-                            let mut places = vec![from];
-                            outline.measure(l.curve, from, to, &walls, &near, &mut places, &mut work);
-                            (places, most - work)
-                        };
+                        let measured = |sparse| measured_edge(&outline, contour, line, sparse);
                         let ((sparse, less), (close, more)) = (measured(true), measured(false));
                         (few, many, worked) = (few + sparse.len(), many + close.len(), (worked.0 + less, worked.1 + more));
                         for place in &close {
@@ -1534,7 +1613,8 @@ mod tests {
         let outline = Outline::new(&shapes::rectangle(Rect::new(0.0, -1.0, 0.35, 0.0)), MAX_LINES).unwrap();
         let l = outline.lines.iter().find(|l| l.a.y == 0.0 && l.b.y == 0.0).unwrap();
         let walls = Walls::new(vec![], 0.25);
-        let near = Ahead { walls: vec![], own: vec![Own { a: Point::new(-1.0, -0.103), b: Point::new(1.0, 0.097), whole: true }], sparse: true };
+        let near =
+            Ahead { walls: vec![], own: vec![Own { a: Point::new(-1.0, -0.103), b: Point::new(1.0, 0.097), whole: true, same: true }], sparse: true };
         let mut work = 1000;
         let [from, to] = [l.t.0, l.t.1].map(|t| outline.place(l.curve, t, &walls, &near, &mut work));
         let mut places = vec![from];
@@ -1560,7 +1640,7 @@ mod tests {
         let (a, b) = (p + out - across, p + out + across);
         for (what, lines, outer) in [("its own lines", 50, 0), ("walls", 0, 50), ("both", 50, 50)] {
             let walls = Walls::new(vec![(a, b); outer], 0.25);
-            let near = Ahead { walls: walls.walls.clone(), own: vec![Own { a, b, whole: true }; lines], sparse: false };
+            let near = Ahead { walls: walls.walls.clone(), own: vec![Own { a, b, whole: true, same: true }; lines], sparse: false };
             // How many places are added, and the work that is left.
             let measured = |to: f64, mut work: usize| {
                 let ends = [0.0, to].map(|t| outline.place(l.curve, t, &walls, &near, &mut { usize::MAX }));
@@ -1758,8 +1838,8 @@ mod tests {
                 Point::new(3.0 + x * cos - y * sin, 7.0 + x * sin + y * cos)
             };
             let halfway = |a: (f64, f64), b: (f64, f64), whole: bool| {
-                let own = Own { a: turned(a.0, a.1), b: turned(b.0, b.1), whole };
-                own.halfway(turned(0.0, 0.0), turned(0.0, 1.0) - turned(0.0, 0.0))
+                let own = Own { a: turned(a.0, a.1), b: turned(b.0, b.1), whole, same: true };
+                own.way(turned(0.0, 0.0), turned(0.0, 1.0) - turned(0.0, 0.0)).0
             };
             let near = |found: f64, at: f64| assert!((found - at).abs() < 1e-6, "{found} for {at} at {i}");
             near(halfway((-5.0, 0.6), (5.0, 0.6), true), 0.3);

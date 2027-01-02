@@ -771,6 +771,8 @@ struct Job {
     name: String,
     /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
+    /// The scope that `script.run` came in held automation roots ([`Session::script_started_confined`]).
+    started_confined: bool,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
     /// The slice that ended the script gave the host its engine's palettes as the script left them.
@@ -1315,6 +1317,16 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// Did the running script start under automation roots ([`crate::file_access::confine`])? Between two runs that
+    /// `script.startup.run` queued, did that command come under them? A script started without roots stays one when a
+    /// caller under them answers its dialog. False with none running.
+    pub fn script_started_confined(&self) -> bool {
+        match &self.script_key {
+            Some(key) => with_job(key, |job| job.started_confined).unwrap_or(false),
+            None => !self.script_queue.is_empty() && self.script_queue_scope.as_ref().is_some_and(crate::file_access::ScopeHandle::is_confined),
+        }
+    }
+
     /// How many runs started in this session, which is the number of the run that started last. A
     /// caller that waits for the run it started compares it, since another run replaces that run's
     /// report ([`Self::script_report`]).
@@ -1724,6 +1736,9 @@ impl Session {
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
+        // A lent selection tool can hide the Type tool's selection.
+        let _ = self.give_back_tool(self.last_view);
+        self.measure_type_for_script();
         // The text the person has selected, which the script reads and the tool gets back.
         let user_text = self.user_text();
         self.restart_tool();
@@ -1985,6 +2000,7 @@ impl Session {
             world: World::working(self),
             start_uids: open,
             name: name.clone(),
+            started_confined: scope.is_confined(),
             scope,
             finished: false,
             palettes_shown: false,
@@ -2290,7 +2306,8 @@ impl Session {
         let others = std::mem::take(&mut job.world.concept_jobs);
         self.merge_concept_jobs(others, job.world.concept_from);
         // A document the script closed is gone now, with its recovery copy.
-        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !self.docs.iter().any(|d| d.uid == b.uid)) {
+        let open: std::collections::BTreeSet<u64> = self.docs.iter().map(|d| d.uid).collect();
+        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !open.contains(&b.uid)) {
             cmd::recovery::forget_closed(self, b);
         }
         // A document the script saved has nothing left to recover.

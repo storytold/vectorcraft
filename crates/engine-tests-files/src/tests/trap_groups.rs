@@ -339,6 +339,43 @@ fn traps_above_a_reshaped_group_follow_what_it_shows() {
     }
 }
 
+/// A trap between art in a group and art beside it is as see-through as the art it spreads: it has the opacity
+/// of the object and of each group around that once, also when an effect of a group moves the object.
+#[test]
+fn a_trap_beside_a_group_has_each_opacity_once() {
+    for moved in [0.0, 10.0] {
+        let mut s = session();
+        let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+        let inner = made(&mut s, "object.group", &[yellow]);
+        let outer = made(&mut s, "object.group", &[inner]);
+        for id in [yellow, inner, outer] {
+            change(&mut s, id, |n| n.opacity = 0.5);
+        }
+        if moved > 0.0 {
+            change(&mut s, outer, |g| effect(g, "distort.transform", json!({"moveH": moved})));
+        }
+        let blue = rect(&mut s, Rect::new(50.0 + moved, 20.0, 80.0 + moved, 80.0), BLUE);
+        let new = trap(&mut s, &[outer, blue]);
+        assert_eq!(top(&s), [outer, blue, new[0]]);
+        let strips = traps(&s, new[0]);
+        assert_eq!(strips.len(), 1, "moved by {moved}");
+        assert_eq!(strips[0].opacity * strips[0].appearance.fill().unwrap().opacity, 0.125, "moved by {moved}");
+    }
+}
+
+/// A trap that spreads a key of a blend goes above the blend and has the opacity of the blend.
+#[test]
+fn a_trap_from_a_key_of_a_blend_has_the_opacity_of_the_blend() {
+    let mut s = session();
+    let far = rect(&mut s, Rect::new(20.0, 200.0, 50.0, 260.0), YELLOW);
+    let [yellow, blue] = pair(&mut s);
+    let blend = made(&mut s, "object.blend.make", &[far, yellow]);
+    change(&mut s, blend, |n| n.opacity = 0.5);
+    let new = trap(&mut s, &[yellow, blue]);
+    assert_eq!(top(&s), [blend, blue, new[0]]);
+    assert_eq!(traps(&s, new[0]).iter().map(|t| t.opacity).collect::<Vec<_>>(), [0.5]);
+}
+
 /// The copies that a Transform effect of a group makes get traps with the art below the group.
 #[test]
 fn traps_follow_the_copies_of_a_groups_transform() {

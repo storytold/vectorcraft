@@ -16,9 +16,9 @@ use vectorcraft_render::effects::{SolidMesh, exports_three_d};
 use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
-    TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
-    store_screen_settings, textures, with_screen_export_preset,
+    TextureReads, check_files_not_lossy_overwrite, check_replaceable, check_screen_settings, create_dir, export_screens, first_screen_folders,
+    image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name,
+    screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
@@ -407,6 +407,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let made = export.make()?;
     let Some(dir) = folder else { return Ok(made.returned()) };
     let paths = made.paths(dir);
+    check_replaceable(paths.iter().map(String::as_str))?;
     let replaced = replaced(s.replace_check.as_ref(), paths.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(replaces_reply(&replaced));

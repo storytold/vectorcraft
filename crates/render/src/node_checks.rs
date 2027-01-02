@@ -631,7 +631,7 @@ pub fn draws_plugin_effects(doc: &Document) -> bool {
 /// ([`vectorcraft_text::layout_inputs`]) can change how it draws? It does when an object in its
 /// layers, in the art of its symbols or patterns, or in the art of its brushes holds type
 /// ([`holds_type`]) or holds a placed document, whose file's art can hold type.
-pub(crate) fn draws_type(doc: &Document) -> bool {
+pub fn draws_type(doc: &Document) -> bool {
     any_art(doc, |a| holds_type(a) || holds_placed_document(a))
 }
 

@@ -10,7 +10,7 @@ use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK,
-    MAX_SUBREADERS, MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
+    MAX_SUBREADERS, MAX_SYMBOLS, PLACED_FILES, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -74,15 +74,22 @@ impl<'a> Reader<'a> {
 
     /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
     fn header_mark(&mut self, c: &[u8]) -> bool {
-        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, TEMPLATE_LAYERS_FLAGGED};
         let marks = [
             (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
             (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
             (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+            (STRAIGHT_PREVIEWS, &mut self.straight_previews_marked),
         ];
         let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
         *mark = true;
         true
+    }
+
+    /// Do the previews of placed files have straight alpha, by the header's own comment or by its creator? They
+    /// have colors multiplied by their alpha otherwise.
+    pub(super) fn previews_have_straight_alpha(&self) -> bool {
+        self.straight_previews_marked || self.straight_previews
     }
 
     /// Whether the comment `line` is a line of the hex record that follows a blend's or a brushed path's
@@ -251,7 +258,7 @@ impl<'a> Reader<'a> {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
             self.count_open_image();
-            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), ..Raster::default() };
+            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), on_hidden_lines: hidden, ..Raster::default() };
             self.images_incomplete |= self.raster.replace(next).is_some();
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
@@ -273,16 +280,16 @@ impl<'a> Reader<'a> {
             }
         } else if line.starts_with("AI5_BeginPlace") {
             // One that is still open (no `~` ended it) isn't read.
-            let unseen = hidden || self.gs.hidden || !self.shown();
+            let unseen = hidden || self.gs.hidden || !self.containers_show();
             if let Some(open) = self.place.replace(Place { hidden: unseen, ..Place::default() }) {
                 // The state is the next file's by now, so this one counts whether or not it was hidden.
-                self.skipped += 1;
-                self.unreadable("placed files", open.hidden);
+                self.skip_whatever_shows(open.hidden);
+                self.unreadable(PLACED_FILES, open.hidden);
             }
         } else if line.starts_with("AI5_EndPlace") {
-            // One that `~` didn't end isn't read.
+            // No `~` ended it: its preview, or a box in its place, stands for it.
             if let Some(p) = self.place.as_mut() {
-                p.named = false;
+                p.unterminated = true;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {
@@ -377,7 +384,7 @@ impl<'a> Reader<'a> {
     /// same. What is left to read is searched once, up to the first layer or the end of the page,
     /// without the documents it includes (a placed file declares a scale of its own) and the
     /// sections whose comments [`Self::comment`] doesn't read.
-    fn scale_for_definitions(&mut self) -> f64 {
+    pub(super) fn scale_for_definitions(&mut self) -> f64 {
         if let Some(scale) = self.definitions_scale {
             return scale;
         }
@@ -1536,7 +1543,7 @@ impl<'a> Reader<'a> {
         self.placed_images.hold(std::mem::take(&mut self.doc.images));
         std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
-        sub.straight_previews = self.straight_previews;
+        sub.straight_previews = self.previews_have_straight_alpha();
     }
 
     /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after
@@ -2940,22 +2947,40 @@ mod tests {
         assert_eq!(read_in(moved_tapered(1.0), 2), (true, 1), "one check for a masked path, its centered widths included");
     }
 
-    /// Envelopes in symbols' definitions are checked within the import's one count of checks.
+    /// Envelopes in symbols' definitions are checked within the import's one count of checks. One whose grid
+    /// can't be placed, in a file without a template box, isn't checked.
     #[test]
     fn envelopes_in_symbol_definitions_spend_the_imports_checks() {
-        use crate::import::ai::tests::{drawn_content, envelope_content, envelope_of, straight_mesh, warp_keys};
+        use crate::import::ai::tests::{drawn_box, envelope_content, envelope_of, straight_mesh, warp_keys};
         use vectorcraft_doc::live::EnvelopeKind;
-        let want = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
-        let envelope =
-            envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &envelope_content(), 1, &drawn_content(&want));
-        let mut reader = Reader::new(b"");
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, crate::import::ai::envelope::MAX_CHECKED - 1);
-        let mut reader = Reader::new(b"");
-        reader.envelope_checks = 1;
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        reader.define_symbol(symbol_section("Two", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, 0);
+        // With art space's origin at (0, 50) on the canvas, the contents (y down about it) and the grid (y up
+        // about it) are both on the box 40 -30 160 30 of the definition. What the envelope draws is written
+        // in the definition's own space, y down: for `drawn_box`, which writes y up, upside down.
+        let center = crate::import::ate::CANVAS_CENTRE;
+        let template = Some([center, 50.0 - center, center, 50.0 - center]);
+        let mirrored =
+            EnvelopeKind::Warp { style: "arc".into(), bend: -50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
+        let on = Rect::new(40.0, 70.0, 160.0, 130.0);
+        let (grid, keys) = (straight_mesh(1, 1, (120.0, 60.0)), warp_keys(1, 0.5, 0.0, 0.0, 0));
+        let envelope = envelope_of(&grid, &keys, &envelope_content(), 1, &drawn_box(&mirrored, on, on));
+        // How many of `checks` are left after the definitions `names`, in a file with the template box
+        // `template`, and how many envelopes are live.
+        let define = |checks: usize, template: Option<[f64; 4]>, names: &[&str]| {
+            let mut reader = Reader::new(b"");
+            (reader.template, reader.envelope_checks) = (template, checks);
+            for name in names {
+                reader.define_symbol(symbol_section(name, &envelope).as_bytes());
+            }
+            let mut live = 0;
+            for symbol in &reader.doc.symbols {
+                symbol.art.walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+            }
+            (reader.envelope_checks, live)
+        };
+        let all = crate::import::ai::envelope::MAX_CHECKED;
+        assert_eq!(define(all, template, &["One"]), (all - 1, 1));
+        assert_eq!(define(1, template, &["One", "Two"]), (0, 1));
+        assert_eq!(define(all, None, &["One"]), (all, 0));
     }
 
     /// Outlines in symbols' definitions are checked within the import's one total: with what one

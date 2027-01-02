@@ -1,24 +1,25 @@
 //! Craft-fonts faces served beside the wasm (`fonts/<sha16>/…`, copied by
 //! `cargo xtask web-fonts`) instead of embedded: [`load_startup_fonts`] fetches the `startup`
-//! ones before the app starts and [`spawn_background_fonts`] the `background` and
-//! `background+interface` ones once it runs, both into the document font database. The interface's own
-//! faces are fetched by the font stack through [`BrowserFetcher`]. Each file is checked against its
-//! SHA-256, and one that stops arriving is asked for again from where it stopped (`font_download`). A
-//! face that fails is logged and skipped. With `WEB_FONTS` empty, the app skips the craft-fonts
-//! fetches and still reads the site's own `fonts/manifest.txt`.
+//! ones before the app starts, [`spawn_background_fonts`] the `background` and
+//! `background+interface` ones once it runs, and [`fetch_demand_fonts`] the `demand` ones that the
+//! type of a document needs, all into the document font database. The interface's own faces are fetched
+//! by the font stack through [`BrowserFetcher`]. Each file is checked against its SHA-256, and one that
+//! stops arriving is asked for again from where it stopped (`font_download`). A face that fails is
+//! logged; a `demand` face is fetched again later, and the others are skipped. With `WEB_FONTS` empty,
+//! the app skips the craft-fonts fetches and still reads the site's own `fonts/manifest.txt`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use craft::ui::fonts::{FetchDone, FetchWake, FontFetcher};
-use vectorcraft_text::{FontDb, SERVED_FONTS, WEB_FONTS, WebFont};
+use vectorcraft_text::{FontDb, SERVED_FONTS, ServedFace, WEB_FONTS, WebFont};
 use vectorcraft_ui_egui::i18n;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use crate::font_download::{self, Answer, Connection, Download};
+use crate::font_download::{self, Answer, Arrived, Connection, Download, Waiting};
 use crate::font_timeout::Limits;
 use crate::{font_manifest, font_timeout};
 
@@ -35,6 +36,8 @@ const MAX_HOST_FONT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 thread_local! {
     /// The background fetch runs once per page, though a graphics restart creates the app again.
     static BACKGROUND_STARTED: Cell<bool> = const { Cell::new(false) };
+    /// Who gets the served faces that are being fetched.
+    static WAITING: RefCell<Waiting> = RefCell::default();
     /// What arrived of the craft-fonts files whose last fetch failed, by URL.
     static UNFINISHED: RefCell<BTreeMap<&'static str, Download>> = const { RefCell::new(BTreeMap::new()) };
     /// A document font was registered that the app has not taken up yet. It stays set through a
@@ -47,16 +50,16 @@ pub struct BrowserFetcher;
 
 impl FontFetcher for BrowserFetcher {
     fn fetch(&self, url: &'static str, integrity: &'static str, done: FetchDone) {
-        wasm_bindgen_futures::spawn_local(async move {
-            let context = i18n::face_context();
-            let result = fetch_served(url, integrity).await;
+        let context = i18n::face_context();
+        let arrived = move |result: Result<Vec<u8>, String>| {
             // The interface stops offering a language while the face it needs fails to load. After a
             // graphics restart the file goes to the old context, which says nothing about the new one.
             if context == i18n::face_context() {
                 i18n::note_served_face(url, result.is_ok());
             }
             done(result)
-        });
+        };
+        fetch_served(url, integrity, Box::new(arrived));
     }
 
     fn now(&self) -> f64 {
@@ -107,6 +110,36 @@ pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
     }
 }
 
+/// Start to fetch the `demand` faces that type has asked for since the last call. When a face
+/// registers, wake the current runner so that it lays the open documents out again.
+pub fn fetch_demand_fonts(ctx: &crate::keys::ContextSlot) {
+    for face in FontDb::global().take_demand_faces() {
+        fetch_for_documents(face, 0, ctx.clone());
+    }
+}
+
+/// Fetch `face` for the documents after `failures` failed fetches, and when this one fails too, again
+/// later, unless the font has been added in another way by then.
+fn fetch_for_documents(face: ServedFace, failures: u32, ctx: crate::keys::ContextSlot) {
+    let arrived = move |result: Result<Vec<u8>, String>| match result {
+        Ok(bytes) => {
+            if register(&face.name(), bytes) {
+                note_document_font_ready(&ctx);
+            }
+        }
+        Err(e) => {
+            log::warn!("web font {}: {e}", face.name());
+            wasm_bindgen_futures::spawn_local(async move {
+                crate::api::sleep(font_timeout::retry_ms(failures)).await;
+                if !FontDb::global().has_font_of(&face) {
+                    fetch_for_documents(face, failures.saturating_add(1), ctx);
+                }
+            });
+        }
+    };
+    fetch_served(face.url, face.integrity, Box::new(arrived));
+}
+
 /// Register the pending reflow before waking whichever runner can draw the new font.
 fn note_document_font_ready(ctx: &crate::keys::ContextSlot) {
     DOCUMENT_FONTS_CHANGED.with(|changed| changed.set(true));
@@ -134,7 +167,7 @@ async fn load_host_fonts(ctx: crate::keys::ContextSlot) {
         remaining = remaining.saturating_sub(received);
         match result {
             Ok(bytes) => {
-                if FontDb::global().add_font(bytes) > 0 {
+                if FontDb::global().add_served_font(bytes) > 0 {
                     note_document_font_ready(&ctx);
                 }
             }
@@ -145,18 +178,24 @@ async fn load_host_fonts(ctx: crate::keys::ContextSlot) {
 
 /// Fetch one face and add it to the font database. False (and a console warning) on failure.
 async fn load(f: &WebFont, timeout_ms: i32) -> bool {
-    let bytes = match fetch(f.url, &mut Download::new(f.integrity, MAX_FONT_BYTES), timeout_ms).await {
-        Ok(bytes) => bytes,
+    let name = format!("{} {}", f.family, f.style);
+    match fetch(f.url, &mut Download::new(f.integrity, MAX_FONT_BYTES), timeout_ms).await {
+        Ok(bytes) => register(&name, bytes),
         Err(e) => {
-            log::warn!("web font {} {}: {e}", f.family, f.style);
-            return false;
+            log::warn!("web font {name}: {e}");
+            false
         }
-    };
-    if FontDb::global().add_font(bytes) == 0 {
-        log::warn!("web font {} {}: not a font, or already loaded", f.family, f.style);
-        return false;
     }
-    true
+}
+
+/// Add the file of the face `name` to the font database. False (and a console warning) when it adds no
+/// face.
+fn register(name: &str, bytes: Vec<u8>) -> bool {
+    let added = FontDb::global().add_served_font(bytes) > 0;
+    if !added {
+        log::warn!("web font {name}: not a font, or already loaded");
+    }
+    added
 }
 
 /// What is missing of `file`, the craft-fonts file at `url` (relative to the page), in at most
@@ -166,9 +205,22 @@ async fn fetch(url: &str, file: &mut Download, total_ms: i32) -> Result<Vec<u8>,
     font_download::fetch(file, &mut connection, Limits::within(total_ms)).await
 }
 
-/// The served interface face at `url`, checked against `integrity`. The loader asks again for a face
-/// whose fetch failed, so what arrived of it is kept, and the next fetch asks for the rest.
-async fn fetch_served(url: &'static str, integrity: &str) -> Result<Vec<u8>, String> {
+/// Have `arrived` take the served face at `url`, checked against `integrity`, or the reason why its
+/// fetch failed. A face that is already being fetched is not fetched a second time.
+fn fetch_served(url: &'static str, integrity: &'static str, arrived: Arrived) {
+    if !WAITING.with_borrow_mut(|waiting| waiting.add(url, arrived)) {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = fetch_rest(url, integrity).await;
+        let waiting = WAITING.with_borrow_mut(|waiting| waiting.end(url));
+        font_download::hand_out(result, waiting);
+    });
+}
+
+/// The served face at `url`, checked against `integrity`. A face whose fetch failed is asked for again,
+/// so what arrived of it is kept, and the next fetch asks for the rest.
+async fn fetch_rest(url: &'static str, integrity: &str) -> Result<Vec<u8>, String> {
     let size = SERVED_FONTS.iter().find(|f| f.url == url).map(|f| f.size);
     let kept = UNFINISHED.with_borrow_mut(|files| files.remove(url));
     let mut file = kept.unwrap_or_else(|| {
@@ -179,14 +231,9 @@ async fn fetch_served(url: &'static str, integrity: &str) -> Result<Vec<u8>, Str
         }
     });
     let result = fetch(url, &mut file, font_timeout::for_size(size.unwrap_or(0))).await;
-    UNFINISHED.with_borrow_mut(|files| {
-        // After a graphics restart two fetches of one file can run side by side.
-        if result.is_ok() {
-            files.remove(url);
-        } else if file.kept() > files.get(url).map_or(0, Download::kept) {
-            files.insert(url, file);
-        }
-    });
+    if result.is_err() && file.kept() > 0 {
+        UNFINISHED.with_borrow_mut(|files| files.insert(url, file));
+    }
     result
 }
 

@@ -132,6 +132,18 @@ thread_local! {
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
 
+/// The lower limit that a test set on this thread ([`LIMIT`]), for the work of an export carried to another thread.
+#[cfg(test)]
+pub(super) fn lower_limit() -> usize {
+    LIMIT.get()
+}
+
+/// Sets [`lower_limit`] on this thread.
+#[cfg(test)]
+pub(super) fn set_lower_limit(limit: usize) {
+    LIMIT.set(limit);
+}
+
 /// The limit on the art of instances, on that of other objects, and on the copies in the steps and cells
 /// of a live object that stays live ([`super::bake_kept_members`]).
 pub(super) fn limit() -> usize {

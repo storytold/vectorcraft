@@ -32,6 +32,16 @@ pub(super) fn without_baking_inline_graphics<T>(bake: impl FnOnce() -> T) -> T {
     bake()
 }
 
+/// Whether the symbols named by inline graphics are kept ([`without_baking_inline_graphics`]).
+pub(super) fn keeps_inline_graphics() -> bool {
+    KEEP_INLINE_GRAPHICS.get()
+}
+
+/// Sets [`keeps_inline_graphics`] on this thread.
+pub(super) fn set_keeps_inline_graphics(on: bool) {
+    KEEP_INLINE_GRAPHICS.set(on);
+}
+
 /// The symbols made for inline graphics so far.
 pub(super) type Baked = HashMap<GraphicKey, Graphic>;
 

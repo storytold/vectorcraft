@@ -6,16 +6,16 @@ use std::collections::HashMap;
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab, encode};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::cmd::color_value;
 use vectorcraft_plugins::{Manifest, Param as PluginParam, ParamSpec};
 
 use crate::i18n::LangExt as _;
+use crate::row_color::{ColorForm, same_color};
 
 /// The fields of the form dialogs ([`grid_params`]) that are distances, by dialog kind.
 fn lengths(kind: &str) -> &'static [&'static str] {
@@ -196,33 +196,21 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
     paired(rows, pairs(kind))
 }
 
-/// Read strings as display sRGB hex first, then use the command color reader.
-/// Read other values with the command color reader first, then use the plugin manifest color reader.
-fn color_in(value: &Value) -> Option<[f32; 3]> {
-    let color = match value {
-        // test-lint: allow hex-alpha a row shows the color that the effect draws, which leaves out the alpha of its text
-        Value::String(hex) => vectorcraft_color::Color::from_hex(hex).or_else(|| color_value(value)),
-        _ => color_value(value).or_else(|| vectorcraft_plugins::manifest::color_value(value)),
-    }?;
-    let [r, g, b, _] = color.to_rgba8(1.0);
-    Some([r, g, b].map(|v| f32::from(v) / 255.0))
-}
-
 /// Whether `id` is a flag option offered by `row`.
 fn is_flag_id(row: Option<&Param>, id: &str) -> bool {
     matches!(id, "true" | "false")
         && row.is_some_and(|row| matches!(&row.kind, ParamKind::Radio { options, .. } if options.iter().any(|(option, _)| option == id)))
 }
 
-/// The dialog value of the JSON `value` of the row `row` (`None` for a key no row has).
-fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
+/// The dialog value of the JSON `value` of the row `row` (`None` for a key no row has), a color in the form `colors`.
+fn field_value(colors: ColorForm, row: Option<&Param>, value: &Value) -> Option<FieldValue> {
     match row.map(|p| &p.kind) {
         Some(ParamKind::Range { .. } | ParamKind::Number { .. } | ParamKind::Angle { .. } | ParamKind::OptionalNumber { .. }) => {
             value.as_f64().map(FieldValue::Number)
         }
         // A recorded count can be 3.0.
         Some(ParamKind::Int { .. }) if whole_number(value).is_some() => whole_number(value).map(FieldValue::Int),
-        Some(ParamKind::Color { .. }) => color_in(value).map(FieldValue::Color),
+        Some(ParamKind::Color { .. }) => colors.shown(value).map(FieldValue::Color),
         Some(ParamKind::Point { .. }) => match value.as_array()?.as_slice() {
             [x, y] => Some(FieldValue::Point([x.as_f64()?, y.as_f64()?])),
             _ => None,
@@ -247,11 +235,12 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
     }
 }
 
-/// The JSON value of the dialog value `value` of the row `row`: a number is encoded as [`typed_number`] does.
-pub(crate) fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
+/// The JSON value of the dialog value `value` of the row `row`: a number is encoded as [`typed_number`] does, and a color
+/// in the form `colors`.
+pub(crate) fn json_value(colors: ColorForm, row: Option<&Param>, value: &FieldValue) -> Value {
     match value {
         FieldValue::Number(x) => typed_number(*x),
-        FieldValue::Color([r, g, b]) => json!(format!("#{:02x}{:02x}{:02x}", encode(*r), encode(*g), encode(*b))),
+        FieldValue::Color(rgb) => colors.stored(*rgb),
         FieldValue::Text(id) if is_flag_id(row, id) => json!(id == "true"),
         FieldValue::Json(json) => json.clone(),
         other => serde_json::to_value(other).unwrap_or_default(),
@@ -260,9 +249,14 @@ pub(crate) fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
 
 /// The dialog values of the JSON `json`, each by its row's kind in `params`; a key no row has passes through.
 pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
+    fields_in(ColorForm::Working, params, json)
+}
+
+/// [`fields_of`] for the JSON of parameters that hold their colors in the form `colors`.
+pub fn fields_in(colors: ColorForm, params: &[Param], json: &Map<String, Value>) -> DialogFields {
     let mut fields = DialogFields::new();
     for (key, value) in json {
-        if let Some(v) = field_value(params.iter().find(|p| p.key == *key), value) {
+        if let Some(v) = field_value(colors.of_param(key), params.iter().find(|p| p.key == *key), value) {
             fields.set(key.as_str(), v);
         }
     }
@@ -310,35 +304,45 @@ pub fn stacked(ui: &mut egui::Ui, fields: &mut DialogFields, mut body: impl FnMu
 
 /// The command or effect parameters of the dialog values `fields`: the UI-only keys (`__*`, `preview`) are dropped.
 pub fn json_of(params: &[Param], fields: &DialogFields) -> Map<String, Value> {
+    json_in(ColorForm::Working, params, fields)
+}
+
+/// [`json_of`] for parameters that hold their colors in the form `colors`.
+pub fn json_in(colors: ColorForm, params: &[Param], fields: &DialogFields) -> Map<String, Value> {
     fields
         .iter()
         .filter(|(k, _)| !k.starts_with("__") && *k != "preview")
-        .map(|(k, v)| (k.to_owned(), json_value(params.iter().find(|p| p.key == k), v)))
+        .map(|(k, v)| (k.to_owned(), json_value(colors.of_param(k), params.iter().find(|p| p.key == k), v)))
         .collect()
 }
 
 /// The recorded colors that a dialog's color rows show, to keep until their rows show another color: a color row writes
-/// `#rrggbb` for every color. The default keeps nothing.
+/// the RGB color that shows as the one it holds, for every color. The default keeps nothing.
 #[derive(Default)]
 pub struct RecordedColors {
-    /// The recorded colors.
-    values: Map<String, Value>,
-    /// What the rows write before an edit.
-    opening: Map<String, Value>,
+    /// The key of each color row, its recorded color, and the display color that it opened on.
+    colors: Vec<(String, Value, [f32; 3])>,
 }
 
 impl RecordedColors {
-    /// The values of `recorded` that have a color row in `rows`; `opening` is what the dialog's rows write when it opens.
-    pub fn new(rows: &[Param], mut recorded: Map<String, Value>, opening: Map<String, Value>) -> Self {
-        recorded.retain(|key, _| rows.iter().any(|row| row.key == *key && matches!(row.kind, ParamKind::Color { .. })));
-        Self { values: recorded, opening }
+    /// The values of `recorded` that have a color row in `rows`, which the dialog opens on the values `opening`.
+    pub fn new(rows: &[Param], recorded: Map<String, Value>, opening: &DialogFields) -> Self {
+        let has_row = |key: &str| rows.iter().any(|row| row.key == key && matches!(row.kind, ParamKind::Color { .. }));
+        let shown = |(key, value): (String, Value)| opening.color(&key).map(|shown| (key, value, shown));
+        Self { colors: recorded.into_iter().filter(|(key, _)| has_row(key)).filter_map(shown).collect() }
     }
 
-    /// Puts the recorded colors back into `params`, which the rows write, where a row still writes what it opened with.
-    pub fn restore(&self, params: &mut Map<String, Value>) {
-        for (key, value) in params {
-            if let Some(recorded) = self.values.get(key)
-                && self.opening.get(key) == Some(&*value)
+    /// The colors of `recorded`, the parameters in the form `colors` that a dialog opens its `rows` on.
+    pub fn of(colors: ColorForm, rows: &[Param], recorded: &Map<String, Value>) -> Self {
+        Self::new(rows, recorded.clone(), &fields_in(colors, rows, recorded))
+    }
+
+    /// Puts the recorded colors back into `params`, which the rows write for `fields`, where a row still shows the color
+    /// it opened on.
+    pub fn restore(&self, params: &mut Map<String, Value>, fields: &DialogFields) {
+        for (key, recorded, opened) in &self.colors {
+            if let Some(value) = params.get_mut(key)
+                && fields.color(key).is_some_and(|shown| same_color(shown, *opened))
             {
                 *value = recorded.clone();
             }
@@ -495,7 +499,7 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
                 move |text| read_number_list(text, &spec).map(FieldValue::Json),
             )
         }
-        ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
+        ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(ColorForm::DisplayText.shown(default))),
         ParamSpec::File { max_files, .. } => super::file_row::row(key, name, *max_files > 1),
     };
     if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
@@ -691,7 +695,12 @@ pub(crate) fn humanized(k: &str) -> String {
 
 #[cfg(test)]
 mod plugin_field_tests {
+    use std::sync::Arc;
+
+    use vectorcraft_color::{Color, cms};
+
     use super::*;
+    use crate::row_color::shown;
 
     /// [`json_of`] reads back what [`fields_of`] took in: numbers as the command reads them, a flag pair as a bool,
     /// unknown keys through, UI-only keys dropped.
@@ -726,7 +735,7 @@ mod plugin_field_tests {
     #[test]
     fn a_color_row_reads_the_forms_the_commands_take() {
         let params = [Param::new("color", "Color", ParamKind::color(None))];
-        let read = |color: Value| fields_of(&params, &Map::from_iter([("color".to_owned(), color)])).color("color");
+        let read = |color: Value| fields_in(ColorForm::Command, &params, &Map::from_iter([("color".to_owned(), color)])).color("color");
         for red in
             [json!("#ff0000"), json!("#ff000080"), json!("rgb 255 0 0"), json!([1, 0.0, 0]), json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0})]
         {
@@ -752,22 +761,56 @@ mod plugin_field_tests {
         let map = |value: Value| value.as_object().cloned().unwrap();
         let rows = [("color", ParamKind::color(None)), ("mode", ParamKind::text(""))].map(|(key, kind)| Param::new(key, key, kind));
         let values = map(json!({"color": "#ff000080", "mode": "CMYK", "size": 3}));
-        let opening = map(json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true}));
-        let recorded = RecordedColors::new(&rows, values, opening.clone());
+        let opening = fields_of(&rows, &map(json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true})));
+        let recorded = RecordedColors::new(&rows, values, &opening);
+        let written = |recorded: &RecordedColors, edits: Value| {
+            let mut fields = opening.clone();
+            for (key, value) in fields_of(&rows, &map(edits)).iter() {
+                fields.set(key, value.clone());
+            }
+            let mut params = json_of(&rows, &fields);
+            recorded.restore(&mut params, &fields);
+            Value::Object(params)
+        };
 
-        let mut params = opening.clone();
-        params.insert("size".into(), json!(4));
-        recorded.restore(&mut params);
-        assert_eq!(Value::Object(params), json!({"color": "#ff000080", "mode": "cmyk", "size": 4, "clip": true}));
+        assert_eq!(written(&recorded, json!({"size": 4})), json!({"color": "#ff000080", "mode": "cmyk", "size": 4, "clip": true}));
+        assert_eq!(written(&recorded, json!({"color": "#00ff00"}))["color"], "#00ff00", "an edited color is written");
+        let rows_alone = written(&RecordedColors::default(), json!({}));
+        assert_eq!(rows_alone, json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true}), "without recorded colors the rows' values stay");
+    }
 
-        let mut params = opening.clone();
-        params.insert("color".into(), json!("#00ff00"));
-        recorded.restore(&mut params);
-        assert_eq!(params["color"], "#00ff00", "an edited color is written");
+    /// In a working space wider than sRGB, a color row shows the color that its stored numbers draw. An edit of another row
+    /// keeps the stored numbers, also when the working space changes meanwhile, and a picked color is stored in the numbers
+    /// that show as it.
+    #[test]
+    fn a_color_row_shows_and_keeps_the_stored_color_in_a_wide_space() {
+        let size = ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear);
+        let rows = [("color", ParamKind::color(None)), ("size", size)].map(|(key, kind)| Param::new(key, key, kind));
+        let stored = Map::from_iter([("color".to_owned(), json!("#2a7b9d")), ("size".to_owned(), json!(3))]);
+        let raw = Color::from_hex("#2a7b9d").unwrap();
+        let in_space = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+        cms::with_active(in_space(cms::DISPLAY_P3), || {
+            let recorded = RecordedColors::of(ColorForm::Working, &rows, &stored);
+            let written = |fields: &DialogFields| {
+                let mut params = json_of(&rows, fields);
+                recorded.restore(&mut params, fields);
+                params
+            };
+            let mut fields = fields_of(&rows, &stored);
+            assert_eq!(fields.color("color"), Some(shown(&raw)));
+            assert_ne!(shown(&raw), raw.to_rgb_uncalibrated(), "the stored numbers are not the numbers of the color on screen");
 
-        let mut params = opening.clone();
-        RecordedColors::default().restore(&mut params);
-        assert_eq!(params, opening, "without recorded colors the rows' values stay");
+            fields.set("size", 4.0);
+            let kept = json!({"color": "#2a7b9d", "size": 4});
+            assert_eq!(Value::Object(written(&fields)), kept);
+            assert_eq!(Value::Object(cms::with_active(in_space(cms::SRGB), || written(&fields))), kept, "another working space");
+
+            let picked = [0.2, 0.4, 0.6];
+            fields.set("color", FieldValue::Color(picked));
+            let params = written(&fields);
+            assert_ne!(params["color"], "#336699", "the numbers of the color on screen are not the numbers to store");
+            assert_eq!(fields_of(&rows, &params).color("color"), Some(picked));
+        });
     }
 
     #[test]

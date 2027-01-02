@@ -680,7 +680,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         return;
     }
     if let Some(request) = out.pick_color {
-        w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
+        w.nested.open(crate::dialogs::color_picker::with_screen_swatches(app, ColorPickerDialog::from_request(request)));
     }
     if out.closed.is_none() {
         app.prefs = Some(w);
@@ -971,7 +971,7 @@ fn export_preferences(app: &mut VectorcraftApp) {
 /// Import Preferences…: the preferences in a file picked in an open dialog are applied (`prefs.import`), and the
 /// window shows them ([`imported`]). On an error nothing changes and the status bar says why.
 fn import_preferences(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("preferences").filter("Preferences", &["json"]);
+    let request = PickRequest::open("preferences").filter(file_asks::filter_name(crate::i18n::current(), "Preferences"), &["json"]);
     file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Paths(paths) => {

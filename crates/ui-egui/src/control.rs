@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use vectorcraft_ui_dialogs::control::leave_out_unreadable_step;
 use vectorcraft_ui_dialogs::control::{
     DIALOG_PATHS, file_url_path, leave_out_unreadable_folders, path_member, percent_decoded, readable, readable_value, unreadable_path_like,
+    value_name,
 };
 
 use craft::automation::control::JobId;
@@ -57,7 +58,7 @@ use craft::automation::synthetic::{self, Click, Move, Release};
 use craft::automation::{ControlRequest, Reply};
 use craft::behavior::CanvasView;
 use craft::ui::canvas::ViewTurn;
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, StackDialog};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
@@ -398,7 +399,7 @@ fn unreadable_library_ids(app: &VectorcraftApp) -> Hiding {
         .collect();
     // The longest first, so that an id that begins another one does not replace part of it.
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new(), plug_in_params: false }
+    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new(), field_names: FieldNames::Own }
 }
 
 /// What a reply hides ([`hide_library_ids`]).
@@ -416,24 +417,36 @@ pub(crate) struct Hiding {
     /// The recovery folders in use and those a failure message named: a reply hides each, and each folder on the way
     /// to one that it writes as a whole path ([`Hiding::hide`]).
     folders: Vec<String>,
-    /// The request sets fields of a dialog whose fields are a plug-in's params ([`sets_plug_in_params`]).
-    plug_in_params: bool,
+    /// How the names of the dialog fields that the request sets are read ([`field_names`]).
+    field_names: FieldNames,
+}
+
+/// How a `ui.dialog.set`'s field names are read, for the paths in it that its reply hides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FieldNames {
+    /// As [`path_member`] reads the fields of the app's own dialogs.
+    #[default]
+    Own,
+    /// As a plug-in's params: a name that holds a path only in the app's own dialogs is text ([`without_own_fields`]).
+    PlugIn,
+    /// As the JavaScript Files dialog's, whose `selected` is a file the document links ([`with_linked_file`]).
+    LinkedFiles,
 }
 
 impl Hiding {
     /// Hides in `reply` what this hides, and the paths outside the read root that `sent`, the request's params, holds.
     fn hide(&self, reply: &mut Value, sent: &Value) {
-        if !holds_a_separator(reply) {
+        if !may_hold_a_path(reply, sent, cfg!(windows)) {
             return;
         }
         let mut given = Vec::new();
         written_paths(sent, ParamsPlace::top(None), false, &mut given);
         let kept = kept_written_paths(reply, &given);
         let mut paths = Vec::new();
-        if self.plug_in_params {
-            sent_paths(&without_own_fields(sent), &mut paths);
-        } else {
-            sent_paths(sent, &mut paths);
+        match self.field_names {
+            FieldNames::Own => sent_paths(sent, &mut paths),
+            FieldNames::PlugIn => sent_paths(&without_own_fields(sent), &mut paths),
+            FieldNames::LinkedFiles => sent_paths(&with_linked_file(sent), &mut paths),
         }
         for folder in &self.folders {
             collect_sent_paths(&json!(folder), ParamsPlace::top(None), true, &mut paths);
@@ -460,12 +473,14 @@ impl Hiding {
         reply["error"].as_str().map_or_else(|| error.to_owned(), str::to_owned)
     }
 
-    /// Adds the hidden and readable ids of `other` that this one does not hold, and whether its request sets a
-    /// plug-in's params.
+    /// Adds the hidden and readable ids of `other` that this one does not hold, and takes how its request's field names
+    /// are read unless it reads them as the app's own.
     fn merge(&mut self, other: Hiding) {
         self.add_hidden(other.hidden);
         self.readable.extend(other.readable);
-        self.plug_in_params |= other.plug_in_params;
+        if other.field_names != FieldNames::Own {
+            self.field_names = other.field_names;
+        }
     }
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
@@ -517,39 +532,63 @@ fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     collect_sent_paths(v, ParamsPlace::top(None), false, out);
 }
 
-/// Does a `ui.dialog.set` with `params` set the fields of a dialog whose fields are a plug-in's params: a plug-in's
-/// own dialog, or the dialog of an effect without Load Texture… ([`crate::dialogs::effect_params::loads_texture`])?
-fn sets_plug_in_params(app: &VectorcraftApp, params: &Value) -> bool {
+/// How the field names of a `ui.dialog.set` with `params` are read. A plug-in's params are the fields of its own dialog
+/// and of the dialog of an effect without Load Texture… ([`crate::dialogs::effect_params::loads_texture`]).
+fn field_names(app: &VectorcraftApp, params: &Value) -> FieldNames {
     let effect = app.effect_dialogs.effect.as_ref().filter(|open| !crate::dialogs::effect_params::loads_texture(&open.cx.id));
-    let own = [effect.map(|open| open.id), app.plugin_dialog.as_ref().map(|open| open.id())];
-    if own == [None, None] {
-        return false;
-    }
-    let dialog = params.get("dialog").filter(|d| !d.is_null()).cloned().unwrap_or_else(|| json!("top"));
-    let target = app.dialogs().and_then(|d| d.with(|host| craft::automation::dialogs::dialog_id(host, &json!({ "dialog": dialog })).ok()));
-    target.is_some_and(|id| own.contains(&Some(id)))
+    let plug_in = [effect.map(|open| open.id), app.plugin_dialog.as_ref().map(|open| open.id())];
+    let Some(dialogs) = app.dialogs() else { return FieldNames::Own };
+    dialogs.with(|host| {
+        let linked_files = host.get::<crate::dialogs::javascript_files::JavaScriptFiles>().map(StackDialog::id);
+        if plug_in == [None, None] && linked_files.is_none() {
+            return FieldNames::Own;
+        }
+        let dialog = params.get("dialog").filter(|d| !d.is_null()).cloned().unwrap_or_else(|| json!("top"));
+        match craft::automation::dialogs::dialog_id(host, &json!({ "dialog": dialog })) {
+            Ok(set) if plug_in.contains(&Some(set)) => FieldNames::PlugIn,
+            Ok(set) if linked_files == Some(set) => FieldNames::LinkedFiles,
+            _ => FieldNames::Own,
+        }
+    })
+}
+
+/// `sent`, a `ui.dialog.set`, with the name that `rename` gives for a field in place of the field's own. A field it gives
+/// none for keeps its name.
+fn with_field_names(sent: &Value, rename: impl Fn(&str) -> Option<Value>) -> Value {
+    let mut sent = sent.clone();
+    let renamed = |set: &mut Value| {
+        if let Some(name) = set.get("field").and_then(Value::as_str).and_then(&rename) {
+            set["field"] = name;
+        }
+    };
+    renamed(&mut sent);
+    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(renamed);
+    sent
 }
 
 /// `sent`, a `ui.dialog.set` on a plug-in's params, without the names of the fields that hold a path only in the
 /// app's own dialogs ([`DIALOG_PATHS`], a scratch disk preference): under such a name a plug-in's param holds any text. A
 /// field with a path param's name keeps it, as `effect.apply` reads a plug-in effect's `path` as a path too.
 fn without_own_fields(sent: &Value) -> Value {
-    let mut sent = sent.clone();
-    let unname = |set: &mut Value| {
-        let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
-        let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
-        if set.get("field").and_then(Value::as_str).is_some_and(|f| own(f) && !names_path(f)) {
-            set["field"] = Value::Null;
-        }
-    };
-    unname(&mut sent);
-    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(unname);
-    sent
+    let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
+    let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
+    with_field_names(sent, |f| (own(f) && !names_path(f)).then_some(Value::Null))
 }
 
-/// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
+/// `sent`, a `ui.dialog.set` on the JavaScript Files dialog, with its `selected` field named `file`, as
+/// `svgInteractivity.removeFile` names the linked file it takes. In another dialog `selected` is no file.
+fn with_linked_file(sent: &Value) -> Value {
+    with_field_names(sent, |f| (f == "selected").then(|| json!("file")))
+}
+
+/// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set. A path with whitespace
+/// around it is taken as written and trimmed, since a command may use and name it either way.
 fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
     fn add(s: &str, path_param: bool, out: &mut Vec<(String, String)>) {
+        let trimmed = s.trim();
+        if trimmed.len() < s.len() {
+            add(trimmed, path_param, out);
+        }
         if !unreadable_path_like(s) && !(path_param && !readable_value(s)) {
             return;
         }
@@ -578,7 +617,7 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
         }
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
-            let field = fields.get("field").and_then(Value::as_str);
+            let field = value_name(place, fields);
             for (key, item) in fields {
                 add(key, false, out);
                 let (below, names_file) = path_member(place, field, key, item, carried);
@@ -1202,7 +1241,9 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
     let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
     // Read before the request runs: its `action` may close the dialog it sets.
-    before.plug_in_params = method == "ui.dialog.set" && sets_plug_in_params(app, &req.params);
+    if method == "ui.dialog.set" {
+        before.field_names = field_names(app, &req.params);
+    }
     let shown: Vec<_> = before.hidden.iter().map(|(id, shown)| (shown.as_str(), id.as_str())).collect();
     let mut params = req.params.clone();
     let swapped = !shown.is_empty() && names_a_loaded_library(&req.params) && swap_library_params(&mut params, &shown);
@@ -1263,7 +1304,7 @@ impl HeldConfirm {
     /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
     /// `action`, and under a read root with the libraries hidden before the request ran and what `hiding` returns
     /// hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an answer sent under a read
-    /// root that holds a `/`, `\` or `%`. True while the answer has not come.
+    /// root that may hold a path ([`may_hold_a_path`]). True while the answer has not come.
     pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
         let answer = match self.answer.try_recv() {
             Ok(answer) => answer,
@@ -1274,7 +1315,7 @@ impl HeldConfirm {
             Some(dialog) => answered_set(dialog.clone(), answer),
             None => answer,
         };
-        if vectorcraft_engine::file_access::current().is_some() && holds_a_separator(&reply) {
+        if vectorcraft_engine::file_access::current().is_some() && may_hold_a_path(&reply, &self.params, cfg!(windows)) {
             let mut hiding = hiding().clone();
             hiding.merge(self.before.clone());
             hiding.hide(&mut reply, &self.params);
@@ -1292,7 +1333,7 @@ impl HeldConfirm {
 /// `result`, at any depth, that name a file the request gave inside the write roots, the file it
 /// wrote, stay as given ([`written_paths`]).
 fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: Hiding) {
-    if !holds_a_separator(reply) {
+    if !may_hold_a_path(reply, sent, cfg!(windows)) {
         return;
     }
     let mut hiding = deferred_hiding(app);
@@ -1424,13 +1465,23 @@ fn restore_written_paths(reply: &mut Value, kept: Vec<(String, String)>) {
 const INPUT_METHODS: [&str; 11] =
     ["ui.pointer", "ui.click", "ui.drag", "ui.move", "ui.wheel", "ui.key", "ui.text", "ui.type", "ui.release", "ui.ime", "ui.capsLock"];
 
-/// Does a string or a key of `v`, at any depth, hold a `/`, a `\` or a `%`?
-fn holds_a_separator(v: &Value) -> bool {
-    let has = |s: &str| s.contains(['/', '\\', '%']);
+/// May `reply` hold a path that [`Hiding::hide`] hides? One with a `/`, a `\` or a `%` may. So may the reply to a request
+/// whose params `sent` hold a path separated by colons, on Windows (`windows`) or when the path is written for another
+/// platform ([`vectorcraft_engine::file_access::written_elsewhere`]).
+fn may_hold_a_path(reply: &Value, sent: &Value, windows: bool) -> bool {
+    let colons = |s: &str| {
+        let s = s.trim();
+        (windows || vectorcraft_engine::file_access::written_elsewhere(s)) && vectorcraft_doc::links::path_separators(s) == [':']
+    };
+    holds_text(reply, &|s| s.contains(['/', '\\', '%'])) || holds_text(sent, &colons)
+}
+
+/// Is `found` true for a string or a key of `v`, at any depth?
+fn holds_text(v: &Value, found: &impl Fn(&str) -> bool) -> bool {
     match v {
-        Value::String(s) => has(s),
-        Value::Array(items) => items.iter().any(holds_a_separator),
-        Value::Object(fields) => fields.iter().any(|(key, item)| has(key) || holds_a_separator(item)),
+        Value::String(s) => found(s),
+        Value::Array(items) => items.iter().any(|item| holds_text(item, found)),
+        Value::Object(fields) => fields.iter().any(|(key, item)| found(key) || holds_text(item, found)),
         _ => false,
     }
 }

@@ -2294,6 +2294,71 @@ pub(super) mod tests {
         });
     }
 
+    /// A DWG drawing that a request of automation opens asks for its import options while the notice about an update is
+    /// open. One that a person picks for a request, and one whose import options a person confirms, wait until the notice
+    /// closes.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_converted_drawing_of_automation_asks_beside_the_update_notice() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-notice");
+        crate::opening::tests::with_threads(|| {
+            for by_request in [true, false] {
+                let mut app = host::app();
+                let drawing = Held::OnDisk(Arc::new(OpenFile::open(std::path::Path::new(&plan)).unwrap()));
+                let open = |app: &mut VectorcraftApp| {
+                    assert!(convert_in_background(app, &plan, &drawing, (Some(plan.clone()), ReadOrigin::default()), None));
+                };
+                crate::updates_ui::show_prompt_for_test(&app);
+                if by_request {
+                    app.with_request_origin(open).unwrap();
+                } else {
+                    file_asks::as_automated(&mut app, true, open);
+                }
+                finish_conversions(&mut app);
+                assert_eq!(host::is_open(&app, KIND), by_request);
+                if by_request {
+                    set(&app, "fit", json!(true));
+                    host::confirm(&mut app, KIND).unwrap();
+                    assert_eq!(app.opening.pending.len(), 1);
+                    crate::opening::tests::open_ready(&mut app);
+                    assert!(app.session.documents().is_empty(), "the confirmed drawing waits");
+                }
+                crate::updates_ui::close_dialogs_for_test(&mut app);
+                crate::opening::poll(&mut app);
+                let (opened, asks) = (app.session.documents().len(), host::is_open(&app, KIND));
+                assert_eq!((opened, asks), if by_request { (1, false) } else { (0, true) });
+            }
+        });
+    }
+
+    /// A DWG drawing that an automation request places asks for its import options after the update notice closes.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_drawing_placed_by_automation_waits_for_the_update_notice() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let (_dir, plan) = dwg_file("dxf-import-dwg-place-notice");
+        crate::opening::tests::with_threads(|| {
+            let mut app = host::app();
+            app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            app.run("file.new", json!({})).unwrap();
+            app.session.set_active(0);
+            crate::updates_ui::show_prompt_for_test(&app);
+            app.with_request_origin(|app| crate::place::run_for_user(app, &json!({ "path": plan }))).unwrap().unwrap();
+            app.session.set_active(1);
+
+            finish_conversions(&mut app);
+            assert!(!host::is_open(&app, KIND));
+            assert_eq!(app.session.active_index(), Some(1));
+            assert_eq!(app.opening.converting.len(), 1);
+
+            crate::updates_ui::close_dialogs_for_test(&mut app);
+            crate::opening::poll(&mut app);
+            assert_eq!(host::fields(&app, KIND)["mode"], "place");
+        });
+    }
+
     /// A DWG drawing whose conversion ends while DXF Import Options asks about another file leaves
     /// that dialog open, and asks after the files that wait for it.
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]

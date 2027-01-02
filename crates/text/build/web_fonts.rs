@@ -9,8 +9,10 @@ use std::path::Path;
 pub struct Listed<'a> {
     /// `startup` (fetched before the app starts).
     pub startup: bool,
-    /// `demand` (fetched only for the interface, when it needs a character of one of the face's
-    /// scripts, and never for documents). Neither this nor `startup`: fetched in the background.
+    /// `demand` (fetched only when it is needed). The interface needs the face for a character of one of
+    /// its scripts. Type in a document needs it when its own font lacks such a character and no other
+    /// loaded font draws and shapes it, or when it names the face as its font. Neither this nor
+    /// `startup`: fetched in the background.
     pub demand: bool,
     /// In the web interface's font stack: every face but the `background` ones. A
     /// `background+interface` face is fetched in the background for documents, and by the interface
