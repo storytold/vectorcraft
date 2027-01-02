@@ -75,6 +75,25 @@ fn tiled_style(s: &mut Session, style: &str, pattern: &str, brush: &str) {
     run(s, "graphicStyle.new", json!({"name": style, "id": id.0}));
 }
 
+/// Graphic style "Inked", stroked with brush "Nib", and "Hatched", filled with pattern "Hatch" whose tile is stroked with
+/// it. With `vary_strokes`, the strokes' own brush settings vary the size at random.
+fn inked_and_hatched(s: &mut Session, vary_strokes: bool) {
+    brushed_style(s, "Inked", "Nib");
+    tiled_style(s, "Hatched", "Hatch", "Nib");
+    if !vary_strokes {
+        return;
+    }
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art).flat_map(|n| &mut Arc::make_mut(n).appearance.items);
+    for item in d.graphic_styles.iter_mut().flat_map(|g| &mut g.appearance.items).chain(tiles) {
+        if let AppearanceItem::Stroke(stroke) = item
+            && stroke.brush.is_some()
+        {
+            stroke.brush_options.insert("variation".into(), json!([0.0, 0.0, 14.0]));
+        }
+    }
+}
+
 /// The pattern style `name` fills with, and the brush its tile's stroke uses.
 fn tile_brush(s: &Session, name: &str) -> (String, Option<String>) {
     let d = doc(s);
@@ -223,19 +242,21 @@ fn a_renamed_library_brush_keeps_its_random_variation() {
 }
 
 /// Where several brushes of the document match a library brush, a style uses one with the same random variation, also
-/// when the brush of the same name varies from another name.
+/// when the brush of the same name varies from another name. Strokes whose values are fixed use the brush of the same
+/// name, or else the first match.
 #[test]
 fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
-    let mut source = session();
-    random_nib(&mut source, "Nib", 28.0);
-    brushed_style(&mut source, "Inked", "Nib");
-    let data = saved(&mut source, &["Inked"]);
-
     let names = |s: &Session| vectorcraft_brush::library(doc(s)).into_iter().map(|b| b.name).collect::<Vec<_>>();
-    for first in ["Pen", "Nib"] {
+    for (random, first) in ["brush", "strokes", "nothing"].into_iter().flat_map(|random| [(random, "Pen"), (random, "Nib")]) {
+        let new_nib = if random == "brush" { random_nib } else { nib };
+        let mut source = session();
+        new_nib(&mut source, "Nib", 28.0);
+        inked_and_hatched(&mut source, random == "strokes");
+        let data = saved(&mut source, &["Inked", "Hatched"]);
+
         let mut target = session();
         for name in [first, "Quill", "Marker"] {
-            random_nib(&mut target, name, 28.0);
+            new_nib(&mut target, name, 28.0);
         }
         let target_doc = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
         vectorcraft_brush::set_seed_name(target_doc, first, "Pen");
@@ -243,7 +264,9 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
         let had = names(&target);
         let library = loaded(&mut target, &data);
         run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
-        assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Quill"), "beside {first}");
+        let used = if random == "nothing" { first } else { "Quill" };
+        assert_eq!(style_brush(&target, "Inked").as_deref(), Some(used), "random: {random}, beside {first}");
+        assert_eq!(tile_brush(&target, "Hatched").1.as_deref(), Some(used), "random: {random}, beside {first}");
         assert_eq!(names(&target), had, "no brush comes in beside {first}");
     }
 }
@@ -253,34 +276,20 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
 /// Without such a brush, and with strokes whose values are fixed, it is used again.
 #[test]
 fn a_library_style_is_not_an_own_style_with_another_random_variation() {
-    let styles = |s: &mut Session, vary_strokes: bool| {
-        brushed_style(s, "Inked", "Nib");
-        tiled_style(s, "Hatched", "Hatch", "Nib");
-        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art).flat_map(|n| &mut Arc::make_mut(n).appearance.items);
-        for item in d.graphic_styles.iter_mut().flat_map(|g| &mut g.appearance.items).chain(tiles) {
-            if let AppearanceItem::Stroke(stroke) = item
-                && vary_strokes
-                && stroke.brush.is_some()
-            {
-                stroke.brush_options.insert("variation".into(), json!([0.0, 0.0, 14.0]));
-            }
-        }
-    };
     for (random, quill_seed, is_new) in
         [("brush", "Nib", true), ("strokes", "Nib", true), ("brush", "Other", false), ("strokes", "Other", false), ("nothing", "Nib", false)]
     {
         let new_nib = if random == "brush" { random_nib } else { nib };
         let mut source = session();
         new_nib(&mut source, "Nib", 28.0);
-        styles(&mut source, random == "strokes");
+        inked_and_hatched(&mut source, random == "strokes");
         let data = saved(&mut source, &["Inked", "Hatched"]);
         let (existing, added) = if is_new { (json!([]), json!(["Inked 2", "Hatched 2"])) } else { (json!(["Inked", "Hatched"]), json!([])) };
 
         let mut target = session();
         new_nib(&mut target, "Nib", 28.0);
         new_nib(&mut target, "Quill", 28.0);
-        styles(&mut target, random == "strokes");
+        inked_and_hatched(&mut target, random == "strokes");
         let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
         vectorcraft_brush::set_seed_name(d, "Nib", "Pen");
         vectorcraft_brush::set_seed_name(d, "Quill", quill_seed);
