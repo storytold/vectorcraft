@@ -671,7 +671,19 @@ pub(crate) fn source<'a>(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, bytes.into(), None, path, (page, bounding, page_box), cmd)
+    read_source(name, bytes.into(), None, None, path, (page, bounding, page_box), cmd)
+}
+
+/// Like `source`, with the fingerprint already taken from these exact bytes by a link operation.
+pub(crate) fn source_hashed(
+    name: &str,
+    bytes: &Arc<Vec<u8>>,
+    hash: &str,
+    path: Option<&str>,
+    shown: (u32, bool, PageBox),
+    cmd: &str,
+) -> Result<Source> {
+    read_source(name, bytes.into(), None, Some(hash), path, shown, cmd)
 }
 
 /// A PDF (or PDF-compatible `.ai`) whose pages are read for placing linked, read once for them all.
@@ -696,7 +708,7 @@ pub(crate) fn shared_source(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, file.bytes.into(), Some(file), path, (page, bounding, page_box), cmd)
+    read_source(name, file.bytes.into(), Some(file), None, path, (page, bounding, page_box), cmd)
 }
 
 fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: bool, page_box: PageBox) -> String {
@@ -715,13 +727,14 @@ fn read_source(
     name: &str,
     file: fileio::FileBytes<'_>,
     shared: Option<SharedFile<'_>>,
+    known_hash: Option<&str>,
     path: Option<&str>,
     shown: (u32, bool, PageBox),
     cmd: &str,
 ) -> Result<Source> {
     let bytes = file.bytes();
     let (page, bounding, page_box) = shown;
-    let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
+    let hash = known_hash.map(str::to_owned).or_else(|| shared.map(|f| f.hash.to_owned())).unwrap_or_else(|| hash_bytes(bytes));
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);

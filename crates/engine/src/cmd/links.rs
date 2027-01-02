@@ -769,8 +769,29 @@ impl Found {
     fn read(&mut self) -> Result<Arc<Vec<u8>>> {
         match self.bytes.take() {
             Some(b) => Ok(b),
-            None => read_file(&self.path).map(fileio::share_file),
+            None => {
+                let key = ProbeReads::key(self);
+                if let Some(bytes) = ProbeReads::bytes(key.as_ref()) {
+                    return Ok(bytes);
+                }
+                ProbeReads::before_read();
+                #[cfg(test)]
+                if FAILED_BUFFER_READS.get().is_some() {
+                    FAILED_BUFFER_READS.set(FAILED_BUFFER_READS.get().map(|n| n + 1));
+                    return Err(SourceError::Memory.into());
+                }
+                let bytes = read_file(&self.path).map(fileio::share_file)?;
+                if key == ProbeReads::key(self) && bytes.len() as u64 == self.size {
+                    ProbeReads::keep_bytes(key, &bytes);
+                }
+                Ok(bytes)
+            }
         }
+    }
+
+    /// The fingerprint of the bytes which were read, shared by the comparisons and reads of this file.
+    fn bytes_hash(&self, bytes: &[u8]) -> String {
+        ProbeReads::hash_bytes(self, bytes)
     }
 
     /// Whether the file has the size and the time that `link` keeps.
@@ -786,7 +807,19 @@ impl Found {
         if link.size.is_some_and(|size| size != self.size) {
             return fileio::can_read(&self.path, self.size).then_some(false);
         }
-        let hash = fileio::hash_file(&self.path, self.size)?;
+        let key = ProbeReads::key(self);
+        let hash = if let Some(hash) = ProbeReads::hash(key.as_ref()) {
+            hash
+        } else if let Some(bytes) = ProbeReads::bytes(key.as_ref()) {
+            self.bytes_hash(&bytes)
+        } else {
+            ProbeReads::count_read();
+            let hash = fileio::hash_file(&self.path, self.size)?;
+            if key == ProbeReads::key(self) {
+                ProbeReads::keep_hash(key, &hash);
+            }
+            hash
+        };
         let same = hash == *kept;
         self.hash = Some(hash);
         Some(same)
@@ -796,7 +829,10 @@ impl Found {
     /// [`file_room`](super::place::document::file_room). Where the free memory isn't known, any file is read.
     fn has_room(&self) -> bool {
         use super::place::document::file_room;
-        self.bytes.is_some() || vectorcraft_doc::source::free_memory().is_none() || self.size <= file_room(self.size) as u64
+        self.bytes.is_some()
+            || ProbeReads::retain_for(self)
+            || vectorcraft_doc::source::free_memory().is_none()
+            || self.size <= file_room(self.size) as u64
     }
 
     /// Reads and holds the bytes of a file whose hash was taken on disk and checks that hash.
@@ -807,7 +843,7 @@ impl Found {
             return None;
         }
         let bytes = self.read().ok()?;
-        let same = hash_bytes(&bytes) == hash;
+        let same = self.bytes_hash(&bytes) == hash;
         self.bytes = Some(bytes);
         Some(same)
     }
@@ -815,7 +851,7 @@ impl Found {
     /// `base` pointing at this file with the size and hash of `bytes`. Keeps the settled time only
     /// when the bytes read match the size found earlier.
     fn link(&self, bytes: &[u8], base: &LinkInfo) -> LinkInfo {
-        self.link_hashed(hash_bytes(bytes), bytes.len() as u64, base)
+        self.link_hashed(self.bytes_hash(bytes), bytes.len() as u64, base)
     }
 
     /// [`Self::link`] with the hash already taken of the `size` bytes read of the file.
@@ -832,6 +868,164 @@ impl Found {
             _ => base.relative.clone(),
         };
         LinkInfo { path: self.path.clone(), relative, ..base.clone() }
+    }
+}
+
+/// A file as located and stamped in the current operation. An exact modification time and the
+/// file's identity distinguish most replacements and rewrites; Unix also supplies a change time.
+/// Windows does not expose change time through our safe file identity API. We accept that an
+/// in-place rewrite preserving size and modification time may go unnoticed within one operation.
+/// A separate operation does not reuse this cache.
+type ProbedFile = (PathBuf, u64, (bool, std::time::Duration), Option<[u64; 4]>);
+
+#[derive(Default)]
+struct ProbeResult {
+    hash: Option<String>,
+    bytes: Weak<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Probed {
+    files: BTreeMap<ProbedFile, ProbeResult>,
+    // Retain only the last read ourselves. A placed page or decoded image that still holds the
+    // original file keeps its weak entry usable, even across intervening reads of other files.
+    last: Option<Arc<Vec<u8>>>,
+}
+
+thread_local! {
+    static PROBED: RefCell<Option<Probed>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    // Counts actual full-file reads, including the streamed hash that status checks use.
+    static PROBE_READS: Cell<usize> = const { Cell::new(0) };
+    // Simulate a failed full-buffer allocation without affecting the streamed comparison.
+    static FAILED_BUFFER_READS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Within each check, update or resolve, reuse a file's fingerprint and any already-held bytes.
+/// Nested operations on a thread share the outer scope; separate operations and threads do not.
+pub(super) struct ProbeReads(bool);
+
+impl ProbeReads {
+    pub(super) fn begin() -> Self {
+        Self(PROBED.with(|p| {
+            let mut p = p.borrow_mut();
+            let outermost = p.is_none();
+            p.get_or_insert_with(Probed::default);
+            outermost
+        }))
+    }
+
+    fn key(f: &Found) -> Option<ProbedFile> {
+        if !PROBED.with(|p| p.borrow().is_some()) {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !fileio::hash_read_allowed(f.size) {
+            return None;
+        }
+        // Recheck the path's authority and stamp, not just the earlier locate. A refused path
+        // must never get bytes through another authorized path's cached entry.
+        let stamp = fileio::source_stamp(&f.path)?;
+        if !fileio::can_read(&f.path, f.size) {
+            return None;
+        }
+        if stamp.size != f.size || stamp.modified.and_then(|(before, time)| (!before).then_some(time.as_millis() as u64)) != f.modified {
+            return None;
+        }
+        crate::file_access::check_read(&f.path).ok()?;
+        let real = std::fs::canonicalize(&f.path).unwrap_or_else(|_| PathBuf::from(&f.path));
+        #[cfg(windows)]
+        let identity = {
+            let (volume, index) = vectorcraft_doc::source::file_id(&real)?;
+            Some([volume, index, 0, 0])
+        };
+        #[cfg(not(windows))]
+        let identity = stamp.id;
+        Some((real, stamp.size, stamp.modified?, identity))
+    }
+
+    fn bytes(key: Option<&ProbedFile>) -> Option<Arc<Vec<u8>>> {
+        PROBED.with(|p| p.borrow().as_ref()?.files.get(key?)?.bytes.upgrade())
+    }
+
+    fn hash(key: Option<&ProbedFile>) -> Option<String> {
+        PROBED.with(|p| p.borrow().as_ref()?.files.get(key?)?.hash.clone())
+    }
+
+    fn count_read() {
+        #[cfg(test)]
+        PROBE_READS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// Whether this file's bytes are already held. Drop the cache's unrelated most-recent
+    /// buffer on a miss, before the caller asks the system how much memory remains.
+    fn retain_for(f: &Found) -> bool {
+        let cached = Self::bytes(Self::key(f).as_ref()).is_some();
+        if !cached {
+            Self::release_last();
+        }
+        cached
+    }
+
+    fn before_read() {
+        Self::count_read();
+        Self::release_last();
+    }
+
+    fn release_last() {
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                p.last = None;
+            }
+        });
+    }
+
+    fn keep_bytes(key: Option<ProbedFile>, bytes: &Arc<Vec<u8>>) {
+        let Some(key) = key else { return };
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                let result = p.files.entry(key).or_default();
+                // A previous streamed fingerprint may describe a different read. Only use it
+                // together with the exact buffer whose hash we computed.
+                result.hash = None;
+                result.bytes = Arc::downgrade(bytes);
+                p.last = Some(Arc::clone(bytes));
+            }
+        });
+    }
+
+    fn keep_hash(key: Option<ProbedFile>, hash: &str) {
+        let Some(key) = key else { return };
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                p.files.entry(key).or_default().hash = Some(hash.to_owned());
+            }
+        });
+    }
+
+    fn hash_bytes(f: &Found, bytes: &[u8]) -> String {
+        let key = Self::key(f);
+        // The saved hash can stand for this slice only if the slice is the actual cached buffer.
+        let cached = Self::bytes(key.as_ref()).is_some_and(|held| std::ptr::eq(held.as_slice(), bytes));
+        if cached && let Some(hash) = Self::hash(key.as_ref()) {
+            return hash;
+        }
+        let hash = hash_bytes(bytes);
+        if cached {
+            Self::keep_hash(key, &hash);
+        }
+        hash
+    }
+}
+
+impl Drop for ProbeReads {
+    fn drop(&mut self) {
+        if self.0 {
+            PROBED.with(|p| *p.borrow_mut() = None);
+        }
     }
 }
 
@@ -1161,7 +1355,12 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// file of a link that keeps no hash, and one whose hash can't be taken on disk, is read as others. An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
-    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, None))
+    probe_with_bytes(g, base, false)
+}
+
+/// Like `probe`, but keep a file that must be read again when the comparison needs its bytes.
+fn probe_with_bytes(g: &Group, base: LinkBase, prefer_bytes: bool) -> (Status, Option<Found>) {
+    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, None, prefer_bytes))
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is.
@@ -1173,14 +1372,14 @@ fn find_file(g: &Group, base: LinkBase) -> Option<Found> {
 
 /// What [`probe`] tells of the file `f` found for group `g`. `scanned`: the images whose plate files the
 /// panel's worker found changed in the same document.
-fn compare_file(g: &Group, f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+fn compare_file(g: &Group, f: Found, scanned: Option<&BTreeSet<NodeId>>, prefer_bytes: bool) -> (Status, Option<Found>) {
     if plates_changed(g, &f, scanned) {
         return (Status::Modified, Some(f));
     }
     if f.is_as_linked(&g.link) {
         return (Status::Ok, Some(f));
     }
-    compare_contents(g, f)
+    compare_contents(g, f, prefer_bytes)
 }
 
 /// Whether the plate files of group `g` beside its file `f` changed, with `scanned` as in [`compare_file`].
@@ -1191,16 +1390,37 @@ fn plates_changed(g: &Group, f: &Found, scanned: Option<&BTreeSet<NodeId>>) -> b
 }
 
 /// [`compare_file`] by the contents of the file, whatever its size and time tell.
-fn compare_contents(g: &Group, mut f: Found) -> (Status, Option<Found>) {
+fn compare_contents(g: &Group, mut f: Found, prefer_bytes: bool) -> (Status, Option<Found>) {
     let l = &g.link;
+    // A known fingerprint answers the comparison even after the temporary source buffer was
+    // released. Only read a placed file again if it will actually be needed.
+    let known = g.document.is_some() && ProbeReads::hash(ProbeReads::key(&f).as_ref()).is_some();
+    // Status checks keep the disk-only path; a read that will use the result can fingerprint
+    // the same buffer it decodes. Do not allocate merely for a known hash, a changed size or over the room limit.
+    let keep = prefer_bytes && !known && f.has_room() && l.size.is_none_or(|size| size == f.size);
     if g.document.is_some()
+        && !keep
         && let Some(same) = f.has_contents_of(l)
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    let Ok(bytes) = f.read() else { return (Status::Missing, None) };
+    let bytes = match f.read() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The early full-buffer read is only an optimization for placed documents. If it
+            // fails (e.g. an allocation), retain the streamed comparison and let the actual
+            // update report its own read error if the file is modified.
+            if g.document.is_some()
+                && keep
+                && let Some(same) = f.has_contents_of(l)
+            {
+                return (if same { Status::Ok } else { Status::Modified }, Some(f));
+            }
+            return (Status::Missing, None);
+        }
+    };
     let same = match &l.hash {
-        Some(h) => *h == hash_bytes(&bytes),
+        Some(h) => *h == f.bytes_hash(&bytes),
         // Linked before links kept a hash: the image the file decodes to.
         None => g.document.is_none() && super::place::dcs::raster(&bytes, Some(&f.path)).is_ok_and(|img| img.key == g.key),
     };
@@ -1248,7 +1468,7 @@ fn shown_status(doc: &Document, g: &Group, base: LinkBase, scanned: Option<Scann
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    compare_file(g, f, plates)
+    compare_file(g, f, plates, false)
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -2802,7 +3022,7 @@ type ImageReads = BTreeMap<(String, Option<bool>, LinkedPixels), (String, Raster
 /// the same file content), its preview made as `inks` shows it ([`linked_image`]).
 fn read_image(f: &mut Found, base: &LinkInfo, inks: Option<&ShownInks>, reads: &mut ImageReads) -> Result<FileRead> {
     let bytes = f.read()?;
-    let hash = hash_bytes(&bytes);
+    let hash = f.bytes_hash(&bytes);
     let read_as = (f.path.clone(), inks.map(|inks| inks.own), base.pixels.clone());
     let img = match reads.get(&read_as) {
         Some((h, img)) if *h == hash => img.clone(),
@@ -2905,8 +3125,9 @@ fn read_page(f: &mut Found, g: &Group, cmd: &str) -> Result<Option<Read>> {
         return Ok(None);
     }
     let page = g.link.page.unwrap_or(1);
-    let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
-    let mut link = f.link(&bytes, &g.link);
+    let hash = f.bytes_hash(&bytes);
+    let src = super::place::document::source_hashed(&f.path, &bytes, &hash, Some(&f.path), (page, bounding, page_box), cmd)?;
+    let mut link = f.link_hashed(hash, bytes.len() as u64, &g.link);
     if g.document.is_none() {
         link.page = Some(page);
     }
@@ -4868,6 +5089,7 @@ fn read_lost_document(d: &mut Document, f: &mut Found, g: &Group, update: bool, 
 /// before it can change the document or add an update row or profile warning. The files read share one size
 /// limit ([`ReadRoom`]): one past it stays unread, with a warning that names it.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
+    let _probes = ProbeReads::begin();
     let mut out = Resolved::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
@@ -4906,22 +5128,27 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 leave_unread(&g, &f, shows_it, was_read && !shows_it, row, &mut out, &mut reads.room);
                 continue;
             }
-            Some(f) => compare_file(&g, f, None),
+            Some(f) => {
+                let keep = (update || stale(d, &g)) && reads.room.admits(&g, &f);
+                compare_file(&g, f, None, keep)
+            }
             None => (Status::Missing, None),
         };
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
-            && replaced_missing_file(&first.link, &f.path, base.doc, || {
+        {
+            let found_path = f.path.clone();
+            if replaced_missing_file(&first.link, &found_path, base.doc, || {
                 // Held, so that what is shown of the file is what was compared.
                 if f.bytes.is_none() {
-                    f.bytes = read_file(&f.path).ok().map(fileio::share_file);
+                    f.bytes = f.read().ok();
                 }
-                !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == hash_bytes(bytes))
+                !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == f.bytes_hash(bytes))
                     || compare_plate_files(&first.plate_files, &f.path, true) != PlateComparison::Unchanged
-            })
-        {
-            out.missing.extend(row);
-            continue;
+            }) {
+                out.missing.extend(row);
+                continue;
+            }
         }
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
@@ -4986,7 +5213,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     add_image_note(&mut out.warnings, &g.link, &img);
                     reads.room.count(&g, &f.path, &img.blob);
                     let blob = img.blob;
-                    read_images.insert(read_as, (blob.clone(), hash_bytes(b), b.len() as u64));
+                    read_images.insert(read_as, (blob.clone(), f.bytes_hash(b), b.len() as u64));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
@@ -5733,6 +5960,7 @@ pub(crate) fn with_hidden_paths_named<'a>(d: &'a Document, base: LinkBase) -> Co
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let ids = ids_param(p, "ids", "links.check")?;
+    let _probes = ProbeReads::begin();
     let (mut missing, mut modified) = (0, 0);
     let mut links = vec![];
     for g in groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |_| true).iter().filter(|g| !g.ids.is_empty()) {
@@ -5809,6 +6037,7 @@ fn update_where(
     let mut warnings = vec![];
     let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
+    let _probes = ProbeReads::begin();
     let asked = ids.is_some() || path.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
     let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
@@ -8225,6 +8454,186 @@ mod tests {
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
 
+    /// Check, update (including a worker's read ahead), and reopen each compare/read one physical
+    /// file for its differently keyed pages, without a scope supplied by the test.
+    #[test]
+    fn link_operations_share_the_read_of_changed_pdf_pages() {
+        let dir = Folder::new("shared-page-reads");
+        let path = dir.file("pages.pdf");
+        let pages = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None);
+        let old = pages("0 g 0 0 10 10 re f");
+        let new = pages("1 g 0 0 10 10 re f");
+        assert_eq!(old.len(), new.len(), "a size comparison alone must not tell of the change");
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let mut place = |page| {
+            let placed = s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            NodeId(placed["ids"][0].as_u64().unwrap())
+        };
+        let ids = [place(1), place(2)];
+        // The second page has an old stored path and finds the same file beside the document.
+        let doc_path = dir.file("doc.vectorcraft");
+        let st = s.doc_mut().unwrap();
+        st.path = Some(doc_path.clone());
+        let NodeKind::PlacedDocument(placed) = &mut Arc::make_mut(&mut st.doc).node_mut(ids[1]).unwrap().kind else {
+            panic!("a placed page");
+        };
+        placed.link.path = dir.file("gone/pages.pdf");
+        placed.link.relative = None;
+        let original = Document::clone(&st.doc);
+        assert_eq!(groups(&original, None).len(), 2);
+        write(&path, &new);
+        set_time(&path, 1_000_000_010, 0);
+
+        let read_once = |operation: &str| assert_eq!(PROBE_READS.replace(0), 1, "{operation} must read one file");
+        PROBE_READS.set(0);
+        for _ in 0..2 {
+            let check = s.execute("links.check", &json!({})).unwrap();
+            assert_eq!((check["modified"].as_u64(), check["missing"].as_u64()), (Some(2), Some(0)), "{check}");
+            read_once("Check Links");
+        }
+        let check_pages = |doc: &Document| {
+            for (index, id) in ids.iter().enumerate() {
+                let (link, key, _) = linked(doc.node(*id).unwrap()).unwrap();
+                assert_eq!(link.page, Some(index as u32 + 1));
+                assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+                assert_eq!(doc.images[key].bytes.as_slice(), new.as_slice());
+            }
+        };
+
+        // Worker read-ahead has its own thread-local scope; the update consumes those results.
+        let job = s.prepare_update(&json!({})).unwrap();
+        let read = std::thread::spawn(move || {
+            PROBE_READS.set(0);
+            let read = job.read().unwrap();
+            assert_eq!(PROBE_READS.get(), 1, "worker must read one file");
+            read
+        })
+        .join()
+        .unwrap();
+        s.hand_in_update(Some(read));
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"].as_array().unwrap().len(), 2, "{updated}");
+        assert_eq!(PROBE_READS.get(), 0, "update must consume the read-ahead");
+        check_pages(&s.doc().unwrap().doc);
+
+        // Exercise the command itself with no read-ahead or caller-created scope.
+        s.doc_mut().unwrap().doc = Arc::new(original.clone());
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"].as_array().unwrap().len(), 2, "{updated}");
+        read_once("Update Links");
+        check_pages(&s.doc().unwrap().doc);
+
+        // The resolve step used when opening a document must also share the reads.
+        let mut reopened = original;
+        let resolved = resolve(&mut reopened, LinkBase::file(Some(&doc_path)), true, false);
+        assert_eq!((resolved.updated.len(), resolved.missing.len()), (2, 0), "resolve both pages");
+        read_once("Resolve Links");
+        check_pages(&reopened);
+    }
+
+    /// An interleaved update of unchanged pages does not read their files again when a later group
+    /// has evicted the temporary bytes but the operation still knows the fingerprints.
+    #[test]
+    fn updating_interleaved_unchanged_pages_reads_each_file_once() {
+        let dir = Folder::new("interleaved-page-reads");
+        let paths = [dir.file("one.pdf"), dir.file("two.pdf")];
+        for (path, ink) in paths.iter().zip(["0 g 0 0 10 10 re f", "1 g 0 0 10 10 re f"]) {
+            write(path, &pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None));
+            set_time(path, 1_000_000_000, 0);
+        }
+        let mut s = session();
+        for page in [1, 2] {
+            for path in &paths {
+                s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            }
+        }
+        let groups = groups(&s.doc().unwrap().doc, None);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].link.path, groups[2].link.path);
+        assert_eq!(groups[1].link.path, groups[3].link.path);
+        assert_ne!(groups[0].link.path, groups[1].link.path);
+        for path in &paths {
+            // A new time but identical content makes each group's comparison use the file hash.
+            set_time(path, 1_000_000_010, 0);
+        }
+        PROBE_READS.set(0);
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([]), "{updated}");
+        assert_eq!(updated["missing"], json!([]), "{updated}");
+        assert_eq!(PROBE_READS.get(), 2, "each of the two files is read once, not once per page");
+    }
+
+    /// A hash-only comparison of an unchanged file refreshes both pages' metadata, including one
+    /// found by its name beside the document rather than at its original path.
+    #[test]
+    fn unchanged_linked_pages_refresh_both_stamps_from_one_fingerprint() {
+        let dir = Folder::new("shared-page-stamps");
+        let path = dir.file("pages.pdf");
+        let bytes = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f"), PdfPage::new(120.0, 50.0, "0 g 0 0 10 10 re f")], None);
+        write(&path, &bytes);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let mut place = |page| {
+            let placed = s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            NodeId(placed["ids"][0].as_u64().unwrap())
+        };
+        let ids = [place(1), place(2)];
+        let doc_path = dir.file("doc.vectorcraft");
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        for (i, id) in ids.iter().enumerate() {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(*id).unwrap().kind else { panic!("a placed page") };
+            p.link.modified = None;
+            p.link.size = None;
+            if i == 1 {
+                p.link.path = dir.file("gone/pages.pdf");
+                p.link.relative = None;
+            }
+        }
+        let expected = found_at(path.clone()).unwrap();
+        assert!(expected.settled.is_some());
+        PROBE_READS.set(0);
+        let resolved = resolve(&mut doc, LinkBase::file(Some(&doc_path)), false, false);
+        assert!(resolved.updated.is_empty() && resolved.missing.is_empty() && resolved.modified.is_empty());
+        assert_eq!(PROBE_READS.get(), 1, "both unchanged pages take one streamed fingerprint");
+        for id in ids {
+            let (link, _, _) = linked(doc.node(id).unwrap()).unwrap();
+            assert_eq!((link.size, link.modified, link.hash.as_deref()), (Some(expected.size), expected.settled, Some(hash_bytes(&bytes).as_str())));
+            assert_eq!(link.path, expected.path);
+        }
+    }
+
+    #[test]
+    fn a_probe_scope_does_not_reuse_reads_under_a_tighter_limit_or_after_replacement() {
+        let dir = Folder::new("probe-stamp");
+        let path = dir.file("page.pdf");
+        write(&path, b"first");
+        set_time(&path, 1_000_000_000, 0);
+        let link = link_info(&path, b"first");
+        let _outer = ProbeReads::begin();
+        let mut first = found_at(path.clone()).unwrap();
+        assert_eq!(first.read().unwrap().as_slice(), b"first");
+        assert_eq!(first.has_contents_of(&link), Some(true));
+        fileio::with_read_limit(4, || {
+            let _nested = ProbeReads::begin();
+            let mut limited = found_at(path.clone()).unwrap();
+            assert!(limited.read().is_err());
+            assert_eq!(limited.has_contents_of(&link), None);
+        });
+        // Dropping the nested scope leaves the outer scope's fingerprint of the original file.
+        PROBE_READS.set(0);
+        let mut again = found_at(path.clone()).unwrap();
+        assert_eq!(again.has_contents_of(&link), Some(true));
+        assert_eq!(PROBE_READS.get(), 0, "the original fingerprint is still cached");
+        // A new file with the same size (but a different exact timestamp) is not the cached one.
+        write(&path, b"other");
+        set_time(&path, 1_000_000_010, 0);
+        let mut next = found_at(path.clone()).unwrap();
+        assert_eq!(next.has_contents_of(&link), Some(false));
+        assert_eq!(next.read().unwrap().as_slice(), b"other");
+    }
+
     /// A caller that may read no file sees a linked script by its file name, also where the path starts with a disk's
     /// name, and with no document open. A URL stays as it is.
     #[test]
@@ -8641,6 +9050,207 @@ mod tests {
         let mut small = hashed();
         small.size = 5;
         assert_eq!(with_free(Some(0), None, || small.holds_what_was_hashed()), Some(true));
+    }
+
+    /// The timestamp-only comparison of a previous file leaves a temporary buffer in the cache.
+    /// Neither admission check for the next file should measure free memory while that buffer is held.
+    #[test]
+    fn an_unchanged_file_releases_its_temporary_bytes_before_admitting_the_next_link() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-probe-room");
+        let paths = [dir.file("first.pdf"), dir.file("second.pdf")];
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        let mut s = session();
+        for path in &paths {
+            write(path, &old);
+            set_time(path, 1_000_000_000, 0);
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        set_time(&paths[0], 1_000_000_010, 0);
+        write(&paths[1], &new);
+        set_time(&paths[1], 1_000_000_010, 0);
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let first = groups.iter().find(|g| g.link.path == paths[0]).unwrap();
+        let second = groups.iter().find(|g| g.link.path == paths[1]).unwrap();
+        let scope = ProbeReads::begin();
+        let retain_first = || {
+            let (status, found) = probe_with_bytes(first, LinkBase::default(), true);
+            assert!(status == Status::Ok, "the first file has not changed its contents");
+            let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+            assert!(retained.upgrade().is_some(), "only the cache now holds the temporary read");
+            retained
+        };
+        // Simulate the next file being past the ordinary size limit, without allocating hundreds
+        // of megabytes. The free-memory budget fits just this file and the normal reserve.
+        let mut large = found_at(paths[1].clone()).unwrap();
+        large.size = MAX_FILE as u64 + 1;
+        let free = Some(SPARE_MEMORY + large.size);
+
+        let prior = retain_first();
+        assert!(with_free(free, None, || large.has_room()));
+        assert!(prior.upgrade().is_none(), "the placed-document room check must release the previous buffer before reading");
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
+
+        // The other admission path needs a fresh temporary read, not the fingerprint retained
+        // by the first scope's successful comparison.
+        drop(scope);
+        let _scope = ProbeReads::begin();
+        let prior = retain_first();
+        let room = ReadRoom::of(doc, &groups);
+        assert!(with_limit(0, || with_free(free, None, || room.admits(second, &large))));
+        assert!(prior.upgrade().is_none(), "the document-open room check must also release that buffer");
+
+        // Both checks have dropped the transient bytes, not the first file's remembered fingerprint.
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
+        let id = second.ids[0];
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([id.0]), "{updated}");
+        let (link, _, _) = linked(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+    }
+
+    /// Failing the speculative full-buffer read must preserve the streamed comparison and
+    /// the actual update's read error rather than marking an unchanged link as missing.
+    #[test]
+    fn a_failed_early_buffer_read_still_compares_the_placed_file_on_disk() {
+        let dir = Folder::new("link-buffer-failure");
+        let path = dir.file("page.pdf");
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        assert_eq!(old.len(), new.len());
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = placed["ids"][0].as_u64().unwrap();
+        set_time(&path, 1_000_000_010, 0);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAILED_BUFFER_READS.set(None);
+            }
+        }
+        FAILED_BUFFER_READS.set(Some(0));
+        let _restore = Restore;
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let resolved = resolve(&mut doc, LinkBase::default(), true, false);
+        assert_eq!((resolved.missing.len(), resolved.modified.len(), resolved.updated.len()), (0, 0, 0));
+        let unchanged = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(unchanged, json!({"updated": [], "missing": []}));
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(2), "both routes tried the early full-buffer read");
+
+        // A changed file still reaches the actual update read, whose error must be available to
+        // the caller. Merely returning Missing from the early comparison would lose this reason.
+        write(&path, &new);
+        set_time(&path, 1_000_000_020, 0);
+        let mut unreadable = vec![];
+        let changed = update_where(&mut s, None, None, None, None, &mut unreadable).unwrap();
+        assert_eq!(changed["missing"], json!([id]));
+        assert_eq!(changed["updated"], json!([]));
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].contains(&SourceError::Memory.to_string()), "{unreadable:?}");
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(4), "comparison and actual read each failed");
+    }
+
+    /// Each placed page keeps its preview, but shared file bytes must not exhaust the read room.
+    #[test]
+    fn read_room_counts_shared_source_once_and_each_page_preview() {
+        let dir = Folder::new("link-shared-room");
+        let path = dir.file("pages.pdf");
+        let next = dir.file("next.pdf");
+        let page = || PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f");
+        write(&path, &pdf(&[page(), page()], None));
+        write(&next, &pdf(&[page()], None));
+        let mut s = session();
+        for (file, page) in [(&path, 1), (&path, 2), (&next, 1)] {
+            s.execute("file.place", &json!({"path": file, "link": true, "page": page})).unwrap();
+        }
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let pages: Vec<_> = groups.iter().filter(|g| g.link.path == path).collect();
+        assert_eq!(pages.len(), 2);
+        let next_group = groups.iter().find(|g| g.link.path == next).unwrap();
+        let file = found_at(next.clone()).unwrap();
+
+        let mut first = doc.images[&pages[0].key].clone();
+        first.proxy = Some(Arc::new(vec![0; 17]));
+        let mut second = first.clone();
+        second.proxy = Some(Arc::new(vec![0; 19]));
+        assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
+
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        let exactly = first.bytes.len() as u64 + 17 + 19 + file.size;
+        // With no extra free memory, the remaining read fits exactly only if the source is
+        // charged once and both previews are charged.
+        with_limit(exactly, || assert!(room.admits(next_group, &file)));
+        with_limit(exactly - 1, || assert!(!room.admits(next_group, &file)));
+
+        // Equal contents in a different allocation still occupy additional memory.
+        second.bytes = Arc::new(first.bytes.as_ref().clone());
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        with_limit(exactly, || assert!(!room.admits(next_group, &file)));
+        with_limit(exactly + first.bytes.len() as u64, || assert!(room.admits(next_group, &file)));
+    }
+
+    /// The cache already holds the file of the unchanged page; the modified page can reuse that
+    /// buffer even when the shared read limit is exhausted and only the reserve remains free.
+    #[test]
+    fn opening_a_document_reuses_retained_bytes_when_only_the_memory_reserve_remains() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-cached-room");
+        let path = dir.file("pages.pdf");
+        let pages = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None);
+        let old = pages("0 g 0 0 10 10 re f");
+        let new = pages("1 g 0 0 10 10 re f");
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let modified = s.execute("file.place", &json!({"path": path, "link": true, "page": 2})).unwrap();
+        let modified_id = NodeId(modified["ids"][0].as_u64().unwrap());
+        write(&path, &new);
+        set_time(&path, 1_000_000_010, 0);
+        let unchanged = s.execute("file.place", &json!({"path": path, "link": true, "page": 1})).unwrap();
+        let unchanged_id = NodeId(unchanged["ids"][0].as_u64().unwrap());
+        // Both links must compare their contents, not take the timestamp fast path.
+        set_time(&path, 1_000_000_020, 0);
+
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let groups = groups(&doc, None);
+        let matching = groups.iter().find(|g| g.ids.contains(&unchanged_id)).unwrap();
+        let changed = groups.iter().find(|g| g.ids.contains(&modified_id)).unwrap();
+        let _scope = ProbeReads::begin();
+        // Simulate the first page's timestamp-only comparison before the remaining free memory
+        // falls to the reserve. Only the cache retains the source buffer from this read.
+        let (status, found) = probe_with_bytes(matching, LinkBase::default(), true);
+        assert!(status == Status::Ok);
+        let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+        assert!(retained.upgrade().is_some());
+
+        let room = ReadRoom::of(&doc, &groups);
+        let file = found_at(path.clone()).unwrap();
+        with_limit(0, || {
+            assert!(!with_free(Some(SPARE_MEMORY - 1), None, || room.admits(changed, &file)), "the reserve must still be respected");
+            assert!(with_free(Some(SPARE_MEMORY), None, || room.admits(changed, &file)), "cached source needs no additional file buffer");
+            PROBE_READS.set(0);
+            let resolved = with_free(Some(SPARE_MEMORY), None, || resolve(&mut doc, LinkBase::default(), true, false));
+            assert_eq!((resolved.updated.len(), resolved.modified.len(), resolved.missing.len()), (1, 0, 0));
+            assert_eq!(PROBE_READS.get(), 0, "opening uses the buffer already compared");
+        });
+        let (link, key, _) = linked(doc.node(modified_id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+        assert_eq!(doc.images[key].bytes.as_slice(), new.as_slice());
     }
 
     /// Placement keeps a settled time while the file matches the read stamp.
