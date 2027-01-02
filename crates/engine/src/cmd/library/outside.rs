@@ -72,24 +72,31 @@ impl Libraries {
 
 /// This window's turn to replace or delete the library file at `path`: a lock on `libraries.lock` in the folder of
 /// that file, until the result is dropped. Where `path` is a link, that is the folder of the file it leads to. The
-/// other windows wait for the turn to end, and a wait of a second is an error. `None` in a folder that takes no lock
-/// file, on a volume without locks, and where the folder is missing, since a lock file would make it again.
+/// other windows wait for the turn to end, and a wait of a second is an error. A lock that can't be taken (the
+/// folder is missing, a lock file can't be opened or made, or the volume has no locks) is an error: without the
+/// turn, another window's save could be overwritten by this one, or the other way round, or a file that another
+/// window makes meanwhile could be deleted. Nothing is changed then. A save makes its folder before it takes the
+/// turn, so a folder that is missing here has been removed since.
 #[cfg(not(target_arch = "wasm32"))]
 fn take_turn(path: &str) -> Result<Option<LockedFile>> {
     let path = crate::file_access::unconfined(|| std::fs::canonicalize(path)).unwrap_or_else(|_| path.into());
     if !path.parent().is_some_and(std::path::Path::is_dir) {
-        return Ok(None);
+        return Err(EngineError::Other(
+            "the library's folder is missing, so this window can't take its turn to change the library and nothing was changed: make the folder again, then try again".into(),
+        ));
     }
     match crate::script::files::lock_store(&path.with_file_name("libraries")) {
         Ok(turn) => Ok(Some(turn)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             Err(EngineError::Other("another window is saving a library in the same folder: try again".into()))
         }
-        Err(_) => Ok(None),
+        Err(e) => Err(EngineError::Other(format!(
+            "the library's folder can't be locked ({e}), so this window can't take its turn to change the library and nothing was changed: make the folder and its libraries.lock file writable, or close the program that holds them, and try again"
+        ))),
     }
 }
 
-/// The web app has no library files.
+/// The web app has no library files, so there is no folder to lock.
 #[cfg(target_arch = "wasm32")]
 fn take_turn(_: &str) -> Result<Option<LockedFile>> {
     Ok(None)

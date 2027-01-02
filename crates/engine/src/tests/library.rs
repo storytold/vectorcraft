@@ -684,13 +684,12 @@ fn a_library_file_overwritten_in_place_is_compared_again() {
     assert_eq!(std::fs::read(&file).unwrap(), theirs);
 }
 
-/// Where no lock file can be opened, a library is saved without a turn. A file that another window writes meanwhile
-/// stays there too.
+/// Where no lock file can be taken, a library is not saved: without the turn, a file that another window writes
+/// meanwhile could be overwritten. The save is refused with what to do, and the file stays as that window wrote it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_library_saves_without_a_lock_file() {
+fn a_library_is_not_saved_without_a_lock_file() {
     let dir = vectorcraft_testkit::TempDir::new("library-no-lock-file");
-    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
     let mut s = session();
     s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
     run(&mut s, "library.create", json!({"name": "Brand"}));
@@ -698,6 +697,7 @@ fn a_library_saves_without_a_lock_file() {
     let file = dir.join("Brand.vclibrary");
     let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(library["groups"][0]["name"], "First");
+    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
 
     library["name"] = json!("Client");
     let theirs = serde_json::to_vec(&library).unwrap();
@@ -705,8 +705,43 @@ fn a_library_saves_without_a_lock_file() {
     during_the_next_save(move || std::fs::write(written.0, written.1).unwrap());
     let group = json!({"library": "Brand", "name": "Second"});
     let e = s.execute("library.createGroup", &group).unwrap_err().to_string();
-    assert!(e.contains("while it was saved"), "{e}");
+    assert!(e.contains("can't be locked") && e.contains("try again"), "{e}");
     assert_eq!(std::fs::read(&file).unwrap(), theirs);
+}
+
+/// Where no lock file can be taken, a library is not deleted either, and its file stays as it is.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_is_not_deleted_without_a_lock_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-no-lock-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("can't be locked"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// Where the folder of a library is gone, the library is not deleted: this window can't take its turn, and another
+/// window could make its file meanwhile, which a delete would then remove unseen. Nothing is made or removed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_is_not_deleted_while_its_folder_is_missing() {
+    let dir = vectorcraft_testkit::TempDir::new("library-no-folder-delete");
+    let folder = dir.join("libraries");
+    std::fs::create_dir(&folder).unwrap();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    std::fs::remove_dir_all(&folder).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("folder is missing") && e.contains("nothing was changed"), "{e}");
+    assert!(!folder.exists());
+    assert!(s.libraries.get("Brand").is_some());
 }
 
 /// A new library does not replace the file that another window makes under its name meanwhile.
