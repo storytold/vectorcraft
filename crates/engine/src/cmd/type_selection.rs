@@ -95,6 +95,13 @@ pub(crate) fn takes_selection(p: &Value) -> bool {
     p.get(TYPE_SELECTION) == Some(&Value::Bool(true)) && !TARGET_KEYS.iter().any(|key| names_target(p, key))
 }
 
+/// Whether a reference of `params` ([`PICKED_ART`]) stands for type in their [`SELECTED_TEXT`], which an earlier step of
+/// the action made.
+pub(crate) fn picks_selected_text(params: &Value) -> bool {
+    let text = format!("/{SELECTED_TEXT}/");
+    params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(|at| at.starts_with(&text)))
+}
+
 /// Takes the text named by a recorded step's `params` out of them when it is what the Type tool had
 /// selected. Text that an earlier step of the action made ([`PICKED_ART`]) stays named: the action
 /// does not select its characters when it plays.
@@ -102,9 +109,8 @@ pub(crate) fn leave_out_target(params: &mut Value) {
     if params.get(TYPE_SELECTION) != Some(&Value::Bool(true)) {
         return;
     }
-    let text = format!("/{SELECTED_TEXT}/");
-    let names_text = |at: &String| at == "/id" || at.starts_with("/ids/") || at.starts_with(&text);
-    let made_by_a_step = params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(names_text));
+    let made_by_a_step = picks_selected_text(params)
+        || params.get(PICKED_ART).and_then(Value::as_object).is_some_and(|picked| picked.keys().any(|at| at == "/id" || at.starts_with("/ids/")));
     if let Some(fields) = params.as_object_mut() {
         if made_by_a_step {
             fields.remove(TYPE_SELECTION);
@@ -419,6 +425,10 @@ mod tests {
             made[PICKED_ART] = json!({(place): "0123456789abcdef:0/1"});
             leave_out_target(&mut made);
             assert_eq!((&made[SELECTED_TEXT], made.get(TYPE_SELECTION)), (&text, None), "{command}");
+            // The step of an action that is recorded again while it plays.
+            let played = made.clone();
+            crate::command_sets::strip_replay_only(command, &mut made);
+            assert_eq!(made, played, "{command}");
             let mut unmarked = json!({"size": 20, "selectedText": text});
             crate::command_sets::strip_replay_only(command, &mut unmarked);
             assert_eq!(unmarked, json!({"size": 20}), "{command}");

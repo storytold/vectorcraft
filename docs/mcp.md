@@ -773,7 +773,7 @@ which is false when the installed font already matches, and `families` and `face
 automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
 other programs can only be removed by your own click in Create Font, and an install by automation leaves those
 programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
-date.
+date. With two or more warnings, `warningDetails` lists each one on its own.
 Neither command needs a download setting: nothing is fetched or sent.
 
 ### Import font outlines

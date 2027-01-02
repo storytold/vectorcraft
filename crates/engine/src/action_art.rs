@@ -388,7 +388,7 @@ fn id_places(command: &str, params: &Value) -> Vec<(String, u64)> {
         items.filter_map(|(i, item)| Some((format!("/{key}/{i}/id"), item.get("id")?.as_u64()?))).collect::<Vec<_>>()
     };
     // The type that a step on the Type tool's selection changed, in the commands that name it in an object of its own.
-    let selected = params.get(SELECTED_TEXT).filter(|_| params[TYPE_SELECTION] == true);
+    let selected = params.get(SELECTED_TEXT);
     let frames = selected.and_then(|text| text.get("ids")).and_then(Value::as_array).into_iter().flatten().enumerate();
     let frames = frames.filter_map(|(i, id)| Some((format!("/{SELECTED_TEXT}/ids/{i}"), id.as_u64()?)));
     let frame = selected.and_then(|text| Some((format!("/{SELECTED_TEXT}/id"), text.get("id")?.as_u64()?)));

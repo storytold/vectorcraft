@@ -219,10 +219,17 @@ fn a_style_for_selected_new_type_plays_on_the_type_of_the_run() {
     let other = create(&mut play, "Other");
     let mut steps = on_new.clone();
     steps.insert(picking(&on_new), ("select.set".into(), json!({"ids": [other.0]})));
-    play.replay("command.batch", &batch(&steps)).unwrap();
-    let new = newest(&play);
-    assert_ne!(new, other);
-    assert_eq!((size(&play, new), size(&play, other)), (30.0, 12.0), "the new type changes");
+    let again = recorded(&mut play, |s| {
+        s.replay("command.batch", &batch(&steps)).unwrap();
+    });
+    // The action, and the one recorded while it plays.
+    let first = newest(&play);
+    assert_ne!(first, other);
+    assert_eq!((size(&play, first), size(&play, other)), (30.0, 12.0), "the new type changes");
+    play.replay("command.batch", &batch(&again)).unwrap();
+    let second = newest(&play);
+    assert_ne!(second, first);
+    assert_eq!((size(&play, second), size(&play, other)), (30.0, 12.0), "the new type of the second action changes");
     pick(&mut play, other);
     play.replay("command.batch", &batch(&on_old)).unwrap();
     assert_eq!(size(&play, other), 30.0, "the selected type changes");
