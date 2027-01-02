@@ -456,7 +456,7 @@ fn import_after(
         pattern_names: HashSet::new(),
         pattern_suffixes: HashMap::new(),
         filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
-        filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_sources: Arc::new(fx::sources(&xml, &scan.markers, |h| files.data_href(h))),
         filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
@@ -698,8 +698,8 @@ struct Importer {
     pattern_suffixes: HashMap<String, usize>,
     /// What our export recorded on the filters ([`fx::filter_metadata`]).
     filter_metadata: Arc<fx::RecordedFilters>,
-    /// Each `<filter>` element as written, by id ([`fx::sources`]).
-    filter_sources: HashMap<String, fx::Source>,
+    /// The `<filter>` elements as written ([`fx::sources`]).
+    filter_sources: Arc<fx::Sources>,
     /// What the filters that the objects made so far keep hold.
     filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.

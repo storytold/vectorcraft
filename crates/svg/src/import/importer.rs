@@ -777,10 +777,7 @@ impl Importer {
         let url = self.url_of(g).cloned();
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
-            None => {
-                let n = self.group_node(g, acc, false)?;
-                self.filter_regions(g, acc * aff(g.transform()), n)?
-            }
+            None => self.group_node(g, acc, false)?,
         };
         if let Some(url) = url {
             link(&mut n, &url);
@@ -955,7 +952,8 @@ impl Importer {
         Some(vec![Arc::new(self.named(&name, NodeKind::Group { children: nodes, clip: false })?)])
     }
 
-    /// The object of group `g`; `image`: it is all an SVG image shows, which is isolated.
+    /// The object of group `g`, cut to the region of its last filter ([`Self::filter_regions`]); `image`: it is all
+    /// an SVG image shows, which is isolated.
     fn group_node(&mut self, g: &usvg::Group, acc: Affine, image: bool) -> Option<Node> {
         let limits = if image { self.blends(g) } else { self.limits_blending(g) };
         let ts = acc * aff(g.transform());
@@ -1014,7 +1012,8 @@ impl Importer {
                 && self.folds_group(g, child, is_text, mask.is_some(), !effects.is_empty(), limits)
                 && let Some(only) = children.pop()
             {
-                return Some(self.fold_group(g, only, mask, effects, limits));
+                let n = self.fold_group(g, only, mask, effects, limits);
+                return self.filter_regions(g, ts, &label, n);
             }
             if self.discovering && filter_stays && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
                 self.filter_wrappers.insert(g as *const usvg::Group as usize);
@@ -1032,7 +1031,7 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
             self.note_guide_layer(g.id(), n.id);
         }
-        Some(n)
+        self.filter_regions(g, ts, &label, n)
     }
 
     /// Whether `effects`, made of the filters of `g`, look different as the last effects of `only`, the one
@@ -1123,11 +1122,16 @@ impl Importer {
             return vec![];
         };
         if live {
-            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+            self.warn_approximated_filter(g, label);
         } else {
             self.keep_filter_images(filters);
         }
         effects
+    }
+
+    /// Warns that the document draws the filters of group `g`, called `label`, differently.
+    fn warn_approximated_filter(&mut self, g: &usvg::Group, label: &str) {
+        self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(g.filters()), filtered_label(g, label)));
     }
 
     /// Keeps each raster image that `filters` hold, to have its pixels checked once the art is imported
@@ -1181,8 +1185,9 @@ impl Importer {
     /// from its `children` and the effects its filters became. Each filter runs on what the region of the one
     /// before it leaves, so where live effects paint outside a region, they go on a group of the
     /// art in a clip group. [`Self::filter_regions`] cuts to the last region. The regions past
-    /// [`MAX_STEP_CUTS`] cut nothing, with a warning that names the art by `label`. `None` only past the
-    /// object limit.
+    /// [`MAX_STEP_CUTS`] cut nothing. A warning that names the art by `label` then says that the document draws the
+    /// filters differently. It is also given when the region of a filter cuts that can't be told from a CSS function
+    /// ([`fx::is_function`]). `None` only past the object limit.
     fn filter_steps(
         &mut self,
         g: &usvg::Group,
@@ -1199,13 +1204,19 @@ impl Importer {
         let mut art = Node::new(NodeId(0), NodeKind::Group { children, clip: false });
         let mut painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true);
         let mut cuts = 0;
+        let mut approximated = false;
+        let object = fx::object_box(g);
         for (at, (step, f)) in steps.into_iter().zip(filters).enumerate() {
             if let Some(effect) = step {
                 painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
                 art.appearance.effects.push(effect);
             }
             let last = at + 1 == filters.len();
-            if last || fx::is_function(f, &self.filter_sources, fx::object_box(g)) || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
+            if last || painted.is_none_or(|b| fits_region(b, f.rect(), ts)) {
+                continue;
+            }
+            let function = fx::is_function(f, &self.filter_sources, object);
+            if matches!(function, Ok(true)) {
                 continue;
             }
             cuts += 1;
@@ -1214,6 +1225,7 @@ impl Importer {
             }
             art.id = self.alloc_id()?;
             let cut = Arc::new(self.cut_to_region(art, f.rect(), ts)?);
+            approximated |= function.is_err();
             art = Node::new(NodeId(0), NodeKind::Group { children: vec![cut], clip: false });
             // The clip group can measure as the whole region, including empty space.
             painted = painted
@@ -1221,8 +1233,8 @@ impl Importer {
                 .and_then(|(before, after)| before.overlaps(after).then(|| before.intersect(after)));
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
-        if cuts > MAX_STEP_CUTS {
-            self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+        if approximated || cuts > MAX_STEP_CUTS {
+            self.warn_approximated_filter(g, label);
         }
         let effects = std::mem::take(&mut art.appearance.effects);
         let NodeKind::Group { children, .. } = art.kind else { return None };
@@ -1238,16 +1250,21 @@ impl Importer {
     /// of the last of the filters it imported as effects: SVG 1.1 §15.5
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. [`Self::filter_steps`] cuts to those of the others. A filter that didn't import (drawn
-    /// without it) clips nothing, and neither does a CSS function ([`fx::is_function`]).
-    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, n: Node) -> Option<Node> {
-        let object = fx::object_box(g);
-        let Some(last) = g.filters().last().filter(|f| !fx::is_function(f, &self.filter_sources, object) && self.filters_live(g, ts)) else {
+    /// without it) clips nothing, and neither does a CSS function ([`fx::is_function`]). One that can't be told from a
+    /// CSS function clips, with a warning that names the art by `label`.
+    fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, label: &str, n: Node) -> Option<Node> {
+        let Some(last) = g.filters().last() else { return Some(n) };
+        let function = fx::is_function(last, &self.filter_sources, fx::object_box(g));
+        if matches!(function, Ok(true)) || !self.filters_live(g, ts) {
             return Some(n);
-        };
+        }
         let id = n.id;
         let n = self.region_clipped(n, last.rect(), ts)?;
         if n.id != id {
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
+            if function.is_err() {
+                self.warn_approximated_filter(g, label);
+            }
         }
         Some(n)
     }
@@ -1910,7 +1927,7 @@ mod tests {
             pattern_names: HashSet::new(),
             pattern_suffixes: HashMap::new(),
             filter_metadata: Arc::default(),
-            filter_sources: HashMap::new(),
+            filter_sources: Arc::default(),
             filter_budget: Default::default(),
             files: Files::default(),
             image_keys: HashMap::new(),

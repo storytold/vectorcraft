@@ -2728,12 +2728,15 @@ impl Writer<'_> {
         false
     }
 
-    /// What `write` would write to the body.
-    fn detached(&mut self, depth: usize, write: impl FnOnce(&mut Self)) -> String {
+    /// What `write` would write to the body. The text that the body has already counts toward
+    /// [`Writer::limit`] meanwhile.
+    pub(super) fn detached(&mut self, depth: usize, write: impl FnOnce(&mut Self)) -> String {
         let (body, saved) = (std::mem::take(&mut self.body), self.depth);
+        self.held += body.len();
         self.depth = depth;
         write(self);
         self.depth = saved;
+        self.held -= body.len();
         std::mem::replace(&mut self.body, body)
     }
 
@@ -3272,6 +3275,7 @@ impl Writer<'_> {
                 None => w.with_flattened(around, |w| w.knockout_element(c, i > 0 && own.is_none() && blends)),
             });
             self.masks.shapes -= shapes;
+            self.held += body.len();
             written.push((before, body, masks..self.masks.written.len(), self.masks.copies - copies));
         }
         self.knockout_levels = outer;
@@ -3317,6 +3321,7 @@ impl Writer<'_> {
             self.hidden_up_to(&mut hidden, i, &mut groups);
             self.knockout_levels = outer;
             self.enter_groups(&mut groups, &around(i).groups);
+            self.held -= body.len();
             let Some(mid) = mid else {
                 self.body.push_str(&body);
                 continue;
@@ -3828,16 +3833,14 @@ impl Writer<'_> {
         // As in an opacity mask, their black is not drawn in inks.
         let in_mask = std::mem::replace(&mut self.canvas_space.in_mask, true);
         let mask_images = self.canvas_space.mask_images;
-        let art: Vec<String> = silhouettes.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
+        let art = self.detached_picture(2, |w| silhouettes.iter().for_each(|a| w.node(a)));
         self.canvas_space.mask_images = mask_images;
         self.canvas_space.in_mask = in_mask;
         self.anonymous = anonymous;
         let mid = self.fresh_id("knockout");
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
         self.def(2, &format!("<rect {region} fill=\"white\"/>"));
-        for a in art {
-            self.defs.push_str(&a);
-        }
+        self.defs.push_str(&art);
         self.def(1, "</mask>");
         mid
     }
@@ -3888,7 +3891,7 @@ impl Writer<'_> {
         if n.is_ruler_guide() {
             return;
         }
-        if self.limit.is_some_and(|limit| self.body.len() + self.defs.len() > limit) {
+        if self.limit.is_some_and(|limit| self.body.len() + self.defs.len() + self.held > limit) {
             self.stopped = true;
             return;
         }
