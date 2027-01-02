@@ -431,12 +431,15 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let copied = std::cell::Cell::new(None);
     let before_replace = BeforeReplace { check: writable, own: linked.is_some(), copied: &copied };
     let written = vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), before_replace);
-    // Content that is copied into a hard link is also the content of the document's own file.
+    // Content that is copied into a hard link is also the content of the document's own file, unless another
+    // file is there by now.
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
         && let (Some(file), Some(metadata)) = (linked, copied.take())
-        && identity(&followed).is_some_and(|id| identity(&target) == Some(id))
     {
-        replaced(file.path(), &metadata, <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
+        if crate::file_access::unconfined(|| file_sha256(file.path())) == Some(digest) {
+            replaced(file.path(), &metadata, digest);
+        }
     }
     written
 }
