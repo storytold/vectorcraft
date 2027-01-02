@@ -166,6 +166,28 @@ fn empty_actual_text_keeps_the_glyphs_art() {
     }
 }
 
+/// A soft hyphen that replaces the hyphen drawn where a line breaks a word leaves the visible hyphen in
+/// the type. Over other glyphs, and in a longer replacement text, it is a character like the others.
+#[test]
+fn a_hyphen_read_as_a_soft_hyphen_stays_visible() {
+    for (replacement, drawn, expected) in
+        [("\u{ad}", "-", "ab-C"), ("\u{ad}", "x", "ab\u{ad}C"), ("\u{ad}", "--", "ab\u{ad}C"), ("x\u{ad}y", "xy", "abx\u{ad}yC")]
+    {
+        let content = format!("(ab) Tj /Span << /ActualText {} >> BDC ({drawn}) Tj EMC (C) Tj", utf16(replacement));
+        assert_eq!(plain(&open_positioned(&content)), expected, "{content}");
+    }
+    // An invisible hyphen shows nothing, so its authored text stays.
+    let content = format!("3 Tr (ab) Tj /Span << /ActualText {} >> BDC (-) Tj EMC (C) Tj", utf16("\u{ad}"));
+    assert_eq!(plain(&open_positioned(&content)), "ab\u{ad}C", "invisible");
+    // So does that of a glyph without an outline that the font maps to a hyphen.
+    let map = to_unicode(&[("20", "002D"), ("43", "0043"), ("61", "0061"), ("62", "0062")]);
+    let content = format!("(ab) Tj /Span << /ActualText {} >> BDC ( ) Tj EMC (C) Tj", utf16("\u{ad}"));
+    assert_eq!(plain(&open_mapped(&content, Some(&map))), "ab\u{ad}C", "a blank glyph");
+    // A path ends the line within the span, whose second glyph is still to come.
+    let content = format!("(ab) Tj /Span << /ActualText {} >> BDC (-) Tj ET 300 300 20 20 re f BT /F 20 Tf 20 600 Td (x) Tj EMC", utf16("\u{ad}"));
+    assert_eq!(plain(&open_positioned(&content)), "ab\u{ad}", "the soft hyphen replaces both glyphs");
+}
+
 #[test]
 fn actual_text_decodes_pdf_strings_and_preserves_authored_order() {
     for (encoded, expected) in [
