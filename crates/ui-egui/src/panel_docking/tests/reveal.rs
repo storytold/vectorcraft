@@ -263,7 +263,9 @@ fn a_reset_keeps_the_flyout_it_opens() {
     assert!(flyout_at(&h, point), "the flyout is drawn over Brushes, as it was saved");
 }
 
-/// A click on a tab of an open flyout shows that panel and leaves the keyboard with the field that has it.
+/// A click on a tab of an open flyout shows that panel and leaves the keyboard with the field that has it. It gives the
+/// keyboard to no control of the panel that it shows: when nothing had the keyboard, or a control of the panel that goes,
+/// nothing has it after the click. The flyout stays open, also with Auto-Collapse Iconic Panels.
 #[test]
 fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
     let mut h = with_selection();
@@ -279,13 +281,7 @@ fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
     h.frames(2);
     assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "the click shows the panel of the tab");
     assert!(rotate_focused(&h), "the field keeps the keyboard: {:?}", h.focused_node());
-}
 
-/// A click on a tab of an open flyout gives the keyboard to no control of the panel that it shows: when nothing had the
-/// keyboard, or a control of the panel that goes, nothing has it after the click. The flyout stays open, also with
-/// Auto-Collapse Iconic Panels.
-#[test]
-fn a_click_on_a_tab_of_a_flyout_focuses_nothing_in_it() {
     for (auto_collapse, in_flyout) in [(false, false), (false, true), (true, false), (true, true)] {
         let case = format!("auto-collapse {auto_collapse}, a control of the flyout focused {in_flyout}");
         let mut h = with_selection();

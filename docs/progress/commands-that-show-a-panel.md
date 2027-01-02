@@ -27,8 +27,7 @@
 - Resetting the workspace opens the flyout that the workspace was saved with, also right after a command that shows a
   panel under the flyout. Test: `a_reset_keeps_the_flyout_it_opens` in the same `reveal.rs`.
 - A click on a tab of an open flyout leaves the keyboard focus where it is, and no control of the panel that it shows
-  takes the focus. Tests: `a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone` and
-  `a_click_on_a_tab_of_a_flyout_focuses_nothing_in_it` in the same `reveal.rs`.
+  takes the focus. Test: `a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone` in the same `reveal.rs`.
 - `ui.flattenerPreview` shows Flattener Preview also when the panel is closed, and refuses an unknown setting and one of
   the wrong type. Object › Pattern › Make and Edit Pattern, and Swatch Options of a pattern swatch, show Pattern Options
   also when it is closed. Tests: `flattener_preview_and_pattern_options_open_when_they_are_closed` in the same
