@@ -74,16 +74,17 @@ pub use file_font::{
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
-    FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
-    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
-    LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
-    PlatformFontFiles, PostscriptCandidates, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution,
-    SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text,
-    is_font_file, is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
-    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
-    try_with_deep_stack, user_font_dirs, with_deep_stack,
+    FALLBACK_FAMILY, FaceRequest, FeatureGlyph, FeatureGlyphs, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait,
+    FontWaitGuard, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
+    JoiningPosition, LACKING_GLYPHS_NOTE, LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE,
+    OTHER_FACES_NOTE, OpenedFont, OutlineFormat, PlatformFontFiles, PostscriptCandidates, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal,
+    SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts,
+    app_font_dir, css_style_name, for_each_text, is_font_file, is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir,
+    set_platform_font_files, set_platform_font_files_complete, set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined,
+    style_weight, system_font_dirs, take_back_user_font_dirs, try_with_deep_stack, user_font_dirs, with_deep_stack,
 };
 pub use glyph_needs::GlyphNeeds;
+pub use harakat::is_gdef_mark;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };

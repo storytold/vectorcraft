@@ -490,9 +490,29 @@ fn wide_tracking_keeps_the_files_ligature() {
 }
 
 fn vertical_file_pdf(glyphs: &[(&str, &str)], adjustments: &[i32], rendering: u8, first_actual: Option<&str>) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for (i, (glyph, _)) in glyphs.iter().enumerate() {
+        codes.push(serif_code(glyph));
+        codes.extend(adjustments.get(i).map(i32::to_string));
+    }
+    let content = if let Some(actual) = first_actual {
+        format!("{rendering} Tr /Span << /ActualText ({actual}) >> BDC {} Tj EMC [{}] TJ", codes[0], codes[1..].join(" "))
+    } else {
+        format!("{rendering} Tr [{}] TJ", codes.join(" "))
+    };
+    vertical_file_page(glyphs, &content)
+}
+
+/// The string of a PDF that shows [`serif_glyph`] `glyph`.
+fn serif_code(glyph: &str) -> String {
+    format!("<{:04X}>", serif_glyph(&FontDb::global().face("Source Serif 4", "Regular").unwrap(), glyph))
+}
+
+/// A page with `content` in vertical writing, at (20, 700) in 20 pt type, in a font that only the file has.
+/// The font's map names the [`serif_glyph`] and the text of each of `glyphs`.
+fn vertical_file_page(glyphs: &[(&str, &str)], content: &str) -> Vec<u8> {
     use std::fmt::Write;
 
-    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let font = b"<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>";
     let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 /DW2 [880 -1000] >>".to_vec();
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
@@ -502,26 +522,41 @@ fn vertical_file_pdf(glyphs: &[(&str, &str)], adjustments: &[i32], rendering: u8
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {} beginbfchar ",
         glyphs.len()
     );
-    let mut codes = Vec::new();
-    for (i, &(glyph, text)) in glyphs.iter().enumerate() {
-        let gid = serif_glyph(&face, glyph);
-        write!(map, "<{gid:04X}> <").unwrap();
+    for &(glyph, text) in glyphs {
+        write!(map, "{} <", serif_code(glyph)).unwrap();
         for unit in text.encode_utf16() {
             write!(map, "{unit:04X}").unwrap();
         }
         map.push_str("> ");
-        codes.push(format!("<{gid:04X}>"));
-        if let Some(adjustment) = adjustments.get(i) {
-            codes.push(adjustment.to_string());
-        }
     }
     map.push_str("endbfchar endcmap end end");
-    let content = if let Some(actual) = first_actual {
-        format!("{rendering} Tr /Span << /ActualText ({actual}) >> BDC {} Tj EMC [{}] TJ", codes[0], codes[1..].join(" "))
-    } else {
-        format!("{rendering} Tr [{}] TJ", codes.join(" "))
-    };
-    custom_pdf(&content, font, "", &[descendant, descriptor, program, stream("", map.as_bytes())])
+    custom_pdf(content, font, "", &[descendant, descriptor, program, stream("", map.as_bytes())])
+}
+
+/// A column with characters of two sizes in a font kept with the document is one type object. Each character
+/// is where the file draws it: below the end of the one before it, and on the column's center line.
+#[test]
+fn a_column_of_two_sizes_keeps_its_places_in_a_kept_font() {
+    let db = FontDb::global();
+    let glyphs = ["§", "±", "×"];
+    for sizes in [[20.0, 20.0, 10.0], [10.0, 20.0, 20.0], [20.0, 10.0, 20.0]] {
+        let content: String = glyphs.iter().zip(sizes).map(|(glyph, size)| format!("/F {size} Tf {} Tj ", serif_code(glyph))).collect();
+        let report = import(&vertical_file_page(&glyphs.map(|c| (c, c)), &content));
+        let t = texts(&report.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["§±×"], "{content}");
+        let laid = vectorcraft_text::layout(db, &t[0]);
+        assert_eq!(laid.glyphs.len(), 3, "{content}");
+        // The font sets a glyph's origin 0.88 em below the top of its cell, which is an em high.
+        let mut top = 100.0;
+        for (g, size) in laid.glyphs.iter().zip(sizes) {
+            assert!(db.is_file_font(g.font_id), "{content}: the kept font");
+            let half = db.face_by_id(g.font_id).expect("the kept font").advance(g.gid) * 0.5;
+            let (origin, middle) = (t[0].xf * g.xf * Point::ORIGIN, t[0].xf * g.xf * Point::new(half, 0.0));
+            assert!((origin.y - (top + 0.88 * size)).abs() < 0.02, "{content}: {origin:?} in the cell from {top} on");
+            assert!((middle.x - 20.0).abs() < 0.02, "{content}: {middle:?} is the middle of the glyph");
+            top += size;
+        }
+    }
 }
 
 #[test]

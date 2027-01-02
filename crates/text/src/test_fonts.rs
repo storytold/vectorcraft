@@ -740,6 +740,17 @@ pub const VERTICAL_PUNCTUATION_FAMILY: &str = "Punctuationtest Sans";
 /// 「 uses L and ー uses a hyphen. Optionally `vert` substitutes I/J for !/?, so tests
 /// exercise both nominal fallbacks and actual vertical substitutions without OS fonts.
 pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
+    punctuation_font(alternates, '!')
+}
+
+/// [`vertical_punctuation_font`] without vertical forms. It draws ！ by default with the glyph of I, the one that
+/// the other font has for a column.
+pub fn upright_punctuation_font() -> Option<Vec<u8>> {
+    punctuation_font(false, 'I')
+}
+
+/// [`vertical_punctuation_font`] with the glyph of `exclamation` for ！.
+fn punctuation_font(alternates: bool, exclamation: char) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
     use write_fonts::tables::gsub::{Gsub, SingleSubstFormat2, SubstitutionLookup, SubstitutionLookupList};
     use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
@@ -748,7 +759,8 @@ pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let charmap = font.charmap();
-    let mapping = [('！', '!'), ('？', '?'), ('「', 'L'), ('ー', '-'), ('!', '!'), ('?', '?'), ('I', 'I'), ('J', 'J'), ('L', 'L'), ('-', '-')];
+    let mapping =
+        [('！', exclamation), ('？', '?'), ('「', 'L'), ('ー', '-'), ('!', '!'), ('?', '?'), ('I', 'I'), ('J', 'J'), ('L', 'L'), ('-', '-')];
     let mappings = mapping.into_iter().map(|(c, source)| Some((c, write_fonts::types::GlyphId::new(charmap.map(source)?.to_u32()))));
     let cmap = Cmap::from_mappings(mappings.collect::<Option<Vec<_>>>()?).ok()?;
     let family = VERTICAL_PUNCTUATION_FAMILY;
@@ -774,6 +786,29 @@ pub fn vertical_punctuation_font(alternates: bool) -> Option<Vec<u8>> {
         }
     }
     Some(builder.build())
+}
+
+/// The family of [`tall_punctuation_font`].
+pub const TALL_PUNCTUATION_FAMILY: &str = "Tallpunctuationtest Sans";
+
+/// [`vertical_punctuation_font`] with its vertical forms as family [`TALL_PUNCTUATION_FAMILY`], with
+/// vertical metrics (`vhea`, `vmtx`, `VORG`): every glyph is 1.4 em down the column, its vertical origin
+/// 1.1 em above the baseline. `None` when it can't be built.
+pub fn tall_punctuation_font() -> Option<Vec<u8>> {
+    let base = vertical_punctuation_font(true)?;
+    let glyphs = skrifa::FontRef::new(&base).ok()?.maxp().ok()?.num_glyphs();
+    let words = |values: &[i16]| values.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+    // vhea 1.1: ascent and descent across the column, the tallest advance and extent, the caret's rise, and
+    // one metric that all glyphs share.
+    let vhea = words(&[1, 0x1000, 500, -500, 0, 1400, 0, 0, 1400, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    // vmtx: that advance, then a top side bearing for each glyph.
+    let mut vmtx = words(&[1400]);
+    vmtx.resize(2 + 2 * usize::from(glyphs), 0);
+    // VORG 1.0: the origin of all glyphs.
+    let vorg = words(&[1, 0, 1100, 0]);
+    let family = TALL_PUNCTUATION_FAMILY;
+    let name = name_table(&[(1, family), (2, "Regular"), (4, "Tallpunctuationtest Sans Regular"), (6, "TallpunctuationtestSans-Regular")])?;
+    with_tables(&base, &[(b"name", Some(name)), (b"vhea", Some(vhea)), (b"vmtx", Some(vmtx)), (b"VORG", Some(vorg))])
 }
 
 /// The family of [`full_width_font`].
@@ -1418,8 +1453,9 @@ pub const SUBSTITUTIONS_IN_TEXT_FAMILY: &str = "Intexttest Sans";
 /// join `g` + `i` into `T`. `ss05` gives an `a` before `x` an alternate of the set `D`, `E`, `D`,
 /// `F`, and a `d` before `i` that `ss04` leaves apart the glyph `G` when a `y` comes first. `liga`
 /// joins `q` and a combining acute into `Q`, both `liga` and `dlig` join `h` and the acute into `H`,
-/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. Family
-/// [`SUBSTITUTIONS_IN_TEXT_FAMILY`]. `None` when it can't be built.
+/// `salt` gives a `q` the glyph `S`, and `cv01` gives a `Q` the glyph `Y`. The last `dlig` lookup joins
+/// `c` + `b` + `i` into `K` when `liga` is off. The family is [`SUBSTITUTIONS_IN_TEXT_FAMILY`].
+/// The function returns `None` when the font cannot be built.
 pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     use write_fonts::tables::gsub::{
         AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
@@ -1440,8 +1476,9 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     builder.add_raw(Tag::new(b"name"), name);
     let gid = |c| Some(GlyphId16::new(u16::try_from(charmap.map(c)?.to_u32()).ok()?));
     let cover = |c| Some(CoverageFormat1::new(vec![gid(c)?]));
-    let ligature = |first, second, to| {
-        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, vec![gid(second)?])]);
+    let ligature = |first, rest: &[char], to| {
+        let rest = rest.iter().copied().map(gid).collect::<Option<Vec<_>>>()?;
+        let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
         Some(SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![LigatureSubstFormat1::new(cover(first)?.into(), vec![set])])))
     };
     // Lookup `nested` on `on` between the glyphs of `last` and `next`.
@@ -1463,27 +1500,28 @@ pub fn substitutions_in_text_font() -> Option<Vec<u8>> {
     // No feature lists lookups 6, 7, 10 and 11: only the contexts reach them.
     let lookups = SubstitutionLookupList::new(vec![
         contexts(vec![between(None, 'a', 'b', 6)?]),
-        ligature('f', 'i', 'W')?,
-        ligature('c', 'b', 'V')?,
+        ligature('f', &['i'], 'W')?,
+        ligature('c', &['b'], 'V')?,
         contexts(vec![between(None, 'a', 'x', 7)?]),
-        ligature('d', 'i', 'U')?,
-        ligature('g', 'i', 'T')?,
+        ligature('d', &['i'], 'U')?,
+        ligature('g', &['i'], 'T')?,
         single('a', 'C')?,
         alternates("aDE")?,
-        ligature('j', 'f', 'R')?,
+        ligature('j', &['f'], 'R')?,
         contexts(vec![between(None, 'a', 'x', 10)?, between(Some('y'), 'd', 'i', 11)?]),
         alternates("DEDF")?,
         single('d', 'G')?,
-        ligature('q', '\u{301}', 'Q')?,
-        ligature('h', '\u{301}', 'H')?,
+        ligature('q', &['\u{301}'], 'Q')?,
+        ligature('h', &['\u{301}'], 'H')?,
         single('q', 'S')?,
         single('Q', 'Y')?,
+        ligature('c', &['b', 'i'], 'K')?,
     ]);
     let record = |tag, lookups: &[u16]| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec()));
     let records = vec![
         record(b"calt", &[0]),
         record(b"cv01", &[15]),
-        record(b"dlig", &[1, 5, 8, 13]),
+        record(b"dlig", &[1, 5, 8, 13, 16]),
         record(b"liga", &[2, 5, 12, 13]),
         record(b"salt", &[14]),
         record(b"ss03", &[3]),
@@ -2497,6 +2535,14 @@ pub fn two_script_font() -> Option<Vec<u8>> {
     remapped_source_sans(TWO_SCRIPT_FAMILY, "MihonGothic-Regular", &[('A', 'A'), ('カ', 'T'), ('日', 'V')])
 }
 
+/// The family of [`inked_space_font`].
+pub const INKED_SPACE_FAMILY: &str = "Inkedspacetest Sans";
+
+/// A face that draws its space: it maps the space to the bundled Source Sans 3 `-` outline, and § to its own.
+pub fn inked_space_font() -> Option<Vec<u8>> {
+    remapped_source_sans(INKED_SPACE_FAMILY, "InkedspacetestSans-Regular", &[(' ', '-'), ('§', '§')])
+}
+
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
 pub(crate) fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
@@ -2701,6 +2747,85 @@ pub fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Opti
         }
     }
     Some(builder.build())
+}
+
+/// A lookup of [`with_features`]. Each letter stands for the glyph that draws it in [`SOURCE_SANS`].
+#[derive(Clone, Copy, Debug)]
+pub enum Substitution<'a> {
+    /// The first letter of each pair becomes the second one.
+    Single(&'a [(char, char)]),
+    /// The letter becomes one of these glyphs, by their ids.
+    Alternates(char, &'a [u16]),
+    /// These letters in a row become one.
+    Ligature(&'a str, char),
+    /// After the first letter, the lookup at this index replaces these letters in a row.
+    After(char, &'a str, u16),
+    /// This lookup with its subtable this many times. It can't be another one of these.
+    Copies(usize, &'a Substitution<'a>),
+}
+
+/// `font`, [`SOURCE_SANS`] or a test font made from it, under `names`, with a `GSUB` table of these `lookups`.
+/// Each of `features`, in the order of their tags, has the lookups at its indices. The scripts are `DFLT`,
+/// `dev2` and `latn`. `None` when it can't be built.
+pub fn with_features(font: &[u8], names: CopyNames<'_>, features: &[(&[u8; 4], &[u16])], lookups: &[Substitution<'_>]) -> Option<Vec<u8>> {
+    use write_fonts::tables::gsub::{
+        AlternateSet, AlternateSubstFormat1, Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SingleSubst, SingleSubstFormat2, SubstitutionLookup,
+        SubstitutionLookupList,
+    };
+    use write_fonts::tables::layout::{
+        ChainedSequenceContext, ChainedSequenceContextFormat3, CoverageFormat1, CoverageTable, Feature, FeatureList, FeatureRecord, LangSys, Lookup,
+        Script, ScriptList, ScriptRecord, SequenceLookupRecord,
+    };
+    use write_fonts::types::GlyphId16;
+
+    let gid = |c: char| source_sans_gid(c).map(GlyphId16::new);
+    let gids = |letters: &str| letters.chars().map(gid).collect::<Option<Vec<_>>>();
+    let cover = |glyph: GlyphId16| CoverageTable::from(CoverageFormat1::new(vec![glyph]));
+    let lookup = |substitution: &Substitution<'_>| {
+        let (substitution, copies) = match *substitution {
+            Substitution::Copies(copies, substitution) => (*substitution, copies),
+            substitution => (substitution, 1),
+        };
+        Some(match substitution {
+            Substitution::Copies(..) => return None,
+            Substitution::Single(pairs) => {
+                let mut pairs = pairs.iter().map(|&(from, to)| Some((gid(from)?, gid(to)?))).collect::<Option<Vec<_>>>()?;
+                pairs.sort_unstable();
+                let (from, to) = pairs.into_iter().unzip();
+                let table = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(from).into(), to));
+                SubstitutionLookup::Single(Lookup::new(Default::default(), vec![table; copies]))
+            }
+            Substitution::Alternates(letter, glyphs) => {
+                let set = AlternateSet::new(glyphs.iter().map(|&glyph| GlyphId16::new(glyph)).collect());
+                let table = AlternateSubstFormat1::new(cover(gid(letter)?), vec![set]);
+                SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![table; copies]))
+            }
+            Substitution::Ligature(letters, to) => {
+                let mut rest = gids(letters)?;
+                let first = rest.remove(0);
+                let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
+                let table = LigatureSubstFormat1::new(cover(first), vec![set]);
+                SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table; copies]))
+            }
+            Substitution::After(before, letters, nested) => {
+                let input = gids(letters)?.into_iter().map(cover).collect();
+                let record = SequenceLookupRecord::new(0, nested);
+                let table = ChainedSequenceContextFormat3::new(vec![cover(gid(before)?)], input, vec![], vec![record]);
+                SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![ChainedSequenceContext::from(table).into(); copies]))
+            }
+        })
+    };
+    let lookups = SubstitutionLookupList::new(lookups.iter().map(lookup).collect::<Option<Vec<_>>>()?);
+    let records = features.iter().map(|(tag, lookups)| FeatureRecord::new(Tag::new(tag), Feature::new(None, lookups.to_vec())));
+    let records: Vec<FeatureRecord> = records.collect();
+    let indices: Vec<u16> = (0..u16::try_from(records.len()).ok()?).collect();
+    let script = |tag| ScriptRecord::new(Tag::new(tag), Script::new(Some(LangSys::new(indices.clone())), vec![]));
+    let scripts = ScriptList::new(Vec::from([b"DFLT", b"dev2", b"latn"].map(script)));
+    let gsub = write_fonts::dump_table(&Gsub::new(scripts, FeatureList::new(records), lookups)).ok()?;
+    let (family, style, version, postscript) = names;
+    let full = format!("{family} {style}");
+    let name = name_table(&[(1, family), (2, style), (4, &full), (5, version), (6, postscript)])?;
+    with_tables(font, &[(b"GSUB", Some(gsub)), (b"name", Some(name))])
 }
 
 /// The bundled Source Sans 3 Regular named `family`, with `cmap` in place of its own (none when
@@ -3614,7 +3739,8 @@ fn source_sans_gids<const N: usize>(chars: [char; N]) -> Option<[u16; N]> {
     Some(gids)
 }
 
-const SOURCE_SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+/// The bundled Source Sans 3 Regular, which most of these fonts are made from.
+pub const SOURCE_SANS: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
 
 /// The bundled Source Sans 3 Regular as family [`colr_family`], with `COLR` and `CPAL` tables
 /// written from the OpenType specification, palette 0 [`COLR_RED`], [`COLR_BLUE`], [`COLR_GREEN`].

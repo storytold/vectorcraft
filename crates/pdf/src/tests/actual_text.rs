@@ -81,7 +81,7 @@ fn open_mapped(content: &str, map: Option<&str>) -> ImportReport {
 }
 
 /// A `ToUnicode` map of one-byte codes with these `bfchar` entries.
-fn to_unicode(entries: &[(&str, &str)]) -> String {
+pub(super) fn to_unicode(entries: &[(&str, &str)]) -> String {
     let rows: String = entries.iter().map(|(code, text)| format!("<{code}> <{text}> ")).collect();
     let count = entries.len();
     format!(
@@ -1185,6 +1185,30 @@ fn a_columns_spacing_counts_only_the_end_spaces_its_glyphs_draw() {
     }
 }
 
+/// A replacement that goes on from a mark in its form for vertical type to the letter below it holds the spaces
+/// between the two, so the em left out there adds none. Without a replacement that em reads as a space.
+#[test]
+fn a_replacement_that_goes_on_down_a_column_has_its_spaces() {
+    let name = "PunctuationtestSans-Regular";
+    let program = vectorcraft_text::test_fonts::vertical_punctuation_font(true).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(program.clone());
+    let face = db.find_postscript(name).unwrap();
+    // The font draws ！ with the glyph of I in vertical type.
+    let [mark, letter] = ['I', 'L'].map(|c| face.glyph_for(c));
+    let mappings = format!("<{mark:04X}> <FF01> <{letter:04X}> <004C>");
+    // At 20 points, the letter is two ems below the mark with its middle below that of the mark.
+    let x = 20.0 + (face.advance(mark) - face.advance(letter)) / face.units_per_em() * 10.0;
+    let drawn = format!("<{mark:04X}> Tj 1 0 0 1 {x} 660 Tm <{letter:04X}> Tj");
+    let span = |replacement: &str| format!("/Span << /ActualText {} >> BDC {drawn} EMC", utf16(replacement));
+    for (content, text) in [(drawn.clone(), "！ L"), (span("！L"), "！L"), (span("！ L"), "！ L")] {
+        let bytes = cid_pdf(name, &content, "", "Identity-H", (2, &mappings), &program);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let columns: Vec<_> = texts(&report).iter().map(|text| (text.plain_text(), text.vertical)).collect();
+        assert_eq!(columns, [(text.to_string(), true)], "{content}");
+    }
+}
+
 /// The glyph id of `c` in Source Serif 4 and its advance in thousandths of an em. The fixtures
 /// below embed that font under a name that isn't installed, so its glyphs go into a font kept with
 /// the document.
@@ -1293,14 +1317,23 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
 }
 
 fn kept_cid_pdf_with_program(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str, program: &[u8]) -> Vec<u8> {
-    let font =
-        format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
-    let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
-    let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
+    cid_pdf("SourceSerif9-Regular", content, resources, encoding, (mappings_count, mappings), program)
+}
+
+/// A page showing `content` in the font `name` (a Type 0 font, glyph ids as CIDs), which the file holds as
+/// `program`. Its ToUnicode map has `mappings_count` entries, `mappings`.
+fn cid_pdf(name: &str, content: &str, resources: &str, encoding: &str, (mappings_count, mappings): (usize, &str), program: &[u8]) -> Vec<u8> {
+    let font = format!("<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
+    let descendant = format!(
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>"
+    );
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>"
+    );
     let map = format!(
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
     );
-    let extra = [descendant, descriptor, stream("", program), stream("", map.as_bytes())];
+    let extra = [descendant.into_bytes(), descriptor.into_bytes(), stream("", program), stream("", map.as_bytes())];
     custom_pdf(content, font.as_bytes(), resources, &extra)
 }
 

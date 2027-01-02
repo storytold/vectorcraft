@@ -470,6 +470,76 @@ fn vertical_glyphs_narrower_than_an_em_stay_on_their_column() {
     lands(&format!("BT /F5 24 Tf 150 180 Td {} Tj ET", gids("§±×")), "", &["§±×"]);
 }
 
+/// A number between the strings of `TJ` moves the next glyph down the column when it is positive, and up
+/// when it is negative (ISO 32000-1 §9.4.3). The glyphs before and after it stay where they are, next to
+/// the space that a wide gap reads as too.
+#[test]
+fn unevenly_spaced_glyphs_stay_in_their_places_down_the_column() {
+    let [section, plus_minus, times] = ["§", "±", "×"].map(gids);
+    for font in ["F5", "F6"] {
+        for (shown, text) in [
+            (format!("{section} 400 {plus_minus} -200 {times}"), "§±×"),
+            (format!("{section} 200 {plus_minus} -200 {times}"), "§±×"),
+            (format!("{section} {plus_minus} 950 {times}"), "§± ×"),
+        ] {
+            lands(&format!("BT /{font} 24 Tf 150 180 Td [{shown}] TJ ET"), "", &[text]);
+        }
+    }
+}
+
+/// A column with characters of several sizes opens as one type object without tracking. Each character is
+/// where the file draws it: below the end of the one before it, and on the column's center line.
+#[test]
+fn a_column_of_several_sizes_is_one_object() {
+    let rows: [&[(&str, f64)]; _] =
+        [&[("§±", 20.0), ("×±", 10.0)], &[("§±", 10.0), ("×±", 20.0)], &[("§", 20.0), ("±", 10.0), ("×", 20.0)], &[("§", 10.0), ("±×", 24.0)]];
+    for row in rows {
+        let text: String = row.iter().map(|(text, _)| *text).collect();
+        for font in ["F5", "F6"] {
+            let shown: String = row.iter().map(|(text, size)| format!("/{font} {size} Tf {} Tj ", gids(text))).collect();
+            let content = format!("BT 150 180 Td {shown}ET");
+            lands(&content, "", &[text.as_str()]);
+            let t = texts(&open_as(&page(&content, ""), TextAs::Text));
+            let runs: Vec<_> = t[0].runs.iter().map(|run| (run.text.as_str(), run.style.size, run.style.tracking)).collect();
+            let want: Vec<_> = row.iter().map(|&(text, size)| (text, size, 0.0)).collect();
+            assert_eq!(runs, want, "{content}");
+        }
+    }
+}
+
+/// A character that the file sets beside the center line of a column stays there with a baseline shift, and
+/// the others have none. Characters of two sizes that the file sets on one baseline have none either.
+#[test]
+fn a_character_beside_the_center_of_a_column_stays_there() {
+    let [section, plus_minus, times, both] = ["§", "±", "×", "±×"].map(gids);
+    let rows: [(String, &[(&str, f64)]); _] = [
+        (format!("{section} Tj 3 -20 Td {plus_minus} Tj -3 -20 Td {times} Tj"), &[("§", 0.0), ("±", 3.0), ("×", 0.0)]),
+        (format!("{section} Tj -3 -20 Td {plus_minus} Tj 0 -20 Td {times} Tj"), &[("§", 3.0), ("±×", 0.0)]),
+        // The center of 10 point type is 3.8 points nearer to the baseline than that of 20 point type.
+        (format!("{section} Tj /F5 10 Tf -3.8 -20 Td {both} Tj"), &[("§", 0.0), ("±×", 0.0)]),
+    ];
+    for (shown, want) in rows {
+        let content = format!("BT /F5 20 Tf 150 180 Td {shown} ET");
+        lands(&content, "", &["§±×"]);
+        let t = texts(&open_as(&page(&content, ""), TextAs::Text));
+        let shifts: Vec<_> = t[0].runs.iter().map(|run| (run.text.as_str(), run.style.baseline_shift)).collect();
+        assert_eq!(shifts, want, "{content}");
+    }
+}
+
+/// A gap between two characters of a column reads as a space when almost an em of the smaller one is left
+/// out, whichever of them comes first.
+#[test]
+fn a_gap_between_two_sizes_in_a_column_reads_as_a_space_of_the_smaller_one() {
+    for (first, then) in [(20.0, 10.0), (10.0, 20.0)] {
+        for (gap, text) in [(9.5, "§ ±"), (5.0, "§±")] {
+            let [section, plus_minus] = ["§", "±"].map(gids);
+            let down = first + gap;
+            lands(&format!("BT /F5 {first} Tf 150 180 Td {section} Tj /F5 {then} Tf 0 -{down} Td {plus_minus} Tj ET"), "", &[text]);
+        }
+    }
+}
+
 /// Type 3 glyphs (drawn by their procedures, kept as outlines) are scaled by the font's matrix:
 /// the same boxes at 1000 and at 100 units an em.
 #[test]

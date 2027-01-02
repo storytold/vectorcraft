@@ -16,6 +16,9 @@
 //!   text out in the frame breaks it where the file does. Carried fonts are used for this check;
 //! - point type of several lines comes as a line each too, none of them wrapped. Such lines in a
 //!   row, stepping down evenly, are one point type object again, a paragraph per line (#12833).
+//! - vertical type in fonts with horizontal writing comes glyph by glyph: a character in the form its font
+//!   has for vertical type is read as vertical type, and every other one as level type. A column of both is
+//!   one vertical type object again ([`columns`]).
 //! - see-through or blended type over other type of its text object replaces it with text knockout on:
 //!   the type objects that are left apart then are in one knockout group ([`knockout`]).
 //!
@@ -34,10 +37,12 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
+use self::columns::join_columns;
 use self::knockout::{FilledStrokes, knock_out_text_objects, lines_that_knock_out};
 use crate::import::OutlinedLines;
 use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph, same_opacity};
 
+mod columns;
 mod knockout;
 
 /// Which page each imported object is on, and which are clipped to it.
@@ -138,7 +143,9 @@ fn rebuild_page(
         }
     }
     let knocked_out = if knockout { HashSet::new() } else { lines_that_knock_out(nodes, lines, &strokes) };
-    let joined = join_paragraphs(nodes, lines, &knocked_out, &mut clips);
+    // Columns come first, because the level characters of a column step down as the lines of a paragraph do.
+    let mut joined = join_columns(nodes, lines, &knocked_out, &mut clips);
+    joined.extend(join_paragraphs(nodes, lines, &knocked_out, &mut clips));
     if !knockout {
         knock_out_text_objects(nodes, lines, &joined, &mut strokes, &mut clips, ids);
     }
@@ -902,18 +909,41 @@ fn fill_under_stroke(n: &Node, stroke: NodeId) -> Option<[Arc<Node>; 2]> {
     Some([Arc::new(fill), Arc::new(over)])
 }
 
-/// `n` as a line that can be part of a longer type object: horizontal point type that isn't hidden,
-/// with what its line told, its characters and appearance items painted in plain colors or
-/// unpainted (a gradient or pattern is placed in each line's own space). The strokes over another
-/// line ([`LineFacts::over`]) are no line of a longer object.
-fn line<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
+/// `n` as type that can be part of a longer type object: point type that isn't hidden, with what its line
+/// told, its characters and appearance items painted in plain colors or unpainted (a gradient or pattern
+/// is placed in each line's own space). The strokes over another line ([`LineFacts::over`]) are no part of
+/// a longer object.
+fn part<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let point = matches!(t.kind, TextKind::Point) && !t.vertical && n.visible && n.extras().mask.is_none() && !t.runs.is_empty();
+    let point = matches!(t.kind, TextKind::Point) && n.visible && n.extras().mask.is_none() && !t.runs.is_empty();
     let plain = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
     (point && t.runs.iter().all(|r| plain(&r.style.fill) && plain(&r.style.stroke)) && n.appearance.items.iter().all(|i| plain(i.paint())))
         .then_some(())?;
     let facts = lines.get(&n.id)?;
     facts.over.is_none().then_some((t, facts))
+}
+
+/// `n` as a line that can be part of a longer type object ([`part`]): horizontal type.
+fn line<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
+    part(n, lines).filter(|(t, _)| !t.vertical)
+}
+
+/// Does `t`, the type of `n`, have the angle, the size, the paragraph settings and the look (opacity, blending,
+/// appearance) of `t0`, the type of `head`?
+fn same_look(n: &Node, t: &TextObject, head: &Node, t0: &TextObject) -> bool {
+    let size = |t: &TextObject| t.runs.first().map_or(0.0, |r| r.style.size);
+    let lin = |t: &TextObject| {
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        [a, b, c, d]
+    };
+    n.opacity == head.opacity
+        && n.knockout_shape == head.knockout_shape
+        && n.blend == head.blend
+        && n.knockout == head.knockout
+        && n.appearance == head.appearance
+        && (size(t) - size(t0)).abs() <= size(t0) * 0.01
+        && t.para == t0.para
+        && lin(t).iter().zip(lin(t0)).all(|(a, b)| (a - b).abs() < 1e-6)
 }
 
 /// What lines of one type object share: where they start, their middle or where they end. In the
@@ -979,10 +1009,6 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &
     let st = t0.first_style();
     let size = st.size;
     let inv = t0.xf.inverse();
-    let lin = |t: &TextObject| {
-        let [a, b, c, d, ..] = t.xf.as_coeffs();
-        [a, b, c, d]
-    };
     let tol = size * 0.02;
     let first = (0.0, f0.length);
     let (mut ys, mut spans, mut wraps) = (vec![0.0], vec![first], f0.wraps);
@@ -990,7 +1016,6 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &
     let (mut leading, mut para): (Option<f64>, Option<f64>) = (None, None);
     let mut next_takes_last = false;
     let mut runs = t0.runs.len();
-    let mut painted = painted_area(head, lines);
     let mut joins = joinable(head, lines, knocked_out);
     for n in nodes.iter().skip(1).take_while(|n| joins(n)) {
         let Some((t, f)) = line(n, lines) else { break };
@@ -1006,25 +1031,12 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &
         if !wraps && leading.is_none() && (paints(&s) != paints(&st) || unpainted) {
             break;
         }
-        let alike = n.opacity == head.opacity
-            && n.knockout_shape == head.knockout_shape
-            && n.blend == head.blend
-            && n.knockout == head.knockout
-            && n.appearance == head.appearance
-            && s.font_family == st.font_family
-            && s.font_style == st.font_style
-            && (s.size - size).abs() <= size * 0.01
-            && t.para == t0.para
-            && lin(t).iter().zip(lin(t0)).all(|(a, b)| (a - b).abs() < 1e-6);
+        let alike = same_look(n, t, head, t0) && s.font_family == st.font_family && s.font_style == st.font_style;
         let at = inv * (t.xf * Point::ZERO);
         let step = at.y - ys.last().copied().unwrap_or_default();
-        // The knockout group of joined lines has every stroke over every fill.
-        let area = painted_area(n, lines);
-        let touches = head.knockout == Knockout::On && !clear(painted, area);
-        if !alike || touches || !(step > size * 0.5 && step < size * 4.0) {
+        if !alike || !(step > size * 0.5 && step < size * 4.0) {
             break;
         }
-        painted = both_areas(painted, area);
         let span = (at.x, at.x + f.length);
         let shared: Vec<Edge> = edges.iter().copied().filter(|e| e.shared(first, span, tol)).collect();
         let slot = if wraps { &mut leading } else { &mut para };
@@ -1046,7 +1058,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &
 /// How far a line's characters' tracking may stray (thousandths of an em) and still be one
 /// value: placing each glyph where the file put it (#722) tracks characters a little apart where
 /// the file's widths are rounded, or it moved a glyph a hair (`TJ`).
-const EVEN_TRACKING: f64 = 10.0;
+pub(crate) const EVEN_TRACKING: f64 = 10.0;
 
 /// How far the tracking of a wrapped line's spaces may stray (thousandths of an em, a fiftieth of
 /// an em) and still be one value: each space the file draws beside a wider gap is tracked apart.
@@ -1145,19 +1157,21 @@ fn set_leading(texts: &[(&TextObject, &LineFacts)], size: f64, step: f64) -> Opt
     explicit.then_some((step * 1000.0).round() / 1000.0)
 }
 
-/// Append `text` set in `style` to `runs`, in the last run when it has that style.
+/// Append `text` set in `style` to `runs`, in the last run when it has that style. A glyph chosen for a
+/// character is for one character of its run.
 fn push_run(runs: &mut Vec<TextRun>, text: &str, style: CharStyle) {
     match runs.last_mut() {
-        Some(last) if last.style == style => last.text.push_str(text),
+        Some(last) if last.style == style && style.glyph_alternate.is_none() => last.text.push_str(text),
         _ => runs.push(TextRun { text: text.to_string(), style, inline: None }),
     }
 }
 
-/// Append `end` (a space or a line break) set in `style` to `runs` after those of `line`, unless an
-/// ActualText goes on to the next line, or the line's own text ends in it.
+/// Append `end` (a space or a line break) set in `style`, without the glyph it may have for a character,
+/// to `runs` after those of `line`, unless an ActualText goes on to the next line, or the line's own
+/// text ends in it.
 fn end_line(runs: &mut Vec<TextRun>, line: (&TextObject, &LineFacts), end: &str, style: CharStyle) {
     if !line.1.runs_on && !line.0.runs.last().is_some_and(|r| r.text.ends_with(end)) {
-        push_run(runs, end, style);
+        push_run(runs, end, CharStyle { glyph_alternate: None, ..style });
     }
 }
 
@@ -1257,7 +1271,7 @@ fn laid_out(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block, justify
     t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, top, width, last + spacing.leading.max(size))) };
     let laid = vectorcraft_text::layout(db, &t);
     let justified = justify == b.edge.justify().1;
-    let same = lays_out_alike(&t, &laid, texts, b, left, justified) && drawn_alike(head, &t, &laid);
+    let same = lays_out_alike(&t, &laid, texts, b, left, justified) && drawn_alike(head, &t, glyphs_by_line(&laid));
     t.cached_bounds = Some(laid.bounds);
     same.then_some(t)
 }
@@ -1270,17 +1284,21 @@ const MAX_POINT_LEADING: f64 = 2.0;
 /// through an object's glyphs once per run.
 const MAX_POINT_RUNS: usize = 512;
 
-/// Does a line of `laid` reach down into the next ones, with its run and object strokes (miter
-/// spikes included)?
-fn lines_overlap(laid: &TextLayout, runs: &[Option<Stroke>], strokes: &[Stroke]) -> bool {
+/// The glyphs of each line of `laid`.
+fn glyphs_by_line(laid: &TextLayout) -> impl Iterator<Item = &[PositionedGlyph]> {
+    laid.lines.iter().map(move |l| laid.glyphs.get(l.glyph_start..l.glyph_end).unwrap_or_default())
+}
+
+/// Do the glyphs of one of `lines` reach down into those of the next ones, with their run and object strokes
+/// (miter spikes included)?
+fn lines_overlap<'a>(lines: impl IntoIterator<Item = &'a [PositionedGlyph]>, runs: &[Option<Stroke>], strokes: &[Stroke]) -> bool {
     let ink = |g: &PositionedGlyph| {
         let character = runs.get(g.run).and_then(Option::as_ref);
         let drawn = character.into_iter().chain(strokes).map(|s| kurbo::stroke(g.outline.iter(), s, &StrokeOpts::default(), 0.05).bounding_box());
         drawn.fold(g.outline.bounding_box(), |a, b| a.union(b))
     };
     let mut lowest = f64::NEG_INFINITY;
-    laid.lines.iter().any(|l| {
-        let glyphs = laid.glyphs.get(l.glyph_start..l.glyph_end).unwrap_or_default();
+    lines.into_iter().any(|glyphs| {
         let ink = glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(ink).reduce(|a, b| a.union(b));
         let Some(ink) = ink else { return false };
         let overlaps = ink.y0 < lowest;
@@ -1299,9 +1317,9 @@ fn pen(width: f64, join: LineJoin, miter_limit: f64) -> Stroke {
     Stroke::new(width).with_join(join).with_miter_limit(miter_limit)
 }
 
-/// Is one object `t` laid out as `laid` drawn as its lines are (`head` is the first one's node)?
-/// Not when they overlap and are stroked, see-through or blended.
-fn drawn_alike(head: &Node, t: &TextObject, laid: &TextLayout) -> bool {
+/// Is one object `t` whose lines have the glyphs `lines` drawn as its lines are (`head` is the first one's
+/// node)? Not when they overlap and are stroked, see-through or blended.
+fn drawn_alike<'a>(head: &Node, t: &TextObject, lines: impl IntoIterator<Item = &'a [PositionedGlyph]>) -> bool {
     let of_run = |s: &CharStyle| s.has_stroke().then(|| pen(s.stroke_width, s.stroke_join, s.stroke_miter_limit));
     let runs: Vec<_> = t.runs.iter().map(|r| of_run(&r.style)).collect();
     // Imported type starts with no appearance items; [`join_strokes`] and
@@ -1309,7 +1327,7 @@ fn drawn_alike(head: &Node, t: &TextObject, laid: &TextLayout) -> bool {
     let of_item = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(pen(s.width, s.join, s.miter_limit)) } else { None };
     let strokes: Vec<_> = head.appearance.items.iter().filter_map(of_item).collect();
     let composited = head.opacity < 0.999 || head.blend != BlendMode::Normal || !head.appearance.items.is_empty() || runs.iter().any(Option::is_some);
-    !(composited && lines_overlap(laid, &runs, &strokes))
+    !(composited && lines_overlap(lines, &runs, &strokes))
 }
 
 /// Lines `texts` of block `b` (`head` is the first one's node) as one point type object, a
@@ -1350,7 +1368,7 @@ fn point_type(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block) -> Op
         Edge::Center | Edge::Right => median(laid.lines.iter().zip(&b.spans).map(|(l, span)| span.0 - l.x0).collect())?,
     };
     t.xf *= Affine::translate((left, 0.0));
-    let same = lays_out_alike(&t, &laid, texts, b, left, false) && drawn_alike(head, &t, &laid);
+    let same = lays_out_alike(&t, &laid, texts, b, left, false) && drawn_alike(head, &t, glyphs_by_line(&laid));
     t.cached_bounds = Some(laid.bounds);
     same.then_some(t)
 }
@@ -1383,15 +1401,25 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
 
 /// Tells of each line after `head` in turn whether it may be joined with those before it. It may not where the
 /// lines would then be of more than one text object and one of them goes in a knockout group with others of its
-/// text object (`knocked_out`), which such lines can't.
+/// text object (`knocked_out`), which such lines can't. Nor may it where `head` is a knockout group of a fill and
+/// a stroke and the line touches one before it: joined lines have every stroke over every fill.
 fn joinable<'a>(head: &Node, lines: &'a HashMap<NodeId, LineFacts>, knocked_out: &'a HashSet<NodeId>) -> impl FnMut(&Node) -> bool + use<'a> {
     let object = |id: NodeId| lines.get(&id).and_then(|line| line.knockout_object);
     let first = object(head.id);
     let mut knocks_out = knocked_out.contains(&head.id);
     let mut mixed = false;
+    let parts = head.knockout == Knockout::On;
+    let mut painted = if parts { painted_area(head, lines) } else { None };
     move |n| {
         knocks_out |= knocked_out.contains(&n.id);
         mixed |= object(n.id) != first;
+        if parts {
+            let area = painted_area(n, lines);
+            if !clear(painted, area) {
+                return false;
+            }
+            painted = both_areas(painted, area);
+        }
         !(knocks_out && mixed)
     }
 }
