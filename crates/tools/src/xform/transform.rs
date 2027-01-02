@@ -288,12 +288,13 @@ struct Axis {
     revision: (u64, u64),
 }
 
-/// The selection (objects and anchors) whose bounding box stays shown after a `B`-toggle Rotate
-/// drag commits.
+/// The selection (objects, anchors and guides) whose bounding box stays shown after a `B`-toggle
+/// Rotate drag commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShownBox {
     objects: Vec<NodeId>,
     anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    guides: Vec<NodeId>,
 }
 
 pub struct TransformTool {
@@ -912,11 +913,11 @@ impl TransformTool {
         actions
     }
 
-    /// Whether the kept post-release bounding box belongs to the current selection (objects and anchors).
+    /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors and guides).
     fn shown_box_matches(&self, cx: &ToolContext) -> bool {
-        self.shown_box
-            .as_ref()
-            .is_some_and(|shown| !shown.objects.is_empty() && shown.objects == box_ids(cx) && shown.anchors == cx.selection.anchors)
+        self.shown_box.as_ref().is_some_and(|shown| {
+            !shown.objects.is_empty() && shown.objects == box_ids(cx) && shown.anchors == cx.selection.anchors && shown.guides == cx.selection.guides
+        })
     }
 
     /// Forgets the kept post-release bounding box once the selection differs from it.
@@ -969,7 +970,7 @@ impl TransformTool {
         } else if d.began && d.box_only {
             // Alt makes no copy of a bounding box, and a box that did not turn records no undo step.
             if d.turned.abs() > NO_TURN {
-                self.shown_box = Some(ShownBox { objects: box_ids(cx), anchors: cx.selection.anchors.clone() });
+                self.shown_box = Some(ShownBox { objects: box_ids(cx), anchors: cx.selection.anchors.clone(), guides: cx.selection.guides.clone() });
                 vec![preview_box(cx, d.turned), Action::Commit]
             } else {
                 vec![Action::Cancel]
@@ -4308,7 +4309,7 @@ mod tests {
         anchor_sel.add(id);
         anchor_sel.anchors.insert(id, [(0, 0)].into());
         let anchor_cx = cx(&d, &anchor_sel, &p);
-        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new() });
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
         assert!(t.overlays(&anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting an anchor hides the box");
         t.after_command(&anchor_cx);
         assert!(
@@ -4316,8 +4317,21 @@ mod tests {
             "re-selecting the whole path after an anchor selection does not bring the box back"
         );
 
+        // Adding or removing a selected guide counts as a selection change too.
+        let mut guide_sel = Selection::default();
+        guide_sel.add(id);
+        guide_sel.guides.push(NodeId(99));
+        let guide_cx = cx(&d, &guide_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&guide_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting a guide hides the box");
+        t.after_command(&guide_cx);
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "removing the guide from the selection does not bring the box back"
+        );
+
         // Deactivate also clears it.
-        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new() });
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
         t.deactivate(&after_cx);
         assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
     }
