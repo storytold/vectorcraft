@@ -323,9 +323,13 @@ fn can_draw_image(n: &Node) -> bool {
 /// How deep symbols may sit in one another's art. Deeper instances are left out, with a warning
 /// ([`NESTED_SYMBOLS`]). Each level adds three elements inside one another, such as a `<use>`, its
 /// `<symbol>` and a group, or more with filters and masks. SVG import refuses a file with more than
-/// [`crate::import::MAX_ELEMENT_DEPTH`], which is lower in the web app, and so is this. The text and the
-/// objects of the copies have limits of their own ([`MAX_SYMBOL_TEXT`]).
-const MAX_SYMBOL_NEST: u32 = if cfg!(target_arch = "wasm32") { 8 } else { 48 };
+/// [`crate::import::MAX_ELEMENT_DEPTH`], which is lower in the web app, and so is this. A file that is past
+/// it even so is written with [`SHALLOW_SYMBOL_NEST`]. The text and the objects of the copies have limits of
+/// their own ([`MAX_SYMBOL_TEXT`]).
+pub(super) const MAX_SYMBOL_NEST: u32 = if cfg!(target_arch = "wasm32") { SHALLOW_SYMBOL_NEST } else { 48 };
+
+/// How deep symbols may sit in one another's art where a deeper file is one that import refuses.
+pub(super) const SHALLOW_SYMBOL_NEST: u32 = 8;
 
 /// What an export leaves out past [`MAX_SYMBOL_NEST`].
 const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
@@ -2690,7 +2694,7 @@ impl Writer<'_> {
                 return false;
             }
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && nesting <= MAX_SYMBOL_NEST
+                && nesting <= self.max_symbol_nest
                 && let Some(s) = self.symbol_lookup.symbol(symbol)
             {
                 let appearance = SymbolAppearance::of(n);
@@ -4341,10 +4345,11 @@ impl Writer<'_> {
                 // The instances nested in an inline graphic's art are ordinary instances again.
                 let inline = std::mem::take(&mut self.inline_graphic);
                 let Some(sym) = self.symbol_lookup.symbol(symbol) else { return };
-                if self.symbol_nest > MAX_SYMBOL_NEST {
+                if self.symbol_nest > self.max_symbol_nest {
                     self.warn(NESTED_SYMBOLS);
                     return;
                 }
+                self.deep_symbols |= self.symbol_nest > SHALLOW_SYMBOL_NEST;
                 // Whether the symbol's art has nothing below it.
                 let isolated = isolated || n.isolate || self.over_nothing();
                 'instance_art: {
@@ -5052,6 +5057,31 @@ mod path_format_tests {
             assert_eq!(svg.contains("#12ab34"), written, "{levels} levels at {scale}: {svg}");
             let want: &[&str] = if written { &[] } else { &[NESTED_SYMBOLS] };
             assert_eq!(warnings, want, "{levels} levels at {scale}");
+        }
+    }
+
+    /// Thirty nested instances with eight blurs each take a file past the depth that import reads. It is
+    /// then written with fewer symbols inside one another, says so, and opens.
+    #[test]
+    fn nested_symbols_with_many_filters_are_written_as_deep_as_import_reads() {
+        for (blurs, written) in [(0, true), (8, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..30 {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+                let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1.0}), visible: true };
+                art.appearance.effects = vec![blur; blurs];
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            assert_eq!(svg.contains("#12ab34"), written, "{blurs} blurs: {svg}");
+            assert_eq!(warnings.iter().any(|w| w == NESTED_SYMBOLS), !written, "{blurs} blurs: {warnings:?}");
+            let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(opened, Ok(()), "{blurs} blurs: the file opens");
         }
     }
 

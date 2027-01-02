@@ -42,6 +42,7 @@ pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
 use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
+use nodes::{MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -121,9 +122,16 @@ fn export_scoped(
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, images, limit);
-    if stopped {
-        return (out, ids, stopped);
+    let id_prefix = if unique { UNIQUE_PLACEHOLDER } else { "" };
+    let written = |symbols| write(doc, source, opts, native, id_prefix, images, Limits { bytes: limit, symbols });
+    let (mut out, mut ids, mut end) = written(MAX_SYMBOL_NEST);
+    // Filters, masks and groups in every one of many nested symbols can take a file past the depth that
+    // import reads. Fewer symbols are then written inside one another.
+    if end.deep_symbols && !end.stopped && crate::import::refused_as_too_deep(&out.svg) {
+        (out, ids, end) = written(SHALLOW_SYMBOL_NEST);
+    }
+    if end.stopped {
+        return (out, ids, true);
     }
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
@@ -226,9 +234,25 @@ fn physical_num(v: f64) -> String {
     if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
 }
 
+/// How much [`write`] puts in a file.
+struct Limits {
+    /// No object is written once the file has more bytes than this.
+    bytes: Option<usize>,
+    /// How deep symbols may sit in one another's art, at most [`MAX_SYMBOL_NEST`].
+    symbols: u32,
+}
+
+/// What [`write`] says about the limits.
+struct End {
+    /// Whether an object was left out at [`Limits::bytes`].
+    stopped: bool,
+    /// Whether symbols were written deeper in one another than [`SHALLOW_SYMBOL_NEST`].
+    deep_symbols: bool,
+}
+
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`. `source` is the document before its effects were baked. No object is
-/// written once the file has more than `limit` bytes; the answer's last value says whether that happened.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked. The file
+/// stays within `limits`.
 fn write(
     doc: &Document,
     source: &Document,
@@ -236,8 +260,8 @@ fn write(
     native: Option<&[u8]>,
     id_prefix: &str,
     (observe_image, verified_image_link): ImageCallbacks<'_>,
-    limit: Option<usize>,
-) -> (Output, HashMap<NodeId, String>, bool) {
+    limits: Limits,
+) -> (Output, HashMap<NodeId, String>, End) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -307,7 +331,7 @@ fn write(
         written_type: crate::WrittenType::default(),
         outlined_type: false,
         id_prefix,
-        limit,
+        limit: limits.bytes,
         stopped: false,
         linked: Vec::new(),
         observe_image,
@@ -329,6 +353,8 @@ fn write(
         symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
+        max_symbol_nest: limits.symbols,
+        deep_symbols: false,
         symbol_nodes: 0,
         symbol_text: 0,
         symbol_objects: 0,
@@ -502,7 +528,7 @@ fn write(
     out.push_str(nl);
     w.warn_converted_colors();
     let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
-    (output, w.names, w.stopped)
+    (output, w.names, End { stopped: w.stopped, deep_symbols: w.deep_symbols })
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -954,6 +980,10 @@ struct Writer<'a> {
     /// Symbols being written inside one another (instances nested deeper are left out: a symbol
     /// can't contain itself).
     symbol_nest: u32,
+    /// The most that `symbol_nest` may be for an instance to be written ([`Limits::symbols`]).
+    max_symbol_nest: u32,
+    /// Whether an instance was written past [`SHALLOW_SYMBOL_NEST`].
+    deep_symbols: bool,
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
