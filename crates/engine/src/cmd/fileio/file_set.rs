@@ -221,6 +221,11 @@ fn takes_new_file(_: &str) -> Result<()> {
     Ok(())
 }
 
+/// The error of a new file in the folder of the file at `path`, when that folder takes none. The folder stays as it is.
+pub(super) fn takes_file_beside(path: &str) -> Result<()> {
+    takes_new_file(&format!("{path}.beside.png"))
+}
+
 /// The files that a command has ready, each with its path, its bytes and what else the command needs to write it. They
 /// are in the order in which they are written: first the new files, then those that replace a file.
 pub(crate) struct ReadyFiles<'a, T>(Vec<(&'a str, &'a [u8], T)>);

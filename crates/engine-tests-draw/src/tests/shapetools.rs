@@ -1093,6 +1093,8 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Parts(&'static str, &'static str, Of, bool),
         /// Anchors in mode set, with none named.
         NoAnchors(Of),
+        /// Anchors in mode add, with none named.
+        AddNone(Of),
         /// The first anchor, in the replace mode of `select.anchorsMany`.
         First(Of),
         /// Moves the object without a change of the selection.
@@ -1110,7 +1112,7 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Seed,
     }
     use Of::{Group, Seed, Sibling, Stroke};
-    use Pick::{Add, First, Insert, Move, NoAnchors, Parts, Set};
+    use Pick::{Add, AddNone, First, Insert, Move, NoAnchors, Parts, Set};
     const ANCHORS: &str = "select.anchors";
     const SEGMENTS: &str = "select.segments";
     // What is picked before the batch, the steps that pick, whether a move after them links, and whether a merge does.
@@ -1149,6 +1151,13 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         (&[], &[Insert(Sibling), Set(&[Stroke, Sibling]), Parts(ANCHORS, "toggle", Sibling, true)], true, false),
         // The picked anchors stay picked after an edit.
         (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
+        // An addition to a path that is selected alone starts from all its anchors, also after an edit of another object
+        // and when it names none. A group has no anchors of its own, so it is no longer selected.
+        (&[Set(&[Stroke])], &[Move(Seed), AddNone(Stroke)], true, true),
+        (&[Set(&[Stroke])], &[Move(Seed), Parts(ANCHORS, "add", Stroke, false), Parts(ANCHORS, "toggle", Stroke, false)], true, true),
+        (&[Set(&[Group])], &[Move(Seed), AddNone(Group), Add(Seed)], false, false),
+        // Beside another object, a path starts from none of its anchors.
+        (&[Set(&[Stroke, Seed])], &[Move(Seed), AddNone(Stroke)], false, false),
     ];
     for &(before, picks, moves, merges) in cases {
         for (step, linked) in [
@@ -1184,6 +1193,7 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
                     (command, json!({"id": id(of), key: refs, "mode": mode}))
                 }
                 NoAnchors(of) => (ANCHORS, json!({"id": id(of), "anchors": []})),
+                AddNone(of) => (ANCHORS, json!({"id": id(of), "anchors": [], "mode": "add"})),
                 First(of) => ("select.anchorsMany", json!({"items": [{"id": id(of), "anchors": [[0, 0]]}], "mode": "replace"})),
                 Move(of) => ("object.move", json!({"ids": [id(of)], "dx": 0, "dy": 50})),
                 Insert(of) => ("path.insertAnchor", json!({"id": id(of), "subpath": 0, "segment": 0, "t": 0.5})),

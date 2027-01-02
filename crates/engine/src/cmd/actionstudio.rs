@@ -576,7 +576,8 @@ impl StrokeSelectionSnapshot {
     /// Adds the anchors `refs` of `id` to `selection`, or turns each of them over with `toggle`, as `select.anchors`
     /// does. All the anchors of an object selected whole are selected, when nothing else is selected or, for a toggle,
     /// when the object is in a group. Paths and groups are known here as they were before the batch. An object that a
-    /// step made stays selected whole.
+    /// step made stays selected whole. Where the selection may have objects that are not listed, an addition takes the
+    /// object as the only one, so that it stays selected also when `refs` is empty.
     fn pick_anchors(&self, selection: &mut StrokeSelection, id: NodeId, refs: &BTreeSet<AnchorRef>, toggle: bool) {
         let own = selection.objects.contains(&id) && !selection.is_partial(id);
         let doc = self.doc.as_deref();
@@ -584,7 +585,7 @@ impl StrokeSelectionSnapshot {
         if own && node.is_none() {
             return;
         }
-        let alone = selection.anchors.is_empty() && !selection.unlisted && selection.objects.len() <= 1;
+        let alone = selection.anchors.is_empty() && !(toggle && selection.unlisted) && selection.objects.len() <= 1;
         let in_group = || {
             let holder = doc.and_then(|d| d.ancestry(id)).and_then(|holders| holders.len().checked_sub(2).map(|at| holders[at]));
             doc.zip(holder).and_then(|(d, holder)| d.node(holder)).is_some_and(|n| !n.is_layer())

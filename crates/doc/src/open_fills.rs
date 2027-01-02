@@ -1942,6 +1942,47 @@ mod tests {
         }
     }
 
+    /// The step halfway between two long images that are turned to either side of it reaches past both of them. An
+    /// image in a live object around such a blend shows in a clip that meets only the step. Between images that
+    /// are turned alike no step is there.
+    #[test]
+    fn an_image_shows_where_a_step_between_turned_images_reaches_past_them() {
+        let d = Document::new(400.0, 400.0);
+        // An image 300 long that starts at the origin.
+        let turned = |degrees: f64| {
+            let mut image = picture(40);
+            image.transform(craft_geom::rotate_deg(degrees) * Affine::scale_non_uniform(150.0, 1.0), true);
+            Arc::new(image)
+        };
+        for (first, past) in [(-60.0, true), (60.0, false)] {
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(1), ..Default::default() };
+            let keys = vec![turned(first), turned(60.0)];
+            let drawn = crate::blend::blend_expand(&keys, &spec);
+            let end = drawn.iter().filter_map(Node::geometric_bounds).map(|b| b.x1).fold(0.0, f64::max);
+            assert_eq!(end > 290.0, past, "the blend ends at {end}");
+            let blend = Node::new(NodeId(41), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+            let mut bent = envelope();
+            let NodeKind::Envelope { content, kind, .. } = &mut bent else { panic!("expected an envelope") };
+            *content = vec![Arc::new(blend.clone())];
+            **kind = crate::EnvelopeKind::top_object(craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 0.0, 200.0, 50.0)));
+            let repeat = |art: Node| {
+                let mut one = crate::RepeatSpec::grid(vec![Arc::new(art)], 20.0, 20.0);
+                let crate::RepeatKind::Grid { rows, cols, .. } = &mut one.kind else { panic!("expected a grid") };
+                (*rows, *cols) = (1, 1);
+                Node::new(NodeId(42), NodeKind::Repeat(one))
+            };
+            for (what, art) in [
+                ("a Repeat", repeat(blend.clone())),
+                ("a group in a Repeat", repeat(Node::group(NodeId(46), vec![Arc::new(blend)]))),
+                ("an envelope", Node::new(NodeId(43), bent)),
+            ] {
+                let bounds = art.geometric_bounds();
+                assert!(bounds.is_some_and(|b| b.x1 <= 200.0 + 1e-6), "{what}: {bounds:?}");
+                assert_eq!(clipped(50, 200.5, art).shows_image_in(Some(&d)).shows, past, "{what}, drawn past its box: {past}");
+            }
+        }
+    }
+
     /// Effects can move the region of a clipping path in a live object past the box of that object, and the
     /// letters of type can lie past theirs. An image under such a path counts as shown in a clip beside the box,
     /// and not in two clips that do not meet. Under a path without visible effects it does not show there.
