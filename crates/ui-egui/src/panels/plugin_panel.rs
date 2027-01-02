@@ -38,6 +38,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_plugins::panel::MAX_FILE;
 use vectorcraft_plugins::{Kind, PanelEvent, Plugin, registry};
+use vectorcraft_ui_dialogs::range_note::note_range;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -454,7 +455,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     let Some(view) = app.ui.plugin_panels.get(&id).cloned() else { return };
     let (mut values, mut groups) = (view.values, view.groups);
     let mut events = Vec::new();
-    let mut pick = None;
+    let (mut pick, mut range) = (None, None);
     let mut budget = MAX_ITEMS;
     let can_pick = file_asks::can(app, PickKind::Open);
     let target = edit_target(app);
@@ -471,6 +472,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
                 pick: &mut pick,
                 can_pick,
                 budget: &mut budget,
+                range: &mut range,
             };
             f.items(ui, items, 0);
         }
@@ -485,12 +487,22 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     if !events.is_empty() {
         ui.ctx().request_repaint();
     }
+    let status_sets = app.ui.status_sets;
     send_all(app, &id, events);
     if let Some((target, extensions)) = pick {
         pick_file(app, &id, target, extensions);
     }
     if !plugin.manifest().panel_events.is_empty() {
         automatic_event(app, ui.ctx(), &plugin);
+    }
+    // The plug-in can answer with another value than the limit the field was set to.
+    let holds = |at: &AtLimit| {
+        let view = app.ui.plugin_panels.get(&id).filter(|view| view.error.is_none());
+        view.and_then(|view| view.values.get(&at.field)).and_then(Value::as_f64) == Some(at.value)
+    };
+    if let Some(at) = range.filter(holds) {
+        // The message of a command that the plug-in ran stays after the range.
+        if app.ui.status_sets == status_sets { app.status(at.message) } else { app.status_first(at.message) }
     }
 }
 
@@ -581,6 +593,16 @@ struct Fields<'a> {
     can_pick: bool,
     /// How many more items may be drawn.
     budget: &'a mut usize,
+    /// The field that a number typed past its limits was set for in this pass.
+    range: &'a mut Option<AtLimit>,
+}
+
+/// A number field that was set to a limit of its range.
+struct AtLimit {
+    field: String,
+    value: f64,
+    /// The message that names the range.
+    message: String,
 }
 
 impl Fields<'_> {
@@ -653,7 +675,7 @@ impl Fields<'_> {
                 let (step, unit) = (num("step").filter(|s| *s > 0.0), s("unit"));
                 // Answers are validated before they are kept. A number-only row keeps its old path.
                 let slider = vectorcraft_plugins::panel::numeric_slider(it).ok().flatten();
-                let mut typed = None;
+                let (mut typed, mut message) = (None, None);
                 Field::new(label.clone()).id_salt(key.clone()).show(ui, |ui, _| {
                     if let Some(spec) = &slider {
                         let mut field = SliderField::new(label.clone(), Bind::given(now), spec.range.clone())
@@ -669,7 +691,9 @@ impl Fields<'_> {
                         if !unit.is_empty() {
                             field = field.unit(unit.to_string());
                         }
-                        typed = field.show(ui).edit.events.committed().copied();
+                        let out = field.show(ui);
+                        note_range(ui, out.out_of_range.as_ref(), &mut message);
+                        typed = out.edit.events.committed().copied();
                         return;
                     }
                     let mut field = NumberField::new(label.clone(), Bind::given(Some(now))).range(min..=max).id_salt(key.clone());
@@ -682,9 +706,15 @@ impl Fields<'_> {
                     if int {
                         field = field.commit_decimals(0);
                     }
-                    typed = field.show(ui).edit.events.committed().copied().flatten();
+                    let out = field.show(ui);
+                    // A field whose range holds no value keeps its number whatever is typed.
+                    note_range(ui, out.out_of_range.as_ref().filter(|_| fits), &mut message);
+                    typed = out.edit.events.committed().copied().flatten();
                 });
                 let typed = typed.filter(|_| fits).map(|v| (if int { v.round() } else { v }).clamp(min, max));
+                if let Some(message) = message {
+                    *self.range = Some(AtLimit { field: id.to_string(), value: typed.unwrap_or(now), message });
+                }
                 if let Some(v) = typed.filter(|v| *v != now) {
                     self.set(id, if int { json!(v as i64) } else { json!(v) });
                 }

@@ -7,9 +7,10 @@ use craft::ui::contract::{Bind, LabelScheme, ShowContainer as _};
 use craft::ui::form::{FieldGroup, SliderFieldLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamRows};
 use craft::ui::runtime::{env::Env, measure};
-use craft::ui::text::{RangeAlert, TextWords};
+use craft::ui::text::RangeAlert;
 use egui::Ui;
 use serde_json::{Map, Value};
+pub(crate) use vectorcraft_ui_dialogs::range_note::range_message;
 
 use super::tool_section::{EditTarget, edits_text, focused_text_is_plain, painted_shapes};
 use crate::VectorcraftApp;
@@ -279,27 +280,12 @@ pub(super) fn dimension_rows(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'stat
     editing.finish(app, ui, &edits);
 }
 
-/// Formats the range and units for a clamped entry using the dialog's range messages.
-pub(crate) fn range_message(alert: &RangeAlert, env: &Env) -> String {
-    let words = env.words::<TextWords>();
-    let units = env.units();
-    let unit = alert.unit.as_ref().map(|unit| env.view().resolve(unit));
-    let end = |n| match (&unit, alert.unit_kind) {
-        (Some(unit), _) => {
-            let number = units.number(n, alert.decimals.clone());
-            words.range_end.fill(&[("n", number.as_str()), ("unit", unit.as_str())])
-        }
-        (None, Some(kind)) => units.text(kind, n, alert.decimals.clone()),
-        (None, None) => units.number(n, alert.decimals.clone()),
-    };
-    let sentence = if alert.whole {
-        &words.range_integer
-    } else if unit.is_some() || alert.unit_kind.is_some() {
-        &words.range_value
-    } else {
-        &words.range_number
-    };
-    sentence.fill(&[("low", &end(*alert.range.start())), ("high", &end(*alert.range.end()))])
+/// Shows `message`, the range message of a panel's number field, in the status bar. Without one the status bar stays as
+/// it is.
+pub(crate) fn report_range(app: &mut VectorcraftApp, message: Option<String>) {
+    if let Some(message) = message {
+        app.status(message);
+    }
 }
 
 fn save(app: &mut VectorcraftApp, tool: &str, rows: &ToolRows, changes: Map<String, Value>) -> bool {

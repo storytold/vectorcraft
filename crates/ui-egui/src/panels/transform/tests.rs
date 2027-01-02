@@ -1722,6 +1722,21 @@ fn polygon_app(sides: u32) -> VectorcraftApp {
     app
 }
 
+/// A side count past the limit becomes the limit, and the status bar names the range.
+#[test]
+fn a_side_count_past_its_limit_names_the_range() {
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+
+    let mut panel = Panel::new(polygon_app(6), show);
+    panel.type_into("Sides", "5000");
+    let env = Env::of_root(panel.ctx());
+    let end = |n| env.units().number(n, 0..=0);
+    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &end(3.0)), ("high", &end(1000.0))]);
+    assert_eq!(panel.app().ui.status, expected);
+    assert_eq!(panel.value_role("Sides", craft::ui::contract::Role::SLIDER).as_deref(), Some("1000"));
+}
+
 /// Polygon Properties' Sides row has a slider after its field, in the Transform panel and the Properties panel's
 /// Transform section; screen readers read the side count from it.
 #[test]

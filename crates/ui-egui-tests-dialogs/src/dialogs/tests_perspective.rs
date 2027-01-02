@@ -177,6 +177,39 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
     }
 }
 
+/// A custom scale of 0 and a Viewing Angle of 0 become the least values the fields take, and the dialog names limits that
+/// the fields take as typed.
+#[test]
+fn a_define_grid_number_past_its_limit_names_the_range() {
+    use craft::ui::runtime::env::{Env, UnitKind};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 3})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "scale", json!([1, 3])).unwrap();
+    panel.frame();
+    let env = Env::of_root(panel.ctx());
+    let units = env.units();
+    let (none, most) = (units.number(0.0, 0..=0), units.number(1.0e6, 0..=0));
+    let degrees = |n| units.text(UnitKind::Degrees, n, 2..=2);
+    for (name, message) in [
+        ("Artboard:", format!("A value above {none} and up to {most} is required. Closest value inserted.")),
+        ("Viewing Angle:", format!("A value between {} and {} is required. Closest value inserted.", degrees(0.01), degrees(89.99))),
+    ] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("0");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        assert!(panel.texts().iter().any(|(run, _)| *run == message), "{name}: {message} in {:?}", panel.texts());
+    }
+}
+
 /// An assistive blank replacement commits in one pass. Required grid numbers must restore the
 /// value from before typing, just as they do when a keyboard edit is canceled.
 #[test]

@@ -19,6 +19,9 @@
 //! (one in pixels, or a saved preset in the units it was saved in, keeps its units); units chosen in
 //! the Units list or set with `ui.dialog.set` stay when a card is picked.
 
+use std::fmt::Debug;
+use std::hash::Hash;
+
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -46,6 +49,7 @@ use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
+use vectorcraft_ui_dialogs::range_note::{latest, range_help, range_note, with_help};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -374,9 +378,10 @@ impl DocumentSettings for VcNewDocument {
         let s = &mut values.settings;
         let units: Vec<Entry<Unit>> = UNITS.iter().map(|u| Entry::new(*u, Label::from(tl!(u.label())))).collect();
         // Each label stands above its field, and the fields fill the column, as Name above them does.
-        Field::new(width.clone()).layout(FieldLayout::Above).id_salt("width").show(ui, |ui, _| {
+        let width_row = Field::new(width.clone()).layout(FieldLayout::Above).id_salt("width");
+        with_help(width_row, range_help(ui, (WIDTH_NOTE, s.units.suffix()), Some(s.width))).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                size_field(ui, &width, &mut s.width, lengths);
+                size_field(ui, &width, (WIDTH_NOTE, s.units.suffix()), &mut s.width, lengths);
                 let select = Select::new(text(tl!("Units")), Bind::given(unit), &units).sizing(Sizing::Content);
                 // Picking the units already shown changes nothing, so the built-in cards keep their own units: the
                 // dialog keeps its settings only when they changed, and the cards read the choice from them.
@@ -400,17 +405,21 @@ impl DocumentSettings for VcNewDocument {
         // two equal shares and Orientation under them, so its two buttons stay side by side.
         let columns: &'static [ColumnWidth] = if compact { &HALVES } else { &THIRDS };
         Grid::new(columns).fill().cells(CellAlign::Top).show(ui, |ui, _| {
-            Field::new(height.clone()).layout(FieldLayout::Above).id_salt("height").show(ui, |ui, _| size_field(ui, &height, &mut s.height, lengths));
+            let height_row = Field::new(height.clone()).layout(FieldLayout::Above).id_salt("height");
+            with_help(height_row, range_help(ui, (HEIGHT_NOTE, s.units.suffix()), Some(s.height)))
+                .show(ui, |ui, _| size_field(ui, &height, (HEIGHT_NOTE, s.units.suffix()), &mut s.height, lengths));
             if !compact {
                 orientation_field(ui);
             }
-            Field::new(artboards.clone()).layout(FieldLayout::Above).id_salt("artboards").show(ui, |ui, _| {
-                let field = NumberField::new(artboards.clone(), Bind::given(Some(f64::from(s.artboards))))
+            let count = Some(f64::from(s.artboards));
+            let artboards_row = Field::new(artboards.clone()).layout(FieldLayout::Above).id_salt("artboards");
+            with_help(artboards_row, range_help(ui, ARTBOARDS_NOTE, count)).show(ui, |ui, _| {
+                let field = NumberField::new(artboards.clone(), Bind::given(count))
                     .range(1.0..=f64::from(MAX_ARTBOARDS))
                     .step(1.0)
                     .commit_decimals(0)
                     .sizing(Sizing::FillWidth);
-                if let Some(n) = field.show(ui).edit.events.committed().copied().flatten().filter(|n| n.is_finite()) {
+                if let Some(n) = committed(ui, field, ARTBOARDS_NOTE, count) {
                     s.artboards = n.round().clamp(1.0, f64::from(MAX_ARTBOARDS)) as u32;
                 }
             });
@@ -426,7 +435,11 @@ impl DocumentSettings for VcNewDocument {
         }
 
         let bleed = text(tl!("Bleed"));
-        Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
+        // The four fields are too narrow for the message of one, so it stands under all of them.
+        let bleed_help =
+            (0..s.bleed.len()).fold(None, |newest, i| latest(newest, range_help(ui, (BLEED_NOTE, i, s.units.suffix()), Some(s.bleed[i]))));
+        let bleed_rows = Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed");
+        with_help(bleed_rows, bleed_help).show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
 
         // The list with a chip after it: white, or No Color's slash for transparent.
         Field::new(background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
@@ -582,7 +595,7 @@ fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, length
                 .range(0.0..=vectorcraft_doc::setup::MAX_BLEED)
                 .scrub_by_label()
                 .sizing(Sizing::Content);
-            if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
+            if let Some(v) = committed(ui, field, (BLEED_NOTE, i, s.units.suffix()), Some(s.bleed[i])) {
                 edited = Some((i, v.clamp(0.0, vectorcraft_doc::setup::MAX_BLEED)));
             }
         });
@@ -639,10 +652,28 @@ fn compact_details(ui: &egui::Ui) -> bool {
     ui.available_width() < WIDE_DETAILS * Env::of(ui).tokens.size.control.md
 }
 
-/// A side of the page in points, shown in the chosen units.
-fn size_field(ui: &mut egui::Ui, name: &Label, points: &mut f64, lengths: LengthUnits) {
+/// The keys of the range messages of Width, Height, Artboards, Bleed's four sides, and More Settings' Spacing and Columns.
+/// A length adds the units it is shown in to its key, and Columns its greatest number.
+const WIDTH_NOTE: &str = "new-document-width";
+const HEIGHT_NOTE: &str = "new-document-height";
+const ARTBOARDS_NOTE: &str = "new-document-artboards";
+const BLEED_NOTE: &str = "new-document-bleed";
+const SPACING_NOTE: &str = "new-document-spacing";
+const COLUMNS_NOTE: &str = "new-document-columns";
+
+/// Shows `field`, which holds `value`: the number it committed this pass. The message of a number past its range is
+/// kept under `note` for the help line of its row.
+fn committed(ui: &mut egui::Ui, field: NumberField<'_>, note: impl Hash + Debug, value: Option<f64>) -> Option<f64> {
+    let out = field.show(ui);
+    let number = out.edit.events.committed().copied().flatten().filter(|n| n.is_finite());
+    range_note(ui, note, value, out.out_of_range.as_ref(), number);
+    number
+}
+
+/// A side of the page in points, shown in the chosen units. Its range message is kept under `note`.
+fn size_field(ui: &mut egui::Ui, name: &Label, note: impl Hash + Debug, points: &mut f64, lengths: LengthUnits) {
     let field = NumberField::length(name.clone(), Bind::given(Some(*points)), lengths).range(MIN_SIDE..=MAX_SIDE).sizing(Sizing::FillWidth);
-    if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
+    if let Some(v) = committed(ui, field, note, Some(*points)) {
         *points = v;
     }
 }
@@ -724,17 +755,19 @@ fn more_settings_rows(ui: &mut egui::Ui, s: &mut DocSettings, lengths: LengthUni
     if let Some(on) = rtl.events.committed().copied() {
         s.right_to_left = on;
     }
-    Field::new(spacing.clone()).show(ui, |ui, _| {
+    let spacing_note = (SPACING_NOTE, s.units.suffix());
+    with_help(Field::new(spacing.clone()), range_help(ui, spacing_note, Some(s.spacing))).show(ui, |ui, _| {
         let field = NumberField::length(spacing.clone(), Bind::given(Some(s.spacing)), lengths).range(0.0..=MAX_SPACING).enabled(several);
-        if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
+        if let Some(v) = committed(ui, field, spacing_note, Some(s.spacing)) {
             s.spacing = v;
         }
     });
-    Field::new(columns.clone()).show(ui, |ui, _| {
+    let shown = f64::from(shown_columns(s));
+    let columns_note = (COLUMNS_NOTE, s.artboards);
+    with_help(Field::new(columns.clone()), range_help(ui, columns_note, Some(shown))).show(ui, |ui, _| {
         let n = f64::from(s.artboards.max(1));
-        let shown = f64::from(shown_columns(s));
         let field = NumberField::new(columns.clone(), Bind::given(Some(shown))).range(1.0..=n).step(1.0).commit_decimals(0).enabled(several && grid);
-        if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
+        if let Some(v) = committed(ui, field, columns_note, Some(shown)) {
             set_columns(s, v.round().clamp(1.0, n) as u32);
         }
     });
@@ -1308,6 +1341,55 @@ mod tests {
             expected["width"] = json!(250.0);
             expected["basedOn"] = json!(CUSTOM);
             actual_create(&mut panel, &expected);
+        }
+    }
+
+    /// A number past the limit of Width, Artboards or a side of Bleed becomes the limit, and the dialog names the range
+    /// until a number in the range lands.
+    #[test]
+    fn a_number_past_its_limit_names_the_range_in_preset_details() {
+        use craft::ui::text::TextWords;
+
+        let mut panel = actual_preset_dialog();
+        let env = Env::of_root(panel.ctx());
+        let (words, units) = (env.words::<TextWords>(), env.units());
+        let points = |n| units.text(UnitKind::Points, n, 0..=3);
+        let between = |low, high| words.range_value.fill(&[("low", &points(low)), ("high", &points(high))]);
+        let count = |n| units.number(n, 0..=0);
+        let artboards = words.range_integer.fill(&[("low", &count(1.0)), ("high", &count(f64::from(MAX_ARTBOARDS)))]);
+        let bleed = vectorcraft_doc::setup::MAX_BLEED;
+        let type_over = |panel: &mut Panel, name: &str, text: &str| {
+            click_shown_role(panel, name, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            panel.frame();
+        };
+        for (name, past, field, limit, within, message) in [
+            ("Width", "99999999", "width", json!(MAX_SIDE), "300", between(MIN_SIDE, MAX_SIDE)),
+            ("Artboards", "5000", "artboards", json!(MAX_ARTBOARDS), "3", artboards),
+            ("Top", "100", "bleed", json!([bleed, bleed, bleed, bleed]), "9", between(0.0, bleed)),
+        ] {
+            let paints = |panel: &Panel| panel.texts().iter().any(|(run, _)| *run == message);
+            assert!(!paints(&panel), "{name}: no message before the edit");
+            type_over(&mut panel, name, past);
+            assert_eq!(fields(&panel.app())[field], limit, "{name}");
+            assert!(paints(&panel), "{name}: {message} in {:?}", panel.texts());
+            type_over(&mut panel, name, within);
+            assert_ne!(fields(&panel.app())[field], limit, "{name}");
+            assert!(!paints(&panel), "{name}: a number in the range takes the message away");
+        }
+
+        let message = between(MIN_SIDE, MAX_SIDE);
+        let paints = |panel: &Panel| panel.texts().iter().any(|(run, _)| *run == message);
+        for (field, value) in [("width", json!(MAX_SIDE - 1.0)), ("units", json!("Millimeters"))] {
+            type_over(&mut panel, "Width", "99999999");
+            assert!(paints(&panel), "before {field}");
+            set(&panel.app(), field, value).unwrap();
+            panel.frame();
+            panel.frame();
+            assert!(!paints(&panel), "a new value of {field} takes the message away");
         }
     }
 

@@ -464,6 +464,26 @@ fn all_say_none(reasons: &[(&'static str, Option<String>)]) {
     assert!(reasons.iter().all(|(_, why)| why.is_none()), "{reasons:?}");
 }
 
+/// The spacing has no upper limit, so the message of a negative one names the lower limit only.
+#[test]
+fn a_spacing_below_zero_becomes_zero_and_names_the_limit() {
+    use craft::ui::runtime::env::{Env, UnitKind};
+
+    let mut app = crate::testing::labels::app();
+    // The Push Together buttons send the spacing, so its field is on without a key object.
+    app.session.prefs.align_push_together = true;
+    app.ui.align_spacing = 4.0;
+    let mut panel = Panel::new(app, show);
+    panel.app().status("unchanged");
+    panel.type_into("Distribute Spacing", "7");
+    assert_eq!(panel.app().ui.align_spacing, 7.0);
+    assert_eq!(panel.app().ui.status, "unchanged", "a spacing in the range gives no message");
+    panel.type_into("Distribute Spacing", "-5");
+    assert_eq!(panel.app().ui.align_spacing, 0.0);
+    let low = Env::of_root(panel.ctx()).units().text(UnitKind::Points, 0.0, 0..=3);
+    assert_eq!(panel.app().ui.status, format!("A value of at least {low} is required. Closest value inserted."));
+}
+
 #[test]
 fn a_push_together_command_has_its_panel_icon() {
     let icon = |id| crate::panels::command_icon(id, crate::icons::ToolIcons::Current);

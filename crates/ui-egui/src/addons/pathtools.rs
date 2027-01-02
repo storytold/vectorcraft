@@ -34,6 +34,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
 use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
+use vectorcraft_ui_dialogs::range_note::note_range;
 
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
@@ -42,6 +43,7 @@ use crate::edits::{EditPath, apply_event};
 use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
 use crate::panels::empty_state;
+use crate::panels::properties::report_range;
 use crate::panels::transform::selection_target;
 use crate::{VectorcraftApp, fields};
 
@@ -230,6 +232,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Each anchor field's edits this pass, as the `addon.pathtools.setAnchor` params they send.
     let mut edits: Vec<EditEvents<Option<Value>>> = Vec::new();
     let mut action: Option<(&str, Value)> = None;
+    let mut range = None;
     match anchor {
         Some(_) => Text::new(crate::i18n::fmt(tl!("Anchors selected: {count}"), &[("count", &readout.count.to_string())])).show(ui),
         None => Text::new(tl!("Direct-select anchor points to edit them.")).show(ui),
@@ -282,7 +285,9 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         let field = NumberField::new(tl!("Points per segment"), Bind::given(Some(f64::from(points)))).range(1.0..=100.0).fixed_decimals(0);
         // The value the field holds after its events: a cancel's is the opening value.
-        if let Some(v) = typed(field.id_salt("points-per-segment").enabled(selected).show(ui).edit.events.landed()) {
+        let out = field.id_salt("points-per-segment").enabled(selected).show(ui);
+        note_range(ui, out.out_of_range.as_ref(), &mut range);
+        if let Some(v) = typed(out.edit.events.landed()) {
             points = v as u32;
         }
     });
@@ -296,6 +301,7 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
     });
+    report_range(app, range);
     app.addon_panels.inspector.points_per_segment = points;
     app.addon_panels.inspector.angles = typed_angles;
     // One undo step per gesture; a cancel reverts it.

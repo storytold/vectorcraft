@@ -645,6 +645,9 @@ mod tests_perspective;
 mod tests_modal;
 
 #[cfg(test)]
+mod tests_range_note;
+
+#[cfg(test)]
 mod tests_rectangular_grid;
 
 #[cfg(test)]
