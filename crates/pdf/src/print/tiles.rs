@@ -602,7 +602,7 @@ mod tests {
             let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
             let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Fill"), tiles("Stroke"), 1.0));
             path.appearance.fill_mut().unwrap().visible = shown;
-            let names: Vec<_> = drawn_patterns(&path, |_| None).into_iter().collect();
+            let names: Vec<_> = drawn_patterns(&path, true, |_| None).into_iter().collect();
             assert_eq!(names, drawn, "fill shown: {shown}");
         }
     }
