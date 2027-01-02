@@ -1118,9 +1118,9 @@ pub fn radial_area(start: Circle, end: Circle, extend: [bool; 2], area: Rect) ->
 /// Where an axial or radial shading that doesn't paint everywhere paints, as a clip path in
 /// document space (even-odd) for art filling `bounds`; `None` when it extends at both ends (a
 /// radial one between circles neither of which holds the other keeps to their cone). A
-/// function-based shading paints only over its domain: that, unless it covers `bounds`.
-/// `over_background`: the art goes over the shading's background, which then shows around the cone.
-pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bool) -> Option<BezPath> {
+/// function-based shading paints only over its domain: that, unless it covers `bounds`. The shading's
+/// background ([`background_paint`]) shows in the rest of `bounds`.
+pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> {
     if let ShadingType::FunctionBased { domain, matrix, .. } = sp.shading.shading_type.as_ref() {
         let m = sp.matrix * *matrix;
         if m.determinant().abs() < 1e-12 {
@@ -1137,9 +1137,7 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bo
         return None;
     };
     let f = |i: usize| coords.get(i).copied().unwrap_or(0.0) as f64;
-    // A background colors what a radial one extended at both ends leaves: art that leaves the
-    // background out isn't bounded then.
-    if extend[0] && extend[1] && (*axial || (sp.shading.background.is_some() && !over_background)) {
+    if *axial && extend[0] && extend[1] {
         return None;
     }
     let m = sp.matrix;
@@ -1178,6 +1176,13 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect, over_background: bo
     let (start, end) = (Circle::new((f(0), f(1)), f(2).max(0.0)), Circle::new((f(3), f(4)), f(5).max(0.0)));
     out.extend(m * radial_area(start, end, *extend, local)?);
     Some(out)
+}
+
+/// The part of `area` outside `band`, an even-odd path ([`extend_clip`]), as an even-odd path.
+pub(crate) fn outside_band(area: Rect, band: &BezPath) -> BezPath {
+    let mut out = area.to_path(0.1);
+    out.extend(band.iter());
+    out
 }
 
 /// The box of a shading (`BBox`) as a clip path in document space, for art painting `bounds`;

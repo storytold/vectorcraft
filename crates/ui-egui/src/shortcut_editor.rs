@@ -1466,7 +1466,7 @@ impl TextFormat {
     /// `request` with this format among its file types.
     fn filter(self, request: PickRequest) -> PickRequest {
         let f = self.format();
-        request.filter(f.label, f.extensions)
+        request.filter(file_asks::filter_name(crate::i18n::current(), f.label), f.extensions)
     }
 
     fn file_name(self) -> String {

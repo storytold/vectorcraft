@@ -20,7 +20,7 @@ use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Swatch, SwatchGroup};
 use vectorcraft_doc::overprint::DiscardWhite;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, Shared, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, Shared, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::effects::BrushArtBaker;
@@ -67,11 +67,13 @@ struct BrushPieces {
     knocks_out: bool,
 }
 
-/// Whether the art of stroke `st`'s brush shows overprinting in frame `f`: each paint of the art then
-/// darkens what is below it ([`vectorcraft_brush::darken_overprinting_art`]), not the art as a whole. Not
-/// that of a stroke in a white that Discard White Overprint knocks out: its art knocks out too, as printed.
-fn shows_overprinting(f: &Frame, st: &StrokeLayer) -> bool {
-    crate::proof::overprints(f.opts) && st.overprint && st.darkened
+/// Whether the art of stroke `st`'s brush shows overprinting: each paint of the art then darkens what is
+/// below it ([`crate::effects::darken_overprinting_art`]), not the art as a whole. The stroke is marked in the
+/// previews of overprints and in a document that prints them simulated
+/// ([`vectorcraft_doc::overprint::darken_overprints`]). Not that of a stroke whose brush draws in its paint, a
+/// white that Discard White Overprint knocks out.
+fn shows_overprinting(st: &StrokeLayer) -> bool {
+    st.darkened
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
@@ -689,7 +691,7 @@ impl Renderer {
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
         let separation = self.separation(f, f.doc);
-        let overprints = shows_overprinting(f, st).then(|| self.discard_white(f.doc));
+        let overprints = shows_overprinting(st).then(|| self.discard_white(f.doc));
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)
@@ -721,11 +723,7 @@ impl Renderer {
         let mut knocks_out = false;
         if let Some(white) = &overprints {
             knocks_out = made.iter().any(|piece| vectorcraft_brush::art_knocks_out(piece, &|paint| white.discards(paint)));
-            let remakes = |fx: &[Effect]| {
-                fx.iter().any(|e| e.visible && crate::effects::is_three_d(&e.id))
-                    || crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels)
-            };
-            vectorcraft_brush::darken_overprinting_art(&mut made, &|paint| white.discards(paint), &remakes);
+            crate::effects::darken_overprinting_art(&mut made, &|paint| white.discards(paint));
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
@@ -783,10 +781,10 @@ impl Renderer {
         } else {
             let Some(made) = self.brush_pieces(f, n, bp, st, source) else { return false };
             // The paints of overprinting art darken what is below one by one.
-            let blend = if shows_overprinting(f, st) { vectorcraft_color::BlendMode::Normal } else { st.blend };
+            let blend = if shows_overprinting(st) { vectorcraft_color::BlendMode::Normal } else { st.blend };
             (made, blend)
         };
-        let shows_overprints = f.brush_plate.is_none() && shows_overprinting(f, st);
+        let shows_overprints = f.brush_plate.is_none() && shows_overprinting(st);
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             let outer = std::mem::replace(&mut r.brush_overprints, shows_overprints);
             r.draw_brush_pieces(c, fr, &pieces, kept);
@@ -798,7 +796,7 @@ impl Renderer {
             let overprints = |plate: &vectorcraft_doc::BrushPlate| {
                 st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
             };
-            let overprints = f.brush_plate.map_or_else(|| shows_overprinting(f, st), overprints);
+            let overprints = f.brush_plate.map_or(shows_overprints, overprints);
             let blends = blend == vectorcraft_color::BlendMode::Normal && overprints;
             let editor_marks =
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));

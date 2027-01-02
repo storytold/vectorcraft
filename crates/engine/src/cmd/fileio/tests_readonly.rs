@@ -34,6 +34,26 @@ fn readonly_export_file_leaves_every_export_destination_unchanged() {
     }
 }
 
+/// The writer of an export asks once more just before it replaces the file, which can have become read-only
+/// while the export was written.
+#[test]
+fn an_export_leaves_a_file_that_became_read_only_meanwhile() {
+    let dir = vectorcraft_testkit::TempDir::new("export-readonly-meanwhile");
+    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let result = access::write_file_with(&path, &mut |w| {
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly)?;
+        w.write_all(b"new")
+    });
+    std::fs::set_permissions(&path, original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+}
+
 #[test]
 fn readonly_failed_save_keeps_document_and_options() {
     let mut session = Session::new();

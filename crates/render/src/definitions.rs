@@ -104,7 +104,7 @@ impl DefinitionHashes {
 
 /// The art and pixels that [`DefinitionHashes::of`] hashes by address, held weakly.
 pub(crate) fn held(doc: &Document) -> Held {
-    let art = doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art));
+    let art = doc.patterns.iter().flat_map(|p| p.color_roots()).chain(doc.symbols.iter().map(|s| &s.art));
     let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy));
     (art.map(Arc::downgrade).collect(), pixels.map(Arc::downgrade).collect())
 }
@@ -139,6 +139,7 @@ mod tests {
         let edits: [Edit; _] = [
             ("symbol art", |d| d.symbols[0].art = square(1, 20.0)),
             ("pattern art", |d| d.patterns[0].art = vec![square(2, 20.0)]),
+            ("art of a pattern's stand-in paint", |d| d.patterns[0].stand_in_art = Some(square(3, 10.0))),
             ("spot flag", |d| d.swatch_mut("Ink One").unwrap().spot = true),
             ("Spot Colors option", |d| d.spot_use_lab = !d.spot_use_lab),
             ("brushes", |d| {
@@ -163,5 +164,11 @@ mod tests {
         kept.set_plugin_data("org.example.pens", Some(vectorcraft_brush::serde_json::json!({"pens": 2})));
         assert!(kept.plugin_data("org.example.pens").is_some_and(|data| data["pens"] == 2));
         assert_eq!(DefinitionsKey::of(&kept).key(), first.key(), "what a plug-in keeps with the document is no definition");
+
+        doc.patterns[0].art.push(square(3, 10.0));
+        let mut stand_in = doc.clone();
+        let pattern = &mut stand_in.patterns[0];
+        pattern.stand_in_art = pattern.art.pop();
+        assert_ne!(DefinitionsKey::of(&stand_in).key(), DefinitionsKey::of(&doc).key(), "tile art moved to the stand-in");
     }
 }

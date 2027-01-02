@@ -619,6 +619,8 @@ impl Reader<'_> {
         if !live {
             self.warn(DRAWN);
         }
+        // Live or not, the art drawn after the source paths is what shows.
+        self.leave_to_drawn_art(waiting.source);
         live
     }
 
@@ -634,8 +636,9 @@ impl Reader<'_> {
         // The name and state after the `XP` are the Live Paint group's, live or not.
         self.after_object = true;
         let gaps = waiting.gaps?;
-        // Objects the reader couldn't read come in as the page's art in their place.
-        let unread = self.unread.any_in(&source) || drawn.as_ref().is_some_and(|d| self.unread.any_in(d));
+        // Objects the reader couldn't read come in as the page's art in their place, and the source paths can lack some.
+        let lacks_objects = self.missing_in.get(&source.id).is_some_and(|lacks| lacks.missing.objects > 0);
+        let unread = lacks_objects || self.unread.any_in(&source) || drawn.as_ref().is_some_and(|d| self.unread.any_in(d));
         let group = drawn.as_ref().is_none_or(|d| matches!(d.kind, NodeKind::Group { clip: false, .. }));
         if unread || !group || self.in_compound() {
             return None;
@@ -786,6 +789,15 @@ mod tests {
         let clip = ai::rect(10.0, 10.0, 90.0, 90.0);
         let clipped = format!("0 Ae\nq\n{clip}W\nn\n{}S\nQ\n", squares()[0]).replace('\n', "\n%_");
         let sources = source(&squares(), "").replacen("%_U\n", &format!("%_{clipped}U\n"), 1);
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        stays_drawn(&(sources + &drawn(&face, "")));
+    }
+
+    #[test]
+    fn a_source_that_is_not_read_keeps_the_drawn_art() {
+        // GUARDS: the group was live, without the symbol among its source paths.
+        let symbol = "%_/SymbolInstance :\n%_(Absent) /SymbolRef ,\n%_;\n";
+        let sources = source(&squares(), "").replacen("%_U\n", &format!("{symbol}%_U\n"), 1);
         let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
         stays_drawn(&(sources + &drawn(&face, "")));
     }

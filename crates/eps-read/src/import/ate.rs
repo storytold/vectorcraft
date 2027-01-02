@@ -35,8 +35,8 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
-    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign,
-    TabStop, TextKind, TextObject, TextRun, TextStyleDef,
+    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, ShownText, SingleWordJustify,
+    TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
 use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
@@ -3469,6 +3469,17 @@ impl Story {
             return false;
         }
         true
+    }
+
+    /// How much of its text the file shows in `t`, area type of one frame made from this story: up to
+    /// the last character that the file's layout sets ([`laid_out_lines`]), or, when the layout doesn't
+    /// count its characters, its number of lines. The layout of a threaded story is read for its first
+    /// frame alone, whose text can move on to the next: that has none.
+    pub(super) fn shown_text(&self, t: &TextObject) -> Option<ShownText> {
+        if !matches!((self.frames.as_slice(), &t.kind), ([FrameKind::Area(..)], TextKind::Area { .. })) {
+            return None;
+        }
+        Some(self.laid_out.last().map_or(ShownText::Lines(self.lines.len()), |&(chars, _)| ShownText::Characters(chars)))
     }
 
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text

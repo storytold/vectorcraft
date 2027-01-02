@@ -1,12 +1,12 @@
 //! Appearance panel: the full stack as in the reference app, as one list. The object row (its
 //! thumbnail drags the appearance onto art), each stroke/fill row (eye, disclosure, link label,
 //! swatch, weight, brush/dash/profile notes) with its Opacity and effect rows, fx rows (the name
-//! opens the effect's dialog; the disclosure an inline editor), the object's Opacity row and the
-//! footer. Groups and layers show a Contents row and type a Characters row where their members
-//! (characters) paint among the object's own fills and strokes: double-clicking Contents targets
-//! the members, double-clicking Characters edits the characters' paint and its name opens the
-//! Character panel. The panels a row's link opens (Color, Stroke, Transparency, Character) are
-//! popovers beside the panel, level with the row.
+//! opens the effect's dialog; the disclosure an inline editor, whose color swatches open the Color
+//! Picker), the object's Opacity row and the footer. Groups and layers show a Contents row and type
+//! a Characters row where their members (characters) paint among the object's own fills and strokes:
+//! double-clicking Contents targets the members, double-clicking Characters edits the characters'
+//! paint and its name opens the Character panel. The panels a row's link opens (Color, Stroke,
+//! Transparency, Character) are popovers beside the panel, level with the row.
 //!
 //! Rows drag: a fill/stroke row reorders the stack (across the Contents row too), the Contents row
 //! moves between the fills and strokes, an effect row reorders its list or moves into another item
@@ -35,7 +35,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
-use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamRows};
 use craft::ui::patterns::presets::{
     PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetTiles, PresetView,
 };
@@ -43,6 +43,7 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
@@ -54,11 +55,12 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, N
 
 use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
+use super::three_d::ColorRow;
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
-use crate::dialogs::effect::{keep_chosen_stack_order, params_of_rows, stored_stack_order, take_warp_style};
+use crate::dialogs::effect::{AppliedEffect, fields_of_params, keep_chosen_stack_order, params_of_rows, stored_stack_order, take_warp_style};
 use crate::dialogs::effect_params::{EffectCx, effect_params, on_art_row, stored_params};
-use crate::dialogs::form::fields_of;
 use crate::dialogs::raster_effects;
+use crate::dialogs::row_color::same_color;
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, paint_preview};
 
@@ -819,7 +821,51 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
             Act::Dialog(item, k, effect) => {
                 super::run_or_report(app, "effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item})));
             }
+            Act::PickColor(item, k, request) => pick_color(app, item, k, request),
         }
+    }
+}
+
+/// Opens the Color Picker for the color row that filed `request` in the inline editor of effect `k` of list `item`, as
+/// the edits of this pass left the effect.
+fn pick_color(app: &mut VectorcraftApp, item: Option<usize>, k: usize, request: ColorRequest) {
+    let target = aligned(app, json!({"item": item}));
+    let Some(effect) = AppliedEffect::of(app, &target, k) else { return };
+    let row = ColorRow::Effect(Box::new(EffectColor { effect, key: request.key.clone(), opened: request.color }));
+    crate::dialogs::color_picker::open_for_panel(app, request, row);
+}
+
+/// A color row in the inline editor of an effect, as it was when a Color Picker opened for it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EffectColor {
+    effect: AppliedEffect,
+    /// The row's parameter.
+    key: String,
+    /// The color that the row showed; `None` when the effect's value is not a color.
+    opened: Option<Srgba>,
+}
+
+impl EffectColor {
+    /// Why the picker's OK would not change the effect it opened for.
+    pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        self.effect.problem(app)
+    }
+
+    /// Gives the effect `color`, the picker's answer, as the editor sends an edit of the row ([`editor_edit`]), in one
+    /// undo step. The color that the picker opened with changes nothing, also when the document has another RGB profile
+    /// by now and the row shows another color, and neither does the color that the row shows.
+    pub(crate) fn answer(&self, app: &mut VectorcraftApp, color: Srgba) -> Result<(), String> {
+        if self.opened.is_some_and(|opened| same_color(opened.to_rgb_array(), color.to_rgb_array())) {
+            return Ok(());
+        }
+        let Some(e) = self.effect.effect() else { return Ok(()) };
+        let values = editor_params(e);
+        let rows = editor_rows(app, e, &values);
+        let shown = fields_of_params(&e.id, &rows, &values);
+        let mut picked = shown.clone();
+        picked.set(self.key.as_str(), FieldValue::Color(color.to_rgb_array()));
+        let (changed, _) = editor_edit(&e.id, &rows, &shown, &picked, None);
+        if changed.is_empty() { Ok(()) } else { self.effect.set(app, changed) }
     }
 }
 
@@ -839,6 +885,8 @@ enum Act {
     OtherResolution(RowKey, bool),
     /// The inline editor of effect `k` of list `item` asks for the effect's dialog.
     Dialog(Option<usize>, usize, String),
+    /// The swatch of a color row was clicked in the inline editor of effect `k` of list `item`.
+    PickColor(Option<usize>, usize, ColorRequest),
 }
 
 /// What the rows' parts did in one pass.
@@ -1174,8 +1222,8 @@ fn row_values(app: &VectorcraftApp, mix: Option<&Mixed>, item: Option<usize>, k:
 
 /// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
 /// over its current `values` ([`row_values`]), or "No options". Each edit sends the parameters it
-/// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
-/// where its corners are dragged.
+/// changed ([`editor_edit`]) through `effect.setParams`; a color's swatch opens the Color Picker, and
+/// Free Distort's Edit… its dialog, where its corners are dragged.
 fn effect_editor<'r>(
     app: &VectorcraftApp,
     pass: &'r RefCell<Pass>,
@@ -1192,7 +1240,7 @@ fn effect_editor<'r>(
     }
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
-    let fields = fields_of(&params, &values);
+    let fields = fields_of_params(&e.id, &params, &values);
     // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
     let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
@@ -1227,6 +1275,9 @@ fn effect_editor<'r>(
                 pass.borrow_mut().acts.push(Act::OtherResolution(key, raster_effects::is_other(after)));
             }
         }
+        if let Some(request) = out.pick_color {
+            pass.borrow_mut().acts.push(Act::PickColor(item, k, request));
+        }
     }
 }
 
@@ -1239,7 +1290,7 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
     // The rows a plug-in shows depend on its values: the first list reads them, the second
     // shows them.
     let effect = EffectCx::new(app, &e.id, true);
-    let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
+    let opening = fields_of_params(&e.id, &effect_params(&effect, &DialogFields::new()), values);
     let mut rows = effect_params(&effect, &opening);
     // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
     if crate::dialogs::effect_params::loads_texture(&e.id) {

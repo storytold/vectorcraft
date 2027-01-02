@@ -10,9 +10,7 @@
 
 use std::sync::LazyLock;
 
-#[cfg(target_arch = "wasm32")]
-pub use craft_fonts_build::ServedFace;
-pub use craft_fonts_build::{EmbeddedFace, PackedFace};
+pub use craft_fonts_build::{EmbeddedFace, PackedFace, ServedFace};
 use craft_fonts_build::{PackedFont, UnpackError};
 
 /// The craft-fonts faces compiled in, deflated: the tab-title face on the desktop, BIZ UDPGothic
@@ -99,7 +97,8 @@ pub fn packed_interface_faces() -> &'static [PackedFace] {
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup`, `demand` and `background+interface` lines of
-/// `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`).
+/// `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Documents take the
+/// `demand` ones from here too ([`crate::FontDb::take_demand_faces`]).
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
@@ -110,9 +109,9 @@ pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/cra
 pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/language_name_faces.rs"));
 
 /// A craft-fonts face the web (wasm32) build fetches from beside the wasm instead of embedding,
-/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). A face that is
-/// not `demand` is fetched into the document font database by `apps/vectorcraft-web/src/fonts.rs`.
-/// `cargo xtask web-fonts` copies the files into the site.
+/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`).
+/// `apps/vectorcraft-web/src/fonts.rs` fetches it into the document font database, a `demand` one when
+/// type needs it. `cargo xtask web-fonts` copies the files into the site.
 pub struct WebFont {
     /// The family name in the face's craft-fonts manifest row.
     pub family: &'static str,
@@ -120,8 +119,11 @@ pub struct WebFont {
     pub style: &'static str,
     /// Fetched before the app starts (a fallback the first frame needs).
     pub startup: bool,
-    /// Fetched only by the interface font stack, when its text needs one of the face's scripts
-    /// ([`SERVED_FONTS`]). With neither this nor `startup`, fetched in the background.
+    /// Fetched only when it is needed. The interface font stack needs it for text in one of the face's
+    /// scripts ([`SERVED_FONTS`]). Type in a document needs it when its own font lacks a character of
+    /// such a script and no other loaded font draws and shapes it, or when it names the face as its
+    /// font ([`crate::FontDb::take_demand_faces`]). With neither this nor `startup`, fetched in the
+    /// background.
     pub demand: bool,
     /// Included in the web interface stack, even when loaded in the background for documents.
     pub interface: bool,

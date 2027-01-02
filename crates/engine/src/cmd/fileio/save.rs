@@ -16,11 +16,13 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use vectorcraft_doc::{Document, Node, NodeId};
 use vectorcraft_eps::AiVersion;
+use vectorcraft_format::Unflushed;
 use vectorcraft_render::effects::stroke::{
     STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes, without_lobe_fallback,
 };
 
 use super::super::links::{LinkBase, LinkPaths};
+use super::super::recovery::{FileVersion, UnflushedFile};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param, switch_or};
 use super::load::{ResolvedFile, WrittenFile, load_source_with};
 use super::{
@@ -739,6 +741,11 @@ pub struct SaveJob {
     redact_paths: bool,
     /// Files written by the job, shared with the copy that finishes it.
     written: Arc<Mutex<Vec<WrittenFile>>>,
+    /// The files of the save whose folder was not known to be flushed when it wrote or found them, shared like
+    /// `written`.
+    unflushed: Arc<Mutex<Vec<UnflushedFile>>>,
+    /// What [`Self::note_digest`] got last.
+    digest: Arc<Mutex<Option<[u8; 32]>>>,
     /// [`DocState::reverts`] when the job was made.
     reverts: u64,
 }
@@ -1546,6 +1553,8 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
         boards,
         redact_paths,
         written: Arc::default(),
+        unflushed: Arc::default(),
+        digest: Arc::default(),
         reverts: st.reverts,
     })
 }
@@ -1719,7 +1728,7 @@ impl SaveJob {
         stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
         mut write: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<Value> {
-        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.forget_written();
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1804,14 +1813,19 @@ impl SaveJob {
                     crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))
                 }
             };
-            if content_named.contains(&i) {
-                super::export_names::write_image_again(p, bytes, write_one)?;
-                super::export_names::note_image(p, bytes);
-            } else {
-                write_one()?;
-            }
-            self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(p));
+            let (put, unflushed) = vectorcraft_format::noting_unflushed(|| {
+                if content_named.contains(&i) {
+                    super::export_names::write_image_again(p, bytes, write_one)?;
+                    super::export_names::note_image(p, bytes);
+                    Ok(())
+                } else {
+                    write_one()
+                }
+            });
+            put?;
+            self.note_written(p, unflushed, || Some(FileVersion::holding(p, bytes)));
         }
+        self.flush_images(files.iter().enumerate().filter(|(i, _)| untouched.contains(i)).map(|(_, (p, bytes))| (p.as_str(), &**bytes)));
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
         let (main, linked) = files.split_at(enc.files.len().min(files.len()));
@@ -1822,6 +1836,40 @@ impl SaveJob {
             out["linked"] = linked.iter().map(|(p, _)| json!(p)).collect();
         }
         Ok(out)
+    }
+
+    /// Flushes the folder of `images`, which the save leaves as they are: the save that wrote them can have gone
+    /// without that flush. They are all beside the saved file.
+    fn flush_images<'a>(&self, images: impl Iterator<Item = (&'a str, &'a [u8])>) {
+        let mut images = images.peekable();
+        let Some((first, _)) = images.peek() else { return };
+        // A flush that fails is one of those noted. The images are in place.
+        let (_, unflushed) = vectorcraft_format::noting_unflushed(|| super::folder_flushed(first));
+        for (path, bytes) in images {
+            self.note_unflushed(unflushed.clone(), || Some(FileVersion::holding(path, bytes)));
+        }
+    }
+
+    /// Forgets the files of an earlier run of the job.
+    fn forget_written(&self) {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.unflushed.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.note_digest(None);
+    }
+
+    /// Remembers the file just written to `path`, with [`Self::note_unflushed`].
+    fn note_written(&self, path: &str, unflushed: Vec<Unflushed>, version: impl FnOnce() -> Option<FileVersion>) {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(path));
+        self.note_unflushed(unflushed, version);
+    }
+
+    /// Remembers a file of the save whose writes `unflushed` returned before its folder was known to be
+    /// flushed, when there are any. `version` gives the version that they wrote.
+    fn note_unflushed(&self, unflushed: Vec<Unflushed>, version: impl FnOnce() -> Option<FileVersion>) {
+        if !unflushed.is_empty() {
+            let file = UnflushedFile { version: version(), writes: unflushed };
+            self.unflushed.lock().unwrap_or_else(PoisonError::into_inner).push(file);
+        }
     }
 
     /// An error when `path` leads to a file that reading left something out of, or is a link to the
@@ -1849,18 +1897,25 @@ impl SaveJob {
         self.write_streamed_unless(|_, _, _| None, stream)
     }
 
+    /// The writer given to [`Self::write_streamed`] tells the SHA-256 of the bytes that it has just written,
+    /// when it took one. A recovery copy that is kept for the save names the version by it
+    /// ([`crate::cmd::recovery::saved`]).
+    pub fn note_digest(&self, digest: Option<[u8; 32]>) {
+        *self.digest.lock().unwrap_or_else(PoisonError::into_inner) = digest;
+    }
+
     /// [`SaveJob::write_streamed`] with the same check as [`Self::write_unless_with_content_names`].
     fn write_streamed_unless(&self, stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>, stream: StreamWrite) -> Result<Value> {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
             return self.write_unless_with_content_names(stop, |p, b| stream(p, &mut |w| w.write_all(b)));
         };
-        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.forget_written();
         crate::cancel::check()?;
         if let Some(stopped) = stop(&[path.as_str()], Range::default(), &[]) {
             return Ok(stopped);
         }
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
-        let ((limited, fallback), written) = stream_file(path, stream, |w| {
+        let encode = |w: &mut dyn std::io::Write| -> Result<_> {
             // The writer has just followed the links of `path`: it replaces the file they lead to now.
             self.check_kept(path, self.plan.lossy_source.as_ref())?;
             let (limited, kept_lobes) = with_lobe_fallback(|| {
@@ -1873,8 +1928,11 @@ impl SaveJob {
             w.flush().map_err(|e| crate::EngineError::Other(e.to_string()))?;
             self.check_kept(path, self.plan.lossy_source.as_ref())?;
             Ok((limited, kept_lobes))
-        })?;
-        self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(path));
+        };
+        let (streamed, unflushed) = vectorcraft_format::noting_unflushed(|| stream_file(path, stream, encode));
+        let ((limited, fallback), written) = streamed?;
+        let digest = *self.digest.lock().unwrap_or_else(PoisonError::into_inner);
+        self.note_written(path, unflushed, || digest.map(|digest| FileVersion::new(path, written, digest)));
         // What the file loses first: the status bar shows only the first warning.
         let lost = fallback.then(|| STROKE_OUTLINE_LOBES.to_owned()).into_iter().chain(limited);
         let warnings: Vec<_> = lost.chain(self.known_warnings()).collect();
@@ -1983,13 +2041,15 @@ impl SaveJob {
     }
 
     /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once
-    /// its own file is saved and no unsaved edits remain. Refresh placements in other documents.
+    /// its own file is saved and no unsaved edits remain; the copy of a save whose folder is not known
+    /// to be flushed is kept until then ([`crate::cmd::recovery::saved`]). Refresh placements in other documents.
     /// A missing artboard keeps its old placements while the others update. If a document refuses
     /// the update, all its placements keep what they showed. Return one warning per distinct reason
     /// per document for [`add_save_warnings`]. A missing file or one the opener may not read gives none.
     pub fn complete(self, s: &mut Session, uid: u64) -> Vec<String> {
-        let saved = self.plan.retargets() && self.plan.path.is_some();
-        if saved && self.plan.format.id == "vectorcraft" {
+        let saved = self.plan.path.clone().filter(|_| self.plan.retargets());
+        let unflushed = std::mem::take(&mut *self.unflushed.lock().unwrap_or_else(PoisonError::into_inner));
+        if saved.is_some() && self.plan.format.id == "vectorcraft" {
             let mut last = self.plan.options.clone();
             last.retain(|k, _| carried_to_new_documents(k));
             s.prefs.native_save_options = last;
@@ -2002,7 +2062,8 @@ impl SaveJob {
         if let Some(st) = s.document_mut(uid) {
             self.finish(st);
         }
-        if saved {
+        if let Some(path) = saved {
+            crate::cmd::recovery::saved(s, uid, &super::access::absolute_path(&path), None, unflushed);
             // A background save may have written an older snapshot. Keep the recovery copy
             // while newer edits are still unsaved, including if the next save fails. A dialog's
             // live preview is not such an edit.
@@ -2064,7 +2125,11 @@ fn save_to_library(s: &mut Session) -> Result<Value> {
     let source = st.confirmed_doc().clone();
     let item = s.libraries.edited_in(st).cloned().ok_or_else(|| bad("document.save", "the document was not opened from a library"))?;
     let changed = !st.is_saved(&source);
-    let reply = crate::cmd::library::save_item(s, &item, &source, changed)?;
+    let (reply, unflushed) = vectorcraft_format::noting_unflushed(|| crate::cmd::library::save_item(s, &item, &source, changed));
+    let reply = reply?;
+    if changed {
+        crate::cmd::library::saved_item(s, uid, &item, unflushed);
+    }
     let st = s.doc_mut()?;
     if changed && st.same_content(&source) {
         st.by_script = None;
@@ -2203,6 +2268,7 @@ fn save_files(
         }
         result.map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })?;
         if target.as_deref() == Some(path) {
+            job.note_digest(written.as_ref().map(|(_, digest)| *digest));
             wrote = written;
         }
         Ok(())

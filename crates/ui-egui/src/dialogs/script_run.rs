@@ -599,7 +599,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     if p.get("path").is_some() || p.get("source").is_some() {
         return chosen(app, p.clone());
     }
-    let request = PickRequest::open("script").filter("Scripts", RUN_EXTS);
+    let request = PickRequest::open("script").filter(file_asks::filter_name(crate::i18n::current(), "Scripts"), RUN_EXTS);
     // PLAN: Owner::Free is not in files-w5's DOCUMENT_FREE list yet; a script's pick has no document of its own.
     Ok(file_asks::ask(app, request, Owner::Free, picked_script))
 }

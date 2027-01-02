@@ -7,13 +7,13 @@ use super::profile::{Foreign, ForeignColors};
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, IMAGE_UNREAD, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PATTERNS, MAX_PIXELS,
-    MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_COPIES_LEFT_OUT, PLACED_CROP, PLACED_PAGE, Place,
-    PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
+    MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_COPIES_LEFT_OUT, PLACED_CROP, PLACED_FILES,
+    PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK, UnreadLink,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob,
-    ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect,
-    StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, HashSet,
+    ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader,
+    Rect, StrokeLayer, V, ps,
 };
 use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
 use crate::import::ai::no_memory;
@@ -299,7 +299,11 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
     #[cfg(any(test, feature = "work-count"))]
     crate::INCLUDED_EPS_READS.with(|n| n.set(n.get() + 1));
     let warnings = vectorcraft_doc::placed_document::with_previews(|| {
-        crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok().map(|r| r.warnings)
+        let read = crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok()?;
+        let (db, d) = (vectorcraft_text::FontDb::global(), &read.document);
+        let hidden = vectorcraft_text::thread::hiding_shown_text(db, d, d.layers.iter().map(|l| &**l));
+        let note = vectorcraft_text::thread::hidden_text_note(hidden.len());
+        Some(read.warnings.into_iter().chain(note).collect())
     });
     EPS_CHECKS.with_borrow_mut(|c| {
         if c.len() >= MAX_EPS_CHECKS {
@@ -473,9 +477,11 @@ impl<'a> Reader<'a> {
     /// draws nothing or past its page, holds type (the import matches the page's type with a
     /// symbol's text slots only), or is more than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
+        let missing = self.missing;
         self.skip();
         let Some(text) = self.foreign_data.take() else {
             self.leave_out_if(!self.gs.hidden);
+            self.leave_out_copy(self.obj_hidden);
             return Ok(());
         };
         let in_symbol = self.symbol.is_some();
@@ -502,13 +508,16 @@ impl<'a> Reader<'a> {
         }
         // The box the art is fitted by is that of its paths, which outlines of its strokes reach past.
         // The strokes are kept in range below, at the size the art is drawn at. The spot inks keep the
-        // names the PDF has for them, which the file's own swatches are looked up by.
+        // names the PDF has for them, which the file's own swatches are looked up by. The links of its pages
+        // are not art, and their rectangles would count for the box. They stay in the report, as does the
+        // warning for links left out, which are no reason to leave a symbol out.
         let opts = vectorcraft_pdf::ImportOptions {
             layers: false,
             line_outlines: false,
             strokes_in_range: false,
             default_swatches: false,
             placed: true,
+            links: false,
             ..Default::default()
         };
         if in_symbol && !self.symbol_pdfs.start() {
@@ -638,7 +647,9 @@ impl<'a> Reader<'a> {
             (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         // An `Xy` before the object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        let (id, visible) = (group.id, group.visible);
         self.add(group, self.obj_hidden)?;
+        self.note_missing_in(id, visible, missing);
         // The state block after its dictionary is its own, as a group's follows its end.
         self.group_ended = true;
         Ok(())
@@ -650,6 +661,7 @@ impl<'a> Reader<'a> {
     fn foreign_left_out(&mut self, warning: &str) {
         self.foreign_incomplete = true;
         self.leave_out_if(!self.gs.hidden);
+        self.leave_out_copy(self.obj_hidden);
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -812,14 +824,16 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
-        self.partly_read.extend((unread || (fill && unread_gradient.0) || (stroke && unread_gradient.1)).then_some(unread_id));
+        let gradient = (fill && unread_gradient.0) || (stroke && unread_gradient.1);
+        self.partly_read.extend((unread || gradient).then_some(unread_id));
+        self.miss_paints(hidden, unread, gradient);
         if unread {
             self.skip();
         }
         if unread && self.pattern.is_some() {
             // Art in a pattern's definition painted with a pattern it doesn't have: the tile can't be read.
             self.unsupported.insert("pattern fills".into());
-        } else if unread && ((hidden && !self.in_mask()) || gs.hidden || !self.shown()) {
+        } else if unread && (self.reads_copies(hidden) || gs.hidden || !self.containers_show()) {
             self.hidden_unread.insert("pattern fills".into());
             self.leave_out_if(!gs.hidden);
         } else if unread && self.in_mask() {
@@ -941,6 +955,9 @@ impl<'a> Reader<'a> {
             self.unreadable("pattern fills", hidden);
         }
         let st = self.stroke_layer(if unread { Paint::None } else { gs.stroke.clone() }, &gs);
+        if self.pending_unread_stroke {
+            self.miss_pattern(hidden);
+        }
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
         self.partly_read.extend(self.pending_unread_stroke.then_some(n.id));
         if close_path
@@ -1054,7 +1071,10 @@ impl<'a> Reader<'a> {
         if let Some(raster) = &mut self.raster {
             raster.header_read = true;
         }
-        self.linked_image(vals, hidden)
+        self.image_hidden = hidden;
+        let read = self.linked_image(vals, hidden);
+        self.image_hidden = false;
+        read
     }
 
     /// The file `XG`'s operands (`(path) modified`) name; `None` for operands of another shape or
@@ -1174,7 +1194,7 @@ impl<'a> Reader<'a> {
             let colorize = if mask { Some(self.mask_paint()) } else { ink };
             let nodes = self.nodes;
             let read = self.large_image(samples, opacity, shape, k, &m, colorize);
-            self.mask_tail = mask && self.nodes > nodes;
+            self.mask_tail = mask && (self.mask_tail || self.nodes > nodes);
             return read;
         }
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps a CMYK
@@ -1190,7 +1210,7 @@ impl<'a> Reader<'a> {
             let paint = self.mask_paint();
             let nodes = self.nodes;
             let read = self.colorized_raster(samples, (row, 1), opacity, &m, (w as u32, h as u32), paint);
-            self.mask_tail = self.nodes > nodes;
+            self.mask_tail |= self.nodes > nodes;
             return read;
         }
         if let Some(paint) = ink {
@@ -1354,14 +1374,15 @@ impl<'a> Reader<'a> {
         self.warn(LINKED_PLACEHOLDERS);
         // A PostScript page doesn't draw the placeholder: there its pixels are left out of the
         // comparisons with the page.
-        if !hidden && !self.gs.hidden && self.shown() {
+        if !hidden && !self.gs.hidden && self.containers_show() {
             self.placeholders.push((NodeId(self.doc.peek_next_id()), area));
         }
         Some(ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() })
     }
 
-    /// A placed file that the program of a legacy format file names without its bytes or a preview:
-    /// the program's page doesn't draw it, so it shows a placeholder over its box `b`, which `m` takes
+    /// A placed file that the program of a legacy format file names without its bytes or a preview, which
+    /// the program's page doesn't draw, or a raster file that the page doesn't show either
+    /// ([`Self::place_without_preview`]): it shows a placeholder over its box `b`, which `m` takes
     /// into art space. A raster file (`raster`) is a linked image, its rows running down from the
     /// box's `lly`. An EPS file, whose rows run down from the box's `ury`, is a placed document, as is
     /// a file with the name of a PDF or `.ai` file. Whether it could be placed.
@@ -1373,7 +1394,7 @@ impl<'a> Reader<'a> {
         if !sane(area) || xf.determinant().abs() < 1e-12 {
             return Ok(false);
         }
-        if raster && !named_as(&link.path, &["ai", "ait", "eps", "epsf", "pdf"]) {
+        if raster && !document_named(&link.path) {
             let pixels = |side: f64| side.round().clamp(1.0, MAX_SIDE) as u32;
             let (w, h) = (pixels(width), pixels(height));
             let xf = xf * Affine::scale_non_uniform(width / f64::from(w), height / f64::from(h));
@@ -1440,7 +1461,8 @@ impl<'a> Reader<'a> {
 
     /// An image of `w` × `h` pixels past the hard limits, which matrix `m` maps into art space: a
     /// box for the page's art to replace ([`Reader::unread_box`]), or, without page art, left out
-    /// with a note.
+    /// with a note. On `%_` lines the image's drawn look shows it, and the box goes where the image
+    /// has one ([`Reader::note_large_copy`]).
     fn too_large_image(&mut self, m: &[f64], w: u64, h: u64) -> Result<(), String> {
         if !self.page_art {
             self.image_left_out(IMAGE_TOO_LARGE);
@@ -1452,7 +1474,20 @@ impl<'a> Reader<'a> {
         };
         let xf = self.space() * Affine::new([*a, *b, *c, *d, *tx, *ty]) * FLIP;
         let bounds = xf.transform_rect_bbox(Rect::new(0.0, 0.0, w as f64, h as f64));
-        self.unread_box(LARGE_IMAGES, bounds, false).map(|_| ())
+        let boxed = self.unread_box(LARGE_IMAGES, bounds, false)?;
+        // One in a dictionary has no box, and is counted already.
+        if self.image_hidden && !self.in_dictionary() {
+            self.note_large_copy(boxed);
+        }
+        self.unread_image_tail();
+        Ok(())
+    }
+
+    /// An image that isn't read came last. What ends its raster, the `F` after an image mask's too, leaves the box in its
+    /// place the last object, as it does an image, and leaves the style marker after a copy on `%_` lines that copy's.
+    fn unread_image_tail(&mut self) {
+        self.image_tail = self.after_object || self.after_unread_object;
+        self.mask_tail = self.image_tail;
     }
 
     /// Add the image `blob` (`w` × `h` pixels), which the matrix `m` maps into art space, with
@@ -1506,6 +1541,8 @@ impl<'a> Reader<'a> {
         self.images_incomplete = true;
         self.skip();
         self.leave_out_if(!self.gs.hidden);
+        self.leave_out_copy(self.image_hidden);
+        self.unread_image_tail();
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -1577,9 +1614,9 @@ impl<'a> Reader<'a> {
     /// file whose bytes the data includes becomes a placed document when it can be read as one
     /// ([`Self::placed_eps`]); one with a preview is a linked image until the importer has settled where
     /// placed files go ([`PlacedEps`]). A named file in a legacy program with no preview or retained bytes
-    /// shows a placeholder ([`Self::place_without_pixels`]). Any other file without a preview or
-    /// readable bytes, and one without a path or a matrix, isn't read. Included bytes that a link
-    /// doesn't keep are noted ([`PLACED_COPIES_LEFT_OUT`]).
+    /// shows a placeholder ([`Self::place_without_pixels`]). For any other file without a preview or
+    /// readable bytes, see [`Self::place_without_preview`]. One without a path or a matrix isn't read.
+    /// Included bytes that a link doesn't keep are noted ([`PLACED_COPIES_LEFT_OUT`]).
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
         self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
@@ -1592,7 +1629,7 @@ impl<'a> Reader<'a> {
         let included = self.place.as_ref().is_some_and(|p| p.included);
         let (m, b, path, png, w, h, folder) = match self.place.take() {
             Some(Place { broken: true, .. }) => {
-                self.unread_object("placed files", hidden);
+                self.unread_object(PLACED_FILES, hidden);
                 return Ok(());
             }
             Some(Place { matrix: Some(m), bounds: Some(b), path, document: Some(eps), preview, folder, .. })
@@ -1630,44 +1667,12 @@ impl<'a> Reader<'a> {
                 (m, b, path, png, w, h, folder)
             }
             // The page of a legacy program has no art for this named file.
-            Some(Place { matrix: Some(m), bounds: Some(b), path, document: None, named: true, raster, folder, .. })
+            Some(Place { matrix: Some(m), bounds: Some(b), path, document: None, named: true, unterminated: false, raster, folder, .. })
                 if self.legacy_program && !path.is_empty() && sane(b) && b.width() > 0.0 && b.height() > 0.0 =>
             {
-                let mut link = LinkInfo::new(path);
-                link.relative = folder.and_then(|f| relative_path(&f, link.name()));
-                return self.place_legacy_placeholder(m, b, raster, link, hidden, included);
+                return self.place_legacy_placeholder(m, b, raster, linked_file(path, folder.as_deref()), hidden, included);
             }
-            other => {
-                let boxed = other.as_ref().and_then(|p| Some((p.matrix?, p.bounds?))).filter(|(_, b)| sane(*b) && b.area() > 0.0);
-                let mut have_bounds = false;
-                if self.shown()
-                    && !self.gs.hidden
-                    && !hidden
-                    && let Some((m, b)) = boxed
-                {
-                    let centre = self.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
-                    let origin = centre.map_or(b.origin(), |(x, y)| Point::new(CANVAS_CENTRE - x, CANVAS_CENTRE + y));
-                    let box_at_canvas = Rect::new(origin.x, origin.y, origin.x + b.width(), origin.y + b.height());
-                    let bounds = (self.space() * m).transform_rect_bbox(box_at_canvas);
-                    have_bounds = sane(bounds) && bounds.area() > 0.0;
-                    if have_bounds {
-                        let placeholder_id = self.unread_box("placed files", bounds, hidden)?;
-                        if let Some(placeholder_id) = placeholder_id.filter(|_| self.unread_elsewhere.len() < MAX_PLACED_ELSEWHERE) {
-                            let corner = (self.space() * m).transform_rect_bbox(b);
-                            if sane(corner) && corner.area() > 0.0 && corner != bounds {
-                                self.unread_elsewhere.push((placeholder_id, corner));
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                if !self.leave_out_unread && self.shown() && !self.gs.hidden && !hidden && !have_bounds {
-                    self.unsupported.insert("placed files".into());
-                } else {
-                    self.unread_object("placed files", hidden);
-                }
-                return Ok(());
-            }
+            other => return self.place_without_preview(other.unwrap_or_default(), hidden),
         };
         // The file's pixels (y down) start at the canvas point of art space's origin (the box's own
         // corner when the file doesn't say where the canvas is); the preview's are spread over them.
@@ -1688,7 +1693,7 @@ impl<'a> Reader<'a> {
             if let Some((placed, blob)) = deferred {
                 return self.add_placed_eps(placed, blob, hidden);
             }
-            self.unread_object("placed files", hidden);
+            self.unread_object(PLACED_FILES, hidden);
             return Ok(());
         }
         // The preview is all the document has of the file: what a missing link shows.
@@ -1709,8 +1714,7 @@ impl<'a> Reader<'a> {
         let shift = elsewhere.filter(|_| self.placed_elsewhere.len() < MAX_PLACED_ELSEWHERE);
         self.placed_elsewhere.extend(shift.map(|shift| (id, shift)));
         self.wait_for_page(&key, None, (b.width(), b.height()), fresh);
-        let mut link = LinkInfo::new(path);
-        link.relative = folder.and_then(|f| relative_path(&f, link.name()));
+        let link = linked_file(path, folder.as_deref());
         self.add_image(ImageObject { key, width: w, height: h, xf, link: Some(link), placement: Default::default(), pixels: None }, hidden)?;
         if shift.is_some() || deferred.is_some() {
             self.mark_placed(id);
@@ -1721,10 +1725,69 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// A placed file with no preview, and no bytes that can be read. Where it shows, a box stands for it: the page's art
+    /// takes its place, or it becomes a linked image with the picture that the page has of it ([`UnreadLink`]). A raster
+    /// file that doesn't show, that is on a layer the page doesn't draw ([`Reader::containers_on_page`]), or whose data
+    /// has no page, is a linked image with a placeholder. Any other isn't read.
+    fn place_without_preview(&mut self, place: Place, hidden: bool) -> Result<(), String> {
+        let shows = !hidden && !self.gs.hidden && self.containers_show() && !self.leave_out_unread;
+        let boxed = place.matrix.zip(place.bounds).filter(|(_, b)| sane(*b) && b.area() > 0.0);
+        // What a compound path, a pattern or an opacity mask holds isn't a linked image of its own.
+        let apart = self.pattern.is_none() && !self.in_compound() && !self.in_mask();
+        let link = raster_link(place).filter(|_| apart && boxed.is_some_and(|(_, b)| b.width() > 0.0));
+        let over_page = shows && (link.is_none() || self.containers_on_page());
+        let read = match (boxed, link) {
+            (Some((m, b)), link) if over_page => self.box_placed_file(m, b, link)?,
+            (Some((m, b)), Some(link)) if !hidden && !self.in_dictionary() => {
+                let at_canvas = self.at_canvas(b);
+                self.place_without_pixels(m, at_canvas, true, link, hidden)?
+            }
+            _ => false,
+        };
+        if !read && over_page {
+            self.unsupported.insert(PLACED_FILES.into());
+        } else if !read {
+            self.unread_object(PLACED_FILES, hidden);
+        }
+        Ok(())
+    }
+
+    /// The box `b` of a placed file moved to the canvas point of art space's origin, where the file's pixels start. Without
+    /// a template box that point isn't known, and the box stays where it is.
+    fn at_canvas(&self, b: Rect) -> Rect {
+        let origin = self.canvas_origin().unwrap_or(b.origin());
+        Rect::new(origin.x, origin.y, origin.x + b.width(), origin.y + b.height())
+    }
+
+    /// Put a box where a placed file shows, for the page's art or picture of it: `m` takes the file's box `b` from the canvas
+    /// into art space, and `link` is that of a raster file. `false` when it has no place.
+    fn box_placed_file(&mut self, m: Affine, b: Rect, link: Option<LinkInfo>) -> Result<bool, String> {
+        let to_doc = self.space() * m;
+        let boxes = [self.at_canvas(b), b];
+        let [bounds, corner] = boxes.map(|b| to_doc.transform_rect_bbox(b));
+        if !sane(bounds) || bounds.area() <= 0.0 {
+            return Ok(false);
+        }
+        let start = self.top_start();
+        let Some(id) = self.unread_box(PLACED_FILES, bounds, false)? else { return Ok(true) };
+        if self.unread_elsewhere.len() < MAX_PLACED_ELSEWHERE && sane(corner) && corner.area() > 0.0 && corner != bounds {
+            self.unread_elsewhere.push((id, corner));
+        }
+        let places = boxes.map(|b| to_doc * Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height()));
+        let whole = places.iter().all(|place| place.is_finite() && place.determinant().abs() > 1e-12);
+        if let Some(link) = link.filter(|_| whole) {
+            let GState { opacity, blend, knockout_shape, .. } = self.gs;
+            self.unread_links.push((start, UnreadLink { id, link, places, opacity, blend, knockout_shape }));
+        } else {
+            self.unlinked.extend(start);
+        }
+        Ok(true)
+    }
+
     /// Places a legacy placeholder and notes any included copy it leaves out.
     fn place_legacy_placeholder(&mut self, m: Affine, b: Rect, raster: bool, link: LinkInfo, hidden: bool, included: bool) -> Result<(), String> {
         if !self.place_without_pixels(m, b, raster, link, hidden)? {
-            self.unreadable("placed files", hidden);
+            self.unread_object(PLACED_FILES, hidden);
         } else if included {
             self.warn(PLACED_COPIES_LEFT_OUT);
         }
@@ -1805,19 +1868,18 @@ impl<'a> Reader<'a> {
     /// keeps the bytes. Not read without that box.
     fn placed_eps(&mut self, m: Affine, path: String, eps: Vec<u8>, folder: Option<String>, hidden: bool) -> Option<(PlacedDocument, ImageBlob)> {
         let Some(b) = eps_box(&eps) else {
-            self.unread_object("placed files", hidden);
+            self.unread_object(PLACED_FILES, hidden);
             return None;
         };
         // The placed document's box runs down from the file's top left corner.
         let xf = self.space() * m * Affine::new([1.0, 0.0, 0.0, -1.0, b.x0, b.y1]);
         if !xf.as_coeffs().iter().all(|v| v.is_finite()) || xf.determinant().abs() < 1e-12 {
-            self.unread_object("placed files", hidden);
+            self.unread_object(PLACED_FILES, hidden);
             return None;
         }
         let hash = hash_bytes(&eps);
         let key = key_for(&hash, 1, false, PageBox::Crop);
-        let mut link = LinkInfo::new(path);
-        link.relative = folder.and_then(|f| relative_path(&f, link.name()));
+        let mut link = linked_file(path, folder.as_deref());
         (link.page, link.size, link.hash) = (Some(1), u64::try_from(eps.len()).ok(), Some(hash));
         let blob = ImageBlob { mime: EPS_MIME.into(), bytes: Arc::new(eps), proxy: None, file_font: Default::default() };
         let placed = PlacedDocument {
@@ -2014,6 +2076,34 @@ fn ai_named(path: &str) -> bool {
     named_as(path, &["ai", "ait"])
 }
 
+/// Does the file at `path` have the name of an `.ai`, EPS or PDF file?
+fn document_named(path: &str) -> bool {
+    named_as(path, &["ai", "ait", "eps", "epsf", "pdf"])
+}
+
+/// The link of the placed raster file `place`. `None` for a file of another kind, and for one without a path or whose bytes
+/// the data includes, or for an unterminated record.
+fn raster_link(place: Place) -> Option<LinkInfo> {
+    if place.unterminated || !place.raster || place.included || place.path.is_empty() || document_named(&place.path) {
+        return None;
+    }
+    Some(linked_file(place.path, place.folder.as_deref()))
+}
+
+/// The files `links`, in reading order, each with where the top-level object it is in starts: a list for each of those
+/// objects, those at `unlinked` left out, and one for each file directly in a layer.
+pub(super) fn links_by_object(links: Vec<(Option<usize>, UnreadLink)>, unlinked: &HashSet<usize>) -> Vec<Vec<UnreadLink>> {
+    let mut objects: Vec<(Option<usize>, Vec<UnreadLink>)> = vec![];
+    for (start, link) in links {
+        match objects.last_mut().filter(|(last, _)| start.is_some() && *last == start) {
+            Some((_, links)) => links.push(link),
+            None => objects.push((start, vec![link])),
+        }
+    }
+    objects.retain(|(start, _)| start.is_none_or(|start| !unlinked.contains(&start)));
+    objects.into_iter().map(|(_, links)| links).collect()
+}
+
 /// Does the file name at the end of `path` (`/` or `\` separators) end in one of `extensions`, any case?
 fn named_as(path: &str, extensions: &[&str]) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -2052,6 +2142,14 @@ pub(super) fn relative_path(folder: &str, name: &str) -> Option<String> {
         return Some(name.to_string());
     }
     Some(format!("{}/{name}", folder.trim_end_matches('/')))
+}
+
+/// The link to the file at `path`, as the data stores it. Its path relative to the document's folder is
+/// the one that `folder` gives ([`relative_path`]).
+fn linked_file(path: String, folder: Option<&str>) -> LinkInfo {
+    let mut link = LinkInfo::new(path);
+    link.relative = folder.and_then(|folder| relative_path(folder, link.name()));
+    link
 }
 
 /// The image key of a linked image of the file at `path` that shows `blob` (its preview or a

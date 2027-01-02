@@ -589,9 +589,10 @@ impl EditingCopy<'_> {
         }
         use_symbols(data, visible, own_palette, page, &style_inks, warnings, &mut read);
         use_variables(data, visible, warnings, &mut read);
-        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is, and
-        // the pages were placed at the scale of the grid, which is that of their trim boxes.
-        let pages = board_scale(&boards, visible, units);
+        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is with
+        // the trim box at one place in all pages, and the pages were placed at the scale of the grid, which is
+        // that of their trim boxes.
+        let pages = board_scale(&boards, visible, units).filter(|_| !self.pdf_part.trims_apart);
         let in_place = |k: f64| pages == Some(k) && page_moves(&boards, visible, k).iter().all(|v| v.hypot() <= 0.5);
         let trim_sizes = trim.and_then(|t| t.sizes.as_deref());
         if boards.len() <= 1 || page_scale(visible, unit, canvas, &boards, trim_sizes).is_some_and(in_place) {
@@ -967,6 +968,8 @@ struct PdfPart {
     art_pages: vectorcraft_pdf::ArtPages,
     /// The units of its pages ([`AiLayers::with_page_units`]), empty when they aren't known.
     page_units: Vec<f64>,
+    /// Whether the trim box isn't at one place in its pages ([`AiLayers::with_trims_apart`]).
+    trims_apart: bool,
 }
 
 struct AlonePageFrames {
@@ -1023,6 +1026,13 @@ impl AiLayers {
     /// whose page isn't known is taken for the page with most of it.
     pub fn with_art_pages(mut self, art_pages: vectorcraft_pdf::ArtPages) -> Self {
         self.pdf_part.art_pages = art_pages;
+        self
+    }
+
+    /// Whether the trim box is at another place in one page of the PDF part than in the first
+    /// ([`vectorcraft_pdf::ImportReport::trims_apart`]).
+    pub fn with_trims_apart(mut self, apart: bool) -> Self {
+        self.pdf_part.trims_apart = apart;
         self
     }
 

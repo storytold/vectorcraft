@@ -160,7 +160,7 @@ checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
  "cipher 0.5.2",
  "cpubits",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -624,7 +624,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -961,7 +961,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "rand_core",
 ]
 
@@ -1189,9 +1189,9 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -3184,7 +3184,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
@@ -5351,7 +5351,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
 ]
 
 [[package]]
@@ -7948,7 +7948,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "digest 0.11.3",
 ]
 
@@ -9141,7 +9141,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "winapi-util",
 ]
@@ -9183,7 +9183,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tiff",
@@ -9260,12 +9260,12 @@ dependencies = [
  "getrandom 0.4.3",
  "harfrust 0.13.3",
  "hayro-ccitt",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "image",
  "keyring-core",
  "kurbo",
  "log",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "proptest",
  "regex",
  "regex-syntax",
@@ -9274,7 +9274,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "skrifa 0.47.0",
  "thiserror 2.0.21",
  "tiff",
@@ -9343,7 +9343,7 @@ dependencies = [
  "log",
  "same-file",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "vectorcraft-doc",
  "vectorcraft-engine-base",
@@ -9431,7 +9431,7 @@ dependencies = [
  "rustix 1.1.6",
  "ruzstd",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "skrifa 0.47.0",
  "tiff",
  "tiny-skia 0.12.0",
@@ -9633,7 +9633,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
@@ -9856,12 +9856,12 @@ dependencies = [
  "krilla",
  "kurbo",
  "log",
- "md-5 0.10.6",
+ "md-5 0.11.0",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "siphasher",
  "skrifa 0.47.0",
  "smallvec",
@@ -9899,7 +9899,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "svgtypes",
  "thiserror 2.0.21",
  "vectorcraft-color",
@@ -10019,6 +10019,7 @@ dependencies = [
  "flate2",
  "image",
  "kurbo",
+ "memchr",
  "proptest",
  "serde",
  "serde_json",
@@ -10239,7 +10240,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
  "toml",
  "vectorcraft-apischema",

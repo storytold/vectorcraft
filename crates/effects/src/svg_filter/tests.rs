@@ -55,6 +55,8 @@ fn a_filter_blurs_when_a_blur_reaches_its_result() {
         (r#"<feGaussianBlur stdDeviation="4 8"/>"#, true),
         (r#"<feGaussianBlur stdDeviation="0"/>"#, false),
         ("<feGaussianBlur/>", false),
+        (r#"<feGaussianBlur stdDeviation="4 4 4"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="-4"/>"#, false),
         (r#"<feDropShadow dx="2"/>"#, true),
         (r#"<feDropShadow dx="2" stdDeviation="0"/>"#, false),
         (r#"<feGaussianBlur stdDeviation="4"/><feOffset dx="2"/>"#, true),
@@ -74,6 +76,21 @@ fn a_filter_blurs_when_a_blur_reaches_its_result() {
     ] {
         let f = filter(json!({ "xml": format!(r#"<filter id="f">{primitives}</filter>"#) }));
         assert_eq!(f.blurs(), blurs, "{primitives}");
+    }
+}
+
+/// The widest blur of a filter, which makes its canvas coarser at high zoom, can be a shadow's default one.
+#[test]
+fn a_filters_blur_includes_the_default_shadow_deviation() {
+    for (primitive, expected) in [
+        ("<feDropShadow/>", 2.0),
+        (r#"<feDropShadow stdDeviation="2"/>"#, 2.0),
+        ("<feGaussianBlur/>", 0.0),
+        (r#"<feGaussianBlur stdDeviation="3 5"/>"#, 5.0),
+        (r#"<feGaussianBlur stdDeviation="3 5 9"/>"#, 0.0),
+    ] {
+        let xml = format!(r#"<filter id="f">{primitive}</filter>"#);
+        assert_eq!(filter(json!({ "xml": xml })).blur, expected, "{primitive}");
     }
 }
 
@@ -592,6 +609,309 @@ fn a_coarse_subregion_that_does_not_cut_the_result_is_not_grown() {
     assert!((256.0 * 0.9..=400.0 * 1.05).contains(&uncut), "cut at the coarse pixels: {uncut}");
 }
 
+/// A view `w` pixels wide, four pixels to a unit, turned or mirrored `by` about its middle, which is
+/// the document's origin, at a raster effects resolution whose pixels are `line` units wide.
+fn turned_space(w: usize, by: Affine, line: f64) -> PixelSpace {
+    let middle = 0.5 * w as f64;
+    PixelSpace { to_doc: by * Affine::scale(0.25) * Affine::translate((-middle, -middle)), ..space(w, w, 0.25, line) }
+}
+
+/// A blue square of 16 pixels in the middle of a transparent raster `w` wide.
+fn middle_square(w: usize) -> Vec<u8> {
+    blue_square(w, (w - 16) / 2)
+}
+
+const QUARTER: f64 = std::f64::consts::FRAC_PI_2;
+const EIGHTH: f64 = std::f64::consts::FRAC_PI_4;
+
+/// In a turned or mirrored view, offsets move the art along the filter's own axes: 4 units to the
+/// right and 1 down in the document, at the view's resolution and on pixels four times as coarse.
+/// The first and the last filter run along the view's rows and columns, the second along its own axes.
+#[test]
+fn offsets_follow_a_turned_or_mirrored_view() {
+    let w = 120;
+    for (by, (x, y)) in [
+        (Affine::rotate(QUARTER), (4.0, -16.0)),
+        (Affine::rotate(2.0 * QUARTER), (-16.0, -4.0)),
+        (Affine::scale_non_uniform(-1.0, 1.0), (-16.0, 4.0)),
+        (Affine::rotate(EIGHTH), (14.14, -8.49)),
+    ] {
+        for (primitives, share) in [
+            (r#"<feOffset dx="4" dy="1"/>"#, 1.0),
+            (r#"<feColorMatrix type="saturate" values="1" result="m"/><feOffset in="m" dx="4" dy="1"/>"#, 1.0),
+            // The object stays and its shadow moves, so the middle of both moves half as far.
+            (r##"<feDropShadow stdDeviation="0" flood-color="#ff0000" dx="4" dy="1"/>"##, 0.5),
+        ] {
+            let xml = format!(r#"<filter id="O" x="-4" y="-4" width="9" height="9">{primitives}</filter>"#);
+            for line in [0.25, 1.0] {
+                let mut data = middle_square(w);
+                let before = middle(&data, w).0;
+                filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, by, line));
+                let (moved, wanted) = (middle(&data, w).0 - before, craft_geom::Vec2::new(x, y) * share);
+                // Half a pixel of the filter's own each way, which is `4.0 * line` of the view's.
+                let most = share * 2.0 * line * std::f64::consts::SQRT_2 + 0.3;
+                assert!((moved - wanted).hypot() < most, "{by:?}, {primitives}, pixels of {line} units: moved by {moved:?}, not {wanted:?}");
+            }
+        }
+    }
+}
+
+/// Offsets in units of the object's box follow a turned view too: one and a quarter of a box of 16
+/// pixels, in a view turned a quarter turn. On pixels four times as coarse the box is still the object's,
+/// 6 pixels wide, and not that of the two coarse pixels it touches.
+#[test]
+fn offsets_in_the_objects_box_follow_a_turned_view() {
+    let w = 120;
+    let xml = r#"<filter id="O" primitiveUnits="objectBoundingBox" x="-4" y="-4" width="9" height="9"><feOffset dx="1" dy="0.25"/></filter>"#;
+    let mut data = middle_square(w);
+    let before = middle(&data, w).0;
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(QUARTER), 0.25));
+    let moved = middle(&data, w).0 - before;
+    assert!((moved - craft_geom::Vec2::new(4.0, -16.0)).hypot() < 0.3, "moved by {moved:?}");
+
+    let xml = r#"<filter id="O" primitiveUnits="objectBoundingBox" x="-4" y="-4" width="11" height="9"><feOffset dx="5"/></filter>"#;
+    let mirror = Affine::scale_non_uniform(-1.0, 1.0);
+    let mut data = image(w, w, |x, y| if (58..64).contains(&x) && (58..64).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+    let before = middle(&data, w).0;
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, mirror, 1.0));
+    let moved = middle(&data, w).0 - before;
+    assert!((moved - craft_geom::Vec2::new(-30.0, 0.0)).hypot() < 3.0, "moved by {moved:?} on the coarse canvas");
+}
+
+/// A blur along x alone keeps that axis in a view turned a quarter turn, as a shadow's does: it
+/// spreads the art up and down in the view and not to its sides.
+#[test]
+fn an_uneven_blur_follows_a_turned_view() {
+    let w = 120;
+    for primitive in [r#"<feGaussianBlur stdDeviation="2 0"/>"#, r#"<feDropShadow dx="0" dy="0" stdDeviation="2 0"/>"#] {
+        let xml = format!(r#"<filter id="B" x="-4" y="-4" width="9" height="9">{primitive}</filter>"#);
+        let mut data = middle_square(w);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(QUARTER), 0.25));
+        // The ninth pixel past each edge: one standard deviation is eight.
+        let [above, below, left, right] = [(60, 43), (60, 76), (43, 60), (76, 60)].map(|(x, y)| at(&data, w, x, y)[3]);
+        assert!(above > 20 && below > 20, "{primitive}: {above} above, {below} below");
+        assert_eq!((left, right), (0, 0), "{primitive}: beside the art");
+    }
+}
+
+/// An even blur of a filter in a view that is scaled unevenly and turned spreads the art twice as far along
+/// one diagonal of the view as along the other.
+#[test]
+fn a_blur_follows_a_view_turned_and_scaled_unevenly() {
+    let w = 120;
+    // One unit along x is 4 pixels up and to the right, and one along y 8 pixels down and to the right.
+    let to_doc = Affine::scale_non_uniform(0.25, 0.125) * Affine::rotate(EIGHTH) * Affine::translate((-60.0, -60.0));
+    for primitive in [r#"<feGaussianBlur stdDeviation="1"/>"#, r#"<feDropShadow dx="0" dy="0" stdDeviation="1"/>"#] {
+        let xml = format!(r#"<filter id="B" x="-4" y="-4" width="9" height="9">{primitive}</filter>"#);
+        let mut data = middle_square(w);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &PixelSpace { to_doc, ..space(w, w, 0.25, 0.125) });
+        // Past the corners of the square, where a Gaussian blur leaves an alpha of 42 along y and 5 along x.
+        // Spread alike along both, it would leave 21 past each corner.
+        let [down, up, right, left] = [(71, 71), (48, 48), (71, 48), (48, 71)].map(|(x, y)| at(&data, w, x, y)[3]);
+        assert!(down.min(up) > 30, "{primitive}: {down} and {up} along y");
+        assert!(right.max(left) < 12, "{primitive}: {right} and {left} along x");
+    }
+}
+
+/// In a view turned an eighth of a turn, the subregion of a flood that another primitive reads is
+/// its square of 4 units, turned, and not the upright box around that.
+#[test]
+fn a_subregion_turns_with_the_view() {
+    let w = 56;
+    let xml = r##"<filter id="F" filterUnits="userSpaceOnUse" x="-6" y="-6" width="12" height="12"><feFlood flood-color="#ff0000" x="-2" y="-2" width="4" height="4" result="f"/><feMerge><feMergeNode in="f"/></feMerge></filter>"##;
+    for line in [0.25, 1.0] {
+        let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(EIGHTH), line));
+        let (after, drawn) = middle(&data, w);
+        assert!(after.distance(Point::new(28.0, 28.0)) < 1.0, "pixels of {line} units: drawn around {after:?}");
+        assert!((drawn / 256.0 - 1.0).abs() < 0.05, "pixels of {line} units: {drawn} pixels");
+    }
+}
+
+/// In a view turned an eighth of a turn, the region cuts the object before an offset moves it: the strip that
+/// the object leaves at the region's start is clear, and not filled by art from outside the region.
+#[test]
+fn a_turned_region_clips_the_source_before_an_offset() {
+    let w = 56;
+    let xml = r#"<filter id="O" filterUnits="userSpaceOnUse" x="-2" y="-2" width="4" height="4"><feOffset dx="1" dy="0"/></filter>"#;
+    let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(EIGHTH), 0.25));
+    assert_eq!(at(&data, w, 23, 32)[3], 0);
+    assert_eq!(at(&data, w, 29, 26), [0, 0, 255, 255]);
+}
+
+/// In a view turned an eighth of a turn, the default region is 1.2 times the object's box in the
+/// document: here the box around a square turned in it, with a side of √2 times the square's. A flood
+/// fills that region, and not the upright box around it.
+#[test]
+fn a_region_turns_with_the_view() {
+    let w = 64;
+    let xml = r##"<filter id="F"><feFlood flood-color="#ff0000"/></filter>"##;
+    for line in [0.25, 1.0] {
+        let mut data = middle_square(w);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(EIGHTH), line));
+        let (after, drawn) = middle(&data, w);
+        assert!(after.distance(Point::new(32.0, 32.0)) < 0.5, "pixels of {line} units: drawn around {after:?}");
+        let pixels = 1.44 * 2.0 * 256.0;
+        assert!((drawn / pixels - 1.0).abs() < 0.03, "pixels of {line} units: {drawn} pixels, not {pixels}");
+    }
+}
+
+/// In a turned view the object keeps the view's pixels under a filter that only changes its colors,
+/// and over a shadow whose offset moves a blurred result: that one runs on turned pixels, and the
+/// object is drawn over it afterwards.
+#[test]
+fn a_filter_in_a_turned_view_keeps_the_objects_pixels() {
+    let w = 64;
+    // Columns one view pixel wide, alternately opaque and clear.
+    let stripes = |color: [u8; 4]| image(w, w, |x, y| if (24..40).contains(&x) && (24..40).contains(&y) && x % 2 == 0 { color } else { [0; 4] });
+    let view = turned_space(w, Affine::rotate(EIGHTH), 0.25);
+    let swap = r#"<filter id="S" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 1 0"/></filter>"#;
+    let mut data = stripes([0, 0, 255, 255]);
+    filter(json!({ "xml": swap })).apply(&mut data, w, w, &view);
+    let off = data.iter().zip(stripes([255, 0, 0, 255])).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(off.is_some_and(|d| d <= 1), "blue and red change places, pixel for pixel: {off:?}");
+    for shadow in [
+        r#"<feGaussianBlur in="SourceAlpha" stdDeviation="0.5"/><feOffset dx="4" result="s"/><feMerge><feMergeNode in="s"/><feMergeNode in="SourceGraphic"/></feMerge>"#,
+        r#"<feDropShadow dx="4" dy="0" stdDeviation="0.5"/>"#,
+    ] {
+        let xml = format!(r#"<filter id="D" x="-4" y="-4" width="9" height="9">{shadow}</filter>"#);
+        let mut data = stripes([0, 0, 255, 255]);
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &view);
+        assert_eq!(at(&data, w, 30, 30), [0, 0, 255, 255], "{shadow}: the object's own pixel");
+        // Four units along x are 11 pixels to the right and 11 up in this view.
+        let middle_of_shadow = at(&data, w, 43, 20)[3];
+        assert!(middle_of_shadow > 60, "{shadow}: the shadow's middle: {middle_of_shadow}");
+    }
+}
+
+/// The object keeps its own pixels at a zoom whose scale and its inverse don't multiply to one in the
+/// 32-bit numbers the filter is drawn with, 33.33% here: it is not smoothed.
+#[test]
+fn a_filter_keeps_the_objects_pixels_at_an_uneven_zoom() {
+    let w = 64;
+    let stripes = |color: [u8; 4]| image(w, w, |x, y| if (24..40).contains(&x) && (24..40).contains(&y) && x % 2 == 0 { color } else { [0; 4] });
+    let px = 100.0 / 33.33;
+    let swap = r#"<filter id="S" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 1 0"/></filter>"#;
+    let mut data = stripes([0, 0, 255, 255]);
+    filter(json!({ "xml": swap })).apply(&mut data, w, w, &space(w, w, px, px));
+    let off = data.iter().zip(stripes([255, 0, 0, 255])).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(off.is_some_and(|d| d <= 1), "blue and red change places, pixel for pixel: {off:?}");
+}
+
+/// The blur of a shadow is cut at the filter's region before the shadow moves, in a turned view as in an
+/// upright one: moved 3 units to the left, it ends 3 units before the region's right edge.
+#[test]
+fn a_shadow_is_cut_at_the_region_before_it_moves() {
+    let w = 64;
+    let xml = r#"<filter id="S" filterUnits="userSpaceOnUse" x="-4.25" y="-6" width="8.5" height="12"><feDropShadow dx="-3" dy="0" stdDeviation="3"/></filter>"#;
+    for by in [Affine::IDENTITY, Affine::rotate(EIGHTH)] {
+        let view = turned_space(w, by, 0.25);
+        // A square with a side of 8 units along the document's axes.
+        let in_square = |x: usize, y: usize| {
+            let p = view.to_doc * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            p.x.abs() < 4.0 && p.y.abs() < 4.0
+        };
+        let mut data = image(w, w, |x, y| if in_square(x, y) { [0, 0, 255, 255] } else { [0; 4] });
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &view);
+        let alpha = |x: f64, y: f64| {
+            let p = view.to_doc.inverse() * Point::new(x, y);
+            at(&data, w, p.x as usize, p.y as usize)[3]
+        };
+        // Both are half a unit above the square. The alpha of a shadow that isn't cut is about 80 and 40 there.
+        let (shadow, past) = (alpha(-1.0, -4.5), alpha(2.0, -4.5));
+        assert!((45..100).contains(&shadow) && past <= 3, "{by:?}: {shadow} in the shadow, {past} past its end");
+    }
+}
+
+/// In a view turned by a few degrees, a flood at the view's own resolution fills the pixels that the far
+/// edge of its region runs through, as far as the region covers them.
+#[test]
+fn a_filter_in_a_slightly_turned_view_reaches_its_far_edge() {
+    let w = 64;
+    let xml = r##"<filter id="F" filterUnits="userSpaceOnUse" x="-6" y="-6" width="12.1578" height="12"><feFlood flood-color="#ff0000"/></filter>"##;
+    let mut data = middle_square(w);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(0.05), 0.25));
+    // The box around the region runs from 6.83 to 57.80 in the view: 51 pixels from the one it starts in
+    // leave out the last.
+    for (x, y, covered) in [(57, 45, 86), (57, 53, 188), (56, 50, 255), (57, 57, 0)] {
+        let alpha = at(&data, w, x, y)[3];
+        assert!(alpha.abs_diff(covered) < 24, "pixel ({x}, {y}): {alpha}, not {covered}");
+    }
+}
+
+/// A last `feDropShadow` of the object is taken apart into its four primitives without the object. One of
+/// something else, one with a subregion of its own and one in units of the object's box run whole.
+#[test]
+fn a_drop_shadow_of_the_object_is_drawn_under_it() {
+    let boxed = r#"primitiveUnits="objectBoundingBox""#;
+    for (attributes, primitives, left) in [
+        ("", "<feDropShadow/>", Some(4)),
+        ("", r#"<feFlood/><feDropShadow in="SourceGraphic"/>"#, Some(5)),
+        ("", "<feFlood/><feDropShadow/>", None),
+        ("", r#"<feDropShadow in="SourceAlpha"/>"#, None),
+        ("", r#"<feDropShadow x="0" width="4"/>"#, None),
+        (boxed, "<feDropShadow/>", None),
+    ] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="f" {attributes}>{primitives}</filter>"#) }));
+        assert_eq!(f.under.map(|u| u.primitives), left, "{attributes} {primitives}");
+    }
+    // On coarser pixels it is the shadow that `feDropShadow` draws, moved, colored and cut at the region, also
+    // when it takes its color and opacity from the filter element.
+    let w = 64;
+    let quarter = r#"flood-color="rgba(255,0,0,0.5)" flood-opacity="50%""#;
+    for (around, own) in [("", quarter), (quarter, r#"flood-color="inherit" flood-opacity="inherit""#)] {
+        let shadow = format!(r#"<feDropShadow dx="3" dy="-2" stdDeviation="1 2" {own}/>"#);
+        let xml = format!(r#"<filter id="S" x="-0.5" y="-0.5" width="2" height="2" {around}>{shadow}</filter>"#);
+        let mut f = filter(json!({ "xml": xml }));
+        let (mut apart, mut whole) = (middle_square(w), middle_square(w));
+        f.apply(&mut apart, w, w, &space(w, w, 0.25, 1.0));
+        f.under = None;
+        f.apply(&mut whole, w, w, &space(w, w, 0.25, 1.0));
+        // Past the coarse pixels around the object, whose edge is sharp in one of them alone.
+        let beside: Vec<(usize, usize)> =
+            (0..w).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|(x, y)| !(20..44).contains(x) || !(20..44).contains(y)).collect();
+        let off =
+            beside.iter().map(|&(x, y)| at(&apart, w, x, y).into_iter().zip(at(&whole, w, x, y)).map(|(a, b)| a.abs_diff(b)).max()).max().flatten();
+        assert!(off.is_some_and(|d| d <= 2), "{own}: the shadow in parts is the whole one: {off:?}");
+        let [red, _, _, alpha] = at(&apart, w, 45, 24);
+        assert!((30..55).contains(&alpha) && red == alpha, "{own}: a red shadow of a quarter of full strength: {red} of {alpha}");
+    }
+}
+
+/// A filter that works pixel by pixel, or that moves the object itself or blurs it evenly, draws the
+/// same on pixels that are turned against its user space. A shadow that moves what it has blurred does
+/// not.
+#[test]
+fn filters_that_draw_the_same_on_turned_pixels() {
+    for (primitives, same) in [
+        (r#"<feColorMatrix type="saturate" values="0"/>"#, true),
+        (r#"<feFlood/><feComposite in2="SourceAlpha" operator="in"/>"#, true),
+        (r#"<feOffset dx="2"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="2"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="2 2"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="2 3"/>"#, false),
+        // A list of more than two numbers is no blur, and a negative number is none along its axis.
+        (r#"<feGaussianBlur stdDeviation="2 3 4"/>"#, true),
+        (r#"<feDropShadow stdDeviation="2 3 4"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="-2 0"/>"#, true),
+        // Without attributes a shadow is blurred by 2 and moves by 2 each way.
+        ("<feDropShadow/>", false),
+        (r#"<feDropShadow dx="0"/>"#, false),
+        (r#"<feDropShadow dx="0" dy="0"/>"#, true),
+        (r#"<feDropShadow stdDeviation="0"/>"#, true),
+        (r#"<feDropShadow dx="0" dy="0" stdDeviation="2 0"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>"#, true),
+        (r#"<feGaussianBlur stdDeviation="2"/><feOffset dx="2"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="2"/><feOffset in="SourceAlpha" dx="2"/>"#, true),
+        (r#"<feFlood x="1" width="2"/>"#, false),
+        (r#"<feMorphology radius="1"/>"#, false),
+    ] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="f">{primitives}</filter>"#) }));
+        assert_eq!(f.any_way, same, "{primitives}");
+    }
+}
+
 /// The subregions of a filter in a view turned a quarter or a half turn go to the lines between the
 /// pixels that they lie nearest to, as in an unturned one.
 #[test]
@@ -811,6 +1131,20 @@ fn a_turned_filter_measures_box_units_against_the_box_in_its_user_space() {
     }
 }
 
+/// A faint pixel lost to averaging still bounds a flood on a turned canvas.
+#[test]
+fn a_turned_coarse_flood_stays_near_a_faint_source() {
+    let w = 64;
+    let (x, y) = (w / 2 + 1, w / 2 - 2);
+    let mut data = image(w, w, |i, j| if (i, j) == (x, y) { [0, 0, 0, 1] } else { [0; 4] });
+    let xml = r#"<filter id="F" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood/></filter>"#;
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &turned_space(w, Affine::rotate(QUARTER), 1.0));
+    let bounds = drawn_box(&data, w, w).unwrap();
+    let (x0, y0, x1, y1) = bounds;
+    assert!(x0 >= x - 8 && y0 >= y - 8 && x1 <= x + 9 && y1 <= y + 9, "{bounds:?}");
+    assert!(at(&data, w, x, y)[3] > 1, "the flood drew over the source");
+}
+
 /// SVG import stores a filter's user space again only when `scale` and `axes` together stay within
 /// what it holds: each alone can be valid while their product is not.
 #[test]
@@ -901,12 +1235,13 @@ fn runs_no_finer_than_the_raster_effects_resolution() {
     assert!(a < 255 && b > 0, "four view pixels to a raster pixel: the stripes blend ({a}, {b})");
 }
 
-/// A glow from the object's own colors under the object: the blur of the source, then the source
-/// over it, as `feMerge`, `feComposite` and `feBlend` write it.
-const GLOWS: [&str; 3] = [
+/// A blur of the source with the source over it, as `feMerge`, `feComposite` and `feBlend` write it, in the
+/// object's own colors, and as `feDropShadow` does, in black.
+const GLOWS: [&str; 4] = [
     r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
     r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feComposite in="SourceGraphic" in2="b"/></filter>"#,
     r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feBlend in="SourceGraphic" in2="b" mode="normal"/></filter>"#,
+    r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feDropShadow dx="0" dy="0" stdDeviation="0.5"/></filter>"#,
 ];
 
 /// Columns one view pixel wide, alternately opaque blue and clear, after `xml` runs with four view
@@ -1557,6 +1892,24 @@ fn an_attribute_selector_styles_a_filter_with_that_attribute() {
     }
 }
 
+/// An element around a filter that only sets `display` does not style the filter. One that sets any other
+/// property may.
+#[test]
+fn the_display_of_an_element_around_a_filter_does_not_style_it() {
+    let depends = |style: &str| {
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><g style=\"{style}\"><filter id=\"a\"><feFlood/></filter></g></svg>");
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        let f = doc.descendants().find(|n| n.tag_name().name() == "filter").unwrap();
+        depends_on_styles(f, &Styles::of(&doc))
+    };
+    for style in ["display:none!important", " Display : none ; display:inline;", ""] {
+        assert!(!depends(style), "{style:?}");
+    }
+    for style in ["color:red", "display:none;flood-color:red", "display:none;/*;*/color:red", "--display:none"] {
+        assert!(depends(style), "{style:?}");
+    }
+}
+
 #[test]
 fn filters_of_reads_at_most_256_filters() {
     let many = format!(
@@ -1968,6 +2321,18 @@ fn values_svg_1_1_lacks_are_written_as_resvg_draws_them() {
         Some(
             r##"<filter id="c" color="#00ff00"><feFlood flood-color="#000000" flood-opacity="0"/><feDiffuseLighting lighting-color="#0000ff"><feDistantLight/></feDiffuseLighting></filter>"##
         )
+    );
+    // The color and opacity that a flood inherits are those of the filter element, and the defaults where it has none.
+    assert_eq!(
+        written(
+            r#"<filter id="c" flood-color="rgba(255,0,0,0.5)" flood-opacity="50%"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>"#
+        )
+        .as_deref(),
+        Some(r##"<filter id="c" flood-color="#ff0000" flood-opacity="0.25098"><feFlood flood-color="#ff0000" flood-opacity="0.25098"/></filter>"##)
+    );
+    assert_eq!(
+        written(r#"<filter id="c"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>"#).as_deref(),
+        Some(r#"<filter id="c"><feFlood/></filter>"#)
     );
     // Image scaling as an SVG 1.1 keyword.
     let data = format!("data:image/png;base64,{}", base64(&png_claiming(2, 2)));

@@ -6,9 +6,10 @@
 //! a text gives way to a group with the placeholder of the text as it shows it, and one that does so
 //! to a text in what it shows (a `<g>`, a `<symbol>`, another `<use>`) links to a copy of that
 //! element, in a `<defs>` at the end of the SVG, which holds the placeholders of the texts there.
-//! The rest of the copy is as the element is written, with no ids. A copy stands in another place,
-//! where rules match differently, so the prepass writes what the style sheets set in `style`
-//! attributes first ([`needs_inline_styles`]).
+//! A `<use>` in another viewport, or one that gives what it shows another size, does the same for a
+//! text with lengths in percent. The rest of the copy is as the element is written, with no ids. A copy
+//! stands in another place, where rules match differently, so the prepass writes what the style sheets
+//! set in `style` attributes first ([`needs_inline_styles`]).
 
 use super::super::budget::{is_part, link_target, svg_name};
 use super::super::prepass::tag_name_end;
@@ -53,6 +54,31 @@ pub(in crate::import) fn needs_inline_styles(xml: &roxmltree::Document) -> bool 
     let ids = first_ids(xml);
     let holders = holding(xml, &ids, |n| is_text(&n));
     xml.descendants().filter(is_use).filter_map(|u| link_target(u, &ids)).any(|t| !is_text(&t) && holders.contains(&t.id()))
+}
+
+/// The `<use>` elements of `xml` outside clip paths that show a text: those that link to one, and those
+/// that link to one of these.
+pub(in crate::import) fn uses_of_texts(xml: &roxmltree::Document) -> HashSet<roxmltree::NodeId> {
+    let mut found = HashSet::new();
+    if !xml.descendants().any(|n| is_use(&n)) {
+        return found;
+    }
+    let ids = first_ids(xml);
+    let mut shown_by: HashMap<roxmltree::NodeId, Vec<XNode>> = HashMap::new();
+    let mut todo = vec![];
+    for u in xml.descendants().filter(is_use) {
+        match link_target(u, &ids) {
+            Some(target) if is_text(&target) => todo.push(u),
+            Some(target) => shown_by.entry(target.id()).or_default().push(u),
+            None => {}
+        }
+    }
+    while let Some(u) = todo.pop() {
+        if found.insert(u.id()) {
+            todo.extend(shown_by.remove(&u.id()).into_iter().flatten());
+        }
+    }
+    found
 }
 
 /// Does `xml` have a style sheet usvg reads with anything in it?
@@ -356,8 +382,8 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     inst: &'r mut Instances,
     edits: &'r mut Vec<(Range<usize>, String)>,
     warnings: &'r mut Vec<String>,
-    /// The copy made of each element for what it inherits ([`Ctx::environment`]); `None` where the
-    /// element itself serves.
+    /// The copy made of each element for what it passes on to its texts ([`Ctx::environment`]); `None`
+    /// where the element itself serves.
     copies: HashMap<(roxmltree::NodeId, usize), Option<usize>>,
     /// The elements an entity holds part of, which can't be copied.
     divided: HashSet<roxmltree::NodeId>,
@@ -377,7 +403,7 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     made: usize,
 }
 
-impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
+impl<'r, 'a, 'i, 'b, 'j> Uses<'r, 'a, 'i, 'b, 'j> {
     /// What `<use>` `u` in the styles `cx` shows in place of what it links to; `None` where that
     /// serves as it is.
     fn shown(&mut self, cx: &Ctx, u: XNode<'a, 'i>) -> Option<Shown> {
@@ -388,15 +414,33 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         (i != shared).then_some(Shown::Text(i))
     }
 
-    /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands? For one that
-    /// shows a container, what it passes on tells: comparing copies would write one for each place.
+    /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands, or place it
+    /// otherwise? Where a length in percent places one, a text has slots of its own in each viewport
+    /// ([`Ctx::environment`]), so those tell both. For a `<use>` that shows a container, what that passes
+    /// on to its texts tells: comparing copies would write one for each place.
     fn differs(&mut self, cx: &Ctx, u: XNode<'a, 'i>) -> bool {
         let Some(target) = link_target(u, &self.ids).filter(|t| self.reader.shows(t)) else { return false };
         if self.slot_of.contains_key(&target.id()) {
             return self.shown(cx, u) != self.shown(self.cx, u);
         }
-        self.holders.contains(&target.id())
-            && self.styled.get(&u.id()).is_some_and(|style_u| cx.environment(*style_u) != self.cx.environment(*style_u))
+        if !self.holders.contains(&target.id()) {
+            return false;
+        }
+        let passed_on = |cx: &Ctx| self.as_shown(cx, u, target).map(|(shown, style_t)| shown.environment(style_t));
+        matches!((passed_on(cx), passed_on(self.cx)), (Some(there), Some(here)) if there != here)
+    }
+
+    /// The styles of element `c` and what it holds as `<use>` `u` in the styles `cx` shows it, and the
+    /// element of `style_xml` for `c`. `None` without one, and when the `<use>` is in or shown by `c`:
+    /// nothing can inherit from itself.
+    fn as_shown(&self, cx: &Ctx, u: XNode<'a, 'i>, c: XNode<'a, 'i>) -> Option<(Ctx, XNode<'b, 'j>)> {
+        let style_u = *self.styled.get(&u.id())?;
+        let style_c = match self.styled.get(&c.id()) {
+            Some(n) => *n,
+            None => self.style_ids.get(c.attribute("id")?).copied().filter(|n| n.tag_name() == c.tag_name())?,
+        };
+        let leads_back = cx.lineage(style_u).any(|a| a == style_c);
+        (!leads_back).then(|| (cx.instance(style_c, style_u), style_c))
     }
 
     /// The group that takes the place of `<use>` `u`, written with namespace prefix `q`, with the
@@ -445,22 +489,14 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         if !self.copying || !self.holders.contains(&c.id()) || self.left_out.has(u, c) {
             return None;
         }
-        let style_u = *self.styled.get(&u.id())?;
-        let style_c = match self.styled.get(&c.id()) {
-            Some(n) => *n,
-            None => self.style_ids.get(c.attribute("id")?).copied().filter(|n| n.tag_name() == c.tag_name())?,
-        };
-        // A longer way back to an element being shown: nothing can inherit from itself.
-        if cx.lineage(style_u).any(|a| a == style_c) {
-            return None;
-        }
-        let key = (c.id(), cx.environment(style_u));
-        if style_c.parent_element().is_some_and(|p| self.cx.environment(p) == key.1) {
+        let (shown, style_c) = self.as_shown(cx, u, c)?;
+        let key = (c.id(), shown.environment(style_c));
+        if self.cx.environment(style_c) == key.1 {
             return None;
         }
         // An entity holds it: each place that repeats it would show the same copy.
         if u.range().start < u.document().root_element().range().start {
-            self.refuse(&cx.instance(style_c, style_u), c, ENTITY);
+            self.refuse(&shown, c, ENTITY);
             return None;
         }
         if let Some(copy) = self.copies.get(&key) {
@@ -468,7 +504,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         }
         // `<use>` elements that lead back to this one find the element itself.
         self.copies.insert(key, None);
-        let copy = self.make_copy(&cx.instance(style_c, style_u), c);
+        let copy = self.make_copy(&shown, c);
         self.copies.insert(key, copy);
         copy
     }

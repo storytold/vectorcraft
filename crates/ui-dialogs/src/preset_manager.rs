@@ -37,6 +37,7 @@ use super::{flattener_presets, pdf_presets, print_presets};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::form;
+use crate::row_color::ColorForm;
 
 /// The columns of a preset manager: the list with its buttons, and the selected preset's details.
 pub(crate) const MANAGER_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
@@ -406,7 +407,7 @@ impl StackDialog for PresetManager {
         };
         set_param_field(params, values, field, value)?;
         let checked = values.get(field).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
-        let checked = form::json_value(Some(param), checked);
+        let checked = form::json_value(ColorForm::Command, Some(param), checked);
         self.queue(ManagerEvent::SetOption(field.to_owned(), checked));
         Ok(())
     }

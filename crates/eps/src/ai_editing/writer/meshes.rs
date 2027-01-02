@@ -47,7 +47,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{ColorMode, Document, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::copies::anchor_count;
 use super::{Writer, Xy};
@@ -181,6 +181,13 @@ impl Writer<'_> {
             return None;
         }
         self.mesh_art(NodeId(0), m).map(|a| a.record.is_some())
+    }
+
+    /// How `n` is written as a mesh ([`Self::mesh_art`]). `None` for an object that is no mesh too.
+    #[inline(never)]
+    pub(super) fn live_mesh(&self, n: &Node) -> Option<Box<MeshArt>> {
+        let NodeKind::Mesh(m) = &n.kind else { return None };
+        self.mesh_art(n.id, m).map(Box::new)
     }
 
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
@@ -454,8 +461,9 @@ impl Writer<'_> {
     /// does a mesh that stands for a gradient along or across a stroke in distorted art. Nothing is
     /// written when there is no room, or when the mesh reaches none of the region, which hides it.
     /// Writing a mesh charges its kept swatch name bytes and raises the spare for its temporary need.
-    pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
-        let MeshArt { region, objects, anchors, first, record } = art?;
+    #[inline(never)]
+    pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<Box<MeshArt>>, xy: Xy) -> Option<Box<MeshCut>> {
+        let MeshArt { region, objects, anchors, first, record } = *art?;
         if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_mesh(id, first, objects, anchors) {
             return None;
         }
@@ -474,7 +482,7 @@ impl Writer<'_> {
         self.set_object_xy(xy.object());
         self.body.push_str(&record.text);
         self.mesh_block();
-        cut
+        cut.map(Box::new)
     }
 
     /// Charges the kept swatch name bytes of a mesh written as `record`, and raises the spare for its
@@ -534,8 +542,10 @@ impl Writer<'_> {
 
     /// End the clipping group of the mesh just written ([`Self::write_mesh`]), when it is in one: the
     /// region it is cut to, opaque, as its clipping path. The art after it is cut again.
-    pub(super) fn end_mesh_cut(&mut self, cut: Option<MeshCut>) {
-        let Some(MeshCut { region, clip, at_q }) = cut else { return };
+    #[inline(never)]
+    pub(super) fn end_mesh_cut(&mut self, cut: Option<Box<MeshCut>>) {
+        let Some(cut) = cut else { return };
+        let MeshCut { region, clip, at_q } = *cut;
         self.state(false, false);
         self.set_object_xy(Xy::OPAQUE);
         self.end_cut(&region, at_q);

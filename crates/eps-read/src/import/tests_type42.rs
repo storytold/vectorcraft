@@ -442,11 +442,11 @@ fn moves_past_the_range_of_tracking_start_type_of_their_own() {
             .collect();
         assert_eq!(kinds, [true, true, false], "{off}");
     }
-    // The type keeps the color it was shown in, whatever the procedure sets.
+    // The type after such a gap has the color that the procedure sets.
     let set = "/Helvetica findfont 2 scalefont setfont 0 0 1 setrgbcolor 50 20 moveto";
     let fills = |show: &str| -> Vec<_> { texts(&read(&format!("{set} {show}"))).iter().map(|t| t.runs[0].style.fill.clone()).collect() };
-    let shown = fills("(A) show");
-    assert_eq!(fills("{ pop pop 30 0 rmoveto 1 0 0 setrgbcolor } (AB) kshow"), [shown.clone(), shown].concat());
+    let shown = fills("(A) show 30 0 rmoveto 1 0 0 setrgbcolor (B) show");
+    assert_eq!(fills("{ pop pop 30 0 rmoveto 1 0 0 setrgbcolor } (AB) kshow"), shown);
 }
 
 /// `kshow` runs its procedure between each two characters with their codes (PLRM 3rd ed.,
@@ -497,23 +497,75 @@ fn a_kshow_procedure_stroke_stays_above_live_type() {
     assert!(fill(stroked).is_none() && stroke(stroked).is_some(), "{stroked:#?}");
 }
 
+/// The letters that `kshow`'s procedure hides, on the null device or in a color that paints nothing, stay out
+/// of the document wherever they are in the string. The others are where `show` puts them.
 #[test]
-fn kshow_off_the_baseline_uses_each_letters_paint_and_matrix() {
-    let set = "/Helvetica findfont 20 scalefont setfont 0 0 1 setrgbcolor 20 40 moveto";
-    let adjust = "1 0 0 setrgbcolor 2 1 scale 0 6 rmoveto";
-    let separate = read(&format!("{set} (A) show {adjust} (B) show"));
-    let together = read(&format!("{set} {{ pop pop {adjust} }} (AB) kshow"));
-    let expected = texts(&separate);
-    let actual = texts(&together);
-    assert_eq!(expected.len(), 2);
-    assert_eq!(actual.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["A", "B"]);
-    for (actual, expected) in actual.iter().zip(expected) {
-        assert_eq!(actual.first_style().fill, expected.first_style().fill);
-        let a = actual.xf.as_coeffs();
-        let b = expected.xf.as_coeffs();
-        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
-            assert!((x - y).abs() < 1e-6, "{n}: {a:?} vs {b:?}");
+fn letters_a_kshow_procedure_hides_stay_out() {
+    let hide = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    let letters = |program: &str| -> Vec<(String, f64)> {
+        let r = read(&format!("/Helvetica findfont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto {program}"));
+        texts(&r).iter().map(|t| (t.plain_text(), (t.xf * craft_geom::Point::ZERO).x)).collect()
+    };
+    let all_shown = letters("(A) show (B) show (C) show");
+    let [a, b, c] = all_shown.as_slice() else { panic!("{all_shown:?}") };
+    for (program, shown) in [
+        ("{pop pop nulldevice} (ABC) kshow".to_string(), vec![a]),
+        (format!("{{pop pop {hide}}} (ABC) kshow"), vec![a]),
+        (format!("{hide} {{pop pop 0 setgray}} (ABC) kshow"), vec![b, c]),
+        (format!("/n 0 def {{pop pop /n n 1 add def n 1 eq {{{hide}}} {{0 setgray}} ifelse}} (ABC) kshow"), vec![a, c]),
+        (format!("{hide} {{pop pop}} (ABC) kshow"), vec![]),
+    ] {
+        let found = letters(&program);
+        assert_eq!(found.iter().map(|l| &l.0).collect::<Vec<_>>(), shown.iter().map(|l| &l.0).collect::<Vec<_>>(), "{program}");
+        for (found, shown) in found.iter().zip(shown) {
+            assert!((found.1 - shown.1).abs() < 0.05, "{program}: {found:?} is not at {shown:?}");
         }
+    }
+}
+
+/// Each letter of a `kshow` has the paint, the matrix and the clip that the procedure before it leaves, off the
+/// baseline and along it, as letters shown one at a time do.
+#[test]
+fn kshow_uses_each_letters_paint_matrix_and_clip() {
+    let set = "/Helvetica findfont 20 scalefont setfont 0 0 1 setrgbcolor 20 40 moveto";
+    let red = "1 0 0 setrgbcolor";
+    let hide = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    let after_a = |adjust: &str| (format!("(A) show {adjust} (B) show"), format!("{{ pop pop {adjust} }} (AB) kshow"));
+    for (shows, kshow) in [
+        after_a(&format!("{red} 2 1 scale 0 6 rmoveto")),
+        after_a(red),
+        after_a("2 1 scale"),
+        after_a("5 0 translate"),
+        after_a("currentpoint 0 0 90 90 rectclip moveto"),
+        ("(A) show".into(), format!("{{ pop pop currentpoint 90 90 5 5 rectclip moveto {hide} }} (AB) kshow")),
+        // The procedure hides the C between the other letters.
+        (format!("(A) show {hide} (C) show {red} (B) show"), format!("{{ exch pop 67 eq {{ {hide} }} {{ {red} }} ifelse }} (ACB) kshow")),
+    ] {
+        let separate = read(&format!("{set} {shows}"));
+        let together = read(&format!("{set} {kshow}"));
+        let kinds = [&separate, &together].map(|r| all(&r.document).iter().map(|n| std::mem::discriminant(&n.kind)).collect::<Vec<_>>());
+        assert_eq!(kinds[1], kinds[0], "{kshow}");
+        let (expected, actual) = (texts(&separate), texts(&together));
+        let [want, got] = [&expected, &actual].map(|texts| texts.iter().map(TextObject::plain_text).collect::<Vec<_>>());
+        assert_eq!(want.first().map(String::as_str), Some("A"), "{kshow}");
+        assert_eq!(got, want, "{kshow}");
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(actual.first_style().fill, expected.first_style().fill, "{kshow}");
+            let a = actual.xf.as_coeffs();
+            let b = expected.xf.as_coeffs();
+            for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+                assert!((x - y).abs() < 1e-6, "{kshow}: {n}: {a:?} vs {b:?}");
+            }
+        }
+    }
+}
+
+/// The letters of a `kshow` stay one text object when its procedure leaves the state as it was.
+#[test]
+fn kshow_letters_in_one_state_are_one_text_object() {
+    for procedure in ["0 0 1 setrgbcolor", "gsave 1 0 0 setrgbcolor 2 1 scale 0 0 9 9 rectclip grestore"] {
+        let r = read(&format!("/Helvetica findfont 20 scalefont setfont 0 0 1 setrgbcolor 20 40 moveto {{ pop pop {procedure} }} (AB) kshow"));
+        assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["AB"], "{procedure}");
     }
 }
 

@@ -1641,7 +1641,7 @@ impl<'a> NamedFonts<'a> {
         if let Some(entries) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
             for entry in entries {
                 let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
-                for (key, art) in cmd::repeater::brush_roots(&brush) {
+                for (key, art) in brush.art_fields() {
                     let mut root = Arc::new(art.clone());
                     if self.resolve_tree(&mut root, &mut ChangedMasks::default())
                         && let Some(raw) = entry.get_mut(key)

@@ -550,9 +550,6 @@ fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
     assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
 }
 
-/// What another app writes over the file of [`asking_while_held`].
-const OTHER: &[u8] = b"another app wrote this";
-
 /// An app that saves its document to `name` in `folder` again after another app wrote [`OTHER`] there. The question about
 /// that is open while a run of the filter `id` holds the documents → the app, the file's path and the question.
 fn asking_while_held(folder: &std::path::Path, name: &str, id: &str) -> (VectorcraftApp, String, craft::ui::dialog::DialogId) {
@@ -581,12 +578,12 @@ fn asking_while_held(folder: &std::path::Path, name: &str, id: &str) -> (Vectorc
 }
 
 /// Answers the changed-on-disk `question` with Replace.
-fn replace_changed(app: &mut VectorcraftApp, question: craft::ui::dialog::DialogId) {
+fn answer_replace(app: &mut VectorcraftApp, question: craft::ui::dialog::DialogId) {
     answer_dialog(app, question, &[("choice", json!("proceed"))], true);
 }
 
-/// Replace allows the version of the file that is there when it is pressed. One that another app writes while the answer
-/// waits for a plug-in run is asked about again, and the next Replace allows that one.
+/// Replace allows the version of the file that was there as the question opened. One that another app writes while the
+/// answer waits for a plug-in run is asked about again, and the next Replace allows that one.
 #[test]
 fn a_version_written_while_the_answer_waits_is_asked_about_again() {
     const LATER: &[u8] = b"another app wrote this later";
@@ -594,7 +591,7 @@ fn a_version_written_while_the_answer_waits_is_asked_about_again() {
     let folder = vectorcraft_testkit::TempDir::new("answer-waits-version");
     let id = "test.ui.save.version";
     let (mut app, path, question) = asking_while_held(&folder, "a.vectorcraft", id);
-    replace_changed(&mut app, question);
+    answer_replace(&mut app, question);
     std::fs::write(&path, LATER).unwrap();
 
     app.session.end_plugin_calls();
@@ -603,7 +600,7 @@ fn a_version_written_while_the_answer_waits_is_asked_about_again() {
     crate::background::wait_all(&mut app);
     assert_eq!(std::fs::read(&path).unwrap(), LATER, "the later version is still there");
     let again = open_dialogs(&app).pop().expect("the later version is asked about").id;
-    replace_changed(&mut app, again);
+    answer_replace(&mut app, again);
     crate::background::wait_all(&mut app);
     assert_eq!(objects_in(&path), Some(objects(&app)), "{}", app.ui.status);
     app.run("plugin.remove", json!({"id": id})).unwrap();
@@ -622,10 +619,10 @@ fn a_waiting_answer_about_a_changed_file_keeps_the_access_of_the_caller_that_gav
     for by_client in [true, false] {
         let (mut app, path, question) = asking_while_held(&folder, &format!("client-{by_client}.vectorcraft"), id);
         if by_client {
-            confine(roots.as_ref(), || replace_changed(&mut app, question));
+            confine(roots.as_ref(), || answer_replace(&mut app, question));
             poll(&mut app);
         } else {
-            replace_changed(&mut app, question);
+            answer_replace(&mut app, question);
             confine(roots.as_ref(), || poll(&mut app));
         }
         assert_eq!(std::fs::read(&path).unwrap(), OTHER, "the answer waits");
@@ -1218,6 +1215,230 @@ fn a_file_written_after_its_comparison_is_asked_about() {
     let kept = std::fs::read(&path).unwrap() == b"another app wrote this";
     let _ = std::fs::remove_dir_all(d);
     assert!(asked && dirty && kept, "asked {asked}, unsaved {dirty}, the other file kept {kept}: {}", app.ui.status);
+}
+
+/// What another app writes over the document's file, before a save or while one is under way.
+const OTHER: &[u8] = b"another app wrote this meanwhile";
+
+/// A document saved as `name` in a fresh folder and changed since, in an app that writes its files on the worker with the
+/// engine's writer, as the desktop does. `before` runs on the worker before each file is written, with its path.
+fn saved_then_changed(tag: &str, name: &str, before: impl Fn(&str) + Send + Sync + 'static) -> (std::path::PathBuf, String, VectorcraftApp) {
+    let d = dir(tag);
+    let path = d.join(name).to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    // Given options, an SVG save writes without asking for SVG Options.
+    app.run("file.saveAs", json!({"path": path, "options": {}})).unwrap();
+    let _ = io::save::wait_for_contents(&app);
+    rect(&mut app);
+    app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+        before(p);
+        vectorcraft_engine::cmd::fileio::write_save_file(p, b).map_err(|e| e.to_string())
+    }));
+    (d, path, app)
+}
+
+/// Writes [`OTHER`] to a path the first time it runs, as another app does once.
+fn other_app_once() -> impl Fn(&str) + Send + Sync + 'static {
+    let written = std::sync::atomic::AtomicBool::new(false);
+    move |path| {
+        if !written.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(path, OTHER).unwrap();
+        }
+    }
+}
+
+/// Lets a save that was started go on to its end or to its question. A write that found another version has the file
+/// compared again.
+fn finish_saving(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        io::save::wait_for_checks(app);
+        crate::background::wait_all(app);
+    }
+}
+
+/// Presses Replace in the changed-on-disk question and lets the save go on.
+fn replace_changed(app: &mut VectorcraftApp) {
+    let question = open_dialogs(app).pop().expect("the changed-on-disk question").id;
+    answer_replace(app, question);
+    finish_saving(app);
+}
+
+/// Whether the document in front has the changed-on-disk question open, has unsaved changes, and `path` holds [`OTHER`].
+fn asks_and_leaves(app: &VectorcraftApp, path: &str) -> (bool, bool, bool) {
+    let front = app.session.active().unwrap();
+    (io::save::asks(app, front.uid), front.is_dirty(), std::fs::read(path).unwrap() == OTHER)
+}
+
+/// [`saved_then_changed`] whose save by `command` has started and waits for the worker, which writes another document's file
+/// until the gate opens.
+fn save_behind_another(tag: &str, command: &str) -> (std::path::PathBuf, String, VectorcraftApp, super::background::Gate) {
+    let gate = super::background::Gate::default();
+    let held = gate.clone();
+    let (d, path, mut app) = saved_then_changed(tag, "own.vectorcraft", move |path| {
+        if path.ends_with("first.vectorcraft") {
+            held.wait();
+        }
+    });
+    let picker = scripted(&mut app);
+    let own = app.session.active().unwrap().uid;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": d.join("first.vectorcraft").to_string_lossy()})).unwrap();
+    crate::background::bring_to_front(&mut app, own);
+    app.run(command, json!({})).unwrap();
+    if command == "file.saveAs" {
+        picker.answer_saved(&path, None);
+        poll(&mut app);
+        io::save::wait_for_checks(&mut app);
+        answer_top(&mut app, true);
+    }
+    (d, path, app, gate)
+}
+
+/// Another app edits the document's file in place while its save waits for the worker, and keeps the length and the time of
+/// the file. The save asks about that version as about any other.
+#[cfg(unix)]
+#[test]
+fn an_edit_that_keeps_the_time_of_a_file_whose_save_waits_is_asked_about() {
+    let (d, path, mut app, gate) = save_behind_another("edited-while-waiting", "file.save");
+    let uid = app.session.active().unwrap().uid;
+    let waits = app.background.writes_for(uid);
+    let compared = std::fs::metadata(&path).unwrap();
+    let edited = vec![b'x'; usize::try_from(compared.len()).unwrap()];
+    let moved = vectorcraft_testkit::edit_until_change_time_moves(std::path::Path::new(&path), || {
+        std::fs::write(&path, &edited).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(compared.modified().unwrap()).unwrap();
+    });
+    gate.open();
+    assert!(moved, "the file system gives a changed file another change time");
+    finish_saving(&mut app);
+    let asked = io::save::asks(&app, uid);
+    let kept = std::fs::read(&path).unwrap() == edited;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(waits, "the save waits for the worker");
+    assert!(asked && kept, "asked {asked}, the edited file kept {kept}: {}", app.ui.status);
+}
+
+/// Another app writes the document's file while its save waits for the worker, which still writes another document's file.
+/// The save leaves that version there and asks about it, also when the save panel named the file, and Replace writes the
+/// document.
+#[test]
+fn a_file_written_while_its_save_waits_for_the_worker_is_asked_about() {
+    for command in ["file.save", "file.saveAs"] {
+        let (d, path, mut app, gate) = save_behind_another("written-while-waiting", command);
+        let waits = app.background.writes_for(app.session.active().unwrap().uid);
+        std::fs::write(&path, OTHER).unwrap();
+        gate.open();
+        finish_saving(&mut app);
+        let asked = asks_and_leaves(&app, &path);
+        replace_changed(&mut app);
+        let saved = objects_in(&path) == Some(objects(&app)) && !app.session.active().unwrap().is_dirty();
+        let _ = std::fs::remove_dir_all(d);
+        assert!(waits, "{command}: the save waits for the worker");
+        assert_eq!(asked, (true, true, true), "{command}: (asked, unsaved, the other file kept): {}", app.ui.status);
+        assert!(saved, "{command}: Replace writes the document: {}", app.ui.status);
+    }
+}
+
+/// Another app writes the document's file once the save has encoded the document, just before the writer replaces the
+/// file: with the desktop's typed writer, on the worker and at once, and with a writer that gives its errors as text.
+#[test]
+fn a_file_written_while_its_save_writes_is_asked_about() {
+    for (typed, background) in [(true, true), (true, false), (false, true)] {
+        let (d, path, mut app) = if typed {
+            let (d, path, mut app) = saved_then_changed("written-while-writing", "own.vectorcraft", |_| {});
+            let write = other_app_once();
+            app.services.save_stream = Some(std::sync::Arc::new(move |path, fill| {
+                vectorcraft_engine::cmd::fileio::write_save_file_with(path, &mut |w| {
+                    fill(w)?;
+                    write(path);
+                    Ok(())
+                })
+            }));
+            (d, path, app)
+        } else {
+            saved_then_changed("written-while-writing", "own.vectorcraft", other_app_once())
+        };
+        app.session.prefs.background_save = background;
+        app.run("file.save", json!({})).unwrap();
+        finish_saving(&mut app);
+        let asked = asks_and_leaves(&app, &path);
+        replace_changed(&mut app);
+        let saved = objects_in(&path) == Some(objects(&app)) && !app.session.active().unwrap().is_dirty();
+        let _ = std::fs::remove_dir_all(d);
+        let case = format!("typed writer {typed}, background {background}: {}", app.ui.status);
+        assert_eq!(asked, (true, true, true), "(asked, unsaved, the other file kept), {case}");
+        assert!(saved, "Replace writes the document, {case}");
+    }
+}
+
+/// Another app writes the document's file while the options of a Save As over that file are open. The OK asks about that
+/// version and leaves it there, also when automation wrote a copy to another file meanwhile.
+#[test]
+fn a_file_written_while_the_options_of_its_save_as_are_open_is_asked_about() {
+    let (d, path, mut app) = saved_then_changed("written-during-options", "own.svg", |_| {});
+    let picker = scripted(&mut app);
+    app.run("file.saveAs", json!({})).unwrap();
+    picker.answer_saved(&path, None);
+    poll(&mut app);
+    finish_saving(&mut app);
+    let options = (open_dialogs(&app).len(), io::save::asks(&app, app.session.active().unwrap().uid));
+    let copy = d.join("copy.vectorcraft").to_string_lossy().into_owned();
+    crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveCopy", json!({"path": copy}))).unwrap();
+    finish_saving(&mut app);
+    let copied = objects_in(&copy) == Some(objects(&app));
+    std::fs::write(&path, OTHER).unwrap();
+    answer_top(&mut app, true);
+    finish_saving(&mut app);
+    let asked = asks_and_leaves(&app, &path);
+    replace_changed(&mut app);
+    let (_, unsaved, kept) = asks_and_leaves(&app, &path);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(copied, "the copy has the document");
+    assert_eq!(options, (1, false), "SVG Options is open and nothing is asked yet");
+    assert_eq!(asked, (true, true, true), "(asked, unsaved, the other file kept): {}", app.ui.status);
+    assert!(!unsaved && !kept, "Replace writes the document: {}", app.ui.status);
+}
+
+/// Replace allows the version that was there as the question opened. One that another app writes while the question is
+/// open is asked about as well, and the next Replace writes over that one.
+#[test]
+fn a_file_written_while_the_question_is_open_is_asked_about_again() {
+    let (d, path, mut app) = opened_then_put_back("written-while-asked", false);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    finish_saving(&mut app);
+    let first = io::save::asks(&app, app.session.active().unwrap().uid);
+    put_back(&path, OTHER);
+    replace_changed(&mut app);
+    let second = asks_and_leaves(&app, &path);
+    replace_changed(&mut app);
+    let saved = objects_in(&path) == Some(objects(&app)) && !app.session.active().unwrap().is_dirty();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first, "the changed file is asked about");
+    assert_eq!(second, (true, true, true), "(asked again, unsaved, the later file kept): {}", app.ui.status);
+    assert!(saved, "the second Replace writes the document: {}", app.ui.status);
+}
+
+/// Close with Save whose write finds a version that another app wrote meanwhile keeps the document open and asks about the
+/// file. Replace writes the document and closes it.
+#[test]
+fn close_with_save_asks_about_a_file_written_while_its_save_writes() {
+    let (d, path, mut app) = saved_then_changed("close-written-while-writing", "own.vectorcraft", other_app_once());
+    let ctx = app.ui_ctx.clone().unwrap();
+    let want = objects(&app);
+    app.run("file.close", json!({})).unwrap();
+    let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+    finish_saving(&mut app);
+    crate::unsaved::pump(&mut app, &ctx);
+    let asked = asks_and_leaves(&app, &path);
+    replace_changed(&mut app);
+    crate::unsaved::pump(&mut app, &ctx);
+    let (saved, open) = (objects_in(&path), app.session.documents().len());
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(asked, (true, true, true), "(asked, unsaved, the other file kept): {}", app.ui.status);
+    assert_eq!((saved, open), (Some(want), 0), "Replace writes the document and closes it: {}", app.ui.status);
 }
 
 /// Cancel Save during a copy's write also ends the document's File › Save that still compares the file.

@@ -11,12 +11,14 @@
 //!
 //! A shape is measured as a whole. A thin part of a shape that is thicker elsewhere, or the thin end
 //! of a taper, can still fall between pixels. Shapes thinner than 1/64 of a pixel can also be left out.
+//! A path that folds over itself many times is not taken apart: all of it has smooth edges when one of
+//! its subpaths is thin for its length, and hard edges otherwise.
 
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft_geom::kurbo::{CubicBez, ParamCurveArea, PathSeg, QuadBez};
+use craft_geom::kurbo::{CubicBez, Line, ParamCurveArea, PathSeg, QuadBez};
 use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 use vello_cpu::RenderContext;
@@ -59,6 +61,14 @@ const MAX_EDGE_WORK: usize = 1 << 22;
 
 /// The parts of a curve whose boxes are compared to find where edges meet.
 const CURVE_PARTS: u32 = 8;
+
+/// The most crossings, for each edge of a path, with which its fill is resolved into outlines that do not
+/// cross. Each crossing takes time. Type and most drawn shapes have far fewer. An outline that a live effect
+/// folds over itself can have a hundred for each edge.
+const MAX_CROSSINGS: usize = 1;
+
+/// The most comparisons of two lines, for each line of a path, to count its crossings.
+const MAX_COMPARED: usize = 1024;
 
 /// The most anchors of a shape that can be a [`Strip`].
 const MAX_STRIP_ANCHORS: usize = 16;
@@ -184,7 +194,7 @@ fn split(path: &BezPath, outline: Outline) -> Split {
     if !may_have_thin(path, &rings, &shapes, rule) {
         return Split::None;
     }
-    let Some(clean) = craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).ok().map(|p| p.to_bezpath()) else {
+    let Some(clean) = cleaned(path, &rings, rule) else {
         return if count > 0 { Split::All } else { Split::None };
     };
     let rings = self::rings(&clean);
@@ -623,10 +633,74 @@ fn widened_by(path: &BezPath, outline: Outline, reach: Option<f64>) -> Option<Be
     if !may_have_thin(path, &rings, &shapes, rule) {
         return None;
     }
-    let clean = craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).ok()?.to_bezpath();
+    let clean = cleaned(path, &rings, rule)?;
     let rings = self::rings(&clean);
     let outline = Outline::Fill(FillRule::NonZero);
     widen(&clean, &rings, &self::shapes(&clean, &rings, outline), outline, reach)
+}
+
+/// What `path`, whose subpaths are `rings`, fills by `rule`, as outlines that do not cross. `None` when its
+/// edges cross too often, or when the outlines cannot be told apart.
+fn cleaned(path: &BezPath, rings: &[Ring], rule: FillRule) -> Option<BezPath> {
+    if !crosses_seldom(path, rings) {
+        return None;
+    }
+    craft_pathops::try_normalize(&PathData::from_bezpath(path), rule).ok().map(|clean| clean.to_bezpath())
+}
+
+/// Do the edges of `rings`, the subpaths of `path`, cross at most [`MAX_CROSSINGS`] times for each edge? A
+/// curve counts as one edge and is compared as [`CURVE_PARTS`] lines. Also no when finding out takes more than
+/// [`MAX_COMPARED`] comparisons for each line.
+fn crosses_seldom(path: &BezPath, rings: &[Ring]) -> bool {
+    let (mut edges, mut lines) = (0_usize, Vec::new());
+    for ring in rings {
+        for edge in closed(path, ring).segments() {
+            edges += 1;
+            let parts = if matches!(edge, PathSeg::Line(_)) { 1 } else { CURVE_PARTS };
+            let at = |i: u32| edge.eval(f64::from(i) / f64::from(parts));
+            lines.extend((0..parts).map(|i| Line::new(at(i), at(i + 1))));
+        }
+    }
+    let comparisons = lines.len().saturating_mul(MAX_COMPARED);
+    crossings_within(lines, edges.saturating_mul(MAX_CROSSINGS), comparisons)
+}
+
+/// Do at most `most` pairs of `lines` [`cross`]? Also no when finding out takes more than `comparisons`.
+fn crossings_within(mut lines: Vec<Line>, mut most: usize, mut comparisons: usize) -> bool {
+    let whole = lines.iter().map(|l| l.bounding_box()).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let (across, down) = lines.iter().fold((0.0, 0.0), |(x, y), l| (x + (l.p1.x - l.p0.x).abs(), y + (l.p1.y - l.p0.y).abs()));
+    // Each line is compared with those that start within it along one axis: the one on which fewer do.
+    if across * whole.height() > down * whole.width() {
+        let turned = |p: Point| Point::new(p.y, p.x);
+        for l in &mut lines {
+            *l = Line::new(turned(l.p0), turned(l.p1));
+        }
+    }
+    let mut lines: Vec<(Rect, Line)> = lines.into_iter().map(|l| (l.bounding_box(), l)).collect();
+    lines.sort_by(|(a, _), (b, _)| a.x0.total_cmp(&b.x0));
+    for (i, (a, line)) in lines.iter().enumerate() {
+        for (b, other) in lines[i + 1..].iter().take_while(|(b, _)| b.x0 <= a.x1) {
+            let Some(left) = comparisons.checked_sub(1) else { return false };
+            comparisons = left;
+            if b.y0 <= a.y1 && a.y0 <= b.y1 && cross(*line, *other) {
+                let Some(left) = most.checked_sub(1) else { return false };
+                most = left;
+            }
+        }
+    }
+    true
+}
+
+/// Do `a` and `b` pass through each other, or lie on each other along a part of their length? Lines that only
+/// touch, as at a corner of a path, do not.
+fn cross(a: Line, b: Line) -> bool {
+    let side = |l: Line, p: Point| (l.p1 - l.p0).cross(p - l.p0);
+    let (ends_a, ends_b) = ([side(b, a.p0), side(b, a.p1)], [side(a, b.p0), side(a, b.p1)]);
+    if ends_a == [0.0; 2] {
+        let shared = a.bounding_box().intersect(b.bounding_box());
+        return shared.width() > 0.0 || shared.height() > 0.0;
+    }
+    ends_a[0] * ends_a[1] < 0.0 && ends_b[0] * ends_b[1] < 0.0
 }
 
 /// Could `path`, filled by `rule`, have a thin shape once its fill is resolved? `rings` and `shapes` are
@@ -787,6 +861,104 @@ mod tests {
         let mut lines = rect(Rect::new(0.0, 0.0, 50.0, 6.0), false);
         lines.extend(sliver.iter());
         assert_eq!(split(&lines, Outline::Stroke { half: false }), Split::All);
+    }
+
+    /// A star whose edges each cross all others but two: 5 crossings for 5 `points`, 14 for 7 and 4,949 for 101.
+    fn star(points: u32, edge: impl Fn(Point) -> PathEl) -> BezPath {
+        let corner = |i: u32| {
+            let turn = std::f64::consts::TAU * f64::from(i * (points / 2) % points) / f64::from(points);
+            Point::new(100.0 + 40.0 * turn.cos(), 25.0 + 40.0 * turn.sin())
+        };
+        let first = PathEl::MoveTo(corner(0));
+        std::iter::once(first).chain((1..points).map(|i| edge(corner(i)))).chain([PathEl::ClosePath]).collect()
+    }
+
+    /// A path whose edges cross many times is not taken apart, and its thin parts are not widened.
+    #[test]
+    fn a_path_that_folds_over_itself_often_stays_whole() {
+        let with_star = |points: u32| {
+            let mut path = rect(Rect::new(0.0, 0.0, 50.0, 50.0), false);
+            path.extend(rect(Rect::new(0.0, 60.0, 50.0, 60.4), false));
+            path.extend(star(points, PathEl::LineTo));
+            path
+        };
+        let crossed = with_star(5);
+        assert!(matches!(split(&crossed, FILL), Split::Some(..)) && widened(&crossed, FILL).is_some(), "5 crossings");
+        let folded = with_star(101);
+        assert!(split(&folded, FILL) == Split::All && widened(&folded, FILL).is_none(), "4,949 crossings");
+    }
+
+    /// Thin slanted strips that lie apart are taken out of a path and widened, however many of their boxes
+    /// overlap.
+    #[test]
+    fn slanted_strips_that_lie_apart_do_not_count_as_crossing() {
+        let mut path = rect(Rect::new(0.0, 0.0, 50.0, 50.0), false);
+        for x in (0..60).map(f64::from) {
+            path.extend(BezPath::from_vec(vec![
+                PathEl::MoveTo(Point::new(x, 60.0)),
+                PathEl::LineTo(Point::new(x + 0.3, 60.0)),
+                PathEl::LineTo(Point::new(x + 80.3, 140.0)),
+                PathEl::LineTo(Point::new(x + 80.0, 140.0)),
+                PathEl::ClosePath,
+            ]));
+        }
+        assert!(matches!(split(&path, FILL), Split::Some(..)) && widened(&path, FILL).is_some());
+    }
+
+    /// Crossings are counted up to a limit, with no more comparisons than allowed.
+    #[test]
+    fn crossings_are_counted_within_a_limit() {
+        let rows = [0.0, 2.0, 4.0].map(|y| Line::new((0.0, y), (100.0, y)));
+        let columns = |top: f64| [10.0, 20.0, 30.0].map(|x| Line::new((x, top), (x, top + 100.0)));
+        let grid = [rows, columns(-1.0)].concat();
+        assert!(crossings_within(grid.clone(), 9, 100) && !crossings_within(grid, 8, 100), "three rows cross three columns");
+        assert!(crossings_within(rows.to_vec(), 0, 0) && crossings_within(columns(0.0).to_vec(), 0, 0), "lines side by side are not compared");
+        // The columns start past the ends of the rows.
+        let apart = [rows, columns(-1.0).map(|l| Line::new((l.p0.x + 100.0, l.p0.y), (l.p1.x + 100.0, l.p1.y)))].concat();
+        assert!(crossings_within(apart.clone(), 0, 3) && !crossings_within(apart, 0, 2), "the three rows are compared with each other");
+    }
+
+    /// Lines that pass through each other or lie on each other cross. Those that touch at an end do not.
+    #[test]
+    fn lines_cross_within_their_length_only() {
+        let level = Line::new((0.0, 0.0), (10.0, 0.0));
+        for (name, other, crosses) in [
+            ("through the middle", Line::new((5.0, -5.0), (6.0, 5.0)), true),
+            ("on a part of it", Line::new((8.0, 0.0), (12.0, 0.0)), true),
+            ("the same line backward", Line::new((10.0, 0.0), (0.0, 0.0)), true),
+            ("from its end", Line::new((10.0, 0.0), (15.0, 5.0)), false),
+            ("on from its end", Line::new((10.0, 0.0), (15.0, 0.0)), false),
+            ("from its middle", Line::new((5.0, 0.0), (5.0, 5.0)), false),
+            ("beside it", Line::new((0.0, 1.0), (10.0, 1.0)), false),
+            ("past its end", Line::new((11.0, -5.0), (11.0, 5.0)), false),
+            ("without a length", Line::new((5.0, 0.0), (5.0, 0.0)), false),
+        ] {
+            assert_eq!((cross(level, other), cross(other, level)), (crosses, crosses), "{name}");
+        }
+    }
+
+    /// The edges that close open subpaths count, and a curve counts as one edge.
+    #[test]
+    fn every_filled_edge_of_a_path_is_looked_at() {
+        let seldom = |path: &BezPath| crosses_seldom(path, &rings(path));
+        // Cups inside each other, open at the top: the lines that close them slant up and down by turns.
+        let cups = |count: u32| {
+            let mut path = BezPath::new();
+            for i in 1..=count {
+                let (out, down) = (f64::from(i), if i % 2 == 0 { 0.5 } else { -0.5 });
+                path.extend([
+                    PathEl::MoveTo(Point::new(-out, down)),
+                    PathEl::LineTo(Point::new(-out, 10.0 + out)),
+                    PathEl::LineTo(Point::new(out, 10.0 + out)),
+                    PathEl::LineTo(Point::new(out, -down)),
+                ]);
+            }
+            path
+        };
+        assert!(seldom(&cups(4)) && !seldom(&cups(40)));
+        assert!(seldom(&star(5, PathEl::LineTo)) && !seldom(&star(7, PathEl::LineTo)));
+        let curve = |p: Point| PathEl::QuadTo(p, p);
+        assert!(seldom(&star(5, curve)) && !seldom(&star(7, curve)));
     }
 
     /// Only strips that touch along their sides lie side by side.

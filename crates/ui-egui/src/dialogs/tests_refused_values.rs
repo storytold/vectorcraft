@@ -4,6 +4,7 @@
 use craft::ui::patterns::form_dialogs::DialogFields;
 use serde_json::{Value, json};
 
+use super::row_color::ColorForm;
 use super::tests::{app, fields, set, settle};
 use super::{color_balance, color_guide_options, path_ops, png_options, saturate};
 use crate::VectorcraftApp;
@@ -258,12 +259,36 @@ fn a_color_menu_takes_its_names_and_any_color() {
         (json!(null), "transparent"),
         (json!([0.0, 0.0, 1.0]), "#0000ff"),
     ] {
-        assert_eq!(png_options::set_color_choice(&mut fields, "background", &value, &NAMES), Ok(()), "{value}");
+        assert_eq!(png_options::set_color_choice(&mut fields, "background", &value, &NAMES, ColorForm::Command), Ok(()), "{value}");
         assert_eq!(fields.text("background"), Some(held), "{value}");
     }
     for value in [json!("mauve"), json!("#ff000080"), json!([0.0, 1.0]), json!(3)] {
-        let refusal = png_options::set_color_choice(&mut fields, "background", &value, &NAMES).unwrap_err();
+        let refusal = png_options::set_color_choice(&mut fields, "background", &value, &NAMES, ColorForm::Command).unwrap_err();
         assert!(refusal.contains("transparent, white"), "{refusal}");
         assert_eq!(fields.text("background"), Some("#0000ff"), "{value}");
     }
+}
+
+/// In a working space wider than sRGB, a color menu keeps the numbers of an RGB color that is set from outside. A color
+/// of another model becomes the RGB color that shows as it, which a setting that holds text takes as text.
+#[test]
+fn a_color_menu_keeps_the_numbers_of_an_rgb_color_in_a_wide_space() {
+    use vectorcraft_color::{cms, value::color_value};
+
+    let held = |value: &Value, colors: ColorForm| {
+        let mut fields = DialogFields::new();
+        png_options::set_color_choice(&mut fields, "background", value, &["white"], colors).unwrap();
+        super::form::json_of(&[], &fields)["background"].clone()
+    };
+    let shown = |value: &Value| color_value(value).expect("a color").to_rgba8(1.0);
+    let ink = json!({"c": 50, "m": 20, "y": 30, "k": 10});
+    let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        for colors in [ColorForm::Command, ColorForm::WorkingText] {
+            assert_eq!(held(&json!("#2a7b9d"), colors), "#2a7b9d", "{colors:?}");
+            assert_eq!(held(&json!([0.2, 0.4, 0.6]), colors), "#336699", "{colors:?}");
+        }
+        assert_eq!(shown(&held(&ink, ColorForm::Command)), shown(&ink));
+        assert!(held(&ink, ColorForm::WorkingText).is_string());
+    });
 }

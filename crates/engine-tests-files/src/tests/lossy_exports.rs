@@ -1,6 +1,6 @@
 //! Exports that name their files themselves (after an artboard, an asset, an image…) don't write
 //! over the file the document was read from when reading it left things out, unless
-//! `acknowledgeLoss` is given.
+//! `acknowledgeLoss` is given. No export writes over a read-only file.
 
 use std::path::{Path, PathBuf};
 
@@ -412,6 +412,55 @@ fn an_export_does_not_replace_the_open_drawing_through_a_link() {
             assert_eq!(std::fs::read(&link).unwrap(), before, "{id}, acknowledged: {acknowledged}");
             assert_eq!(std::fs::read(&drawing).unwrap(), before, "{id}, acknowledged: {acknowledged}");
         }
+    }
+}
+
+/// An export of one file, and one of several files with a read-only file among them, is refused before it writes
+/// anything. Without the read-only mark the same export replaces the file.
+#[test]
+fn an_export_does_not_replace_a_read_only_file() {
+    let cases = [
+        ("document.export", "Art.svg", json!({"format": "svg"})),
+        ("document.export", "Art.vectorcraft", json!({"format": "vectorcraft"})),
+        (SCREENS, "", json!({"formats": [{"format": "svg"}]})),
+        (SCREENS, "", json!({"formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]})),
+        ("css.export", "page.css", json!({"scope": "all", "rasterize": true})),
+        ("document.exportForWeb", "page.html", json!({"format": "png24", "output": "html"})),
+        ("assets.export3D", "", json!({})),
+        ("file.package", "", json!({})),
+    ];
+    for (id, name, mut p) in cases {
+        let dir = TempDir::new("exports-read-only");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        p[if name.is_empty() { "folder" } else { "path" }] = json!(out.join(name).to_string_lossy());
+        let (mut s, _) = saved_session(&dir);
+        let written = run(&mut s, id, &p);
+        let listed = written["files"].is_array() || written["images"].is_array();
+        let file = if listed { last_file(&written) } else { written["path"].as_str().expect("the export wrote a file").into() };
+        // A package lists its files by their paths in its folder.
+        let file = Path::new(written["folder"].as_str().unwrap_or_default()).join(file);
+        assert!(file.is_file(), "{id}: {written}");
+
+        // The last file that the export writes is the only one there.
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"kept").unwrap();
+        let writable = std::fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&file, read_only).unwrap();
+        let refused = s.execute(id, &p);
+        let files = files_under(&out);
+        std::fs::set_permissions(&file, writable).unwrap();
+        let error = refused.expect_err(id);
+        let name = file.file_name().unwrap().to_string_lossy();
+        assert!(matches!(&error, EngineError::ReadOnlyLocation(why) if why.contains(&*name)), "{id} {p}: {error}");
+        assert_eq!(files, [file.as_path()], "{id} {p}: nothing is written before the check");
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept", "{id} {p}");
+
+        run(&mut s, id, &p);
+        assert_ne!(std::fs::read(&file).unwrap(), b"kept", "{id} {p}");
     }
 }
 

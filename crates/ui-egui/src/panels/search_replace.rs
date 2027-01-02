@@ -392,11 +392,11 @@ impl ConditionRow {
                     match self.path_filter {
                         PathFilter::All => tl!("Path").to_string(),
                         PathFilter::OpenClosed => {
-                            let state = if self.path_closed { tl!("Closed") } else { tl!("Open") };
+                            let state = if self.path_closed { tl!("Closed") } else { shape_word("Open") };
                             i18n_fmt(tl!("Path ({state})"), &[("state", state)])
                         }
                         PathFilter::Compound => {
-                            let state = if self.path_compound { tl!("Compound") } else { tl!("Non Compound") };
+                            let state = if self.path_compound { shape_word("Compound") } else { tl!("Non Compound") };
                             i18n_fmt(tl!("Path ({state})"), &[("state", state)])
                         }
                         PathFilter::PointCount => {
@@ -421,7 +421,7 @@ impl ConditionRow {
                         }
                     }
                 } else {
-                    tl!(self.object_type.label()).to_string()
+                    shape_word(self.object_type.label()).to_string()
                 };
                 match self.op {
                     ConditionOp::Is => base,
@@ -435,6 +435,12 @@ impl ConditionRow {
             }
         }
     }
+}
+
+/// A word about the kind or the state of an object, in the `shape` context: several languages use another word for it
+/// than for the command or the heading with the same English text.
+fn shape_word(word: &'static str) -> &'static str {
+    crate::i18n::tr_ctx(crate::i18n::current(), "shape", word)
 }
 
 fn default_number_for(field: ConditionField) -> f64 {
@@ -1139,7 +1145,7 @@ fn show_condition_row(
 fn show_field_and_operator(ui: &mut Ui, row: &mut ConditionRow) -> Option<ConditionField> {
     let mut field_entries: Vec<Entry<ConditionField>> = Vec::with_capacity(ConditionField::ALL.len() + 1);
     for (i, f) in ConditionField::ALL.into_iter().enumerate() {
-        field_entries.push(Entry::new(f, tl!(f.label())));
+        field_entries.push(Entry::new(f, shape_word(f.label())));
         if i == 0 {
             field_entries.push(Entry::separator());
         }
@@ -1230,8 +1236,11 @@ fn show_condition_value(
             }
         }
         ConditionField::Type => {
-            let entries: Vec<Entry<ObjectKind>> = ObjectKind::ALL.into_iter().map(|k| Entry::new(k, tl!(k.label()))).collect();
-            Select::new(tl!("Type"), Bind::bound(&mut row.object_type), &entries).look(SelectLook::Caption).id_salt(("sr-type", row.id)).show(ui);
+            let entries: Vec<Entry<ObjectKind>> = ObjectKind::ALL.into_iter().map(|k| Entry::new(k, shape_word(k.label()))).collect();
+            Select::new(shape_word("Type"), Bind::bound(&mut row.object_type), &entries)
+                .look(SelectLook::Caption)
+                .id_salt(("sr-type", row.id))
+                .show(ui);
             if row.object_type == ObjectKind::Path {
                 let path_entries = vec![
                     Entry::new(PathFilter::All, tl!(PathFilter::All.label())),
@@ -1306,7 +1315,7 @@ fn show_path_filter(ui: &mut Ui, row: &mut ConditionRow, ctx: &RowRenderCtx<'_>,
                     ui,
                     |ui, _| {
                         Row::new().wrap(true).id_salt(("sr-path-oc-r", row.id)).show(ui, |ui, _| {
-                            Radio::new(false).label(tl!("Open")).show(ui);
+                            Radio::new(false).label(shape_word("Open")).show(ui);
                             Radio::new(true).label(tl!("Closed")).show(ui);
                         });
                     },
@@ -1318,7 +1327,7 @@ fn show_path_filter(ui: &mut Ui, row: &mut ConditionRow, ctx: &RowRenderCtx<'_>,
                     .id_salt(("sr-path-cmp-g", row.id))
                     .show(ui, |ui, _| {
                         Row::new().wrap(true).id_salt(("sr-path-cmp-r", row.id)).show(ui, |ui, _| {
-                            Radio::new(true).label(tl!("Compound")).show(ui);
+                            Radio::new(true).label(shape_word("Compound")).show(ui);
                             Radio::new(false).label(tl!("Non Compound")).show(ui);
                         });
                     });
@@ -1957,7 +1966,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .name
                 .clone()
                 .filter(|n| !n.is_empty())
-                .or_else(|| ObjectKind::from_node(&node).map(|k| tl!(k.label()).to_string()))
+                .or_else(|| ObjectKind::from_node(&node).map(|k| shape_word(k.label()).to_string()))
                 .unwrap_or_else(|| format!("#{}", node.id.0));
             let panel = &mut app.ui.search_replace_panel;
             panel.replace_shape_id = Some(node.id.0);

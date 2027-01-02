@@ -385,6 +385,7 @@ impl Reader<'_> {
         }
         super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         self.hidden_ids.remove(&id);
+        self.leave_to_drawn_art(id);
     }
 
     /// Give the document its grid, and the groups whose objects share a plane that plane.
@@ -452,14 +453,16 @@ fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
     let mut depth = 0usize;
     // The closed object with a grid that opened first.
     let mut first = None;
-    // The token before, comments aside, and the numbers of the entry being read.
-    let (mut previous, mut values) = (None, Vec::new());
+    // The token before, comments aside, the numbers of the entry being read and how many there were at each
+    // `[` open in it: those of an array in brackets are not its own.
+    let (mut previous, mut values, mut brackets) = (None, Vec::new(), Vec::new());
     while let Some(t) = lex.next_token() {
         dictionaries.pass(&t.tok, &mut lex, None);
         match t.tok {
             Tok::Comment(_) => continue,
             Tok::Word(b":") => {
                 values.clear();
+                brackets.clear();
                 if depth > 0 || matches!(previous, Some(Tok::Name(b"Document"))) {
                     if depth <= MAX_NESTING {
                         let array = matches!(previous, Some(Tok::Name(b"Array")));
@@ -478,6 +481,7 @@ fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
                     entries.entry(key).or_insert_with(|| std::mem::take(&mut values));
                 }
                 values.clear();
+                brackets.clear();
                 if closes {
                     if depth == open.len()
                         && let Some((start, Some(entries))) = open.pop()
@@ -493,6 +497,8 @@ fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
                 }
             }
             Tok::Num(n) if depth > 0 && depth == open.len() => values.push(n),
+            Tok::Word(b"[") if depth > 0 && depth == open.len() => brackets.push(values.len()),
+            Tok::Word(b"]") => values.truncate(brackets.pop().unwrap_or(values.len())),
             _ => {}
         }
         previous = Some(t.tok);
@@ -733,6 +739,10 @@ mod tests {
                     "%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n%_50 /Real\n%_ (PerspectiveGrid_HorizonHeight) ,",
                     "%_2 /Int (PerspectiveGrid_Type) , 50 /Real /PerspectiveGrid_HorizonHeight ,",
                 ),
+            ),
+            (
+                "an array in brackets before a type",
+                with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,", "%_2 [ 99 [ 3 ] 4 ] /Int\n%_ (PerspectiveGrid_Type) ,"),
             ),
             ("carriage returns", data.replace('\n', "\r")),
             ("a placed file before", with(start, &format!("{placed}{start}"))),

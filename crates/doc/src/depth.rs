@@ -57,6 +57,71 @@ pub fn symbols_note() -> String {
     SYMBOLS_NOTE.replace("{depth}", &MAX_DRAWN_DEPTH.to_string())
 }
 
+/// The per-operation state that this crate keeps on a thread and that [`with_deep_stack`] carries to
+/// the thread that runs the work: read here before it starts, set there, and read back there when the
+/// work ends and set here again, so what the work counts or notes is what this thread sees after it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct Carried {
+    outline: crate::stroke_geometry::OutlineState,
+    lost: Option<crate::lost::Lost>,
+    marked_frames_left_out: bool,
+    output: Option<crate::placed_document::OutputTries>,
+    coord_limit: f64,
+    reads: crate::placed_document::ReadScopes,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Carried {
+    /// The state of this thread.
+    fn here() -> Self {
+        Self {
+            outline: crate::stroke_geometry::outline_state(),
+            lost: crate::lost::counted(),
+            marked_frames_left_out: crate::marks::marked_frames_left_out(),
+            output: crate::placed_document::output_tries(),
+            coord_limit: crate::canvas::coord_limit(),
+            reads: crate::placed_document::read_scopes(),
+        }
+    }
+
+    /// Puts this state on this thread.
+    fn set(&self) {
+        crate::stroke_geometry::set_outline_state(&self.outline);
+        crate::lost::set_counted(self.lost);
+        crate::marks::set_marked_frames_left_out(self.marked_frames_left_out);
+        crate::placed_document::set_output_tries(self.output.clone());
+        crate::canvas::set_coord_limit(self.coord_limit);
+        crate::placed_document::set_read_scopes(&self.reads);
+    }
+}
+
+/// Does `doc` draw deeper than [`MAX_DEPTH`] anywhere: in its layers, in its graph designs or in the
+/// original of the pattern being edited, or through the symbols and patterns those use, the symbols that
+/// type draws in its lines included? Such a document recurses as deep as [`MAX_DRAWN_DEPTH`] allows, and
+/// again for each symbol in a line of type ([`crate::MAX_INLINE_DEPTH`]), which a small stack may not hold,
+/// so its exports run on [`with_deep_stack`]. Any other document stays on the thread that asks, as it did
+/// before.
+pub fn draws_past_max_depth(doc: &Document) -> bool {
+    let heights = heights_by(&doc.symbols, &doc.patterns, uses_with_lines);
+    // One without a height draws itself, or draws deeper than [`MAX_DRAWN_DEPTH`].
+    if heights.values().any(|h| h.is_none_or(|h| h > MAX_DEPTH)) {
+        return true;
+    }
+    let original = doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref());
+    let art = doc.layers.iter().chain(doc.graph_designs.iter().map(|g| &g.art)).chain(original.iter().flat_map(|p| &p.art));
+    // Without recursion, as the document may be drawn too deep for it here.
+    let mut stack: Vec<(&Node, usize)> = art.map(|n| (&**n, 1)).collect();
+    while let Some((n, d)) = stack.pop() {
+        let used = uses_with_lines(n).filter_map(|used| heights.get(&used).copied().flatten()).max();
+        if d + used.unwrap_or(0) > MAX_DEPTH {
+            return true;
+        }
+        stack.extend(held(n).map(|c| (c, d + 1)));
+    }
+    false
+}
+
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
@@ -64,7 +129,10 @@ pub fn symbols_note() -> String {
 /// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
 /// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
-/// ([`crate::placed_document::capture_scope`]).
+/// ([`crate::placed_document::capture_scope`]). The outlining, counting, output and read state of this
+/// crate in effect here is too (what `f` counts or notes there is counted or noted here when it ends; the
+/// prepared reads and the kept reads come back the same way). State of the crates above this one is carried
+/// by the callers that own it.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     // The memory a test leaves for images on this thread is left on that one too.
     #[cfg(any(test, feature = "image-room"))]
@@ -77,12 +145,16 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
         let carried = crate::cancel::carried();
         let colors = Handed::over();
         let scoped = crate::placed_document::capture_scope();
+        let inherited = Carried::here();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
             let run = move || {
                 let mut done = None;
-                scoped(&mut || done = Some(f()));
+                scoped(&mut || {
+                    inherited.set();
+                    done = Some((f(), Carried::here()));
+                });
                 done
             };
             let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
@@ -93,7 +165,8 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
             Handed::take_back(inks);
             done
         });
-        if let Some(done) = threaded {
+        if let Some((done, ended)) = threaded {
+            ended.set();
             return done;
         }
     }
@@ -408,9 +481,29 @@ pub(crate) fn pattern_used(p: &Paint) -> Option<Def<'_>> {
     }
 }
 
-/// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one
-/// another in a chain of any length. Their own art is within [`MAX_DEPTH`].
+/// [`uses`], and the symbols that `n` draws in its lines of type.
+fn uses_with_lines(n: &Node) -> impl Iterator<Item = Def<'_>> {
+    let runs = match &n.kind {
+        NodeKind::Text(t) => t.runs.as_slice(),
+        _ => &[],
+    };
+    uses(n).chain(runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (false, art.symbol.as_str())))
+}
+
+/// The objects one deeper than `n`: what it holds, and the art of its opacity mask.
+fn held(n: &Node) -> impl Iterator<Item = &Node> {
+    n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| &**c)
+}
+
+/// [`Heights`] of a document's `symbols` and `patterns`, with what an object [`uses`].
 fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a> {
+    heights_by(symbols, patterns, uses)
+}
+
+/// [`Heights`] of a document's `symbols` and `patterns`, where an object draws what `uses` gives for it.
+/// Without recursion: they may use one another in a chain of any length. Their own art is within
+/// [`MAX_DEPTH`].
+fn heights_by<'a, U: Iterator<Item = Def<'a>>>(symbols: &'a [Symbol], patterns: &'a [PatternDef], uses: impl Fn(&'a Node) -> U) -> Heights<'a> {
     // Each one's own depth, and what its art uses with the deepest use of each.
     type Own<'a> = (usize, Vec<(Def<'a>, usize)>);
     let arts = (symbols.iter().map(|s| ((false, s.name.as_str()), std::slice::from_ref(&s.art))))
@@ -425,7 +518,7 @@ fn heights<'a>(symbols: &'a [Symbol], patterns: &'a [PatternDef]) -> Heights<'a>
                 let at = used.entry(u).or_default();
                 *at = (*at).max(d);
             }
-            stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| (&**c, d + 1)));
+            stack.extend(held(n).map(|c| (c, d + 1)));
         }
         // (The first of two of one name is the one drawn.)
         own.entry(def).or_insert((deepest, used.into_iter().collect()));
@@ -511,7 +604,7 @@ impl DrawnHeights {
         while let Some((n, d)) = stack.pop() {
             let used = uses(n).filter_map(|(pattern, name)| if pattern { self.patterns.get(name) } else { self.symbols.get(name) }).max();
             out = out.max(d + used.copied().unwrap_or(0));
-            stack.extend(n.children().into_iter().flatten().chain(n.extras().mask.as_ref().map(|m| &m.art)).map(|c| (&**c, d + 1)));
+            stack.extend(held(n).map(|c| (c, d + 1)));
         }
         out
     }
@@ -745,6 +838,68 @@ mod tests {
         let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
         assert_ne!(here, usual);
         assert_eq!(there, here);
+    }
+
+    /// What the work of a deep stack counts on its thread is counted by the scope that asked for it, and
+    /// that scope's own counts are there for the work.
+    #[test]
+    fn what_a_deep_stack_thread_counts_comes_back_to_the_scope() {
+        let ((), lost) = crate::lost::counting(|| {
+            crate::lost::count(|l| l.blends += 1);
+            with_deep_stack(|| crate::lost::count(|l| l.mockups += 1));
+        });
+        assert_eq!((lost.mockups, lost.blends), (1, 1));
+    }
+
+    /// The placed reads that an output prepares are in scope on a deep stack, as they are on the thread that
+    /// prepared them.
+    #[test]
+    fn prepared_placed_reads_are_in_scope_on_a_deep_stack() {
+        let d = doc(nested(0));
+        let _reads = d.use_prepared_placed_reads();
+        assert!(crate::placed_document::prepared_placed_reads_in_scope());
+        assert!(with_deep_stack(crate::placed_document::prepared_placed_reads_in_scope));
+    }
+
+    /// Only a document that draws past [`MAX_DEPTH`] is deep, so that the exports of the others stay where
+    /// they are asked.
+    #[test]
+    fn only_a_document_drawing_past_max_depth_is_deep() {
+        assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
+        assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
+    }
+
+    /// A symbol in a line of type is drawn under the type, and so is one in the type of that symbol.
+    #[test]
+    fn symbols_in_lines_of_type_count_toward_a_deep_document() {
+        // `levels` groups around type that draws the symbol `name`.
+        let typed = |levels: usize, name: &str| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(name), CharStyle::default()));
+            let text = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))));
+            (0..levels).fold(text, |inner, _| Arc::new(Node::group(NodeId(2), vec![inner])))
+        };
+        let deep = |art: Arc<Node>, symbols: [Arc<Node>; 2]| {
+            let mut d = doc(art);
+            d.symbols.extend(["a", "b"].into_iter().zip(symbols).map(|(name, art)| Symbol { dynamic: false, name: name.into(), art }));
+            draws_past_max_depth(&d)
+        };
+        // The layer, 14 groups and the type are 16 deep.
+        for (levels, past) in [(15, false), (16, true)] {
+            assert_eq!(deep(typed(14, "a"), [nested(levels), nested(0)]), past, "one symbol, {levels} groups");
+        }
+        // The type is 2 deep, and the type in the first symbol is 12 deep.
+        for (levels, past) in [(19, false), (20, true)] {
+            assert_eq!(deep(typed(0, "a"), [typed(9, "b"), nested(levels)]), past, "a symbol in the type of a symbol, {levels} groups");
+        }
+        assert!(deep(nested(0), [typed(0, "a"), nested(0)]), "type that draws its own symbol");
+    }
+
+    /// A fallback that the work of a deep stack reports is reported to the outline scope that asked for it.
+    #[test]
+    fn a_lobe_fallback_the_work_of_a_deep_stack_reports_is_reported_to_its_scope() {
+        let ((), fallback) = crate::stroke_geometry::with_lobe_fallback(|| with_deep_stack(crate::stroke_geometry::note_lobe_fallback));
+        assert!(fallback);
     }
 
     /// A clip merged at the depth cap loses its first member when read from a file, where a mark

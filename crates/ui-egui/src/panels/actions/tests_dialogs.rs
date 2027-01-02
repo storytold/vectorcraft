@@ -140,6 +140,40 @@ fn a_step_that_fails_keeps_its_dialog_open_and_can_be_tried_again() {
     assert_eq!(x(&app), 7.0);
 }
 
+/// A color picked in a step's dialog plays as the numbers that show as it in the document's RGB space at OK, also when
+/// the document got another profile after the dialog opened. A color that was not picked plays with its recorded numbers.
+#[test]
+fn a_color_picked_in_a_steps_dialog_plays_through_the_profile_the_document_has_at_ok() {
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process(
+        "panels::actions::tests_dialogs::a_color_picked_in_a_steps_dialog_plays_through_the_profile_the_document_has_at_ok",
+    ) {
+        return;
+    }
+    // The fill after the step plays with `picked` in its dialog, and the color that the fill shows as.
+    let played = |recorded: &Value, picked: Option<Value>| {
+        let (mut app, _) = app_with_three_moves();
+        let path = app.session.active().unwrap().selection.objects[0];
+        edit_set(&mut app, 0, |actions| *actions = vec![action("Fill", &[("paint.setFill", json!({"color": recorded}))])]);
+        step_dialog(&mut app, 0, true);
+        play_first(&mut app);
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        if let Some(rgb) = picked {
+            set_dialog::<HostedParamDialog>(&mut app, "color", rgb);
+        }
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+        let fill = app.session.active().unwrap().doc.node(path).unwrap().appearance.fill_paint().color().unwrap();
+        (fill, fill.to_rgba8(1.0))
+    };
+    for (recorded, numbers) in [(json!([0.5, 0.25, 0.75]), Color::rgb(0.5, 0.25, 0.75)), (json!("#8040c0"), Color::from_hex("#8040c0").unwrap())] {
+        assert_eq!(played(&recorded, None).0, numbers);
+        let (_, [r, g, b, _]) = played(&recorded, Some(json!([0.2, 0.4, 0.6])));
+        let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+        assert!(apart <= 2, "{recorded}: the fill shows as {r}, {g}, {b}");
+    }
+}
+
 #[test]
 fn transform_action_step_dialog_applies_picked_above_and_below() {
     for order in ["above", "below"] {

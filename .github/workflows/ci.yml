@@ -197,15 +197,17 @@ jobs:
         with:
           command: cargo xtask ci group ${{ github.job }} build
 
-      # A pushed commit and the nightly run list every failure (the profile in .config/nextest.toml);
-      # a pull request's tests stop at the first one. After 90 minutes the command stops, and its log
-      # lists the processes still running a minute before. The steps after it also run when it fails.
+      # A pushed commit and the nightly run list every failure (the profile in .config/nextest.toml),
+      # and so does a pull request from a branch named `group/…`, which joins several pull requests.
+      # The tests of any other pull request stop at the first one. After 90 minutes the command stops,
+      # and its log lists the processes still running a minute before. The steps after it also run
+      # when it fails.
       - name: Tests
         id: tests
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       # The marker is saved with the cache entry in the post step of the setup.
@@ -361,7 +363,7 @@ jobs:
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       - name: Record the cache commit
@@ -507,7 +509,7 @@ jobs:
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       - name: Record the cache commit
@@ -653,7 +655,7 @@ jobs:
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       - name: Record the cache commit
@@ -801,7 +803,7 @@ jobs:
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       - name: Record the cache commit
@@ -950,7 +952,7 @@ jobs:
         if: steps.group.outputs.reached == 'true'
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
           timeout-minutes: 90
 
       - name: Record the cache commit

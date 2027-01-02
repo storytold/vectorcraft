@@ -1374,6 +1374,8 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
         }
     }
     hide_objects_of_hidden_layers(&mut loaded.doc);
+    // The objects get new ids when they are pasted.
+    loaded.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&loaded.doc, loaded.doc.layers.iter().map(|l| &**l), false));
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {

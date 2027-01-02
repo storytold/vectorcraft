@@ -48,7 +48,7 @@ const PARTS_LEFT_OUT: [&str; 4] = [
 
 /// What the other notes of the page's program, the text document, the symbols and the text frames start with
 /// that say something of the file is left out or opens changed ([`is_loss`]).
-const READER_LOSSES: [&str; 16] = [
+const READER_LOSSES: [&str; 18] = [
     ai::SWATCH_NAMES_SHORTENED,
     ai::TYPE_PAINTS_LEFT_OUT,
     crate::symbol_guides::UNREAD,
@@ -60,10 +60,12 @@ const READER_LOSSES: [&str; 16] = [
     crate::import::ate::MOJIKUMI_SETS_LEFT_OUT,
     crate::import::ate::PARA_STYLES_LEFT_OUT,
     crate::import::data::IMAGE_UNREAD,
+    crate::import::data::LOST_CMYK,
     crate::import::data::LOST_INKS,
     crate::import::data::REDUCED,
     crate::import::data::TOO_LARGE,
     crate::import::shading::TOO_MANY_PATCHES,
+    graphics::TRANSFER_UNREAD,
     graphics::UNKNOWN_SHADINGS,
 ];
 

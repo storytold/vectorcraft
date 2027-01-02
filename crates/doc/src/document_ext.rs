@@ -1621,14 +1621,24 @@ impl Document {
         }
     }
 
-    /// Move the stored registration when a symbol is renamed.
-    pub fn rename_symbol_registration(&mut self, from: &str, to: &str) {
+    /// Move the size, Symbol Options, and variant record for symbol `from` to `to`, its new name. They
+    /// stay as they are stored, those that can't be read included. What is stored under `to` goes.
+    pub fn rename_symbol_settings(&mut self, from: &str, to: &str) {
         if from == to {
             return;
         }
-        let reg = self.symbol_registration(from);
-        self.set_symbol_registration(from, SymbolRegistration::CENTER);
-        self.set_symbol_registration(to, reg);
+        for key in
+            [crate::SYMBOL_SIZES, SYMBOL_REGISTRATION, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, crate::SYMBOL_PIXEL_ALIGNED, crate::SYMBOL_VARIANTS]
+        {
+            let Some(settings) = self.unknown.get_mut(key).and_then(|m| m.as_object_mut()) else { continue };
+            match settings.remove(from) {
+                Some(setting) => settings.insert(to.into(), setting),
+                None => settings.remove(to),
+            };
+            if settings.is_empty() {
+                self.unknown.remove(key);
+            }
+        }
     }
 
     /// Where the registration point of symbol instance `n` is on the page: the point of its
@@ -1678,16 +1688,6 @@ impl Document {
         }
     }
 
-    /// Move the stored export type when a symbol is renamed.
-    pub fn rename_symbol_export_type(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let kind = self.symbol_export_type(from);
-        self.clear_symbol_export_type(from);
-        self.set_symbol_export_type(to, kind);
-    }
-
     /// Symbol Options › 9-slice guides for `name`: `None` when 9-slice scaling is off (default). A
     /// symbol of a placed document has the guides its file gives it.
     pub fn symbol_nine_slice(&self, name: &str) -> Option<SymbolNineSlice> {
@@ -1711,16 +1711,6 @@ impl Document {
         if let Some(o) = m.as_object_mut() {
             o.insert(name.into(), g.to_value());
         }
-    }
-
-    /// Move the stored 9-slice guides when a symbol is renamed.
-    pub fn rename_symbol_nine_slice(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let g = self.symbol_nine_slice(from);
-        self.set_symbol_nine_slice(from, None);
-        self.set_symbol_nine_slice(to, g);
     }
 }
 

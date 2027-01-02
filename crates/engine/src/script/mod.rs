@@ -2310,7 +2310,8 @@ impl Session {
         let others = std::mem::take(&mut job.world.concept_jobs);
         self.merge_concept_jobs(others, job.world.concept_from);
         // A document the script closed is gone now, with its recovery copy.
-        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !self.docs.iter().any(|d| d.uid == b.uid)) {
+        let open: std::collections::BTreeSet<u64> = self.docs.iter().map(|d| d.uid).collect();
+        for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !open.contains(&b.uid)) {
             cmd::recovery::forget_closed(self, b);
         }
         // A document the script saved has nothing left to recover.

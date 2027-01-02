@@ -642,7 +642,7 @@ pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Documen
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let mut art = StoredArt::read(d);
     if art.is_empty() {
         return f(d);
     }
@@ -1576,6 +1576,17 @@ fn output_file_stamp(_: &str) -> Option<OutputFileStamp> {
 
 thread_local! {
     static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The files that [`OutputFiles::capture`] is capturing on this thread, for the work an export hands to
+/// another thread.
+pub(in crate::cmd) fn captured_output_files() -> Option<OutputFiles> {
+    OUTPUT_FILES.with_borrow(|files| files.clone())
+}
+
+/// Sets the files that [`OutputFiles::capture`] is capturing on this thread ([`captured_output_files`]).
+pub(in crate::cmd) fn set_captured_output_files(files: Option<OutputFiles>) {
+    OUTPUT_FILES.replace(files);
 }
 
 impl OutputFiles {

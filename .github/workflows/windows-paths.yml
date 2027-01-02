@@ -73,6 +73,9 @@ jobs:
   # the `\\?\` paths it returns for a resolved path or an open file, letter case in drive letters and
   # names, `\` as a separator, and junctions. Some of these tests build only on Windows.
   #
+  # A pull request from a branch named `group/…` skips them: windows-tests.yml runs every test on
+  # Windows for it.
+  #
   # The groups build and run side by side. In one job they took 105 to 150 minutes.
   #
   # Each build restores the Windows entry that print.yml saves on main. The gate saves no cache entry
@@ -82,7 +85,7 @@ jobs:
   # run 25, so one job builds them into an archive and two jobs run half of them each.
   engine:
     needs: start
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    if: ${{ !cancelled() && !startsWith(github.head_ref, 'group/') && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -109,7 +112,7 @@ jobs:
   # longest (12 and 9 minutes) have a job each.
   tests:
     needs: start
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    if: ${{ !cancelled() && !startsWith(github.head_ref, 'group/') && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -139,9 +142,9 @@ jobs:
   # Passes when every group passed, under the name of the job that ran them all. In a run that did not
   # start the tests it is skipped under another name, so it does not look like a passed test.
   gate:
-    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'windows / gate (windows-2022)' || 'windows (not started)' }}
+    name: ${{ !startsWith(github.head_ref, 'group/') && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'windows / gate (windows-2022)' || 'windows (not started)' }}
     needs: [start, engine, tests]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    if: ${{ !cancelled() && !startsWith(github.head_ref, 'group/') && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

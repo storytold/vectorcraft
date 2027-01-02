@@ -2203,6 +2203,85 @@ fn the_custom_shading_color_swatch_opens_the_color_picker() {
     assert_eq!(setting(&panel, "shadingCustom"), (json!("#00ff00"), history + 1));
 }
 
+/// In a drawing whose working space is wider than sRGB, the swatch of the custom shading color and its picker show the
+/// color that the solid is shaded with. OK on that color changes nothing, also when the document has another RGB profile by
+/// then, and OK on another stores the numbers that show as it, in one undo step. OK on the color of one of two objects
+/// gives the other the same numbers.
+#[test]
+fn the_custom_shading_color_shows_and_changes_through_the_working_space() {
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("panels::three_d::tests::the_custom_shading_color_shows_and_changes_through_the_working_space") {
+        return;
+    }
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#2a7b9d"});
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    let mut panel = with_dialogs(app, "lighting");
+    let shading = Color::from_hex("#2a7b9d").unwrap().to_hex();
+    assert_ne!(shading, "#2a7b9d", "the stored numbers are not the numbers of the color on screen");
+    assert_eq!(panel.value_role("Color", craft::ui::contract::Role::COLOR_WELL), Some(shading.clone()));
+
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    assert_eq!(panel.app().color_dialogs.pickers.last().unwrap().start.to_hex(), shading);
+    close_picker(&mut panel, picker, &shading, true);
+    assert_eq!(setting(&panel, "shadingCustom"), (json!("#2a7b9d"), history));
+
+    let picker = press_well(&mut panel, "Color");
+    close_picker(&mut panel, picker, "#336699", true);
+    let (stored, steps) = setting(&panel, "shadingCustom");
+    assert_eq!(steps, history + 1);
+    let [r, g, b, _] = Color::from_hex(stored.as_str().unwrap()).unwrap().to_rgba8(1.0);
+    let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+    assert!(apart <= 2, "{stored} shades the solid with {r}, {g}, {b}");
+
+    // OK on the color that the picker opened with keeps the numbers, which show as another color in another RGB space.
+    let picker = press_well(&mut panel, "Color");
+    let opened = panel.app().color_dialogs.pickers.last().unwrap().start.to_hex();
+    assert_ne!(json!(opened), stored, "the numbers are another color where they are display sRGB");
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, &opened, true);
+    assert_eq!(setting(&panel, "shadingCustom"), (stored, history));
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+
+    // Two colors outside sRGB, which show with the hex codes that they are stored as.
+    let first = panel.app().session.active().unwrap().selection.objects[0].0;
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"shadingCustom": "#00ff00"}})).unwrap();
+    let second = panel.app().run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": "#ff0000"});
+    panel.app().run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null, "params": params})).unwrap();
+    panel.app().run("select.set", json!({"ids": [first, second]})).unwrap();
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    let shown = panel.app().color_dialogs.pickers.last().unwrap().start.to_hex();
+    close_picker(&mut panel, picker, &shown, true);
+    let colors = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        [first, second].map(|id| doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["shadingCustom"].clone())
+    };
+    assert_eq!(colors(&panel.app()), [json!(shown), json!(shown)]);
+
+    // Text in another letter case is the same color, so OK on the color that the picker opened with keeps both texts.
+    let texts = [json!("#2A7B9D"), json!("#2a7b9d")];
+    for (id, text) in [first, second].into_iter().zip(&texts) {
+        panel.app().run("effect.setParams", json!({"ids": [id], "index": 0, "item": null, "params": {"shadingCustom": text}})).unwrap();
+    }
+    assert_eq!(colors(&panel.app()), texts);
+    panel.frame();
+    let picker = press_well(&mut panel, "Color");
+    let opened = panel.app().color_dialogs.pickers.last().unwrap().start.to_hex();
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    let history = undo_len(&panel.app());
+    close_picker(&mut panel, picker, &opened, true);
+    let app = panel.app();
+    assert_eq!((colors(&app), undo_len(&app)), (texts, history));
+}
+
 /// A material's Base Color swatch sets the material's color in one undo step and keeps its opacity. An OK after the
 /// material was replaced by another of its name, or deleted, changes nothing.
 #[test]

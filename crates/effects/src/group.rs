@@ -38,6 +38,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::intertwine::{MarkRaised, tier_areas, without_raised_copies};
 use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, generation_refusals, restore_generation, without_second_charge};
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
+use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 use vectorcraft_doc::path_outline;
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, TextObject, WovenPart};
@@ -239,6 +240,21 @@ pub fn holds_pathfinder(n: &Node) -> bool {
 /// hidden members, at any depth of its groups, are not among the art that replaces them.
 pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(replaces_members))
+}
+
+/// Does `n` draw other art in place of everything in it: that of a Pathfinder operation
+/// ([`cuts_members`]), a 3D effect that takes its art ([`crate::takes_three_d_art`], with the symbols of
+/// `doc`) or a Vector Halftone? None of it comes from the hidden objects in `n`.
+/// An operation or a halftone past its limits that leaves the members as they are counts too.
+pub fn remakes_members(doc: Option<&Document>, n: &Node) -> bool {
+    cuts_members(n) || crate::addons::halftone::has_halftone(n) || crate::takes_three_d_art(doc, n)
+}
+
+/// [`remakes_members`] when the appearance of `n` is expanded. A raster effect of `n`, or of a fill or
+/// stroke that it paints, makes one image of everything in it then, unless it paints below the art
+/// ([`crate::RasterFx::is_below`]).
+pub fn remakes_members_expanded(doc: Option<&Document>, n: &Node) -> bool {
+    crate::raster_fx_below(n, n.appearance.items.len()).iter().any(|fx| !fx.is_below()) || remakes_members(doc, n)
 }
 
 /// Is `e` a visible Pathfinder effect whose operation gives the members other shapes? Trap does not, and
@@ -2896,6 +2912,21 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     Some(reshaped(&m, &m, doc))
 }
 
+/// Outline draws its edges in the paint of a stroke and not with the brush of that stroke. Where the paint is a
+/// white that Discard White Overprint knocks out, the edges of `sources` cover what is below them, also when the
+/// art of the brush shows overprinting ([`StrokeLayer::darkened`]). Where only some plates show, that is the paint
+/// the stroke had before they changed it ([`StrokeLayer::plate_source`]).
+fn cover_with_white_edges(op: PathfinderOp, doc: Option<&Document>, sources: &mut [Node]) {
+    let Some(doc) = doc.filter(|_| op == PathfinderOp::Outline) else { return };
+    for item in sources.iter_mut().flat_map(|source| &mut source.appearance.items) {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        let own = s.plate_source.as_deref().unwrap_or(&s.paint);
+        if s.darkened && s.brush.is_some() && is_white(own) && DiscardWhite::of(doc).discards(own) {
+            (s.blend, s.darkened) = (BlendMode::Normal, false);
+        }
+    }
+}
+
 /// A result path with the fills and strokes of `look` and the opacity, blend mode and Isolate Blending of `src`.
 fn styled(src: &Node, look: &Appearance, path: PathData, outline: bool) -> Node {
     let mut appearance = Appearance { items: look.items.clone(), ..Default::default() };
@@ -3969,7 +4000,8 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
             return past_budget(nodes, taken_in);
         };
-        let Some(taken) = taken else { return Some(vec![]) };
+        let Some(mut taken) = taken else { return Some(vec![]) };
+        cover_with_white_edges(op, doc, &mut taken.sources);
         let weaves = weaves_of_shapes(op, &raised, by_paint, &taken.shapes, &taken.sources);
         let Some(faces) = faces_of(doc, e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
         stack = faces;

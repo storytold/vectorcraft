@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use vectorcraft_doc::{DataValue, Document, Node, NodeId, NodeKind, VariableKind};
 
-use super::Writer;
 use super::output::{valid_xml_value, xml_attr_escape, xml_ncname, xml_text};
+use super::{Writer, xml_escape};
 
 /// The namespace of a variable library's elements.
 const NS_VARIABLES: &str = "http://ns.adobe.com/Variables/1.0/"; // brand-ok: the namespace variable libraries use
@@ -144,6 +144,16 @@ impl Writer<'_> {
             && *slot == Bound::Pending
         {
             *slot = Bound::Written(element.to_string());
+        }
+    }
+
+    /// Note that `element`, the text of an element written for the object `id`, was taken out of the file again:
+    /// a variable that names the object by the id of that element has no object there.
+    pub(super) fn unbind(&mut self, id: NodeId, element: &str) {
+        if let Some(slot) = self.bound.get_mut(&id)
+            && matches!(slot, Bound::Written(written) if element.contains(&format!(" id=\"{}\"", xml_escape(written))))
+        {
+            *slot = Bound::Pending;
         }
     }
 

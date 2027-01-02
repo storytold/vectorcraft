@@ -92,6 +92,8 @@ mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
 #[cfg(test)]
+mod tests_transfer;
+#[cfg(test)]
 mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
@@ -108,7 +110,7 @@ use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use crate::file::{EpsFile, Marks, Parts, ReadError};
-use graphics::{GState, Out};
+use graphics::{ColorCounts, GState, Out};
 use interp::{Fault, Interp};
 use lex::Lexer;
 use obj::PsError;
@@ -536,8 +538,7 @@ struct Art {
     file_glyphs: file_fonts::FileFontGlyphs,
     line_strokes: HashMap<NodeId, Arc<Node>>,
     spots: Vec<(String, Color)>,
-    cmyk: usize,
-    rgb: usize,
+    colors: ColorCounts,
     warnings: Vec<String>,
 }
 
@@ -550,8 +551,7 @@ impl From<Out> for Art {
             file_glyphs: out.file_glyphs,
             line_strokes: out.line_strokes,
             spots: out.spots,
-            cmyk: out.cmyk,
-            rgb: out.rgb,
+            colors: out.colors,
             warnings: out.warnings,
         }
     }
@@ -660,13 +660,13 @@ pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
     warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
-/// The document of `art`, as `layers`: the spot inks as spot swatches, in CMYK when most process
-/// colours were. An ink with the name of a default swatch takes that swatch's place, as
-/// a named color of an Illustrator file does, so it keeps its name and its plate. None and
+/// The document of `art`, as `layers`: the spot inks as spot swatches, in CMYK when most colors
+/// were ([`ColorCounts::mostly_cmyk`]). An ink with the name of a default swatch takes that swatch's
+/// place, as a named color of an Illustrator file does, so it keeps its name and its plate. None and
 /// Registration, which are reserved, keep theirs.
 fn finish_with(art: Art, layers: Vec<Arc<Node>>) -> Imported {
     let mut doc = art.doc;
-    if art.cmyk > art.rgb {
+    if art.colors.mostly_cmyk() {
         doc.color_mode = ColorMode::Cmyk;
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
