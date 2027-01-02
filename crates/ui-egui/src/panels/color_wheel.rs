@@ -366,8 +366,8 @@ pub fn deserialize_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Se
 /// out-of-gamut shading, show the colors of a harmony rule on the wheel, check or uncheck Show
 /// Opacity and Show Hex Field, set the contrast row, its category and its pinned background
 /// (`contrastBackground: null` unpins it), and show or hide the color vision row and the Show
-/// Document Colors row. Keys left out keep their values, and so do the other keys when null; params
-/// that are not an object, another key or a value off the list are an error and change nothing.
+/// Document Colors row. Keys left out keep their values, and so do the other keys when null; a value
+/// off the list is an error and changes nothing.
 /// `sliders: "oklch"` is an error while the active document's RGB space (its assigned profile,
 /// else the working RGB space) is not sRGB. → the settings.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -378,30 +378,6 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
 /// Set the keys of `ui.colorWheel` params `p` in `settings`, with the color settings `cms`; on an
 /// error `settings` stay as they were.
 pub(crate) fn set(settings: &mut Settings, p: &Value, cms: &Cms) -> Result<(), String> {
-    const KEYS: [&str; 13] = [
-        "view",
-        "channel",
-        "sliders",
-        "gamut",
-        "harmony",
-        "harmonyRule",
-        "opacity",
-        "hexField",
-        "contrast",
-        "contrastFor",
-        "contrastBackground",
-        "vision",
-        "documentColors",
-    ];
-    match p {
-        Value::Null => {}
-        Value::Object(o) => {
-            if let Some(key) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
-                return Err(format!("unknown parameter `{key}`; the command takes: {}", KEYS.join(", ")));
-            }
-        }
-        got => return Err(format!("the params must be an object, not {got}")),
-    }
     let mut set = settings.clone();
     match p.get("view") {
         None | Some(Value::Null) => {}

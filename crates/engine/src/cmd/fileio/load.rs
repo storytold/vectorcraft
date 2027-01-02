@@ -1495,7 +1495,8 @@ pub(super) fn bind_type_left_in_flow(doc: &mut Document, flowed: &[FlowedThread]
 /// way the type of a VectorCraft document the file carries follows `textAs` too. `textAsDefault`
 /// never applies here. So too, read with `opts` but every page, for the first page of a `.ai` or PDF
 /// whose PDF part can't be read and whose editing copy reads; the error of any other page stays. A
-/// shared `file` is read again without a copy of it.
+/// shared `file` is read again without a copy of it. Without `opts.editing_data`, `read` is the answer,
+/// except that the page of a `.ai` saved without PDF compatibility is always the placeholder's error.
 pub(crate) fn page_or_editing_data(
     name: &str,
     file: FileBytes<'_>,
@@ -1505,6 +1506,13 @@ pub(crate) fn page_or_editing_data(
     read: Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
     vectorcraft_doc::cancel::check()?;
+    if !opts.editing_data {
+        let (doc, notes) = read?;
+        if opened.and_then(editing_only_attachment).is_some() {
+            return Err(err(vectorcraft_pdf::PdfError::PlaceholderOnly));
+        }
+        return Ok((doc, notes, false));
+    }
     match read {
         Ok((doc, notes)) => {
             if let Some(editing) = opened.and_then(editing_only_attachment) {

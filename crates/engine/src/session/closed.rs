@@ -386,10 +386,8 @@ impl Session {
         self.sync_opened_composite_fonts(at);
         self.sync_front_profiles();
         self.evaluate_plugin_art(at);
-        if self.depth == 0
-            && let Some(label) = self.explicit_undo_group.clone()
-        {
-            self.begin_named_undo_group(label);
+        if self.depth == 0 {
+            self.open_explicit_undo_group();
         }
         self.plugin_events_see_new_documents();
         Some(at)

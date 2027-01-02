@@ -454,7 +454,9 @@ fn commit_scope<V>(app: &mut VectorcraftApp, open: OpenScope, after: &V, apply: 
 /// and remembered colors as they were immediately before. Returns `open`, still open, when a
 /// change landed in the scope that cannot run again ([`OpenScope::unplayable`]), or when other
 /// callers ran commands in it and another document is active, rollback would cut another document's
-/// journal entries or leaves entries behind, or replay fails or changes its effects.
+/// journal entries or leaves entries behind other than the ends of undo groups, or replay fails or
+/// changes its effects. It also returns `open` when an undo group of another document ended in the scope
+/// and keeps new-art paints for Redo that the scope changed.
 fn take_back_scope(app: &mut VectorcraftApp, open: OpenScope) -> Option<OpenScope> {
     let elsewhere = app.session.active().map(|st| st.uid) != open.uid;
     if open.unplayable || (elsewhere && !open.others.is_empty()) {

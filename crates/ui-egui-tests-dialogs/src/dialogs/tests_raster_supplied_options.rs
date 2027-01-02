@@ -2,7 +2,7 @@ use serde_json::json;
 use vectorcraft_engine::cmd::fileio;
 
 use super::png_options;
-use super::tests_export::{answer_saves, app, confirm, frame, kind, try_confirm};
+use super::tests_export::{answer_saves, app, cancel, confirm, frame, kind, try_confirm};
 use super::tests_raster_formats::fields;
 
 #[test]
@@ -50,9 +50,43 @@ fn raster_options_preserve_supplied_values_through_the_png_command() {
         assert_eq!(f.bool("interlaced"), Some(false));
     }
 
-    app.run("file.export.png", json!({"ppi": 0})).unwrap();
+    // A saved action plays with the values that it was recorded with. A wrong resolution is refused once the export is
+    // confirmed, and a scale that sets no resolution counts as left out.
+    app.replay("file.export.png", json!({"ppi": 0})).unwrap();
     answer_saves(&mut app);
     assert_eq!(fields(&app).number("ppi"), Some(0.0));
     assert!(try_confirm(&mut app).unwrap_err().contains("ppi must be a positive number"));
     assert_eq!(written.borrow().len(), 2);
+    // The error message waits until the options close.
+    cancel(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("message"));
+    for scale in [json!(3e306), json!(0), json!(-1)] {
+        cancel(&mut app);
+        assert_eq!(kind(&app), None, "{scale}: the dialog before is closed");
+        app.replay("file.export.png", json!({"scale": scale})).unwrap();
+        answer_saves(&mut app);
+        assert_eq!(fields(&app).number("ppi"), Some(72.0), "{scale}");
+    }
+
+    // The largest scales that set a resolution are kept too.
+    app.run("file.export.png", json!({"scale": 2e306})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(fields(&app).number("ppi"), Some(72.0 * 2e306));
+
+    // A `scale` sets the resolution only without a `ppi`.
+    for (params, ppi, dimensions) in [
+        (json!({"scale": 2}), 144.0, (120, 80)),
+        (json!({"scale": 2, "ppi": 72}), 72.0, (60, 40)),
+        (json!({"scale": 3e306, "ppi": 144}), 144.0, (120, 80)),
+    ] {
+        let previous = written.borrow().len();
+        app.run("file.export.png", params).unwrap();
+        answer_saves(&mut app);
+        assert_eq!(fields(&app).number("ppi"), Some(ppi));
+        frame(&mut app);
+        confirm(&mut app);
+        let output = written.borrow();
+        assert_eq!(output.len(), previous + 1);
+        assert_eq!(craft_image_codecs::decode(&output[previous].1).unwrap().dimensions(), dimensions);
+    }
 }

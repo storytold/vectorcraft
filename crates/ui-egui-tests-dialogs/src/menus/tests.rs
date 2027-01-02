@@ -121,7 +121,7 @@ fn a_smart_guides_choice_flips_its_preference_alone() {
         ("view.snapActiveArtboardOnly", "snapActiveArtboardOnly"),
     ] {
         let before = app.run("prefs.get", json!({"key": key})).unwrap().as_bool().unwrap();
-        assert!(app.run(id, json!({"value": true})).is_err(), "{id} takes no parameters");
+        assert!(app.run_as_request(id, json!({"value": true})).is_err(), "{id} takes no parameters");
         assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(before), "{id}: a refused call changes nothing");
         assert_eq!(app.run(id, json!({})).unwrap(), json!(!before), "{id} returns the new state");
         assert_eq!(app.run("prefs.get", json!({"key": key})).unwrap(), json!(!before), "{id} sets {key}");
@@ -347,7 +347,7 @@ fn discover_rejects_invalid_search_and_selection_parameters() {
     for params in
         [json!({}), json!({"query": null}), json!({"query": false}), json!({"query": "rectangle", "unknown": 1}), json!({"query": "a".repeat(1025)})]
     {
-        assert!(app.run("help.discover.search", params).is_err());
+        assert!(app.run_as_request("help.discover.search", params).is_err());
         assert_eq!(app.ui.discover.query, before);
     }
     for index in [json!(-1), json!(1.5), json!(1000000), json!("0"), Value::Null] {
@@ -1535,7 +1535,8 @@ fn precise_cursors_command_toggles_the_preference() {
 fn the_preference_toggles_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically", "window.panelsInOneList"] {
-        assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
+        let refused = app.run_as_request(id, json!({"on": false}));
+        assert_eq!(refused, Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
     }
     assert!(!app.session.prefs.use_precise_cursors);
     assert!(!app.session.prefs.bounding_box_stays_square);
@@ -1559,7 +1560,7 @@ fn tool_switch_commands_turn_their_preference() {
     assert!(!app.session.prefs.disable_auto_add_delete);
 
     let id = "scissorsOptions.nearestCutPoint";
-    assert!(app.run(id, json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(app.run_as_request(id, json!({"on": true})).is_err(), "it takes no parameters");
     assert!(!app.session.prefs.highlight_nearest_scissors_cut, "a refused command changes nothing");
     assert_eq!(app.run(id, json!({})).unwrap(), json!(true));
     assert!(app.session.prefs.highlight_nearest_scissors_cut);
@@ -1610,7 +1611,7 @@ fn point_options_commands_turn_the_preferences() {
         assert_eq!(checked(&app, ID, &json!({})), Some(on));
     }
     for params in [json!({"on": true}), json!([true])] {
-        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+        assert!(app.run_as_request(ID, params.clone()).is_err(), "{params}");
     }
     assert!(!app.session.prefs.reshape_keeps_handle_angles, "a refused command changes nothing");
     let st = app.session.active().unwrap();
@@ -1659,9 +1660,11 @@ fn the_print_size_and_reset_constrain_angle_commands_refuse_parameters() {
     for angle in [30.0, 0.0] {
         app.run("prefs.set", json!({"key": "constrainAngle", "value": angle})).unwrap();
         for id in ["view.printSize", "view.resetConstrainAngle"] {
-            for params in [json!({"on": true}), json!(5)] {
-                let refused = app.run(id, params.clone()).unwrap_err().to_string();
-                assert!(refused.contains("takes no parameters"), "{id} {params}: {refused}");
+            for (params, error) in [
+                (json!({"on": true}), "unknown parameter `on`; the command takes no parameters"),
+                (json!(5), "the params must be an object, not a number"),
+            ] {
+                assert_eq!(app.run_as_request(id, params.clone()), Err(error.into()), "{id} {params}");
             }
         }
         assert_eq!((app.session.prefs.display_print_size, app.session.prefs.constrain_angle), (print_size, angle));
@@ -1763,8 +1766,8 @@ fn grid_option_commands_flip_their_preference() {
     assert_eq!(app.session.prefs.grid_style, "lines");
 
     let nudges = app.session.prefs.snap_keyboard_nudges_to_grid;
-    let refused = app.run("view.grid.snapNudges", json!({"on": true})).unwrap_err();
-    assert!(refused.contains("view.grid.snapNudges"), "{refused}");
+    let refused = app.run_as_request("view.grid.snapNudges", json!({"on": true})).unwrap_err();
+    assert_eq!(refused, "unknown parameter `on`; the command takes no parameters");
     assert_eq!(app.session.prefs.snap_keyboard_nudges_to_grid, nudges);
     assert_eq!(app.run("view.grid.snapNudges", Value::Null).unwrap(), json!(!nudges));
     assert_eq!(app.session.prefs.snap_keyboard_nudges_to_grid, !nudges);
@@ -1792,7 +1795,7 @@ fn selection_options_commands_set_the_preferences() {
     assert_eq!(app.run(click, json!({})).unwrap(), json!(false), "a second run turns it off");
     assert_eq!(checked(&app, click, &none), Some(false));
     for id in ["selectionOptions.boxEnclosed", click] {
-        assert!(app.run(id, json!({"on": true})).is_err(), "{id} takes no parameters");
+        assert!(app.run_as_request(id, json!({"on": true})).is_err(), "{id} takes no parameters");
     }
     assert_eq!(app.session.prefs.marquee_selection, "touching", "a refused command changes nothing");
     assert!(!app.session.prefs.object_selection_by_path_only);
@@ -1845,7 +1848,7 @@ fn new_type_options_commands_turn_the_preferences() {
         assert_eq!(checked(&app, ID, &json!({})), Some(on));
     }
     for params in [json!({"on": true}), json!([true])] {
-        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+        assert!(app.run_as_request(ID, params.clone()).is_err(), "{params}");
     }
     assert!(!app.session.prefs.auto_size_area_type, "a refused command changes nothing");
     let st = app.session.active().unwrap();

@@ -169,6 +169,31 @@ fn export_selection_to_hpgl_uses_the_selection_and_is_not_remembered() {
     assert_eq!(names(&written).last().map(String::as_str), Some("/out/c.plt"), "the whole document, with nothing selected");
 }
 
+/// HP-GL Options open with the artboards to plot and keep them for OK, which writes the plot that an
+/// export with that choice writes: here the second artboard, which holds other art than the first one.
+#[test]
+fn hpgl_options_take_the_artboards_to_plot() {
+    let (mut app, written) = app(2);
+    let board = app.session.active().unwrap().doc.artboards[1].rect;
+    app.run("shape.rectangle", json!({"x": board.x0 + 5.0, "y": board.y0 + 4.0, "width": 12, "height": 9})).unwrap();
+    let plot_of = |app: &VectorcraftApp, choice: &serde_json::Value| fileio::encode(&app.session.active().unwrap().doc, "hpgl", choice).unwrap();
+    let first = plot_of(&app, &json!({"artboard": 0}));
+    for (n, choice) in [json!({"artboard": 1}), json!({"artboards": [1]})].into_iter().enumerate() {
+        let mut params = choice.clone();
+        params["path"] = json!("/out/a.plt");
+        app.run("ui.hpglOptionsDialog", params).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(kind(&app).is_none(), "{choice}");
+        let plot = plot_of(&app, &choice);
+        assert_ne!(plot, first, "{choice}: the plot is not the one of the first artboard");
+        assert_eq!(written.borrow().len(), n + 1, "{choice}: one more file");
+        assert_eq!(written.borrow()[n].1, plot, "{choice}");
+        let remembered = ["artboard", "artboards"].map(|key| app.ui.hpgl_options.get(key));
+        assert_eq!(remembered, [None, None], "{choice}: the next export starts without it");
+    }
+}
+
 /// The pens Pen Table starts from are those of what this export plots: the art's bounds without
 /// Use Artboards (art outside the artboard included), the selection with Export Selected Art Only,
 /// and only the art on the artboard with Use Artboards.

@@ -1848,7 +1848,23 @@ fn place_params_of_the_wrong_type_are_refused_and_one_left_out_keeps_the_default
     assert_eq!(r["count"], 1, "{r}");
 }
 
-/// An SVG placed with `crop: "crop"` given is framed and clipped by its viewBox, as a PDF by its
+/// With `editingData: false` a page is placed as it prints. A `.ai` file saved without PDF compatibility has its art in the
+/// editing data alone, so it is refused and nothing is placed.
+#[test]
+fn a_file_that_has_only_editing_data_is_refused_without_it() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+    let saved = s.execute("document.save", &json!({"format": "ai", "options": {"pdfCompatible": false}})).unwrap();
+    let file = |editing_data: bool| json!({"name": "art.ai", "dataBase64": saved["dataBase64"], "editingData": editing_data});
+    let mut s = session();
+    let error = s.execute("file.place", &file(false)).unwrap_err().to_string();
+    assert!(error.contains(&vectorcraft_pdf::PdfError::PlaceholderOnly.to_string()), "{error}");
+    assert!(top_children(&s).is_empty(), "nothing is placed");
+    s.execute("file.place", &file(true)).unwrap();
+    assert_eq!(top_children(&s).len(), 1, "the art of the editing data");
+}
+
+/// An SVG placed with `crop: "crop"` or `cropTo: "crop"` given is framed and clipped by its viewBox, as a PDF by its
 /// page, so art drawn on a shared canvas keeps its place and scale; by default (and with
 /// "bounding") it is fitted by its art's bounds (#788).
 #[test]
@@ -1864,16 +1880,30 @@ fn an_svg_placed_with_crop_is_framed_by_its_viewbox() {
         b.unwrap()
     };
     let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
-    let mut s = session();
-    let r = place(&mut s, "glyph.svg", svg, json!({"rect": [100, 100, 200, 200], "crop": "crop"}));
-    assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(200.0)), "{r}");
-    let id = &r["ids"][0];
-    assert!(near(path_bounds(&s, id), Rect::new(140.0, 160.0, 220.0, 260.0)), "{:?}", path_bounds(&s, id));
-    assert!(matches!(node(&s, id).kind, NodeKind::Group { clip: true, .. }), "clipped to the viewBox");
-    for extra in [json!({"rect": [100, 100, 200, 200]}), json!({"rect": [100, 100, 200, 200], "crop": "bounding"})] {
+    for key in ["crop", "cropTo"] {
         let mut s = session();
-        let r = place(&mut s, "glyph.svg", svg, extra);
-        assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{r}");
+        let r = place(&mut s, "glyph.svg", svg, json!({"rect": [100, 100, 200, 200], (key): "crop"}));
+        assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(200.0), Some(200.0)), "{key}: {r}");
+        let id = &r["ids"][0];
+        assert!(near(path_bounds(&s, id), Rect::new(140.0, 160.0, 220.0, 260.0)), "{key}: {:?}", path_bounds(&s, id));
+        assert!(matches!(node(&s, id).kind, NodeKind::Group { clip: true, .. }), "{key}: clipped to the viewBox");
+        // A null is an error, except in a step of a saved action, where it counts as left out.
+        for (given, saved, by_art) in
+            [(json!({}), false, "no key"), (json!({(key): "bounding"}), false, "bounding"), (json!({(key): null}), true, "null in a saved step")]
+        {
+            let mut s = session();
+            s.set_replaying(saved);
+            let mut extra = given;
+            extra["rect"] = json!([100, 100, 200, 200]);
+            let r = place(&mut s, "glyph.svg", svg, extra);
+            assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{key}, {by_art}: {r}");
+        }
+        let mut s = session();
+        let mut null = file("glyph.svg", svg);
+        null[key] = Value::Null;
+        let error = s.execute("file.place", &null).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{key}` must be a string")), "{error}");
+        assert!(top_children(&s).is_empty(), "{key}: nothing is placed");
     }
 }
 

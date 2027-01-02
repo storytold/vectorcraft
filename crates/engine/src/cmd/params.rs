@@ -867,7 +867,6 @@ pub const UNCHECKED: &[&str] = &[
     "file.info",
     "file.newFromTemplate",
     "file.newPresets.save",
-    "file.place",
     "file.place.info",
     "file.place.queue",
     "flattener.presets.save",
@@ -1203,6 +1202,24 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         check_option_keys(id, "options.", o, &options, NO_SAVE_FORMAT, &trees)?;
     }
     check_option_keys(id, "", given, &keys, why_not, &trees)
+}
+
+/// [`check_export_options`] for a command of the app whose description `doc` has a `…` entry that
+/// names an export command of the engine (`…options as document.exportPdf`): each of `params` is
+/// checked as an option of that export, with the keys inside an object such as `svg`. A key that
+/// `doc` names and the export doesn't take belongs to the app's command and passes. Params of a
+/// command whose description names no such export pass.
+pub fn check_passed_options(doc: &'static str, params: &Value) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if given.is_empty() {
+        return Ok(());
+    }
+    let Ok(described) = doc_keys(doc) else { return Ok(()) };
+    described.more.into_iter().flat_map(named_commands).try_for_each(|export| {
+        let passed = given.iter().filter(|(key, _)| !described.keys.contains(&key.as_str()) || takes_key(export.params, key));
+        let passed = Value::Object(passed.map(|(key, value)| (key.clone(), value.clone())).collect());
+        check_export_options(export.id, &passed)
+    })
 }
 
 /// The `acknowledgeLoss` of a save, which can list files, or of an export to the file at its `path`

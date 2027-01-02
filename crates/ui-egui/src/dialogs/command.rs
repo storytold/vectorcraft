@@ -161,6 +161,23 @@ pub(crate) fn open_path_options(app: &mut VectorcraftApp, label: &str, params: M
     open_with_spacing(app, "type.pathOptions", label, params, spacing)
 }
 
+/// Lists the metadata keys that the parameter dialog for `command` reads when it opens.
+pub(crate) fn metadata(command: &str) -> &'static str {
+    match command {
+        "text.areaOptions" => "{__doc?, __params?, __rowGutterLinked?}",
+        _ => "{__doc?, __params?}",
+    }
+}
+
+/// Reads the linked row gutter as a number. Saved steps treat other values as omitted.
+fn linked_row_gutter(value: Option<Value>, replaying: bool) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) if replaying => Ok(value.as_f64()),
+        Some(value) => value.as_f64().map(Some).ok_or_else(|| "`__rowGutterLinked` must be a number".into()),
+    }
+}
+
 fn open_with_spacing(
     app: &mut VectorcraftApp,
     command: &str,
@@ -180,8 +197,8 @@ fn open_with_spacing(
         Some(_) => return Err("`__params` must be an object".into()),
         None => Map::new(),
     };
+    let linked = linked_row_gutter(params.remove("__rowGutterLinked"), app.session.replaying())?;
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
     if command == "object.repeat.options"
         && let Some(uid) = doc
         && app.session.active().is_none_or(|st| st.uid != uid)
@@ -1011,12 +1028,18 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
         }
         Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
         Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
-        // A color as its components.
-        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
-            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
-        }
-        _ => return None,
+        Value::Array(_) | Value::Object(_) => Param::new(key, label, ParamKind::color(Some(color_of_components(command, key, value)?))),
+        Value::Null => return None,
     })
+}
+
+/// The display color that the dialog of `command` shows for parameter `key` when `value`, a list or an object, gives a color
+/// by its components. `None` when it gives no color, or when the parameter has no color row for such a value.
+pub(crate) fn color_of_components(command: &str, key: &str, value: &Value) -> Option<[f32; 3]> {
+    if !matches!(key, "color" | "background" | "matte") {
+        return None;
+    }
+    color_form(command).shown(value)
 }
 
 /// Whether `s` is `#rrggbb`.
@@ -1125,10 +1148,7 @@ fn call(open: &Open, mut params: Map<String, Value>) -> Value {
 
 /// Does `command` take parameter `key` (its params description names it)?
 pub(crate) fn takes(command: &str, key: &str) -> bool {
-    // An app command (Rotate View) is checked against its own params doc.
-    let params = vectorcraft_engine::find_command(command)
-        .map(|c| c.params)
-        .or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).map(|c| c.3));
+    let params = crate::menus::ui_params(command).or_else(|| vectorcraft_engine::find_command(command).map(|c| c.params));
     params.is_some_and(|params| vectorcraft_engine::check_keys(command, params, &serde_json::json!({ key: null })).is_ok())
 }
 
@@ -1329,6 +1349,14 @@ mod tests {
     use crate::i18n::LangExt as _;
 
     include!("../tests/support/dialogs/command/tests.rs");
+
+    #[test]
+    fn parameter_dialogs_take_panel_command_fields() {
+        for (command, field) in [("ui.layers.recall", "name"), ("ui.actionStudio.playEntry", "id")] {
+            assert!(takes(command, field), "{command} takes {field}");
+            assert!(!takes(command, "unexpected"), "{command} refuses unexpected");
+        }
+    }
 
     /// Playback's rows of a recorded step pair the fields its own dialog pairs, and a field whose partner was not
     /// recorded pairs with no other.

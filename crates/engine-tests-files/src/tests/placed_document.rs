@@ -4116,6 +4116,32 @@ fn an_ai_saved_without_pdf_compatibility_places_the_requested_artboard() {
     }
 }
 
+/// With `editingData: false`, Place refuses each page of a `.ai` file saved without PDF compatibility, also one that can be
+/// read because it shows its artboard's fill: none of them has the art. The file of the same art saved with PDF compatibility
+/// is placed.
+#[test]
+fn an_ai_saved_without_pdf_compatibility_is_refused_without_its_editing_data() {
+    let dir = Folder::new("placed-ai-editing-only-refused");
+    let path = dir.file("badge.ai");
+    let mut d = pdf_artwork(&[RED, BLUE], 0);
+    d.artboards[1].color = Some(Color::rgb8(255, 255, 255));
+    let params = |page: usize| json!({"path": path, "link": false, "page": page, "editingData": false, "at": [200, 150]});
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+    for page in [1, 2] {
+        let mut s = session();
+        let before = s.doc().unwrap().doc.layers.clone();
+        let error = s.execute("file.place", &params(page)).unwrap_err().to_string();
+        assert!(error.contains(&vectorcraft_pdf::PdfError::PlaceholderOnly.to_string()), "page {page}: {error}");
+        assert_eq!(s.doc().unwrap().doc.layers, before, "page {page}: nothing is placed");
+    }
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    for (page, color) in [(1, RED), (2, BLUE)] {
+        let mut s = session();
+        s.execute("file.place", &params(page)).unwrap();
+        assert!(near(centre_colour(&s.doc().unwrap().doc), color), "page {page}");
+    }
+}
+
 #[test]
 fn placed_editing_art_keeps_only_the_selected_artboards_fill() {
     let dir = Folder::new("placed-editing-artboard-fill");
