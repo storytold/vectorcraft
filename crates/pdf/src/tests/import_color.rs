@@ -207,6 +207,28 @@ fn the_colors_in_an_alpha_mask_do_not_choose_the_color_mode() {
     }
 }
 
+/// The colors of a luminosity mask that is used inside an alpha mask choose the color mode when art of
+/// the page uses the luminosity mask too, and only then.
+#[test]
+fn a_luminosity_mask_in_an_alpha_mask_chooses_the_color_mode_where_it_is_used_again() {
+    use super::import_fidelity::stream;
+    let luminosity = first_extra(1);
+    let alpha = luminosity + 1;
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
+    let state = |name: &str, kind: &str, form: usize| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {form} 0 R >> >>");
+    let inner = state("G1", "Luminosity", luminosity);
+    let gray = "0.5 g 0 0 100 50 re f";
+    let cmyk_art = stream(form, "0 1 0 0 k 0 0 100 50 re f");
+    let masked_art = stream(&format!("{form} /Resources << /ExtGState << {inner} >> >>"), &format!("/G1 gs {gray}"));
+    for (again, want) in [(false, ColorMode::Rgb), (true, ColorMode::Cmyk)] {
+        let resources = format!("/ExtGState << {} {inner} >>", state("G0", "Alpha", alpha));
+        let second = if again { format!("/G1 gs {gray}") } else { String::new() };
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {second}")) };
+        let back = import(&pdf_with(&[page], &[&cmyk_art, &masked_art], None)).unwrap();
+        assert_eq!(back.color_mode, want, "used again: {again}");
+    }
+}
+
 /// A function-based shading that paints in an alpha mask and then on the page chooses the color mode as
 /// one that paints on the page alone does.
 #[test]

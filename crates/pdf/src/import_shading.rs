@@ -714,7 +714,9 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
     if let Some(g) = sweep_over(sp, domain, colors, inks, budget) {
         return Some(g);
     }
-    let without = without_slivers(domain);
+    let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
+    let [a, b, c, d, ..] = (sp.matrix * *matrix).as_coeffs();
+    let without = without_slivers(domain, SLIVER / a.hypot(b).max(c.hypot(d)) as f32);
     if without == domain { None } else { sweep_over(sp, without, colors, inks, budget) }
 }
 
@@ -751,7 +753,8 @@ fn sweep_over(
         let (near, far) = ray(a)?;
         let at = |f: f32| near + (far - near) * f;
         let (c, tints) = sample(at(enter) * dx, at(enter) * dy)?;
-        for r in [at(0.5), at(0.9)] {
+        // Around the origin, the stops are read at the last of these.
+        for r in [at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 3 } else { 2 }) {
             let (rgb, other) = sample(r * dx, r * dy)?;
             if !same_rgb(rgb, c) {
                 return None;
@@ -880,16 +883,16 @@ fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&
 /// How far short of a whole turn [`function_sweep`] reads the last stop: just before the seam.
 const SWEEP_SEAM: f32 = 1e-4;
 
-/// How near the origin (in the units of the shading's space) [`without_slivers`] moves an edge of the
-/// domain onto it. The strip between them is a rounding error of the file or the end of one part of a
-/// divided path. A function of the angle can have a color of its own next to the axes, so the colors
-/// along a ray in a strip that narrow can all differ.
+/// How near the origin (in points on the page) [`function_sweep`] takes an edge of the domain as running
+/// through it. The strip between them is too narrow to see: a rounding error of the file or the end of
+/// one part of a divided path. A function of the angle can have a color of its own next to the axes, so
+/// the colors along a ray in a strip that narrow can all differ.
 const SLIVER: f32 = 1e-2;
 
-/// Domain `[x0, x1, y0, y1]` with each edge nearer to the origin than [`SLIVER`], and than a
-/// hundredth of the domain's size, moved onto it.
-fn without_slivers([x0, x1, y0, y1]: [f32; 4]) -> [f32; 4] {
-    let moved = |v: f32, size: f32| if v.abs() < SLIVER.min(size * 0.01) { 0.0 } else { v };
+/// Domain `[x0, x1, y0, y1]` with each edge nearer to the origin than `sliver`, and than a hundredth of
+/// the domain's size, moved onto it.
+fn without_slivers([x0, x1, y0, y1]: [f32; 4], sliver: f32) -> [f32; 4] {
+    let moved = |v: f32, size: f32| if v.abs() < sliver.min(size * 0.01) { 0.0 } else { v };
     [moved(x0, x1 - x0), moved(x1, x1 - x0), moved(y0, y1 - y0), moved(y1, y1 - y0)]
 }
 

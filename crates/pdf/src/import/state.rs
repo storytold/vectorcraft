@@ -1198,8 +1198,13 @@ pub(super) struct Builder<'p> {
     pub(super) cell_blends: CellBlends,
     /// The swatches of `patterns` whose art hides what is below each of its objects.
     pub(super) opaque_cells: HashSet<String>,
-    /// Per function-based shading (the inks it paints with, and whether in an alpha mask): what it comes in as.
-    pub(super) function_paints: HashMap<(u128, Option<Vec<String>>, bool), Paint>,
+    /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
+    pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
+    /// The CMYK and RGB colors ([`Colors::counts`](crate::import_color::Colors::counts)) of each
+    /// function-based shading and soft mask that was only used in alpha masks so far.
+    pub(super) uncounted: HashMap<u128, (usize, usize)>,
+    /// Reading the art of an alpha soft mask, or of another mask inside one.
+    pub(super) in_alpha_mask: bool,
     /// What is left of the import's function evaluations for those shadings.
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
