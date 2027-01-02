@@ -1209,30 +1209,39 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
     if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
         return vec![];
     }
-    let mut shown = shown_art_in(&doc.without_template_layers(), regions, held.hidden, held.masks);
+    let mut shown = shown_art_in(&with_rendered_instances(doc).without_template_layers(), regions, held.hidden, held.masks);
     let in_images = if held.non_printing { None } else { empty_non_printing_layers(&mut shown, held) };
     let mut warnings = shaded_faces_warnings_in(&shown, held);
     if let Some(art) = in_images {
-        add_each(&mut warnings, shaded_faces_warnings_in(&art, held));
+        add_each(&mut warnings, shaded_faces_warnings_in(&art, HeldArt { non_printing: true, ..held }));
     }
     warnings
 }
 
+/// `doc` as it is drawn, with the art that each instance draws of a symbol with 3D effects in Rendered mode
+/// ([`with_art_of_instances`]). The changes of an instance name the objects in the art of its symbol by their places, so
+/// this comes before objects are left out of that art.
+fn with_rendered_instances(doc: &Document) -> Document {
+    with_art_of_instances(&doc.with_open_fills_hidden(), renders)
+}
+
 /// Hide and empty the layers of `doc` that do not print, also those in the symbols, pattern tiles and opacity masks
-/// that a file with `held` draws. The image of a raster effect shows all the layers in the symbols and tiles that its
-/// object draws with. When such layers hold art, this gives a document of the objects in images that draw with them,
-/// which has the whole symbols and tiles.
+/// that a file with `held` draws. The image of a raster effect shows all the layers in the symbols, tiles and brushes
+/// that its object draws with. When such layers hold art, this gives a document of the objects in images that can draw
+/// with them, which has the whole symbols and tiles.
 fn empty_non_printing_layers(doc: &mut Document, held: HeldArt) -> Option<Document> {
     if let Some(layers) = super::pdf::without_left_out(&doc.layers, false) {
         doc.layers = layers;
     }
-    if !doc.any_node(holds_unprinted_art) {
+    let unprinted_in = |art: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || holds_unprinted_art(n));
+        found
+    };
+    let in_brushes = vectorcraft_brush::library(doc).iter().any(|brush| brush.art().into_iter().any(unprinted_in));
+    if !in_brushes && !doc.any_node(holds_unprinted_art) {
         return None;
     }
-    // The changes of an instance name the objects in the art of its symbol by their places, and they can hide the art on
-    // a layer that does not print.
-    let drawn = with_art_of_instances(&doc.with_open_fills_hidden(), renders);
-    *doc = drawn;
     let mut source = doc.clone();
     // Each tree of art as it prints, with the objects in it that the file draws into images.
     let tree = || PrintedTree { doc: &source, held, roots: HashMap::new(), images: vec![] };
@@ -1256,12 +1265,8 @@ fn empty_non_printing_layers(doc: &mut Document, held: HeldArt) -> Option<Docume
     }
     let drawn = resources_in_file(doc, held).names;
     images.extend(in_definitions.into_iter().filter(|(name, _)| drawn.contains(name)).flat_map(|(_, images)| images));
-    let users = ArtUsers::of(&source, |art| {
-        let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || holds_unprinted_art(n));
-        found
-    });
-    images.retain(|n| users.includes(n));
+    let users = ArtUsers::of(&source, unprinted_in);
+    images.retain(|n| in_brushes || users.includes(n));
     if images.is_empty() {
         return None;
     }
@@ -1408,15 +1413,20 @@ fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
     doc
 }
 
-/// [`shaded_faces_warnings`] of all the art of `shown`, template layers included.
+/// [`shaded_faces_warnings`] of all the art of `shown`, template layers included. Only the art of brushes is without the
+/// layers that `held` leaves out.
 fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
     use vectorcraft_render::effects::three_d_document;
 
-    let faces_in = |art: &Document| without_unseen_faces(&with_art_of_instances(&art.with_open_fills_hidden(), renders), held);
+    let faces_in = |art: &Document| without_unseen_faces(&with_rendered_instances(art), held);
     let mut drawn = faces_in(shown);
     // The art of a brush counts as that of a symbol with an instance outside every group does.
     if drawn.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
-        let brushes = resources_in_file(&drawn, held).brushes;
+        let mut brushes = resources_in_file(&drawn, held).brushes;
+        if !held.non_printing {
+            let mut tree = PrintedTree { doc: &drawn, held, roots: HashMap::new(), images: vec![] };
+            brushes = brushes.iter().map(|art| tree.printed_root(art, false)).collect();
+        }
         if !brushes.is_empty() {
             drawn = faces_in(&with_art_as_symbols(shown.clone(), brushes));
         }
@@ -1489,7 +1499,7 @@ pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect
 /// editing copy for other apps does ([`HeldArt::editing_copy`]).
 pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mut Vec<String>) {
     if holds_rendered_effects(doc) {
-        add_each(warnings, shaded_faces_warnings_in(&shown_art(doc, &[], held.hidden), held));
+        add_each(warnings, shaded_faces_warnings_in(&shown_art(&with_rendered_instances(doc), &[], held.hidden), held));
     }
 }
 

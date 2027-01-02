@@ -862,11 +862,11 @@ fn a_pdf_tells_of_the_shaded_faces_on_an_unprinted_layer_only_where_an_image_sho
     }
 }
 
-/// Two fills of a path, and two instances of a symbol, have a layer that does not print in the tile or the symbol. The
-/// 3D object on the layer counts only when the fill or the instance that shows it has the raster effect.
+/// A pattern tile of one of two fills, a symbol with two instances and the brush of a stroke have a layer that does not
+/// print. The 3D object on the layer counts only when what shows it has the raster effect.
 #[test]
-fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_fill_or_instance_that_shows_it() {
-    for resource in ["tile", "symbol"] {
+fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_art_that_shows_it() {
+    for resource in ["tile", "symbol", "brush"] {
         for blurs_shown in [false, true] {
             let (mut s, [first, second, _]) = squares();
             s.edit("Set Up", |d, _| {
@@ -886,6 +886,17 @@ fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_fill_or_instance_that_
                     let mut fills = [tile, Paint::solid(Color::BLACK)].map(FillLayer::new);
                     fills[usize::from(!blurs_shown)].effects = blur;
                     d.node_mut(second).unwrap().appearance.items = fills.map(AppearanceItem::Fill).into();
+                    return Ok(());
+                }
+                if resource == "brush" {
+                    let art = vectorcraft_brush::ArtBrush { art: Node::clone(&art), ..Default::default() };
+                    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Noted".into(), kind: vectorcraft_brush::BrushKind::Art(art) }]);
+                    let n = d.node_mut(second).unwrap();
+                    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+                    n.appearance.stroke_mut().unwrap().brush = Some("Noted".into());
+                    if blurs_shown {
+                        n.appearance.effects = blur;
+                    }
                     return Ok(());
                 }
                 d.symbols.push(Symbol { name: "Noted Square".into(), art, dynamic: true });
@@ -909,6 +920,33 @@ fn a_pdf_tells_of_an_unprinted_layer_only_for_the_blurred_fill_or_instance_that_
                 let reply = s.execute("document.exportPdf", &params).unwrap();
                 assert_eq!(reasons(&reply), [want, 0], "{resource}, blurs what shows the layer: {blurs_shown}, {non_printing}");
             }
+        }
+    }
+}
+
+/// An instance names the objects that it changes by their places in the art of its symbol, hidden objects included. Only
+/// the change of the 3D object takes its reason away.
+#[test]
+fn an_export_finds_the_object_that_an_instance_changes_above_a_hidden_one() {
+    for (changed, want) in [(0, 1), (1, 0)] {
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut hidden = d.remove(first).unwrap();
+            Arc::make_mut(&mut hidden).visible = false;
+            let mut raised = d.remove(second).unwrap();
+            Arc::make_mut(&mut raised).appearance.effects = with_graphic();
+            let art = Arc::new(Node::group(d.alloc_id(), vec![hidden, raised]));
+            d.symbols.push(Symbol { name: "Two Squares".into(), art, dynamic: true });
+            let kind = NodeKind::SymbolInstance { symbol: "Two Squares".into(), xf: Affine::IDENTITY };
+            let mut instance = Node::new(d.alloc_id(), kind);
+            let clear = SymbolOverride { path: vec![changed], opacity: Some(0.0), ..Default::default() };
+            instance.extras_mut().symbol_overrides.push(clear);
+            d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        for params in [json!({"format": "svg"}), json!({"format": "png", "artboard": 0}), json!({"format": "pdf", "artboard": 0})] {
+            assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), [want, 0], "object {changed}, {params}");
         }
     }
 }

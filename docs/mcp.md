@@ -13645,8 +13645,8 @@ objects at 0% opacity and no opacity masks, so those give no reason there. The o
 hidden or at 0% too, since its steps can show them. A PSD file with `hiddenLayers` holds the faces of the hidden layers
 and objects that it has as layers. A PSD with layers also has the pixels of a layer at 0% opacity, so the objects on that
 layer count. A PDF without `includeNonPrinting` and `createLayers`, and an HP-GL plot, do not count the objects on layers
-that do not print. Those in a symbol or a pattern tile do count when a raster effect applies to an object, a fill or a
-stroke that draws with that symbol or tile, because the image of the effect shows them. Those in the opacity mask of an
+that do not print. Those in a symbol, a pattern tile or the art of a brush do count when a raster effect applies to an
+object, a fill or a stroke that draws with it, because the image of the effect shows them. Those in the opacity mask of an
 object count when a raster effect applies to a group around the object, but not when it applies only to the object itself.
 PDF pages, EPS pages and the vector pages of a print job write the objects within 1 pt of their area, so those objects
 count. With stroke trimming on, PDF pages and the artboards of an EPS file write and count only the objects that meet
