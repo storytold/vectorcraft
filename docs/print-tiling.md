@@ -48,7 +48,8 @@ platform. On Windows it shows the printer driver's own dialog, and the jobs you 
 on that printer for the rest of the session use the print quality, media type and other options
 chosen there. A paper or orientation changed there also changes **Size** and **Orientation** in the
 **Print** dialog, and an orientation turns **Auto-Rotate** off. **Size** stays as it is while a PPD supplies the paper
-sizes. The copies, collation, paper size, orientation and scaling of a job come from
+sizes, when the driver gives no dimensions for the paper, and when a paper that matches no choice in the list is too
+small or too large for **Custom**. Check **Size** after **Setup…** before you print. The copies, collation, paper size, orientation and scaling of a job come from
 VectorCraft's **Print** dialog. Turn off the driver's pages per sheet, binding and poster options:
 VectorCraft leaves out their standard settings, but some drivers can still apply them. A job sent with **Send PDF directly (bypass driver)** does not use them. Set tiling in VectorCraft's **Scaling** list. Keep the printer's paper settings consistent
 with **Media**. In the web app, printing goes through the browser's print dialog; **PDF File**
