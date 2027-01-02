@@ -201,7 +201,8 @@ fn adjustments_survive_the_native_file() {
 /// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
 /// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
 /// Expand Appearance, where it expands the object. Shaded faces are recolored after they are shaded, as without the
-/// halftone: an inverting curve tells the two orders apart. So are the paths that an
+/// halftone: an inverting curve tells the two orders apart. The facets of a Vector Bevel are drawn instead of the
+/// dots also of a screen that makes some, and are recolored alike. So are the paths that an
 /// effect makes of type with an inline graphic, which the adjustment does not reach before.
 #[test]
 fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
@@ -212,16 +213,17 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
     let (hue, invert) = (("adjust.hueSaturation", json!({"hue": 120})), ("adjust.curves", json!({"points": "0,255 255,0"})));
     let (solid, bevel) = (("threeD.extrude", json!({"depth": 30.0})), (effects::VECTOR_BEVEL, json!({})));
     let offset = ("path.offsetPath", json!({"offset": 2}));
-    for (what, faces, (adjustment, params)) in [
-        ("path", None, &hue),
-        ("group", None, &hue),
-        ("path", Some(&solid), &hue),
-        ("path", Some(&solid), &invert),
-        ("path", Some(&bevel), &hue),
-        ("path", Some(&bevel), &invert),
-        ("type", Some(&offset), &invert),
+    for (what, faces, (adjustment, params), frequency) in [
+        ("path", None, &hue, 300.0),
+        ("group", None, &hue, 300.0),
+        ("path", Some(&solid), &hue, 300.0),
+        ("path", Some(&solid), &invert, 300.0),
+        ("path", Some(&bevel), &hue, 300.0),
+        ("path", Some(&bevel), &invert, 300.0),
+        ("path", Some(&bevel), &invert, 10.0),
+        ("type", Some(&offset), &invert, 300.0),
     ] {
-        let case = format!("{what}, {:?}, {adjustment}", faces.map(|(id, _)| id));
+        let case = format!("{what}, {:?}, {adjustment}, {frequency} lines", faces.map(|(id, _)| id));
         let build = |adjusted: bool| {
             let mut s = session();
             red_rect(&mut s);
@@ -242,7 +244,7 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
             if let Some((effect, params)) = faces {
                 apply(effect, params.clone());
             }
-            apply(effects::addons::halftone::HALFTONE, json!({"frequency": 300.0}));
+            apply(effects::addons::halftone::HALFTONE, json!({"frequency": frequency}));
             if adjusted {
                 apply(adjustment, params.clone());
             }
@@ -254,7 +256,12 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
         let canvas = drawn(&doc);
         let shown = differ(&canvas, &plain);
         assert!(shown > 0, "{case}: the canvas shows the adjustment");
-        let n = differ(&canvas, &drawn(&effects::bake_document(&doc).unwrap()));
+        // The group of a bevel's facets keeps the halftone, which writers leave out.
+        let mut baked = effects::bake_document(&doc).unwrap();
+        for art in baked.layers.iter_mut().flat_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            Arc::make_mut(art).appearance.effects.retain(|e| e.id != effects::addons::halftone::HALFTONE);
+        }
+        let n = differ(&canvas, &drawn(&baked));
         assert!(n < shown / 10, "{case}: exported, {n} of {shown} channels differ");
         // Expand Appearance leaves a beveled object with a halftone as it is.
         if matches!(faces, Some((effects::VECTOR_BEVEL, _))) {
