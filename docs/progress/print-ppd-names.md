@@ -1,0 +1,1 @@
+The printer name and the paper names of a PPD file are read in the encoding that the file states, also when letters are written as hexadecimal codes: `ausw<E4>hlen` shows as `auswählen` in File › Print, and a file in the Windows encoding keeps its dashes and quotation marks.

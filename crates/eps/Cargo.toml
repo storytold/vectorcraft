@@ -16,6 +16,8 @@ work-count = ["vectorcraft-eps-read/work-count"]
 [dependencies]
 # The reader, whose functions this crate exports again.
 vectorcraft-eps-read = { workspace = true }
+# The letters of Windows code page 1252 in the names of a PPD file.
+craft-codepage = { workspace = true }
 craft-ps = { workspace = true }
 craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }

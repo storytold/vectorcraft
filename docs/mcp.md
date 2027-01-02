@@ -25945,7 +25945,11 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   that size's `*ImageableArea` gives the edges the device can't print on each side instead of `margin`; `margin`
   applies to a size without one. A PPD whose `*LanguageLevel` is below 3 prints PostScript at level 2, and
   `file.print` refuses an explicit `level: 3` with it. `print.ppd {path}` → `{nickname, languageLevel,
-  resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers, and
+  resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers. The
+  nickname and the labels are read in the encoding the file's `*LanguageEncoding` states (`ISOLatin1`, also when it
+  states none, `WindowsANSI` or `UTF-8`), hexadecimal codes such as `ausw<E4>hlen` included; of another encoding only
+  the ASCII codes before the first code or letter that is not ASCII are read, and a code that can't be read stays as written. Letters
+  that are not codes are read as UTF-8 when the whole file is valid UTF-8. A `name` is the keyword as the file writes it.
   `print.preview` answers `ppd` with the size it used and each sheet's `imageable` area on the page. The PPD syntax is
   described at https://www.cups.org/doc/spec-ppd.html. The web build reads no files by path, so its Print dialog has
   no PPD row and clears saved desktop PPD paths while keeping the other print settings. With a PPD, the Print
