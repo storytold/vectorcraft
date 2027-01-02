@@ -787,7 +787,6 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     if too_many {
         return false;
     }
-    let painted = painted_boxes(d, def);
     let mut work = TileWork::default();
     let room = work.left();
     let copied = def.art.iter().filter_map(|a| without_undrawn(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
@@ -808,9 +807,8 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
         Some(if *left == 0 { pieces } else { effects.measure(d, pieces) })
     };
     let mut fit = |area: Rect| {
-        // Without offsets the tiles are past a limit.
-        let Some(offsets) = def.offsets_as_drawn(xf.inverse().transform_rect_bbox(area), &painted) else { return false };
-        let count = offsets.len();
+        // The writers choose the tiles by the art alone, without what an effect or a symbol puts beside it.
+        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
         count > 0 && copied.saturating_mul(count) <= room && work.reserve(d, def, count, writer, &mut brush_art)
     };
     fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
