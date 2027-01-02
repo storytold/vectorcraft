@@ -219,7 +219,7 @@ fn note_expansion_losses(warnings: &mut Vec<String>, raster: &super::super::effe
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all). The document's links are looked for from `base`.
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
-    use super::super::rasterfx::{LeftOut, contour_counts, contour_warnings, image_keys, rasterize_band_warning};
+    use super::super::rasterfx::{LeftOut, contour_counts, contour_warnings, image_keys, nested_placement_warning, rasterize_band_warning};
     use vectorcraft_render::addons::halftone::uncut_strokes;
 
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
@@ -230,6 +230,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let mut left_out = LeftOut::so_far();
     let mut incomplete = false;
     let mut contours = contour_counts();
@@ -325,7 +326,12 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
-    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
+    for w in rasterize_band_warning(band_fallbacks)
+        .into_iter()
+        .chain(nested_placement_warning(refused_placements))
+        .chain(contour_warnings(contours))
+        .chain(uncut)
+    {
         note(&mut enc.warnings, w);
     }
     // The writer bakes only the art of the artboard it writes.

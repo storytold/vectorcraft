@@ -39,6 +39,7 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::{BandPixels, TileId};
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
+use crate::placed_document::{PlacementCharge, placement_expansion_visits, refused_placed_expansions};
 use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer, SymbolBoxes};
 
@@ -71,9 +72,20 @@ type TileKey = (
 /// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, the
 /// count of white strokes that Vector Halftone could not cut apart, and the count of brush strokes cut at the limit.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
-/// editor marks, and whether it fell back from the round lobe inside tight curves. Its nesting comes last.
-type TileHit =
-    (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64, u64), bool, bool, bool, bool, Nesting);
+/// editor marks, and whether it fell back from the round lobe inside tight curves, followed by its nesting
+/// and the nested placements that it charges.
+type TileHit = (
+    Arc<Pixmap>,
+    f64,
+    f64,
+    (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64, u64),
+    bool,
+    bool,
+    bool,
+    bool,
+    Nesting,
+    PlacementCharge,
+);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -161,6 +173,8 @@ struct TileEntry {
     band_work_fallback: bool,
     /// Pixels planned for Rasterize bands in this tile and in the tiles its art shows.
     band_pixels: BandPixels,
+    /// Complete admission footprint for nested placements, relative to the placement ancestry it drew in.
+    placements: PlacementCharge,
     contours: ContourCounts,
     /// Whether an image in the art failed to draw while the tile was drawn: each frame that draws
     /// from the tile counts it again ([`images_left_out`]).
@@ -738,6 +752,8 @@ fn rasterize_as<T>(
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.restore_contours(ContourCounts::default());
+    // Standalone tiles start a frame; nested tiles borrow the enclosing placement allowance.
+    let _placements = crate::placed_document::ExpansionFrame::begin();
     r.begin_frame();
     r.mask_art_depth = tile.mask_art_depth;
     r.band_pixels = tile.band_pixels.unwrap_or_default();
@@ -970,6 +986,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let whole_effects = vectorcraft_effects::requires_whole_effects();
     let charged = &r.band_pixels;
+    let placement_state = r.placed_expanded.snapshot();
     let current = |e: &TileEntry| {
         (e.whole_effects || !whole_effects)
             && e.brush_plate.as_ref() == f.brush_plate
@@ -1013,7 +1030,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let t = tiles.tick();
             tiles
                 .get(key, t)
-                .filter(|e| !(any_view && e.view_sensitive) && current(e))
+                .filter(|e| !(any_view && e.view_sensitive) && current(e) && placement_state.admits_footprint(&e.placements))
                 .map(|e| (e, live.map_or_else(|| e.band_pixels.clone(), |live| e.band_pixels.standing_for(&live))))
                 .filter(|(e, band_pixels)| if e.band_work_fallback { charged.holds(band_pixels) } else { charged.admits(band_pixels) })
                 .map(|(e, band_pixels)| {
@@ -1029,6 +1046,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.editor_marks,
                         e.lobe_fallback,
                         e.nesting,
+                        e.placements.clone(),
                     )
                 })
         })
@@ -1060,12 +1078,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             marks.set(true);
         }
     };
-    let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, nesting): TileHit| {
+    let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, nesting, placements): TileHit| {
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
         let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut, brush_cuts) = work;
         r.stats.add_contours(contours);
         r.replay_band_pixels(&band_pixels);
+        r.placed_expanded.replay_footprint(&placements);
         keep_marks(editor_marks);
         failed.count_again();
         add_uncut_strokes(uncut);
@@ -1091,6 +1110,9 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let (uncut_before, cuts_before) = (uncut_strokes(), vectorcraft_brush::strokes_cut());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
+            let placement_visits = placement_expansion_visits();
+            let measured_replays = crate::placed_document::measured_placement_replays();
+            let refused_placements = refused_placed_expansions();
             let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
             let made_left_out = crate::made_art_left_out();
             let view_sensitive = view_can_change(f.symbols, &def.art);
@@ -1130,6 +1152,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 });
             keep_marks(editor_marks);
             r.stats.add_contours(contours);
+            // A tile is drawn by another renderer; the enclosing page must also know
+            // whether its pixels depend on the frame's remaining placement allowance.
+            let placements_refused = refused_placed_expansions() != refused_placements;
+            r.stats.view_sized += usize::from(placements_refused);
+            let placements = (!placements_refused && crate::placed_document::measured_placement_replays() == measured_replays)
+                .then(|| r.placed_expanded.snapshot().footprint(&placement_state, placement_expansion_visits().wrapping_sub(placement_visits)))
+                .flatten();
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
             let kept_as = (band_work_fallback.then_some(bitmap_depth), nesting.cut().then_some(depth));
             let key = key_for(images.3, kept_as, kept_view);
@@ -1146,7 +1175,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             // A cancelled export drew part of the tile, which is not kept for later frames. A tile
             // whose Rasterize images depended on the band work left in the frame is kept only until
             // this render ends. A tile that shows a preview while its file is read is not kept, and
-            // neither is one that left out art past its limit.
+            // neither is one that left out art past its limit or cannot replay its placement work.
             let previewed = crate::placed_document::stand_ins() != previews;
             let incomplete = crate::made_art_left_out() != made_left_out;
             r.made_art_omitted |= incomplete;
@@ -1154,6 +1183,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 if !keep || previewed || incomplete || vectorcraft_doc::cancel::is_cancelled() {
                     return;
                 }
+                let Some(mut placements) = placements else { return };
                 let mut c = c.borrow_mut();
                 if band_work_fallback {
                     let Some(has_fallbacks) = &mut c.frame_has_fallbacks else { return };
@@ -1161,7 +1191,11 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 }
                 let tiles = &mut c.tiles[ink.index()];
                 let listed: usize = unread.keys().map(|key| size_of::<(String, bool)>() + key.len()).sum();
-                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + listed + w as usize * h as usize * 4);
+                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + listed + placements.bytes() + w as usize * h as usize * 4);
+                // The complete image is shared by all matching fills of this
+                // tile. Its first draw paid the nested placement footprint;
+                // later cache hits in this frame need not pay it again.
+                placements.share_tile();
                 let entry = TileEntry {
                     brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
@@ -1180,6 +1214,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,
                     band_pixels,
+                    placements,
                     contours,
                     image_left_out,
                     draft_sensitive,

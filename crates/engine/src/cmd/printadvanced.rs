@@ -113,6 +113,8 @@ pub(crate) struct PreparedNotes {
     /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
     /// notes for those that print.
     pub(crate) flattened_contours: (usize, usize),
+    /// Placement refusals during bitmap or transparency preparation that affect selected sheets.
+    pub(crate) placement_refusal: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -143,7 +145,8 @@ pub(crate) fn prepare_noting(
     if bitmap {
         effects::count_effects_left_incomplete(&printed);
         let failed = vectorcraft_render::decode_failures();
-        let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let BitmapDocument { document: out, resolutions, placement_refusal } = bitmap_document(cmd, &printed, set, rich_black)?;
+        output.placement_refusal = placement_refusal;
         let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
         if vectorcraft_render::decode_failures() > failed {
             // The areas come from the bitmap document that prints.
@@ -188,7 +191,11 @@ pub(crate) fn prepare_noting(
     let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
     let mut art = (postscript && follows_art).then(FlattenedArt::default);
     let contours = contour_counts();
-    let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
+    let refused = vectorcraft_render::refused_placed_expansions();
+    let (flattened, mut placement_refusal) =
+        observe_flattened_placements(&printed, pages.as_deref(), || flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut()));
+    let (mut flat, mut notes) = flattened?;
+    let refused_anywhere = vectorcraft_render::refused_placed_expansions() != refused;
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
     }
@@ -197,9 +204,14 @@ pub(crate) fn prepare_noting(
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
         if sheets_changed(pages.as_deref(), after.as_deref()) {
-            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere || notes.stroke_inks_anywhere {
-                // Recheck all the losses in one flattening using the new sheet areas.
-                notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)?.1;
+            if notes.undecoded_anywhere || notes.live_anywhere || notes.nested_anywhere || notes.stroke_inks_anywhere || refused_anywhere {
+                // Recheck all the losses on the new sheets, retaining the original
+                // entire shared raster and its allowance.
+                let (rechecked, refused) = observe_flattened_placements(&printed, after.as_deref(), || {
+                    flatten_document_noting_undecoded(&printed, &o, after.as_deref(), None)
+                });
+                notes = rechecked?.1;
+                placement_refusal = refused_anywhere && refused;
             }
             if let Some(art) = art {
                 notes.flattened_on_pages = art.shows_on(after.as_deref());
@@ -212,6 +224,7 @@ pub(crate) fn prepare_noting(
     // See-through images over bare paper are not flattened, and neither is a pattern fill that
     // PostScript writes in one paint when nothing else is flattened.
     output.transparency_flattened = postscript && notes.flattened_on_pages;
+    output.placement_refusal |= placement_refusal;
     note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
@@ -227,6 +240,19 @@ pub(crate) fn prepare_noting(
     }
     output.losses.extend(notes.nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Scope actual flattener drawing refusals to the selected sheets without
+/// cropping shared artwork or giving any part of it a new allowance.
+fn observe_flattened_placements<T>(doc: &Document, pages: Option<&[Rect]>, draw: impl FnOnce() -> T) -> (T, bool) {
+    if let Some(pages) = pages {
+        super::fileio::observe_prepared_placements(doc, &super::print::shown_areas(pages, false), super::fileio::HiddenArtwork::Omitted, draw)
+    } else {
+        // If layout failed, preserve the warning rather than silently lose art.
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = draw();
+        (result, vectorcraft_render::refused_placed_expansions() != before)
+    }
 }
 
 /// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
@@ -337,7 +363,10 @@ pub(crate) fn flatten_plate(
     let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
     o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
     let contours = contour_counts();
-    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    let (flattened, placement_refusal) =
+        observe_flattened_placements(plate, Some(pages), || flatten_document_noting_undecoded(plate, &o, Some(pages), None));
+    let (flat, notes) = flattened?;
+    output.placement_refusal |= placement_refusal;
     output.transparency_flattened |= notes.flattened_on_pages;
     note_flattened_contours(plate, &o, Some(pages), contours, output);
     output.live_text |= notes.live_text;
@@ -1847,10 +1876,26 @@ fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_b
     Ok(false)
 }
 
+struct BitmapDocument {
+    document: Document,
+    resolutions: Vec<(Rect, f64)>,
+    placement_refusal: bool,
+}
+
+/// Map selected sheets to the pixels of the actual whole bitmap, including the
+/// final row or column created by rounding its size to whole pixels.
+fn bitmap_sheet_pixels(pages: Option<&[Rect]>, width: u32, height: u32, view: Affine) -> Vec<Rect> {
+    let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+    pages.map_or_else(
+        || vec![bounds],
+        |pages| pages.iter().map(|page| view.transform_rect_bbox(*page).intersect(bounds)).filter(|p| p.area() > 0.0).collect(),
+    )
+}
+
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
 /// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
 /// where nothing is drawn get none. Also the region and resolution of each image (ppi).
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>)> {
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<BitmapDocument> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let ppi = bitmap_ppi(doc, set);
@@ -1861,6 +1906,12 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
     let mut resolutions = vec![];
+    // Tile selection normally depends on the artboard, not its pixels.
+    // Observe the whole bitmap against that layout, and remember only whole
+    // draws that refused a placement in case the final layout changes.
+    let selected = vectorcraft_pdf::preview(doc, set).ok().map(|pv| super::print::areas(&pv));
+    let mut refused_draws = Vec::new();
+    let mut printed_refusal = false;
     for (_, r) in regions {
         let area = outset(r, bleed);
         let placed = placed_scale(doc, set, r);
@@ -1872,7 +1923,13 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let width = whole_pixels(area.width() * scale.0) as u32;
         let height = whole_pixels(area.height() * scale.1) as u32;
         let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-area.x0, -area.y0));
-        let img = renderer.render(&art, width, height, view, &opts);
+        let pixels = bitmap_sheet_pixels(selected.as_deref(), width, height, view);
+        let before = vectorcraft_render::refused_placed_expansions();
+        let (img, refused) = vectorcraft_render::placed_document::with_refusal_areas(pixels, || renderer.render(&art, width, height, view, &opts));
+        printed_refusal |= refused;
+        if vectorcraft_render::refused_placed_expansions() != before {
+            refused_draws.push((width, height, view, refused));
+        }
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
         }
@@ -1889,7 +1946,48 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok((out, resolutions))
+    if !refused_draws.is_empty() {
+        let actual = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
+        if let Some(actual) = actual {
+            if selected.as_deref() != Some(actual.as_slice()) {
+                // The final sheet areas can change when bitmap dimensions are
+                // rounded (notably when ignoring artboards), or Skip Blank
+                // changes the layout. Redrawing a selected *tile* would give it
+                // admissions that the original whole bitmap did not have.
+                let carried = vectorcraft_render::carry::carried();
+                let cut = vectorcraft_brush::strokes_cut();
+                let probe = vectorcraft_render::effects::stroke::without_lobe_fallback(|| -> Result<bool> {
+                    for (width, height, view, first_refused) in refused_draws {
+                        cancel::check()?;
+                        let pixels = bitmap_sheet_pixels(Some(&actual), width, height, view);
+                        if pixels.is_empty() {
+                            continue;
+                        }
+                        if pixels == bitmap_sheet_pixels(selected.as_deref(), width, height, view) {
+                            if first_refused {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        let (_, refused) =
+                            vectorcraft_render::placed_document::with_refusal_areas(pixels, || renderer.render(&art, width, height, view, &opts));
+                        cancel::check()?;
+                        if refused {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                });
+                carried.set();
+                vectorcraft_brush::restore_strokes_cut(cut);
+                printed_refusal = probe?;
+            }
+        } else {
+            // Without a final layout there is no way to scope the warning.
+            printed_refusal = true;
+        }
+    }
+    Ok(BitmapDocument { document: out, resolutions, placement_refusal: printed_refusal })
 }
 
 #[cfg(test)]

@@ -517,9 +517,10 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let (result, notes) = with_stroke_notes(|| preview_job(s, p, cache));
+    let refused = vectorcraft_render::refused_placed_expansions();
+    let (result, notes) = with_draw_notes(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
-    add_stroke_notes(&mut preview, notes);
+    add_draw_notes(&mut preview, notes.into_iter().chain([super::rasterfx::nested_placement_warning(refused)]));
     Ok((preview, art))
 }
 
@@ -866,31 +867,32 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_stroke_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
+    with_print_drawing_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
 }
 
-/// The warnings about strokes that a print job drew another way or in part.
-type StrokeNotes = [Option<&'static str>; 2];
+/// The drawing warnings carried out of a print job or preview.
+type DrawNotes = [Option<&'static str>; 2];
 
 /// What `run` returns, with [`STROKE_OUTLINE_LOBES`] when an outline kept its inner lobes and
 /// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit.
-fn with_stroke_notes<R>(run: impl FnOnce() -> R) -> (R, StrokeNotes) {
+/// The nested-placement warning of a print job is scoped to its printed sheets in [`compose`].
+fn with_draw_notes<R>(run: impl FnOnce() -> R) -> (R, DrawNotes) {
     let cut_before = vectorcraft_brush::strokes_cut();
     let (result, fallback) = with_lobe_fallback(run);
     (result, [fallback.then_some(STROKE_OUTLINE_LOBES), super::rasterfx::cut_brush_warning(cut_before)])
 }
 
-/// Report what [`with_stroke_notes`] finds during preparation or writing once, preserving a writer's
+/// Report what [`with_draw_notes`] finds during preparation or writing once, preserving a writer's
 /// existing warning.
-fn with_print_stroke_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    let (result, notes) = with_stroke_notes(run);
+fn with_print_drawing_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, notes) = with_draw_notes(run);
     let mut result = result?;
-    add_stroke_notes(&mut result, notes);
+    add_draw_notes(&mut result, notes);
     Ok(result)
 }
 
 /// Add to the `warnings` of `result` those of `notes` that it does not have.
-fn add_stroke_notes(result: &mut Value, notes: StrokeNotes) {
+fn add_draw_notes(result: &mut Value, notes: impl IntoIterator<Item = Option<&'static str>>) {
     let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for note in notes.into_iter().flatten() {
         if !warnings.iter().any(|w| w.as_str() == Some(note)) {
@@ -998,9 +1000,9 @@ impl PrintTask {
         let Self { request, cms, profiles, trim_inner_lobes, document_fonts: _document_fonts } = self;
         let source = request.source.clone();
         let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
-        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(|| compose(request, Some((profiles, cms)))));
+        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_draw_notes(|| compose(request, Some((profiles, cms)))));
         let mut composed = composed?;
-        add_stroke_notes(&mut composed.reply, notes);
+        add_draw_notes(&mut composed.reply, notes);
         Ok(composed)
     }
 }
@@ -1172,6 +1174,7 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
             return Ok(pages_only(pages));
         }
     }
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let (full, color_notes) = match &preview_art {
         Some(art) => (Cow::Borrowed(art.doc.as_ref()), art.color_notes.clone()),
         None => {
@@ -1194,6 +1197,7 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let (flat, mut lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
     keep_spot_ink_notes(&mut lost, warning_art, &set, (!postscript).then_some(colors), bitmap);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_flattened = vectorcraft_render::refused_placed_expansions();
     let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
@@ -1206,6 +1210,8 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
         Some(preset) => super::printadvanced::separation_source(doc, &set, preset, &mut prepared_notes),
         None => super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?,
     };
+    let refused_prepared = vectorcraft_render::refused_placed_expansions();
+    let prepared_placement_refusal = prepared_notes.placement_refusal;
     // Plates made from a picture that lacks an image would lack its inks, so the job is refused as it is
     // for an image that the writer reads ([`vectorcraft_pdf::PdfError::NoPlateMemory`]). `losses` are
     // those of the flattener, which has also run on the plates of PostScript separations by the time
@@ -1257,6 +1263,14 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
             }
         }
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
+        warnings.extend(printed_placement_warning(
+            warning_art,
+            &printed_areas,
+            (refused_placements, refused_flattened, refused_prepared),
+            prepared_placement_refusal,
+            bitmap,
+            &options.settings,
+        ));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
@@ -1315,11 +1329,15 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks, separate_cmyk_images };
     // Flattened plates hold images of their own, so the writer keeps one at a time.
     let mut flatten_error = None;
+    let mut plate_refusals = 0_u64;
     let flatten = |sheet: usize| {
         let (Some(preset), Some(i)) = (plate_flattener, plan.sheets.get(sheet).and_then(|sheet| sheet.plate)) else { return Ok(None) };
         let Some(plate) = plan.plates.get(i) else { return Ok(None) };
         let on_plate = sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(i)));
-        super::printadvanced::flatten_plate(plate, preset, level, &on_plate, &mut prepared_notes).map_err(|e| {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = super::printadvanced::flatten_plate(plate, preset, level, &on_plate, &mut prepared_notes);
+        plate_refusals = plate_refusals.wrapping_add(vectorcraft_render::refused_placed_expansions().wrapping_sub(before));
+        result.map_err(|e| {
             let message = e.to_string();
             flatten_error = Some(e);
             message
@@ -1344,6 +1362,7 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
         live_text,
         live_strokes,
         flattened_contours,
+        placement_refusal: prepared_placement_refusal,
     } = prepared_notes;
     let contours = PrintedContours { before: contours[0], prepared: contours[1], flattened: flattened_contours };
     prepared_losses.extend(live_instance_warning(live_text, live_strokes));
@@ -1355,6 +1374,14 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     prepared_losses.extend(lost.unturned_from(&found.objects));
     let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
+    warnings.extend(printed_placement_warning(
+        warning_art,
+        &areas,
+        (refused_placements, refused_flattened, refused_prepared.wrapping_add(plate_refusals)),
+        prepared_placement_refusal,
+        bitmap,
+        &options.settings,
+    ));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
@@ -1458,6 +1485,27 @@ fn printed_resolution_warnings(
     })
 }
 
+/// A nested placement refused while preparing raster effects of the entire document counts
+/// only when such a refusal occurs in preparing the source art that reaches the printed sheets.
+/// Bitmap and Advanced flattener preparation have their own selected-sheet observations;
+/// later writer refusals (apart from scoped plate preparation) come from the sheets themselves.
+fn printed_placement_warning(
+    art: &Document,
+    areas: &[Rect],
+    (before, flattened, prepared): (u64, u64, u64),
+    prepared_refusal: bool,
+    bitmap: bool,
+    set: &PrintSettings,
+) -> Option<String> {
+    if areas.is_empty() {
+        return None;
+    }
+    let printed = vectorcraft_render::refused_placed_expansions() != prepared
+        || prepared_refusal
+        || flattened != before && super::fileio::nested_placement_refusal_over(art, &shown_areas(areas, bitmap), set);
+    super::rasterfx::nested_placement_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
 /// come from preparing the raster effects of all of `art`, and count only when the art over the
 /// printed `areas`, extended by 1 pt on each side for vector printing only, reports one too.
@@ -1557,7 +1605,7 @@ fn print_reports_a_lobe_fallback_during_preparation() {
 
     with_trim_inner_lobes(true, || {
         for writer_fallback in [false, true] {
-            let reply = with_print_stroke_warnings(|| {
+            let reply = with_print_drawing_warnings(|| {
                 note_lobe_fallback();
                 let (_, fallback) = with_lobe_fallback(|| {
                     if writer_fallback {
@@ -1580,13 +1628,13 @@ fn print_reports_a_cut_brush_stroke() {
     use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
 
     for given in [json!([]), json!([STROKE_CUT])] {
-        let reply = with_print_stroke_warnings(|| {
+        let reply = with_print_drawing_warnings(|| {
             restore_strokes_cut(strokes_cut() + 1);
             Ok(json!({ "warnings": given }))
         })
         .unwrap();
         assert_eq!(reply["warnings"], json!([STROKE_CUT]));
     }
-    let whole = with_print_stroke_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
+    let whole = with_print_drawing_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
     assert_eq!(whole["warnings"], json!([]));
 }

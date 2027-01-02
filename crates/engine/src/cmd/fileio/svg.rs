@@ -384,11 +384,16 @@ where
         })
     };
     let contours = contour_counts();
+    let refused = vectorcraft_render::refused_placed_expansions();
     let ((flat, previews, lost, blends_lost), outline, band, cut) = without_lobe_fallback(|| prepare(doc));
+    let placement_warning = super::export::nested_placement_warning_over(refused, doc, regions.as_deref().unwrap_or_default(), hidden, |art| {
+        let _ = prepare(art);
+    });
     let drew_contours = contour_warnings(contours).next().is_some();
     let native = native.and_then(|saved| super::encode::editing_attachment(saved, |warning| warnings.push(warning)));
     opts.preserve_editing = native.is_some();
     let mut enc = Encoded { warnings, ..Encoded::default() };
+    enc.add_warnings(placement_warning);
     if outline || cut.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
         let (written_outline, written_cut) = without_lobe_fallback(|| {
@@ -470,6 +475,7 @@ where
         let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
         let cut_before = vectorcraft_brush::strokes_cut();
+        let refused = vectorcraft_render::refused_placed_expansions();
         let mut out =
             vectorcraft_svg::export_full_with_image_checks(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer, Some(&verified));
         let bytes = out.take_bytes();
@@ -484,6 +490,7 @@ where
             }
         }
         enc.add_warnings(cut_brush_warning(cut_before));
+        enc.add_warnings(crate::cmd::rasterfx::nested_placement_warning(refused));
         enc.add_setting_notes(out.setting_notes);
         written_type.add(out.written_type);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));

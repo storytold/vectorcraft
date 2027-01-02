@@ -348,6 +348,20 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
         children.push(Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(me)))));
     }
+    if let Some(count) = std::str::from_utf8(bytes).ok().and_then(|s| s.strip_prefix("wide ")).and_then(|s| s.parse::<usize>().ok()) {
+        let key = format!("{}-leaf", p.key);
+        d.images.insert(key.clone(), ImageBlob::new("application/json", b"pict".to_vec()));
+        for i in 0..count {
+            children.push(Arc::new(placed_node(100 + i as u64, &key, 40.0, 20.0, Affine::IDENTITY)));
+        }
+    }
+    if bytes.starts_with(b"fan") {
+        d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
+        for i in 0..4u64 {
+            let me = PlacedDocument { xf: Affine::translate((5.0 * i as f64, 5.0)) * Affine::scale(0.5), ..p.clone() };
+            children.push(Arc::new(Node::new(NodeId(20 + i), NodeKind::PlacedDocument(Box::new(me)))));
+        }
+    }
     if bytes.starts_with(b"shadowed") || bytes.starts_with(b"loop shadowed") {
         // A layer with a drop shadow of its own.
         let mut layer = Node::group(NodeId(19), children);
@@ -5696,4 +5710,523 @@ fn exhausted_nested_placements_keep_prepared_read_keys() {
         let last_paint = moved.transform_rect_bbox(precise);
         assert!(bounds.union(last_paint) == bounds, "the last placement's distinct paint survives the exhausted shared budget");
     }
+}
+
+#[test]
+fn a_document_that_places_itself_several_times_draws_a_bounded_number_of_placements() {
+    let _serial = serial();
+    // Four placements of the file in itself, eight levels deep, are tens of thousands of draws.
+    let d = doc_with("fan-1", b"fan");
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let r = render(&d, false);
+    let drawn = placed_document::EXPANDED.with(|n| n.get());
+    assert!(drawn > 100, "the placements are drawn from their file: {drawn}");
+    assert!(drawn <= u64::from(placed_document::MAX_PLACED_EXPANSIONS), "drawn {drawn} times");
+    assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255]);
+}
+
+#[test]
+fn cold_sibling_pattern_tiles_do_not_each_get_a_placement_allowance() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    for (key, x) in [("fan-pattern-left", 0.0), ("fan-pattern-right", 50.0)] {
+        d.images.insert(key.into(), ImageBlob::new("application/json", b"fan".to_vec()));
+        let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new(key, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(def);
+        let fill = vectorcraft_doc::pattern::pattern_paint(key);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let _ = render(&d, false);
+    let draws = placed_document::EXPANDED.with(|n| n.get());
+    assert!(draws > 100 && draws <= u64::from(placed_document::MAX_PLACED_EXPANSIONS), "expanded {draws} placements");
+}
+
+#[test]
+fn repeated_pattern_fills_share_one_nested_tile_admission() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "shared-placement-pattern-tile";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"wide 3".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(key, vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(def);
+    let layer = d.layers[0].id;
+    for i in 0..8 {
+        let x = f64::from(i) * 10.0;
+        let fill = vectorcraft_doc::pattern::pattern_paint(key);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(Some(layer), i as usize, n).unwrap();
+    }
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let before = placed_document::refused_placed_expansions();
+    let expanded = placed_document::EXPANDED.get();
+    let mut r = Renderer::new();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(placed_document::EXPANDED.get() - expanded >= 3, "the tile's real nested artwork is drawn");
+    assert_eq!(placed_document::refused_placed_expansions(), before, "eight fills reuse one three-placement tile");
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+    assert_eq!(warm.pixels, cold.pixels);
+
+    // A warm cache is not a grant for the next frame.
+    placed_document::PLACEMENT_LIMIT.set(2);
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before, "a new frame with only two admissions cannot reuse the complete tile");
+}
+
+#[test]
+fn an_inline_bitmap_with_refused_nested_placements_is_not_kept() {
+    let _serial = serial();
+    settle();
+    let key = "placement-budget-inline-1";
+    let d = doc_with(key, b"wide 2");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let blob = d.images[key].clone();
+    {
+        let _frame = placed_document::ExpansionFrame::begin();
+        let mut budget = placed_document::Expansions::default();
+        let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+        assert!(budget.admit(0));
+        let before = placed_document::refused_placed_expansions();
+        placed_document::make_here(p, blob.clone(), 2.0, Box::new(|make| make()));
+        assert_eq!(placed_document::refused_placed_expansions(), before, "discarded work does not report a drawing refusal");
+        assert_eq!(budget.snapshot().admitted(), 1, "discarded work restores the earlier sibling's allowance");
+        placed_document::PLACEMENT_LIMIT.set(limit);
+        assert!(!placed_document::bitmap_kept_for(key), "an incomplete bitmap cannot be kept");
+        assert!(!placed_document::failed_for(key), "a later frame may retry");
+        assert!(!placed_document::bitmap_unkept_for(key), "the inherited allowance is only temporarily exhausted");
+        assert!(!placed_document::pending_for(key));
+    }
+    placed_document::make_here(p, blob, 2.0, Box::new(|make| make()));
+    assert!(placed_document::bitmap_kept_for(key), "a later frame with room can make the bitmap");
+}
+
+#[test]
+fn rasterize_bands_share_nested_placement_work() {
+    let _serial = serial();
+    let mut d = doc_with("wide-rasterize-1", b"wide 1000");
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 720}),
+        visible: true,
+    });
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let render = || {
+        let mut r = Renderer::new();
+        r.threads = 0;
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts)
+    };
+    let whole = render();
+    let before = placed_document::refused_placed_expansions();
+    let draws = crate::fx::RASTERIZED.get();
+    let fallbacks = crate::rasterize_band_fallbacks();
+    let budget = crate::fx::RASTERIZE_BUDGET.replace(50_000.0);
+    let banded = render();
+    crate::fx::RASTERIZE_BUDGET.set(budget);
+    assert!(crate::fx::RASTERIZED.get() - draws > 4, "the bands must request more than 4096 placements altogether");
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+    assert_eq!(crate::rasterize_band_fallbacks(), fallbacks, "the banded render was kept, not retried at frame resolution");
+    assert_eq!(banded.pixels, whole.pixels);
+}
+
+#[test]
+fn both_editor_visibility_passes_replay_the_nested_placement_allowance() {
+    let _serial = serial();
+    let mut d = doc_with("wide-visibility-1", b"wide 2049");
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(45.0, 25.0, 55.0, 35.0)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut marks = Node::group(d.alloc_id(), vec![Arc::new(guide)]);
+    marks.blend = vectorcraft_color::BlendMode::Multiply;
+    d.insert(Some(d.layers[0].id), 0, marks).unwrap();
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        proof: Some(proof),
+        overprint_preview: true,
+        artboards: true,
+        color_single_plate: true,
+        guide: ([0; 3], false),
+        ..Default::default()
+    };
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let before = placed_document::refused_placed_expansions();
+    let _ = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(placed_document::EXPANDED.with(|n| n.get()) >= 2049 * 3, "display and the visibility passes visit the nested art");
+    assert_eq!(placed_document::refused_placed_expansions(), before, "each visibility pass has the same allowance");
+}
+
+#[test]
+fn a_bitmap_exhausting_a_fresh_placement_allowance_falls_back_to_exact_drawing() {
+    let _serial = serial();
+    settle();
+    let key = "placement-budget-fresh-1";
+    let d = doc_with(key, b"wide 4");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let generation = placed_document::generation();
+    placed_document::make_here(p, d.images[key].clone(), 2.0, Box::new(|make| make()));
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before);
+    assert!(placed_document::bitmap_unkept_for(key));
+    assert!(!placed_document::bitmap_kept_for(key));
+    assert!(!placed_document::failed_for(key));
+    assert!(!placed_document::pending_for(key));
+    assert!(placed_document::generation() > generation, "the display is notified of the exact-draw fallback");
+    let _ = render(&d, true);
+    assert_eq!(placed_document::scheduled(key), 0, "no further failing bitmap job is queued");
+}
+
+/// A transparent Bitmap inside a CMYK effect reads both of its own ink planes; neither
+/// consumes the other plane's nested-placement visits. The page's ink passes replay too.
+#[test]
+fn transparent_bitmap_ink_passes_replay_nested_placement_work() {
+    let _serial = serial();
+    let mut d = doc_with("placement-budget-bitmap-inks-1", b"wide 4");
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72}),
+        visible: true,
+    });
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(5);
+    let before = placed_document::refused_placed_expansions();
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let mut r = Renderer::new();
+    r.threads = 0;
+    let _ = r.render_region_inks(&d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::EXPANDED.with(|n| n.get()) >= 8, "at least both ink draws visit the placements");
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+}
+
+#[test]
+fn inline_bitmap_refusal_draws_exactly_instead_of_a_placeholder() {
+    let _serial = serial();
+    settle();
+    let key = "placement-budget-inline-exact-1";
+    let d = doc_with(key, b"wide 2");
+    placed_document::make_here_for(key);
+    let draw = |progressive| {
+        let _frame = placed_document::ExpansionFrame::begin();
+        let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+        let mut budget = placed_document::Expansions::default();
+        assert!(budget.admit(0));
+        let before = placed_document::refused_placed_expansions();
+        let image = render(&d, progressive);
+        let refusals = placed_document::refused_placed_expansions() - before;
+        let admitted = budget.snapshot().admitted();
+        placed_document::PLACEMENT_LIMIT.set(limit);
+        (image, refusals, admitted)
+    };
+    let (inline, refused, admitted) = draw(true);
+    assert_eq!(placed_document::scheduled(key), 1, "the inline bitmap was attempted");
+    assert!(!placed_document::bitmap_unkept_for(key), "the inherited limit is not permanent");
+    assert!(!placed_document::bitmap_kept_for(key));
+    let (exact, exact_refused, exact_admitted) = draw(false);
+    assert_eq!(inline.pixels, exact.pixels, "a declined bitmap draws the exact fallback");
+    assert_eq!((refused, admitted), (exact_refused, exact_admitted));
+    assert_eq!(admitted, 2);
+    assert!(refused > 0, "the exact fallback itself reaches the limit");
+}
+
+#[test]
+fn repeated_knockout_and_blending_groups_share_placement_admissions() {
+    let _serial = serial();
+    for knockout in [true, false] {
+        let key = format!("placement-budget-repeated-group-{knockout}");
+        let d = doc_with(&key, b"wide 3");
+        let d = remade(d, |d, placed| {
+            let mut placed = Arc::unwrap_or_clone(placed);
+            placed.opacity = 0.6;
+            if !knockout {
+                placed.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+            let back = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 55.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.8, 0.7, 0.1)), Paint::None, 0.0),
+            );
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(back), Arc::new(placed)]);
+            if knockout {
+                group.knockout = vectorcraft_doc::Knockout::On;
+            } else {
+                group.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+            group
+        });
+        let d = d.with_placed_art();
+        let limit = placed_document::PLACEMENT_LIMIT.replace(3);
+        let before = placed_document::refused_placed_expansions();
+        placed_document::EXPANDED.set(0);
+        let capped = render(&d, false);
+        assert!(placed_document::EXPANDED.get() >= 6, "both group passes draw the nested placements");
+        assert_eq!(placed_document::refused_placed_expansions(), before, "the repeated pass does not spend the allowance twice");
+        placed_document::PLACEMENT_LIMIT.set(limit);
+        assert_eq!(capped.pixels, render(&d, false).pixels);
+    }
+}
+
+#[test]
+fn nested_placement_refusal_marks_the_canvas_frame_as_view_sized() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-view-sized", b"wide 3");
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before);
+    assert!(r.stats.view_sized > 0, "a refused frame cannot be reused for newly visible strips");
+    assert_eq!(r.stats.placement_refusals, placed_document::refused_placed_expansions() - before);
+    assert!(r.stats.view_sized_bounds().is_none());
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(r.stats.placement_refusals, 0, "a later frame with enough allowance resets the count");
+}
+
+/// A colour halftone's cold CMY/K sample is nested in the same admission
+/// frame as ordinary placed art. It must not return earlier siblings' spent
+/// visits, even when the next sibling has the same placement identity.
+#[test]
+fn colour_halftone_sampling_preserves_enclosing_placement_visits() {
+    let _serial = serial();
+    let mut d = doc_with("placement-budget-colour-halftone", b"wide 2");
+    let art = d.remove(NodeId(50)).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+    d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+
+    let mut dots = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(1.0, 1.0, 23.0, 19.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.8)), Paint::None, 0.0),
+    );
+    dots.appearance.effects.push(vectorcraft_doc::Effect {
+        id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+        params: serde_json::json!({"frequency": 6, "mode": "cmyk", "clip": false}),
+        visible: true,
+    });
+    let d = d.with_placed_art();
+    let _frame = placed_document::ExpansionFrame::begin();
+    let limit = placed_document::PLACEMENT_LIMIT.replace(3);
+    let before = placed_document::refused_placed_expansions();
+    placed_document::EXPANDED.set(0);
+    let budget = placed_document::Expansions::default();
+
+    // Draw the instance, sample the intervening live effect, then draw an
+    // identical instance. Keeping the enclosing frame open makes the nested
+    // sample share the actual admission table, just as it does on the page.
+    let _ = render(&d, false);
+    assert_eq!(budget.snapshot().admitted(), 2);
+    assert_eq!(placed_document::EXPANDED.get(), 2);
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    assert!(crate::addons::halftone::art(&d, &dots).is_some());
+    assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the colour sample was cold");
+    assert_eq!(budget.snapshot().admitted(), 2);
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+
+    let _ = render(&d, false);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert_eq!(budget.snapshot().admitted(), 3, "the later sibling must pay for its own visit");
+    assert_eq!(placed_document::EXPANDED.get(), 3, "only three actual nested placements are admitted");
+    assert_eq!(placed_document::refused_placed_expansions(), before + 1);
+}
+
+/// A preview does not expand a file, whether the linked source is missing or
+/// the embedded file cannot be decoded. Enough of either preview to exhaust
+/// the old counter must leave the following readable file's art visible.
+#[test]
+fn missing_nested_previews_do_not_spend_placement_admissions() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let key = "placement-budget-missing-outer";
+    let doc = doc_with(key, b"placement-budget-missing-outer");
+    let NodeKind::PlacedDocument(p) = &doc.node(NodeId(50)).unwrap().kind else { panic!("a placed file") };
+    let mut file = Document::new(40.0, 20.0);
+    let missing = "later-missing-placement-budget";
+    let invalid = "placement-budget-invalid-embedded";
+    let readable = "placement-budget-readable";
+    file.images.insert(missing.into(), white_preview());
+    let mut bad = ImageBlob::new("application/json", b"bad placement-budget".to_vec());
+    bad.proxy = Some(white_preview().bytes);
+    assert!(!bad.is_proxy());
+    file.images.insert(invalid.into(), bad);
+    file.images.insert(readable.into(), ImageBlob::new("application/json", b"blue".to_vec()));
+    let mut children = Vec::new();
+    for key in [missing, invalid] {
+        for _ in 0..6 {
+            children.push(Arc::new(placed_node(100 + children.len() as u64, key, 40.0, 20.0, Affine::IDENTITY)));
+        }
+    }
+    children.push(Arc::new(placed_node(100 + children.len() as u64, readable, 40.0, 20.0, Affine::IDENTITY)));
+    let art = Node::group(NodeId(0), children);
+    vectorcraft_doc::placed_document::prime(p, doc.images[key].bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let prepared = doc.with_placed_art();
+    for input in [&doc, prepared.as_ref()] {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _frame = placed_document::ExpansionFrame::begin();
+        let before = placed_document::refused_placed_expansions();
+        let drawn = render(input, false);
+        assert_eq!(drawn.pixel(50, 30), [0, 0, 255, 255], "the last readable file draws over the white previews");
+        assert_eq!(placed_document::refused_placed_expansions(), before, "previews never cause a drawing-limit warning");
+        assert_eq!(placed_document::Expansions::default().snapshot().admitted(), 1, "only the readable nested file expands");
+    }
+    placed_document::PLACEMENT_LIMIT.set(limit);
+}
+
+/// A complete halftone sample still spends placement work. Redrawing the same
+/// document with the same renderer must not give a later placement more room.
+#[test]
+fn halftone_sampling_spends_the_same_placement_work_on_each_draw() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-halftone-cache", b"wide 3");
+    let mut d = remade(d, |d, placed| {
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        group
+    });
+    let key = "placement-budget-halftone-later";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"wide 3".to_vec()));
+    let later = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((10.0, 60.0)) * Affine::scale(2.0));
+    d.insert(Some(d.layers[0].id), 1, later).unwrap();
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(5);
+    let mut r = Renderer::new();
+    let mut draw = || {
+        let before = placed_document::refused_placed_expansions();
+        let sampled = crate::addons::halftone::SAMPLED.get();
+        let image = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the halftone's placement work is sampled in every frame");
+        (image, placed_document::refused_placed_expansions() - before, r.stats.placement_refusals)
+    };
+    let (first, refused, warnings) = draw();
+    let (second, refused_again, warnings_again) = draw();
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(refused > 0 && warnings > 0, "the later card reaches the placement limit");
+    assert_eq!((refused_again, warnings_again), (refused, warnings));
+    assert_eq!(second.pixels, first.pixels, "a warm frame cannot show more nested placements");
+
+    // A measurement of the complete sample can hand its art to the draw
+    // within that frame without charging three placements a second time.
+    let symbols = d.symbol_boxes();
+    let group = &d.layers[0].children().unwrap()[0];
+    let _frame = placed_document::ExpansionFrame::begin();
+    let budget = placed_document::Expansions::default();
+    let measured = r.measured_fx_art(&symbols, group);
+    let admitted = budget.snapshot().admitted();
+    assert_eq!(admitted, 3);
+    let drawn = r.fx_art(&symbols, group, true);
+    assert!(Arc::ptr_eq(&measured, &drawn), "the draw uses its already charged measurement");
+    assert_eq!(budget.snapshot().admitted(), admitted);
+    assert!(
+        r.fx_arts.get(&(Arc::as_ptr(group) as usize), r.stamp).is_none(),
+        "the placement-dependent sample is not promoted to the persistent effect cache"
+    );
+}
+
+/// The outline of a feathered group evaluates its child's Vector Halftone.
+/// The picture samples that live art again, but the same placements should
+/// consume one allowance rather than one for each pass.
+#[test]
+fn feathered_halftone_group_shares_its_outline_placement_work() {
+    halftone_group_shares_its_outline_placement_work("stylize.feather", serde_json::json!({"radius": 3}));
+}
+
+#[test]
+fn clipped_rasterized_halftone_group_shares_its_outline_placement_work() {
+    halftone_group_shares_its_outline_placement_work("rasterize", serde_json::json!({"clippingMask": true, "background": "transparent"}));
+}
+
+fn halftone_group_shares_its_outline_placement_work(effect: &str, params: serde_json::Value) {
+    let _serial = serial();
+    let d = doc_with(&format!("placement-budget-{effect}-halftone"), b"wide 3");
+    let d = remade(d, |d, placed| {
+        let square = Arc::new(Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(8.0, 8.0, 18.0, 18.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        ));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: square });
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY }));
+        let mut halftone = Node::group(d.alloc_id(), vec![instance, placed]);
+        halftone.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        let mut parent = Node::group(d.alloc_id(), vec![Arc::new(halftone)]);
+        parent.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        parent
+    });
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let before = placed_document::refused_placed_expansions();
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    let mut r = Renderer::new();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(crate::addons::halftone::SAMPLED.get() - sampled >= 2, "both the outline and content sampled the halftone");
+    assert_eq!(placed_document::refused_placed_expansions(), before, "three placements fit in the frame allowance of four");
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(placed_document::refused_placed_expansions(), before, "a warm frame does not refuse any placement either");
+    assert_eq!(warm.pixels, cold.pixels);
+
+    // The same actual render must still refuse work with fewer admissions
+    // than its three distinct nested placements, including on a warm renderer.
+    placed_document::PLACEMENT_LIMIT.set(2);
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before, "the measured region cannot bypass the hard placement cap");
+}
+
+/// A halftone sample starts its own renderer at sample-local pixel zero,
+/// but its placement refusal belongs to the root image's selected sheet.
+#[test]
+fn halftone_placement_refusal_is_observed_on_the_selected_right_sheet() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-halftone-right-sheet", b"wide 3");
+    let d = remade(d, |d, mut placed| {
+        let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(&mut placed).kind else { panic!("expected a linked document") };
+        p.xf = Affine::translate((100.0, 0.0)) * p.xf;
+        let mut halftone = Node::group(d.alloc_id(), vec![placed]);
+        halftone.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        halftone
+    });
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    let (_, observed) = placed_document::with_refusal_areas(vec![Rect::new(100.0, 0.0, 200.0, 100.0)], || {
+        Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts)
+    });
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the live halftone really sampled");
+    assert!(placed_document::refused_placed_expansions() > before, "the sample actually reached the hard limit");
+    assert!(observed, "the selected right sheet contains the sample's refused placement");
 }

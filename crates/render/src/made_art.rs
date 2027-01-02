@@ -228,6 +228,22 @@ impl Renderer {
         out
     }
 
+    /// A repeated draw shares both made-art and nested-placement admissions.
+    /// Earlier siblings keep their visits; each repeated draw retains the visits
+    /// of the others so a later sibling cannot take their allowance.
+    pub(crate) fn drawing_again_from<T>(
+        &mut self,
+        start: MadeArt,
+        placements: &crate::placed_document::Expansions,
+        draw: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let first = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(placements);
+        let result = self.drawing_again(start, draw);
+        self.placed_expanded.finish_repeat(&first);
+        result
+    }
+
     /// Count `path`, painted once with the paint of `ctx` by the object being drawn into it. `made`: an
     /// effect made it.
     pub(crate) fn count_painted(&mut self, ctx: &RenderContext, view: Affine, path: &BezPath, made: bool) {

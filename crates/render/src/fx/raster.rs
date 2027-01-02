@@ -1439,7 +1439,10 @@ pub(crate) struct PixelEntry {
 impl PixelEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.shown.as_ref().map_or(0, |(_, copy, _)| raster_bytes(copy)) + self.made.bytes()
+        raster_bytes(&self.image)
+            + self.shown.as_ref().map_or(0, |(_, copy, _)| raster_bytes(copy))
+            + self.made.bytes()
+            + self.charge.placement_bytes()
     }
 
     /// For a raster of the whole content at a lower resolution, whether it draws in frame `f`,

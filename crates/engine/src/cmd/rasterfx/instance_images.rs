@@ -194,7 +194,12 @@ pub(super) fn shared(
         return Some(images.iter().map(|image| d.reid_drawn(image.clone())).collect());
     }
     let warnings = || {
-        let drawn = (vectorcraft_render::decode_failures(), vectorcraft_render::rasterize_band_fallbacks(), super::uncut_strokes());
+        let drawn = (
+            vectorcraft_render::decode_failures(),
+            vectorcraft_render::rasterize_band_fallbacks(),
+            vectorcraft_render::refused_placed_expansions(),
+            super::uncut_strokes(),
+        );
         (drawn, super::contour_counts(), LeftOut::so_far())
     };
     let before = warnings();

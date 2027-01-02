@@ -268,6 +268,12 @@ pub(crate) struct FxArtWarnings {
     pub(crate) export: crate::paint::DrawWarnings,
     /// The pattern tiles painted to make the art (Vector Halftone's dots).
     pub(crate) nesting: crate::pattern::Nesting,
+    /// Making or reusing measured art visited nested placements. Such art
+    /// must not be promoted to the across-frame effect cache.
+    pub(crate) placement_work: bool,
+    /// A frame-local measurement already charged the placements this art
+    /// sampled. Speculative replay and rollback may invalidate this ticket.
+    pub(crate) measured_ticket: Option<u64>,
 }
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
@@ -413,9 +419,13 @@ pub struct FrameStats {
     /// with larger cells because the view shows more than one picture holds or takes too long to
     /// sample, patterns squeezed so far that a large frame draws their tiles averaged down, and every
     /// filter layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen
-    /// in a group or an effect's raster. A part of the frame rendered on its own can draw that art
+    /// in a group or an effect's raster. It also counts nested placements refused by the drawing
+    /// allowance. A part of the frame rendered on its own can draw that art
     /// with other pixels than the whole frame does.
     pub view_sized: usize,
+    /// Nested placement draws refused by the frame's allowance. Repeated
+    /// ink or coverage passes can count the same placement again.
+    pub placement_refusals: u64,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
     /// The worker threads the frame's rasterizer was made with; 0 when the calling thread rasterized it.
@@ -446,7 +456,7 @@ impl FrameStats {
     /// A conservative enclosure in the frame's output pixels, when every view-sized operation has
     /// a known bound. `None` leaves the choice to render the whole frame.
     pub fn view_sized_bounds(&self) -> Option<Rect> {
-        self.view_sized_bounds.filter(|_| self.bounded_view_sized == self.view_sized)
+        self.view_sized_bounds.filter(|_| self.placement_refusals == 0 && self.bounded_view_sized == self.view_sized)
     }
 }
 

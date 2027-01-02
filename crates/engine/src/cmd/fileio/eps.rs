@@ -495,9 +495,16 @@ fn moved_images(doc: &Document, shown: &[Rect]) -> Result<(Option<MovedImages>, 
     let hidden = super::export::HiddenArtwork::Omitted;
     let make = || super::export::counting_cuts_over(doc, shown, hidden, || MovedImages::of(doc), MovedImages::of);
     let check = |art: &Document| MovedImages::of(art).map(|m| m.doc);
+    let refused = vectorcraft_render::refused_placed_expansions();
     let (mut moved, notes) = super::export::with_band_warning_over(doc, doc, shown, hidden, make, |_| None, check);
     vectorcraft_doc::cancel::check()?;
     let mut notes: Vec<String> = notes.into_iter().map(str::to_owned).collect();
+    notes.extend(
+        super::export::nested_placement_warning_over(refused, doc, shown, hidden, |art| {
+            let _ = MovedImages::of(art);
+        })
+        .map(str::to_owned),
+    );
     if let Some(moved) = &mut moved {
         notes.extend(moved.take_reductions(doc, shown, hidden));
     }
@@ -563,6 +570,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     set.flatten.over_white = Some(OverWhite::of(placed, set.eps.level == Level::Three)?);
     set.flatten.ink_images = true;
     set.flatten.process_images = set.eps.level != Level::Three;
+    let refused = vectorcraft_render::refused_placed_expansions();
     let expanded = expand_tiles_noting(placed, &set.flatten)?;
     let source = expanded.as_ref().map_or(placed, |expanded| &expanded.doc);
     // Template layers are not written, so transparency in them does not count.
@@ -585,10 +593,16 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;
+    let placement_warning = super::export::nested_placement_warning_over(refused, placed, &shown, hidden, |art| {
+        if let Ok(expanded) = expand_tiles_noting(art, &set.flatten) {
+            let _ = flatten_source_noting_in(art, expanded.as_ref(), &set.flatten, &regions);
+        }
+    });
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
     enc.add_warnings(opened_clips.filter(|_| !blank));
+    enc.add_warnings(placement_warning);
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {
@@ -632,8 +646,10 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
             };
             // Colors are worked out in the document's own spaces, whichever document is in front.
             let spaces = crate::cmd::colormgmt::doc_cms(doc);
+            let refused = vectorcraft_render::refused_placed_expansions();
             let editing = cms::with_active(spaces, || vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region));
             let (editing, warnings) = editing.map_err(|e| bad(C, e))?;
+            enc.add_warnings(crate::cmd::rasterfx::nested_placement_warning(refused));
             for w in warnings {
                 if !enc.warnings.contains(&w) {
                     enc.warnings.push(w);
@@ -658,7 +674,9 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         let preview = shown.as_ref().map(straight);
         drop(shown);
         let o = EpsOptions { region, origin, title: doc.info_title().to_owned(), created, native, editing: editable, ..set.eps.clone() };
+        let refused = vectorcraft_render::refused_placed_expansions();
         let out = vectorcraft_eps::export(&drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
+        enc.add_warnings(crate::cmd::rasterfx::nested_placement_warning(refused));
         enc.files.push((board, out.bytes));
         for w in out.warnings {
             if !enc.warnings.contains(&w) {

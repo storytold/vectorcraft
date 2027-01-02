@@ -77,6 +77,531 @@ const BUDGET: usize = 512 << 20;
 const MAX_BYTES: usize = 4 * BUDGET;
 /// The smallest zoom step (device pixels per point).
 const MIN_STEP: f64 = 1.0 / 64.0;
+/// The most placed documents a frame draws inside others: past it they draw as their saved previews.
+/// Each placement of a document that places several documents draws all of them again, so
+/// placements nested [`vectorcraft_doc::placed_document::MAX_DEPTH`] deep draw their branching to
+/// that power; no real page comes near this many.
+pub(crate) const MAX_PLACED_EXPANSIONS: u32 = 4096;
+
+/// Multiple passes over the same frame revisit the same nested placements. Keep
+/// each placement's admitted multiplicity across passes, even when culling or
+/// cached rasters change the visit order. Identical copies in one pass still
+/// count individually. Only admitted entries occupy space.
+#[derive(Clone, Default)]
+pub(crate) struct Expansions {
+    admitted: u32,
+    // Snapshots before repeated draws share this table until a placement is visited.
+    visits: Arc<HashMap<u64, (u32, u32)>>,
+    // Placement work already charged by measuring effect art or drawing
+    // a shared cached pattern tile, in the ancestry where it was sampled.
+    measured: Arc<HashMap<u64, u64>>,
+}
+
+thread_local! {
+    // Cold pattern tiles render synchronously on this thread, with their own Renderer.
+    static EXPANSION_VISITS: Cell<u64> = const { Cell::new(0) };
+    static REFUSED_EXPANSIONS: Cell<u64> = const { Cell::new(0) };
+    static MEASURED_REPLAYS: Cell<u64> = const { Cell::new(0) };
+    static FRAME_EXPANSIONS: std::cell::RefCell<Option<Expansions>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Only the outer frame owns the admission table. Drop also resets it on unwind.
+pub(crate) struct ExpansionFrame(bool);
+
+impl ExpansionFrame {
+    pub(crate) fn begin() -> Self {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let outer = frame.is_none();
+            frame.get_or_insert_with(Expansions::default);
+            Self(outer)
+        })
+    }
+}
+
+impl Drop for ExpansionFrame {
+    fn drop(&mut self) {
+        if self.0 {
+            FRAME_EXPANSIONS.with_borrow_mut(|frame| *frame = None);
+        }
+    }
+}
+
+pub(crate) mod refusal;
+pub use refusal::{RefusedDefinition, RegionRefusals, with_definition_scope, with_refusal_areas, with_refusal_regions};
+
+/// The number of nested placement visits, including replays and refusals, on this drawing thread.
+/// A raster that visits nested placements cannot be replayed without recording their admission work.
+pub(crate) fn placement_expansion_visits() -> u64 {
+    EXPANSION_VISITS.get()
+}
+
+/// Effect art already sampled within this frame can be consumed without new
+/// placement visits. A surrounding cached raster still depends on that work.
+pub(crate) fn measured_placement_replays() -> u64 {
+    MEASURED_REPLAYS.get()
+}
+
+/// Mark before measuring or sampling an object's drawing. Both actual
+/// placement visits and reuse of already sampled art can depend on its scope.
+pub(crate) fn placement_sampling_mark() -> (u64, u64) {
+    (placement_expansion_visits(), measured_placement_replays())
+}
+
+pub(crate) fn note_measured_placement_replay() {
+    MEASURED_REPLAYS.set(MEASURED_REPLAYS.get().wrapping_add(1));
+}
+
+/// Whether a bitmap's job starts with the full placement allowance, including on a worker
+/// with no surrounding frame. A file that exhausts this cannot improve on the next retry.
+fn fresh_expansion_allowance() -> bool {
+    FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().is_none_or(|e| e.admitted == 0))
+}
+
+/// The nested placements refused by the frame allowance on this drawing thread.
+pub fn refused_placed_expansions() -> u64 {
+    REFUSED_EXPANSIONS.get()
+}
+
+pub(crate) fn restore_refused_expansions(before: u64) {
+    REFUSED_EXPANSIONS.set(before);
+    refusal::rollback(before);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_LIMIT: Cell<u32> = const { Cell::new(MAX_PLACED_EXPANSIONS) };
+}
+fn placement_limit() -> u32 {
+    #[cfg(test)]
+    {
+        PLACEMENT_LIMIT.get()
+    }
+    #[cfg(not(test))]
+    {
+        MAX_PLACED_EXPANSIONS
+    }
+}
+
+/// A bounded footprint of visits made by a complete raster. Complex repeated
+/// draws whose net visits do not describe all their admission work stay uncached.
+#[derive(Clone, Default)]
+pub(crate) struct PlacementCharge {
+    path: u64,
+    visits: Vec<(u64, u32)>,
+    // Only a pattern tile is shared by independent uses of the same raster.
+    // A tile entry's ticket persists with the image, but paid tickets live
+    // in Expansions, which is reset and restored with the frame allowance.
+    tile_ticket: Option<u64>,
+}
+
+impl PlacementCharge {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.visits.is_empty()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.visits.capacity() * std::mem::size_of::<(u64, u32)>()
+    }
+
+    /// Mark a newly retained complete tile as paid by this draw. A raster
+    /// surrounding it cannot keep only its ordinary visit footprint, as that
+    /// would omit the fact that it paid for a shared tile.
+    pub(crate) fn share_tile(&mut self) {
+        if !self.is_empty() {
+            self.tile_ticket = Expansions::measured_ticket();
+            if self.tile_ticket.is_some() {
+                note_measured_placement_replay();
+            }
+        }
+    }
+}
+
+impl Expansions {
+    pub(crate) fn footprint(&self, before: &Self, visits: u64) -> Option<PlacementCharge> {
+        if visits == 0 {
+            return Some(PlacementCharge::default());
+        }
+        let mut keys = Vec::new();
+        for (&key, &(allowed, seen)) in self.visits.iter() {
+            let (old_allowed, old_seen) = before.visits.get(&key).copied().unwrap_or_default();
+            let n = seen.checked_sub(old_seen)?;
+            if allowed.checked_sub(old_allowed)? > n {
+                return None;
+            }
+            if n != 0 {
+                keys.push((key, n));
+            }
+        }
+        // Repeated draws finish with the maximum multiplicity of each visit, not
+        // the sum of their raw visits. The frame cap also bounds this vector.
+        Some(PlacementCharge { path: placement_path(), visits: keys, tile_ticket: None })
+    }
+
+    pub(crate) fn admits_footprint(&self, footprint: &PlacementCharge) -> bool {
+        if !footprint.is_empty() && footprint.path != placement_path() {
+            return false;
+        }
+        if footprint.tile_ticket.is_some_and(|ticket| self.measured.get(&ticket) == Some(&placement_path())) {
+            return true;
+        }
+        let needed: u32 = footprint
+            .visits
+            .iter()
+            .map(|&(key, count)| {
+                let (allowed, seen) = self.visits.get(&key).copied().unwrap_or_default();
+                count.saturating_sub(allowed.saturating_sub(seen))
+            })
+            .sum();
+        self.admitted.saturating_add(needed) <= placement_limit()
+    }
+
+    pub(crate) fn replay_footprint(&mut self, footprint: &PlacementCharge) {
+        if footprint.tile_ticket.is_some_and(Self::holds_measured_ticket) {
+            note_measured_placement_replay();
+            return;
+        }
+        for &(key, count) in &footprint.visits {
+            for _ in 0..count {
+                let admitted = self.admit(key);
+                debug_assert!(admitted, "a raster footprint must fit before reuse");
+            }
+        }
+        if let Some(ticket) = footprint.tile_ticket
+            && Self::remember_measured_ticket(ticket)
+        {
+            note_measured_placement_replay();
+        }
+    }
+    /// Replay just the content drawn after `before`, preserving both admitted work and visits
+    /// by earlier siblings. Repeated draws can admit new kinds of placements within the cap.
+    pub(crate) fn replay_from(&mut self, before: &Self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let current = frame.as_mut().unwrap_or(self);
+            if !Arc::ptr_eq(&current.visits, &before.visits) {
+                for (key, (_, seen)) in Arc::make_mut(&mut current.visits) {
+                    *seen = before.visits.get(key).map_or(0, |&(_, seen)| seen);
+                }
+            }
+            current.measured = before.measured.clone();
+        });
+    }
+
+    /// Retain visits belonging to either repeated draw, including placements drawn only by
+    /// the first. Later siblings must not reuse any of those admissions.
+    pub(crate) fn finish_repeat(&mut self, first: &Self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| frame.as_mut().unwrap_or(self).merge_seen(first));
+    }
+
+    /// For a saved snapshot of the latest draw (whose admissions already include earlier
+    /// draws), retain the visits consumed by `first` as well.
+    pub(crate) fn merge_seen(&mut self, first: &Self) {
+        if !Arc::ptr_eq(&self.visits, &first.visits) {
+            for (key, (_, seen)) in Arc::make_mut(&mut self.visits) {
+                *seen = (*seen).max(first.visits.get(key).map_or(0, |&(_, seen)| seen));
+            }
+        }
+        if !Arc::ptr_eq(&self.measured, &first.measured) {
+            let measured = Arc::make_mut(&mut self.measured);
+            for (&ticket, &path) in first.measured.iter() {
+                if measured.len() >= MAX_PLACED_EXPANSIONS as usize {
+                    break;
+                }
+                measured.insert(ticket, path);
+            }
+        }
+    }
+
+    /// Remember effect art whose measurement has already spent this frame's
+    /// placement visits. Only an active frame owns that work; a later frame or
+    /// a discarded speculative pass must not treat the ticket as charged.
+    pub(crate) fn measured_ticket() -> Option<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let current = frame.as_mut()?;
+            if current.measured.len() >= MAX_PLACED_EXPANSIONS as usize {
+                return None;
+            }
+            let mut ticket = NEXT.load(Ordering::Relaxed);
+            while let Err(again) = NEXT.compare_exchange_weak(ticket, ticket.checked_add(1)?, Ordering::Relaxed, Ordering::Relaxed) {
+                ticket = again;
+            }
+            Arc::make_mut(&mut current.measured).insert(ticket, placement_path());
+            Some(ticket)
+        })
+    }
+
+    /// A retained tile that has just replayed its complete footprint can be
+    /// shared by later paints of the same tile in this frame. If the bounded
+    /// ticket table is full, subsequent paints charge it as an ordinary raster.
+    fn remember_measured_ticket(ticket: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let Some(current) = frame.as_mut() else { return false };
+            if current.measured.len() >= MAX_PLACED_EXPANSIONS as usize && !current.measured.contains_key(&ticket) {
+                return false;
+            }
+            Arc::make_mut(&mut current.measured).insert(ticket, placement_path());
+            true
+        })
+    }
+
+    pub(crate) fn holds_measured_ticket(ticket: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().is_some_and(|f| f.measured.get(&ticket) == Some(&placement_path())))
+    }
+
+    /// Bands start with the same allowance; only the largest completed band spends it.
+    pub(crate) fn snapshot(&self) -> Self {
+        FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().unwrap_or(self).clone())
+    }
+
+    pub(crate) fn restore(&mut self, saved: Self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| *frame.as_mut().unwrap_or(self) = saved);
+    }
+
+    pub(crate) fn admitted(&self) -> u32 {
+        self.admitted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay(&mut self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let current = frame.as_mut().unwrap_or(self);
+            for (_, seen) in Arc::make_mut(&mut current.visits).values_mut() {
+                *seen = 0;
+            }
+            current.measured = Default::default();
+        });
+    }
+
+    pub(crate) fn admit(&mut self, key: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| frame.as_mut().unwrap_or(self).charge(key))
+    }
+
+    fn charge(&mut self, key: u64) -> bool {
+        EXPANSION_VISITS.set(EXPANSION_VISITS.get().wrapping_add(1));
+        if self.visits.get(&key).is_some_and(|&(allowed, seen)| seen < allowed)
+            && let Some((_, seen)) = Arc::make_mut(&mut self.visits).get_mut(&key)
+        {
+            *seen += 1;
+            return true;
+        }
+        if self.admitted >= placement_limit() {
+            REFUSED_EXPANSIONS.set(REFUSED_EXPANSIONS.get().wrapping_add(1));
+            return false;
+        }
+        self.admitted += 1;
+        let (allowed, seen) = Arc::make_mut(&mut self.visits).entry(key).or_default();
+        *allowed += 1;
+        *seen += 1;
+        true
+    }
+}
+
+#[test]
+fn a_raster_footprint_can_replay_only_if_all_its_visits_fit() {
+    let limit = PLACEMENT_LIMIT.replace(4);
+    let mut cold = Expansions::default();
+    assert!(cold.admit(10));
+    let before = cold.snapshot();
+    let visits = placement_expansion_visits();
+    assert!(cold.admit(20));
+    assert!(cold.admit(20));
+    assert!(cold.admit(30));
+    let footprint = cold.footprint(&before, placement_expansion_visits() - visits).unwrap();
+    assert!(!footprint.is_empty());
+
+    let mut warm = Expansions::default();
+    assert!(warm.admit(10));
+    assert!(warm.admits_footprint(&footprint));
+    warm.replay_footprint(&footprint);
+    assert_eq!(warm.admitted(), 4);
+    assert!(!warm.admit(40), "a cache hit leaves no extra allowance for later siblings");
+    warm.replay();
+    assert!(warm.admit(10));
+    assert!(warm.admits_footprint(&footprint));
+    warm.replay_footprint(&footprint);
+    assert!(!warm.admit(40), "a repeated pass reuses the same admissions");
+
+    let mut short = Expansions::default();
+    assert!(short.admit(10));
+    assert!(short.admit(11));
+    assert!(!short.admits_footprint(&footprint));
+    assert_eq!(short.admitted(), 2, "a rejected cache hit spends nothing");
+    PLACEMENT_LIMIT.set(limit);
+}
+
+#[test]
+fn footprint_counts_repeated_visits_once_and_keeps_more_than_128_keys() {
+    let limit = PLACEMENT_LIMIT.replace(140);
+    let mut budget = Expansions::default();
+    let before = budget.snapshot();
+    let visits = placement_expansion_visits();
+    for key in 0..140 {
+        assert!(budget.admit(key));
+    }
+    let first = budget.snapshot();
+    budget.replay_from(&before);
+    for key in 0..140 {
+        assert!(budget.admit(key));
+    }
+    budget.finish_repeat(&first);
+    let charge = budget.footprint(&before, placement_expansion_visits() - visits).unwrap();
+    assert_eq!(charge.visits.len(), 140);
+    let mut warm = Expansions::default();
+    assert!(warm.admits_footprint(&charge));
+    warm.replay_footprint(&charge);
+    assert_eq!(warm.admitted(), 140);
+    let was = PLACEMENT_PATH.replace(99);
+    assert!(!Expansions::default().admits_footprint(&charge), "a raster for another placement ancestry must be redrawn");
+    PLACEMENT_PATH.set(was);
+    PLACEMENT_LIMIT.set(limit);
+}
+
+#[test]
+fn cold_tile_renderers_share_the_outer_placement_limit() {
+    {
+        let _outer = ExpansionFrame::begin();
+        for _ in 0..2 {
+            let _tile = ExpansionFrame::begin();
+            let mut tile = Expansions::default();
+            for _ in 0..MAX_PLACED_EXPANSIONS / 2 {
+                assert!(tile.admit(1));
+            }
+        }
+        assert!(!Expansions::default().admit(2));
+    }
+    let _next = ExpansionFrame::begin();
+    assert!(Expansions::default().admit(2));
+}
+
+#[test]
+fn measured_art_tickets_follow_retained_placement_visits() {
+    let mut budget = Expansions::default();
+    assert!(Expansions::measured_ticket().is_none(), "measuring outside a frame does not charge a later draw");
+    let first_ticket = {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(1));
+        let earlier = Expansions::measured_ticket().unwrap();
+        let start = budget.snapshot();
+        assert!(budget.admit(2));
+        let measured = Expansions::measured_ticket().unwrap();
+        assert!(budget.admit(3));
+        assert!(Expansions::holds_measured_ticket(measured), "other siblings do not spend the ticket");
+        let first = budget.snapshot();
+        budget.replay_from(&start);
+        assert!(Expansions::holds_measured_ticket(earlier));
+        assert!(!Expansions::holds_measured_ticket(measured), "discarded visits must be charged on reuse");
+        assert!(budget.admit(2));
+        budget.finish_repeat(&first);
+        assert!(Expansions::holds_measured_ticket(measured), "retained first-pass visits remain charged");
+        budget.restore(start);
+        assert!(!Expansions::holds_measured_ticket(measured), "rollback discards the ticket");
+        earlier
+    };
+    let _next = ExpansionFrame::begin();
+    assert!(!Expansions::holds_measured_ticket(first_ticket), "the next frame starts without prior measurements");
+}
+
+#[test]
+fn ink_replays_share_admissions_but_new_placements_still_spend_the_frame_limit() {
+    let mut budget = Expansions::default();
+    for id in 0..2049 {
+        assert!(budget.admit(id));
+    }
+    for _ in 0..4 {
+        budget.replay();
+        for id in (0..2049).rev() {
+            assert!(budget.admit(id));
+        }
+    }
+    for _ in 2049..MAX_PLACED_EXPANSIONS {
+        assert!(budget.admit(3000));
+    }
+    assert!(!budget.admit(3000));
+    assert!(!budget.admit(5000));
+    budget.replay();
+    assert!(budget.admit(3000));
+    assert!(budget.admit(0));
+    assert!(!budget.admit(0));
+    assert!(!budget.admit(5000));
+}
+
+#[test]
+fn repeated_content_replays_only_its_visits_and_keeps_both_passes() {
+    let _frame = ExpansionFrame::begin();
+    let limit = PLACEMENT_LIMIT.replace(5);
+    let mut budget = Expansions::default();
+    assert!(budget.admit(1)); // earlier sibling
+    let before = budget.snapshot();
+    assert!(budget.admit(1));
+    assert!(budget.admit(2));
+    let first = budget.snapshot();
+    budget.replay_from(&before);
+    assert!(budget.admit(1));
+    assert!(budget.admit(3));
+    budget.finish_repeat(&first);
+    assert_eq!(budget.snapshot().admitted(), 4);
+    assert!(budget.admit(2)); // the first pass's different placement is not free
+    assert!(!budget.admit(1)); // the earlier sibling was not replayed
+    PLACEMENT_LIMIT.set(limit);
+}
+
+/// A complete shared tile pays once in the frame that made it, or in the
+/// first frame that retrieves it. A discarded band cannot keep that payment.
+#[test]
+fn shared_tile_admissions_follow_frame_and_band_snapshots() {
+    let limit = PLACEMENT_LIMIT.replace(4);
+    let mut budget = Expansions::default();
+    let tile = {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(99));
+        let start = budget.snapshot();
+        let before_visits = placement_expansion_visits();
+        for id in [1, 2, 3] {
+            assert!(budget.admit(id));
+        }
+        let mut tile = budget.snapshot().footprint(&start, placement_expansion_visits() - before_visits).unwrap();
+        tile.share_tile();
+        for _ in 0..20 {
+            assert!(budget.snapshot().admits_footprint(&tile));
+            budget.replay_footprint(&tile);
+        }
+        assert_eq!(budget.snapshot().admitted(), 4);
+        assert!(!budget.admit(99), "a shared tile cannot refund a sibling's admission");
+        let first = budget.snapshot();
+        budget.replay_from(&start);
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        budget.finish_repeat(&first);
+        assert_eq!(budget.snapshot().admitted(), 4);
+        budget.restore(start);
+        assert_eq!(budget.snapshot().admitted(), 1);
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        assert_eq!(budget.snapshot().admitted(), 4, "a new band pays for its cached tile");
+        tile
+    };
+
+    {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(99));
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        let done = budget.snapshot();
+        assert_eq!(done.admitted(), 4, "a later frame must pay");
+        assert!(done.admits_footprint(&tile));
+        let path = PLACEMENT_PATH.replace(99);
+        assert!(!budget.snapshot().admits_footprint(&tile), "a different placement ancestry cannot use the ticket");
+        PLACEMENT_PATH.set(path);
+    }
+    {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(98));
+        assert!(budget.admit(99));
+        assert!(!budget.snapshot().admits_footprint(&tile), "the warmed tile cannot bypass a tight new frame");
+        assert_eq!(budget.snapshot().admitted(), 2);
+    }
+    PLACEMENT_LIMIT.set(limit);
+}
 
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
 /// drawn: whether images whose pixels can't be decoded are marked
@@ -712,6 +1237,13 @@ fn preview_density(object: &PlacedDocument, bytes: &[u8]) -> f64 {
 thread_local! {
     /// How deep inside placed documents this thread is drawing.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PLACEMENT_PATH: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The placed documents inside placed documents this thread has drawn from their files.
+    pub(crate) static EXPANDED: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -733,28 +1265,31 @@ pub(crate) fn deepest() -> usize {
 }
 
 /// While alive: drawing inside a placed document, one level deeper.
-struct Inside;
+struct Inside(u64);
 
 impl Inside {
     /// Inside placed file `key`, whose key is kept while it is the outermost one ([`HOST`]).
-    fn of(key: &str) -> Self {
+    fn of(key: &str, identity: u64) -> Self {
         if depth() == 0 {
             HOST.set(Some(key.to_string()));
         }
-        Self::enter()
+        let before = Self::enter();
+        PLACEMENT_PATH.set(identity);
+        before
     }
 
     fn enter() -> Self {
         DEPTH.with(|d| d.set(d.get() + 1));
         #[cfg(test)]
         DEEPEST.with(|d| d.set(d.get().max(depth())));
-        Inside
+        Inside(placement_path())
     }
 }
 
 impl Drop for Inside {
     fn drop(&mut self) {
         DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        PLACEMENT_PATH.set(self.0);
         if depth() == 0 {
             HOST.set(None);
         }
@@ -1117,7 +1652,7 @@ pub(crate) fn wait_with_bitmap(host: &str) {
 /// effect, and wait for the read: how many files placed in it were read.
 #[cfg(test)]
 pub(crate) fn files_read_from_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> usize {
-    let inside: Vec<Inside> = (0..depth).map(|_| Inside::of(&p.key)).collect();
+    let inside: Vec<Inside> = (0..depth).map(|_| Inside::of(&p.key, 0)).collect();
     let reads = CanvasReads::set(true);
     leave_reshaped_file(p, blob);
     drop(reads);
@@ -1192,6 +1727,19 @@ fn read_nested(mut job: NestedJob) {
         };
         hosts.iter().for_each(|host| made(host));
     }
+}
+
+fn placement_path() -> u64 {
+    PLACEMENT_PATH.get()
+}
+
+fn placement_identity(n: &Node, p: &PlacedDocument) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    (placement_path(), depth(), n.id, &p.key, p.link.page, p.bounding, p.page_box as u8).hash(&mut key);
+    // The file-local placement transform survives shadow/knockout raster origins.
+    p.xf.as_coeffs().map(f64::to_bits).hash(&mut key);
+    key.finish()
 }
 
 fn depth() -> usize {
@@ -1389,8 +1937,9 @@ fn pixels(v: f64) -> u16 {
 /// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
 /// kept bitmap's updated inputs when it stays), is made again before it stops being pending, up
-/// to four makes in all.
-fn run(r: &mut Renderer, mut job: Job) {
+/// to four makes in all. Returns true when a draw was refused and exact drawing should be used.
+fn run(r: &mut Renderer, mut job: Job) -> bool {
+    let mut exact = false;
     let scope = job.scope.take();
     let cms = job.cms.clone();
     let trim = job.key.4;
@@ -1409,7 +1958,27 @@ fn run(r: &mut Renderer, mut job: Job) {
             let stand_ins = vectorcraft_doc::placed_document::stand_ins_revision();
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
+            let refused = refused_placed_expansions();
+            let fresh = fresh_expansion_allowance();
+            let placements = FRAME_EXPANSIONS.with_borrow(Clone::clone);
+            let work_fallbacks = crate::fx::band_work_fallbacks();
             let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
+            // Do not replace a valid bitmap with one truncated by the enclosing frame.
+            // With a fresh allowance the file itself is too large: use exact drawing, which
+            // can show its saved previews, rather than repeatedly queueing an impossible bitmap.
+            if refused_placed_expansions() != refused {
+                if let Some(placements) = placements {
+                    FRAME_EXPANSIONS.with_borrow_mut(|frame| *frame = Some(placements));
+                    restore_refused_expansions(refused);
+                    crate::fx::restore_band_work_fallbacks(work_fallbacks);
+                }
+                exact = true;
+                if fresh && lock(&UNKEPT).insert(job.key.clone()) {
+                    made(&job.key.0);
+                }
+                finish(&job.key);
+                break;
+            }
             if let Some((_, inputs)) = &mut bitmap {
                 inputs.from_file = inputs.trim.map(|_| job.from_file);
             }
@@ -1460,6 +2029,7 @@ fn run(r: &mut Renderer, mut job: Job) {
     // The bitmap shows the nested files, also when it is made on the thread drawing the frame.
     let _reads = CanvasReads::for_canvas();
     vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
+    exact
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1521,12 +2091,13 @@ mod workers {
 }
 
 /// Make `job`'s bitmap in the background (here and now where there are no threads).
-fn schedule(job: Job) {
+/// True if an inline make declined the bitmap and the caller should draw exactly.
+fn schedule(job: Job) -> bool {
     {
         let mut pending = lock(&PENDING);
         if !pending.insert(job.key.clone()) {
             lock(&RETRY).insert(job.key.clone());
-            return;
+            return false;
         }
     }
     #[cfg(test)]
@@ -1538,25 +2109,28 @@ fn schedule(job: Job) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(workers::Work::Bitmap(Box::new(job))) {
-        Ok(()) => return,
+        Ok(()) => return false,
         Err(workers::Work::Bitmap(job)) => *job,
-        Err(workers::Work::Nested(_)) => return,
+        Err(workers::Work::Nested(_)) => return false,
     };
-    run_here(job);
+    run_here(job)
 }
 
 /// [`run`] `job` on this thread. When it panics, its bitmap failed (it is not asked for again)
 /// and stops being pending, and the panic goes on to the caller. As on a worker, the images it could
 /// not draw are not counted in the frame that asked for it, which may show another bitmap.
-fn run_here(job: Job) {
+fn run_here(job: Job) -> bool {
     let key = job.key.clone();
     let failures = crate::paint::DecodeMark::now();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job)));
     failures.restore();
-    if let Err(panic) = ran {
-        lock(&FAILED).insert(key.clone());
-        finish(&key);
-        std::panic::resume_unwind(panic);
+    match ran {
+        Ok(exact) => exact,
+        Err(panic) => {
+            lock(&FAILED).insert(key.clone());
+            finish(&key);
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -1570,6 +2144,18 @@ pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, sco
     lock(&PENDING).insert(key.clone());
     let from_file = shown_key(&cms, object, None);
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms, from_file });
+}
+
+/// Whether a bitmap of file `key` is retained.
+#[cfg(test)]
+pub(crate) fn bitmap_kept_for(key: &str) -> bool {
+    lock(&BITMAPS).map.keys().any(|k| k.0 == key)
+}
+
+/// Whether the bitmap is intentionally left to exact drawing.
+#[cfg(test)]
+pub(crate) fn bitmap_unkept_for(key: &str) -> bool {
+    lock(&UNKEPT).iter().any(|k| k.0 == key)
 }
 
 /// Could a bitmap of file `key` not be made?
@@ -2321,6 +2907,11 @@ fn placed_art(
     if unread {
         note_unread(&p.key, needs_bytes);
     }
+    placed_preview_art(p, blob)
+}
+
+/// Resolve only the saved preview, without retrying the file or its art.
+fn placed_preview_art(p: &PlacedDocument, blob: &ImageBlob) -> Option<ExactPlacedArt> {
     if blob.is_proxy() {
         p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
     } else {
@@ -3008,19 +3599,58 @@ impl Renderer {
             0 => read_linked_later(p, blob),
             _ => None,
         };
-        let e = if let Some(read) = mounted {
-            read.clone()
+        let (mut e, saved_preview) = if let Some(read) = mounted {
+            (read.clone(), read.is_preview())
         } else {
             match placed_art(p, blob, depth(), read_again) {
-                Some(ExactPlacedArt::Document { read, .. }) => read,
+                Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
                 Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
                 None => return,
             }
         };
-        let Some(m) = p.art_xf(e.frame) else { return };
-        let k = mean_scale(m);
-        if !k.is_finite() || k <= 1e-12 {
-            return;
+        let transform = |read: &ReadDocument| {
+            let m = p.art_xf(read.frame)?;
+            let k = mean_scale(m);
+            (k.is_finite() && k > 1e-12).then_some((m, k))
+        };
+        let Some((mut m, mut k)) = transform(&e) else { return };
+        // Only an actual expansion of nested file art consumes the frame's allowance.
+        // Missing links (including mounted or embedded previews) and invalid transforms
+        // do not expand art. Refusal chooses the saved preview without reading the file again.
+        let expands = depth() > 0 && (depth() < MAX_DEPTH || mounted.is_some()) && !saved_preview && !e.is_preview();
+        let identity = placement_identity(n, p);
+        let spent = expands && !self.placed_expanded.admit(identity);
+        self.stats.view_sized += usize::from(spent);
+        if spent {
+            // Ordinary placements map through the final output transform. A
+            // pattern tile or a raster effect may repeat or spread its ink
+            // beyond that rectangle; in that case the reach is conservative.
+            refusal::record(
+                || {
+                    let uncertain =
+                        crate::pattern::tile_depth() > 0 || self.fx_casting || self.filter_effect_owner.is_some() || self.rasterize_band.is_some();
+                    let bounds = f.output.transform_rect_bbox(p.bounds()).inflate(1.0, 1.0);
+                    (!uncertain && bounds.is_finite()).then_some(bounds)
+                },
+                refused_placed_expansions(),
+            );
+        }
+        #[cfg(test)]
+        if expands {
+            EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
+        }
+        // Pixel effects, shadows and pattern tiles already reject frame-dependent
+        // raster fallbacks. A refused nested placement is equally frame-dependent.
+        crate::fx::note_band_work_fallback(spent);
+        let mounted = mounted.filter(|_| !spent);
+        if spent {
+            e = match placed_preview_art(p, blob) {
+                Some(ExactPlacedArt::Document { read, .. }) => read,
+                Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
+                None => return,
+            };
+            let Some(preview_transform) = transform(&e) else { return };
+            (m, k) = preview_transform;
         }
         if let Some(art) = e.replaced_art() {
             // The art as this document prints it, with the resources mounted here.
@@ -3031,7 +3661,7 @@ impl Renderer {
             let source = source.map(|art| crate::frame::SourceArt::new(art));
             let unseparated_art = source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes);
             let inner = Frame { exact_pans: true, view: f.view * m, visible, px: f.px / k, output: f.output * m, unseparated_art, ..*f };
-            return self.draw_art_inside(ctx, f, &inner, n, (&p.key, art));
+            return self.draw_art_inside(ctx, f, &inner, n, (&p.key, identity, art));
         }
         // The art in its own coordinates, with its own resources (its composite fonts included, and
         // none of the host document's).
@@ -3102,14 +3732,14 @@ impl Renderer {
             ..*f
         };
         if mounted.is_none() {
-            let _inside = Inside::of(&p.key);
+            let _inside = Inside::of(&p.key, identity);
             read_reshaped_files(&symbols, art);
         }
         // The host keeps the read document alive while it is placed. The prepared proof document
         // can be replaced between draws in a frame, so clear new input addresses after its draw
         // while keeping the inputs for comparison in later frames.
         let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
-        self.draw_art_inside(ctx, f, &inner, n, (&p.key, art));
+        self.draw_art_inside(ctx, f, &inner, n, (&p.key, identity, art));
         self.clear_placed_input_addresses(input_keys);
         if !separates && proof_doc.is_some() {
             // The cache can evict this document, or its size may have kept it out of the cache.
@@ -3154,8 +3784,8 @@ impl Renderer {
 
     /// Draw `art`, that of the placed document `n` of file `key` in frame `f`, in frame `inner`. The
     /// images that it places count those around `n`.
-    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, n: &Node, (key, art): (&str, &Arc<Node>)) {
-        let _inside = Inside::of(key);
+    fn draw_art_inside(&mut self, ctx: &mut RenderContext, f: &Frame, inner: &Frame, n: &Node, (key, identity, art): (&str, u64, &Arc<Node>)) {
+        let _inside = Inside::of(key, identity);
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
         // The placed document has its own node IDs. Save the host's image hash too.
@@ -3228,7 +3858,11 @@ impl Renderer {
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
                 let from_file = shown_key(&cms, p, None);
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
+                if schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file }) {
+                    // An inline make ran out of the frame's allowance. Exact drawing gets
+                    // the restored allowance and can use the nested files' previews.
+                    return false;
+                }
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);

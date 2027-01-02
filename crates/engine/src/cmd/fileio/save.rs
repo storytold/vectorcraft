@@ -1374,9 +1374,17 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
         let _reads = art.use_prepared_placed_reads();
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
+        let refused = vectorcraft_render::refused_placed_expansions();
         let (data, lost) = super::pdf::editor_data(cmd, &art, version, embed_profiles)?;
         // Placed files that weren't found are written as their previews here too.
         resolved_warnings.extend(lost);
+        // Even when the PDF-compatible pages are blank, the editing copy draws
+        // its effect images. Report any placements omitted while making them.
+        if let Some(warning) = crate::cmd::rasterfx::nested_placement_warning(refused)
+            && !resolved_warnings.iter().any(|w| w == warning)
+        {
+            resolved_warnings.push(warning.into());
+        }
         carries_editing.store(true, Ordering::Relaxed);
         Ok(Some((data, resolved_warnings)))
     };

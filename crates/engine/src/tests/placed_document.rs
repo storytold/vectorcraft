@@ -2953,3 +2953,459 @@ fn flattening_regression_host_tiles_prepare_linked_pages_before_export_probe() {
         }
     }
 }
+
+#[test]
+fn rendering_more_than_a_frames_nested_placements_reports_the_drawing_limit() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("nested-placement-export-limit");
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    source(&leaf, 40.0, 20.0, BLUE, 0);
+    let mut nested = session();
+    let id = place(&mut nested, &leaf);
+    {
+        let d = Arc::make_mut(&mut nested.doc_mut().unwrap().doc);
+        let placement = d.node(id).unwrap().clone();
+        for i in 1..10 {
+            let mut copy = placement.clone();
+            copy.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+    }
+    save(&mut nested, &card);
+    let mut host = session();
+    let id = place(&mut host, &card);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    let before = vectorcraft_render::refused_placed_expansions();
+    let control = host.execute("document.export", &json!({"format": "png"})).unwrap();
+    assert_eq!(vectorcraft_render::refused_placed_expansions(), before, "one card fits the drawing limit");
+    assert!(!control["warnings"].to_string().contains(warning));
+    let mut ids = vec![id.0];
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let placement = d.node(id).unwrap().clone();
+        // 410 copies of ten nested placements: 4100 draws on one frame.
+        for i in 1..410 {
+            let mut copy = placement.clone();
+            copy.id = d.alloc_id();
+            ids.push(copy.id.0);
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+    }
+    // The optional PNG preview can hit the frame's drawing limit, but
+    // the editable native document must retain all 410 placed cards.
+    let before = vectorcraft_render::refused_placed_expansions();
+    let saved = host.execute("file.saveCopy", &json!({"format": "vectorcraft", "preview": true, "pdfCompatible": false})).unwrap();
+    assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the embedded preview reached the drawing limit");
+    assert!(!saved["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)));
+    let bytes = decode(&saved);
+    assert!(vectorcraft_format::preview(&bytes).is_some());
+    let restored = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(restored.layers[0].children().unwrap().len(), 410);
+    assert!(restored.layers[0].children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::PlacedDocument(_))));
+    // Rasterize changes the document, so exercise its image-making command last.
+    let cases = [
+        ("document.export", json!({"format": "png"}), "warnings"),
+        ("document.exportForWeb.preview", json!({"format": "png24", "image": true}), "warnings"),
+        ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 72}}}), "warnings"),
+        ("object.rasterize", json!({"ids": ids, "ppi": 72}), "warningDetails"),
+    ];
+    for (command, params, field) in cases {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute(command, &params).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "{command} reached the drawing limit");
+        let count = result[field].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "{command}: the drawing warning is distinct from read limits: {}", result[field]);
+        if command == "object.rasterize" {
+            assert!(result["id"].as_u64().is_some(), "Rasterize produced its image");
+        } else {
+            assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "{command} produced output");
+        }
+    }
+}
+
+fn nested_placements_on_second_artboard(dir: &Folder) -> Session {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Artboard, Effect};
+
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    source(&leaf, 40.0, 20.0, BLUE, 0);
+    let mut nested = session();
+    let id = place(&mut nested, &leaf);
+    {
+        let d = Arc::make_mut(&mut nested.doc_mut().unwrap().doc);
+        let placement = d.node(id).unwrap().clone();
+        for i in 1..10 {
+            let mut copy = placement.clone();
+            copy.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+    }
+    save(&mut nested, &card);
+
+    let mut host = session();
+    let id = place(&mut host, &card);
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let second = Artboard { id: 2, rect: Rect::new(1000.0, 0.0, 1400.0, 300.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut placement = (*d.remove(id).unwrap()).clone();
+        let NodeKind::PlacedDocument(p) = &mut placement.kind else { panic!("expected placement") };
+        p.xf = Affine::translate((1000.0, 0.0)) * p.xf;
+        // One effect raster draws 410 cards of ten nested placements each. Its image
+        // only reaches the second artboard, well outside the first page's bleed.
+        let children = (0..410)
+            .map(|_| {
+                let mut copy = placement.clone();
+                copy.id = d.alloc_id();
+                Arc::new(copy)
+            })
+            .collect();
+        let mut group = Node::group(d.alloc_id(), children);
+        group.appearance.effects.push(Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"x": 3, "y": 3, "blur": 2, "opacity": 75}),
+            visible: true,
+        });
+        let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 50.0)), look(BLUE));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, rect).unwrap();
+        d.insert(Some(layer), 1, group).unwrap();
+    }
+    host
+}
+
+#[test]
+fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
+    let dir = Folder::new("nested-placement-print-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected, pages) in [("1", 0, 1), ("2", 1, 1), ("1-2", 1, 2)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("file.print", &json!({"format": "pdf", "settings": {"artboards": "range", "range": range}})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document preparation reached the drawing limit");
+        assert_eq!(result["pages"], pages);
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 prints an affected raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn advanced_print_flattener_warns_only_on_the_artboard_with_refused_placements() {
+    let dir = Folder::new("nested-placement-advanced-print-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        // No raster effect: it is the Advanced transparency flattener, not
+        // the earlier raster-effects pass, that will render this group.
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        // Give the translucent group an overlapping backdrop on sheet two.
+        let backdrop = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1000.0, 0.0, 1400.0, 300.0)), look(BLUE));
+        d.insert(Some(d.layers[0].id), 1, backdrop).unwrap();
+    }
+    host.execute(
+        "flattener.presets.save",
+        &json!({
+            "name": "Placement raster proof", "preset": "low", "balance": 0, "lineArtPpi": 72, "gradientPpi": 72
+        }),
+    )
+    .unwrap();
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "file.print",
+                &json!({
+                    "format": "pdf",
+                    "settings": {"artboards": "range", "range": range, "advanced": {"flattenerPreset": "Placement raster proof"}}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the whole-document flattener reached the drawing limit");
+        assert_eq!(result["pages"], 1);
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only the second sheet includes the affected transparency raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn advanced_print_observes_refusals_in_a_shared_raster_across_artboards() {
+    let dir = Folder::new("nested-placement-shared-raster-print");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        // The first 409 cards consume 4090 admissions on artboard two.
+        // The last card, in the same translucent raster, is on artboard one.
+        let card = std::sync::Arc::make_mut(group.children_mut().unwrap().last_mut().unwrap());
+        let NodeKind::PlacedDocument(p) = &mut card.kind else { panic!("a placed card") };
+        p.xf = craft_geom::Affine::translate((-1000.0, 0.0)) * p.xf;
+    }
+    host.execute(
+        "flattener.presets.save",
+        &json!({
+            "name": "Shared placement raster", "preset": "low", "balance": 0, "lineArtPpi": 72, "gradientPpi": 72
+        }),
+    )
+    .unwrap();
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 1), ("2", 0)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "file.print",
+                &json!({
+                    "format": "pdf", "settings": {"artboards": "range", "range": range, "advanced": {"flattenerPreset": "Shared placement raster"}}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "both sheets use the same full raster admission allowance");
+        assert_eq!(result["pages"], 1);
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only the last card on sheet one is refused: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
+    let dir = Folder::new("nested-placement-vector-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    // The native file's optional PDF copy pre-renders the effect, but
+    // the editable document retains all the group's placements.
+    let before = vectorcraft_render::refused_placed_expansions();
+    let saved = host.execute("file.saveCopy", &json!({"format": "vectorcraft", "preview": false, "pdfCompatible": true})).unwrap();
+    assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the PDF copy reached the drawing limit");
+    assert!(!saved["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning)));
+    let bytes = decode(&saved);
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    let restored = vectorcraft_format::load(&bytes).unwrap();
+    let group = &restored.layers[0].children().unwrap()[1];
+    assert_eq!(group.children().unwrap().len(), 410);
+
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result =
+            host.execute("document.export", &json!({"format": "eps", "range": range, "previewFormat": "none", "thumbnails": false})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document EPS preparation reached the drawing limit");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
+    }
+
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let emf = host.execute("document.export", &json!({"format": "emf", "range": range})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document EMF preparation reached the drawing limit");
+        assert!(!decode(&emf).is_empty());
+        assert_eq!(emf["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count(), expected);
+        let before = vectorcraft_render::refused_placed_expansions();
+        let pdf = host.execute("document.exportPdf", &json!({"range": range, "preserveEditing": false})).unwrap();
+        if expected == 1 {
+            assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the written PDF effect reaches the drawing limit");
+        }
+        assert!(!decode(&pdf).is_empty());
+        assert_eq!(pdf["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count(), expected);
+    }
+
+    // A drop shadow may be kept as a filter in SVG; an explicitly pixel
+    // effect on the group necessarily requires raster preparation.
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
+    }
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("document.export", &json!({"format": "svg", "range": range})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document SVG preparation reached the drawing limit");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only artboard 2 exports an affected raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
+fn pdf13_placement_refusal_warning_follows_the_written_artboards() {
+    let dir = Folder::new("nested-placement-pdf13-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        let backdrop = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1000.0, 0.0, 1400.0, 300.0)), look(BLUE));
+        d.insert(Some(d.layers[0].id), 1, backdrop).unwrap();
+    }
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "document.export",
+                &json!({
+                    "format": "pdf", "compatibility": "1.3", "range": range, "preserveEditing": false,
+                    "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "PDF 1.3 flattens the whole artwork");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only written affected art must warn: {}", result["warnings"]);
+    }
+}
+
+/// Raster effects prepared in definition-local coordinates must report their
+/// nested-placement refusals on the artboard where the definition is actually
+/// used, not the artboard at the definition's own origin.
+#[test]
+fn vector_exports_scope_nested_placement_refusals_to_translated_definitions() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::Symbol;
+
+    for symbol in [true, false] {
+        let kind = if symbol { "symbol" } else { "placed-file" };
+        let dir = Folder::new(&format!("nested-placement-translated-{kind}"));
+        let mut host = nested_placements_on_second_artboard(&dir);
+        let mut group = {
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let id = d.layers[0].children().unwrap()[1].id;
+            d.remove(id).unwrap()
+        };
+        // Keep the same external card links, but put the children back in
+        // local coordinates so the containing definition moves them.
+        for card in Arc::make_mut(&mut group).children_mut().unwrap() {
+            let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(card).kind else { panic!("a placed card") };
+            p.xf = Affine::translate((-1000.0, 0.0)) * p.xf;
+        }
+        if symbol {
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            d.symbols.push(Symbol { name: "Shadowed cards".into(), art: group, dynamic: false });
+            let instance =
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Shadowed cards".into(), xf: Affine::translate((1000.0, 0.0)) });
+            d.insert(Some(d.layers[0].id), 1, instance).unwrap();
+        } else {
+            let NodeKind::PlacedDocument(card) = &group.children().unwrap()[0].kind else { panic!("a placed card") };
+            let card_key = card.key.clone();
+            let mut source = host.doc().unwrap().doc.as_ref().clone();
+            source.artboards.truncate(1);
+            let rectangle = source.layers[0].children().unwrap()[0].id;
+            source.remove(rectangle).unwrap();
+            source.insert(Some(source.layers[0].id), 0, Arc::unwrap_or_clone(group)).unwrap();
+            // Save beside leaf.vectorcraft and card.vectorcraft so relative
+            // links, as well as the original absolute links, remain readable.
+            let file = dir.file("shadowed-cards.vectorcraft");
+            write(&file, &vectorcraft_format::save_file(&source));
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            d.images.remove(&card_key);
+            let id = place(&mut host, &file);
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed definition") };
+            p.xf = Affine::translate((1000.0, 0.0)) * p.xf;
+        }
+
+        let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+        for (range, expected) in [("1", 0), ("2", 1)] {
+            for (command, params) in [
+                ("document.export", json!({"format": "emf", "range": range})),
+                ("document.exportPdf", json!({"range": range, "preserveEditing": false})),
+            ] {
+                let before = vectorcraft_render::refused_placed_expansions();
+                let result = host.execute(command, &params).unwrap();
+                if expected == 1 {
+                    assert_ne!(
+                        vectorcraft_render::refused_placed_expansions(),
+                        before,
+                        "{kind} {command}: the written definition reaches the drawing limit"
+                    );
+                }
+                assert!(!decode(&result).is_empty());
+                let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+                assert_eq!(count, expected, "{kind} {command} artboard {range}: {}", result["warnings"]);
+            }
+        }
+    }
+}
+
+/// Both legacy AI's expanded artwork and the separate AI editing copy can
+/// rasterize a shadowed group; saving must report its refused placements even
+/// when no PDF-compatible page draws anything.
+#[test]
+fn ai_saves_report_nested_placement_refusals_in_legacy_and_editing_art() {
+    let dir = Folder::new("nested-placement-ai-save");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (kind, options) in [
+        ("legacy", json!({"format": "ai", "aiVersion": "7", "range": "2"})),
+        ("editing-only", json!({"format": "ai", "pdfCompatible": false, "editingData": true})),
+    ] {
+        if kind == "editing-only" {
+            // The private AI writer cannot keep a styled group of direct placed
+            // documents. A group of symbol instances is supported; its symbol
+            // reads the same card, so the look must sample the same 4100 nested
+            // placements while making its shadow, not merely write the links.
+            use craft_geom::Affine;
+            use std::sync::Arc;
+            use vectorcraft_doc::Symbol;
+
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let group = d.layers[0].children().unwrap()[1].id;
+            let mut card = Node::clone(&d.node(group).unwrap().children().unwrap()[0]);
+            card.id = d.alloc_id();
+            let name = "Linked card";
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(card), dynamic: false });
+            for child in d.node_mut(group).unwrap().children_mut().unwrap() {
+                *child = Arc::new(Node::new(child.id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY }));
+            }
+        }
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("file.saveCopy", &options).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "{kind} editing artwork reached the drawing limit");
+        let bytes = decode(&result);
+        assert!(!bytes.is_empty(), "{kind} saved editable artwork");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "{kind} save reports the drawing-limit warning exactly once: {}", result["warnings"]);
+    }
+}
+
+/// A halftone sampled after exhausting the frame's placement allowance must
+/// not be cached without its warning for the next export.
+#[test]
+fn vector_halftone_warns_about_refused_placements_on_every_export() {
+    use std::sync::Arc;
+    use vectorcraft_render::effects::{addons::halftone::HALFTONE, new_effect};
+
+    let dir = Folder::new("nested-placement-halftone-export");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        group.appearance.effects = vec![new_effect(HALFTONE, &json!({"frequency": 6, "clip": false})).unwrap()];
+    }
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for attempt in 1..=2 {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host.execute("document.export", &json!({"format": "png", "artboard": 1, "ppi": 72})).unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "export {attempt} reaches the placement limit while sampling its dots");
+        assert!(!decode(&result).is_empty());
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, 1, "export {attempt} must report the refusal once: {}", result["warnings"]);
+    }
+}

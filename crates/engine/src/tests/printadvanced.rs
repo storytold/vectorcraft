@@ -4796,3 +4796,98 @@ fn simulated_character_outlines_report_sliced_blend_depth_exhaustion() {
         assert!(doc == before, "the refusal leaves all character flags intact");
     });
 }
+
+/// Print as Bitmap renders the entire artboard before cropping the selected
+/// tiles. A refusal in the later tile must count even though that tile alone
+/// would have enough expansion allowance, and must not warn on the first tile.
+#[test]
+fn bitmap_placement_warning_uses_the_whole_bitmap_admissions_and_selected_tiles() {
+    use crate::tests_links::{Folder, save, session, write};
+    use vectorcraft_doc::NodeId;
+
+    let dir = Folder::new("bitmap-placement-tile-scope");
+    let leaf = dir.file("leaf.vectorcraft");
+    let card = dir.file("card.vectorcraft");
+    let mut leaf_art = Document::new(40.0, 20.0);
+    let id = leaf_art.alloc_id();
+    leaf_art
+        .insert(
+            Some(leaf_art.layers[0].id),
+            0,
+            Node::path(
+                id,
+                shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)),
+                Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0),
+            ),
+        )
+        .unwrap();
+    write(&leaf, &vectorcraft_format::save_file(&leaf_art));
+    let place = |s: &mut Session, path: &str| {
+        let result = s.execute("file.place", &json!({"path": path, "at": [200, 150]})).unwrap();
+        NodeId(result["ids"][0].as_u64().unwrap())
+    };
+    let mut nested = session();
+    let id = place(&mut nested, &leaf);
+    {
+        let d = Arc::make_mut(&mut nested.doc_mut().unwrap().doc);
+        let original = d.node(id).unwrap().clone();
+        for i in 1..10 {
+            let mut copy = original.clone();
+            copy.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+    }
+    save(&mut nested, &card);
+
+    let mut host = session();
+    host.execute("file.new", &json!({"width": 1200, "height": 300})).unwrap();
+    let id = place(&mut host, &card);
+    {
+        let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let original = d.node(id).unwrap().clone();
+        for i in 1..409 {
+            let mut copy = original.clone();
+            copy.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, copy).unwrap();
+        }
+        // 4,090 admissions on tile 1 leave six for the ten on tile 2.
+        let mut last = original;
+        last.id = d.alloc_id();
+        let NodeKind::PlacedDocument(p) = &mut last.kind else { panic!("expected placement") };
+        p.xf = Affine::translate((700.0, 0.0)) * p.xf;
+        d.insert(Some(d.layers[0].id), 409, last).unwrap();
+    }
+
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    let settings = json!({
+        "scaling": "tileFull", "autoRotate": false,
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 72}
+    });
+    for ignore_artboards in [false, true] {
+        if ignore_artboards {
+            // At 72 ppi an artwork height of 300.25 pt becomes a 301-pixel
+            // image. With artboards ignored, this changes the final sheet area.
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let background = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 1200.0, 300.25)),
+                Appearance::basic(Paint::solid(Color::rgb8(220, 220, 220)), Paint::None, 0.0),
+            );
+            d.insert(Some(d.layers[0].id), 0, background).unwrap();
+        }
+        for (tile, expected) in [("1", 0), ("2", 1)] {
+            let mut settings = settings.clone();
+            settings["tileRange"] = json!(tile);
+            if ignore_artboards {
+                settings["artboards"] = json!("ignore");
+            }
+            let before = vectorcraft_render::refused_placed_expansions();
+            let result = host.execute("file.print", &json!({"format": "pdf", "settings": settings})).unwrap();
+            assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the whole bitmap reaches the placement limit");
+            assert_eq!(result["pages"], 1);
+            assert!(!result["dataBase64"].as_str().unwrap().is_empty());
+            let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+            assert_eq!(count, expected, "tile {tile}, ignore artboards {ignore_artboards}: {}", result["warnings"]);
+        }
+    }
+}

@@ -508,6 +508,8 @@ pub(crate) fn export_within(
             lost: vec![],
             art: vec![],
         };
+        // The parts of one PSD share the symbol table, including the fallback without split layers.
+        parts.r.hold_symbols(true);
         let mut written = parts.add_all(doc, opts.background);
         if written.is_err() && parts.split {
             // Split layers can hold more than whole ones do: made again without splitting any.
@@ -518,6 +520,7 @@ pub(crate) fn export_within(
             (parts.budget, parts.apart, parts.most_apart) = (layer_bytes, 0, 0);
             written = parts.add_all(doc, opts.background);
         }
+        parts.r.hold_symbols(false);
         written?;
         (records, report) = (parts.records, LayerReport { lost: parts.lost, art: parts.art });
     }

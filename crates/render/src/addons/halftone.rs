@@ -327,12 +327,16 @@ fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mo
     let tmp = holding(doc, nodes);
     let mut r = Renderer::for_pictures();
     let (w, h) = region_pixels(region, scale);
-    let px = if mono {
-        let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
-        r.render_region_with(&tmp, region, scale, &white).pixels
-    } else {
-        r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, three_d_draft: draft, ..Default::default() })
-    };
+    // The sample's pixel coordinates are not the root picture's coordinates.
+    // Attribute refusals conservatively to that root raster or definition.
+    let px = crate::placed_document::refusal::with_uncertain_reach(|| {
+        if mono {
+            let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
+            r.render_region_with(&tmp, region, scale, &white).pixels
+        } else {
+            r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, three_d_draft: draft, ..Default::default() })
+        }
+    });
     Samples::new(px, (w as usize, h as usize), region, scale, mono, invert)
 }
 
@@ -405,9 +409,15 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let warnings = crate::paint::DrawMark::now();
     let previews = crate::placed_document::stand_ins();
+    let placement_visits = crate::placed_document::placement_expansion_visits();
+    let measured_replays = crate::placed_document::measured_placement_replays();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
-    if crate::placed_document::stand_ins() != previews {
-        // Sampled from the preview of a file that is being read: made again once it is.
+    if crate::placed_document::stand_ins() != previews
+        || crate::placed_document::placement_expansion_visits() != placement_visits
+        || crate::placed_document::measured_placement_replays() != measured_replays
+    {
+        // A pending preview or a sample that visited nested placements depends on
+        // the frame. Keeping its dots would let the next sample skip that work.
         return art;
     }
     let warnings = warnings.warnings();

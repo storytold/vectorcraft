@@ -23,6 +23,7 @@ use crate::definitions::DefinitionHashes;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::made_art::MadeArt;
 use crate::pattern::with_nesting;
+use crate::placed_document::Expansions;
 use crate::thin::Outline;
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
@@ -161,6 +162,7 @@ type BitmapWork = (u64, u64, u64, u64, u32, u64, RepeatCharge);
 /// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
 pub(crate) struct DrawWork {
     counters: BitmapWork,
+    placements: crate::placed_document::Expansions,
     made: MadeArt,
     band_pixels: BandPixels,
     band_shared: SharedCharges,
@@ -169,10 +171,13 @@ pub(crate) struct DrawWork {
 impl DrawWork {
     /// These charges, with each counter raised to that of `other`.
     pub(super) fn with_most_work(self, other: &Self) -> Self {
+        let mut placements = other.placements.clone();
+        placements.merge_seen(&self.placements);
         let ((a, b, c, d, e, g, charge), other, most_made) = (self.counters, other.counters, other.made);
         Self {
             counters: (a.max(other.0), b.max(other.1), c.max(other.2), d.max(other.3), e.max(other.4), g.max(other.5), charge.max(other.6)),
             made: self.made.max(most_made),
+            placements,
             ..self
         }
     }
@@ -584,6 +589,7 @@ impl Renderer {
         let painted = chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(_))).then(content.painted).flatten();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, painted, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        let placement_start = self.placed_expanded.snapshot();
         let charged = feathers_loose_art(content, &chain).then(|| (self.made_art(), self.draw_work()));
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
         let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
@@ -602,6 +608,13 @@ impl Renderer {
             charged.and_then(|charged| self.feather_art(&frame, content, &chain, (&pm, &grid, charged), paint))
         };
         self.tile_side = tile;
+        // The final silhouette may sample the same live art again. Do that
+        // within the raster's measured work, not after it has been finalized.
+        let snapped = if effects::render_allowance::refused() || matches!(grid, SourceGrid::Filtered) {
+            None
+        } else {
+            self.chain_letters_outline(&frame, content, &chain, &space, &grid, &placement_start)
+        };
         let charge = self.end_raster_work(content, work);
         let warnings = warnings.warnings().in_raster(raster_room);
         let contours = self.stats.contours_since(contours);
@@ -625,7 +638,7 @@ impl Renderer {
             channels: Some(channels),
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
-        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art));
+        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art, snapped));
         separate_pixels(separated, pm.data_as_u8_slice_mut());
         if let Some(plate) = plate {
             plate.show_rgb_pixels(&mut pm);
@@ -669,6 +682,7 @@ impl Renderer {
         if !vectorcraft_doc::cancel::is_cancelled()
             && (x0.fract(), y0.fract()) == (0.0, 0.0)
             && !work_fallback
+            && charge.reusable()
             && !effects::render_allowance::refused()
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
@@ -831,6 +845,7 @@ impl Renderer {
         let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
         let made = self.made_art();
+        let placement_start = self.placed_expanded.snapshot();
         let (cmy, cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }))
         });
@@ -847,11 +862,14 @@ impl Renderer {
         if !banded {
             self.stack_work = budgets.4;
         }
+        let cmy_placements = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&placement_start);
         let (k, k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| {
                 r.drawing_again(made, |r| r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: k_ink, ..*frame })))
             })
         });
+        self.placed_expanded.finish_repeat(&cmy_placements);
         self.repeat_charge = self.repeat_charge.max(cmy_repeat_charge);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.reset();
@@ -1070,18 +1088,25 @@ impl Renderer {
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
         let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
+        let placement_start = self.placed_expanded.snapshot();
+        let refused_placements = crate::placed_document::refused_placed_expansions();
         let work = self.start_raster_work(content);
         let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &frame));
         // The frame charges the content and counts its warnings once:
         // when it draws the moved raster, or draws the content.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        self.placed_expanded.restore(placement_start);
+        crate::placed_document::restore_refused_expansions(refused_placements);
         let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
         drop(off);
         let warnings = warnings.in_raster(raster_room);
-        if effects::render_allowance::refused() || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
+        if charge.has_placements()
+            || effects::render_allowance::refused()
+            || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice())
+        {
             return;
         }
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1519,12 +1544,15 @@ impl Renderer {
         let made = self.made_art();
         let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
+        let placement_start = self.placed_expanded.snapshot();
         let live_opts = crate::RenderOptions { coverage_opacity: false, coverage_bands: false, ..opts.clone() };
         let (_, live_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, &live_opts));
         let live_work = self.bitmap_work();
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
+        let live_placements = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&placement_start);
         let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
             r.band_pixels.coverage_bands = opts.coverage_bands;
             if !band_pixels.in_coverage_pass() {
@@ -1532,6 +1560,7 @@ impl Renderer {
             }
             r.drawing_again(made, |r| draw(r, opts))
         });
+        self.placed_expanded.finish_repeat(&live_placements);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn, repeat_symbols, repeat_charge) = self.bitmap_work();
         self.set_bitmap_work((
@@ -1553,12 +1582,19 @@ impl Renderer {
 
     /// Save the work charged so far, for draws of the same content that each start from it.
     pub(crate) fn draw_work(&self) -> DrawWork {
-        DrawWork { counters: self.bitmap_work(), made: self.made_art(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
+        DrawWork {
+            counters: self.bitmap_work(),
+            placements: self.placed_expanded.snapshot(),
+            made: self.made_art(),
+            band_pixels: self.band_pixels.clone(),
+            band_shared: self.band_shared.clone(),
+        }
     }
 
     /// Restore the work that [`Self::draw_work`] saved, the record of shared draws around it included.
     pub(crate) fn set_draw_work(&mut self, work: &DrawWork) {
         self.set_bitmap_work(work.counters);
+        self.placed_expanded.replay_from(&work.placements);
         self.set_made_art(work.made);
         self.band_pixels = work.band_pixels.clone();
         self.band_shared = work.band_shared.clone();
@@ -1645,11 +1681,17 @@ impl Renderer {
             let plan = Frame { opts, ..*draw.plan };
             let output = Frame { opts, ..*draw.output };
             let draw = PixelDraw { plan: &plan, output: &output, ..*draw };
+            let placement_start = r.placed_expanded.snapshot();
             let before = feathers_loose_art(&content, chain).then(|| (r.made_art(), r.draw_work()));
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             let art = before.and_then(|before| r.feather_art(&output, &content, chain, (&pm, &grid, before), paint));
-            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art));
+            let snapped = if effects::render_allowance::refused() || matches!(grid, SourceGrid::Filtered) {
+                None
+            } else {
+                r.chain_letters_outline(&output, &content, chain, draw.space, &grid, &placement_start)
+            };
+            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art, snapped));
             opts.plans_coverage().then_some(pm)
         });
         coverage.unwrap_or_else(|| Pixmap::new(draw.size.0, draw.size.1))
@@ -1698,6 +1740,7 @@ impl Renderer {
         chain: &[&RasterFx],
         space: &effects::PixelSpace,
         grid: &SourceGrid,
+        placement_start: &Expansions,
     ) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
         let source = match (grid, chain.first()) {
@@ -1710,7 +1753,17 @@ impl Renderer {
         let drawn = letters.seen.get().or(letters.grid).unwrap_or(source);
         letters.seen.set(Some(drawn));
         let clips = |fx: &&RasterFx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask);
-        chain.iter().any(clips).then(|| self.letters_outline(frame, content, drawn)).flatten()
+        if !chain.iter().any(clips) {
+            return None;
+        }
+        // Like the inner-glow outline, this repeats the content drawn on the
+        // picture's grid. Reuse its visits without refunding distinct work or
+        // making earlier siblings' visits available again.
+        let painted = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(placement_start);
+        let outline = self.letters_outline(frame, content, drawn);
+        self.placed_expanded.finish_repeat(&painted);
+        outline
     }
 
     /// Apply the stack's pixel effects in order on the source or Rasterize image. `art` is that of
@@ -1722,7 +1775,7 @@ impl Renderer {
         chain: &[&RasterFx],
         space: &effects::PixelSpace,
         pm: &mut Pixmap,
-        (grid, mut coverage, mut art): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>),
+        (grid, mut coverage, mut art, snapped): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>, Option<Arc<(BezPath, FillRule)>>),
     ) {
         if matches!(grid, SourceGrid::Filtered) {
             return;
@@ -1732,7 +1785,6 @@ impl Renderer {
         let tight = space.painted.map(|painted| spread_over_paint(content, chain, painted));
         // What the content covers after the effects run so far: Rasterize makes its image over it.
         let mut bounds = content.bounds.unwrap_or(content.reach);
-        let snapped = self.chain_letters_outline(frame, content, chain, space, &grid);
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;
@@ -1922,6 +1974,9 @@ impl Renderer {
         #[cfg(test)]
         BAND_DESTINATION.set(data.as_ptr() as usize);
         let work = (self.symbol_nodes, self.stack_work);
+        let placement_work = self.placed_expanded.snapshot();
+        let mut largest_placement_work = placement_work.clone();
+        let refused = crate::placed_document::refused_placed_expansions();
         let made = self.made_art();
         let repeat_charge = self.repeat_charge;
         let mut largest_repeat_charge = repeat_charge;
@@ -1944,6 +1999,7 @@ impl Renderer {
                 break;
             }
             (self.symbol_nodes, self.stack_work) = work;
+            self.placed_expanded.restore(placement_work.clone());
             self.repeat_charge = repeat_charge;
             #[cfg(test)]
             if BAND_STACK_WORK.get() > 0 {
@@ -1954,7 +2010,17 @@ impl Renderer {
             let (image, band_lobe_fallback) =
                 without_lobe_fallback(|| with_lobe_fallback(|| self.drawing_again(made, |s| s.rasterize_image(f, r, *part, Some(rect), paint))));
             lobe_fallback |= band_lobe_fallback;
+            // Cropped effects may admit different placements before the whole content
+            // draws in each band. A refusal could therefore splice two versions of
+            // the same placed art. Discard the bands and use the single frame draw.
+            if crate::placed_document::refused_placed_expansions() != refused {
+                self.rasterize_band = Some(WorkDenied);
+            }
             largest_repeat_charge = largest_repeat_charge.max(self.repeat_charge);
+            let placement_charge = self.placed_expanded.snapshot();
+            if placement_charge.admitted() >= largest_placement_work.admitted() {
+                largest_placement_work = placement_charge;
+            }
             (self.twice_drawn, self.offscreen_live, self.offscreen_budget) = live;
             let charge = (self.symbol_nodes.saturating_sub(work.0), self.stack_work.saturating_sub(work.1));
             largest_charge = (largest_charge.0.max(charge.0), largest_charge.1.max(charge.1));
@@ -1985,6 +2051,7 @@ impl Renderer {
         }
         let rejection = self.rasterize_band.take().filter(|status| matches!(status, Rejected | WorkDenied));
         let charged = if rejection.is_some() { (0, 0) } else { largest_charge };
+        self.placed_expanded.restore(if rejection.is_some() { placement_work } else { largest_placement_work });
         self.repeat_charge = if rejection.is_some() { repeat_charge } else { largest_repeat_charge };
         (self.symbol_nodes, self.stack_work) = (work.0.saturating_add(charged.0), work.1.saturating_add(charged.1));
         let extra_symbols = u64::try_from(total_charge.0 - u128::from(charged.0)).unwrap_or(u64::MAX);
@@ -1996,6 +2063,7 @@ impl Renderer {
             self.set_made_art(made);
             failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
+            crate::placed_document::restore_refused_expansions(refused);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_images_left_out(pattern_images_left_out);
             for (mark, before) in marks.into_iter().flatten() {
@@ -2517,4 +2585,32 @@ fn scale_pixels(pm: &mut vello_cpu::Pixmap, alphas: impl IntoIterator<Item = u8>
         let keep = |v: u8| ((v as u32 * a as u32 + 127) / 255) as u8;
         *p = vello_cpu::color::PremulRgba8 { r: keep(p.r), g: keep(p.g), b: keep(p.b), a: keep(p.a) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paired_ink_and_bitmap_draws_replay_only_their_placement_visits() {
+    use crate::placed_document::{ExpansionFrame, PLACEMENT_LIMIT};
+
+    super::tests::with_small_banded_rasterize(|f, _| {
+        let limit = PLACEMENT_LIMIT.replace(5);
+        for cover in [false, true] {
+            let _frame = ExpansionFrame::begin();
+            let mut r = Renderer::new();
+            assert!(r.placed_expanded.admit(1)); // an earlier sibling
+            let mut counts = Vec::new();
+            let mut draw = |r: &mut Renderer| {
+                counts.push((0..3).filter(|_| r.placed_expanded.admit(2)).count());
+            };
+            if cover {
+                r.bitmap_passes(f.opts, |r, _| draw(r));
+            } else {
+                let _ = r.ink_planes(&mut f.offscreen_context(12, 12), f, Ink::Cmy, &mut |r, _, _| draw(r));
+            }
+            assert_eq!(counts, [3, 3]);
+            assert!(r.placed_expanded.admit(1), "the earlier sibling's consumed visit was not replayed");
+            assert!(!r.placed_expanded.admit(2), "the repeated draw spends its admissions once, leaving no room for another");
+        }
+        PLACEMENT_LIMIT.set(limit);
+    });
 }

@@ -1169,6 +1169,88 @@ fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, al
     false
 }
 
+/// Whether an actual refused placement during print preparation reaches a printed region.
+/// Effects whose reach cannot be established by source culling must remain whole. Repeat
+/// the original preparation, not a cropped portion with a different expansion budget;
+/// the observer attributes refusals to the regions actually rendered or shared definitions.
+/// The diagnostic draw must not add warnings to the original print.
+pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geom::Rect], set: &vectorcraft_pdf::PrintSettings) -> bool {
+    if regions.is_empty() {
+        return false;
+    }
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let flatten = || super::super::rasterfx::flatten_raster_effects_for_print(doc, set);
+    let (_, drew_refusal) = observe_prepared_placements(doc, regions, HiddenArtwork::Omitted, || {
+        vectorcraft_render::without_rasterize_band_fallbacks(|| {
+            without_lobe_fallback(|| {
+                if set.output.mode == vectorcraft_pdf::OutputMode::Separations {
+                    vectorcraft_render::effects::keeping_spot_blends(flatten)
+                } else {
+                    flatten()
+                }
+            })
+        })
+    });
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    drew_refusal
+}
+
+/// Observe the actual shared raster work, resolving definition-local refusals
+/// through the instances on the written regions rather than their local bounds.
+pub(crate) fn observe_prepared_placements<T>(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce() -> T,
+) -> (T, bool) {
+    use vectorcraft_render::placed_document::{RefusedDefinition, with_refusal_regions};
+    let (out, observed) = with_refusal_regions(regions.to_vec(), prepare);
+    if observed.direct || observed.definitions.is_empty() {
+        return (out, observed.direct);
+    }
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let mounted = scoped.with_placed_art();
+    let shown = shown_art(&mounted, regions, hidden);
+    let (definitions, files) = drawn_definitions(&shown);
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    let hit = observed.definitions.into_iter().any(|definition| match definition {
+        RefusedDefinition::Symbol(name) => definitions.contains(&(false, name)),
+        RefusedDefinition::Pattern(name) => definitions.contains(&(true, name)),
+        RefusedDefinition::File(key) => files.contains(&key),
+    });
+    (out, hit)
+}
+
+/// A preparation warning is relevant to a vector export only when preparing the
+/// source art over the written regions reproduces the refusal. Keep groups with
+/// effects and their used resources whole, including their raster padding.
+/// An empty region list means the whole document. Diagnostic draws do not add counts.
+pub(super) fn nested_placement_warning_over(
+    before: u64,
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce(&Document),
+) -> Option<&'static str> {
+    let warning = crate::cmd::rasterfx::nested_placement_warning(before)?;
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&artwork);
+    let refused = vectorcraft_render::refused_placed_expansions();
+    vectorcraft_render::without_rasterize_band_fallbacks(|| without_lobe_fallback(|| prepare(artwork)));
+    let drew_refusal = vectorcraft_render::refused_placed_expansions() != refused;
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    drew_refusal.then_some(warning)
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An

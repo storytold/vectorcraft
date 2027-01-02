@@ -230,7 +230,7 @@ pub(crate) struct StagePlaces {
     /// Its [`effects::placed_image_group`], if it has one.
     pub(super) group: OnceCell<Option<Arc<Node>>>,
     /// The art of that group.
-    pub(super) art: OnceCell<(Arc<Node>, crate::frame::FxArtWarnings)>,
+    pub(super) art: RefCell<Option<(Arc<Node>, crate::frame::FxArtWarnings)>>,
     /// What the group paints around.
     pub(super) reach: RefCell<Option<PlacedReach>>,
     /// The outline of the images in the group, and whether a trimmed stroke fell back to keeping its
@@ -254,7 +254,7 @@ impl StagePlaces {
             painted: OnceCell::new(),
             geom: RefCell::default(),
             group: OnceCell::new(),
-            art: OnceCell::new(),
+            art: RefCell::default(),
             reach: RefCell::default(),
             outline: OnceCell::new(),
             stroke: RefCell::default(),
@@ -486,7 +486,7 @@ pub(super) struct Shadow {
 impl ShadowEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>()
+        raster_bytes(&self.image) + self.made.bytes() + self.short.capacity() * size_of::<ShortShadow>() + self.charge.placement_bytes()
     }
 }
 

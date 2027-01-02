@@ -76,6 +76,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let contours = rasterfx::contour_counts();
     let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -86,6 +87,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let drawn = rasterfx::undecoded_warning(failed)
             .into_iter()
             .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+            .chain(rasterfx::nested_placement_warning(refused_placements))
             .chain(rasterfx::contour_warnings(contours))
             .chain(rasterfx::uncut_strokes_warning(uncut_before));
         let mut warnings = drawn.map(str::to_owned).collect::<Vec<_>>();

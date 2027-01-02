@@ -6,6 +6,7 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::{FxArtWarnings, PlacedGrids, art_in_type_grid};
 use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
+use crate::placed_document::{Expansions, placement_sampling_mark};
 use crate::thin::Outline;
 use crate::view_items::ViewItems;
 
@@ -197,8 +198,24 @@ fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
         let before = crate::paint::DrawMark::now();
+        let visits = crate::placed_document::placement_expansion_visits();
+        let replayed = crate::placed_document::measured_placement_replays();
         let ((art, lobes), nesting) = with_nesting(|| with_lobe_fallback(make));
-        (art, Self { lobes, export: before.warnings(), nesting })
+        let placement_work =
+            crate::placed_document::placement_expansion_visits() != visits || crate::placed_document::measured_placement_replays() != replayed;
+        (art, Self { lobes, export: before.warnings(), nesting, placement_work, measured_ticket: None })
+    }
+
+    fn held_in_frame(&self) -> bool {
+        !self.placement_work || self.measured_ticket.is_some_and(crate::placed_document::Expansions::holds_measured_ticket)
+    }
+
+    fn keep_measured(&mut self) -> bool {
+        if !self.placement_work {
+            return true;
+        }
+        self.measured_ticket = crate::placed_document::Expansions::measured_ticket();
+        self.measured_ticket.is_some()
     }
 
     fn replay(&self) {
@@ -207,10 +224,19 @@ impl FxArtWarnings {
         }
         self.export.replay();
         self.nesting.note();
+        if self.placement_work {
+            crate::placed_document::note_measured_placement_replay();
+        }
     }
 
     fn combine(self, other: Self) -> Self {
-        Self { lobes: self.lobes || other.lobes, export: self.export.combine(other.export), nesting: self.nesting.union(other.nesting) }
+        Self {
+            lobes: self.lobes || other.lobes,
+            export: self.export.combine(other.export),
+            nesting: self.nesting.union(other.nesting),
+            placement_work: self.placement_work || other.placement_work,
+            measured_ticket: None,
+        }
     }
 }
 
@@ -218,12 +244,15 @@ impl StagePlaces {
     /// The art of the group made of the stage, which `make` makes for the first place. The warnings
     /// recorded while it was made are repeated in each later place.
     pub(super) fn shared_art(&self, make: impl FnOnce() -> Arc<Node>) -> Arc<Node> {
-        if let Some((art, warnings)) = self.art.get() {
+        if let Some((art, warnings)) = self.art.borrow().as_ref().filter(|(_, warnings)| warnings.held_in_frame()) {
             warnings.replay();
             return art.clone();
         }
-        let (art, warnings) = FxArtWarnings::capture(make);
-        let _ = self.art.set((art.clone(), warnings));
+        let refused = crate::placed_document::refused_placed_expansions();
+        let (art, mut warnings) = FxArtWarnings::capture(make);
+        if crate::placed_document::refused_placed_expansions() == refused && warnings.keep_measured() {
+            *self.art.borrow_mut() = Some((art.clone(), warnings));
+        }
         art
     }
 }
@@ -592,6 +621,7 @@ impl Renderer {
                 if keeps
                     && !vectorcraft_doc::cancel::is_cancelled()
                     && !band_work_fallback
+                    && entry.charge.reusable()
                     && !effects::render_allowance::refused()
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
@@ -723,18 +753,25 @@ impl Renderer {
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
         let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
+        let placement_start = self.placed_expanded.snapshot();
+        let refused_placements = crate::placed_document::refused_placed_expansions();
         let work = self.start_raster_work(content);
         let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &shifted(&crop, dx, dy)));
         // The frame charges the silhouette and counts its warnings once, when it draws the moved
         // raster or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        self.placed_expanded.restore(placement_start);
+        crate::placed_document::restore_refused_expansions(refused_placements);
         let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
         drop(off);
         let warnings = warnings.in_raster(raster_room);
-        if effects::render_allowance::refused() || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
+        if charge.has_placements()
+            || effects::render_allowance::refused()
+            || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels)
+        {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {
@@ -1102,7 +1139,11 @@ impl Renderer {
         }
         #[cfg(test)]
         PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
+        let sampling = placement_sampling_mark();
         let (outline, fallback) = with_lobe_fallback(|| group_outline(f.symbols, group, Rows::drawn(solid_dashes)).map(Arc::new));
+        if placement_sampling_mark() != sampling {
+            return outline;
+        }
         if let Some(places) = &places {
             let _ = places.outline.set((outline.clone(), fallback));
         }
@@ -1428,8 +1469,15 @@ impl Renderer {
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
                 {
-                    let entry = (node, made.clone(), found, original_warnings.combine(warnings));
-                    self.fx_arts.insert(key, entry, crate::lru::node_bytes(&made), self.stamp);
+                    let warnings = original_warnings.combine(warnings);
+                    if !warnings.placement_work {
+                        let entry = (node, made.clone(), found, warnings);
+                        self.fx_arts.insert(key, entry, crate::lru::node_bytes(&made), self.stamp);
+                    } else {
+                        // Do not leave unseparated art that a later draw would
+                        // mistake for an already converted cache hit.
+                        self.fx_arts.remove(&key);
+                    }
                 }
                 art = made;
             }
@@ -1506,6 +1554,8 @@ impl Renderer {
         // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);
+        let region_start = self.placed_expanded.snapshot();
+        let region_sampling = placement_sampling_mark();
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
         // The pixel filters go by the art without its members that paint nothing.
         let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
@@ -1531,7 +1581,7 @@ impl Renderer {
                 } else if bounded && holds_view_items(f.symbols, a, undrawn) {
                     let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
                         // The frame draws none of the art: there is no image to make over it.
-                        self.draw_snapped_fx_art(ctx, (made_in, f), a, art);
+                        self.draw_after_region_measurement(region_start, region_sampling, |r| r.draw_snapped_fx_art(ctx, (made_in, f), a, art));
                         self.made_again = outer;
                         return;
                     };
@@ -1577,19 +1627,37 @@ impl Renderer {
                     part: StackPart::default(),
                 };
                 let outer_casting = std::mem::replace(&mut self.fx_casting, false);
-                self.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| {
-                    r.fx_placed = inside.clone();
-                    r.draw_snapped_fx_art(c, (made_in, fr), a, art);
-                    r.fx_placed = None;
+                self.draw_after_region_measurement(region_start, region_sampling, |r| {
+                    r.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| {
+                        r.fx_placed = inside.clone();
+                        r.draw_snapped_fx_art(c, (made_in, fr), a, art);
+                        r.fx_placed = None;
+                    });
                 });
                 self.fx_casting = outer_casting;
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
                 self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
+            _ => self.draw_after_region_measurement(region_start, region_sampling, |r| r.draw_snapped_fx_art(ctx, (made_in, f), a, art)),
         }
         self.made_again = outer;
+    }
+
+    /// Outlining live art, e.g. a group's child Vector Halftone, may actually
+    /// sample its placed documents. The subsequent picture repeats that same
+    /// work; preserve siblings' visits and charge the union of both draws.
+    fn draw_after_region_measurement<T>(&mut self, start: Expansions, sampling: (u64, u64), draw: impl FnOnce(&mut Self) -> T) -> T {
+        if placement_sampling_mark() == sampling {
+            drop(start);
+            return draw(self);
+        }
+        let measured = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&start);
+        drop(start);
+        let result = draw(self);
+        self.placed_expanded.finish_repeat(&measured);
+        result
     }
 
     /// [`Self::draw_fx_art`] in the frame `f`, the page or an image that an effect of `a` makes. For
@@ -1795,11 +1863,12 @@ impl Renderer {
         }
         // Made to measure it ([`Self::measured_fx_art`]): taken out, and kept in `fx_arts` from now
         // on if made from what it reads now, else made again.
-        let measured = self.measured.remove(&key).filter(|m| Arc::ptr_eq(&m.0, a)).map(|m| {
+        let measured = self.measured.remove(&key).and_then(|m| {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
-            (m.1, m.2, m.3)
+            (Arc::ptr_eq(&m.0, a) && m.3.held_in_frame()).then_some((m.1, m.2, m.3))
         });
         let previews = crate::placed_document::stand_ins();
+        let refused = crate::placed_document::refused_placed_expansions();
         let (art, warnings) = match measured {
             Some((art, was, warnings)) => {
                 let now = match &found {
@@ -1815,8 +1884,14 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a, found.is_none())),
         };
-        // Art sampled from the preview of a file that is being read is made again once it is.
-        if cache && !effects::render_allowance::refused() && crate::placed_document::stand_ins() == previews {
+        // Art sampled from a pending preview or a frame-dependent placement refusal
+        // must not replace the complete art in later draws.
+        if cache
+            && !warnings.placement_work
+            && !effects::render_allowance::refused()
+            && crate::placed_document::stand_ins() == previews
+            && crate::placed_document::refused_placed_expansions() == refused
+        {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1843,22 +1918,26 @@ impl Renderer {
         if let Some((node, art, was, warnings)) = self.measured.get(&key)
             && Arc::ptr_eq(node, a)
             && *was == now
+            && warnings.held_in_frame()
         {
             warnings.replay();
             return art.clone();
         }
         let previews = crate::placed_document::stand_ins();
-        let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
+        let refused = crate::placed_document::refused_placed_expansions();
+        let (art, mut warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
         // Within a budget: past it, what is measured is made again to draw it. So is art sampled from
-        // the preview of a file that is being read.
+        // the preview of a file that is being read or made with a placement refusal.
         if self.measured_bytes + bytes <= self.measured_budget
             && !effects::render_allowance::refused()
             && crate::placed_document::stand_ins() == previews
+            && crate::placed_document::refused_placed_expansions() == refused
+            && warnings.keep_measured()
         {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
@@ -2392,7 +2471,9 @@ impl Renderer {
                 return;
             }
             let earlier = Content { cache: None, reach, outline: None, letters: None, loose: false, bounds, kept: Some(image), part, ..*content };
-            r.pixel_content(c, &frame, &earlier, &[], &mut |r, c, fr| r.raster_fx(c, fr, &held, before, false, paint));
+            crate::placed_document::refusal::with_uncertain_reach(|| {
+                r.pixel_content(c, &frame, &earlier, &[], &mut |r, c, fr| r.raster_fx(c, fr, &held, before, false, paint))
+            });
         });
         true
     }
@@ -2597,6 +2678,7 @@ impl Renderer {
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         let made_start = self.made_art();
+        let placement_start = self.placed_expanded.snapshot();
         // Below the content: shadows and outer glows, each of the content with the ones before it in the stack, as AI
         // files draw a glow round a glow and the SVG export nests them. Their rasters are made first to last, each once
         // and drawn into the later ones' silhouettes as an image (so n of them cost n rasters, not 2^n draws), then
@@ -2621,7 +2703,7 @@ impl Renderer {
         });
         let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             let outer_casting = std::mem::replace(&mut r.fx_casting, true);
-            r.drawing_again(made_start, |r| match plates {
+            r.drawing_again_from(made_start, &placement_start, |r| match plates {
                 Some(plates) => r.paint_on_plates(c, fr, plates, paint),
                 None => paint(r, c, fr),
             });
@@ -2663,7 +2745,9 @@ impl Renderer {
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
                 // Each raster is measured from where the content starts, so it is reused from the same count.
                 content.cache.and_then(|slot| {
-                    self.drawing_again(made_start, |r| r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
+                    self.drawing_again_from(made_start, &placement_start, |r| {
+                        r.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art)
+                    })
                 })
             };
             if effects::render_allowance::refused()
@@ -2685,7 +2769,7 @@ impl Renderer {
         }
         if let Some(f) = shadows_only {
             // Then those that the content paints below its art.
-            return self.drawing_again(made_start, |r| paint(r, ctx, f));
+            return self.drawing_again_from(made_start, &placement_start, |r| paint(r, ctx, f));
         }
         // Discard grids recorded while drawing the content for shadows.
         content.set_seen_letters_grid(None);
@@ -2699,19 +2783,32 @@ impl Renderer {
             if blended {
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(blend_mode(content.blend)), None, None, None);
-                self.drawing_again(made_start, |r| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)));
+                self.drawing_again_from(made_start, &placement_start, |r| {
+                    crate::placed_document::refusal::with_uncertain_reach(|| r.inside_layer(|r| r.pixel_content(ctx, f, content, rfx, paint)))
+                });
                 ctx.pop_layer();
             } else {
-                self.drawing_again(made_start, |r| r.pixel_content(ctx, f, content, rfx, paint));
+                self.drawing_again_from(made_start, &placement_start, |r| {
+                    crate::placed_document::refusal::with_uncertain_reach(|| r.pixel_content(ctx, f, content, rfx, paint))
+                });
             }
         } else {
-            self.drawing_again(made_start, |r| paint(r, ctx, f));
+            self.drawing_again_from(made_start, &placement_start, |r| paint(r, ctx, f));
         }
         // Above the content: inner glows, clipped to its outline. An image's glow follows its
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths, and that of what earlier effects painted.
         let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
-        let snapped = glows.then(|| self.letters_outline(f, content, (f.view, f.opts.anti_alias))).flatten();
+        let snapped = glows
+            .then(|| {
+                // The outline can sample live art again after its content was painted.
+                let painted = self.placed_expanded.snapshot();
+                self.placed_expanded.replay_from(&placement_start);
+                let outline = self.letters_outline(f, content, (f.view, f.opts.anti_alias));
+                self.placed_expanded.finish_repeat(&painted);
+                outline
+            })
+            .flatten();
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;
@@ -2766,7 +2863,7 @@ impl Renderer {
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
                     let outer_casting = std::mem::replace(&mut r.fx_casting, true);
                     let source = Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr };
-                    r.drawing_again(made_start, |r| r.in_filter_layer(|r| paint(r, c, &source)));
+                    r.drawing_again_from(made_start, &placement_start, |r| r.in_filter_layer(|r| paint(r, c, &source)));
                     r.fx_casting = outer_casting;
                     if !*center {
                         c.pop_layer();
@@ -2820,7 +2917,9 @@ impl Renderer {
                     None => {
                         // What earlier effects painted comes from the image that the glow's source drew.
                         let outer_casting = std::mem::replace(&mut self.fx_casting, casting || painted);
-                        self.drawing_again(made_start, |r| r.inside_layer(|r| r.layer_content(ctx, &Frame { opts, ..*f }, paint)));
+                        self.drawing_again_from(made_start, &placement_start, |r| {
+                            r.inside_layer(|r| r.layer_content(ctx, &Frame { opts, ..*f }, paint))
+                        });
                         self.fx_casting = outer_casting;
                     }
                 }

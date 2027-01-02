@@ -277,10 +277,13 @@ impl Renderer {
         let before = self.draw_work();
         let art = Frame { neutral_editor_marks: true, ..*f };
         let probes = self.probe_marks(ctx, f, r, &before, draw);
+        let probe_placements = self.placed_expanded.snapshot();
         self.set_draw_work(&before);
         let isolated_art = c.isolated || !c.blends;
         if !isolated_art && probes.is_none() {
-            return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
+            self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
+            self.placed_expanded.finish_repeat(&probe_placements);
+            return;
         }
         // The coverages of the marks and the content hold a byte a pixel each and the art's two: one
         // pixmap in all.
@@ -323,6 +326,7 @@ impl Renderer {
             let isolated = !self.offscreen_fits(ctx, r, group_pixmaps(false, c.blend));
             self.group(ctx, &art, Composite { editor_marks: false, mask: alpha.map(|alpha| Mask::Alpha { alpha, raise }), isolated, ..c }, draw);
         }
+        self.placed_expanded.finish_repeat(&probe_placements);
         let Some(marks) = marks else { return };
         let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
         let mut painted = blank_pixmap(r.w, r.h);
@@ -353,11 +357,15 @@ impl Renderer {
         // Both drawings are charged alike, so the groups in them fit the budget alike.
         let cost = self.begin_offscreen(ctx, r, PROBE_PIXMAPS);
         let sub = frame_over(f, r);
+        let mut first_placements = self.placed_expanded.snapshot();
         let [dark, light] = [0, 255].map(|value| {
             // Both start with the same allowances as the art pass, so they draw the same objects.
             self.set_draw_work(before);
             self.twice_drawn += 1;
-            self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw)
+            let drawn = self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw);
+            self.placed_expanded.finish_repeat(&first_placements);
+            first_placements = self.placed_expanded.snapshot();
+            drawn
         });
         // The first drawing's pixels hold both coverages (marks in red, content in green) until the
         // other drawing is dropped, so no buffer is alive besides the two pixmaps charged.
@@ -389,6 +397,7 @@ impl Renderer {
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
         let push = |ctx: &mut RenderContext, mode: BlendMode| {
@@ -432,7 +441,7 @@ impl Renderer {
             // A blend mode applies to the group as an object of its own: take the backdrop's share
             // out of the content (it needs the content's own coverage), then blend the rest.
             Some(b) => {
-                let alone = self.drawing_again(made, |s| s.offscreen(r, &sub, None, draw));
+                let alone = self.drawing_again_from(made, &placements, |s| s.offscreen(r, &sub, None, draw));
                 push(ctx, blend_mode(blend));
                 self.draw_picture(ctx, Arc::new(masked(remove_backdrop(content, &alone, &b))), at);
             }
@@ -521,7 +530,7 @@ impl Renderer {
     /// one of them wide, and thin shapes stay as they are ([`Self::shows_thin`]).
     pub(crate) fn on_own_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
         let hairline = std::mem::replace(&mut self.hairline, 1.0);
-        let result = draw(self);
+        let result = crate::placed_document::refusal::with_uncertain_reach(|| draw(self));
         self.hairline = hairline;
         result
     }
@@ -725,8 +734,10 @@ impl Renderer {
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
-        let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
+        let shape =
+            self.drawing_again_from(made, &placements, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
         self.draw_picture(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));

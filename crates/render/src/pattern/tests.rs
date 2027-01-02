@@ -2212,3 +2212,63 @@ fn pattern_tiles_replay_reduced_contours_when_cached() {
     assert!(first > 0 && drawn > before, "the tile is rasterized, and its gradient takes too much work");
     assert_eq!(draw(), (first, drawn), "the kept tile counts its gradient again");
 }
+
+/// A complete cached tile is not substituted when the enclosing frame has
+/// too little placement room. Refused tiles also prevent canvas pan reuse.
+#[test]
+fn cached_tile_refuses_insufficient_placement_room() {
+    use crate::placed_document::{ExpansionFrame, Expansions, PLACEMENT_LIMIT, refused_placed_expansions};
+    use crate::tests::placed_document::{doc_with, serial};
+
+    let _serial = serial();
+    let mut d = doc_with("tile-placement-charge", b"wide 3");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let mut pattern = PatternDef::new("Nested", vec![placed]);
+    pattern.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.patterns.push(pattern);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(pattern_paint("Nested"), Paint::None, 0.0)),
+    )
+    .unwrap();
+    let d = d.with_placed_art(); // Keep source reads stable across draws.
+    release();
+    let _frame = ExpansionFrame::begin();
+    let mut budget = Expansions::default();
+    let start = budget.snapshot();
+    let limit = PLACEMENT_LIMIT.replace(5);
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let drawn = DRAWN.get();
+    let hits = HITS.get();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(budget.snapshot().admitted(), 3, "the cold tile charges its three nested placements");
+    assert_eq!(DRAWN.get() - drawn, 1);
+
+    budget.restore(start.clone());
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(HITS.get() - hits, 1, "the next draw takes the tile from the cache");
+    assert_eq!(DRAWN.get() - drawn, 1);
+    assert_eq!(budget.snapshot().admitted(), 3, "the cached tile replays the same admissions");
+    assert_eq!(warm.pixels, cold.pixels);
+
+    // With less room the complete tile must not be used, and the partial tile
+    // is not kept. Its refusal also prevents incremental canvas pan reuse.
+    budget.restore(start.clone());
+    PLACEMENT_LIMIT.set(2);
+    let before = refused_placed_expansions();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(HITS.get() - hits, 1, "the cached tile cannot fit in the smaller allowance");
+    assert_eq!(DRAWN.get() - drawn, 2, "the tile is drawn instead");
+    assert!(refused_placed_expansions() > before);
+    assert!(r.stats.view_sized > 0, "the outer frame is marked dependent on its allowance");
+
+    budget.restore(start);
+    PLACEMENT_LIMIT.set(5);
+    let again = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    PLACEMENT_LIMIT.set(limit);
+    assert_eq!(DRAWN.get() - drawn, 2, "the refused tile didn't replace the complete cached one");
+    assert_eq!(again.pixels, cold.pixels);
+}

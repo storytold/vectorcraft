@@ -588,6 +588,11 @@ pub struct Renderer {
     band_shared: fx::SharedCharges,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
+    /// The symbols are held as they are ([`Self::hold_symbols`]) and were compared since.
+    symbols_held: bool,
+    symbols_verified: bool,
+    /// Placed documents drawn inside placed documents in this frame ([`placed_document::MAX_PLACED_EXPANSIONS`]).
+    placed_expanded: placed_document::Expansions,
     /// Knockout elements drawn once per pass that hold what is being drawn (see
     /// [`Self::draw_knockout`]).
     knockout_passes: u32,
@@ -800,3 +805,11 @@ pub use threads::{
 };
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    /// The times the whole symbol table was compared with a document's on this thread.
+    pub(crate) static SYMBOL_COMPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub use placed_document::refused_placed_expansions;

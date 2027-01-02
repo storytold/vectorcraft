@@ -2260,6 +2260,7 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
 /// The document's links are looked for from `base`.
 fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     let failed = vectorcraft_render::decode_failures();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = crate::cmd::rasterfx::contour_counts();
     let left_out = crate::cmd::rasterfx::LeftOut::so_far();
@@ -2267,6 +2268,15 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     let cut_before = vectorcraft_brush::strokes_cut();
     let ((encoded, fallback), opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| with_lobe_fallback(encode));
     let mut enc = encoded?;
+    // Native output warns only for editable data. Vector writers with their own
+    // preparation warning scope report only the artwork they write.
+    if !writes_native(f)
+        && !matches!(f.id, "eps" | "svg" | "svgz" | "pdf" | "emf" | "wmf" | "pict")
+        && let Some(w) = crate::cmd::rasterfx::nested_placement_warning(refused_placements)
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
+    }
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
     if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {

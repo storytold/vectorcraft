@@ -15,6 +15,8 @@ pub struct Carried {
     uncut_strokes: u64,
     band_work_fallbacks: u64,
     rasterize_band_fallbacks: u64,
+    refused_placements: u64,
+    observed_placements: Option<crate::placed_document::refusal::Observed>,
     band_fallback_images: Option<crate::fx::BandFallbackImages>,
 }
 
@@ -28,6 +30,8 @@ pub fn carried() -> Carried {
         uncut_strokes: crate::addons::halftone::uncut_strokes(),
         band_work_fallbacks: crate::fx::band_work_fallbacks(),
         rasterize_band_fallbacks: crate::fx::rasterize_band_fallbacks(),
+        refused_placements: crate::placed_document::refused_placed_expansions(),
+        observed_placements: crate::placed_document::refusal::snapshot(),
         band_fallback_images: crate::fx::band_fallback_images(),
     }
 }
@@ -42,6 +46,8 @@ impl Carried {
         crate::addons::halftone::restore_uncut_strokes(self.uncut_strokes);
         crate::fx::restore_band_work_fallbacks(self.band_work_fallbacks);
         crate::fx::restore_rasterize_band_fallbacks(self.rasterize_band_fallbacks);
+        crate::placed_document::restore_refused_expansions(self.refused_placements);
+        crate::placed_document::refusal::restore(self.observed_placements.clone());
         crate::fx::set_band_fallback_images(self.band_fallback_images.clone());
     }
 }
@@ -59,5 +65,28 @@ mod tests {
         };
         assert_eq!(std::thread::spawn(there).join().unwrap(), (1 << 14, 1 << 14));
         assert_ne!(work_limits(), (1 << 14, 1 << 14));
+    }
+    #[test]
+    fn nested_placement_refusals_follow_work_moved_to_another_thread() {
+        use crate::placed_document::{ExpansionFrame, Expansions, PLACEMENT_LIMIT, refused_placed_expansions, restore_refused_expansions};
+
+        let before = refused_placed_expansions();
+        let inherited = super::carried();
+        let ended = std::thread::spawn(move || {
+            inherited.set();
+            assert_eq!(refused_placed_expansions(), before);
+            let _frame = ExpansionFrame::begin();
+            PLACEMENT_LIMIT.set(1);
+            let mut expansions = Expansions::default();
+            assert!(expansions.admit(1));
+            assert!(!expansions.admit(2));
+            super::carried()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(refused_placed_expansions(), before, "the worker has its own counter");
+        ended.set();
+        assert_eq!(refused_placed_expansions(), before.wrapping_add(1), "the completed export's warning reaches its caller");
+        restore_refused_expansions(before);
     }
 }

@@ -315,6 +315,16 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// The note for the frame's drawing limit, distinct from the placed-file source search's read limit.
+/// Refused visits can repeat in bands or ink passes, so this is deliberately not a count of files.
+pub(crate) const NESTED_PLACEMENT_LIMIT: &str =
+    "some nested placed documents were drawn as their previews, or left out if they have none, because the drawing limit was reached";
+
+/// The nested-placement warning if any nested placement was refused since the given count.
+pub(crate) fn nested_placement_warning(before: u64) -> Option<&'static str> {
+    (vectorcraft_render::refused_placed_expansions() != before).then_some(NESTED_PLACEMENT_LIMIT)
+}
+
 /// The note for a contour gradient drawn with its first stop.
 pub const CONTOUR_FALLBACK: &str = "a contour gradient could not be rasterized and uses its first color stop";
 
@@ -456,19 +466,22 @@ pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Op
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
+/// Rasterize image made at the surrounding drawing's resolution, then nested placements past the
+/// drawing limit, then contour gradients drawn with
 /// their first stop or at a lower resolution, then white strokes left in halftone dots, then brush
 /// strokes cut at their limit.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let cut_before = vectorcraft_brush::strokes_cut();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let refused_placements = vectorcraft_render::refused_placed_expansions();
     let contours = contour_counts();
     let uncut_before = uncut_strokes();
     let drawn = draw();
     let warnings = undecoded_warning(failed)
         .into_iter()
         .chain(rasterize_band_warning(band_fallbacks))
+        .chain(nested_placement_warning(refused_placements))
         .chain(contour_warnings(contours))
         .chain(uncut_strokes_warning(uncut_before))
         .chain(cut_brush_warning(cut_before));
@@ -1271,7 +1284,14 @@ fn shared_raster(
     if let Some(image) = report.placed_rasters.get(&key) {
         return Some(d.reid(image));
     }
-    let warnings = || (vectorcraft_render::decode_failures(), vectorcraft_render::rasterize_band_fallbacks(), uncut_strokes());
+    let warnings = || {
+        (
+            vectorcraft_render::decode_failures(),
+            vectorcraft_render::rasterize_band_fallbacks(),
+            vectorcraft_render::refused_placed_expansions(),
+            uncut_strokes(),
+        )
+    };
     let before = warnings();
     let (image, lobes) = effects::stroke::with_lobe_fallback(|| make(d, report.spot_plates.as_ref()));
     let image = image?;
@@ -4406,13 +4426,33 @@ fn export_pdf_noting_here(
     // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
     // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
     let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
+    let mut placement_refusal = false;
     let again = |art: &Document| flatten_with_mask_definitions(art, &mut new_report(art));
-    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_with_mask_definitions(doc, &mut report), again);
+    let prepare = || {
+        super::fileio::counting_cuts_over(
+            doc,
+            &shown,
+            hidden,
+            || {
+                let (prepared, refused) =
+                    super::fileio::observe_prepared_placements(doc, &shown, hidden, || flatten_with_mask_definitions(doc, &mut report));
+                placement_refusal = refused;
+                prepared
+            },
+            again,
+        )
+    };
     let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let written = flat.as_ref().unwrap_or(doc);
+    let refused_before_write = vectorcraft_render::refused_placed_expansions();
     let mut exported = vectorcraft_pdf::export_with_report(written, opts)?;
+    if (placement_refusal || nested_placement_warning(refused_before_write).is_some())
+        && !exported.warnings.iter().any(|w| w == NESTED_PLACEMENT_LIMIT)
+    {
+        exported.warnings.push(NESTED_PLACEMENT_LIMIT.into());
+    }
     keep_written_losses(&mut report, doc, written, opts)?;
     exported.warnings.extend(report.warnings());
     let warning = effects::stroke::STROKE_OUTLINE_LOBES;

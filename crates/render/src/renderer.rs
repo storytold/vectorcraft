@@ -23,6 +23,7 @@ use super::{
     Pixmap, Rect, RenderContext, Renderer, Resources, Shape, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, TraceView, brush_fx, effects, fx,
     group, ink, kurbo, live, lru, peniko, proof, vello_cpu,
 };
+use crate::placed_document::Expansions;
 
 #[cfg(test)]
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
@@ -286,6 +287,9 @@ impl Renderer {
             band_pixels: Default::default(),
             band_shared: Default::default(),
             twice_drawn: 0,
+            symbols_held: false,
+            symbols_verified: false,
+            placed_expanded: Default::default(),
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             shared_masks: Default::default(),
@@ -414,6 +418,7 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let placement_before = crate::placed_document::refused_placed_expansions();
         let _reads = crate::placed_document::CanvasReads::of(opts);
         let drawn = open_fills_hidden(doc);
         let doc = drawn.as_deref().unwrap_or(doc);
@@ -451,6 +456,7 @@ impl Renderer {
                 #[cfg(test)]
                 group::FINISHED.with(|p| p.set(pixels.bytes_mut().as_ptr() as usize));
                 drop(big);
+                self.finish_placement_stats(placement_before);
                 self.stats.micros = now().saturating_sub(start);
                 return Rendered { width: w, height: h, pixels };
             }
@@ -524,6 +530,7 @@ impl Renderer {
         };
         self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
+        let _placements = crate::placed_document::ExpansionFrame::begin();
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
         crate::contour::begin_frame();
@@ -542,11 +549,13 @@ impl Renderer {
             };
             self.end_frame();
             self.stats.symbol_art = symbols.art_measured();
+            self.finish_placement_stats(placement_before);
             self.stats.micros = now().saturating_sub(start);
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
         let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
+        let initial_placements = self.placed_expanded.snapshot();
         let mut pixels = if matches!(output, FrameOutput::BlackCoverage) && !ink::needs_black_coverage(opts) {
             P::blank(usize::from(w) * usize::from(h))
         } else if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
@@ -557,6 +566,7 @@ impl Renderer {
             let banded = crate::fx::draws_in_bands(opts);
             let before = self.stats;
             let work_fallbacks = crate::fx::band_work_fallbacks();
+            let refused_placements = crate::placed_document::refused_placed_expansions();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let decode_failures = crate::paint::DecodeMark::now();
             let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
@@ -567,8 +577,11 @@ impl Renderer {
             // Banded frames also give each pass the same starting stack allowance and charge both passes.
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
+            let cmy_placements = self.placed_expanded.snapshot();
+            self.placed_expanded.replay_from(&initial_placements);
             let mut k: Vec<u8> =
                 self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
+            self.placed_expanded.finish_repeat(&cmy_placements);
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
                 // One plane drew a content's kept raster resampled and the other made it again:
                 // both passes draw again at the current sampling phase.
@@ -576,17 +589,23 @@ impl Renderer {
                 INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
                 self.stats = before;
                 crate::fx::restore_band_work_fallbacks(work_fallbacks);
+                crate::placed_document::restore_refused_expansions(refused_placements);
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
                 decode_failures.restore();
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
+                // Both first-pass ink buffers are discarded, so undo their placements too.
+                self.placed_expanded.restore(initial_placements.clone());
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
+                let cmy_placements = self.placed_expanded.snapshot();
+                self.placed_expanded.replay_from(&initial_placements);
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
+                self.placed_expanded.finish_repeat(&cmy_placements);
                 self.ink_retry = false;
             }
             self.keep_pass_stats(stats);
@@ -599,7 +618,7 @@ impl Renderer {
                 // give the coverage itself.
                 let covers = ink::needs_black_coverage(opts) && (!matches!(output, FrameOutput::Display) || ink::holds_pure_black(&cmy, &k));
                 let rich = if covers {
-                    self.black_coverage(budgets, initial_band_work.clone(), banded, |r, ink| {
+                    self.black_coverage(budgets, initial_band_work.clone(), &initial_placements, banded, |r, ink| {
                         r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h)
                     })
                 } else {
@@ -637,14 +656,17 @@ impl Renderer {
                 let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = initial_band_work.clone();
+                let displayed_placements = self.placed_expanded.snapshot();
+                self.placed_expanded.replay_from(&initial_placements);
                 let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
                 let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
+                self.placed_expanded.finish_repeat(&displayed_placements);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
                 (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work;
                 self.stats = stats;
                 drawn
             });
-            let visibility = blended_editor_marks.get().then(|| self.editor_visibility(&frame, w, h));
+            let visibility = blended_editor_marks.get().then(|| self.editor_visibility(&frame, w, h, &initial_placements));
             proof::post(bytes, opts, doc, reference.as_deref(), visibility.as_ref());
             if frame.editor_marks.is_some()
                 && let Some(bg) = opts.background
@@ -654,13 +676,24 @@ impl Renderer {
         }
         self.end_frame();
         self.stats.symbol_art = symbols.art_measured();
+        self.finish_placement_stats(placement_before);
         self.stats.micros = now().saturating_sub(start);
         Rendered { width: w as u32, height: h as u32, pixels }
     }
 
+    /// Count refusals that survived the render's speculative work, including
+    /// nested renderers (pattern tiles and visibility passes). A frame that
+    /// refused a placement cannot supply pixels for a partial redraw.
+    fn finish_placement_stats(&mut self, before: u64) {
+        self.stats.placement_refusals = crate::placed_document::refused_placed_expansions().wrapping_sub(before);
+        if self.stats.placement_refusals > 0 {
+            self.stats.view_sized = self.stats.view_sized.max(1);
+        }
+    }
+
     /// In both visibility passes the ordinary artwork is identical. Their difference
     /// follows marks through group transparency, clipping, and later paint.
-    fn editor_visibility(&self, frame: &Frame, w: u16, h: u16) -> [Vec<u8>; 2] {
+    fn editor_visibility(&self, frame: &Frame, w: u16, h: u16, initial_placements: &Expansions) -> [Vec<u8>; 2] {
         [0, 255].map(|value| {
             let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..*frame };
             let mut renderer = Renderer { threads: self.threads, for_pictures: self.for_pictures, ..Renderer::new() };
@@ -668,7 +701,11 @@ impl Renderer {
             renderer.draft_three_d(frame.opts.three_d_draft);
             let _crossed = renderer.cross_placed(&probe);
             renderer.begin_frame();
-            renderer.draw_frame(&probe, w, h)
+            let displayed_placements = renderer.placed_expanded.snapshot();
+            renderer.placed_expanded.replay_from(initial_placements);
+            let drawn = renderer.draw_frame(&probe, w, h);
+            renderer.placed_expanded.finish_repeat(&displayed_placements);
+            drawn
         })
     }
 
@@ -690,13 +727,17 @@ impl Renderer {
         &mut self,
         budgets: (u64, u32, u64, u64, u64),
         band_work: (u64, u64, u64, fx::BandPixels),
+        initial_placements: &Expansions,
         banded: bool,
         mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>,
     ) -> Vec<u8> {
         (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
         (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work;
         let stats = self.stats;
+        let ink_placements = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(initial_placements);
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
+        self.placed_expanded.finish_repeat(&ink_placements);
         self.keep_pass_stats(stats);
         coverage
     }
@@ -797,6 +838,7 @@ impl Renderer {
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
+        self.placed_expanded = Default::default();
         self.kept_tiles.clear();
         self.warp_tiles.clear();
         self.stack_tiles.clear();
@@ -1162,7 +1204,10 @@ impl Renderer {
         let view = Affine::translate((-f64::from(part.x), -f64::from(part.y))) * view;
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
+        let pixels = Rect::new(0.0, 0.0, f64::from(part.width), f64::from(part.height));
+        crate::placed_document::refusal::with_region_view(view, pixels, || {
+            self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
+        })
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -1371,12 +1416,14 @@ impl Renderer {
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
         self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
+        let _placements = crate::placed_document::ExpansionFrame::begin();
         let _tiles = crate::pattern::TileFrame::begin();
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
         let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels.clone());
+        let initial_placements = self.placed_expanded.snapshot();
         let mut draw = |r: &mut Self, ink| {
             ctx.reset();
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -1397,13 +1444,16 @@ impl Renderer {
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
             (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.repeat_symbol_nodes, self.band_pixels) = band_work.clone();
+            let cmy_placements = self.placed_expanded.snapshot();
+            self.placed_expanded.replay_from(&initial_placements);
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
+            self.placed_expanded.finish_repeat(&cmy_placements);
             if let Some(bg) = background {
                 over_background(&mut cmy, Ink::Cmy.fixed8(bg));
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
             let covers = ink::needs_black_coverage(opts) && ink::holds_pure_black(&cmy, &k);
-            let rich = if covers { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
+            let rich = if covers { self.black_coverage(budgets, band_work, &initial_placements, banded, &mut draw) } else { Vec::new() };
             let shown = RenderOptions { background, ..opts.clone() };
             ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {

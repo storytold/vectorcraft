@@ -144,6 +144,7 @@ impl Renderer {
             }
             return region.clone();
         }
+        let sampling = crate::placed_document::placement_sampling_mark();
         let inlines = InlineSizes::of(doc, a);
         let art = resolved_art(doc, a, &inlines);
         let art = art.as_deref().unwrap_or(a);
@@ -159,8 +160,9 @@ impl Renderer {
                 None => self.clip_of(doc, a),
             }
         });
-        // Art whose images were refused is incomplete, and is made again in the next frame.
-        if effects::render_allowance::refused() {
+        // The region must be sampled again when live art spent the placement
+        // allowance, including when some of it was refused.
+        if effects::render_allowance::refused() || crate::placed_document::placement_sampling_mark() != sampling {
             return region;
         }
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));

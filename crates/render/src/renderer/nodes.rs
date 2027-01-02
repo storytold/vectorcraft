@@ -605,6 +605,14 @@ impl Renderer {
         }
     }
 
+    /// Draw documents whose symbols are the same ones (the parts of one export) without comparing the
+    /// whole table each time: the first check after this compares it, the rest take it as it was.
+    /// Release it (`false`) before drawing a document whose symbols may differ.
+    pub(crate) fn hold_symbols(&mut self, held: bool) {
+        self.symbols_held = held;
+        self.symbols_verified = false;
+    }
+
     /// Drop the bounds kept for a pass over artboards that hold brush art. An object names its
     /// brushes and does not hold their art, so nothing in it tells whether that art shows a placed
     /// document, type or a plug-in effect.
@@ -631,29 +639,34 @@ impl Renderer {
         {
             self.flat_layer_bounds = None;
         }
-        let same = self.symbols.len() == doc.symbols.len()
-            && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
-        let scales = [vectorcraft_doc::SYMBOL_NINE_SLICE, vectorcraft_doc::SYMBOL_SIZES].map(|key| doc.unknown.get(key));
-        let same_scales = self.symbol_scales.iter().zip(scales).all(|(was, now)| was.as_ref() == now);
-        if !same_scales {
-            self.symbol_scales = scales.map(Option::<&_>::cloned);
-        }
-        if !same || !same_scales {
-            self.geom.retain(|_, e| !holds_named_art(&e.node));
-            self.fx_stages.retain(|_, e| !measures_symbol_art(&e.0));
-            self.forget_wide_layers(holds_named_art);
-            // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
-            // placed images holds the inline graphics of the type in them.
-            self.clips.retain(|(node, ..)| !measures_symbol_art(node));
-            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
-            // An image on white is as large as the brush art in it.
-            self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
-            // Between frames, `doc` may be the document of the last frame, edited in place: what 3D art
-            // reads from it is looked up again.
-            for ((_, address), _) in self.doc_inputs.iter_mut().flatten() {
-                *address = 0;
+        if !(self.symbols_held && self.symbols_verified) {
+            #[cfg(test)]
+            crate::SYMBOL_COMPARES.with(|n| n.set(n.get() + 1));
+            let same = self.symbols.len() == doc.symbols.len()
+                && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
+            let scales = [vectorcraft_doc::SYMBOL_NINE_SLICE, vectorcraft_doc::SYMBOL_SIZES].map(|key| doc.unknown.get(key));
+            let same_scales = self.symbol_scales.iter().zip(scales).all(|(was, now)| was.as_ref() == now);
+            if !same_scales {
+                self.symbol_scales = scales.map(Option::<&_>::cloned);
             }
-            self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
+            if !same || !same_scales {
+                self.geom.retain(|_, e| !holds_named_art(&e.node));
+                self.fx_stages.retain(|_, e| !measures_symbol_art(&e.0));
+                self.forget_wide_layers(holds_named_art);
+                // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
+                // placed images holds the inline graphics of the type in them.
+                self.clips.retain(|(node, ..)| !measures_symbol_art(node));
+                self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
+                // An image on white is as large as the brush art in it.
+                self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
+                // Between frames, `doc` may be the document of the last frame, edited in place: what 3D art
+                // reads from it is looked up again.
+                for ((_, address), _) in self.doc_inputs.iter_mut().flatten() {
+                    *address = 0;
+                }
+                self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
+            }
+            self.symbols_verified = self.symbols_held;
         }
         // Brushed strokes are measured by their brush definitions, 3D art with the art its brushed
         // strokes draw ([`Self::bounds_of`]), and the reach of a brushed stroke with the strokes in its
@@ -833,6 +846,7 @@ impl Renderer {
             }
             return region.clone();
         }
+        let sampling = crate::placed_document::placement_sampling_mark();
         let inlines = InlineSizes::of(f.doc, a);
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
             let mut placements = effects::OutlinePlacements::default();
@@ -843,6 +857,9 @@ impl Renderer {
             }
             fx::united(&stage, &outlines).map(Arc::new)
         });
+        if crate::placed_document::placement_sampling_mark() != sampling {
+            return region;
+        }
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
@@ -928,6 +945,7 @@ impl Renderer {
             }
             return region.clone();
         }
+        let sampling = crate::placed_document::placement_sampling_mark();
         let inlines = InlineSizes::of(doc, a);
         let art = resolved_art(doc, a, &inlines);
         let art = art.as_deref().unwrap_or(a);
@@ -940,6 +958,9 @@ impl Renderer {
             Some(snapped) => effects::clip_outline_for_output(snapped).map(Arc::new),
             None => self.clip_of(doc, a),
         });
+        if crate::placed_document::placement_sampling_mark() != sampling {
+            return region;
+        }
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
@@ -2798,8 +2819,9 @@ impl Renderer {
             self.knockout_pass(ctx, f, c, Compose::SrcOver);
         } else {
             let made = self.made_art();
+            let placements = self.placed_expanded.snapshot();
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop));
+            self.drawing_again_from(made, &placements, |r| r.knockout_add(ctx, f, c, backdrop));
         }
         self.knockout_passes -= u32::from(nests);
     }
@@ -2865,8 +2887,9 @@ impl Renderer {
         // What the context holds is rendered before the layers open.
         self.render_queued(ctx);
         let made = self.made_art();
+        let placements = self.placed_expanded.snapshot();
         self.faded_knockout(ctx, f, &shown, Compose::DestOut);
-        self.drawing_again(made, |r| r.faded_knockout(ctx, f, &shown, Compose::Plus));
+        self.drawing_again_from(made, &placements, |r| r.faded_knockout(ctx, f, &shown, Compose::Plus));
         self.isolation_settled = settled;
     }
 
@@ -2949,8 +2972,9 @@ impl Renderer {
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
             let made = self.made_art();
+            let placements = self.placed_expanded.snapshot();
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
+            self.drawing_again_from(made, &placements, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }
         self.in_warp_run = outer;
         self.nested -= 1;
