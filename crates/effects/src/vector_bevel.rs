@@ -208,8 +208,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
 
 /// What `n` draws with its visible Vector Bevel, as an object of its own: the facets, with the raster effects
 /// and the color adjustments of `n` around them, and without its Vector Halftone. A group or layer without a
-/// bevel that draws its members as they are, with raster effects at most, has its beveled members replaced
-/// ([`with_beveled_members`]). `None` when no bevel makes facets, when a 3D effect listed after the bevel
+/// bevel that draws its members as they are, with raster effects and color adjustments at most, has its
+/// beveled members replaced ([`with_beveled_members`]). `None` when no bevel makes facets, when a 3D effect listed after the bevel
 /// builds a solid from them, and for an object with crop marks around it.
 pub fn beveled_object(d: &Document, n: &Node) -> Option<Node> {
     if crate::has_outer_crop_marks(n) {
@@ -253,16 +253,18 @@ pub fn solid_facets_for_measurement(d: &Document, n: &Node, mut facets: Node) ->
 }
 
 /// Group or layer `n` with the facets of its beveled members in their place ([`beveled_object`]), at any
-/// depth. A member with a Vector Halftone stays, and so do the clipping path, hidden members and guides.
-/// `None` when nothing is replaced, and when `n` combines, reshapes, recolors or paints its members.
+/// depth. The color adjustments of `n` stay on it and recolor the facets. A member with a Vector Halftone
+/// stays, and so do the clipping path, hidden members, guides and template layers. `None` when nothing is
+/// replaced, and when `n` combines, reshapes or paints its members.
 fn with_beveled_members(d: &Document, n: &Node) -> Option<Node> {
-    if !crate::holds_or_clips_members(n) || n.appearance.effects.iter().any(|e| e.visible && !crate::is_raster(&e.id)) {
+    let keeps_shapes = |e: &Effect| !e.visible || crate::is_raster(&e.id) || crate::is_adjustment(&e.id);
+    if !crate::holds_or_clips_members(n) || !n.appearance.effects.iter().all(keeps_shapes) {
         return None;
     }
     let clip = n.clipping_path_index();
     let mut out: Option<Node> = None;
     for (i, c) in n.children()?.iter().enumerate() {
-        if Some(i) == clip || !c.visible || c.is_guide() || crate::addons::halftone::has_halftone(c) {
+        if Some(i) == clip || !c.visible || c.is_guide() || c.is_template() || crate::addons::halftone::has_halftone(c) {
             continue;
         }
         if let Some(facets) = beveled_object(d, c)
@@ -342,7 +344,8 @@ fn shape_own_fill(d: &Document, art: &mut Node) {
 
 /// The members of `base`, a group or layer, each with the bevel `fx`. The clipping path, hidden members
 /// and guides stay as they are, and so does the art of the own strokes of the group `own`. The art of
-/// its own fills takes their geometry effects before it gets facets.
+/// its own fills takes their geometry effects before it gets facets. The facets of a template layer or a layer
+/// that does not print are in a layer with its options ([`with_layer_options`]).
 fn beveled_members(d: &Document, base: &Node, fx: &Effect, own: Option<NodeId>) -> Vec<Arc<Node>> {
     let clipping = base.clipping_path_index();
     let bevel = |(idx, kid): (usize, &Arc<Node>)| {
@@ -359,9 +362,26 @@ fn beveled_members(d: &Document, base: &Node, fx: &Effect, own: Option<NodeId>) 
         }
         sub.appearance.effects.push(fx.clone());
         // The facets have the member's paints, which its color adjustments then recolor.
-        beveled(d, &sub, own, ArtOf::MEMBERS).map_or_else(|| Arc::clone(kid), |art| Arc::new(crate::adjust::with_adjustments_of(kid, art)))
+        let recolored = |art| Arc::new(with_layer_options(kid, crate::adjust::with_adjustments_of(kid, art)));
+        beveled(d, &sub, own, ArtOf::MEMBERS).map_or_else(|| Arc::clone(kid), recolored)
     };
     base.children().into_iter().flatten().enumerate().map(bevel).collect()
+}
+
+/// `art`, the group of facets made of the member `kid`, as a layer with the options of `kid` when that is a
+/// template layer or a layer that does not print. What leaves such layers out then leaves out their facets.
+fn with_layer_options(kid: &Node, mut art: Node) -> Node {
+    if let NodeKind::Layer { template, printable, .. } = kid.kind
+        && (template || !printable)
+        && let NodeKind::Group { children, clip } = &mut art.kind
+    {
+        let (facets, clips) = (std::mem::take(children), *clip);
+        art.kind = kid.kind.clone();
+        if let NodeKind::Layer { children, clip, .. } = &mut art.kind {
+            (*children, *clip) = (facets, clips);
+        }
+    }
+    art
 }
 
 /// [`vector_bevel_art`] of `n`, itself or in the art of the group `own`, which made art of its own
@@ -1768,6 +1788,55 @@ mod tests {
         let members = art.children().unwrap();
         assert_eq!(members.iter().map(|c| c.children().is_some()).collect::<Vec<_>>(), [true, false], "only the square has facets");
         assert!(members[1].is_guide());
+    }
+
+    /// A layer that holds a sublayer with these options, which holds `square`.
+    fn layer_around(square: Node, is_template: bool, prints: bool) -> Node {
+        let layer = |id, name| Node::layer(NodeId(id), name, vectorcraft_doc::LayerColor::Preset(1));
+        let (mut outer, mut sublayer) = (layer(3, "Art"), layer(2, "Notes"));
+        if let NodeKind::Layer { template, printable, children, .. } = &mut sublayer.kind {
+            (*template, *printable, *children) = (is_template, prints, vec![Arc::new(square)]);
+        }
+        outer.children_mut().expect("a layer").push(Arc::new(sublayer));
+        outer
+    }
+
+    #[test]
+    fn the_facets_of_a_sublayer_that_is_left_out_of_exports_keep_its_options() {
+        let doc = Document::new(200.0, 200.0);
+        for (is_template, prints) in [(true, true), (true, false), (false, false), (false, true)] {
+            let mut square = rect_node(Color::BLACK, json!({"size": 10.0}));
+            let effects = std::mem::take(&mut square.appearance.effects);
+            let mut layer = layer_around(square, is_template, prints);
+            layer.appearance.effects = effects;
+            let art = vector_bevel_art(&doc, &layer).expect("a beveled layer");
+            let members = art.children().expect("its members");
+            assert_eq!(members.len(), 1);
+            let options = match members[0].kind {
+                NodeKind::Layer { template, printable, .. } => (template, printable),
+                _ => (false, true),
+            };
+            assert_eq!(options, (is_template, prints));
+            let squares = members[0].children().expect("the sublayer's art");
+            assert_eq!(squares.iter().map(|c| c.children().is_some()).collect::<Vec<_>>(), [true], "the square has facets");
+        }
+    }
+
+    /// The object that a Vector Halftone samples has facets for the beveled art of a sublayer, except for that of
+    /// a template layer, which makes no dots.
+    #[test]
+    fn a_beveled_template_sublayer_is_not_replaced_by_its_facets() {
+        let doc = Document::new(200.0, 200.0);
+        for is_template in [true, false] {
+            let layer = layer_around(rect_node(Color::BLACK, json!({"size": 10.0})), is_template, true);
+            assert_eq!(beveled_object(&doc, &layer).is_none(), is_template, "bevel on the square");
+            let mut layer = layer_around(rect_node(Color::BLACK, json!({"size": 10.0})), is_template, true);
+            let sublayer = Arc::make_mut(&mut layer.children_mut().expect("a layer")[0]);
+            let square = Arc::make_mut(&mut sublayer.children_mut().expect("a sublayer")[0]);
+            let effects = std::mem::take(&mut square.appearance.effects);
+            sublayer.appearance.effects = effects;
+            assert_eq!(beveled_object(&doc, &layer).is_none(), is_template, "bevel on the sublayer");
+        }
     }
 
     #[test]

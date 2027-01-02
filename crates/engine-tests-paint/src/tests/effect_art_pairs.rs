@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Node;
+use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_render::effects;
 use vectorcraft_render::effects::addons::halftone::HALFTONE;
 
@@ -133,18 +134,70 @@ fn the_dots_of_a_beveled_or_solid_object_take_its_adjustment_everywhere() {
     }
 }
 
-/// Clip to Art keeps the dots of a group in the facets of a member with a bevel to the outside.
+/// Clip to Art keeps the dots of a group in the facets of a member with a bevel to the outside, also when the
+/// group has a color adjustment. A curve that darkens the facets makes larger dots.
 #[test]
 fn the_dots_of_a_group_cover_the_outside_bevel_of_a_member() {
-    let (mut s, id) = square("path");
-    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
-    let group = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
-    apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
-    let canvas = render(&s);
-    let (black, _) = black_and_white(&canvas, 12, 24);
-    assert!(black > 200, "{black} black pixels beside the square");
-    let exported = differing(&canvas, &baked(&s), 24);
-    assert!(exported < EDGES, "{exported} pixels of the exported art differ");
+    let darker = ("adjust.curves", json!({"points": "0,0 255,128"}));
+    let mut plain = 0;
+    for adjustment in [None, Some(&darker)] {
+        let (mut s, id) = square("path");
+        apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
+        let group = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+        apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
+        if let Some(adjustment) = adjustment {
+            apply(&mut s, group, adjustment);
+        }
+        let canvas = render(&s);
+        let (black, _) = black_and_white(&canvas, 12, 24);
+        assert!(black > 200, "{adjustment:?}: {black} black pixels beside the square");
+        assert!(black > plain, "{adjustment:?}: {black} black pixels beside the square after {plain}");
+        plain = black;
+        let exported = differing(&canvas, &baked(&s), 24);
+        assert!(exported < EDGES, "{adjustment:?}: {exported} pixels of the exported art differ");
+    }
+}
+
+/// The dots of a layer leave out the art of a template sublayer, whether the bevel is on the object in the
+/// sublayer, on the sublayer or on the whole layer. The art of an ordinary sublayer makes dots.
+#[test]
+fn a_beveled_template_sublayer_makes_no_dots() {
+    let bevel = || vectorcraft_doc::Effect { id: effects::VECTOR_BEVEL.into(), params: json!({"size": 4}), visible: true };
+    for (beveled, template) in ["object", "sublayer", "layer"].into_iter().flat_map(|beveled| [(beveled, true), (beveled, false)]) {
+        let what = format!("bevel on the {beveled}, template {template}");
+        let (mut s, id) = square("layer");
+        s.edit("Sublayer", |d, _| {
+            let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+            if let vectorcraft_doc::NodeKind::Layer { template: is_template, .. } = &mut notes.kind {
+                *is_template = template;
+            }
+            // Left of the red square, which starts at 30.
+            let area = craft_geom::shapes::rectangle(craft_geom::Rect::new(2.0, 60.0, 24.0, 140.0));
+            let black = Paint::solid(Color::BLACK);
+            let mut object = Node::path(d.alloc_id(), area, vectorcraft_doc::Appearance::basic(black, Paint::None, 0.0));
+            match beveled {
+                "object" => object.appearance.effects.push(bevel()),
+                "sublayer" => notes.appearance.effects.push(bevel()),
+                _ => {}
+            }
+            let notes = d.insert(Some(NodeId(id)), usize::MAX, notes).unwrap();
+            d.insert(Some(notes), usize::MAX, object).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        if beveled == "layer" {
+            apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"size": 4})));
+        }
+        apply(&mut s, id, &(HALFTONE, json!({"frequency": 10})));
+        for (way, picture) in [("canvas", render(&s)), ("export", baked(&s))] {
+            let (black, _) = black_and_white(&picture, 2, 24);
+            if template {
+                assert_eq!(black, 0, "{what}, {way}: black pixels in the sublayer");
+            } else {
+                assert!(black > 200, "{what}, {way}: {black} black pixels in the sublayer");
+            }
+        }
+    }
 }
 
 /// A Transform effect listed after a 3D effect scales the whole solid made of a beveled object, its depth too.
@@ -264,8 +317,30 @@ fn the_drawn_bounds_hold_an_outside_bevel_and_its_dots() {
     }
 }
 
+/// The pixels of a picture of 200 x 200 that are not white.
+fn painted(picture: &vectorcraft_render::Rendered) -> Vec<(u32, u32)> {
+    (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| picture.pixel(x, y) != [255, 255, 255, 255]).collect()
+}
+
+/// The pixels that `marked` paints outside the box of what `art` paints: its crop marks, when `art` is the
+/// same object without them.
+fn crop_mark_pixels(marked: &vectorcraft_render::Rendered, art: &vectorcraft_render::Rendered) -> Vec<(u32, u32)> {
+    let art = painted(art);
+    let span = |side: fn(&(u32, u32)) -> u32| art.iter().map(side).min().unwrap()..=art.iter().map(side).max().unwrap();
+    let (across, down) = (span(|p| p.0), span(|p| p.1));
+    painted(marked).into_iter().filter(|(x, y)| !across.contains(x) || !down.contains(y)).collect()
+}
+
+/// How many of the pixels `marks` have nothing painted on them or beside them in `picture`.
+fn unpainted(marks: &[(u32, u32)], picture: &vectorcraft_render::Rendered) -> usize {
+    let painted: std::collections::HashSet<(u32, u32)> = painted(picture).into_iter().collect();
+    let near = |&&(x, y): &&(u32, u32)| (x.saturating_sub(1)..=x + 1).any(|x| (y.saturating_sub(1)..=y + 1).any(|y| painted.contains(&(x, y))));
+    marks.iter().filter(|mark| !near(mark)).count()
+}
+
 /// Every two effects that draw other art in place of an object look the same on the canvas, in the exports and
-/// after Expand Appearance, in both orders. An effect of a new kind is in the list by itself.
+/// after Expand Appearance, in both orders. Crop marks are thinner than the tolerance for edges, so their pixels
+/// are also looked up one by one. An effect of a new kind is in the list by itself.
 #[test]
 fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
     let makers: Vec<&str> = effects::effect_catalog().into_iter().map(|e| e.id).filter(|id| makes_art(id)).collect();
@@ -273,24 +348,42 @@ fn two_effects_that_make_art_expand_as_the_canvas_draws_them() {
         assert!(makers.contains(&known), "{known} makes art");
     }
     let params = |id: &str| if id == HALFTONE { json!({"frequency": 10}) } else { json!({}) };
+    let small_square = |with: &[&str]| {
+        let (mut s, id) = square("path");
+        run(&mut s, "object.setBounds", json!({"x": 70, "y": 70, "width": 60, "height": 60}));
+        for effect in with {
+            apply(&mut s, id, &(*effect, params(effect)));
+        }
+        (s, id)
+    };
+    let plain = render(&small_square(&[]).0);
     let mut differ = vec![];
     for (first, second) in makers.iter().flat_map(|a| makers.iter().map(move |b| (*a, *b))) {
         // An object has one 3D effect at most.
         if first == second || (effects::is_three_d(first) && effects::is_three_d(second)) {
             continue;
         }
-        let (mut s, id) = square("path");
-        run(&mut s, "object.setBounds", json!({"x": 70, "y": 70, "width": 60, "height": 60}));
-        let plain = render(&s);
-        apply(&mut s, id, &(first, params(first)));
-        apply(&mut s, id, &(second, params(second)));
+        let (mut s, id) = small_square(&[first, second]);
         let canvas = render(&s);
         assert!(differing(&plain, &canvas, 24) > 200, "{first}, {second}: the effects show");
-        let exported = differing(&canvas, &baked(&s), 24);
+        let export = baked(&s);
         run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
-        let expanded = differing(&canvas, &render(&s), 24);
+        let expansion = render(&s);
+        let (exported, expanded) = (differing(&canvas, &export, 24), differing(&canvas, &expansion, 24));
         if exported >= EDGES || expanded >= EDGES {
             differ.push(format!("{first}, {second}: {exported} pixels exported, {expanded} expanded"));
+        }
+        let Some(marked) = [(first, second), (second, first)].into_iter().find_map(|(a, b)| (a == effects::CROP_MARKS).then_some(b)) else {
+            continue;
+        };
+        let marks = crop_mark_pixels(&canvas, &render(&small_square(&[marked]).0));
+        assert!(marks.len() > 100, "{first}, {second}: {} pixels of crop marks", marks.len());
+        // One of the eight marks is twice this share of their pixels.
+        for (way, picture) in [("exported", &export), ("expanded", &expansion)] {
+            let lost = unpainted(&marks, picture);
+            if lost * 16 > marks.len() {
+                differ.push(format!("{first}, {second}: {lost} of {} pixels of crop marks not {way}", marks.len()));
+            }
         }
     }
     assert!(differ.is_empty(), "other art than on the canvas:\n{}", differ.join("\n"));
