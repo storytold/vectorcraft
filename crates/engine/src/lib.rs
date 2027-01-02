@@ -63,6 +63,7 @@ pub use cmd::pathops::{
 };
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects, flatten_raster_effects_for_print};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
+pub use cmd::tabs::{ReplacedStops, WatchedStops};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};

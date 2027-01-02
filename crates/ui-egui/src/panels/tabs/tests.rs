@@ -1231,47 +1231,68 @@ fn a_batch_that_recreates_the_stops_retires_the_recovered_pick() {
     }
 }
 
-/// Which steps of a batch clear the recovered pick. The text counts as cleared when a step names it or an object that
-/// holds it, and when a step names nothing while the text is selected or the steps before leave the selection unknown.
+/// The pick goes when a step of a batch leaves its text without stops, in whatever way the step finds the text, and a later
+/// step makes the same list again. It stays when its text keeps the stops through the batch.
 #[test]
-fn the_steps_of_a_batch_tell_whether_they_clear_the_picks_text() {
-    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
-    let [other, group] = {
-        let mut app = panel.app();
-        let mut text = |y: u32| app.run("text.create", json!({"x": 20, "y": y, "text": "other"})).unwrap()["id"].as_u64().unwrap();
-        let [other, member] = [180, 220].map(&mut text);
-        let group = app.run("object.group", json!({"ids": [id, member]})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        [other, group]
-    };
-    panel.frame();
-    panel.wheel_field("X:", 5);
-    panel.app().run("edit.clearHistory", json!({})).unwrap();
-    panel.end_wheel();
-    let app = panel.app();
-    let step = |command: &str, params: Value| json!({"command": command, "params": params});
-    let select = |id: u64| step("select.set", json!({"ids": [id]}));
-    let clear = |params: Value| step("text.tabs.clear", params);
-    let grouped = || step("object.group", json!({"ids": [id, other]}));
-    let new = u64::from(u32::MAX);
-    let cases: [(&str, Vec<Value>, bool); _] = [
-        ("no step", vec![], false),
-        ("the text selected again", vec![select(id), clear(json!({}))], true),
-        ("its group selected", vec![select(group), clear(json!({}))], true),
-        ("its group named", vec![clear(json!({"ids": [group]}))], true),
-        ("its group named alone", vec![clear(json!({"id": group}))], true),
-        ("a range of it", vec![clear(json!({"id": id, "start": 0, "end": 1}))], false),
-        ("other text selected", vec![select(other), clear(json!({}))], false),
-        ("nothing selected", vec![step("select.none", json!({})), clear(json!({}))], false),
-        ("everything selected after other text", vec![select(other), step("select.all", json!({})), clear(json!({}))], true),
-        ("a group made in the batch", vec![grouped(), clear(json!({"ids": [new]}))], true),
-        ("other text after a group is made", vec![grouped(), clear(json!({"ids": [other]}))], false),
-        ("a recovered document", vec![step("file.recovery.restore", json!({})), select(other), clear(json!({}))], true),
+fn a_step_of_a_batch_retires_the_recovered_pick_by_what_it_clears() {
+    fn step(command: &str, params: Value) -> Value {
+        json!({"command": command, "params": params})
+    }
+    fn select(id: u64) -> Value {
+        step("select.set", json!({"ids": [id]}))
+    }
+    fn clear(params: Value) -> Value {
+        step("text.tabs.clear", params)
+    }
+    /// The steps for the pick's text, another text, and the group that holds the pick's text.
+    type Steps = fn([u64; 3]) -> Vec<Value>;
+    let cases: [(&str, Steps, bool); _] = [
+        ("a range of the text", |[id, ..]| vec![clear(json!({"ids": [id], "start": 0, "end": 1}))], false),
+        ("its group selected", |[.., group]| vec![select(group), clear(json!({}))], false),
+        ("its group named alone", |[.., group]| vec![clear(json!({"id": group}))], false),
+        ("a group made in the batch", |[_, other, group]| vec![step("object.group", json!({"ids": [group, other]})), clear(json!({}))], false),
+        ("everything selected after other text", |[_, other, _]| vec![select(other), step("select.all", json!({})), clear(json!({}))], false),
+        ("other text named with everything selected", |[_, other, _]| vec![step("select.all", json!({})), clear(json!({"ids": [other]}))], true),
+        (
+            "other text with a format in between",
+            |[_, other, _]| vec![select(other), step("text.setFormat", json!({"spaceBefore": 8})), clear(json!({}))],
+            true,
+        ),
+        (
+            "other text after a skipped selection of the locked one",
+            |[id, other, _]| {
+                let mut skipped = select(id);
+                skipped["restoredSelection"] = json!(true);
+                vec![step("object.lock", json!({})), select(other), skipped, clear(json!({})), step("object.unlockAll", json!({}))]
+            },
+            true,
+        ),
+        ("nothing selected", |_| vec![step("select.none", json!({})), clear(json!({}))], true),
     ];
-    for (case, steps, cleared) in cases {
-        let batch = |discard: bool| picks_batch_clears(&app, &json!({"commands": steps, "discard": discard})).recovered;
-        assert_eq!(batch(false), cleared, "{case}");
-        assert!(!batch(true), "{case}: a discarded batch clears nothing");
+    for (case, steps, picked) in cases {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        let [other, group] = {
+            let mut app = panel.app();
+            let mut text = |y: u32| app.run("text.create", json!({"x": 20, "y": y, "text": "other"})).unwrap()["id"].as_u64().unwrap();
+            let [other, member] = [180, 220].map(&mut text);
+            let group = app.run("object.group", json!({"ids": [id, member]})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            [other, group]
+        };
+        panel.frame();
+        panel.wheel_field("X:", 5);
+        panel.app().run("edit.clearHistory", json!({})).unwrap();
+        panel.end_wheel();
+        let moved = stops_json(&current(&panel.app()).unwrap().1);
+        let mut commands = steps([id, other, group]);
+        commands.push(step("text.tabs.set", json!({"ids": [id], "stops": moved})));
+        let ran = panel.app().run("command.batch", json!({"commands": commands})).is_ok();
+        assert_eq!(ran, case != "nothing selected", "{case}");
+        panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]), "{case}");
+        tab_command(&mut panel.app(), DELETE_TAB);
+        let left = if picked { [(32.0, "b"), (60.0, "c")] } else { [(35.0, "a"), (60.0, "c")] };
+        assert_eq!(led_stops(&panel, id), led(&left), "{case}");
     }
 }
 
@@ -1356,35 +1377,6 @@ fn clearing_a_recovered_picks_text_keeps_the_stop_shown_for_the_selected_one() {
     assert_eq!(shown(&app), (id, 0), "the stops made again start at the first one");
     app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "\n"})).unwrap();
     assert_eq!(shown(&app), (id, 1), "a new paragraph before it takes its index, and has the stop picked in other text");
-}
-
-/// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document
-/// that may be open already leaves that open until a later step shows one by its tab.
-#[test]
-fn the_steps_of_a_batch_tell_which_document_is_in_front() {
-    let step = |command: &str, params: Value| json!({"command": command, "params": params});
-    let show = |index: u64| step("document.activate", json!({"index": index}));
-    let either = || step("stroke.arrowheads.edit", json!({}));
-    let cases: [(&str, Vec<Value>, [bool; 2]); _] = [
-        ("no step", vec![], [true, false]),
-        ("shown", vec![show(1)], [false, true]),
-        ("moved past the end", vec![step("document.move", json!({"to": u64::MAX})), show(0)], [false, true]),
-        ("closed", vec![step("file.close", json!({}))], [false, true]),
-        ("opened", vec![step("file.newProfiles.edit", json!({}))], [false, false]),
-        ("opened and moved first", vec![step("file.new", json!({})), step("document.move", json!({"to": 0})), show(1)], [true, false]),
-        ("all closed", vec![either(), step("file.closeAll", json!({})), step("file.new", json!({}))], [false, false]),
-        ("may be open", vec![either()], [true, true]),
-        ("may be open, then shown", vec![either(), show(1)], [false, true]),
-        ("may be open, then a tab after both shown", vec![either(), show(2)], [false, false]),
-        ("may be open, then moved", vec![either(), step("document.move", json!({"to": 0})), show(1)], [true, true]),
-    ];
-    for (case, steps, front) in cases {
-        let mut documents = BatchDocuments::new([1, 2], Some(0));
-        let followed: Vec<bool> = steps.iter().map(|step| documents.follow(step)).collect();
-        assert_eq!(followed, vec![true; steps.len()], "{case}");
-        assert_eq!([1, 2].map(|uid| documents.may_be_front(uid)), front, "{case}");
-    }
-    assert!(!BatchDocuments::new([1, 2], Some(0)).follow(&step("text.tabs.clear", json!({}))));
 }
 
 /// A batch that clears the stops of the text with the same id in another document keeps the recovered pick, also when it

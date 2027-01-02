@@ -312,6 +312,9 @@ pub struct DocState {
     /// The step of the last edit when that edit left the document as it was, so that no step was recorded
     /// ([`DocState::record_unchanged_step`]). The next edit or command clears it. It is not saved.
     pub(crate) unchanged_step: Option<Box<EditStep>>,
+    /// The tab stops that the interface watches while commands run ([`crate::Session::watch_tab_stops`]). A batch that fails
+    /// puts them back with the document, and so does the replay of a discarded preview. They are not saved.
+    pub(crate) watched_tab_stops: Vec<cmd::tabs::WatchedStops>,
     /// Whether laying the document out after a change of the Language packs failed, so its threads
     /// flow again the next time it is measured ([`DocState::measuring_failed`]). It is not saved.
     pub(crate) threads_wait_for_packs: bool,
@@ -1034,6 +1037,7 @@ impl DocState {
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
             unchanged_step: None,
+            watched_tab_stops: Vec::new(),
             threads_wait_for_packs: false,
             rollbacks: 0,
             opened_as_tab: true,

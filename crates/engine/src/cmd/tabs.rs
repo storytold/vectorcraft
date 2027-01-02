@@ -1,10 +1,13 @@
 //! Window → Type → Tabs: tab stops of the selected text objects' paragraphs.
 
+use std::sync::{Arc, Weak};
+
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeKind, TabAlign, TabStop};
+use vectorcraft_doc::{Document, NodeId, NodeKind, TabAlign, TabStop, TextObject};
 
 use super::typecmd::{TextRange, para_span, refresh_bounds, text_targets};
 use super::{CommandSpec, Result, Session, bad, cmd, has_selection};
+use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -167,6 +170,128 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "stops": serde_json::to_value(tabs.unwrap_or_default()).unwrap_or(Value::Null) }))
 }
 
+/// How the tab stops of a watched paragraph were replaced ([`Session::watch_tab_stops`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplacedStops {
+    /// The paragraph lost all its stops while its text had `among` paragraphs, and the text has had that many since.
+    Cleared { among: usize },
+    /// The paragraph got other stops, or it is gone.
+    Other,
+}
+
+/// The tab stops of a paragraph, watched while commands run ([`Session::watch_tab_stops`]).
+#[derive(Clone, Debug)]
+pub struct WatchedStops {
+    document: (u64, u64),
+    text: NodeId,
+    paragraph: usize,
+    stops: Vec<TabStop>,
+    /// The interaction whose preview shows the stops. They are compared once it has ended.
+    shown_by: Option<u64>,
+    /// The document they were last compared in. One that a command left as it was is not read again. The weak pointer
+    /// keeps its address from being used for another one.
+    seen: Weak<Document>,
+    replaced: Option<ReplacedStops>,
+}
+
+impl WatchedStops {
+    /// The `stops` that `paragraph` of `text` has in `document`, given by its [`DocState::uid`] and [`DocState::reverts`].
+    pub fn new(document: (u64, u64), text: NodeId, paragraph: usize, stops: Vec<TabStop>) -> Self {
+        Self { document, text, paragraph, stops, shown_by: None, seen: Weak::new(), replaced: None }
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        (self.document, self.text, self.paragraph) == (other.document, other.text, other.paragraph) && self.stops == other.stops
+    }
+
+    fn text_in<'a>(&self, doc: &'a Document) -> Option<&'a TextObject> {
+        match &doc.node(self.text)?.kind {
+            NodeKind::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The stops of the paragraph in `doc`. `None` when the text has no such paragraph.
+    fn stops_in<'a>(&self, doc: &'a Document) -> Option<&'a [TabStop]> {
+        let text = self.text_in(doc)?;
+        (self.paragraph == 0 || self.paragraph < text.paragraph_count()).then(|| text.para_at(self.paragraph).tabs.as_slice())
+    }
+
+    /// Whether only the preview of the open interaction of `st` shows the stops.
+    fn is_previewed(&self, st: &DocState) -> bool {
+        let stops = Some(self.stops.as_slice());
+        st.interaction.as_ref().is_some_and(|it| self.stops_in(&it.doc) != stops) && self.stops_in(&st.doc) == stops
+    }
+
+    /// Compares the stops with those of the paragraph in `st`. What an interaction shows does not count, because it can
+    /// still be canceled. A batch (`in_batch`) holds an interaction open too, and what its steps did counts.
+    fn compare(&mut self, st: &DocState, in_batch: bool) {
+        let open = st.interaction.as_ref();
+        if self.shown_by.is_some() && self.shown_by == open.map(|it| it.id) {
+            return;
+        }
+        self.shown_by = None;
+        let doc = open.filter(|_| !in_batch).map_or(&st.doc, |it| &it.doc);
+        let now = Arc::downgrade(doc);
+        if Weak::ptr_eq(&self.seen, &now) {
+            return;
+        }
+        self.seen = now;
+        // Counting the paragraphs reads the whole text, so it is done only for stops that were cleared.
+        let paragraphs = || self.text_in(doc).map(TextObject::paragraph_count);
+        let stops = self.stops_in(doc);
+        let replaced = match self.replaced {
+            Some(ReplacedStops::Cleared { among }) if paragraphs() == Some(among) => return,
+            Some(ReplacedStops::Cleared { .. }) => ReplacedStops::Other,
+            // Also after other stops: those made from then on are new ones.
+            _ if stops.is_some_and(<[TabStop]>::is_empty) => paragraphs().map_or(ReplacedStops::Other, |among| ReplacedStops::Cleared { among }),
+            None if stops == Some(self.stops.as_slice()) => return,
+            _ => ReplacedStops::Other,
+        };
+        self.replaced = Some(replaced);
+    }
+}
+
+impl Session {
+    /// Watches the tab stops `given` in place of those watched before, and returns how each of them was replaced. Every
+    /// command since the last call counts, such as a step of a batch, also when a later one made the same stops again.
+    pub fn watch_tab_stops<const N: usize>(&mut self, given: [Option<WatchedStops>; N]) -> [Option<ReplacedStops>; N] {
+        let known: Vec<WatchedStops> = self.docs.iter_mut().flat_map(|st| std::mem::take(&mut st.watched_tab_stops)).collect();
+        given.map(|given| {
+            let mut given = given?;
+            let Some(st) = self.docs.iter_mut().find(|st| (st.uid, st.reverts) == given.document) else {
+                return Some(ReplacedStops::Other);
+            };
+            if let Some(known) = known.iter().find(|known| known.is_same(&given)) {
+                given = known.clone();
+            } else if given.is_previewed(st) {
+                given.shown_by = st.interaction.as_ref().map(|it| it.id);
+            }
+            given.compare(st, false);
+            let replaced = given.replaced;
+            if replaced.is_none() {
+                st.watched_tab_stops.push(given);
+            }
+            replaced
+        })
+    }
+
+    /// Compares the watched tab stops with those the documents have after a command ([`Self::watch_tab_stops`]).
+    pub(crate) fn note_replaced_tab_stops(&mut self) {
+        if self.previewing {
+            return;
+        }
+        let in_batch = self.batch_stash.is_some();
+        for st in self.docs.iter_mut().filter(|st| !st.watched_tab_stops.is_empty()) {
+            let mut watched = std::mem::take(&mut st.watched_tab_stops);
+            for stops in &mut watched {
+                stops.compare(st, in_batch);
+            }
+            st.watched_tab_stops = watched;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -226,5 +351,63 @@ mod tests {
         assert!(!crate::cmd::typing_in_progress(&s));
         let labels: Vec<String> = s.active().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
         assert_eq!((labels.len(), labels.last().map(String::as_str)), (steps + 1, Some("Typing")));
+    }
+
+    /// Watched stops count as cleared when a step of a batch clears them, also when a later step makes the same list again.
+    /// What a batch does that fails or is discarded does not count, and neither does a preview that is canceled.
+    #[test]
+    fn watched_stops_are_replaced_by_each_step_that_stays() {
+        use super::{NodeId, NodeKind, ReplacedStops, WatchedStops};
+
+        let (clear, set) = ("text.tabs.clear", "text.tabs.set");
+        for (case, replaced) in [
+            ("a batch", Some(ReplacedStops::Cleared { among: 2 })),
+            ("a batch that sets other stops first", Some(ReplacedStops::Cleared { among: 2 })),
+            ("a batch that fails", None),
+            ("a discarded batch", None),
+            ("a replay of a discarded preview", None),
+            ("a canceled preview", None),
+            ("another list", Some(ReplacedStops::Other)),
+        ] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let id = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "a\tb\nc"})).unwrap()["id"].as_u64().unwrap();
+            let stops = json!({"ids": [id], "stops": [{"position": 40}]});
+            s.execute(set, &stops).unwrap();
+            let before = {
+                let st = s.active().unwrap();
+                let NodeKind::Text(text) = &st.doc.node(NodeId(id)).unwrap().kind else { panic!("no text") };
+                WatchedStops::new((st.uid, st.reverts), NodeId(id), 1, text.para_at(1).tabs.clone())
+            };
+            assert_eq!(s.watch_tab_stops([Some(before.clone())]), [None], "{case}");
+            let mut commands = vec![json!({"command": clear, "params": {"ids": [id]}}), json!({"command": set, "params": stops})];
+            match case {
+                "a canceled preview" => {
+                    s.begin_interaction("Tabs").unwrap();
+                    s.preview(clear, &json!({"ids": [id]})).unwrap();
+                    s.cancel_interaction().unwrap();
+                }
+                "another list" => {
+                    s.execute(set, &json!({"ids": [id], "stops": [{"position": 50}]})).unwrap();
+                }
+                _ => {
+                    if case == "a batch that sets other stops first" {
+                        commands.insert(0, json!({"command": set, "params": {"ids": [id], "stops": [{"position": 50}]}}));
+                    }
+                    if case == "a batch that fails" {
+                        commands.push(json!({"command": set, "params": {"ids": [id], "stops": [{"position": 200000}]}}));
+                    }
+                    let mut batch = json!({"commands": commands, "discard": case == "a discarded batch"});
+                    let ran = if case == "a replay of a discarded preview" {
+                        batch["discardedPreview"] = json!(true);
+                        s.replay("command.batch", &batch)
+                    } else {
+                        s.execute("command.batch", &batch)
+                    };
+                    assert_eq!(ran.is_ok(), case != "a batch that fails", "{case}");
+                }
+            }
+            assert_eq!(s.watch_tab_stops([Some(before)]), [replaced], "{case}");
+        }
     }
 }

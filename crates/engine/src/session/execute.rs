@@ -306,6 +306,7 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
+        self.note_replaced_tab_stops();
         let mut r = match r {
             Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
             r => r,
