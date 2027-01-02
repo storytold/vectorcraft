@@ -3655,7 +3655,9 @@ impl<'a> SymbolBoxes<'a> {
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let paints = self.moved_paints(inst, name, xf);
         let turned = b != 0.0 || c != 0.0 || a < 0.0 || d < 0.0;
-        let laid_out_again = turned && self.symbol_art(name).is_some_and(|art| self.lays_out_repeats_again(art, linear));
+        let laid_out_again = turned
+            && self.art(name).is_some_and(|art| art.holds_repeats)
+            && self.symbol_art(name).is_some_and(|art| self.lays_out_repeats_again(art, linear));
         if paints.is_none()
             && !laid_out_again
             && (keeps_slices(linear) || !self.art(name)?.guides_move || (keeps_size([a, b, c, d]) && !self.nested_instances_use_guides(name, linear)))

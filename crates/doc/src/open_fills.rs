@@ -1851,7 +1851,8 @@ mod tests {
         for (what, kind, x, shows) in [
             ("the last copy of a Repeat", NodeKind::Repeat(repeat.clone()), 44.0, true),
             ("past a Repeat", NodeKind::Repeat(repeat), 100.0, false),
-            ("a step of a blend", blend, 45.0, true),
+            ("a step of a blend", blend.clone(), 45.0, true),
+            ("past a blend", blend, 200.0, false),
             ("an envelope", envelope.clone(), 60.0, true),
             ("past an envelope", envelope, 200.0, false),
         ] {

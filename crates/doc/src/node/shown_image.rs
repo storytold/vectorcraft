@@ -189,10 +189,11 @@ impl Search {
         // A live object draws its art elsewhere than the art is stored. Where all that it draws lies past
         // the clip, none of its images show.
         let shown = match (shown, &n.kind) {
-            (Some(_), NodeKind::Blend { .. }) => None,
-            (Some(clip), NodeKind::Repeat(_) | NodeKind::Envelope { .. }) => {
+            (Some(clip), NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. }) => {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
-                (!crate::inline::holds_instances(n) && n.geometric_bounds().is_some_and(past)).then_some(Rect::ZERO)
+                // The steps of a blend can lie past its keys and its spine.
+                let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
+                (!crate::inline::holds_instances(n) && drawn().is_some_and(past)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
         };
