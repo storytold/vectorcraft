@@ -204,10 +204,15 @@ pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) 
 /// The art of `n`'s 3D effect built for `build`, as the canvas picks it: Revolve's, else that of its
 /// Extrude & Bevel, Inflate or Rotate.
 pub(crate) fn three_d_art(doc: Option<&vectorcraft_doc::Document>, n: &Node, build: super::Build) -> Option<Node> {
-    let (mut art, _) = three_d_art_with_adjustments(doc, n, build)?;
+    three_d_art_recolored(doc, n, build).map(|(art, _)| art)
+}
+
+/// [`three_d_art`], and whether it was built with the object's own color adjustments.
+pub(crate) fn three_d_art_recolored(doc: Option<&Document>, n: &Node, build: super::Build) -> Option<(Node, bool)> {
+    let (mut art, recolored) = three_d_art_with_adjustments(doc, n, build)?;
     // The faces and images are made in colors of their own.
     vectorcraft_doc::note_recolored_meshes(doc, n, &mut art);
-    Some(art)
+    Some((art, recolored))
 }
 
 /// The 3D art drawn for `n` and whether it was built with the object's own color adjustments.

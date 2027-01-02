@@ -198,6 +198,56 @@ fn adjustments_survive_the_native_file() {
     assert_eq!(e.params["points"], "0,0 64,32 255,255");
 }
 
+/// A Rendered 3D effect makes its image from the object with its color adjustments, and the SVG and PDF exports
+/// recolor none of that art again: the white background behind it stays white, as on the canvas. That holds for an
+/// object whose Vector Bevel makes no facets (an open path without a fill), also beside a halftone too fine to make
+/// dots.
+#[test]
+fn an_export_recolors_rendered_3d_art_once() {
+    let drawn = |d: &vectorcraft_doc::Document| {
+        vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true).pixels
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
+    for halftone in [false, true] {
+        let build = |adjusted: bool| {
+            let mut s = session();
+            s.execute("path.create", &json!({"d": "M20 100 L180 100"})).unwrap();
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+            s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("stroke.set", &json!({"weight": 60})).unwrap();
+            s.edit("t", |d, sel| {
+                let n = d.node_mut(sel.objects[0]).unwrap();
+                n.appearance.stroke_mut().unwrap().opacity = 0.5;
+                let render = json!({"mode": "rendered", "quality": "low", "background": "white"});
+                for (effect, params) in [
+                    (effects::VECTOR_BEVEL, json!({})),
+                    ("threeD.extrude", json!({"depth": 30.0, "render": render})),
+                    (effects::addons::halftone::HALFTONE, json!({"frequency": 300.0})),
+                    ("adjust.curves", json!({"points": "0,255 255,0"})),
+                ] {
+                    if (halftone || effect != effects::addons::halftone::HALFTONE) && (adjusted || effect != "adjust.curves") {
+                        n.appearance.effects.push(effects::new_effect(effect, &params).unwrap());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.doc().unwrap().doc.clone()
+        };
+        let doc = build(true);
+        let (canvas, plain) = (drawn(&doc), drawn(&build(false)));
+        let shown = differ(&canvas, &plain);
+        assert!(shown > 0, "halftone {halftone}: the canvas shows the adjustment");
+        // The baked group keeps the bevel and the halftone that made nothing, which writers leave out.
+        let mut baked = effects::bake_document(&doc).unwrap();
+        for art in baked.layers.iter_mut().flat_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            Arc::make_mut(art).appearance.effects.clear();
+        }
+        let n = differ(&canvas, &drawn(&baked));
+        assert!(n < shown / 10, "halftone {halftone}: {n} channels differ, and the adjustment changes {shown}");
+    }
+}
+
 /// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
 /// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
 /// Expand Appearance, where it expands the object. Shaded faces are recolored after they are shaded, as without the

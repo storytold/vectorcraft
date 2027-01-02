@@ -4062,8 +4062,15 @@ fn bake_generated_art(
         return ControlFlow::Break(Some(bake_pieces(d, m)));
     }
     let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };
-    if let Some(m) = made::made(d, n, || crate::rendered::three_d_art(Some(d), n, build)) {
-        return ControlFlow::Break(Some(bake_solids(d, n, m, recolors)));
+    // A Rendered effect can have built its art from `n` with its adjustments.
+    let mut recolored = false;
+    let made = made::made(d, n, || {
+        let art;
+        (art, recolored) = crate::rendered::three_d_art_recolored(Some(d), n, build)?;
+        Some(art)
+    });
+    if let Some(m) = made {
+        return ControlFlow::Break(Some(bake_solids(d, n, m, recolors && !recolored)));
     }
     if recolors && (own_three_d || crate::has_vector_bevel(n)) {
         return recolored_first(d);
