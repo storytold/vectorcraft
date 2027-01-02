@@ -43,12 +43,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::path_start;
+use super::flow::{callables, lent, locals, path_start, plain_let, writes};
+use super::os_paths::operand_boundary;
+use super::random_source::captures;
 use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
-    contains, enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm,
-    norm_words, pattern_binds, pattern_names, skip_ws, split_args, statement_end, unescape, words,
+    closure_param_patterns, enclosing_open, find, find_all, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end,
+    matching, name_at, norm, norm_words, pattern_binds, pattern_names, skip_ws, split_args, statement_end, statement_start, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1326,7 +1328,8 @@ fn all_start(file: &File, t: &TestFn, mut guards: Vec<usize>) -> bool {
 
 /// Whether the helper that the call of one of [`GUARDS`] at `guard` runs lets each started process go on, whatever test
 /// it was started for. One that the file declares does so when it only reads whether the variable of a started process is
-/// there, and compares it with nothing. It can also leave that to another helper of the file, through at most `steps`
+/// there, or compares it with a text that is the same for each test, and not with what its caller asks for
+/// ([`from_parameters`]). It can also leave that to another helper of the file, through at most `steps`
 /// calls. The helper that the engine crates share is like that, and those of the other crates compare the variable with
 /// the name of the test.
 fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
@@ -1340,7 +1343,8 @@ fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
     let helpers = named.filter(|&at| type_head(m, at).is_none() && led.as_ref() == Some(&scope.declared(file, &name, at)));
     let mut goes_on = vec![];
     for at in helpers {
-        let Some(params) = matching(m, skip_ws(m, at + name.len())) else { continue };
+        let list = skip_ws(m, at + name.len());
+        let Some(params) = matching(m, list) else { continue };
         let Some(open) = m[params..].iter().position(|&c| c == b'{').map(|brace| params + brace) else { continue };
         let Some(close) = matching(m, open) else { continue };
         // The condition or the `let` around a place.
@@ -1349,7 +1353,16 @@ fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
             let from = m[..at].iter().rposition(ends).map_or(0, |end| end + 1);
             (from, m[at..].iter().position(ends).map_or(close, |end| at + end))
         };
-        let compares = |(from, to): Span| contains(&m[from..to], b"==");
+        let asked = from_parameters(file, (list + 1, params), (open, close));
+        let compares = |(from, to): Span| {
+            let mut equals = find_all(&m[from..to], b"==").map(|at| from + at);
+            equals.any(|at| {
+                // A block right after the `==` is an operand, and one after an operand is the body of an `if`.
+                let right = skip_ws(m, at + "==".len());
+                let block = matching(m, right).filter(|_| m[right] == b'{');
+                reads_one(file, &asked, (operand_boundary(m, at, true), block.unwrap_or_else(|| operand_boundary(m, right, false))))
+            })
+        };
         goes_on.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
             let statement = around(read);
             // The names that a `let` gives the value, which a later condition can compare.
@@ -1367,6 +1380,54 @@ fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
         }
     }
     if goes_on.is_empty() { file.path.starts_with("crates/engine") } else { !goes_on.contains(&false) }
+}
+
+/// The names in the function `m[open..close]` whose values come from its caller: those of the parameters in `list`, and
+/// those of the locals that a `let` or a later change gives a value made from one of them.
+fn from_parameters(file: &File, list: Span, (open, close): Span) -> BTreeSet<String> {
+    let m = &file.m;
+    let all = callables(m);
+    let statement = |at: usize| (statement_start(m, open, at), statement_end(m, at));
+    let list = String::from_utf8_lossy(&m[list.0..list.1]);
+    let mut asked: BTreeSet<String> = closure_param_patterns(&list).into_iter().flat_map(pattern_names).collect();
+    // The names that each `let` binds, and the code that gives them a value.
+    let bound = words(m, b"let", open, close).into_iter().map(|at| {
+        let (names, value): (Vec<String>, Span) = plain_let(m, at).map_or_else(
+            || {
+                let start = at + "let".len();
+                let equals = let_pattern_end(m, start);
+                // The value of an `if let` ends at its block.
+                let end = m[equals..].iter().position(|c| matches!(c, b'{' | b';')).map_or(close, |end| equals + end);
+                (pattern_names(&String::from_utf8_lossy(&m[start..equals])).collect(), (equals, end))
+            },
+            |(name, value)| (vec![name], value),
+        );
+        // `wanted = name` and `wanted.push_str(name)`.
+        let mut given = vec![value];
+        for name in &names {
+            given.extend(writes(m, &all, name, (at, close)).map(|(place, _)| statement(place)));
+            given.extend(lent(m, &all, name, (at, close)).map(statement));
+        }
+        (names, given)
+    });
+    let bound: Vec<(Vec<String>, Vec<Span>)> = bound.collect();
+    // A later `let` can hold the value that an earlier local gets after it.
+    let mut known = 0;
+    while asked.len() > known {
+        known = asked.len();
+        for (names, given) in &bound {
+            if given.iter().any(|&code| reads_one(file, &asked, code)) {
+                asked.extend(names.iter().cloned());
+            }
+        }
+    }
+    asked
+}
+
+/// Whether the code in `span` reads one of `names`, also in a text that captures it (`format!("{name}")`).
+fn reads_one(file: &File, names: &BTreeSet<String>, span: Span) -> bool {
+    locals(&file.m, span).iter().any(|(_, name)| names.contains(name))
+        || captures(file.src, &file.m, span).iter().any(|(_, name)| names.contains(&*String::from_utf8_lossy(name)))
 }
 
 /// What a guard for another test does.
@@ -2096,6 +2157,27 @@ mod tests {
             ("let child = std::env::var_os(CHILD);\n    if child.is_some() { return true; }", 0),
             ("let child: Option<OsString> = std::env::var_os(CHILD);\n    if child.is_some_and(|v| v == name) { return true; }", 1),
             ("if let Some(child) = std::env::var_os(CHILD) { return child == name; }", 1),
+            ("let wanted = format!(\"{name}=1\");\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }", 1),
+            (
+                "let mut wanted = String::new();\n    wanted.push_str(name);\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                1,
+            ),
+            ("let mut wanted = \"\";\n    wanted = name;\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }", 1),
+            (
+                "let mut wanted = \"\";\n    let own = name.trim();\n    wanted = own;\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                1,
+            ),
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == { name.trim() }) { return true; }", 1),
+            // A text that is the same for each test tells none apart.
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == { \"1\" }) { return true; }", 0),
+            (
+                "let mut wanted = String::new();\n    wanted.push_str(\"1\");\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                0,
+            ),
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == \"1\") { return true; }", 0),
+            ("if !name.is_empty() && std::env::var(CHILD).as_deref() == Ok(\"1\") { return true; }", 0),
+            ("let child = std::env::var_os(CHILD);\n    if child.is_some_and(|v| v == \"1\") { return true; }", 0),
+            ("if let Some(child) = std::env::var_os(CHILD) { return child == MARK; }", 0),
         ] {
             let helper =
                 format!("fn in_own_process(name: &str) -> bool {{\n    {read}\n    assert!(start(name).code() == Some(0));\n    false\n}}\n");

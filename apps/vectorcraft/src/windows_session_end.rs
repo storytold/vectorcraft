@@ -69,7 +69,9 @@ fn ends(message: u32, wparam: usize, lparam: isize) -> Option<Ends> {
 
 /// Notes what a window message says ends and runs a frame that takes it: with the first of `draws`
 /// that leads to one. When none does (the event loop is in the middle of an event), the note stays
-/// for the next frame.
+/// for the next frame. The printer driver's dialog, which Setup… shows, holds such an event until it is
+/// closed, so the recovery copies are written before it opens
+/// ([`vectorcraft_ui_egui::print::PrintService::setup_holds_the_app`]).
 fn received(message: u32, wparam: usize, lparam: isize, draws: [&dyn Fn(); 2]) {
     let Some(ends) = ends(message, wparam, lparam) else { return };
     TOLD.set(Some(ends));
