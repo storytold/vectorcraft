@@ -8898,7 +8898,8 @@ fn copied_raster_art(
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
     // The effects from `t` on reshape the members of the source too.
     let _instances = ReshapedInstances::enter(&n.appearance.effects);
-    let mut source = n.clone();
+    // The marks go around the inline graphics of clipping type, whose box the effects can move.
+    let mut source = crate::marks::with_inline_boxes(doc, n).into_owned();
     source.appearance.effects.truncate(t);
     if n.combines_letters() {
         // Those listed after the Transform effect combine the letters before it copies them, too.
@@ -13178,6 +13179,12 @@ fn follow_art(n: &mut Node, a: Affine, moved: Option<&HashSet<NodeId>>, up: Opti
         }
     }
     keeps
+}
+
+/// Make the raster effects of `art` and of all in it, the art of an image that `a` places, follow `a`
+/// ([`follow_art`]).
+pub(crate) fn follow_image_place(art: &mut Node, a: Affine) {
+    follow_art(art, a.with_translation(craft_geom::Vec2::ZERO), None, Some(Affine::IDENTITY), 0);
 }
 
 /// Make the raster effects in the art of the linked opacity mask of `n`, which moved with `n`,

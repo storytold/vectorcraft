@@ -221,11 +221,12 @@ fn clicks_and_marquees_pass_the_hole_of_a_letter_that_clips() {
     assert!(around(ring).contains(&shown), "{:?}", around(ring));
 }
 
-/// A marquee can reach clipped art through uncached type on a straight path.
+/// A marquee and a click can reach clipped art through uncached type on a straight path.
 #[test]
 fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
-    use craft_geom::{BezPath, PathData, Point};
-    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject, hit::marquee};
+    use craft_geom::{BezPath, PathData, Point, Vec2};
+    use vectorcraft_doc::hit::{HitOptions, hit_test, marquee};
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
 
     let s = session();
     let mut d = (*s.doc().unwrap().doc).clone();
@@ -261,6 +262,9 @@ fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
 
         assert!(marquee(&d, around(ring), None, true).contains(&art), "grouped: {grouped}");
         assert!(!marquee(&d, around(hole), None, true).contains(&art), "grouped: {grouped}");
+        // Just below the top edge of the art.
+        let clicked = [hole, ring].map(|p| hit_test(&d, p + Vec2::new(0.0, 1.0), HitOptions::default()).map(|h| h.leaf));
+        assert_eq!(clicked, [None, Some(art)], "grouped: {grouped}");
     }
 }
 

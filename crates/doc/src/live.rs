@@ -33,6 +33,12 @@ pub fn hidden_member_states<'a>(chain: impl IntoIterator<Item = &'a Node>) -> im
     })
 }
 
+/// Whether the steps of a blend can show object `id` of `doc` while it is hidden ([`shows_hidden_members`]).
+/// `false` for an object that is not in the layers of `doc`.
+pub fn is_in_blend(doc: &crate::Document, id: NodeId) -> bool {
+    hidden_member_states(doc.ancestry(id).into_iter().flatten().filter_map(|id| doc.node(id))).last().unwrap_or(false)
+}
+
 fn yes() -> bool {
     true
 }
@@ -100,7 +106,7 @@ pub use expand::{
     with_placement_size, with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
 };
 pub use expand::{
-    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell, grown_cell_overlap, shows_hidden_members,
     with_distorted_repeater_work,
 };
 pub(crate) use expand::{
@@ -127,6 +133,40 @@ pub use warp::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steps of a blend can show its keys, and the members of a group that is a key. They do not show what
+    /// is hidden in an envelope that is a key. A blend with one key makes no steps.
+    #[test]
+    fn an_object_is_in_a_blend_below_its_keys_and_their_groups() {
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let warped = |id, n: Node| {
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(n)],
+                kind: Box::new(warp),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 0.0,
+                editing: false,
+            };
+            Node::new(NodeId(id), kind)
+        };
+        let document = |keys: Vec<Node>| {
+            let children = keys.into_iter().map(Arc::new).collect();
+            let blend = Node::new(NodeId(50), NodeKind::Blend { children, spec: Box::default() });
+            let mut doc = crate::Document::new(100.0, 100.0);
+            doc.raise_next_id(1_000);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, blend).unwrap();
+            doc
+        };
+        let key = || Node::group(NodeId(51), vec![Arc::new(square(52))]);
+
+        let steps = document(vec![key(), warped(53, square(54))]);
+        assert_eq!([50, 51, 52, 53, 54, 99].map(|id| is_in_blend(&steps, NodeId(id))), [false, true, true, true, false, false]);
+        let alone = document(vec![key()]);
+        assert_eq!([50, 51, 52].map(|id| is_in_blend(&alone, NodeId(id))), [false; 3]);
+    }
 
     /// A bad Ramp or Shift in a file clamps (non-finite values take the default) instead of
     /// failing the whole document.

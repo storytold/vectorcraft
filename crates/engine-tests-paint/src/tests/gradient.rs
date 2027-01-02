@@ -706,6 +706,74 @@ fn color_mode_cmyk_separates_a_stop_and_a_point_through_the_color_settings() {
     assert_eq!(fill_gradient(&s, id).freeform.unwrap().points[0].color, want);
 }
 
+/// Two selected freeform fills with different colors and models at point 1.
+fn two_freeform_fills() -> (Session, [NodeId; 2]) {
+    let mut s = session();
+    let ids = [rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 150.0, 0.0, 100.0, 100.0)];
+    let colors = [Color::rgb8(83, 170, 223), Color::cmyk(0.12, 0.34, 0.56, 0.07)];
+    for ((id, x), color) in ids.into_iter().zip([0.0, 150.0]).zip(colors) {
+        let points = json!([
+            {"at": [x + 10.0, 20.0], "color": "#115533"},
+            {"at": [x + 60.0, 70.0], "color": color, "opacity": 0.7, "spread": 0.25}
+        ]);
+        s.execute("paint.setFill", &json!({"id": id.0, "keepModel": true, "gradient": {"kind": "freeform", "freeform": {"points": points}}}))
+            .unwrap();
+        assert_eq!(fill_gradient(&s, id).freeform.unwrap().points[1].color, color);
+    }
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    (s, ids)
+}
+
+/// Invert and Complement use each point's own color. One undo restores both fills.
+#[test]
+fn freeform_point_recolor_uses_each_points_own_color() {
+    type Change = fn(&Color) -> Color;
+    let (mut s, ids) = two_freeform_fills();
+    let original = s.doc().unwrap().doc.clone();
+    let before = ids.map(|id| fill_gradient(&s, id));
+    let undo = s.doc().unwrap().history.undo.len();
+    let cases: [(&str, Change); 2] = [("invert", Color::invert_keep_model), ("complement", Color::complement_keep_model)];
+    for (recolor, change) in cases {
+        s.execute("paint.freeform.setPoint", &json!({"index": 1, "recolor": recolor})).unwrap();
+        for (id, mut expected) in ids.into_iter().zip(before.clone()) {
+            let mut freeform = expected.freeform.clone().unwrap();
+            let point = &mut freeform.points[1];
+            let color = change(&point.color);
+            assert_ne!(point.color, color);
+            point.color = color;
+            expected.set_freeform(freeform);
+            assert_eq!(fill_gradient(&s, id), expected, "{recolor} changes only point 1's color");
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, original);
+    }
+}
+
+/// Invalid or conflicting recolor parameters leave the document and undo history alone.
+#[test]
+fn freeform_point_recolor_refuses_invalid_or_conflicting_params() {
+    let (mut s, _) = two_freeform_fills();
+    let original = s.doc().unwrap().doc.clone();
+    let steps = |s: &Session| {
+        let history = &s.doc().unwrap().history;
+        (history.undo.len(), history.redo.len())
+    };
+    let before = steps(&s);
+    for params in [
+        json!({"index": 1, "recolor": "reverse"}),
+        json!({"index": 1, "recolor": null}),
+        json!({"index": 1, "recolor": 1}),
+        json!({"index": 1, "recolor": "invert", "color": "#ffffff"}),
+        json!({"index": 1, "recolor": "complement", "colorMode": "rgb"}),
+    ] {
+        let error = s.execute("paint.freeform.setPoint", &params).unwrap_err().to_string();
+        assert!(error.contains("`recolor`"), "{params}: {error}");
+        assert_eq!(s.doc().unwrap().doc, original, "{params}");
+        assert_eq!(steps(&s), before, "{params}");
+    }
+}
+
 #[test]
 fn stop_patch_preserves_other_points_in_a_freeform_default() {
     let mut s = session();
@@ -935,10 +1003,14 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     doc.node_mut(editable).unwrap().appearance.set_fill(fill);
     let graph = wrap_in_graph_design(doc, generated);
 
-    s.execute("select.set", &json!({"ids": [graph.0, editable.0]})).unwrap();
-    assert_eq!(s.proxy_source_id(false), Some((generated, None)));
-    s.select_tool("gradient", ViewInfo::default()).unwrap();
-    assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+    // What is selected, and the objects that the Fill proxy shows with the Selection tool and with the Gradient tool.
+    for (selected, selection, gradient) in [(vec![graph.0, editable.0], Some(editable), Some(editable)), (vec![graph.0], Some(generated), None)] {
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        for (tool, shown) in [("selection", selection), ("gradient", gradient)] {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            assert_eq!(s.proxy_source_id(false), shown.map(|id| (id, None)), "{selected:?} with {tool}");
+        }
+    }
 }
 
 /// An edit of graph design art alone changes nothing, but its params are checked also when the drawing

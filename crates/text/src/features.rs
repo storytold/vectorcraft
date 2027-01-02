@@ -1,6 +1,6 @@
 //! OpenType feature selection (the OpenType panel), resolved per character style.
 
-use harfrust::{Feature, Tag};
+use craft::font_catalog::RunFeature;
 use vectorcraft_doc::CharStyle;
 
 /// Tracking (in 1/1000 em) outside which standard ligatures are dropped automatically: tighter
@@ -124,8 +124,8 @@ impl Default for OtFeatures {
 
 /// A feature of `value` over the whole text: 1 and 0 turn it on and off, more picks the font's
 /// alternate of that number.
-fn f(tag: &[u8; 4], value: impl Into<u32>) -> Feature {
-    Feature::new(Tag::new(tag), value.into(), ..)
+fn f(tag: &[u8; 4], value: impl Into<u32>) -> RunFeature {
+    RunFeature::new(*tag, value.into())
 }
 
 /// What a feature tag of a style's list says about one feature ([`parse_tag`]).
@@ -349,8 +349,8 @@ impl OtFeatures {
         (own, explicit)
     }
 
-    /// The harfrust features for text in style `st`.
-    pub(crate) fn resolve(&self, st: &CharStyle) -> Vec<Feature> {
+    /// The shaper's features for text in style `st`.
+    pub(crate) fn resolve(&self, st: &CharStyle) -> Vec<RunFeature> {
         let (own, explicit) = self.style_features(st, st.file_font_id.is_some());
         let s = &own;
         let mut v = Vec::with_capacity(8);
@@ -435,10 +435,10 @@ impl OtFeatures {
         st.proportional_metrics && self.vertical
     }
 
-    /// The harfrust features for vertical text in style `st` shaped top to bottom: [`Self::resolve`],
+    /// The shaper's features for vertical text in style `st` shaped top to bottom: [`Self::resolve`],
     /// with `vpal` when `proportional`, and vertical kerning (`vkrn`, and `vapk` for the glyphs
     /// `vpal` makes proportional) when `kerning` and the style's kerning is automatic.
-    pub(crate) fn resolve_vertical(&self, st: &CharStyle, proportional: bool, kerning: bool) -> Vec<Feature> {
+    pub(crate) fn resolve_vertical(&self, st: &CharStyle, proportional: bool, kerning: bool) -> Vec<RunFeature> {
         let mut v = self.resolve(st);
         if proportional {
             v.push(f(b"vpal", true));
@@ -449,11 +449,11 @@ impl OtFeatures {
         v
     }
 
-    /// The harfrust features for text in style `st` with full-width glyphs on their full widths:
+    /// The shaper's features for text in style `st` with full-width glyphs on their full widths:
     /// [`Self::resolve`] without `palt` (and its kerning, `apkn`).
-    pub(crate) fn resolve_fixed_width(&self, st: &CharStyle) -> Vec<Feature> {
+    pub(crate) fn resolve_fixed_width(&self, st: &CharStyle) -> Vec<RunFeature> {
         let mut v = self.resolve(st);
-        v.retain(|x| x.tag != Tag::new(b"palt") && x.tag != Tag::new(b"apkn"));
+        v.retain(|x| !matches!(&x.tag, b"palt" | b"apkn"));
         v
     }
 }
@@ -484,24 +484,23 @@ pub fn explicit_ligatures<S: AsRef<str>>(features: &[S]) -> bool {
 mod tests {
     use super::*;
 
+    fn name(feature: &RunFeature) -> String {
+        String::from_utf8(feature.tag.to_vec()).expect("a tag is ASCII")
+    }
+
     #[test]
     fn imported_ligature_tags_apply_only_to_a_retained_face() {
         let features = OtFeatures::default();
         let style = CharStyle { features: vec![FILE_DISCRETIONARY_LIGATURE.into()], ..Default::default() };
         let settings = |style: &CharStyle| {
-            features
-                .resolve(style)
-                .into_iter()
-                .filter(|f| f.tag == Tag::new(b"liga") || f.tag == Tag::new(b"dlig"))
-                .map(|f| (f.tag.to_string(), f.value))
-                .collect::<Vec<_>>()
+            features.resolve(style).into_iter().filter(|f| f.tag == *b"liga" || f.tag == *b"dlig").map(|f| (name(&f), f.value)).collect::<Vec<_>>()
         };
         assert!(settings(&style).is_empty(), "an installed face uses standard ligature defaults");
         let mut retained = CharStyle { file_font_id: Some(1), ..style };
         assert_eq!(settings(&retained), [("liga".to_owned(), 0), ("dlig".to_owned(), 1)]);
         let early = |style: &CharStyle| {
             let resolved = features.resolve(style);
-            resolved.iter().filter(|f| [Tag::new(b"ccmp"), Tag::new(b"locl")].contains(&f.tag)).map(|f| f.value).collect::<Vec<_>>()
+            resolved.iter().filter(|f| [*b"ccmp", *b"locl"].contains(&f.tag)).map(|f| f.value).collect::<Vec<_>>()
         };
         assert_eq!(early(&retained), [0, 1], "the features of the scripts that reorder signs follow the ligature settings");
         assert_eq!(early(&CharStyle { features: vec![], ..retained.clone() }), [0; 0], "other type in a file's font keeps them on");
@@ -524,7 +523,7 @@ mod tests {
         assert_eq!(o.to_tags(), vec!["-liga", "ss03", "pnum", "sups"]);
         assert_eq!(OtFeatures::from_tags(["ss03", "-ss03"]).to_tags(), Vec::<String>::new(), "turned off again");
         let st = CharStyle { features: vec!["ss05".into(), "titl".into()], ..CharStyle::default() };
-        let tags: Vec<String> = OtFeatures::default().resolve(&st).iter().filter(|f| f.value == 1).map(|f| f.tag.to_string()).collect();
+        let tags: Vec<String> = OtFeatures::default().resolve(&st).iter().filter(|f| f.value == 1).map(name).collect();
         assert!(tags.contains(&"ss05".to_string()) && tags.contains(&"titl".to_string()), "{tags:?}");
     }
 
@@ -540,7 +539,7 @@ mod tests {
         assert_eq!(OtFeatures::from_tags(["numr", "dnom", "-numr"]).to_tags(), ["dnom"]);
         for tag in ["numr", "dnom"] {
             let st = CharStyle { features: vec![tag.into()], ..CharStyle::default() };
-            let on: Vec<String> = OtFeatures::default().resolve(&st).iter().filter(|f| f.value == 1).map(|f| f.tag.to_string()).collect();
+            let on: Vec<String> = OtFeatures::default().resolve(&st).iter().filter(|f| f.value == 1).map(name).collect();
             assert_eq!(on, [tag], "{tag}");
         }
     }
@@ -560,13 +559,13 @@ mod tests {
         assert_eq!(OtFeatures::from_tags(["hkna", "ital", "-hkna"]).to_tags(), ["ital"]);
         let st = CharStyle { features: vec!["hkna".into(), "ital".into()], ..CharStyle::default() };
         let on = |vertical: bool| -> Vec<String> {
-            OtFeatures { vertical, ..OtFeatures::default() }.resolve(&st).iter().filter(|f| f.value == 1).map(|f| f.tag.to_string()).collect()
+            OtFeatures { vertical, ..OtFeatures::default() }.resolve(&st).iter().filter(|f| f.value == 1).map(name).collect()
         };
         assert_eq!(on(false), ["hkna", "ital"]);
         assert_eq!(on(true), ["vkna", "ital", "vert"]);
         let plain = |vertical: bool| OtFeatures { vertical, ..OtFeatures::default() }.resolve(&CharStyle::default());
         for vertical in [false, true] {
-            assert!(!plain(vertical).iter().any(|f| [b"hkna", b"vkna", b"ital"].iter().any(|t| f.tag == Tag::new(t))), "off by default");
+            assert!(!plain(vertical).iter().any(|f| [b"hkna", b"vkna", b"ital"].contains(&&f.tag)), "off by default");
         }
     }
 
@@ -644,8 +643,8 @@ mod tests {
             OtFeatures::default()
                 .resolve(&st)
                 .iter()
-                .filter(|f| f.value > 0 && f.tag != harfrust::Tag::new(b"kern"))
-                .map(|f| (f.tag.to_string(), f.value))
+                .filter(|f| f.value > 0 && &f.tag != b"kern")
+                .map(|f| (String::from_utf8_lossy(&f.tag).into_owned(), f.value))
                 .collect()
         };
         assert_eq!(values(&["salt=2"]), [("salt".to_string(), 2)]);
@@ -742,7 +741,7 @@ mod tests {
         use vectorcraft_doc::GlyphForm;
         let tags = |form, kerning, value| {
             let st = CharStyle { proportional_metrics: true, glyph_form: form, kerning, ..CharStyle::default() };
-            OtFeatures::default().resolve(&st).iter().filter(|f| f.value == value).map(|f| f.tag.to_string()).collect::<Vec<_>>()
+            OtFeatures::default().resolve(&st).iter().filter(|f| f.value == value).map(name).collect::<Vec<_>>()
         };
         for form in [GlyphForm::Default, GlyphForm::Traditional, GlyphForm::Jis78] {
             assert!(tags(form, None, 1).contains(&"palt".to_string()), "{form:?}: {:?}", tags(form, None, 1));

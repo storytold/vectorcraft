@@ -994,7 +994,7 @@ fn the_open_preset_list_renames_and_deletes_saved_presets_only() {
 }
 
 /// The name prompt renames the preset it was opened for after the open list renames that preset and gives its old name to
-/// another one, and no preset once the list deletes it.
+/// another one. It closes once the list deletes that preset.
 #[test]
 fn the_name_prompt_keeps_its_preset_while_the_open_list_renames() {
     let mut app = traced_app_with_ink(100);
@@ -1019,10 +1019,16 @@ fn the_name_prompt_keeps_its_preset_while_the_open_list_renames() {
     assert_eq!(shown_preset(&panel), "Kept");
     prompt(&mut panel);
     panel.delete_preset_row("Preset", "Kept");
+    assert!(!panel.shows("Name"), "the prompt closes with its preset");
     panel.rename_preset_row("Preset", "Ink", "Kept");
     panel.close_preset_list("Kept");
-    panel.type_into("Name", "Lost");
+    panel.frame();
+    assert!(!panel.shows("Name"), "a preset that takes the name opens no prompt");
     assert_eq!(saved(&panel), ["Kept"], "the preset of the prompt is gone");
+
+    // No key is 0, so it stands for a preset that is gone.
+    rename_preset(&mut panel.app(), &PresetKeys::default(), 0, "Lost");
+    assert_eq!(saved(&panel), ["Kept"], "a preset that is gone is not renamed");
     assert_eq!(panel.app().ui.status, "no such tracing preset");
 }
 

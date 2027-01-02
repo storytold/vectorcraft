@@ -148,13 +148,13 @@ fn italic_instance_caption_matches_the_exported_name() -> Result<(), String> {
 
 #[test]
 fn long_samples_wrap_inside_the_page_margins() -> Result<(), String> {
-    use crate::font_export::SHAPE_DATA_BUILDS;
+    use crate::font_export::SHAPING_FONTS_READ;
 
     let letters = Letters::from([('A', (block(300.), 500)), ('B', (block(400.), 600))]);
     let sample = "AB BA ABBA BABA AABB BBAA ABAB BABA AB BA ABBA ABABABABABABABABABAB";
-    let builds = SHAPE_DATA_BUILDS.get();
+    let builds = SHAPING_FONTS_READ.get();
     let (doc, ..) = specimen_document(&letters, "Proof", "", sample, &Features::default(), Some(&[72.]))?;
-    assert_eq!(SHAPE_DATA_BUILDS.get() - builds, 1, "wrap probes and drawn lines share the font-wide shaping data");
+    assert_eq!(SHAPING_FONTS_READ.get() - builds, 1, "wrap probes and drawn lines share the font-wide shaping data");
     let groups: Vec<Rect> =
         art(&doc).iter().filter(|node| matches!(node.kind, NodeKind::Group { .. })).filter_map(|node| node.geometric_bounds()).collect();
     assert!(groups.len() > 3, "a 72 pt sample of {} characters takes several lines: {}", sample.len(), groups.len());
@@ -369,8 +369,7 @@ fn samples_measure_and_draw_a_hyphen_only_at_a_taken_soft_break() -> Result<(), 
         }
         let bytes = export(&letters, "Proof", "", "ttf")?;
         let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-        let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
-        let setter = Setter { hb: &hb, letters: &letters, data: ShapeData::new(&face, &hb, &letters) };
+        let setter = Setter { letters: &letters, data: ShapeData::new(&face, &bytes, &letters)? };
         let hyphen_bounds = face.glyph_index(hyphen).and_then(|glyph| glyph_bounds(&face, glyph)).ok_or("no hyphen outline")?;
         let expected_width = hyphen_bounds.width() * 240. / f64::from(face.units_per_em());
         let sample = "AAAA\u{ad}AA";

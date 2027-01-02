@@ -2362,7 +2362,13 @@ last paint, when it is kept, and a batch with `discard: true` that succeeds reme
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
 characters selected, each proxy shows the first selected character's paint and compares only those characters.
 When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
-nonempty runs. Empty text shows its insertion paint.
+nonempty runs. Empty text shows its insertion paint. The art that a graph draws from a graph design counts only when
+nothing else is selected, because the paint commands leave it out. With other objects selected, the proxies, the paint
+and stroke weight for new art, `paint.swap` and `color.contrast` pass over that art and use the other objects, also when
+a row of that art is the Appearance panel's active item. An object without paint, such as an empty group, counts as
+another object too: with only such objects beside the art, the proxies show the paint for new art and no "?". The same
+holds in the Gradient tool when only that art is selected. A Live Paint group without faces does not count for the fill,
+and one without edges does not count for the stroke.
 
 In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
@@ -2396,6 +2402,11 @@ until a mode is picked for it.
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
+When the proxy shows a freeform gradient, the picker recolors its selected point (the first point when none is
+selected) and the point with the same index in each other selected freeform gradient. A point that was just added to
+several gradients at once can have a different index in each, and the picker recolors the added point in all of them.
+Selected art without that point keeps its paint. OK records one undo step for all of them. The picker changes nothing
+when other objects are selected while it is open, or when the point was deleted in one of the gradients.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
 Selecting a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch. An
 RGB color still becomes CMYK in a CMYK drawing. When the picker opens without `color` on a
@@ -2736,6 +2747,11 @@ needs one frame; recorded with several, it edits the frame at the same place in 
 A `paint.editGradient` step recorded with several editable type paths selected also keeps its fill or stroke and
 its frame row. It replays on the selected text frames, including when they are selected as objects. A legacy
 step recorded with one frame keeps its single-frame replay requirement.
+A recorded `stop` edit with `matching` that changes several gradients keeps the one in which its indices count, as
+`countIn`. A replay without `countIn` counts in the first gradient that the edit changes. A recorded
+`paint.sampleColor` with a `stop` also keeps whether it recolored freeform art, as `recolorFreeform`, when the proxy
+showed one of several gradients and some of them, but not all, were freeform gradients. A replay without `countIn`,
+`recolorFreeform`, `ids` and `defaultsOnly` takes the first gradient that the edit changes as the source of the sample.
 The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
 `typePath: objectId` keeps that id, and still needs that type path selected.
 With `aligned: true` and an explicit `item`, fill, stroke, gradient,
@@ -2744,7 +2760,8 @@ are skipped; without alignment, literal indexes require that row in every frame.
 commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
 controls address the masked object. Defaults-only appearance sampling leaves selected frames unchanged.
 With `fitGradient: true`, `paint.setFill` and `paint.setStroke` fit an explicit gradient to each target and remember
-its direction, aspect and relative focal point for new artwork. This option uses the default object span.
+its direction, aspect and relative focal point for new artwork. The gradient then keeps an aspect outside the range
+of 0.5% to 32767%, to which the other gradient edits hold it, if it is from 0.0001% to 100000000%. This option uses the default object span.
 
 An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
 `objects`; paths without that row are skipped, and a request with no such path is refused.
@@ -4947,7 +4964,9 @@ least 10 px from the start), and Alt-dragging it changes the length and angle to
 on the art, the start of one a click applies, and the dragged start and end handles snap as drawn points do (the end
 handle without Alt only onto points on the bar's line); with Shift, the end of a drawn vector, the Alt-dragged end
 handle or the start handle keeps to 45° steps and snaps along them. The selected stop
-(`gradient.selectStop`) takes Delete and ←/→. Undo selects the stop, the Gradient panel's midpoint diamond
+(`gradient.selectStop`) takes Delete and ←/→. With several gradients selected, an edit of a stop or a midpoint changes
+the matching one of each gradient, which keeps its other stops and its colors ("Linked gradient stops" below). Undo
+selects the stop, the Gradient panel's midpoint diamond
 (`gradient.selectMidpoint`) and the freeform point (`paint.freeform.selectPoint`) that were selected on the
 document's art before the step it undoes, and Redo the ones that were selected before that Undo. Selections on another
 document's art, and on the paint defaults (the Live Paint Bucket's and the Shape Builder's included) unless the step
@@ -5266,7 +5285,9 @@ label shows when the graph keeps none for that kind. When the selected character
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
 that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
 `stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
-as they are and edits the others. Characters without that point make the point edit an error, and nothing changes.
+as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. By default, a point edit
+is an error and changes nothing when any selected character lacks that point. With `"skipMissing": true`,
+`paint.freeform.setPoint` leaves those characters as they are, and it is an error only when none of them has the point.
 When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
@@ -5821,14 +5842,29 @@ and the action still plays. `Session::replay` plays a journal the same way. The 
 hides the dock, no panel is checked, and the panel shows again with the dock in its earlier place; the toolbar and the
 Control bar stay as they are.
 
+The commands that open a panel to work in, such as `ui.retype`, `edit.colorSettings {}` and `window.learn {show: true}`,
+bring the panel into view and never hide it. A panel that shows already stays open: an open flyout closes when the panel
+floats or is docked between the flyout's icons and the canvas, a floating panel comes in front of the others, and a
+group minimized to its title bar opens. In a narrow window, a flyout that reaches over the docked panel from the other
+side of the canvas closes too, once the window has drawn both; `ui.docking`'s `flyout` names it until then. A flyout
+that reaches only other groups of that dock column stays open. While Tab or Shift+Tab hides the panels, these commands
+show them again, also when a click in the Control bar or a double-click on a tool runs them. A control of a panel at a window edge, as
+described below, can leave the other panels hidden when the panel it opens is docked at that edge too.
+
+After such a command, the panel can still be out of sight:
+
+- In Presentation Mode, which hides every panel, the panel shows when the mode ends, and `window.learn {show: true}`
+  answers false. Some of the commands, such as `ui.threeDMaterials`, are refused there.
+- In Full Screen Mode, which shows the canvas alone, the panel shows once Tab shows the panels or the mode ends.
+
 While Tab or Shift+Tab hides the panels, resting the pointer for 0.3 s on a 6 pt band along the left or right edge of
 the area below the bars shows the panels docked on that side of the canvas, over the canvas's edge; the canvas keeps its
 size, so the art does not move. They hide again once the pointer has been away from them for 0.3 s, and stay while a
 flyout opened from them, a menu or a pressed button is open. Floating panels, the toolbar and the Control bar stay
 hidden, and Tab or Shift+Tab shows the panels for good. `window.panels.peek {side: "left" | "right"}` shows them as the
 pointer does, `{side: null}` hides them, and `ui.docking`'s `peek` names the side shown (null for none). The command
-refuses another side, a side with no docked panel, panels that are not hidden and Presentation Mode, and changes
-nothing.
+refuses another side, a side with no docked panel, panels that are not hidden, Full Screen Mode while Tab shows the
+bars there, and Presentation Mode, and changes nothing.
 
 The export commands limit those keys. `document.export`, `document.exportSelection`, `document.serialize`, `app.export`
 and `file.export` refuse a key that no format takes. They accept a key that only another format takes and do not use
@@ -5929,7 +5965,7 @@ warnings that type layers came in as pixels and that CMYK layers came in as RGB,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard
-link, say) while the export writes is refused when its turn comes, and the files written before it stay. Export for Screens doesn't remember
+link, say) while the export writes is refused when its turn comes, and the export ends as after a failed write (below). Export for Screens doesn't remember
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
 CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
 as any other output file is. `file.package` never writes over that file.
@@ -5939,7 +5975,7 @@ The document saves, `document.export`, `document.exportSelection`, `document.exp
 format through another name: when a file they would write is a link to the file the document was opened from or saved to,
 and the written format or the link's name differs from that file's format, it is refused before anything is written. This
 covers the files an export names itself, such as `out-<artboard>.svg`. A file that comes to lead to the document's file
-while the export writes is refused when its turn comes, and the files written before it stay. The images that a DXF or
+while the export writes is refused when its turn comes, and the export ends as after a failed write (below). The images that a DXF or
 DWG file of Export for Screens links to are checked when their turn comes too. `acknowledgeLoss: true` allows
 such a write only when reading the document's file left things out. A link that gets the format of the document's file
 may be written, and so may the file's own path, also in other letter case where the folder takes both spellings for one
@@ -5951,13 +5987,26 @@ The commands that write something else than the drawing refuse a link to the fil
 extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
 composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
 that an open document was read from when reading it left things out, for the last 100 such files of a document, and they
-do not take `acknowledgeLoss`. The own path of a document that was read whole may be written. The font exports refuse the
+do not take `acknowledgeLoss`. The own path of a document that was read whole may be written, unless another program
+changed the file since VectorCraft read or wrote it: the command then fails with `CHANGED_ON_DISK`, and the file stays as
+it is. The font exports refuse the
 file of an open document by any path, also when a link to it appears while the font is made. They take `acknowledgeLoss`
 for another file whose reading left things out.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
 CSS export rejects a stylesheet and companion image that resolve to the same destination.
+
+When an engine command exports several files and one of them can't be written, the new files of the export and the
+folders that it made are removed again. A file that another program has changed meanwhile stays, and so does a folder
+that holds another file. When the export had replaced a file by then, all the files that it wrote stay, and the error ends
+with `These files were already replaced:` and the path of each replaced file. An export replaces no file when one of its
+files is outside the folders that it may write to, when a folder is in the place of a file, or when a folder takes no new
+file. This holds for
+`document.export` and the exports of one format (`document.exportDxf` and so on), `document.exportForScreens`,
+`document.exportForWeb`, `assets.export`, `assets.export3D`, `css.export` and `file.package`. They write the new files
+before the files that replace one. `document.exportForScreens` and `assets.export` write each file when it is drawn
+instead, and when they are canceled, the finished files stay.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -7570,8 +7619,8 @@ through `$`:
   file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's
   folders refuse one of those files, or one is a folder or an existing read-only file, or a destination-collision
   check fails, none of them is written. Destinations that resolve to the same file are refused, including two names
-  in one folder that differ only in letter case. A write that fails once the
-  first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
+  in one folder that differ only in letter case. When a later write fails, the new files are removed again, unless
+  the export has replaced a file: then the files stay, and the error names each replaced file. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
   `parent`), and an `undefined` one is left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
@@ -7647,7 +7696,8 @@ through `$`:
   (`matteColor`) is accepted at its default and throws at any other value, a property the pages do not list throws an
   error that names it, an omitted options object takes the defaults a new one holds, and an options object of
   another class throws. `null` in place of the options, `itemToExport` or `fileNamePrefix` throws a TypeError. A bad option value throws an error before anything is written. Each export checks the scale of
-  each of its items before it writes, and an item too large to draw throws after the files before it are written. A
+  each of its items before it writes, and an item too large to draw throws when its turn comes: the new files of that
+  export are removed again, unless it has replaced a file, which the error then names. A
   size gives each region its own scale, so a size that only a later export's items make out of range throws after the
   earlier exports' files are written. The warnings of each export go to the console after `Document.exportForScreens: `.
 - `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
@@ -11254,9 +11304,11 @@ the Skills tab. The Skills tab lists VectorCraft's own skills, each with a progr
 finished of all its tutorials. Choosing a skill lists its tutorials, choosing a tutorial shows its numbered steps, and
 Back goes up one level.
 The tutorial text is English. `window.learn {show?}` shows the panel (`show: true`), hides it (`show: false`) or
-toggles it (`show` omitted or null), and answers whether it shows; Window › Learn runs it.
-The panel counts as hidden while the dock is hidden or a full screen mode hides the panels. Showing it shows a hidden
-dock; in a full screen mode it makes Learn the front panel, which shows when the mode ends, and answers false. Any
+toggles it (`show` omitted or null), and answers whether it shows; Window › Learn runs it. `show: true` also brings a
+floating Learn panel that shows already to the front.
+The panel counts as hidden while the dock is hidden and in Presentation Mode. Showing it shows a hidden dock; in
+Presentation Mode it makes Learn the front panel, which shows when the mode ends, and answers false. In Full Screen
+Mode, which shows the canvas alone, it answers true, and the panel shows once Tab shows the panels or the mode ends. Any
 other value of `show` is an error and changes nothing. `learn.list {}` →
 `{skills: [{id, title, done, total, tutorials: [{id, title, steps, finished, completedSteps}]}]}`, in the order the
 Skills tab lists them, where `done` is the number of the skill's tutorials finished, `total` the number of its
@@ -16806,7 +16858,19 @@ interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of 
 `paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
 The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
-the source if it isn't.
+the source if it isn't. In each other targeted gradient, the sample recolors the stop that goes with the source's stop,
+as a `stop` edit of `paint.editGradient` with `matching` does. Solid paints stay as they are, and so does freeform art
+when the source is another kind of gradient. When the source is a freeform gradient, the sample recolors the stop with
+the same index in each targeted gradient, and the points of freeform art take the colors along their stops. `stop` is
+then the index of a point of the source, and an index past its last point is an error.
+With `countIn`, `stop` counts in the gradient that `countIn` names, as in
+`paint.editGradient`, and a stop that this gradient does not have is an error. A sample into objects without a gradient
+whose stops can be edited is an error too. The art of a graph design in a series is such an object. A recorded sample
+that changes several gradients keeps `countIn`.
+`recolorFreeform`, given beside `stop`, says whether freeform art takes the color, whatever the source is. With true,
+the sample recolors the stop with the index `stop` in each targeted gradient, freeform art included. It is an error when
+no targeted gradient has that stop, and with `countIn`. With false, freeform art stays as it is, and `stop` counts as in
+a `stop` edit of `paint.editGradient` with `matching`.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
@@ -17279,36 +17343,79 @@ step paints without that `tint`.
 of each targeted gradient. Each object and text run keeps its other stops, placement, gradient kind and
 appearance rows. `stop` also accepts `swatch` with optional `tint` (%), `opacity`,
 `offset` (0 to 1), `midpoint` (0 to 1 of the interval to the next stop, clamped to 0.13 through 0.87),
-or `colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`). A mode converts each stop's own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
-color-swatch link. A color or swatch replaces that stop's color and link.
+`colorMode` (`rgb`, `cmyk`, `grayscale`, `websafe`) or `recolor` (`invert`, `complement`). A mode converts each stop's own color, `cmyk` through the color settings as `edit.colors.toCMYK` does, and removes its
+color-swatch link. `recolor` replaces each stop's own color with its inverse or its complement and removes the
+link too. A color or swatch replaces that stop's color and link.
 Changing `offset` can reorder stops and change their indices. The command returns object IDs.
 Callers should read the stops again before another indexed edit.
 The `opacity` field takes a fraction from `0` through `1` or a percentage above `1` through `100`.
 A value of `0.01` sets opacity to 1%, and `1` sets it to 100%.
-Replacing the color or swatch clears the stop's explicit process plates. Mode conversion also clears
-them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
+Replacing the color or swatch clears the stop's explicit process plates, and so does `recolor`. Mode conversion also
+clears them if it changes the color or removes the swatch link. Other stop fields stay unchanged.
 The command clears the gradient's swatch link when a stop changes. This link is separate from
 the stop's color-swatch link.
+
+The `action` of `stop` sets what the edit does to each gradient. A field that the action does not use is an error.
+
+- `edit`, the default, changes the given fields of stop `index`.
+- `add` adds a stop at `offset`. It also takes `color` or `swatch` with `tint`, and `opacity`. For a color or an
+  opacity that is left out, each gradient uses the one that it shows at that place. In a CMYK document, that color is
+  the mix of the inks of the stops beside it. In the art of an opacity mask, it is the mix of their colors on screen.
+- `copy` adds a copy of stop `index` at `offset`.
+- `remove` removes stop `index`. A gradient with two stops keeps both.
+- `swapColors` exchanges the colors, tints and color-swatch links of stops `index` and `with`. The two stops keep
+  their locations, opacities and midpoints.
+
+`add` and `copy` center the midpoint of the interval that the new stop splits.
+
+By default, `index` and `with` count the stops of each gradient separately. With `"matching": true` they count the
+stops of one gradient, which is never a freeform gradient on an object. `countIn`, given beside `stop`, names that
+gradient by its place, from 0, among the gradients that the edit changes, without solid paints and freeform gradients.
+A place past the last one names the first one. Without `countIn`, `ids`, `id`, `item` and `"target": "contents"`, it is
+the one that the bar of the Gradient tool or the Fill or Stroke proxy shows. In the other cases, and when no such
+gradient is shown, it is the first one that the edit changes. Each other gradient then edits the stop that goes with the
+counted one, and stays as it is when it has no such stop. At first, the stops with the same index go together. An edit
+with `matching` that moves, adds, copies or removes a stop can change the order of the stops in only some of the
+gradients. The stops that went together before such an edit still do afterward, and so do the stops that it adds. Undo
+and Redo restore these pairs, and files do not store them. Each gradient keeps the pairs of the last 256 sets of
+gradients that it was edited with. When `stops` replaces all stops of a gradient, those with the same index go together
+again. An edit with `stops` that changes no gradient leaves the pairs as they are. The Color and Gradient panels, the
+stop popover, the Color Picker and the Gradient tool send `matching`:
+
+```json
+{"name":"run_command","arguments":{"command":"paint.editGradient","params":{"stop":{"action":"add","offset":0.4,"matching":true},"keepModel":true}}}
+```
+
 Solid paints and gradients without that stop are skipped. A midpoint without a following stop is skipped.
-`stop` cannot accompany other gradient edits, and `colorMode` cannot accompany `color`, `swatch` or `tint`.
+`stop` cannot accompany other gradient edits. `colorMode` cannot accompany `color`, `swatch` or `tint`, and `recolor`
+cannot accompany any of these four.
 The usual `stroke`, `item`, `aligned`, `id`, `ids`, `target` and `defaultsOnly` targeting applies.
 A stop edit that changes multiple objects creates one undo step. If a stop edit targets art and changes
 no paint, it leaves the drawing defaults and remembered paint unchanged. Use `defaultsOnly: true` or
 clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
-freeform art. A freeform default recolors its points along the edited stops.
+freeform art. With `"recolorFreeform": true` inside `stop`, the edit changes the stops of freeform art too. They stand
+for its points in order, and the points take the colors along the edited stops. `skipFreeform` and `recolorFreeform`
+cannot both be true. The points of freeform art cannot link to a swatch, so an edit of such art with a global or spot
+swatch is an error. Any other swatch gives the point its color. A freeform default always recolors its points along the
+edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
-edits. The Gradient tool sends it with the stops of the vector gradient bar it shows when a stop is
-added, copied or deleted there, and sends it inside `stop` when a stop or a midpoint is moved, so
-neither recolors selected freeform points.
-With objects selected, a preview that gives a stop another `offset`, or that uses `reverse`, also edits the
-default for new art. Each such preview starts from the default the previews began with, as it does from the
-drawing, and canceling the interaction restores that default.
+edits. The Gradient tool sends it inside `stop` when a stop is added, copied, moved or deleted on the
+vector gradient bar it shows, or a midpoint is moved, so these edits do not recolor selected freeform points.
+With objects selected, a preview that uses `reverse`, or whose `stop` has an `offset`, a `recolor` or an `action`
+other than `edit`, also edits the default for new art. Each such preview starts from the default the previews began
+with, as it does from the drawing, and canceling the interaction restores that default.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
+`recolor` (`invert`, `complement`) replaces each point's own color with its inverse or its complement.
+It cannot accompany `color` or `colorMode`. By default, an edit of a point is an error when some of the targeted
+art has no freeform gradient, or has one without that point. With `"skipMissing": true` such art stays as it is, and
+the edit is an error only when none of the targeted art has the point. The first gradient that this edit changes
+becomes the last one used. The Color and Gradient panels, the stop popover, the Color Picker and the Eyedropper send
+`skipMissing`.
 
 The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
 `colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show
@@ -17321,9 +17428,8 @@ the open popover's selected stop or point in that mode. They edit nothing. `ui.c
 
 To convert the stops or points themselves, use the `colorMode` of `paint.editGradient`'s `stop` or of
 `paint.freeform.setPoint`.
-The popover closes and clears the selected stop if a Location edit moves stops to different indices or
-if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
-continue editing.
+A Location edit in the popover can move its stop past another stop in some of the selected gradients. The popover
+stays open and goes on editing the moved stop of each gradient. A gradient that had no such stop stays as it is.
 The same commands without that parameter show the active proxy's color in the Color panel.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel
@@ -24240,11 +24346,13 @@ GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails w
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
 showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
 for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
-keeping its bounds by default. An image with a color mask or one changed by Perspective Distort or Free Distort stays
+keeping its bounds by default. `document.open` keeps the bounds of an image that shows the preview of a file that did
+not change. An image with a color mask or one changed by Perspective Distort or Free Distort stays
 as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image file
 becomes a linked image in the same way. `links.relink` does the same with the
 file it is given. It refuses an ordinary EPS file with `copy` or for an image with a color mask or one changed by
-Perspective Distort or Free Distort. Without a file system (the web),
+Perspective Distort or Free Distort. `links.update` and `links.relink` warn when type of a placed VectorCraft document
+can flow around a wrap object of another layer of its file, as `file.place` does. Without a file system (the web),
 linked images show their previews. A link whose path has a colon and no `/`
 or `\` is read as a classic Mac OS path (`Disk:Folder:file.tif`), a form that older `.ai` files can hold. The link
 keeps that path and is named by its last part. `links.info` gives that part as `fileName` and the rest as `location`,
@@ -25365,7 +25473,10 @@ written without that part when its links are relinked, and a cycle of placed doc
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
 would replace the document, one of its linked files (the document's own folder, say) or the file the document was read
 from when reading it left things out is an error, and nothing is written; when a packaged file's path comes to lead to
-one of them while the package is written, the error comes at that file, and the files written before it stay. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
+one of them while the package is written, the error comes at that file. A package that can't be finished is removed again
+with the folders that were made for it. When it had replaced a file by then, its files stay, and the error names each
+replaced file. Nothing is written either when a packaged file would replace the file of another open document that
+another program has changed since VectorCraft read or wrote it. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
 native document or the native document a linked PDF, `.ai` or EPS file carries links a JavaScript file outside them
 (see [Confining file access](#confining-file-access)). Every option defaults to true. An option that is not true or false, or a `folder` or `name` that is not a
 string, is an error naming the key, and nothing is written; null is the same as leaving the key out. Without `folder` (the web, or an agent that wants the bytes) the
@@ -26974,8 +27085,8 @@ computer's memory can't be read, the limit is 268 megapixels for each artboard, 
 export stops it between tiles. A raster effect that reaches further than about 400 pixels is drawn at a lower resolution,
 on the same grid in every tile. These limits are VectorCraft's own. A
 larger image is refused with an error that names its size: `document.export` checks every artboard before it draws the
-first, and `document.exportForScreens` checks each file before it draws that file, so the files before it may already be
-written. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
+first, and `document.exportForScreens` checks each file before it draws that file, so the files before it may already have
+replaced others: the error names those, and when there are none, the new files are removed again. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
 together that don't fit in the memory that way are refused. `document.exportForScreens` refuses the same without a
 `folder`, and with `zip` it refuses files of more than 268 MB together that don't fit in the memory beside their ZIP.
 Where the computer's memory can't be read, these two memory checks refuse nothing. A ZIP holds at most 65,534 files and
@@ -34572,7 +34683,10 @@ edit is refused, even if other components have center paths; lower the minimum b
 does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour, and a notch or spike
 narrower than one mask cell (half the tolerance) can pass between the sample points and be left out. Unsupported input,
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
-limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
+limit is exceeded. Skeleton nodes are the junctions and line ends, counted together before short branches are pruned,
+so a longer minimum branch length does not bring a shape under the limits on nodes and branches. The error for too many
+junctions and line ends, branches or fitted anchors names that limit; raise tolerance or split the shape into parts.
+This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
 In the desktop app, Object › Plug-ins › Path Precision Tools › Centerline… opens the command's dialog. The dialog
 offers Preview; Cancel restores the opening artwork, and OK commits one undo step. The desktop app traces the preview
@@ -36656,8 +36770,11 @@ and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
-changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
-exports, `css.export` and `cut.export` do not make this check.
+changed, and an edit in place that keeps the size and the modification time is not noticed.
+The engine's `document.exportForScreens`, `assets.export` and `file.package` and the commands that write something else than
+the drawing, such as a library, presets, settings or `ui.render`, make this check for the file of every open document. The
+files that the window writes for Export for Screens and the Asset Export panel, `assets.export3D`, `css.export` and
+`cut.export` are not compared. Font exports do not replace the file of an open document at all.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

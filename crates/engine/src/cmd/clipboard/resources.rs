@@ -61,7 +61,7 @@ pub(in crate::cmd) use cut_out::cut_to_layers;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Res {
+pub(super) enum Res {
     Image,
     Symbol,
     Pattern,
@@ -690,7 +690,7 @@ impl Used {
         todo.push(Source::Placed(art));
     }
 
-    fn has(&self, r: Res, name: &str) -> bool {
+    pub(super) fn has(&self, r: Res, name: &str) -> bool {
         self.names.get(&r).is_some_and(|s| s.contains(name))
     }
     fn has_tint(&self, name: &str, tint: f32) -> bool {
@@ -2647,7 +2647,7 @@ impl Clipboard {
         same_doc: bool,
         same_doc_images: bool,
     ) -> Result<Imported> {
-        self.check_added_masks(d, same_doc)?;
+        self.check_added_masks(d, used, same_doc)?;
         let mut out = Imported { unformatted: self.unformatted.clone(), ..Imported::default() };
         out.relink.color_mode = d.color_mode;
         out.relink.filters = self.filter_links(d, same_doc)?;

@@ -106,6 +106,61 @@ fn component_whose_branches_are_all_pruned_is_refused() {
     assert!(!mask_centerlines(&single, 140, 50, 0.5, 20.0).unwrap().is_empty());
 }
 
+/// The centerlines of one-pixel lines in cells of ten pixels: first `bars`, then square `rings`,
+/// then `crosses`. A bar has two line ends and one branch, a ring has one branch and no end, and a
+/// cross has four line ends, one junction and four branches.
+fn centerlines_of_marks(bars: usize, rings: usize, crosses: usize) -> Result<Vec<super::CenterlineBranch>, crate::TraceError> {
+    let (width, height) = (400, 270);
+    let shape = mask(width, height, |x, y| {
+        let cell = y / 10 * 40 + x / 10;
+        let (x, y) = (x % 10, y % 10);
+        let inside = (1..8).contains(&x) && (1..8).contains(&y);
+        inside
+            && if cell < bars {
+                y == 1
+            } else if cell < bars + rings {
+                x == 1 || x == 7 || y == 1 || y == 7
+            } else {
+                cell < bars + rings + crosses && (x == 4 || y == 4)
+            }
+    });
+    mask_centerlines(&shape, width, height, 0.5, 0.0)
+}
+
+#[test]
+fn a_shape_past_a_skeleton_limit_gets_the_error_of_that_limit() {
+    let junctions = || Err(crate::TraceError::TooManyJunctions { max: 512 }.to_string());
+    let branches = || Err(crate::TraceError::TooManyBranches { max: 1024 }.to_string());
+    for (bars, rings, crosses, expected) in [
+        (256, 0, 0, Ok(256)),
+        (254, 0, 1, junctions()),
+        (257, 0, 0, junctions()),
+        (0, 1024, 0, Ok(1024)),
+        (0, 1025, 0, branches()),
+        (1, 1024, 0, branches()),
+    ] {
+        let found = centerlines_of_marks(bars, rings, crosses).map(|lines| lines.len()).map_err(|error| error.to_string());
+        assert_eq!(found, expected, "{bars} bars, {rings} rings and {crosses} crosses");
+    }
+}
+
+/// A lattice of 450 by 450 lines has over 200,000 junctions.
+#[test]
+fn a_dense_lattice_gets_the_error_of_the_junction_limit() {
+    let size = 1800;
+    let lattice = mask(size, size, |x, y| x % 4 == 1 || y % 4 == 1);
+    let error = mask_centerlines(&lattice, size, size, 0.5, 0.0).unwrap_err();
+    assert!(matches!(error, crate::TraceError::TooManyJunctions { max: 512 }), "{error}");
+}
+
+#[test]
+fn anchors_past_the_limit_of_a_centerline_get_an_error_of_their_own() {
+    let refused = || Err(crate::TraceError::TooManyCenterlineAnchors { max: 200_000 }.to_string());
+    for (count, more, expected) in [(199_998, 1, Ok(199_999)), (199_999, 1, Ok(200_000)), (200_000, 1, refused()), (usize::MAX, 1, refused())] {
+        assert_eq!(super::with_anchors(count, more).map_err(|error| error.to_string()), expected, "{count} and {more}");
+    }
+}
+
 /// Samples of the flattened centerlines, at most half a pixel apart within each subpath.
 fn centerline_points(lines: &[super::CenterlineBranch]) -> Vec<craft_geom::Point> {
     let mut points = vec![];

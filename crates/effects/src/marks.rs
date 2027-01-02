@@ -82,7 +82,7 @@ fn outer_marks(n: &Node) -> Option<(usize, usize)> {
 
 /// Resolve the boxes of clipping type before effects move or copy them. A box that already has
 /// different bounds keeps its shape.
-fn with_inline_boxes<'a>(doc: Option<&Document>, n: &'a Node) -> Cow<'a, Node> {
+pub(crate) fn with_inline_boxes<'a>(doc: Option<&Document>, n: &'a Node) -> Cow<'a, Node> {
     fn has_box(n: &Node) -> bool {
         n.extras().marks_around.is_some() || n.children().into_iter().flatten().any(|c| has_box(c))
     }

@@ -433,6 +433,9 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
 /// `None` when that is more than `most`, when another geometry effect of `n` shows, or when `n` isn't a
 /// path or compound path and an effect does more than move it.
 pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(Affine, f64)>> {
+    if most == 0 {
+        return None;
+    }
     let path = crate::reshape::leaf_geometry(n).map(|(path, _)| path);
     let effects = &n.appearance.effects;
     let mut places = vec![(Affine::IDENTITY, 1.0)];

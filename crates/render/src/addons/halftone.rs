@@ -9,17 +9,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, Rect, Shape};
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_brush::serde_json::Value;
-use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, holds_area, paint_bounds, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, draws_whole, holds_area, paint_bounds, split, without_white_strokes,
 };
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback, without_lobe_fallback};
@@ -268,41 +267,6 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: b
         separated = without_white_strokes(doc, nodes, &unclipped);
     }
     (separated, outline)
-}
-
-/// Whether stroke `s` paints all it draws in its own color: a brush, with the settings the stroke
-/// has for it, may paint in the colors of its art instead.
-fn draws_whole(doc: &Document, brushes: &BrushLookup, s: &StrokeLayer) -> bool {
-    let Some(brush) = brushes.stroke(doc, s) else { return true };
-    let own = brush.with_stroke_options(&s.brush_options);
-    let brush = own.as_ref().unwrap_or(&brush);
-    if matches!(&brush.kind, BrushKind::Scatter(scatter) if scatter.brightness_jitter != 0.0) {
-        return false;
-    }
-    matches!(&brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_))
-        || (brush.kind.colorization() == Colorization::Tints && brush.art().into_iter().all(tints_art))
-}
-
-fn tints_art(art: &Node) -> bool {
-    let tints_paint = |paint: &Paint| matches!(paint, Paint::None | Paint::Solid { .. });
-    let keeps_color = |effect: &vectorcraft_doc::Effect| !effect.visible || vectorcraft_effects::is_geometry_only(&effect.id);
-    let tints_item = |item: &AppearanceItem| item.blend() == BlendMode::Normal && tints_paint(item.paint()) && item.effects().iter().all(keeps_color);
-    art.try_walk(&mut |n| {
-        let tints_kind = match &n.kind {
-            NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
-            NodeKind::Text(t) => {
-                t.runs.iter().all(|r| r.inline.is_none() && tints_paint(&r.style.fill) && tints_paint(&r.style.stroke))
-                    && t.type_path_appearance().is_none()
-            }
-            _ => false,
-        };
-        if tints_kind && n.blend == BlendMode::Normal && n.appearance.items.iter().all(tints_item) && n.appearance.effects.iter().all(keeps_color) {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    })
-    .is_continue()
 }
 
 /// `path` with nothing but `stroke`.

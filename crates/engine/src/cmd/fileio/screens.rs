@@ -24,12 +24,13 @@ use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_
 use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
+use super::file_set::takes_file_beside;
 use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    check_replaceable, create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots,
-    writable, write_data_file,
+    ARTBOARD_PARAMS, ArtboardPick, FileSet, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots,
+    check_files_not_lossy_overwrite, check_replaceable, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply,
+    unique_file_names_keeping_dots, writable, write_data_file,
 };
 
 mod covered;
@@ -451,6 +452,11 @@ impl Row {
         matches!(self.format.id, "vectorcraft" | "ai" | "eps")
     }
 
+    /// Formats of drawings that link to their images, which are files of their own beside the drawing.
+    fn links_images(&self) -> bool {
+        matches!(self.format.id, "dxf" | "dwg")
+    }
+
     /// The encoder options for `region`, `artboard` of the document written.
     fn options_for(&self, region: Rect, artboard: Option<usize>) -> Result<Value> {
         let mut o = self.options.clone();
@@ -614,6 +620,17 @@ impl Item {
     /// Are the files of the size of an artboard: is this an artboard, or art with Use Artboard Size that is on one?
     fn on_artboard(&self) -> bool {
         if self.alone { matches!(self.frame, Frame::Artboard { .. }) } else { self.every_artboard.is_none() }
+    }
+
+    /// The encoder options for the file of row `r`, which shows `region`.
+    fn options_in(&self, r: &Row, region: Rect) -> Result<Value> {
+        let mut options = r.options_for(region, self.artboard)?;
+        // A drawing of an artboard holds the art over that artboard, as its other files do, and so does one of an
+        // asset, a layer or a selection that has the size of its artboard.
+        if r.links_images() && self.on_artboard() {
+            options["useArtboards"] = json!(true);
+        }
+        Ok(options)
     }
 
     /// What gives the file of row `r` its size.
@@ -1163,8 +1180,6 @@ struct Output {
     taken: std::collections::HashMap<String, String>,
     /// Each sub-folder as the first file in it spells it, by its [`fold`]ed name.
     folders: std::collections::HashMap<String, String>,
-    /// Sub-folders already made, by their [`fold`]ed names.
-    made: HashSet<String>,
     /// For each [`fold`]ed name asked for, the number to try next: many files given one name
     /// would otherwise try `-2`, `-3`… from the start each time.
     next: std::collections::HashMap<String, u64>,
@@ -1249,11 +1264,6 @@ impl Output {
     ) -> Result<()> {
         match folder {
             Some(dir) if !keep => {
-                if let Some((sub, _)) = name.rsplit_once('/')
-                    && self.made.insert(fold(sub))
-                {
-                    create_dir(&format!("{dir}/{sub}"))?;
-                }
                 let path = format!("{dir}/{name}");
                 // A cancel that came while the file was encoded writes nothing more.
                 vectorcraft_doc::cancel::check()?;
@@ -2060,9 +2070,12 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         }
         (None, Some(asks)) => Ok(asks),
         (None, None) => {
+            let own = super::OwnFiles::of(s);
+            export.targets().iter().try_for_each(|path| own.check(path))?;
             let mut collision = None;
             let reply = export.write(&mut |path, bytes| {
-                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None)? {
+                let write = || super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None);
+                if collision.is_none() && !own.replacing(path, write)? {
                     collision = Some(path.to_string());
                 }
                 Ok(())
@@ -2333,6 +2346,12 @@ impl ScreenExport {
     /// left things out, it makes and writes nothing, unless the params had `acknowledgeLoss` or
     /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]). A path that comes
     /// to lead to that file while the export is written stops it before `writer` gets that path.
+    ///
+    /// It makes and writes nothing either when a folder takes no new file and another file of the export would be
+    /// replaced. An image that a DXF or DWG drawing links to counts as a new file unless it is there already. An export
+    /// that stops with another error removes the new files that `writer` put in place and the folders it made, unless a
+    /// file was replaced before: the error then names each file that was replaced. After a cancel the files that are
+    /// finished stay.
     pub fn write(mut self, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
@@ -2367,8 +2386,53 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    let files = FileSet::default();
+    let writer = &mut |path: &str, bytes: &[u8]| files.write(path, bytes, || writer(path, bytes).map(|()| true)).map(drop);
+    encode_into(&files, export, writer).map_err(|e| {
+        if matches!(e, EngineError::Cancelled) {
+            files.keep_files();
+        }
+        files.give_up(e)
+    })
+}
+
+/// Refuses an export into `dir` that would replace a drawing in a folder that takes no new file, when an image that
+/// the drawing links to ([`Row::links_images`]) is not there yet. Only the drawings in such a folder are encoded for
+/// this. The folder of a drawing that is a new file itself is checked by [`FileSet::prepare`].
+fn check_image_folders(dir: &str, (items, rows): (&[Item], &[Row]), naming: &Naming, base: crate::cmd::links::LinkBase<'_>) -> Result<()> {
+    let is_file = |path: &str| std::path::Path::new(path).is_file();
+    let (mut out, mut namer) = (Output::sharing(false), FileNamer::new(naming, items));
+    // The folders that take a new file.
+    let mut open = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        for r in rows {
+            let Some(name) = namer.next(&mut out, index, item, r).filter(|_| r.links_images()) else { continue };
+            let path = format!("{dir}/{name}");
+            let folder = path.rsplit_once('/').map_or(dir, |(folder, _)| folder);
+            if open.contains(folder) || !is_file(&path) {
+                continue;
+            }
+            let Err(refused) = takes_file_beside(&path) else {
+                open.insert(folder.to_string());
+                continue;
+            };
+            vectorcraft_doc::cancel::check()?;
+            let (art, region) = item.for_row(r);
+            let options = item.options_in(r, region)?;
+            let drawing = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_images(art, r.format.id, &options, base))?;
+            if drawing.images.iter().any(|image| !is_file(&format!("{folder}/{}", image.name))) {
+                return Err(refused);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`encode_and_write`] with the folders noted in `files`, where `writer` notes the files.
+fn encode_into(files: &FileSet, export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
+    let targets = export.targets();
     let ScreenExport {
         o,
         mut rows,
@@ -2386,7 +2450,11 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
-        create_dir(dir)?;
+        files.make_folder(dir)?;
+        files.prepare(&targets)?;
+        if !o.zip {
+            check_image_folders(dir, (&items, &rows), &naming, base)?;
+        }
     }
     let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
@@ -2471,14 +2539,9 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
             } else {
                 let (art, region) = item.for_row(r);
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(art) } else { art };
-                let mut options = r.options_for(region, item.artboard)?;
+                let mut options = item.options_in(r, region)?;
                 if r.format.raster {
                     options[HELD_BYTES] = json!(out.kept_bytes());
-                }
-                // A drawing of an artboard holds the art over that artboard, as its other files do, and so does one of an
-                // asset, a layer or a selection that has the size of its artboard.
-                if matches!(r.format.id, "dxf" | "dwg") && item.on_artboard() {
-                    options["useArtboards"] = json!(true);
                 }
                 write(on_page, doc, r.format.id, &options)?
             };
@@ -2924,12 +2987,24 @@ mod tests {
         }
     }
 
-    /// A hidden export folder is named by its name where a message is about it, and a root that
-    /// starts with the same text, or a longer path, stays whole.
+    /// A hidden export folder is named by its name where a message is about it, also more than once, and a root
+    /// that starts with the same text, in a list of roots too, or a longer path, stays whole.
     #[test]
     fn a_hidden_folder_is_named_by_its_name_in_a_message() {
         let f = "/work/out";
         let cases = [
+            (
+                "/work/out/c.png: disk full. These files were already replaced: /work/out/a.png, /work/out/b.png, /work/outer/d.png",
+                "out/c.png: disk full. These files were already replaced: out/a.png, out/b.png, /work/outer/d.png",
+            ),
+            (
+                "automation path rejected: outside the write roots /allowed, /work/out/in: /work/out",
+                "automation path rejected: outside the write roots /allowed, /work/out/in: out",
+            ),
+            (
+                "automation path rejected: outside the read roots /work/out/in, /work/out/on, /allowed: /work/out/a.png. These files were already replaced: /work/out/b.png, /work/out/c.png",
+                "automation path rejected: outside the read roots /work/out/in, /work/out/on, /allowed: out/a.png. These files were already replaced: out/b.png, out/c.png",
+            ),
             (
                 "automation path rejected: outside the write root /work/out/in: /work/out",
                 "automation path rejected: outside the write root /work/out/in: out",

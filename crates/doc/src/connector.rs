@@ -1,6 +1,6 @@
 //! A connector is a path with optional bindings to ports on other objects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft_geom::{Affine, BezPath, Homography, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -322,6 +322,46 @@ impl Node {
             std::sync::Arc::make_mut(child).keep_connector_routes();
         }
     }
+
+    /// Detaches the connectors in this art from the objects `gone`. One that stays attached at its other end keeps
+    /// its path ([`Connector::keep_copied_route`]).
+    pub fn detach_connectors_from(&mut self, gone: &HashSet<NodeId>) {
+        let bound = |end: Option<Binding>| end.is_some_and(|b| gone.contains(&b.object));
+        if self.extras_if_any().and_then(|extras| extras.connector).is_some_and(|c| bound(c.start) || bound(c.end))
+            && let Some(connector) = &mut self.extras_mut().connector
+        {
+            connector.start = connector.start.filter(|b| !gone.contains(&b.object));
+            connector.end = connector.end.filter(|b| !gone.contains(&b.object));
+            connector.keep_copied_route = connector.start.is_some() || connector.end.is_some();
+        }
+        for child in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(child).detach_connectors_from(gone);
+        }
+    }
+
+    /// Moves the ends of the paths that `moves` lists, each with the handle beside it, by those offsets: the start
+    /// and the end. Two equal offsets move the whole path. Placed gradients go with the bounds of the path, and one
+    /// that is fitted to them stays fitted.
+    fn move_path_ends(&mut self, moves: &HashMap<NodeId, [Vec2; 2]>) {
+        if let Some(&[start, end]) = moves.get(&self.id) {
+            let before = if self.appearance.has_positioned_gradient() { self.geometric_bounds() } else { None };
+            if let Some(part) = self.path_data_mut().and_then(|path| path.subpaths.first_mut()) {
+                let last = part.anchors.len().saturating_sub(1);
+                for (i, a) in part.anchors.iter_mut().enumerate() {
+                    let by = if i == last { end } else { start };
+                    (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
+                }
+            }
+            if let Some(from) = before
+                && let Some(to) = self.geometric_bounds()
+            {
+                self.appearance.refit_gradients(from, to);
+            }
+        }
+        for child in self.children_mut().into_iter().flatten() {
+            std::sync::Arc::make_mut(child).move_path_ends(moves);
+        }
+    }
 }
 
 /// The transform that places a copy rounds its ports and its path apart by less than this, in points.
@@ -375,6 +415,50 @@ impl Document {
             kept.insert(n.id, connector);
         }
         put_connectors(art, &kept);
+    }
+
+    /// Moves the ends of the connectors in `art` that keep a copied path to the ports that they are attached to,
+    /// after the objects with those ports moved a little, as a snap to the pixel grid moves them. An end that is not
+    /// attached goes with the other one. A path with more than two anchors whose ends would move apart stays, for the
+    /// next edit to route it again. `art` is outside the document, and this skips opacity masks.
+    pub fn move_copied_routes_to_ports(&self, art: &mut Node) {
+        let mut wires = vec![];
+        art.walk(&mut |n| {
+            if let Some(connector) = n.extras().connector.filter(|connector| connector.keep_copied_route)
+                && let Some(path) = n.path_data()
+                && let Some(ends) = ends(path)
+            {
+                wires.push((n.id, connector, ends, path.subpaths[0].anchors.len()));
+            }
+        });
+        if wires.is_empty() {
+            return;
+        }
+        let bindings = wires.iter().flat_map(|(_, connector, ..)| [connector.start, connector.end].into_iter().flatten());
+        let mut held: HashMap<_, _> = bindings.map(|binding| (binding.object, None)).collect();
+        art.walk(&mut |n| {
+            if let Some(target) = held.get_mut(&n.id) {
+                *target = Some(n);
+            }
+        });
+        let boxes = self.symbol_boxes();
+        let offset = |binding: Option<Binding>, end: Point| {
+            let binding = binding?;
+            let target = held.get(&binding.object).copied().flatten().or_else(|| self.node(binding.object))?;
+            Some(binding.resolve_on(target, &boxes)?.0 - end)
+        };
+        let mut moves = HashMap::new();
+        for (id, connector, [a, b], anchors) in wires {
+            let (start, end) = (offset(connector.start, a), offset(connector.end, b));
+            let Some((start, end)) = start.or(end).zip(end.or(start)) else { continue };
+            let apart = (start - end).hypot() >= PLACED_ROUNDING;
+            if start.hypot().max(end.hypot()) >= PLACED_ROUNDING && (anchors == 2 || !apart) {
+                moves.insert(id, [start, end]);
+            }
+        }
+        if !moves.is_empty() {
+            art.move_path_ends(&moves);
+        }
     }
 }
 
@@ -620,6 +704,62 @@ mod tests {
             let kept = copies(&art);
             assert_ne!(kept[0].id, kept[3].id);
             kept.chunks(3).for_each(assert_joined);
+        }
+    }
+
+    /// The curve that a copied connector keeps goes with its ports when these move a little: the whole curve when they
+    /// move alike or only one end is attached, and otherwise each end with its handle. The gradient that is fitted to
+    /// its stroke is fitted to the stroke of the moved curve.
+    #[test]
+    fn a_kept_route_follows_its_ports() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+
+        const WEIGHT: f64 = 2.0;
+        let fit = |wire: &Node| {
+            let bounds = wire.geometric_bounds().unwrap().inflate(WEIGHT / 2.0, WEIGHT / 2.0);
+            GradientGeom { aspect: 0.5, ..GradientGeom::fit(GradientKind::Radial, bounds, 0.0) }
+        };
+        let (left, right) = (Vec2::new(0.25, -0.5), Vec2::new(-0.25, 0.5));
+        let cases = [
+            ("neither port moves", [Vec2::ZERO; 2], true, [Vec2::ZERO; 2]),
+            ("both move alike", [left, left], true, [left, left]),
+            ("each moves its own way", [left, right], true, [left, right]),
+            ("the end is loose", [left, right], false, [left, left]),
+        ];
+        for (what, moved, attached, want) in cases {
+            let mut doc = Document::new(500.0, 500.0);
+            let mut parts = joined(&mut doc, 0.0);
+            let wire = Arc::make_mut(&mut parts[2]);
+            let anchors = &mut wire.path_data_mut().unwrap().subpaths[0].anchors;
+            (anchors[0].h_out, anchors[1].h_in) = (Point::new(70.0, 40.0), Point::new(80.0, -20.0));
+            let mut expected = anchors.clone();
+            let mut glow = GradientPaint::new(Gradient { kind: GradientKind::Radial, ..Gradient::default() });
+            glow.geom = Some(fit(wire));
+            wire.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(glow)), WEIGHT).into();
+            for (a, by) in expected.iter_mut().zip(want) {
+                (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
+            }
+            {
+                let mut extras = wire.extras_mut();
+                let connector = extras.connector.as_mut().unwrap();
+                connector.keep_copied_route = true;
+                connector.end = connector.end.filter(|_| attached);
+            }
+            for (part, by) in parts.iter_mut().zip(moved) {
+                Arc::make_mut(part).transform(Affine::translate(by), false);
+            }
+            let mut art = Node::group(doc.alloc_id(), parts);
+            doc.move_copied_routes_to_ports(&mut art);
+            let wire = &art.children().unwrap()[2];
+            let points = wire.path_data().unwrap().subpaths[0].anchors.clone();
+            let near = |a: Point, b: Point| a.distance(b) < 1e-9;
+            let alike = points.iter().zip(&expected).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out));
+            assert!(alike && points.len() == expected.len(), "{what}: {points:?}, not {expected:?}");
+            let Paint::Gradient(glow) = wire.appearance.stroke_paint() else { panic!("{what}: a gradient stroke") };
+            let (lies, fitted) = (glow.geom.expect("a placed gradient"), fit(wire));
+            let same = near(lies.start, fitted.start) && near(lies.end, fitted.end) && (lies.aspect - fitted.aspect).abs() < 1e-9;
+            assert!(same, "{what}: {lies:?}, not {fitted:?}");
         }
     }
 

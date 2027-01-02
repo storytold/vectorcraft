@@ -1371,9 +1371,13 @@ fn only_drawn_row(ap: &Appearance) -> Option<usize> {
 /// The side of the key whose only drawn row is a fill when the other key's only drawn row is a
 /// stroke, as [`Lerp::with_rings`] takes them: solid or non-contour gradient source paints, no row
 /// effects and no object-level effects but color adjustments on either key, and a stroke with no
-/// brush, dashes, or width profile. A stroke gradient laid along or across the path is refused.
+/// brush, dashes, or width profile. A stroke gradient laid along or across the path is refused. Keys
+/// whose visible color adjustments differ are refused, because a step has those of one key only.
 fn ring_fill_side(a: &Appearance, b: &Appearance) -> Option<Side> {
-    if has_shape_effects(a) || has_shape_effects(b) {
+    fn adjustments(ap: &Appearance) -> impl Iterator<Item = &crate::Effect> {
+        ap.effects.iter().filter(|e| e.visible)
+    }
+    if has_shape_effects(a) || has_shape_effects(b) || !adjustments(a).eq(adjustments(b)) {
         return None;
     }
     let paints = |p: &Paint| match p {
@@ -3846,7 +3850,8 @@ fn closed_samples<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, share: f6
 }
 
 /// Fit the stroke's profiles and along-path gradient into the first `share` of the closed outline.
-/// Return to their first values if the closing segment has length. Pen angles take the shortest turn.
+/// Return to their first values if the closing segment has length. Pen angles take the shortest turn
+/// ([`AngleProfile::turn`]).
 fn close_stroke(s: &mut StrokeLayer, share: f64) {
     s.profile_start = 0.0;
     if share >= 1.0 - 1e-12 {
@@ -3867,7 +3872,9 @@ fn close_stroke(s: &mut StrokeLayer, share: f64) {
         p.points = closed_samples(&p.points, |f| p.at(f), share, |first, _| first);
     }
     for p in [&mut s.bearing, &mut s.rotation].into_iter().flatten() {
-        p.points = closed_samples(&p.points, |f| p.unwrapped_at(f), share, |first, last| first + 360.0 * ((last - first) / 360.0).round());
+        // Whole turns are added to the first angle, so the outline closes on exactly that angle.
+        let closing = |first: f64, last: f64| first + 360.0 * ((last + AngleProfile::turn(last, first) - first) / 360.0).round();
+        p.points = closed_samples(&p.points, |f| p.unwrapped_at(f), share, closing);
     }
 }
 
@@ -10561,6 +10568,18 @@ pub fn blend_layout_line(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<PathDat
     layout_spine(keys, spec).map(|(path, _)| path)
 }
 
+/// Can a blend of `spec` move its keys and steps along a spine or turn them to it, past the box of its keys
+/// and its spine ([`rail_reach`])?
+pub(crate) fn moves_keys(spec: &BlendSpec) -> bool {
+    stored_spine(spec).is_some() || spec.orientation == BlendOrientation::AlignToPath
+}
+
+/// Can the steps between two neighboring `keys` of a blend reach past the boxes of the keys, because images or
+/// other placed art in them turn on the way or differ in size ([`holds_outgrown_art`])?
+pub(crate) fn steps_outgrow_keys(keys: &[Arc<Node>]) -> bool {
+    keys.windows(2).any(|pair| matches!(pair, [a, b] if holds_outgrown_art(a, b)))
+}
+
 /// The spine `spec` stores, unless the blend was made without one.
 fn stored_spine(spec: &BlendSpec) -> Option<&PathData> {
     spec.spine.as_ref().filter(|_| !spec.no_spine)
@@ -11441,7 +11460,7 @@ pub fn blend_key_transforms(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Affine>
 /// spine it is moved to, and so does its own centre, which it turns about. `None` when nothing
 /// moves.
 pub(crate) fn rail_reach(keys: &[Arc<Node>], spec: &BlendSpec, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    if stored_spine(spec).is_none() && spec.orientation != BlendOrientation::AlignToPath {
+    if !moves_keys(spec) {
         return None;
     }
     let spine = layout_spine(keys, spec)?.0.bounds()?;
@@ -15245,22 +15264,48 @@ mod tests {
     }
 
     /// A color adjustment of a key reads neither its fill nor its stroke, so the steps are the rings, and
-    /// have the stroke edges, that they have without it.
+    /// have the stroke edges, that they have without it. So they are when one key stores a number of the
+    /// adjustment as an integer and the other as a float.
     #[test]
     fn a_color_adjustment_keeps_rings_and_stroke_edges() {
-        let adjusted = |mut n: Node| {
-            n.appearance.effects.push(crate::Effect { id: "adjust.levels".into(), params: serde_json::Value::Null, visible: true });
+        let with_params = |mut n: Node, params: serde_json::Value| {
+            n.appearance.effects.push(crate::Effect { id: "adjust.levels".into(), params, visible: true });
             n
         };
+        let adjusted = |n: Node| with_params(n, serde_json::Value::Null);
         let filled = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 1.0);
         let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 4.0);
-        let ring = Lerp::new(&adjusted(filled), &adjusted(stroked), (None, None)).with_rings(true).at(0.5);
-        assert!(ring.appearance.fill_paint().is_none(), "{:?}", ring.appearance);
-        assert_eq!(ring.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
+        let (integer, float) = (serde_json::json!({ "gamma": 2 }), serde_json::json!({ "gamma": 2.0 }));
+        for (x, y) in [(serde_json::Value::Null, serde_json::Value::Null), (integer.clone(), float.clone()), (float, integer)] {
+            let case = format!("{x} and {y}");
+            let ring = Lerp::new(&with_params(filled.clone(), x), &with_params(stroked.clone(), y), (None, None)).with_rings(true).at(0.5);
+            assert!(ring.appearance.fill_paint().is_none(), "{case}: {:?}", ring.appearance);
+            assert_eq!(ring.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside), "{case}");
+        }
 
         let (inside, outside) = (aligned_key(0.0, 4.0, StrokeAlign::Inside), aligned_key(200.0, 8.0, StrokeAlign::Outside));
         let step = Lerp::new(&adjusted(inside), &adjusted(outside), (None, None)).with_stroke_edges(true).at(0.25);
         assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)]);
+    }
+
+    /// Keys with different color adjustments have the steps that they have without rings, on both sides.
+    #[test]
+    fn keys_with_different_color_adjustments_have_no_rings() {
+        let adjusted = |n: &Node, gamma: Option<f64>| {
+            let mut n = n.clone();
+            let effect = |gamma| crate::Effect { id: "adjust.levels".into(), params: serde_json::json!({ "gamma": gamma }), visible: true };
+            n.appearance.effects.extend(gamma.map(effect));
+            n
+        };
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 4.0);
+        for gammas in [(Some(2.0), None), (None, Some(2.0)), (Some(2.0), Some(1.5))] {
+            let (a, b) = (adjusted(&filled, gammas.0), adjusted(&stroked, gammas.1));
+            for t in [0.25, 0.75] {
+                let step = |rings| Lerp::new(&a, &b, (None, None)).with_rings(rings).at(t).appearance;
+                assert_eq!(format!("{:?}", step(true)), format!("{:?}", step(false)), "{gammas:?} at {t}");
+            }
+        }
     }
 
     /// A black stroke of `width` with `align` on a square of side 40 centered at `x`, with no fill.
@@ -16450,19 +16495,22 @@ mod tests {
         assert_eq!(stroke.profile.as_ref().unwrap().points, samples);
     }
 
-    /// The closing segment takes a short turn back to the first bearing and rotation.
+    /// The closing segment takes a short turn back to the first bearing and rotation. Half a turn goes
+    /// counter-clockwise, whichever way the angles turned before.
     #[test]
     fn an_open_keys_pen_angles_take_the_short_turn_on_the_closing_segment() {
-        let mut open = stroked_key(&THREE_SIDES, false, |s| {
-            let angle = AngleProfile { points: vec![(0.0, 0.0), (1.0, 350.0)] };
-            s.bearing = Some(angle.clone());
-            s.rotation = Some(angle);
-        });
-        let stroke = open.appearance.stroke_mut().unwrap();
-        close_stroke(stroke, 0.75);
-        for angle in [&stroke.bearing, &stroke.rotation] {
-            let angle = angle.as_ref().unwrap();
-            assert_eq!([0.0, 0.75, 0.875, 1.0].map(|t| angle.unwrapped_at(t)), [0.0, 350.0, 355.0, 360.0]);
+        for (last, middle, closed) in [(350.0, 355.0, 360.0), (180.0, 270.0, 360.0), (-180.0, -90.0, 0.0)] {
+            let mut open = stroked_key(&THREE_SIDES, false, |s| {
+                let angle = AngleProfile { points: vec![(0.0, 0.0), (1.0, last)] };
+                s.bearing = Some(angle.clone());
+                s.rotation = Some(angle);
+            });
+            let stroke = open.appearance.stroke_mut().unwrap();
+            close_stroke(stroke, 0.75);
+            for angle in [&stroke.bearing, &stroke.rotation] {
+                let angle = angle.as_ref().unwrap();
+                assert_eq!([0.0, 0.75, 0.875, 1.0].map(|t| angle.unwrapped_at(t)), [0.0, last, middle, closed]);
+            }
         }
     }
 

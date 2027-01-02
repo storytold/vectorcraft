@@ -2048,7 +2048,7 @@ fn check_envelope_outlines(d: &Document, n: &Node, parent_knockout: bool) {
         effects::expand_live_deep_for_drawing(Some(d), n);
         return;
     }
-    let knockout = n.knocks_out(parent_knockout);
+    let knockout = n.members_knock_out(parent_knockout);
     for c in n.children().into_iter().flatten() {
         check_envelope_outlines(d, c, knockout);
     }
@@ -2570,7 +2570,7 @@ fn expand_raster_pieces(
 ) -> Node {
     let source = vectorcraft_doc::live::envelope_source(&m);
     let enclosing = raster.knocked_out;
-    raster.knocked_out = m.knocks_out(enclosing);
+    raster.knocked_out = m.members_knock_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         expand_raster_piece(d, c, brushes, skip, raster);
     }
@@ -2613,7 +2613,7 @@ fn expand_raster_piece(
 fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget: &mut u64, splits: &mut bool, raster: &mut RasterBudget) {
     let source = vectorcraft_doc::live::envelope_source(m);
     let enclosing = raster.knocked_out;
-    raster.knocked_out = m.knocks_out(enclosing);
+    raster.knocked_out = m.members_knock_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         if !matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if c.children().is_some() {
@@ -3190,8 +3190,9 @@ fn copies_carrying_raster(
     let mut within = if !live && holds_solids(d, n) { solids_document(d, n) } else { None };
     let joins = raster.files_joined;
     let objects = raster.room().objects;
+    let in_blend = adjusted_in_blend(d, n);
     let art = if copies && container {
-        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n));
+        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n, in_blend));
         art_with_file_resources(d, n, within.take(), raster, &evaluate)?
     } else if live {
         live_copies_art(d, n)
@@ -3224,7 +3225,7 @@ fn copies_carrying_raster(
         raster.files_joined += 1;
     }
     let joined = (raster.files_joined != joins).then(|| vectorcraft_brush::library(d));
-    let recolors = effects::adjusts_evaluated_art(Some(d), n);
+    let recolors = effects::adjusts_evaluated_art_in(Some(d), n, in_blend);
     let mut m = recolored_art(d, n, m, raster, recolors)?;
     let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
@@ -4006,8 +4007,9 @@ fn recolored_art(d: &mut Document, n: &Node, art: Node, raster: &mut RasterBudge
 
 /// Expand an ordinary node after separating any expandable type-path appearance. The art of a symbol
 /// instance with a color adjustment holds instances with that adjustment too, which expand in turn. One
-/// inside the art of its own symbol, where the canvas draws nothing, stays an instance. So does one
-/// [`vectorcraft_doc::depth::MAX_DEPTH`] such instances deep, which counts as an effect left.
+/// inside the art of its own symbol, where the canvas draws nothing, becomes an empty group: as an instance
+/// it would draw once the instance around it is a group. One [`vectorcraft_doc::depth::MAX_DEPTH`] such
+/// instances deep stays an instance, which counts as an effect left.
 fn expanded_art(
     d: &mut Document,
     n: Node,
@@ -4021,7 +4023,10 @@ fn expanded_art(
         _ => return expanded_effects(d, n, brushes, skip, out, raster),
     };
     if skip.adjusted_symbols.contains(&symbol) {
-        return None;
+        let mut nothing = Node::group(n.id, vec![]);
+        nothing.visible = n.visible;
+        nothing.set_clipping_path(n.is_clipping_path());
+        return Some(nothing);
     }
     if skip.adjusted_symbols.len() >= vectorcraft_doc::depth::MAX_DEPTH {
         raster.effects_left += 1;
@@ -4031,6 +4036,11 @@ fn expanded_art(
     let art = expanded_effects(d, n, brushes, skip, out, raster);
     skip.adjusted_symbols.pop();
     art
+}
+
+/// Does `n` have color adjustments, and can the steps of a blend around it in `d` show its hidden members?
+fn adjusted_in_blend(d: &Document, n: &Node) -> bool {
+    effects::has_adjustment(n) && vectorcraft_doc::live::is_in_blend(d, n.id)
 }
 
 /// [`expanded_art`] of `n` whatever symbols it is in the art of.
@@ -4047,7 +4057,8 @@ fn expanded_effects(
     // What `out` held before `n`: an object left as it is lists nothing.
     let listed_before = out.len();
     // Color adjustments apply to the object or to the art its other effects make.
-    let mut recolors = effects::adjusts_evaluated_art(Some(d), &n);
+    let in_blend = adjusted_in_blend(d, &n);
+    let mut recolors = effects::adjusts_evaluated_art_in(Some(d), &n, in_blend);
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
@@ -4262,7 +4273,7 @@ fn expanded_effects(
                     } else if container {
                         // A group's or layer's own fills and strokes become art among its members.
                         let joins = raster.files_joined;
-                        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), &v));
+                        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), &v, in_blend));
                         art_with_file_resources(d, &v, within.take(), raster, &evaluate)?
                             .map(|m| {
                                 if raster.files_joined != joins {

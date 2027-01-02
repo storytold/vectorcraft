@@ -21,11 +21,11 @@ fn is_drawable(c: char) -> bool {
 }
 
 /// Does the shaper hide `c` in a font without a glyph for it, as it hides a Mongolian free variation
-/// selector or a direction mark? It shows U+180F and the shorthand format controls. The tags of an
-/// emoji flag are hidden too, but they tell which flag it is, so they need a font that has them.
+/// selector or a direction mark? It shows the shorthand format controls. The tags of an emoji flag are
+/// hidden too, but they tell which flag it is, so they need a font that has them.
 pub(crate) fn is_hidden(c: char) -> bool {
     match c {
-        '\u{180F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{E0020}'..='\u{E007F}' => false,
+        '\u{1BCA0}'..='\u{1BCA3}' | '\u{E0020}'..='\u{E007F}' => false,
         '\u{FFF0}'..='\u{FFF8}' => true,
         c => crate::justify::is_format_control(c),
     }
@@ -242,6 +242,10 @@ impl FontFace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use craft::font_catalog::{FaceData, RunDirection, RunInput, ShapingFace};
+
     use super::*;
 
     /// What a font with the characters `font` draws `cluster` with.
@@ -356,14 +360,22 @@ mod tests {
 
     /// Does the shaper draw `cluster` without a missing glyph in the font `bytes`?
     fn shapes(bytes: &[u8], cluster: &str) -> bool {
-        let font = harfrust::FontRef::from_index(bytes, 0).unwrap();
-        let data = harfrust::ShaperData::new(&font);
-        let mut buffer = harfrust::UnicodeBuffer::new();
-        buffer.push_str(cluster);
-        buffer.guess_segment_properties();
-        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
-        assert!(!shaped.glyph_infos().is_empty());
-        shaped.glyph_infos().iter().all(|glyph| glyph.glyph_id != 0)
+        let face = ShapingFace::new(&FaceData::from_owned(Arc::new(bytes.to_vec()), 0), []).unwrap();
+        let hebrew = cluster.starts_with(|c| matches!(c, '\u{590}'..='\u{5FF}' | '\u{FB1D}'..='\u{FB4F}'));
+        let input = RunInput {
+            text: cluster,
+            source_start: 0,
+            pre_context: "",
+            post_context: "",
+            direction: if hebrew { RunDirection::RightToLeft } else { RunDirection::LeftToRight },
+            language: None,
+            features: &[],
+            character_clusters: false,
+            uppercase: false,
+        };
+        let glyphs = face.shape_run(&input, |c| c).unwrap();
+        assert!(!glyphs.is_empty());
+        glyphs.iter().all(|glyph| glyph.glyph_id != 0)
     }
 
     #[test]
@@ -379,12 +391,12 @@ mod tests {
             ("eẹệ\u{302}", "ê\u{323}\u{E0100}", false),
             // A Mongolian selector, unlike the others, lets the shaper take the letter apart.
             ("eẹệ\u{302}\u{180B}", "ê\u{323}\u{180B}", true),
-            // The shaper hides it and other characters that show nothing, but not U+180F or U+1BCA0.
+            // The shaper hides it and other characters that show nothing, but not U+1BCA0.
             ("a ", "a\u{1BCA0}", false),
             ("eẹệ\u{302}", "ê\u{323}\u{180B}", true),
             ("a ", "a\u{180B}", true),
             ("a ", "a\u{34F}", true),
-            ("a ", "a\u{180F}", false),
+            ("a ", "a\u{180F}", true),
             // These Indic letters stay whole.
             ("\u{930}\u{93C}\u{93F}", "\u{931}\u{93F}", false),
             ("\u{9A1}\u{9BC}\u{9BF}", "\u{9DC}\u{9BF}", false),
@@ -404,6 +416,15 @@ mod tests {
         let gsub = |script| vec![(b"GSUB", layout_table(script, None))];
         let gpos = |feature| vec![(b"GPOS", layout_table(b"hebr", feature))];
         let morx = || vec![(b"morx", vec![0, 2, 0, 0, 0, 0, 0, 0])];
+        // A table that declares `count` subtables and has none.
+        let kerx = |count: u32| (b"kerx", [2 << 16, count].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<u8>>());
+        let hebrew_gsub = |feature| (b"GSUB", layout_table(b"hebr", feature));
+        let hebrew_marks = || (b"GPOS", layout_table(b"hebr", Some(b"mark")));
+        // Chains that declare these numbers of subtables and have none.
+        let morx_chains = |counts: &[u32]| {
+            let chains = counts.iter().flat_map(|&count| [1, 16, 0, count]);
+            [2 << 16, counts.len() as u32].into_iter().chain(chains).flat_map(u32::to_be_bytes).collect::<Vec<u8>>()
+        };
         let (rra, rra_parts) = ("\u{931}\u{93F}", "\u{930}\u{93C}\u{93F}");
         let (yya, yya_parts) = ("\u{9DF}\u{9BF}", "\u{9AF}\u{9BC}\u{9BF}");
         // The shin dot composes before the dagesh.
@@ -427,7 +448,17 @@ mod tests {
             (vec![], "\u{5B7}\u{5BD}\u{FB1D}", "\u{5D9}\u{5B7}\u{5B4}\u{5BD}", false),
             (gpos(None), shin, shin_parts, true),
             (gpos(Some(b"mark")), shin, shin_parts, false),
-            (vec![(b"GSUB", layout_table(b"hebr", Some(b"mark")))], shin, shin_parts, false),
+            // Only a GPOS table for Hebrew places marks, and not beside a kerx table without a GSUB table.
+            (vec![hebrew_gsub(Some(b"mark"))], shin, shin_parts, true),
+            (vec![hebrew_gsub(Some(b"mark")), (b"GPOS", layout_table(b"hebr", None))], shin, shin_parts, false),
+            (vec![(b"GPOS", layout_table(b"DFLT", Some(b"mark")))], shin, shin_parts, true),
+            (vec![hebrew_marks(), kerx(0)], shin, shin_parts, true),
+            (vec![hebrew_gsub(None), hebrew_marks(), kerx(0)], shin, shin_parts, false),
+            // The shaper ignores a table with more than 1024 subtables.
+            (vec![hebrew_marks(), kerx(1024)], shin, shin_parts, true),
+            (vec![hebrew_marks(), kerx(1025)], shin, shin_parts, false),
+            (vec![(b"morx", morx_chains(&[1024]))], rra_parts, rra, true),
+            (vec![(b"morx", morx_chains(&[1024, 1]))], rra_parts, rra, false),
         ] {
             let bytes = font(characters, &tables);
             let rules = ShaperRules::in_font(&skrifa::FontRef::new(&bytes).unwrap(), cluster);

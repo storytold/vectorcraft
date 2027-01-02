@@ -1727,26 +1727,35 @@ fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
 /// ([`image_reaches_outline`]). The outline of a piece that does not hold the triangle it was cut with
 /// ([`vectorcraft_doc::NodeExtras::warp_outline`]) can also reach past the image by the overlap that the
 /// mesh was cut with ([`vectorcraft_doc::live::grown_cell_overlap`]). That is the overlap in the middle of
-/// those of all such pieces of the same image, when at least two of them share it. A piece whose image was
-/// shrunk has a larger one, and one whose image was moved has none, which counts as the largest.
+/// those of all such pieces of the same image, when at least two of them share it and the images of two of
+/// these meet along a side of their cells. A piece whose image was shrunk has a larger one, and one whose
+/// image was moved has none, which counts as the largest. Images that were all shrunk alike share an overlap,
+/// and no two of them meet.
 fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     /// The largest ratio of two overlaps that count as the same.
     const SAME: f64 = 1.01;
+    /// How far apart two images that meet can be, as a part of their overlap.
+    const APART: f64 = 0.01;
     let mut whole: Vec<bool> = pieces.iter().map(|piece| image_reaches_outline(piece)).collect();
     if !whole.contains(&false) {
         return whole;
     }
     // The overlaps of the pieces of each image, each with the place of its piece.
     let mut images: HashMap<&str, Vec<(f64, usize)>> = HashMap::new();
+    let mut cells: HashMap<usize, ImageCell> = HashMap::new();
     for (at, piece) in pieces.iter().enumerate().filter(|(_, piece)| piece.extras().warp_outline.is_none()) {
         let Some(NodeKind::Image(im)) = piece.warp_piece_image().map(|image| &image.kind) else { continue };
-        images.entry(im.key.as_str()).or_default().push((outline_overlap(piece).unwrap_or(f64::INFINITY), at));
+        let cell = outline_overlap(piece);
+        images.entry(im.key.as_str()).or_default().push((cell.as_ref().map_or(f64::INFINITY, |cell| cell.overlap), at));
+        cells.extend(cell.map(|cell| (at, cell)));
     }
     for overlaps in images.values_mut() {
-        overlaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        overlaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let Some(&(shared, _)) = overlaps.get(overlaps.len().saturating_sub(1) / 2) else { continue };
         let same = |overlap: f64| overlap <= shared * SAME && shared <= overlap * SAME;
-        if shared.is_finite() && overlaps.iter().filter(|(overlap, _)| same(*overlap)).nth(1).is_some() {
+        let mut alike: Vec<usize> = overlaps.iter().filter(|(overlap, _)| same(*overlap)).map(|(_, at)| *at).collect();
+        alike.sort_unstable();
+        if shared.is_finite() && cells_meet(alike.iter().filter_map(|at| cells.get(at)), shared * APART) {
             for &(_, at) in overlaps.iter().take_while(|(overlap, _)| *overlap <= shared * SAME) {
                 whole[at] = true;
             }
@@ -1755,13 +1764,90 @@ fn images_reach_outlines(pieces: &[&Node]) -> Vec<bool> {
     whole
 }
 
-/// How far the piece's outline reaches past a cell of its image that has the same incenter. `None`
-/// without such a cell, and for an outline that an effect reshapes or that is not a triangle.
-fn outline_overlap(piece: &Node) -> Option<f64> {
+/// The cell of a piece's image that the outline of the piece was made from.
+struct ImageCell {
+    /// How far the outline reaches past the cell, in points.
+    overlap: f64,
+    /// The corners of the cell, each as parts of the width and the height of the image, and where the image
+    /// of the piece puts it.
+    corners: [(craft_geom::Point, craft_geom::Point); 3],
+}
+
+/// The cell of the piece's image that has the same incenter as its outline, and how far the outline reaches
+/// past it. `None` without such a cell, and for an outline that an effect reshapes or that is not a triangle.
+fn outline_overlap(piece: &Node) -> Option<ImageCell> {
     let image = piece.warp_piece_image().filter(|image| !image.is_distorted_image())?;
     let NodeKind::Image(im) = &image.kind else { return None };
     let outline = piece.knockout_outline().filter(|outline| !has_visible_effects(outline))?;
-    vectorcraft_doc::live::grown_cell_overlap(im, straight_triangle(&clip_outline(outline)?.0)?)
+    let (overlap, corners) = vectorcraft_doc::live::grown_cell(im, straight_triangle(&clip_outline(outline)?.0)?)?;
+    let size = craft_geom::Affine::scale_non_uniform(f64::from(im.width), f64::from(im.height));
+    Some(ImageCell { overlap, corners: corners.map(|corner| (corner, im.xf * size * corner)) })
+}
+
+/// The two corners that a side of a cell joins, each as its place in the image in millionths of the image's size.
+type CellSide = [[i64; 2]; 2];
+
+/// Where the image of a piece puts the two ends of a side of its cell.
+type SideEnds = [craft_geom::Point; 2];
+
+impl ImageCell {
+    /// The three sides of the cell. The ends of each have the order of its corners.
+    fn sides(&self) -> [(CellSide, SideEnds); 3] {
+        let key = |corner: craft_geom::Point| [corner.x, corner.y].map(|v| (v * 1e6).round() as i64);
+        [(0, 1), (1, 2), (2, 0)].map(|(from, to)| {
+            let mut side = [self.corners[from], self.corners[to]];
+            side.sort_unstable_by_key(|(corner, _)| key(*corner));
+            (side.map(|(corner, _)| key(corner)), side.map(|(_, place)| place))
+        })
+    }
+}
+
+/// Sides of cells in squares by the places of both of their ends.
+struct PlacedSides {
+    /// The width of a square, in points: more than twice as far as two sides that meet are apart.
+    width: f64,
+    squares: HashMap<(CellSide, [i64; 4]), Vec<SideEnds>>,
+}
+
+impl PlacedSides {
+    /// For sides that meet when they are at most `apart` points from each other.
+    fn new(apart: f64) -> Self {
+        /// The least width of a square, in points.
+        const LEAST: f64 = 1e-6;
+        Self { width: (3.0 * apart).max(LEAST), squares: HashMap::new() }
+    }
+
+    /// The square of `ends`, and the step to the next square on the nearer side in each direction.
+    fn square(&self, ends: SideEnds) -> ([i64; 4], [i64; 4]) {
+        let at = [ends[0].x, ends[0].y, ends[1].x, ends[1].y].map(|v| v / self.width);
+        (at.map(|v| v.floor() as i64), at.map(|v| if v - v.floor() < 0.5 { -1 } else { 1 }))
+    }
+
+    fn add(&mut self, side: CellSide, ends: SideEnds) {
+        self.squares.entry((side, self.square(ends).0)).or_default().push(ends);
+    }
+
+    /// The places of `side` in the squares that hold all those that meet `ends`.
+    fn near(&self, side: CellSide, ends: SideEnds) -> impl Iterator<Item = &SideEnds> {
+        let (own, step) = self.square(ends);
+        (0..16_u32).flat_map(move |next| {
+            let square = std::array::from_fn(|i| if (next >> i) & 1 == 1 { own[i].saturating_add(step[i]) } else { own[i] });
+            self.squares.get(&(side, square)).into_iter().flatten()
+        })
+    }
+}
+
+/// Do two of `cells`, those of pieces of one image, have a side in common that their images put in one place,
+/// at most `apart` points from each other? Copies of a mesh have the same sides in other places.
+fn cells_meet<'a>(cells: impl Iterator<Item = &'a ImageCell>, apart: f64) -> bool {
+    let mut placed = PlacedSides::new(apart);
+    for (side, ends) in cells.flat_map(ImageCell::sides).filter(|(_, ends)| ends.iter().all(|end| end.is_finite())) {
+        if placed.near(side, ends).any(|other| ends.iter().zip(other).all(|(a, b)| a.distance(*b) <= apart)) {
+            return true;
+        }
+        placed.add(side, ends);
+    }
+    false
 }
 
 /// Whether the object has a visible effect of its own or on a fill or stroke.
@@ -2143,7 +2229,7 @@ impl WarpSeams {
     fn overlap(&self, below: usize, above: usize) -> Option<(&SeamPiece, &SeamPiece, Vec<craft_geom::Point>)> {
         let a = self.pieces.get(below)?.as_ref()?;
         let b = self.pieces.get(above)?.as_ref()?;
-        Some((a, b, convex_intersection(&a.shape, &b.shape)))
+        Some((a, b, convex_overlap(&a.shape, &b.shape)))
     }
 
     /// Whether the upper image leaves the overlap uncovered or either image has translucent pixels nearby.
@@ -2277,7 +2363,7 @@ struct ElementSeamSource<'a> {
 impl<'a> ElementSeams<'a> {
     /// The most pairs compared for each element, on average.
     const PAIRS_PER_ELEMENT: usize = 512;
-    /// The comparisons of a corner of one piece with a side of the other that count as one more pair.
+    /// The comparisons of a corner with a side ([`overlap_work`]) that count as one more pair.
     const CORNERS_PER_PAIR: usize = 64;
     /// The most pixels looked at for one group.
     const MAX_PIXELS: usize = 256 << 20;
@@ -2323,10 +2409,9 @@ impl<'a> ElementSeams<'a> {
             entry.source.get_or_init(|| reader.source(entry.node)).as_ref()
         };
         let (Some(a), Some(b)) = (source(below), source(above)) else { return false };
-        let corners = a.shape.len().saturating_mul(b.shape.len());
-        let Some(left) = self.left.get().checked_sub(corners / Self::CORNERS_PER_PAIR) else { return false };
+        let Some(left) = self.left.get().checked_sub(overlap_work(&a.shape, &b.shape) / Self::CORNERS_PER_PAIR) else { return false };
         self.left.set(left);
-        let overlap = convex_intersection(&a.shape, &b.shape);
+        let overlap = convex_overlap(&a.shape, &b.shape);
         if signed_area(&overlap).abs() == 0.0 {
             return true;
         }
@@ -2405,8 +2490,20 @@ pub(crate) fn signed_area(poly: &[craft_geom::Point]) -> f64 {
     poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*a - *from).cross(*b - *from)).sum()
 }
 
+/// The intersection of convex polygons `a` and `b`, in whichever order takes less work: the sides of the
+/// one with fewer corners cut the other.
+fn convex_overlap(a: &[craft_geom::Point], b: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
+    if a.len() < b.len() { convex_intersection(b, a) } else { convex_intersection(a, b) }
+}
+
+/// The most corners that [`convex_overlap`] of `a` and `b` looks at. Each side that cuts can add a corner to
+/// what the next one cuts.
+fn overlap_work(a: &[craft_geom::Point], b: &[craft_geom::Point]) -> usize {
+    a.len().min(b.len()).saturating_mul(a.len().saturating_add(b.len()))
+}
+
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they
-/// do not overlap).
+/// do not overlap). Takes the corners of `subject`, and those that the cuts add, once for each side of `clip`.
 pub(crate) fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
     let orientation = signed_area(clip).signum();
     if orientation == 0.0 {
@@ -2807,8 +2904,41 @@ mod warp_tests {
         }
     }
 
-    /// Two pieces with the same overlap whose images were shrunk by the same amount do not count as covered.
-    /// Without the triangles they were cut with, the overlap that they share counts as that of the mesh.
+    /// A side of a cell is compared only with the places of that side close to it, also among copies that lie
+    /// above one another or turn about one corner. Two cells meet up to the given distance, wherever the squares
+    /// that the sides are found by begin.
+    #[test]
+    fn sides_of_cells_are_compared_with_those_close_to_them() {
+        const APART: f64 = 0.05;
+        let cell = |xf: Affine| {
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)].map(Point::from);
+            ImageCell { overlap: 5.0, corners: corners.map(|corner| (corner, xf * (corner.to_vec2() * 100.0).to_point())) }
+        };
+        let above: Vec<ImageCell> = (0..300).map(|i| cell(Affine::translate((0.0, 200.0 * f64::from(i))))).collect();
+        let turned: Vec<ImageCell> = (0..300).map(|i| cell(Affine::rotate(0.02 * f64::from(i)))).collect();
+        for (what, cells) in [("above one another", above), ("turned about a corner", turned)] {
+            let mut placed = PlacedSides::new(APART);
+            let mut compared = 0;
+            for (side, ends) in cells.iter().flat_map(ImageCell::sides) {
+                compared += placed.near(side, ends).count();
+                placed.add(side, ends);
+            }
+            assert_eq!(compared, 0, "{what}");
+            assert!(!cells_meet(cells.iter(), APART), "{what}");
+        }
+        for start in [-0.15, -0.07, 0.0, 0.01, 0.07, 0.08, 0.14] {
+            for (moved, meet) in [(0.0, true), (0.049, true), (-0.049, true), (0.051, false), (-0.051, false)] {
+                for along in [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)] {
+                    let cells = [start, start + moved].map(|by| cell(Affine::translate(along * by)));
+                    assert_eq!(cells_meet(cells.iter(), APART), meet, "from {start} by {moved} along {along:?}");
+                }
+            }
+        }
+    }
+
+    /// Two pieces with the same overlap whose images were shrunk by the same amount do not count as covered,
+    /// with or without the triangles they were cut with. Images that were not shrunk meet along the side that
+    /// the pieces share, so those count, also when they were all scaled with their outlines.
     #[test]
     fn equally_shrunken_images_leave_their_outlines_uncovered() {
         let mut pieces = halves("pic", 0.5);
@@ -2821,7 +2951,27 @@ mod warp_tests {
         for piece in &mut pieces {
             piece.extras_mut().warp_outline = None;
         }
-        assert_eq!(whole(&pieces), [true, true]);
+        assert_eq!(whole(&pieces), [false, false]);
+
+        for scale in [1.0, 10.0] {
+            let mut pieces = halves("pic", 5.0);
+            for piece in &mut pieces {
+                piece.extras_mut().warp_outline = None;
+                piece.transform(Affine::scale(scale), true);
+            }
+            assert_eq!(whole(&pieces), [true, true], "scale {scale}");
+            let beside = pieces.iter().map(|piece| {
+                let mut piece = piece.clone();
+                piece.transform(Affine::translate((10_000.0, 0.0)), true);
+                piece
+            });
+            let mixed: Vec<Node> = pieces.iter().cloned().zip(beside).flat_map(|(piece, copy)| [piece, copy]).collect();
+            assert_eq!(whole(&mixed), [true; 4], "scale {scale}, the pieces of two copies in turn");
+            for piece in &mut pieces {
+                shrink_image(piece, 0.98);
+            }
+            assert_eq!(whole(&pieces), [false, false], "scale {scale}, shrunk");
+        }
     }
 
     /// The pieces of a warped image that were scaled out of proportion count as covered, one by one too,
@@ -2990,7 +3140,7 @@ mod warp_tests {
             let angle = |i: u32| std::f64::consts::TAU * f64::from(i) / f64::from(corners);
             (0..corners).map(|i| craft_geom::Point::new(x + angle(i).cos(), angle(i).sin())).collect()
         };
-        for (corners, compared) in [(64, true), (640, false)] {
+        for (corners, compared) in [(64, true), (200, false), (640, false)] {
             let mut seams = ElementSeams::new(&doc, &[a, b], None, false, false);
             assert!(seams.covers(0, 1));
             for (entry, x) in seams.sources.iter_mut().zip([0.0, 1000.0]) {
@@ -2998,5 +3148,13 @@ mod warp_tests {
             }
             assert_eq!(seams.covers(0, 1), compared, "{corners} corners");
         }
+
+        // The sides of the triangle cut the ring inside it in either order, and the other way around the
+        // corners would add up.
+        let (inner, triangle) = (ring(0.0, 100), ring(0.0, 3).iter().map(|p| Affine::scale(4.0) * *p).collect::<Vec<_>>());
+        for overlap in [convex_overlap(&inner, &triangle), convex_overlap(&triangle, &inner)] {
+            assert_eq!(overlap, inner);
+        }
+        assert_eq!([overlap_work(&inner, &triangle), overlap_work(&triangle, &inner)], [309, 309]);
     }
 }

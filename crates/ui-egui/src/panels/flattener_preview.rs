@@ -29,7 +29,7 @@ use craft_geom::{Affine, Rect as DRect};
 use egui::load::SizedTexture;
 use egui::{Ui, vec2};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
@@ -216,38 +216,42 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// `ui.flattenerPreview {highlight?, overprints?, preset?, options?, showOptions?}`: set the panel's
-/// settings (a preset loads its options, then `options` adjust them), show the panel and refresh.
+/// settings (a preset loads its options, then `options` adjust them), show the panel and refresh. An
+/// unknown setting and one of the wrong type are errors and change nothing.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::menus::{only_params, opt_bool, opt_text};
+    only_params(p, &["highlight", "overprints", "preset", "options", "showOptions"])?;
     let mut set = app.ui.flattener_preview.clone();
-    if let Some(h) = p.get("highlight").and_then(Value::as_str) {
+    if let Some(h) = opt_text(p, "highlight")? {
         set.highlight = Highlight::parse(h).ok_or_else(|| format!("unknown highlight `{h}`"))?;
     }
-    if let Some(o) = p.get("overprints").and_then(Value::as_str) {
+    if let Some(o) = opt_text(p, "overprints")? {
         set.overprints = Overprints::parse(o).ok_or_else(|| format!("unknown overprints `{o}` (preserve, simulate or discard)"))?;
     }
-    if let Some(name) = p.get("preset").and_then(Value::as_str) {
+    if let Some(name) = opt_text(p, "preset")? {
         let preset = app.session.flattener_preset(name).ok_or_else(|| format!("unknown preset `{name}` (see flattener.presets.list)"))?;
         (set.preset, set.options) = (preset.name, preset.options);
     }
-    if let Some(o) = p.get("options") {
-        set.options = app.session.flatten_options(&json!({ "options": merged(&set.options, o) }))?;
+    if let Some(o) = p.get("options").filter(|o| !o.is_null()) {
+        let over = o.as_object().ok_or("`options` must be an object")?;
+        set.options = app.session.flatten_options(&json!({ "options": merged(&set.options, over)? }))?;
     }
-    if let Some(b) = p.get("showOptions").and_then(Value::as_bool) {
+    if let Some(b) = opt_bool(p, "showOptions")? {
         set.show_options = b;
     }
     app.ui.flattener_preview = set;
-    app.ui.open_panel = Some(ID.into());
-    crate::panel_docking::show_panels(app);
+    crate::panel_docking::reveal_panel(app, ID)?;
     refresh(app)
 }
 
-/// `base` with the keys of `over` set.
-fn merged(base: &FlattenOptions, over: &Value) -> Value {
-    let mut v = serde_json::to_value(base).unwrap_or_default();
-    if let (Some(m), Some(o)) = (v.as_object_mut(), over.as_object()) {
-        m.extend(o.iter().map(|(k, x)| (k.clone(), x.clone())));
+/// `base` with the keys of `over` set. A key that names no option is an error.
+fn merged(base: &FlattenOptions, over: &Map<String, Value>) -> Result<Value, String> {
+    let mut options = serde_json::to_value(base).unwrap_or_default();
+    for (key, value) in over {
+        let option = options.get_mut(key).ok_or_else(|| format!("unknown option `{key}`"))?;
+        *option = value.clone();
     }
-    v
+    Ok(options)
 }
 
 /// Whether the snapshot is behind the document or the settings.
@@ -692,9 +696,10 @@ mod tests {
         frame(&mut app);
         assert!(app.flattener_preview.shot.is_some(), "a first look refreshes");
         assert!(app.flattener_preview.drawn.borrow().tex.is_some(), "the preview is drawn");
+        assert!(!crate::panel_docking::visible(&app, ID), "the panel is closed before the command");
         let v = command(&mut app, &json!({"highlight": "allAffected"})).unwrap();
         assert_eq!(v["counts"]["allAffected"], 2);
-        assert_eq!(app.ui.open_panel.as_deref(), Some(ID));
+        assert!(crate::panel_docking::visible(&app, ID), "the command shows the panel");
         let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
         let shot = shot.as_ref().unwrap();
         let r = renderer.get_or_insert_with(Default::default);
@@ -733,6 +738,30 @@ mod tests {
         // The settings persist with the UI state.
         let back: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
         assert_eq!(back.flattener_preview, app.ui.flattener_preview);
+    }
+
+    /// An unknown setting and one of the wrong type are refused: the panel stays closed and keeps the settings it had.
+    #[test]
+    fn a_wrong_setting_is_refused() {
+        let mut app = app();
+        let before = app.ui.flattener_preview.clone();
+        for (params, error) in [
+            (json!([]), "the params must be an object, not []"),
+            (json!({"highlight": 1}), "`highlight` must be a string"),
+            (json!({"overprints": true}), "`overprints` must be a string"),
+            (json!({"preset": ["low"]}), "`preset` must be a string"),
+            (json!({"options": []}), "`options` must be an object"),
+            (json!({"options": {"balnce": 90}}), "unknown option `balnce`"),
+            (json!({"preset": "low", "options": {"balance": "90"}}), "invalid type: string \"90\", expected f64"),
+            (json!({"options": {"balance": 900}}), "balance must be between 0 and 100"),
+            (json!({"options": {"lineArtPpi": 0}}), "resolutions must be between 1 and 2400 ppi"),
+            (json!({"showOption": true}), "unknown parameter `showOption`; the command takes: highlight, overprints, preset, options, showOptions"),
+            (json!({"showOptions": "true"}), "`showOptions` must be true or false"),
+        ] {
+            assert_eq!(command(&mut app, &params).unwrap_err(), error);
+            assert_eq!(app.ui.flattener_preview, before, "{params}");
+            assert!(!crate::panel_docking::visible(&app, ID), "{params}");
+        }
     }
 
     /// A snapshot stays current only while its stroke trimming setting matches.

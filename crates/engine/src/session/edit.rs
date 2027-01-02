@@ -2502,8 +2502,8 @@ impl Session {
     /// build on each other. A preview that starts from `start`, the interaction's paints or the inherited ones, begins a
     /// new run of them. `last` holds the paints before the run so far and those its last preview left: a field that no
     /// longer holds what that preview left was changed outside the previews. With `reorders_stops`, this preview or the
-    /// last one gives a gradient's stops another order ([`cmd::gradient::reorders_stops`]), so this one starts from the
-    /// paints before the run.
+    /// last one is an edit that gives another gradient when it runs on its own result
+    /// ([`cmd::gradient::reorders_stops`]), so this one starts from the paints before the run.
     fn start_preview_paint(
         &mut self,
         start: Option<&vectorcraft_tools::PaintDefaults>,
@@ -2934,7 +2934,8 @@ impl Session {
         let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
         let origins = std::mem::take(&mut it.origins);
-        let replaced_effects = std::mem::take(&mut it.replaced_effects);
+        let mut replaced_effects = std::mem::take(&mut it.replaced_effects);
+        let newest_step = st.history.undo.last().map(crate::HistoryEntry::serial);
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2979,7 +2980,9 @@ impl Session {
             self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
-        self.unwatch_effects(&replaced_effects);
+        // A commit that changed nothing makes no undo step, and an effect that is not watched is noted only for one.
+        replaced_effects.retain(|slot| edited || self.watched_effects.contains_key(slot));
+        self.unwatch_effects(&replaced_effects, &[(uid, newest_step)]);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let mut entry = preview_with_direct(preview, direct);
         if repeat_preview_transform && entry.0 == "command.batch" {
@@ -3736,8 +3739,9 @@ pub(crate) fn retain_drag_items(params: &mut Value, keep: impl Fn(NodeId) -> boo
             let id = if key == "ids" { item.as_u64() } else { item.get("id").and_then(Value::as_u64) };
             id.map(NodeId).is_none_or(&keep)
         });
-        // Joined anchors and mesh points can move alongside the selection.
-        left &= !list.is_empty() || matches!(key.as_str(), "with" | "meshPoints");
+        // Joined anchors and mesh points can move alongside the selection, and the anchors that share the
+        // edited curve follow it.
+        left &= !list.is_empty() || matches!(key.as_str(), "with" | "meshPoints" | "follow");
     }
     left
 }

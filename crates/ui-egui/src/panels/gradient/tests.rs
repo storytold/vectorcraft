@@ -38,13 +38,15 @@ fn ramps_of(app: &VectorcraftApp, ids: [NodeId; 2]) -> [Vec<GradientStop>; 2] {
     })
 }
 
-/// The stop shown as selected, as the gradient stop popover names it to the Color panel. The ramps of [`two_ramps`]
-/// differ, so the Fill proxy shows "?" and the Color panel's own target names no stop.
+/// The Color panel's target with [`two_ramps`] selected: the stop shown as selected. The ramps differ, so the Fill proxy
+/// shows "?".
 fn shown_stop_target(app: &VectorcraftApp) -> crate::panels::color::Target {
     use crate::panels::color::{Target as ColorTarget, target_now};
-    assert!(matches!(target_now(app), ColorTarget::Paint(None, None)), "the two ramps differ");
+    assert!(crate::panels::mixed_paints_now(app).0, "the two ramps differ");
     let index = app.session.shown_stop().expect("a stop is selected");
-    ColorTarget::stop(app, crate::panels::active_paint(app), index)
+    let target = target_now(app);
+    assert!(matches!(target, ColorTarget::Stop { index: at, .. } if at == index), "the Color panel edits the selected stop");
+    target
 }
 
 /// `ramps` with stop 1 of each put at `offset`, after its other stops before that offset.
@@ -55,6 +57,25 @@ fn with_moved_stops(mut ramps: [Vec<GradientStop>; 2], offset: f32) -> [Vec<Grad
         stops.insert(to, GradientStop { offset, ..stop });
     }
     ramps
+}
+
+/// Where [`two_moved_ramps`] puts the selected stop.
+const MOVED_TO: f32 = 0.55;
+
+/// [`two_ramps`] after an edit that moves their selected stop to [`MOVED_TO`]. It passes a neighbor in the second ramp
+/// only, so the stops moved together have the indices 1 and 2.
+fn two_moved_ramps() -> (VectorcraftApp, [NodeId; 2]) {
+    let (mut app, ids) = two_ramps();
+    let moved = with_moved_stops(ramps_of(&app, ids), MOVED_TO);
+    edit_stop(&mut app, 1, json!({"offset": MOVED_TO}), true, Some(1), Live::Released).unwrap();
+    assert_eq!(ramps_of(&app, ids), moved);
+    assert_eq!(moved.map(|ramp| moved_stop(&ramp)), [1, 2]);
+    (app, ids)
+}
+
+/// The index of the stop at [`MOVED_TO`].
+fn moved_stop(ramp: &[GradientStop]) -> usize {
+    ramp.iter().position(|stop| stop.offset == MOVED_TO).expect("the ramp has the moved stop")
 }
 
 /// While a plug-in run holds the documents, the panel's edits of a freeform point, of the gradient's type and of a paint
@@ -224,13 +245,23 @@ fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     assert_eq!(app.session.active().unwrap().doc.swatches.len(), before + 1);
 }
 
+/// A color dropped beside the stops adds an opaque stop to each selected gradient, which keeps its other stops, and
+/// selects it.
 #[test]
-fn a_colour_dropped_beside_the_stops_adds_an_opaque_stop() {
-    let mut g = Gradient::default();
-    g.stops[1].opacity = 0.5;
-    let red = Color::rgb(1.0, 0.0, 0.0);
-    let (v, i) = drop_color(&g, 0.3, red, None);
-    assert_eq!((v.len(), i, v[1].color, v[1].offset, v[1].opacity), (3, 1, red, 0.3, 1.0));
+fn a_color_dropped_beside_the_stops_adds_an_opaque_stop_to_each_selected_ramp() {
+    let (mut app, ids) = two_ramps();
+    let before = ramps_of(&app, ids);
+    let magenta = Color::rgb(1.0, 0.0, 1.0);
+    let shown = current(&app).unwrap().gradient.stops;
+    add_dropped(&mut app, &shown, 0.3, magenta, None).unwrap();
+    for (before, mut after) in before.into_iter().zip(ramps_of(&app, ids)) {
+        let at = after.iter().position(|stop| stop.offset == 0.3).expect("a stop where the color was dropped");
+        let added = after.remove(at);
+        assert_eq!((added.color, added.opacity), (magenta, 1.0));
+        assert_eq!(after, before, "the other stops stay");
+    }
+    let selected = app.session.selected_stop().expect("the added stop is selected");
+    assert_eq!(current(&app).unwrap().gradient.stops[selected].color, magenta);
 }
 
 /// In a CMYK document an RGB swatch's color applied to the selected stop or freeform point
@@ -2775,6 +2806,38 @@ fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
     assert_eq!(ramps_of(&app, ids), original);
 }
 
+/// A drag keeps one move and one color step, even when the bar skips the first selected gradient.
+#[test]
+fn repeated_color_previews_replace_the_color_step_after_a_move() {
+    for contour_first in [false, true] {
+        let (mut app, ids) = two_ramps();
+        if contour_first {
+            let contour = app.run("shape.rectangle", json!({"x": 130, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+            app.run("paint.editGradient", json!({"kind": "contour", "stops": four_stops(), "stroke": false})).unwrap();
+            app.run("select.set", json!({"ids": [contour, ids[0].0, ids[1].0]})).unwrap();
+        }
+        app.select_tool("gradient");
+        let original = ramps_of(&app, ids);
+        let at = move_shown_stop(&mut app, &original[0], 1, MOVED_TO, Live::Dragging);
+        assert_eq!(at, 1);
+        assert_eq!(ramps_of(&app, ids), with_moved_stops(original.clone(), MOVED_TO));
+        for hex in ["#ff00ff", "#00ffff", "#008000"] {
+            edit_stop(&mut app, at, json!({"color": hex}), true, None, Live::Dragging).unwrap();
+            let preview = app.session.doc().unwrap().interaction.as_ref().unwrap().preview.as_ref().unwrap();
+            assert_eq!(preview.0, "command.batch");
+            let steps = preview.1["commands"].as_array().unwrap();
+            assert_eq!(steps.len(), 2, "contour first: {contour_first}, color: {hex}");
+            assert_eq!(steps[0]["params"]["countIn"], json!(usize::from(contour_first)));
+            assert_eq!(steps[1]["params"]["stop"]["offset"], json!(MOVED_TO));
+            let mut expected = original.clone();
+            for ramp in &mut expected {
+                ramp[1].set_color(Color::from_hex(hex).unwrap(), None);
+            }
+            assert_eq!(ramps_of(&app, ids), with_moved_stops(expected, MOVED_TO));
+        }
+    }
+}
+
 /// A stop dragged along the slider past its neighbor moves in each selected ramp, which keeps its other stops.
 #[test]
 fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {
@@ -2791,6 +2854,306 @@ fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {
     assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
     rig.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(ramps_of(&rig.app(), ids), original);
+}
+
+/// A marker dragged away and back to its place edits no ramp: the other ramp has that stop, or that midpoint, elsewhere.
+#[test]
+fn a_marker_dragged_back_to_its_place_leaves_each_selected_ramp_as_it_was() {
+    let cases = [
+        ("a stop moved along the slider", "Color stop 2 of 4", vec2(30.0, 0.0), (Some(1), None)),
+        ("a stop pulled off the slider", "Color stop 2 of 4", vec2(0.0, 300.0), (Some(1), None)),
+        ("a diamond", "Midpoint 2", vec2(10.0, 0.0), (None, Some(1))),
+    ];
+    for (what, marker, by, selected) in cases {
+        let (mut app, ids) = two_ramps();
+        app.run("paint.editGradient", json!({"ids": [ids[1].0], "stop": {"index": 1, "midpoint": 0.3}, "stroke": false})).unwrap();
+        let original = ramps_of(&app, ids);
+        let (undo, ran) = (app.session.doc().unwrap().history.undo.len(), app.session.journal.len());
+        let mut rig = Rig::new(app);
+        let from = rig.at(marker);
+        rig.fixture.drag_hold_at(from, by);
+        let away = ramps_of(&rig.app(), ids);
+        assert!(away[0] != original[0] && away[1] != original[1], "{what}: the drag shows the change in both ramps");
+
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        assert_eq!(ramps_of(&rig.app(), ids), original, "{what}, held at its place");
+
+        rig.fixture.release_at(from);
+        let app = rig.app();
+        assert_eq!(ramps_of(&app, ids), original, "{what}, released at its place");
+        assert!(!app.session.in_interaction(), "{what}: the release ends the preview");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{what} adds no undo step");
+        let edits = app.session.journal.since(ran).iter().filter(|(command, _)| !command.starts_with("gradient.select")).collect::<Vec<_>>();
+        assert_eq!(edits, Vec::<&(String, Value)>::new(), "{what} runs no edit");
+        assert_eq!((app.session.selected_stop(), app.session.selected_gradient_midpoint()), selected, "{what} stays selected");
+    }
+}
+
+/// On the slider a click adds a stop, an Alt drag copies one or exchanges its color with that of the stop it ends on, and
+/// a drag off the slider removes one. Each selected ramp keeps its other stops, and the gesture is one undo step.
+#[test]
+fn a_slider_gesture_edits_one_stop_of_each_selected_ramp() {
+    type Gesture = fn(&mut Rig);
+    type Change = fn(&mut Vec<GradientStop>, f32);
+    /// Halfway between the last two stops on the slider.
+    fn gap(rig: &Rig) -> Pos2 {
+        let (from, to) = (rig.at("Color stop 3 of 4"), rig.at("Color stop 4 of 4"));
+        from + (to - from) * 0.5
+    }
+    fn alt_drag(rig: &mut Rig, to: Pos2) {
+        let from = rig.at("Color stop 2 of 4");
+        rig.fixture.hold(Modifiers::ALT);
+        rig.drag(from, to);
+        rig.fixture.hold(Modifiers::NONE);
+    }
+    let cases: [(&str, Gesture, Change); 4] = [
+        (
+            "a click",
+            |rig| {
+                let at = gap(rig);
+                rig.fixture.click_at(at).settle();
+            },
+            |ramp, offset| {
+                let (color, opacity) = Gradient::new(GradientKind::Linear, ramp.clone()).sample(offset);
+                ramp.insert(3, GradientStop { opacity, ..GradientStop::new(offset, color) });
+            },
+        ),
+        (
+            "an Alt drag to a place without a stop",
+            |rig| {
+                let to = gap(rig);
+                alt_drag(rig, to);
+            },
+            |ramp, offset| {
+                let copy = GradientStop { offset, ..ramp[1].clone() };
+                ramp.insert(3, copy);
+            },
+        ),
+        (
+            "an Alt drag onto the last stop",
+            |rig| {
+                let to = rig.at("Color stop 4 of 4");
+                alt_drag(rig, to);
+            },
+            |ramp, _| {
+                let (dragged, last) = (ramp[1].color, ramp[3].color);
+                ramp[1].color = last;
+                ramp[3].color = dragged;
+            },
+        ),
+        (
+            "a drag off the slider",
+            |rig| {
+                let from = rig.at("Color stop 2 of 4");
+                rig.drag(from, from + vec2(0.0, 300.0));
+            },
+            |ramp, _| {
+                ramp.remove(1);
+            },
+        ),
+    ];
+    for (what, gesture, change) in cases {
+        let (app, ids) = two_ramps();
+        let original = ramps_of(&app, ids);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut rig = Rig::new(app);
+        gesture(&mut rig);
+        let fourth = fill(&rig.app()).gradient.stops.get(3).map_or(1.0, |stop| stop.offset);
+        let mut expected = original.clone();
+        for ramp in &mut expected {
+            change(ramp, fourth);
+        }
+        assert_eq!(ramps_of(&rig.app(), ids), expected, "{what}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{what} is one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(ramps_of(&rig.app(), ids), original, "{what}, undone");
+    }
+}
+
+/// Insert adds a stop halfway to the next one, and an arrow key in the same pass moves it. The stop of each selected ramp
+/// has the color and opacity that the ramp shows where the stop was inserted. That is so when the slider shows one color from
+/// the second stop on, and when the minus key selects the second stop in the same pass.
+#[test]
+fn a_stop_moved_in_the_pass_that_inserts_it_keeps_the_color_of_its_first_place() {
+    let key = |key: Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let add = [Key::Insert, Key::ArrowRight].map(key).to_vec();
+    let step_and_add = [Key::Minus, Key::Insert, Key::ArrowRight].map(key).to_vec();
+    for (what, flat, selected, keys) in [
+        ("a fade", false, "Color stop 2 of 4", add.clone()),
+        ("one color", true, "Color stop 2 of 4", add),
+        ("one color, after a step back", true, "Color stop 3 of 4", step_and_add),
+    ] {
+        let (mut app, ids) = two_ramps();
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "opacity": 0.2}})).unwrap();
+        if flat {
+            for index in [1, 2, 3] {
+                let stop = json!({"index": index, "color": "#808080", "opacity": 0.5});
+                app.run("paint.editGradient", json!({"ids": [ids[0].0], "stop": stop})).unwrap();
+            }
+        }
+        let original = ramps_of(&app, ids);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let stops = fill(&app).gradient.stops;
+        assert_eq!(stops, original[0], "{what}: the slider shows the first ramp");
+        let from = ((stops[1].offset + stops[2].offset) / 2.0 * 1000.0).round() / 1000.0;
+        let to = from + 0.01;
+        let mut rig = Rig::new(app);
+        rig.click(selected);
+        rig.fixture.frame(keys).settle();
+        let expected = original.clone().map(|mut ramp| {
+            let (color, opacity) = Gradient::new(GradientKind::Linear, ramp.clone()).sample(from);
+            let at = ramp.iter().filter(|stop| stop.offset <= to).count();
+            ramp.insert(at, GradientStop { opacity, ..GradientStop::new(to, color) });
+            ramp
+        });
+        assert_eq!(ramps_of(&rig.app(), ids), expected, "{what}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{what}: the keys are one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(ramps_of(&rig.app(), ids), original, "{what}: undone");
+    }
+}
+
+/// A copy, a removal and an exchange of colors on the slider go to the stop that an earlier edit moved in each selected
+/// ramp, also when the move gave it another index in one of them.
+#[test]
+fn a_slider_edit_goes_to_the_stops_that_were_moved_together() {
+    type Edit = fn(&mut Vec<ColorStop>);
+    type Change = fn(&mut Vec<GradientStop>, usize);
+    let cases: [(&str, Edit, Change); 3] = [
+        (
+            "a copy",
+            |stops| {
+                let mut copy = stops[1];
+                copy.location = 0.8;
+                stops.insert(3, copy);
+            },
+            |ramp, moved| {
+                let copy = GradientStop { offset: 0.8, ..ramp[moved].clone() };
+                ramp.insert(3, copy);
+            },
+        ),
+        (
+            "a removal",
+            |stops| {
+                stops.remove(1);
+            },
+            |ramp, moved| {
+                ramp.remove(moved);
+            },
+        ),
+        (
+            "an exchange of colors",
+            |stops| {
+                let (first, second) = (stops[0].tag, stops[1].tag);
+                stops[0].tag = second;
+                stops[1].tag = first;
+            },
+            |ramp, moved| {
+                let (first, second) = (ramp[0].color, ramp[moved].color);
+                ramp[0].color = second;
+                ramp[moved].color = first;
+            },
+        ),
+    ];
+    for (what, edit, change) in cases {
+        let (mut app, ids) = two_moved_ramps();
+        let original = ramps_of(&app, ids);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let g = current(&app).expect("the panel shows a gradient").gradient;
+        let mut slider = editor_stops(&shown_stops(&app, &g.stops));
+        edit(&mut slider.color);
+        let colors = RampColors { spots: None, sampled: &[] };
+        write_ramp(&mut app, &g, &g.stops, &slider, &colors, None, Live::Released);
+        let mut expected = original.clone();
+        for ramp in &mut expected {
+            change(ramp, moved_stop(ramp));
+        }
+        assert_eq!(ramps_of(&app, ids), expected, "{what}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{what} is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(ramps_of(&app, ids), original, "{what}, undone");
+    }
+}
+
+/// Each control that edits the stop shown edits the stop that an earlier edit moved with it in the other selected ramp,
+/// also when the move gave that one another index. Both ramps keep their other stops.
+#[test]
+fn a_control_edits_the_stops_that_were_moved_together() {
+    use craft::color_ui::ui::ColorPanelCommand;
+    use craft::keymap::CommandRef;
+
+    use crate::panels::color::apply as apply_color;
+    use crate::panels::color_wheel::{Used, apply_typed, apply_used};
+    type Edit = fn(&mut Rig);
+    type Change = fn(&mut Vec<GradientStop>, usize);
+    fn blue() -> Color {
+        Color::from_hex("#0080ff").unwrap()
+    }
+    fn run(rig: &Rig, command: ColorPanelCommand) {
+        rig.app().run(&CommandRef::from(command).id, json!({})).unwrap();
+    }
+    let cases: [(&str, Edit, Change); _] = [
+        (
+            "a color picked in the Color panel",
+            |rig| {
+                let mut app = rig.app();
+                let target = shown_stop_target(&app);
+                apply_color(&mut app, &target, blue(), Live::Released, false);
+            },
+            |ramp, moved| ramp[moved].set_color(blue(), None),
+        ),
+        ("Invert", |rig| run(rig, ColorPanelCommand::Invert), |ramp, moved| ramp[moved].color = ramp[moved].color.invert_keep_model()),
+        ("Complement", |rig| run(rig, ColorPanelCommand::Complement), |ramp, moved| ramp[moved].color = ramp[moved].color.complement_keep_model()),
+        (
+            "a typed color value",
+            |rig| {
+                let mut app = rig.app();
+                let target = shown_stop_target(&app);
+                apply_typed(&mut app, &target, blue(), None);
+            },
+            |ramp, moved| ramp[moved].set_color(blue(), None),
+        ),
+        (
+            "a document color",
+            |rig| {
+                let mut app = rig.app();
+                let target = shown_stop_target(&app);
+                apply_used(&mut app, &target, &Used { color: blue(), hex: blue().to_hex(), count: 1, link: None }, false);
+            },
+            |ramp, moved| ramp[moved].set_color(blue(), None),
+        ),
+        (
+            "a swatch",
+            |rig| assert_eq!(recolor_selected(&mut rig.app(), blue(), &json!({})), Ok(true)),
+            |ramp, moved| {
+                ramp[moved].set_color(blue(), None);
+                ramp[moved].opacity = 1.0;
+            },
+        ),
+        ("Opacity", |rig| set_stop_opacity(&mut rig.app(), 1, 0.5, Live::Released).unwrap(), |ramp, moved| ramp[moved].opacity = 0.5),
+        ("Location", |rig| rig.type_into("Location", "57"), |ramp, moved| ramp[moved].offset = 0.57),
+        (
+            "Delete Stop",
+            |rig| rig.click("Delete Stop"),
+            |ramp, moved| {
+                ramp.remove(moved);
+            },
+        ),
+    ];
+    for (what, edit, change) in cases {
+        let (app, ids) = two_moved_ramps();
+        let original = ramps_of(&app, ids);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut rig = Rig::new(app);
+        edit(&mut rig);
+        let mut expected = original.clone();
+        for ramp in &mut expected {
+            change(ramp, moved_stop(ramp));
+        }
+        assert_ne!(expected[1], original[1], "{what} changes the second ramp");
+        assert_eq!(ramps_of(&rig.app(), ids), expected, "{what}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{what} is one undo step");
+    }
 }
 
 /// With nothing selected, a Location scrub moves the stop of the default fill from where the scrub began.
@@ -3007,9 +3370,7 @@ fn a_joined_location_recolor_preserves_tracking_only_for_its_target() {
             if outcome == "failure" {
                 return super::super::try_live_run(app, "Color", "paint.editGradient", json!({"angle": "invalid"}), Live::Released);
             }
-            let mut stops = fill(app).gradient.stops;
-            stops[index].set_color(Color::from_hex("#ff0000").unwrap(), None);
-            try_set_stops(app, &stops, true, if outcome == "open" { Live::Dragging } else { Live::Released })
+            edit_stop(app, index, json!({"color": "#ff0000"}), true, None, if outcome == "open" { Live::Dragging } else { Live::Released })
         });
         assert_eq!(result.is_err(), matches!(outcome, "failure" | "refused"));
         if matches!(outcome, "open" | "refused") {

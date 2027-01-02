@@ -817,6 +817,32 @@ fn the_eyedropper_samples_into_a_point_added_to_each_gradient_of_a_group() {
     assert_eq!(ramps(&s), sampled, "the sampled color goes to the added point of each gradient");
 }
 
+/// A color that the Eyedropper samples for the selected freeform point leaves a solid color that is selected with the
+/// gradient as it is.
+#[test]
+fn the_eyedropper_samples_into_a_point_selected_beside_a_solid_color() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, square) = freeform_rect();
+    let [source, solid] = [(500.0, "#00ff00"), (600.0, "#204060")].map(|(x, color)| {
+        let id = shape(&mut s, "shape.rectangle", x, 100.0, 50.0, 50.0);
+        run(&mut s, "paint.setFill", json!({"color": color}));
+        id
+    });
+    run(&mut s, "select.set", json!({"ids": [square.0, solid.0]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+    let [sampled, kept] = [source, solid].map(|id| node(&s, id).appearance.fill_paint());
+    let mut want = points(&s, square);
+    want.points[1].color = sampled.color().unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("freeformPoint", &json!("gradient"));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 525.0, 125.0), v).unwrap();
+    }
+    assert_eq!(points(&s, square), want);
+    assert_eq!(node(&s, solid).appearance.fill_paint(), kept);
+}
+
 /// A point picked to take a sampled color takes it also when type was laid out again in other fonts meanwhile.
 #[test]
 fn a_point_picked_for_the_eyedropper_stays_picked_while_type_is_laid_out_again() {
@@ -1084,6 +1110,7 @@ fn character_gradient_edits_keep_typing_until_an_edit_succeeds() {
         ("paint.freeform.setPoint", json!({"index": 0, "at": [150]}), "`at`"),
         ("paint.freeform.setPoint", json!({"index": 0, "spread": "wide"}), "`spread`"),
         ("paint.freeform.setPoint", json!({"index": 99, "opacity": 0.25}), "no point 99"),
+        ("paint.freeform.setPoint", json!({"index": 99, "opacity": 0.25, "skipMissing": true}), "no point 99"),
         ("paint.editGradient", json!({"kind": "bogus"}), "unknown gradient kind `bogus`"),
         ("paint.setGradientGeom", json!({"aspect": -100}), "a negative `aspect` applies to conic gradients"),
     ] {
@@ -1104,6 +1131,43 @@ fn character_gradient_edits_keep_typing_until_an_edit_succeeds() {
     assert_eq!(text_and_opacity(&s), (String::from("Freeform"), original.1));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(text_and_opacity(&s), original);
+}
+
+/// With `skipMissing`, a point edit of characters in two paints ends the typing when one of the paints has the point,
+/// and leaves the typing in progress when neither has it.
+#[test]
+fn a_point_edit_that_skips_some_characters_ends_the_typing_only_when_it_edits_others() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].clone();
+    let id = NodeId(text.as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 0, "caret": 2}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    s.tool_text("form", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 8}));
+    // The first characters in red, and the opacity of the first point of the last ones.
+    let paints = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = &node(s, id).kind else { panic!("expected text") };
+        let (first, last) = (&t.runs[0].style.fill, &t.runs[t.runs.len() - 1].style.fill);
+        let Paint::Gradient(g) = last else { panic!("expected a gradient fill") };
+        (first.clone(), g.freeform_on(t.local_bounds()).points[0].opacity)
+    };
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    assert_eq!(paints(&s), (red.clone(), 1.0));
+    assert!(s.typing_in_progress());
+
+    s.execute("paint.freeform.setPoint", &json!({"index": 99, "opacity": 0.25, "skipMissing": true})).unwrap_err();
+    assert!(s.typing_in_progress());
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo));
+
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.25, "skipMissing": true}));
+    assert!(!s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    assert_eq!(paints(&s), (red, 0.25));
 }
 
 /// The point and line commands refuse a point, line or segment of 2^32 + k, where k names one that

@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashSet};
 use craft_geom::{Rect, shapes};
 use serde_json::Value;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_flatten::expand::only_shapes;
 use vectorcraft_render::effects;
 
 use super::effectcmd::{FacesAround, held_by_faces};
@@ -18,6 +17,17 @@ use super::{EngineError, Result};
 /// when they left them all.
 const FACES_STAY: &str = "Some objects were left as they are because replacing them would change what a 3D effect around them draws \
      (expand the appearance of the object with that effect first)";
+
+/// Does a 3D effect build from the area of the members of `n`, in the paint of `n`? It does for a compound path and
+/// for a compound shape that paints. A compound shape without paint gives it the members in their own paint.
+fn joins_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape() && n.appearance.items.iter().any(effects::paints)
+}
+
+/// Does object `l` of `d` only give a 3D effect around it a shape, in an object that [`joins_members`]?
+fn only_shapes(d: &Document, l: &Node) -> bool {
+    d.ancestry(l.id).unwrap_or_default().into_iter().filter(|id| *id != l.id).any(|id| d.node(id).is_some_and(joins_members))
+}
 
 /// The paths and type found so far that stay as they are to keep the faces of the 3D effects around them.
 #[derive(Default)]
@@ -45,10 +55,11 @@ impl KeptFaces {
     }
 
     /// Is there a 3D effect around object `id` of `d` that builds faces, is there one that builds solids, and is
-    /// there a Revolve? The same art in the place of two objects with the same answers keeps the same paths and type.
-    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> [bool; 3] {
+    /// there a Revolve? And does the object only give them a shape ([`only_shapes`])? The same art in the place of two
+    /// objects with the same answers keeps the same paths and type.
+    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> ([bool; 3], bool) {
         let kinds: [fn(&str) -> bool; 3] = [effects::is_three_d, effects::is_solid_effect, effects::is_revolve];
-        kinds.map(|counts| self.around.hold_by(d, id, counts, || true))
+        (kinds.map(|counts| self.around.hold_by(d, id, counts, || true)), d.node(id).is_some_and(|n| only_shapes(d, n)))
     }
 
     /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around object `at` that builds
@@ -143,7 +154,7 @@ impl Unexpanded {
         if roots.iter().any(|id| faces.any_around(d, *id)) && baked() {
             for n in held_by_faces(d, roots).iter().filter_map(|id| d.node(*id)) {
                 n.walk(&mut |c| _ = stays.whole.insert(c.id));
-                if matches!(n.kind, NodeKind::Group { .. }) {
+                if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. }) {
                     n.walk(&mut |c| _ = stays.live.insert(c.id));
                 }
             }
@@ -152,10 +163,11 @@ impl Unexpanded {
     }
 
     /// Those in `art`, which takes the place of object `at` of `d`. An instance shows the art of its symbol with a
-    /// visible root, whether the root is hidden in the symbol or not.
+    /// visible root, whether the root is hidden in the symbol or not. None for an object in a compound shape
+    /// ([`only_shapes`]), where the art only gives shapes.
     pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Self {
         let mut stays = Self::default();
-        if faces.any_around(d, at) {
+        if faces.any_around(d, at) && !d.node(at).is_some_and(|n| only_shapes(d, n)) {
             stays.add(d, art, Some(at), faces);
         }
         stays
@@ -179,6 +191,10 @@ impl Unexpanded {
             _ => {
                 if n.is_compound_shape() {
                     self.add_path(d, n, place, faces);
+                    // `d` does not hold the art, so [`only_shapes`] can't tell that its members only give shapes.
+                    if at.is_some() && joins_members(n) {
+                        return;
+                    }
                 }
                 // Hidden members of the art give no faces. Those of the document are checked where they are.
                 for c in n.children().into_iter().flatten().filter(|c| at.is_none() || c.visible) {

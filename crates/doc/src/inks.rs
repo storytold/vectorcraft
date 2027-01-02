@@ -364,8 +364,7 @@ pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, row
         let (across, down) = (cells.0.max(along(cols, area.width(), b.width())), cells.1.max(along(rows, area.height(), b.height())));
         let (cw, ch) = (b.width() / f64::from(across), b.height() / f64::from(down));
         return smoothed_inks(b, (across, down), area, (cols, rows), |column, row| {
-            let (c, a) = field.sample(Point::new(b.x0 + (column as f64 + 0.5) * cw, b.y0 + (row as f64 + 0.5) * ch));
-            (c.inks(), a)
+            field.sample_inks(Point::new(b.x0 + (column as f64 + 0.5) * cw, b.y0 + (row as f64 + 0.5) * ch))
         });
     }
     if matches!(field.model(), Some(Model::Gray | Model::Rgb)) {
@@ -944,6 +943,26 @@ mod tests {
         }
         let (got, want) = (middle([gray, blue], true), Color::cmyk(c, m, y, k).to_rgba8(1.0));
         assert!(apart(got, want) <= 3, "two models: {got:?}, not {want:?}");
+    }
+
+    /// Between the box's edge and the centers of its outer cells, Lab colors separate into inks before they mix.
+    #[test]
+    fn pixels_beside_the_edge_mix_the_inks_of_lab_cells() {
+        let b = Rect::new(0.0, 0.0, 40.0, 40.0);
+        // The points are at the centers of the first two cells on the left edge, 1.25 pt a side. The pixel is
+        // as far down as three quarters of the way from the first to the second.
+        let colors = [Color::lab(0.0, 0.0, 0.0), Color::lab(100.0, 0.0, 0.0)];
+        let points =
+            [0.625, 1.875].into_iter().zip(colors).map(|(y, c)| FreeformPoint { spread: 0.0, ..FreeformPoint::new(Point::new(0.625, y), c) });
+        let f = Freeform { points: points.collect(), ..Default::default() };
+        let area = Rect::new(0.25, 1.5, 0.375, 1.625);
+        vectorcraft_color::cms::with_active(Arc::new(Cms::default()), || {
+            let [first, second] = colors.map(|c| c.inks());
+            let [c, m, y, k] = std::array::from_fn(|i| first[i] * 0.25 + second[i] * 0.75);
+            let want = Color::cmyk(c, m, y, k).to_rgba8(1.0);
+            assert_ne!(want, Color::lab(75.0, 0.0, 0.0).separated().to_rgba8(1.0), "the mixed color has other inks");
+            assert_eq!(freeform_pixels(&f, b, 1.0, area, (1, 1), true), want);
+        });
     }
 
     #[test]

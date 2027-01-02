@@ -193,7 +193,7 @@ impl Anchors {
             .collect();
         let bases = self.base_glyphs().map(|(ch, _)| glyph_id(ch)).collect();
         let table = MarkBasePosFormat1::new(marks.into_iter().collect(), bases, mark_array, BaseArray::new(records));
-        let to_base = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
+        let to_base = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table.into()]));
 
         // Each class has a lookup that skips the marks with no anchor of that class, so a mark below the base does not
         // come between two marks above it.
@@ -210,7 +210,7 @@ impl Anchors {
             let (marks, mark_array) = mark_table(&[class]);
             let set: BTreeSet<_> = marks.iter().chain(&holders).copied().collect();
             let table = MarkMarkPosFormat1::new(marks.into_iter().collect(), holders.into_iter().collect(), mark_array, Mark2Array::new(records));
-            let mut lookup = Lookup::new(LookupFlag::USE_MARK_FILTERING_SET, vec![table]);
+            let mut lookup = Lookup::new(LookupFlag::USE_MARK_FILTERING_SET, vec![table.into()]);
             lookup.mark_filtering_set = Some(glyph_sets.len() as u16);
             glyph_sets.push(set.into_iter().collect());
             pass.push(PositionLookup::MarkToMark(lookup));
@@ -654,13 +654,12 @@ mod tests {
 
     /// The advance and the offsets of each glyph in `text`.
     fn shape(bytes: &[u8], text: &str) -> Result<Vec<(i32, i32, i32)>, String> {
-        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
-        let data = harfrust::ShaperData::new(&font);
-        let mut buffer = harfrust::UnicodeBuffer::new();
+        let font = harfrust::Font::new(bytes.to_vec(), 0).ok_or("The font cannot be read.")?;
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
-        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
-        Ok(shaped.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset, glyph.y_offset)).collect())
+        harfrust::shape(&harfrust::ShaperFont::new(&font), &mut buffer, harfrust::ShapeOptions::new()).map_err(|e| e.to_string())?;
+        Ok(buffer.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset, glyph.y_offset)).collect())
     }
 
     /// The offsets of each glyph after the first in `text`, from the pen position after A.
@@ -853,17 +852,10 @@ mod tests {
         assert!(export(&letters, "Proof", "", "svg").is_err());
         for format in ["ttf", "otf"] {
             let bytes = export(&letters, "Proof", "AA -50", format)?;
-            let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
-            let data = harfrust::ShaperData::new(&font);
-            let shaper = data.shaper(&font).build();
             for (text, x, y) in [("A\u{300}", -210, 650), ("B\u{300}", -250, -100)] {
-                let mut sample = harfrust::UnicodeBuffer::new();
-                sample.push_str(text);
-                sample.guess_segment_properties();
-                let shaped = shaper.shape(sample, harfrust::ShapeOptions::new());
-                assert_eq!(shaped.glyph_positions().len(), 2);
-                let mark = &shaped.glyph_positions()[1];
-                assert_eq!((mark.x_offset, mark.y_offset, mark.x_advance), (x, y, 0));
+                let shaped = shape(&bytes, text)?;
+                assert_eq!(shaped.len(), 2);
+                assert_eq!(shaped[1], (0, x, y));
             }
         }
         let base = Rect::new(10., 0., 400., 600.).to_path(0.1);

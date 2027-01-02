@@ -20,11 +20,11 @@ use std::collections::VecDeque;
 use crate::color::{Gradient, GradientGeom, GradientPaint, Paint};
 use crate::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
 use crate::{GradientMesh, LineCap, LineJoin, MeshPoint, StepClusters, StrokeAlign, StrokeGradientMode, StrokeLayer};
-use craft_geom::FillRule;
+use craft_geom::{FillRule, PathData, SubPath};
 use kurbo::{Affine, BezPath, Point, Shape, Vec2};
 
 use super::width::{VertexMark, flatten, left, length, split_at_marked};
-use super::{aligned_width, arrow, cap_extent, is_closed, segments, subpaths, unit};
+use super::{aligned_width, arrow, cap_extent, is_closed, kept_region, segments, subpaths, unit};
 
 /// Largest stretch of a rib on a turn's bisector (1 / cos of half the turn, about 74°) before the
 /// corner gets a fan of ribs round its outside.
@@ -722,6 +722,39 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
     painted_slices(bp, rule, st, outlines, false, Slice::paint)
 }
 
+/// All that `outlines` paint, each filled with the non-zero rule, as one path to fill with that rule.
+/// Outlines that can't be united are subpaths next to each other, as is one too thin or too complex to
+/// clean up, which stays as it is and is repeated until no part of it that winds the other way can cancel
+/// the cleaned ones. Two that stay as they are can still cancel where such a part of one overlaps the other.
+/// An outline with a coordinate that is not finite is left out of several.
+fn slices_clip(outlines: &[BezPath]) -> BezPath {
+    if let [one] = outlines {
+        return one.clone();
+    }
+    let parts: Vec<(&BezPath, PathData)> =
+        outlines.iter().filter(|o| !o.elements().is_empty() && o.is_finite()).map(|o| (o, kept_region(o))).collect();
+    if parts.iter().all(|(_, region)| !region.is_empty())
+        && let Ok(united) = craft_pathops::try_stroke_region(outlines)
+    {
+        return united.to_bezpath();
+    }
+    // A clean region winds once around what it paints, so together they wind at most `clean` times.
+    let clean = parts.iter().filter(|(_, region)| !region.is_empty()).count();
+    let mut clip = BezPath::new();
+    for (outline, region) in parts {
+        let (mut part, copies) = if region.is_empty() { (PathData::from_bezpath(outline), clean + 1) } else { (region, 1) };
+        // Where parts that wind opposite ways overlap, the non-zero rule would leave a hole.
+        if part.subpaths.iter().map(SubPath::signed_area).sum::<f64>() < 0.0 {
+            part.reverse();
+        }
+        let part = part.to_bezpath();
+        for _ in 0..copies {
+            clip.extend(part.iter());
+        }
+    }
+    clip
+}
+
 /// [`written_slices`], whose colors keep their links to swatches with `in_inks`, each slice painted as
 /// `paint` gives it.
 fn painted_slices(
@@ -733,10 +766,7 @@ fn painted_slices(
     paint: fn(&Slice, &Gradient) -> Paint,
 ) -> Option<WrittenSlices> {
     let g = &st.path_gradient()?.gradient;
-    let clip = match outlines {
-        [one] => one.clone(),
-        _ => craft_pathops::stroke_region(outlines).to_bezpath(),
-    };
+    let clip = slices_clip(outlines);
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
     let (mut unrolled, mut simplified) = g.unrolled_simplified(vectorcraft_color::gradient::RunColors::Shown);
     let straightened = in_inks && unrolled.straightens(g);

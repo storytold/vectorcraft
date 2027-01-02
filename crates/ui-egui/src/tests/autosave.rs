@@ -444,6 +444,52 @@ fn a_canceled_changed_on_disk_question_is_not_asked_again_until_the_file_changes
     assert!(dirty(&app), "the document keeps its changes");
 }
 
+/// The timer asks before it replaces a data file that a command wrote over the document's own file. File › Save
+/// replaces that file without a question.
+#[test]
+fn an_automatic_save_asks_before_it_replaces_a_data_file() {
+    let d = dir("data-file");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.run("prefs.export", json!({"path": path})).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    let asked = round_asks_and_cancel(&mut app, 60.0, false);
+    let kept = std::fs::read(&path).unwrap() == data;
+    app.run("file.save", json!({})).unwrap();
+    io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    let questions = super::picks::open_dialogs(&app).len();
+    let replaced = std::fs::read(&path).unwrap() != data;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(asked, "the timer asks");
+    assert!(kept, "Cancel leaves the data file");
+    assert_eq!((questions, replaced, dirty(&app)), (0, true, false), "File › Save: (questions, file replaced, unsaved)");
+}
+
+/// The timer also asks when a command writes the data file while the automatic save compares the drawing.
+#[test]
+fn an_automatic_save_asks_about_a_data_file_written_while_it_compares() {
+    let d = dir("data-file-meanwhile");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    app.saves.hold_answers = true;
+    autosave::frame(&mut app, 60.0);
+    let comparing = io::save::checks_pending(&app);
+    app.run("prefs.export", json!({"path": path})).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    let questions = super::picks::open_dialogs(&app).len();
+    let kept = std::fs::read(&path).unwrap() == data;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(comparing, "the automatic save compares the file");
+    assert_eq!((questions, kept, dirty(&app)), (1, true, true), "(questions, data file kept, unsaved)");
+}
+
 #[test]
 fn a_question_canceled_on_file_save_is_not_asked_again_by_the_timer() {
     let d = dir("changed-canceled-save");

@@ -856,18 +856,12 @@ impl Field {
 }
 
 /// `type.highlightFontName`, `type.highlightFontSize`, `type.highlightKerning` and
-/// `type.highlightTracking`: show the Character panel if it is hidden (a shown one is activated,
-/// so its floating window comes forward), and give `field` the keyboard focus when the panel next
-/// draws it, a number field with its value selected (typing replaces it, Enter applies it).
-/// With no type selected the field sets new type. Without a document the panel shows, nothing takes
-/// the focus and the command fails. → `{field}`.
+/// `type.highlightTracking`: bring the Character panel into view ([`crate::panel_docking::reveal_panel`]), and give `field`
+/// the keyboard focus when the panel next draws it, a number field with its value selected (typing
+/// replaces it, Enter applies it). With no type selected the field sets new type. Without a document
+/// the panel shows, nothing takes the focus and the command fails. → `{field}`.
 pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value, String> {
-    // `window.panel` would hide a floating panel in front of its window, or an open flyout.
-    if crate::panel_docking::visible(app, "character") {
-        app.run("window.panel.activate", json!({"panel": "character"}))?;
-    } else {
-        crate::panel_docking::reveal_panel(app, "character")?;
-    }
+    crate::panel_docking::reveal_panel(app, "character")?;
     if char_style(app).is_none() {
         app.character_focus = None;
         return Err("select some type first".into());

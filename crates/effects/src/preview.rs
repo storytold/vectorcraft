@@ -68,7 +68,8 @@ use vectorcraft_doc::{
     SymbolBoxes,
 };
 
-use crate::brush_box::{brush_art_box_grown, shown_brush_art_box};
+use crate::adjust::has_inline_graphics;
+use crate::brush_box::{measurable_brush_art_box, shown_brush_art_box};
 use crate::geometry::Budget;
 use crate::group::has_own_paint;
 use crate::raster::drawn_rasterize;
@@ -861,13 +862,17 @@ fn makes_white_image(fx: &[RasterFx]) -> bool {
     fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.white && !r.clipping_mask))
 }
 
-/// Whether a member of `n`, at any depth, or a fill or stroke of `n` or of a member has an effect that makes
-/// an image on white ([`makes_white_image`]).
+/// Whether `n` holds type with inline graphics, whose art can make an image on white
+/// ([`makes_white_image`]), or a member of `n`, at any depth, or a fill or stroke of `n` or of a member has an
+/// effect that makes one.
 fn holds_white_image(n: &Node) -> bool {
     let mut holds = false;
     n.walk(&mut |c| {
         let white = |fx: &[Effect]| fx.iter().any(|e| e.id == crate::RASTERIZE) && makes_white_image(&raster_effects_of(fx, c.id.0));
-        holds = holds || (!std::ptr::eq(c, n) && white(&c.appearance.effects)) || c.appearance.items.iter().any(|i| white(i.effects()));
+        holds = holds
+            || has_inline_graphics(c)
+            || (!std::ptr::eq(c, n) && white(&c.appearance.effects))
+            || c.appearance.items.iter().any(|i| white(i.effects()));
     });
     holds
 }
@@ -2976,9 +2981,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// The box of the brush art that `n` draws ([`crate::brush_art_box`]), with the raster effects of its
     /// strokes and of the objects in `n`, and without those of `n` itself. The renderer gives an image the
-    /// room of that art, which can reach past the strokes it is drawn along. `None` when `n` draws none,
-    /// past [`MAX_BRUSH_ART`], and inside a brush piece, symbol art, or live object. A symbol instance
-    /// or live object includes its brush art when measured as a whole.
+    /// room of that art, which can reach past the strokes it is drawn along. Objects whose art cannot be
+    /// measured, such as those with a 3D effect, are left out. `None` when `n` draws none, past
+    /// [`MAX_BRUSH_ART`], and inside a brush piece, symbol art, or live object. A symbol instance or live
+    /// object includes its brush art when measured as a whole.
     fn brush_extent(&self, n: &Node) -> Option<Rect> {
         if n.opacity <= 0.0 || self.in_brush_piece.get() || self.in_symbol_art.get() || self.in_live_object.get() || !self.holds_brush(n) {
             return None;
@@ -3000,13 +3006,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
             pieces.iter().filter_map(|piece| self.brush_piece_extent(piece)).reduce(|a, b| a.union(b))
         };
         let grow = |b: Rect, fx: &[Effect], seed: u64| self.grown_extent(b, &raster_effects_of(fx, seed));
-        let art = brush_art_box_grown(self.symbols.document(), n, &mut left, &mut brush, &grow);
+        let art = measurable_brush_art_box(self.symbols.document(), n, &mut left, &mut brush, &grow);
         self.brush_art.set(left);
         let Ok(art) = art else {
             self.refuse();
             return None;
         };
-        art.flatten()
+        art
     }
 
     /// The box of a brush piece, including its effects and symbol art. A piece at zero opacity has
@@ -3359,10 +3365,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn add_held_images(&self, n: &Node, add: &mut dyn FnMut((BezPath, FillRule))) {
         if matches!(n.kind, NodeKind::Text(_)) {
             let white = |i: &AppearanceItem| makes_white_image(&raster_effects_of(i.effects(), n.id.0));
-            let rows = n.appearance.items.iter().any(white);
-            // The outlines of the type have its fills and strokes, with their effects.
-            if let Some(art) = rows.then(|| self.live_art(n)).flatten().filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
-                self.add_held_images(&art, add);
+            let images = n.appearance.items.iter().any(white) || has_inline_graphics(n);
+            // The outlines of the type have its fills and strokes, with their effects, and the art of its
+            // inline graphics.
+            if let Some(art) = images.then(|| self.live_art(n)).flatten().filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
+                self.add_images(&art, add);
             }
             return;
         }
@@ -3571,6 +3578,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let mut placed = area.clone();
             let widest = vectorcraft_doc::image_quad::max_stretch(m);
             placed.transform(m, Scaling { strokes: true, stroke_scale: Some(widest), ..Default::default() });
+            crate::reshape::follow_image_place(&mut placed, m);
             placed
         };
         // An image without a place takes nothing from the budget.
@@ -6477,6 +6485,37 @@ mod tests {
             ] {
                 let hit = hit_test_visible(&doc, Point::new(x, y), options);
                 assert_eq!(hit.is_some(), painted, "at ({x}, {y}), filled: {filled}, mask: {clipping_mask}");
+            }
+        }
+    }
+
+    /// The shadows that copies carry in an image turn and grow with it where a Transform effect places it.
+    #[test]
+    fn the_shadows_in_a_placed_image_follow_its_place() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let doc = Document::new(300.0, 300.0);
+        let doubled = json!({"scaleH": 200, "scaleV": 200});
+        for (place, want) in [(json!({"moveH": 60}), (0.0, 5.0)), (doubled, (0.0, 10.0)), (json!({"rotate": 180}), (0.0, -5.0))] {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            n.appearance.effects = vec![
+                effect("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0})),
+                effect("distort.transform", json!({"moveH": 80, "copies": 1})),
+                effect(crate::RASTERIZE, json!({"background": "transparent", "clippingMask": false})),
+                effect("distort.transform", place.clone()),
+            ];
+            let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            let mut offsets = vec![];
+            areas.children().unwrap()[0].walk(&mut |c| {
+                let shadows = c.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow");
+                offsets.extend(shadows.map(|e| ["x", "y"].map(|key| e.params[key].as_f64().unwrap())));
+            });
+            assert_eq!(offsets.len(), 2, "{place}");
+            for [x, y] in offsets {
+                assert!((x - want.0).abs() < 1e-9 && (y - want.1).abs() < 1e-9, "{place}: {x}, {y}, want {want:?}");
             }
         }
     }

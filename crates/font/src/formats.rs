@@ -1045,15 +1045,24 @@ mod tests {
         Ok(letters)
     }
 
+    const ARABIC: harfrust::Script = harfrust::Script::ARABIC;
+    const HAN: harfrust::Script = harfrust::Script::HAN;
+    const HEBREW: harfrust::Script = harfrust::Script::HEBREW;
+    const LATIN: harfrust::Script = harfrust::Script::LATIN;
+
+    /// Shapes the text of `buffer` in the font `bytes`.
+    fn shape(bytes: &[u8], buffer: &mut harfrust::Buffer) -> Result<(), String> {
+        let font = harfrust::Font::new(bytes.to_vec(), 0).ok_or("The font cannot be read.")?;
+        harfrust::shape(&harfrust::ShaperFont::new(&font), buffer, harfrust::ShapeOptions::new()).map_err(|error| error.to_string())
+    }
+
     /// How much the kerning of the font `bytes` changes the advance of the first glyph of `text`.
     fn kerned(bytes: &[u8], text: &str) -> Result<i32, String> {
-        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|error| error.to_string())?;
-        let data = harfrust::ShaperData::new(&font);
-        let mut buffer = harfrust::UnicodeBuffer::new();
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
-        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
-        Ok(shaped.glyph_positions().first().ok_or("No glyph was shaped.")?.x_advance - 600)
+        shape(bytes, &mut buffer)?;
+        Ok(buffer.glyph_positions().first().ok_or("No glyph was shaped.")?.x_advance - 600)
     }
 
     #[test]
@@ -1087,15 +1096,13 @@ mod tests {
     /// How far shaping moves the glyphs of `text`, each 600 wide, in reading order: the space it adds before the first
     /// glyph, between each two neighbors, and after the last one.
     fn added_space(bytes: &[u8], text: &str, script: harfrust::Script, direction: harfrust::Direction) -> Result<Vec<i32>, String> {
-        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|error| error.to_string())?;
-        let data = harfrust::ShaperData::new(&font);
-        let mut buffer = harfrust::UnicodeBuffer::new();
+        let mut buffer = harfrust::Buffer::new();
         buffer.push_str(text);
-        buffer.set_script(script);
+        buffer.set_script(Some(script));
         buffer.set_direction(direction);
-        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        shape(bytes, &mut buffer)?;
         let (mut pen, mut end, mut spaces) = (0, 0, Vec::new());
-        for glyph in shaped.glyph_positions() {
+        for glyph in buffer.glyph_positions() {
             let origin = pen + glyph.x_offset;
             spaces.push(origin - end);
             end = origin + 600;
@@ -1119,10 +1126,7 @@ mod tests {
     /// The space of a pair changes between its two glyphs, also where the second one stands to the left of the first.
     #[test]
     fn kerning_lies_between_the_glyphs_of_a_pair_in_both_directions() -> Result<(), String> {
-        use harfrust::{
-            Direction::{LeftToRight, RightToLeft},
-            script::{ARABIC, HEBREW, LATIN},
-        };
+        use harfrust::Direction::{LeftToRight, RightToLeft};
         let letters = bidirectional(&Default::default())?;
         for format in ["ttf", "otf"] {
             let bytes = export(&letters, "Proof", "אב -80, جد -70, א. 25, AV -60, ., -50, 11 -30", format)?;
@@ -1153,10 +1157,7 @@ mod tests {
     #[test]
     fn kerning_classes_with_letters_of_both_directions_kern_each_in_its_own() -> Result<(), String> {
         use crate::{kerning::PairAdjustment, opentype::Features};
-        use harfrust::{
-            Direction::{LeftToRight, RightToLeft},
-            script::{HEBREW, LATIN},
-        };
+        use harfrust::Direction::{LeftToRight, RightToLeft};
         let mut features = Features::default();
         features.kerning_classes.add_class(true, "First", "אA.")?;
         features.kerning_classes.add_class(false, "Second", "בV,")?;
@@ -1184,10 +1185,7 @@ mod tests {
     #[test]
     fn kerning_of_brackets_follows_the_characters_in_both_directions() -> Result<(), String> {
         use crate::{kerning::PairAdjustment, opentype::Features};
-        use harfrust::{
-            Direction::{LeftToRight, RightToLeft},
-            script::{HEBREW, LATIN},
-        };
+        use harfrust::Direction::{LeftToRight, RightToLeft};
         let mut classed = Features::default();
         classed.kerning_classes.add_class(true, "First", "אA1")?;
         classed.kerning_classes.add_class(false, "Second", "(")?;
@@ -1225,7 +1223,6 @@ mod tests {
     #[test]
     fn a_font_holds_the_most_kerning_classes_with_letters_of_both_directions() -> Result<(), String> {
         use crate::kerning::{Direction, MAX_CLASSES, PairAdjustment, direction};
-        use harfrust::script::{ARABIC, HAN};
         let glyph = sample().glyphs[&'A'].clone();
         let arabic: Vec<char> =
             ('\u{620}'..'\u{8c8}').filter(|&ch| ch.is_alphabetic() && direction(ch) == Some(Direction::RightToLeft)).take(MAX_CLASSES).collect();
@@ -1263,13 +1260,11 @@ mod tests {
             .apply(&mut letters)?;
         for format in ["ttf", "otf"] {
             let bytes = export(&letters, "Proof", "אב -80, ., -50", format)?;
-            let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| error.to_string())?;
-            let data = harfrust::ShaperData::new(&font);
-            let mut buffer = harfrust::UnicodeBuffer::new();
+            let mut buffer = harfrust::Buffer::new();
             buffer.push_str("אב\u{5b7}");
             buffer.guess_segment_properties();
-            let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
-            let placed: Vec<_> = shaped.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset)).collect();
+            shape(&bytes, &mut buffer)?;
+            let placed: Vec<_> = buffer.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset)).collect();
             assert_eq!(placed, [(0, 290), (600, 0), (520, -80)], "{format}");
         }
         Ok(())
@@ -1356,7 +1351,7 @@ mod tests {
         let mut letters = sample();
         let glyph = letters[&'A'].clone();
         letters.glyphs = (0..8188).filter_map(|n| char::from_u32(0x3400 + 2 * n)).map(|ch| (ch, glyph.clone())).collect();
-        assert!(export(&letters, "Proof", "", "ttf").is_err());
+        assert_eq!(export(&letters, "Proof", "", "ttf").unwrap_err(), "Use fewer separate Unicode ranges for this font.");
     }
     #[test]
     fn commas_can_be_kerned_on_either_side() -> Result<(), String> {

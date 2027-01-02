@@ -1546,6 +1546,12 @@ pub fn is_warp_cell(im: &ImageObject, clipped: [Point; 3]) -> bool {
 /// one mesh all give the same overlap, also after they were scaled in proportion. A piece whose image
 /// was shrunk about the incenter gives a larger one.
 pub fn grown_cell_overlap(im: &ImageObject, clipped: [Point; 3]) -> Option<f64> {
+    grown_cell(im, clipped).map(|(overlap, _)| overlap)
+}
+
+/// [`grown_cell_overlap`] with the corners of the cell triangle, as parts of the width and the height of the
+/// image, in the order of `clipped`.
+pub fn grown_cell(im: &ImageObject, clipped: [Point; 3]) -> Option<(f64, [Point; 3])> {
     /// How far, in cells, rounding can move a point.
     const OFF: f64 = 1e-4;
     let inverse = im.xf.inverse();
@@ -1572,12 +1578,14 @@ pub fn grown_cell_overlap(im: &ImageObject, clipped: [Point; 3]) -> Option<f64> 
             let cell = Vec2::new(place.x.round(), place.y.round());
             (place - cell).hypot() <= OFF && (0.0..k).contains(&cell.x) && (0.0..k).contains(&cell.y)
         })?;
+        let place = center * cells as f64 - own;
+        let cell = corners.map(|corner| ((corner.to_vec2() + Vec2::new(place.x.round(), place.y.round())) / cells as f64).to_point());
         // The part of the outline's size that the growth added, and the outline's incircle and farthest corner.
         let added = (1.0 - 1.0 / (size * cells as f64)).max(0.0);
         let radius = (clipped[1] - clipped[0]).cross(clipped[2] - clipped[0]).abs() / perimeter;
         let center = incenter(clipped);
         let far = clipped.iter().map(|p| (p.to_vec2() - center).hypot()).fold(0.0, f64::max);
-        Some(added * radius.max(far / MAX_CORNER_REACH))
+        Some((added * radius.max(far / MAX_CORNER_REACH), cell))
     })
 }
 

@@ -561,7 +561,6 @@ pub(super) fn fit(
     mut width: f64,
     style: &crate::logo::Style,
 ) -> Result<super::CenterlineBranch, crate::TraceError> {
-    let complex = || crate::TraceError::TooComplex { max: 200_000 };
     let samples = &mut geometry.samples;
     if closed && let Some(&first) = samples.first() {
         samples.push(first);
@@ -590,9 +589,7 @@ pub(super) fn fit(
             let points: Vec<_> = samples[at..=end].iter().map(|s| s.p).collect();
             crate::fit::fit_piece(&points, style, true)
         };
-        if segments.len() + part.len() > 200_000 {
-            return Err(complex());
-        }
+        super::with_anchors(segments.len(), part.len())?;
         if geometry.seam == Some(at) {
             seam = Some((segments.len(), length));
         }
@@ -608,7 +605,7 @@ pub(super) fn fit(
         segments.extend(part);
         at = end;
     }
-    let sub = crate::fit::subpath(&segments, closed).ok_or_else(complex)?;
+    let sub = crate::fit::subpath(&segments, closed).ok_or(crate::TraceError::CenterlineTooComplex)?;
     if !closed && let Some(last) = samples.last() {
         widths.points.push((length, last.diameter));
     }

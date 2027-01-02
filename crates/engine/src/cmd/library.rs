@@ -1783,8 +1783,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
-            let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs })?;
-            let data = patterns.map(|d| encode_art(&d, C)).transpose()?.unwrap_or_default();
+            let doc = &s.doc()?.doc;
+            let patterns = super::clipboard::resources::pattern_resources(doc, if para { &attrs.chars } else { &attrs.attrs })?;
+            let colors = super::links::source_colors(doc);
+            let data = patterns.map(|d| encode_art(&d, &colors, C)).transpose()?.unwrap_or_default();
             Item::Style(para, attrs, data)
         }
         Kind::Text => {
@@ -2095,14 +2097,16 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
-    let data = encode_art(&doc, cmd)?;
+    let profiles = clip.source_profiles.clone().unwrap_or_else(|| super::colormgmt::effective_profiles(&doc));
+    let data = encode_art(&doc, &(mode, profiles), cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     Ok(StoredArt { bounds, data, thumbnail })
 }
 
-/// Serializes library artwork as base64-encoded native document data.
-fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
-    let doc = &*super::links::with_previews_apart(doc);
+/// Serializes library artwork as base64-encoded native document data. The previews of linked files have
+/// the colors `from` of its source document.
+fn encode_art(doc: &Document, from: &super::links::SourceColors, cmd: &str) -> Result<String> {
+    let doc = &*super::links::with_source_previews_apart(doc, from);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(vectorcraft_format::base64_encode(&bytes))
@@ -2435,7 +2439,7 @@ fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
     if !CanvasKind::Standard.contains_rect(r) {
         doc.canvas = CanvasKind::Infinite;
     }
-    let data = encode_art(&doc, cmd)?;
+    let data = encode_art(&doc, &super::links::source_colors(d), cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
     Ok(Item::Pattern(LibraryPattern { name: name.to_string(), pattern: name.to_string(), data, thumbnail }, Box::new(doc)))
 }

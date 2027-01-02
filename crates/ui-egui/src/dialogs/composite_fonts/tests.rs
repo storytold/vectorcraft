@@ -948,7 +948,7 @@ fn the_open_character_set_list_renames_and_deletes_sets() {
 }
 
 /// The name prompt renames the font it was opened for after the open list renames that font and gives its old name to
-/// another one, and no font once the list deletes it.
+/// another one. It closes once the list deletes that font.
 #[test]
 fn the_font_name_prompt_keeps_its_font_while_the_open_list_renames() {
     const LIST: &str = "Composite Font";
@@ -972,14 +972,16 @@ fn the_font_name_prompt_keeps_its_font_while_the_open_list_renames() {
 
     p.prompt_preset_name(LIST);
     p.delete_preset_row(LIST, "Kept");
+    assert!(!p.shows("Name"), "the prompt closes with its font");
     p.rename_preset_row(LIST, "Alpha", "Kept");
     p.close_preset_list("Kept");
-    p.type_into("Name", "Lost");
-    assert_eq!(fonts(&p), ("Kept".into(), Some("no such composite font".into())), "the font of the prompt is gone");
+    p.frame();
+    assert!(!p.shows("Name"), "a font that takes the name opens no prompt");
+    assert_eq!(fonts(&p), ("Kept".into(), None), "the font of the prompt is gone");
 }
 
 /// The name prompt renames the character set it was opened for after the open list gives that set's old name to another
-/// one, and none once the list deletes it or while another font, with a set of the same name, is picked.
+/// one. It closes once the list deletes that set or another font, with a set of the same name, is picked.
 #[test]
 fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
     const LIST: &str = "Character Set";
@@ -997,7 +999,6 @@ fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
     let sets = |p: &crate::tests::panel_harness::Panel| {
         dialog(&mut p.app(), |d| (d.font().unwrap().custom.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "), d.refusal.clone()))
     };
-    let gone = Some("no such character set".to_owned());
     p.prompt_preset_name(LIST);
     p.rename_preset_row(LIST, "Alpha", "Marks");
     p.rename_preset_row(LIST, "Beta", "Alpha");
@@ -1008,15 +1009,18 @@ fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
     // A new font starts with copies of the sets of the font picked.
     p.prompt_preset_name(LIST);
     dialog(&mut p.app(), |d| d.new_font("Copy".into()));
-    p.type_into("Name", "Lost");
-    assert_eq!(sets(&p), ("Kept, Alpha".into(), gone.clone()), "the prompt names a set of the other font");
+    p.frame();
+    assert!(!p.shows("Name"), "the prompt names a set of the other font");
+    assert_eq!(sets(&p), ("Kept, Alpha".into(), None), "the copies keep their names");
 
     p.prompt_preset_name(LIST);
     p.delete_preset_row(LIST, "Kept");
+    assert!(!p.shows("Name"), "the prompt closes with its set");
     p.rename_preset_row(LIST, "Alpha", "Kept");
     p.close_preset_list("Kept");
-    p.type_into("Name", "Lost");
-    assert_eq!(sets(&p), ("Kept".into(), gone), "the set of the prompt is gone");
+    p.frame();
+    assert!(!p.shows("Name"), "a set that takes the name opens no prompt");
+    assert_eq!(sets(&p), ("Kept".into(), None), "the set of the prompt is gone");
 }
 
 /// Of two fonts or sets with one name, which the `name` and `setName` fields take and OK refuses, the one left after the

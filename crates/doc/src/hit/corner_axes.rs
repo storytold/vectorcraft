@@ -62,13 +62,16 @@ fn start(n: &mut Node, placement: Affine, xf: Option<(Affine, RepeaterExtent)>, 
         kind.start_axes(placement);
     }
     // A Repeat transforms its own source art, with nested Repeaters scaling whole. A boundary-only
-    // resize only moves the art it copies.
-    let (visit_children, child_xf) = match &n.kind {
-        NodeKind::Repeat(spec) => (turns(placement) && !xf.is_some_and(|(a, extent)| spec.resizes_boundary_alone(a, extent)), whole),
-        _ => (true, xf),
+    // resize only moves the art it copies, and transforms the boundary after it.
+    let (visit_children, only_moved, child_xf) = match &n.kind {
+        NodeKind::Repeat(spec) => {
+            let boundary_alone = xf.is_some_and(|(a, extent)| spec.resizes_boundary_alone(a, extent));
+            (turns(placement), if boundary_alone { spec.repeated().len() } else { 0 }, whole)
+        }
+        _ => (true, 0, xf),
     };
     if visit_children {
-        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate().skip(only_moved) {
             if awaits_axes(c, scope, by_points) {
                 start(Arc::make_mut(c), keys.get(i).copied().unwrap_or(placement), child_xf, scope, by_points);
             }
@@ -91,9 +94,9 @@ impl Node {
     /// same until the edit. Ones that the edit only moves or stretches along the page both as stored and
     /// as drawn stay without axes. [`Node::transform`] with [`crate::node::Scaling::for_edit`] starts the axes of
     /// envelopes drawn as stored.
-    /// A boundary-only Repeater resize leaves the axes of its source art alone. Repeaters inside
-    /// a Repeat's source art or a graph scale whole. Opacity masks that move with the object are
-    /// visited even when the edit skips the source art.
+    /// A boundary-only Repeater resize leaves the axes of the art it repeats alone, and visits the
+    /// boundary with its opacity mask. Repeaters inside a Repeat's source art or a graph scale whole.
+    /// Opacity masks that move with the object are visited even when the edit skips the source art.
     pub fn start_corner_axes(&mut self, placement: Affine, xf: Option<(Affine, RepeaterExtent)>) {
         self.start_corner_axes_in(placement, xf, None);
     }

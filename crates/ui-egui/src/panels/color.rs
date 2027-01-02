@@ -405,25 +405,32 @@ fn mixed_now(app: &VectorcraftApp) -> bool {
 }
 
 /// [`target`] with `mixed` for a "?" active proxy: the panel reads it from its per-frame cache,
-/// `ui.colorPanel` and the panel menus through [`mixed_now`].
+/// `ui.colorPanel` and the panel menus through [`mixed_now`]. A "?" proxy in front of a gradient still
+/// names the gradient's selected stop or freeform point, which an edit recolors in each selected gradient.
 fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
-    if mixed {
-        return Target::Paint(None, None);
-    }
     let p = active_paint(app);
     match &p {
         // A freeform gradient on art: its points. The one the active tool paints with has no points
         // to edit (`paint.freeform.setPoint` refuses it), so its stops are edited below.
         Paint::Gradient(g) if super::gradient::edits_points(app, g) => {
-            // Like stops: without a selected point, the first.
             let f = super::gradient::shown_proxy_points(app, g);
-            let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
-            Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
+            match app.session.selected_freeform_point().filter(|i| *i < f.points.len()) {
+                None if mixed => Target::Paint(None, None),
+                // Like stops: without a selected point, the first.
+                selected => {
+                    let index = selected.unwrap_or(0);
+                    Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
+                }
+            }
         }
         Paint::Gradient(g) => {
-            let i = app.session.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
-            Target::stop(app, p.clone(), i)
+            let last = g.gradient.stops.len().saturating_sub(1);
+            match app.session.shown_stop().filter(|i| !mixed || *i <= last) {
+                None if mixed => Target::Paint(None, None),
+                selected => Target::stop(app, p.clone(), selected.unwrap_or(0).min(last)),
+            }
         }
+        _ if mixed => Target::Paint(None, None),
         Paint::Solid { color, swatch, tint } => Target::Paint(Some(*color), Tint::of(app, swatch.as_deref(), *tint)),
         _ => Target::Paint(None, None),
     }
@@ -614,9 +621,9 @@ pub(crate) fn forget_passed_view(app: &mut VectorcraftApp) {
     }
 }
 
-/// Invert (`invert`) or Complement, as the panel menu's items do: a gradient stop or freeform point
-/// is recolored in place, and a solid color or a "?" proxy goes through `paint.invert` or
-/// `paint.complement` (each selected object keeps its color model). Without a color or a "?"
+/// Invert (`invert`) or Complement, as the panel menu's items do: the targeted stop or freeform point of each selected
+/// gradient takes the new value of its own color. A solid color or any other "?" proxy goes
+/// through `paint.invert` or `paint.complement` (each selected object keeps its color model). Without a color or a "?"
 /// proxy nothing changes. With `behind` (Alt held) the command recolors the inactive proxy instead. A color shown in a
 /// picked mode ([`ModeView`]) stays in it with its new value. Returns the recolor's error, as with no document open.
 fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) -> Result<(), String> {
@@ -626,11 +633,17 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) -
         return app.run(cmd, json!({ "stroke": app.session.fill_active })).map(drop);
     }
     let viewed = app.ui.color_mode_view.as_ref().is_some_and(|view| view.is_of(app, tgt));
+    let operation = if invert { "invert" } else { "complement" };
     let (color, link) = match (tgt, tgt.color()) {
-        (Target::Stop { .. } | Target::Point { .. }, Some(c)) => {
-            let c = f(&c);
-            try_apply(app, tgt, c, Live::Released, false)?;
-            (Some(c), None)
+        (Target::Stop { paint: Paint::Gradient(_), index, .. }, Some(c)) => {
+            let patch = json!({ "recolor": operation });
+            recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, patch, true, None, Live::Released))?;
+            (Some(f(&c)), None)
+        }
+        (Target::Point { index, color }, _) => {
+            let params = json!({"index": index, "recolor": operation, "stroke": !app.session.fill_active});
+            super::gradient::try_edit_point(app, "Color", params, Live::Released)?;
+            (Some(f(color)), None)
         }
         // With no document open the command gives its error, whatever the proxy shows.
         (_, color) if color.is_some() || mixed_now(app) || app.session.active().is_none() => {
@@ -651,8 +664,7 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) -
 }
 
 /// Run the output of the Color panel that the gradient stop popover embeds on `tgt`, the stop or point the popover
-/// edits ([`Target::stop`]). With several objects selected whose gradients differ, the active proxy shows "?", and
-/// [`target_now`] then names no stop: the edit would paint every object with a solid color.
+/// edits ([`Target::stop`]). [`target_now`] can name another one while the popover is open.
 /// A Web Safe RGB slider snaps the color as in the panel; other picks go in as picked.
 pub(crate) fn apply_output(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
     let web = matches!(shown(app, tgt), ColorPanelShown::Mode(ColorPanelMode::WebColorSliders));

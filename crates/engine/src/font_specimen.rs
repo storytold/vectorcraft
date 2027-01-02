@@ -483,7 +483,6 @@ fn extent(face: &ttf_parser::Face<'_>, size: f64) -> (f64, f64) {
 
 /// Sets text in the font being specimened.
 struct Setter<'a> {
-    hb: &'a harfrust::FontRef<'a>,
     letters: &'a Letters,
     data: ShapeData<'a>,
 }
@@ -518,9 +517,8 @@ impl Setter<'_> {
     ) -> Result<(), SampleError> {
         cancel::check().map_err(SampleError::Cancelled)?;
         // The outlines are drawn at the same axis values the shaping uses.
-        let instance = proof_instance(face, self.hb, self.letters, features).map_err(SampleError::Other)?;
+        let font = proof_instance(face, &self.data.font, self.letters, features).map_err(SampleError::Other)?;
         let face = &*face;
-        let shaper = self.data.shaper(self.hb, &instance);
         let bounds = cache_bounds(|glyph| glyph_bounds(face, glyph));
         let scale = size / f64::from(face.units_per_em());
         let limit = Pages::width() / scale;
@@ -540,7 +538,7 @@ impl Setter<'_> {
             } else {
                 &bidi
             };
-            let (placed, _) = shape_line(face, &shaper, &self.data, bidi, range, self.letters, features)?;
+            let (placed, _) = shape_line(face, &font, &self.data, bidi, range, self.letters, features)?;
             let reach = reach(&placed, &bounds);
             Ok((placed, reach))
         };
@@ -646,7 +644,6 @@ pub fn specimen_document(
     let lines = sample_lines(sample, letters)?;
     let bytes = proof_font(letters, family, pairs)?;
     let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-    let hb = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
     let axes: Vec<_> = face.variation_axes().into_iter().collect();
     let mut comparisons = Vec::new();
     for axis in &axes {
@@ -663,7 +660,7 @@ pub fn specimen_document(
     }
     comparisons.extend(located_instances(letters, features));
     cancel::check()?;
-    let setter = Setter { hb: &hb, letters, data: ShapeData::new(&face, &hb, letters) };
+    let setter = Setter { letters, data: ShapeData::new(&face, &bytes, letters)? };
     let family = family.trim();
     let mut pages = Pages::new(&format!("{family} Specimen"));
     pages.y += TITLE_SIZE;
@@ -730,7 +727,7 @@ pub fn specimen_document(
         }
     }
 
-    proof_instance(&mut face, &hb, letters, features)?;
+    proof_instance(&mut face, &setter.data.font, letters, features)?;
     glyph_grid(&mut pages, &face, letters, features)?;
     pages.finish_page()?;
     Ok((pages.doc, used_sizes, comparison_size))

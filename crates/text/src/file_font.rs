@@ -443,7 +443,7 @@ fn ligature_lookup<'a>(
     first: usize,
     ligatures: impl Iterator<Item = &'a [char]>,
 ) -> Option<write_fonts::tables::gsub::SubstitutionLookup> {
-    use write_fonts::tables::gsub::{Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup};
+    use write_fonts::tables::gsub::{Ligature, LigatureSet, LigatureSubst, LigatureSubstFormat1, SubstitutionLookup};
     use write_fonts::tables::layout::{Lookup, LookupFlag};
     use write_fonts::types::GlyphId16;
     let gid = |c: char| index.get(&c).and_then(|i| u16::try_from(*i).ok()).map(GlyphId16::new);
@@ -482,7 +482,7 @@ fn ligature_lookup<'a>(
         .into_iter()
         .map(|s| {
             let coverage = s.keys().copied().collect();
-            LigatureSubstFormat1::new(coverage, s.into_values().map(LigatureSet::new).collect())
+            LigatureSubst::Format1(LigatureSubstFormat1::new(coverage, s.into_values().map(LigatureSet::new).collect()))
         })
         .collect();
     Some(SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables)))

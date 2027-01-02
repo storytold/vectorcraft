@@ -41,9 +41,26 @@ pub(crate) fn brush_art_box_grown(
     if n.opacity <= 0.0 || n.is_guide() || n.is_template() {
         return Ok(Some(None));
     }
-    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, places_image: None, seen: None };
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, partial: false, places_image: None, seen: None };
     let art = measure.drawn(n, false);
     if measure.past_limit { Err(PastLimit) } else { Ok(art) }
+}
+
+/// [`brush_art_box_grown`] without the objects in `n` whose art cannot be measured, such as those with a 3D
+/// effect. `None` when no other object draws brush art, and when the art of `n` itself cannot be measured.
+pub(crate) fn measurable_brush_art_box(
+    doc: &Document,
+    n: &Node,
+    left: &mut usize,
+    brush: BrushBox<'_>,
+    grow: Grow<'_>,
+) -> Result<Option<Rect>, PastLimit> {
+    if n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+        return Ok(None);
+    }
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, partial: true, places_image: None, seen: None };
+    let art = measure.drawn(n, false);
+    if measure.past_limit { Err(PastLimit) } else { Ok(art.flatten()) }
 }
 
 /// Whether an object draws an image that Transform effects place, whose brush art is left out.
@@ -57,7 +74,7 @@ pub(crate) fn shown_brush_art_box(doc: &Document, n: &Node, left: &mut usize, br
         return None;
     }
     let grow: Grow<'_> = &|b, _, _| b;
-    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, places_image: Some(places_image), seen: None };
+    let mut measure = Measure { doc, left, brush, grow, depth: 0, past_limit: false, partial: true, places_image: Some(places_image), seen: None };
     measure.drawn(n, false);
     if measure.past_limit {
         *measure.left = 0;
@@ -76,6 +93,8 @@ struct Measure<'a> {
     depth: usize,
     /// Whether the art did not fit in `left`.
     past_limit: bool,
+    /// Whether the objects whose art cannot be measured are left out, and not all the art with them.
+    partial: bool,
     /// For [`shown_brush_art_box`].
     places_image: Option<PlacesImage<'a>>,
     /// The boxes of the brushed strokes measured so far.
@@ -115,7 +134,7 @@ impl Measure<'_> {
         let b = self.drawn(n, grow_outer);
         self.depth -= 1;
         // The objects next to one that cannot be measured still can.
-        if b.is_none() && self.places_image.is_some() && !self.past_limit { Some(None) } else { b }
+        if b.is_none() && self.partial && !self.past_limit { Some(None) } else { b }
     }
 
     /// The brush art of `n`, which counts as visible, and with `grow_outer` the room of the raster

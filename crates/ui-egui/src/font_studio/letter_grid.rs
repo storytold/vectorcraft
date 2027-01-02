@@ -301,7 +301,7 @@ impl Contents<'_> {
                     self.s.reveal = None;
                 }
                 if (pending || start.is_some() || selected != before) && !ui.rect_contains_pointer(tile.rect) {
-                    ui.scroll_to_rect(tile.rect, None);
+                    self.s.body_scroll.start(ui, tile.rect, None);
                 }
             } else if pending && start.is_none() && selected.is_some_and(|character| find(&entries, character).is_some()) {
                 // A grid that scrolls by itself shows its selected letter in the next frame.

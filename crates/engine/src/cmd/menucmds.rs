@@ -825,6 +825,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && (still || changing.is_empty())) {
         return Ok(ids_json(&roots));
     }
+    if copy {
+        super::edit::check_copies(&s.doc()?.doc, &roots)?;
+    }
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };

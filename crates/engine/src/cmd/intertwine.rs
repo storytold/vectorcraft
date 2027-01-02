@@ -765,27 +765,57 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]
         drop_plain_wraps(&mut trial, &order[..count])?;
         Ok(WrapRefreshBudget::fits_within(before, &trial, limit))
     };
-    // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
-    // logarithmically many trials by doubling and narrowing the interval.
-    let (mut low, mut high) = (1usize, 1usize);
-    while !fits_without(high)? {
-        if high == order.len() {
-            return Ok(());
+    let Some(count) = first_fitting(order.len(), fits_without)? else { return Ok(()) };
+    drop_plain_wraps(d, &order[..count])?;
+    super::textwrap_results::note_dropped(true);
+    Ok(())
+}
+
+/// How many prefixes [`first_fitting`] tries one after the other.
+const PREFIXES_IN_ORDER: usize = 32;
+
+/// The length of a short prefix of a list of `len` that `fits`, or `None` when none was found. A longer prefix can
+/// fit worse than a shorter one. This tries the first [`PREFIXES_IN_ORDER`] in order, doubles the length until one
+/// fits, halves the interval below that one until it is that short, and tries what is left of it in order. When the
+/// whole list does not fit either, it tries as many again in order after the first ones. So the number of trials
+/// grows with the logarithm of `len`.
+fn first_fitting(len: usize, mut fits: impl FnMut(usize) -> Result<bool>) -> Result<Option<usize>> {
+    let tried = len.min(PREFIXES_IN_ORDER);
+    for count in 1..=tried {
+        if fits(count)? {
+            return Ok(Some(count));
+        }
+    }
+    if tried == len {
+        return Ok(None);
+    }
+    let (mut low, mut high) = (tried + 1, len.min(2 * tried));
+    while !fits(high)? {
+        if high == len {
+            for count in tried + 1..len.min(tried + 1 + PREFIXES_IN_ORDER) {
+                if fits(count)? {
+                    return Ok(Some(count));
+                }
+            }
+            return Ok(None);
         }
         low = high + 1;
-        high = if high < 32 { low } else { high.saturating_mul(2).min(order.len()) };
+        high = high.saturating_mul(2).min(len);
     }
-    while low < high {
+    while high - low > PREFIXES_IN_ORDER {
         let mid = low.midpoint(high);
-        if fits_without(mid)? {
+        if fits(mid)? {
             high = mid;
         } else {
             low = mid + 1;
         }
     }
-    drop_plain_wraps(d, &order[..high])?;
-    super::textwrap_results::note_dropped(true);
-    Ok(())
+    for count in low..high {
+        if fits(count)? {
+            return Ok(Some(count));
+        }
+    }
+    Ok(Some(high))
 }
 
 /// Orders candidate wraps by outline size, largest first. A wrap exposed by dropping another
@@ -1560,6 +1590,38 @@ mod tests {
 
     use super::{Arrivals, expand_intertwines, po, refused_in_symbol, set_tier, settle_members};
     use crate::Session;
+
+    /// The search for how many wraps to take off finds a prefix that fits also where longer ones do not, without
+    /// trying each of a long list.
+    #[test]
+    fn the_first_fitting_prefix_is_found_among_ones_that_fit_worse() {
+        let find = |len: usize, fits: &dyn Fn(usize) -> bool| {
+            let mut trials = 0;
+            let found = super::first_fitting(len, |count| {
+                assert!((1..=len).contains(&count), "{count} of {len}");
+                trials += 1;
+                Ok(fits(count))
+            });
+            (found.unwrap(), trials)
+        };
+        let cases: &[(usize, &[usize], Option<usize>)] = &[
+            (0, &[], None),
+            (5, &[2], Some(2)),
+            (5, &[], None),
+            (32, &[32], Some(32)),
+            (34, &[33], Some(33)),
+            (35, &[33, 35], Some(33)),
+            (35, &[35], Some(35)),
+            (200, &[64, 50], Some(50)),
+            (200, &[], None),
+        ];
+        for &(len, fitting, want) in cases {
+            assert_eq!(find(len, &|count| fitting.contains(&count)).0, want, "{fitting:?} of {len}");
+        }
+        let (found, trials) = find(1000, &|count| count >= 700);
+        assert_eq!(found, Some(700));
+        assert!(trials <= 80, "{trials} trials");
+    }
 
     /// An area that cannot be combined with the one an object is raised in is an error, and the object keeps
     /// its area.

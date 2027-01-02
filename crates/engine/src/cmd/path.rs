@@ -4689,7 +4689,9 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     check_matched_ends(&s.doc()?.doc, (id, si, seg), &matched)?;
-    let (idx, expanded) = s.edit("Add Anchor Point", |d, sel| {
+    // Handles that `matchCurve` changes can move the center that a turned blend key turns around.
+    let held: BTreeSet<NodeId> = matched.keys().map(|(id, ..)| *id).collect();
+    let add = |d: &mut Document, sel: &mut Selection| -> Result<(usize, bool)> {
         straighten_listed(d, (id, si, seg), at.keys());
         let mut expanded = match_curves(d, (id, si, seg), &matched)?;
         let mut added: BTreeMap<(NodeId, usize, usize), usize> = BTreeMap::new();
@@ -4731,7 +4733,8 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             sel.add(id);
         }
         Ok((added.get(&(id, si, seg)).copied().unwrap_or_default(), expanded))
-    })?;
+    };
+    let (idx, expanded) = holding(s, held, |s| s.edit("Add Anchor Point", add))?;
     let mut out = json!({ "anchor": idx });
     if expanded {
         out["warning"] = json!(CORNERS_EXPANDED);

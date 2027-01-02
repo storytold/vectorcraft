@@ -31,14 +31,16 @@ pub fn draws_type_live(n: &Node) -> bool {
 }
 
 /// Does a Vector Bevel effect of `n` draw the type in it as facets made from its outlines
-/// ([`crate::vector_bevel_art`])? Not in a group or layer that shows a clipping path, which the effect
-/// leaves as it is.
+/// ([`crate::vector_bevel_art`])? Not in a group or layer that shows a clipping path of type, which the
+/// effect leaves as it is. The effect makes outlines of all type in a blend or another live object.
 fn bevels_type(n: &Node) -> bool {
-    /// Is `n`, or a shown object in it, a clip group or clipping layer?
-    fn clips(n: &Node) -> bool {
-        n.clipping_path_index().is_some() || n.children().is_some_and(|members| members.iter().any(|c| c.visible && clips(c)))
+    /// Is `n`, or a shown object in the groups and layers in it, a clip group or clipping layer that type clips?
+    fn clips_by_type(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && (n.clipping_path().is_some_and(|path| may_draw_type(path))
+                || n.children().is_some_and(|members| members.iter().any(|c| c.visible && clips_by_type(c))))
     }
-    crate::has_vector_bevel(n) && !clips(n)
+    crate::has_vector_bevel(n) && !clips_by_type(n)
 }
 
 /// Do effects that reshape the type in `n`, or perspective, draw it as outlines?
@@ -87,8 +89,8 @@ fn type_image(n: &Node) -> Option<(Vec<RasterFx>, Rasterize)> {
 /// does not move them, takes `b` as it is. Members that `left_out` holds need no room.
 pub fn with_letters_room(symbols: &SymbolBoxes, n: &Node, b: Rect, left_out: &dyn Fn(&Node) -> bool) -> Rect {
     let Some((before, r)) = type_image(n) else { return b };
-    let placed = Cell::new(0);
-    let mut live = FindType::new(Drawing { symbols, left_out, placed: &placed });
+    let (placed, copied) = (Cell::new(0), Cell::new(0));
+    let mut live = FindType::new(Drawing { symbols, left_out, placed: &placed, copied: &copied });
     live.each(n);
     grown((before.as_slice(), &r), b, &live, &|_| true)
 }
@@ -102,8 +104,8 @@ pub fn with_letters_room_of(symbols: &SymbolBoxes, nodes: &[Node], r: &Rasterize
     }
     let left_out = |n: &Node| n.hidden_by_view(true, true);
     let shows = |letter: Rect| clip.is_none_or(|c| letter.x0 < c.x1 && c.x0 < letter.x1 && letter.y0 < c.y1 && c.y0 < letter.y1);
-    let placed = Cell::new(0);
-    let mut live = FindType::new(Drawing { symbols, left_out: &left_out, placed: &placed });
+    let (placed, copied) = (Cell::new(0), Cell::new(0));
+    let mut live = FindType::new(Drawing { symbols, left_out: &left_out, placed: &placed, copied: &copied });
     nodes.iter().for_each(|n| live.member(n));
     grown((&[], r), b, &live, &shows)
 }
@@ -130,9 +132,10 @@ fn grown((before, r): (&[RasterFx], &Rasterize), b: Rect, live: &FindType, shows
     let cell = r.cell(line);
     let mut out = b;
     // Each pass places the same inline symbols again, with the same room for their objects.
-    let placed = live.drawing.placed.get();
+    let (placed, copied) = (live.drawing.placed.get(), live.drawing.copied.get());
     for _ in 0..PASSES {
         live.drawing.placed.set(placed);
+        live.drawing.copied.set(copied);
         let area = spread(symbols, before, out);
         let image = r.image(area, line);
         // The part of the image where a letter still leaves room for what `before` paints around it.
@@ -179,9 +182,11 @@ struct Drawing<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
     /// Does the drawing leave out this object?
     left_out: &'a dyn Fn(&Node) -> bool,
-    /// How many objects of symbol art, and of the copies that live objects draw, have been made
-    /// ([`charge_symbol_art`]).
+    /// How many objects of symbol art have been made ([`charge_symbol_art`]).
     placed: &'a Cell<u64>,
+    /// How many objects of the copies that live objects draw have been made. They have a limit of their own, which
+    /// a live object whose copies do not fit uses up.
+    copied: &'a Cell<u64>,
 }
 
 /// A type object that a drawing draws live.
@@ -275,7 +280,7 @@ impl<'a, 'd> FindType<'a, 'd> {
         // fill or stroke that `n` changes can change how many.
         let sliced = symbols.slice_map(name, xf);
         let most = sliced.map_or_else(|| symbol.art.count() as u64, |map| map.most_placed_with(&own, symbols));
-        let art = self.charged(most, |_| {
+        let art = charged(self.drawing.placed, most, |_| {
             let art = doc.place_symbol_art(name, &own, xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
@@ -295,7 +300,7 @@ impl<'a, 'd> FindType<'a, 'd> {
             return;
         }
         let doc = self.drawing.symbols.document();
-        let copies = self.charged(1, |remaining| {
+        let copies = charged(self.drawing.copied, 1, |remaining| {
             let mut left = remaining as usize;
             // Measuring copies keeps the enclosing evaluation's budget and refusals intact.
             let copies = undoing_failed_work(|| {
@@ -312,15 +317,15 @@ impl<'a, 'd> FindType<'a, 'd> {
             self.member(c);
         }
     }
+}
 
-    /// [`charge_symbol_art`] of the objects that this drawing has made.
-    fn charged<T>(&self, most: u64, make: impl FnOnce(u64) -> (T, u64)) -> Option<T> {
-        let mut placed = self.drawing.placed.get();
-        let remaining = MAX_SYMBOL_NODES - placed;
-        let made = charge_symbol_art(&mut placed, most, || make(remaining));
-        self.drawing.placed.set(placed);
-        made
-    }
+/// [`charge_symbol_art`] of the objects that `used` counts. `make` gets how many more fit.
+fn charged<T>(used: &Cell<u64>, most: u64, make: impl FnOnce(u64) -> (T, u64)) -> Option<T> {
+    let mut made = used.get();
+    let remaining = MAX_SYMBOL_NODES - made;
+    let art = charge_symbol_art(&mut made, most, || make(remaining));
+    used.set(made);
+    art
 }
 
 fn has_visible_effects(n: &Node) -> bool {
@@ -415,31 +420,67 @@ mod tests {
     fn placed_with_room(symbols: &SymbolBoxes, n: &Node, room: u64) -> u64 {
         let used = MAX_SYMBOL_NODES - room;
         let placed = Cell::new(used);
-        FindType::new(Drawing { symbols, left_out: &|_| false, placed: &placed }).each(n);
+        FindType::new(Drawing { symbols, left_out: &|_| false, placed: &placed, copied: &Cell::new(0) }).each(n);
         placed.get() - used
     }
 
+    /// A Vector Bevel outlines the type in a group unless a clip group that type clips shows in it. It makes
+    /// outlines of the type in a blend, clipping type too, so a clip group there does not count.
+    #[test]
+    fn a_bevel_outlines_type_beside_a_hidden_type_clip_or_one_in_a_blend() {
+        let clipped = |id, visible| {
+            let text = TextObject::point(craft_geom::Point::new(3.0, 40.0), "H", CharStyle::default());
+            let text = Node::new(NodeId(id + 1), NodeKind::Text(Box::new(text)));
+            let mut n = Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+            n.visible = visible;
+            Node::group(NodeId(id + 2), vec![Arc::new(n)])
+        };
+        let empty = || Node::group(NodeId(20), vec![]);
+        let blend = |keys: Vec<Node>| {
+            let children = keys.into_iter().map(Arc::new).collect();
+            Node::new(NodeId(30), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let cases = [
+            ("a visible clip group", clipped(10, true), false),
+            ("a hidden clip group", clipped(10, false), true),
+            ("a visible clip group in a key of a blend", blend(vec![clipped(10, true), empty()]), true),
+            ("a hidden clip group in a key of a blend", blend(vec![clipped(10, false), empty()]), true),
+        ];
+        for (what, member, outlined) in cases {
+            let mut group = Node::group(NodeId(1), vec![Arc::new(member)]);
+            let bevel = vectorcraft_doc::Effect { id: crate::VECTOR_BEVEL.into(), params: serde_json::json!({}), visible: true };
+            group.appearance.effects.push(bevel);
+            assert_eq!(outlines_type(&group), outlined, "{what}");
+        }
+    }
+
+    /// A repeat whose copies do not fit uses up what is left for copies, and the type of a symbol beside it is
+    /// found all the same.
     #[test]
     fn a_repeat_that_does_not_fit_uses_the_rest_of_the_measuring_budget() {
         let mut doc = Document::new(60.0, 60.0);
         let text = TextObject::point(craft_geom::Point::new(3.0, 40.0), "H", CharStyle::default());
         let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Letter".into(), art: Arc::new(text.clone()) });
         let mut spec = RepeatSpec::grid(vec![Arc::new(text)], 4.0, 0.0);
         if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
             (*rows, *cols) = (1, 2);
         }
         let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
         let symbols = doc.symbol_boxes();
-        let placed = Cell::new(MAX_SYMBOL_NODES - 1);
-        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+        let (placed, copied) = (Cell::new(0), Cell::new(MAX_SYMBOL_NODES - 1));
+        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed, copied: &copied });
         with_generation_budget(1, || {
             let refusals = generation_refusals();
             live.copies(&repeat);
-            assert_eq!(placed.get(), MAX_SYMBOL_NODES);
+            assert_eq!(copied.get(), MAX_SYMBOL_NODES);
             assert!(live.found.is_empty());
             assert_eq!(generation_left(), Some(1));
             assert_eq!(generation_refusals(), refusals);
         });
+        live.member(&instance);
+        assert_eq!(live.found.len(), 1, "the type of the symbol beside the repeat");
     }
 
     /// Type with no letters of its own that shows an inline symbol, whose art is a square and type of the
@@ -479,8 +520,8 @@ mod tests {
             let mut doc = Document::new(60.0, 80.0);
             let art = nested_inline_type(&mut doc, levels);
             let symbols = doc.symbol_boxes();
-            let placed = Cell::new(0);
-            let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+            let (placed, copied) = (Cell::new(0), Cell::new(0));
+            let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed, copied: &copied });
             live.member(&art);
             let mut deepest = 0;
             live.moved(Affine::IDENTITY, &mut |_, depth| deepest = deepest.max(depth));
@@ -509,8 +550,8 @@ mod tests {
         let [RasterFx::Rasterize(raster)] = fx.as_slice() else { panic!("expected one Rasterize effect") };
 
         let symbols = doc.symbol_boxes();
-        let placed = Cell::new(0);
-        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed });
+        let (placed, copied) = (Cell::new(0), Cell::new(0));
+        let mut live = FindType::new(Drawing { symbols: &symbols, left_out: &|_| false, placed: &placed, copied: &copied });
         live.member(&art);
         // The letter is narrower than the squares beside it, whose boxes are also given.
         let mut right = f64::NEG_INFINITY;

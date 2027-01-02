@@ -19,7 +19,6 @@ craft-i18n = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }
-harfrust = { workspace = true }
 log = { workspace = true }
 # Font indexes a host gives (RFC-0034: craft-font-index format) and the check of a face fetched
 # from one; the index and the check build on every target. Natively it brings its store and HTTP
@@ -62,15 +61,15 @@ vello_cpu = { workspace = true }
 # Builds the fonts files carried for their type (`file_font`: a PDF's embedded fonts, from the
 # glyphs it drew) and a small variable font for tests (`test_fonts`; no font file is committed).
 # MIT OR Apache-2.0, already in the build through subsetter.
-write-fonts = "0.48"
+write-fonts = "0.55"
 # The face types of the tables `build.rs` writes (`PACKED_FONTS`, and `SERVED_FONTS` on the web), and unpacking the
 # faces it stores deflated.
 craft-fonts-build = { workspace = true, features = ["packed"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Memory-maps the files of the font folder installed beside the program (`font_folder.rs`) through
-# its safe `SourceCache`; MIT OR Apache-2.0, already in the build through craft's font catalog.
-fontique = { version = "0.11.1", default-features = false, features = ["std"] }
+# its safe `SourceCache`; MIT OR Apache-2.0. Craft's font catalog has a version of its own in the build.
+fontique = { version = "0.13", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 # Opens a Type 1 font without waiting on a FIFO put in its place (`fontdb/type1.rs`).

@@ -736,13 +736,19 @@ fn content_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank
 /// the region count, as hidden ones neither clip nor paint. A clip group, a layer or a live object
 /// among them without strokes of its own gives only the region that it clips to. `around` has the
 /// strokes of the groups that `n` is in ([`own_strokes`]), which paint along the members that paint
-/// strokes themselves ([`Node::paints_strokes_as_piece`]).
+/// strokes themselves ([`Node::paints_strokes_as_piece`]). A group without strokes that clips to where
+/// its members overlap gives only that region. Fills are drawn inside the clip, so how far they reach
+/// past the shape does not count.
 fn painted_clip_box(n: &Arc<Node>, around: &mut Vec<Node>, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
     if !n.has_clip_shapes() {
         return None;
     }
+    let paints_strokes = n.paints_strokes_as_piece();
     match &n.kind {
         NodeKind::Group { clip: false, .. } => {
+            if !paints_strokes && let Some(overlap) = overlap_box(n, to, typed) {
+                return overlap;
+            }
             let outer = around.len();
             around.extend(own_strokes(n, to));
             let shown = n.editing_children().iter().filter(|c| c.visible);
@@ -751,15 +757,35 @@ fn painted_clip_box(n: &Arc<Node>, around: &mut Vec<Node>, to: Affine, typed: &T
             return b;
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
-        _ if n.paints_strokes_as_piece() => {}
+        _ if paints_strokes => {}
         _ => return overlap_box(n, to, typed).unwrap_or_else(|| region_box(n.clip_sources().unwrap_or_else(|| vec![n]), to, typed, blank_type_box)),
     }
-    let b = content_box_in(n, true, to, typed, blank_type_box);
-    if around.is_empty() || !n.paints_strokes_as_piece() {
+    let b = if fills_past_shape(n) { unclipped_paint_box(n, to, typed, blank_type_box) } else { content_box_in(n, true, to, typed, blank_type_box) };
+    if around.is_empty() || !paints_strokes {
         return b;
     }
     let strokes = |s: &Node| container_strokes_in(n, &s.appearance, Some(b), to, typed, blank_type_box);
     around.iter().fold(b, |acc, s| craft_geom::union_opt(acc, strokes(s)))
+}
+
+/// Whether a fill of `n` reaches past the shape it paints, as an outward contour gradient does.
+fn fills_past_shape(n: &Node) -> bool {
+    let type_reaches = matches!(&n.kind, NodeKind::Text(t) if t.char_fill_paint_outset() > 0.0);
+    type_reaches || n.appearance.fill_outset() > 0.0
+}
+
+/// The box of the region that `n`, a path, compound path or type, clips to and of what it paints outside
+/// that region as a clipping path: its strokes and its type path ([`Node::clip_paint`]). Another object,
+/// such as a Repeat or an envelope, has its stroked [`content_box`] without its own fills, which holds the
+/// strokes of its art.
+fn unclipped_paint_box(n: &Arc<Node>, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+        return content_box(&Arc::new(n.only_strokes()), true, to, blank_type_box);
+    }
+    let region = content_box_in(n, false, to, typed, blank_type_box);
+    let paint = n.clip_paint();
+    let parts = [paint.background, paint.stroke].into_iter().flatten();
+    parts.fold(region, |acc, part| craft_geom::union_opt(acc, content_box(&Arc::new(part), true, to, blank_type_box)))
 }
 
 /// An empty group with the appearance of `n`, a group or layer, scaled by `to` as
@@ -779,6 +805,20 @@ fn own_strokes(n: &Node, to: Affine) -> Option<Node> {
 fn overlap_box(clip: &Arc<Node>, to: Affine, typed: &Typed) -> Option<Option<Rect>> {
     let overlap = clip.holds_clip_overlap() && !typed.holds.contains(&(Arc::as_ptr(clip) as usize));
     overlap.then(|| moved_into(clip, to).clip_box(None))
+}
+
+/// The box of the region that clipping path `clip` clips to. Type is measured by its glyphs, and a member
+/// without type that clips to where its own members overlap by that overlap ([`overlap_box`]). A group with
+/// type that clips to an overlap has the box round the regions of all its members. Only the objects that
+/// shape the region count, as in [`Node::clip_box`].
+fn clip_region_box(clip: &Arc<Node>, to: Affine, typed: &Typed, blank_type_box: bool) -> Option<Rect> {
+    if let Some(overlap) = overlap_box(clip, to, typed) {
+        return overlap;
+    }
+    if matches!(clip.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && clip.holds_clip_overlap() {
+        return clip.clip_members().fold(None, |acc, c| craft_geom::union_opt(acc, clip_region_box(c, to, typed, blank_type_box)));
+    }
+    region_box(clip.clip_objects(), to, typed, blank_type_box)
 }
 
 /// The box of the region that `objects`, the ones that shape it, make together. A live one that clips
@@ -827,12 +867,7 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
             if stroked && clip.strokes_past_clip() {
                 return painted_clip_box(clip, &mut Vec::new(), to, typed, blank_type_box);
             }
-            if let Some(overlap) = overlap_box(clip, to, typed) {
-                return overlap;
-            }
-            // Type in the clipping path is measured by its glyphs. Only the objects that shape the
-            // region count, as in `Node::clip_box`.
-            region_box(clip.clip_objects(), to, typed, blank_type_box)
+            clip_region_box(clip, to, typed, blank_type_box)
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -1733,32 +1768,101 @@ mod tests {
     }
 
     /// A clip group among the pieces of a clipping path widens the box of an envelope's type only by
-    /// where its own members overlap, and by nothing where they do not.
+    /// where its own members overlap, and by nothing where they do not. So does a group that clips to that
+    /// overlap itself, and so they do where the strokes of the type are left out, and where the pieces clip
+    /// to where they overlap each other, which is measured by the box round all of them.
     #[test]
     fn a_nested_overlap_beside_painted_clipping_type_is_measured_by_the_overlap() {
         let mut stroked = (*type_node(1, "Clip")).clone();
         let NodeKind::Text(t) = &mut stroked.kind else { panic!("type") };
         (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (vectorcraft_color::Paint::solid(Color::BLACK), 20.0);
         let clipped = |id, clip: Node| Arc::new(Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clip)], clip: true }));
-        let pieces = |members| {
+        let pieces = |members, strokes, by_overlap| {
             let mut pieces = Node::group(NodeId(3), members);
             pieces.extras_mut().clip_pieces = true;
-            content_box(&clipped(4, pieces), true, Affine::IDENTITY, true).expect("the type has a box")
+            pieces.extras_mut().clip_intersect = by_overlap;
+            content_box(&clipped(4, pieces), strokes, Affine::IDENTITY, true).expect("the type has a box")
         };
         let square = |id, x: f64| {
             let r = Rect::new(x, 1000.0, x + 100.0, 1100.0);
             Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
         };
-        let beside = |x| {
+        let beside = |x, in_clip_group, strokes, by_overlap| {
             let mut overlap = Node::group(NodeId(5), vec![square(6, 1000.0), square(7, x)]);
             overlap.extras_mut().clip_intersect = true;
             // With an effect of its own, the box is that of the plain shapes, whatever region is registered.
             overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
-            pieces(vec![Arc::new(stroked.clone()), clipped(8, overlap)])
+            let overlap = if in_clip_group { clipped(8, overlap) } else { Arc::new(overlap) };
+            pieces(vec![Arc::new(stroked.clone()), overlap], strokes, by_overlap)
         };
-        let alone = pieces(vec![Arc::new(stroked.clone())]);
-        assert!(alone.x1 < 1000.0 && alone.y1 < 1000.0, "{alone:?}");
-        assert_eq!([beside(1040.0), beside(1500.0)], [alone.union(Rect::new(1040.0, 1000.0, 1100.0, 1100.0)), alone]);
+        for (strokes, by_overlap) in [(true, false), (false, false), (true, true), (false, true)] {
+            let alone = pieces(vec![Arc::new(stroked.clone())], strokes, by_overlap);
+            assert!(alone.x1 < 1000.0 && alone.y1 < 1000.0, "{alone:?}");
+            for in_clip_group in [true, false] {
+                let measured = [1040.0, 1500.0].map(|x| beside(x, in_clip_group, strokes, by_overlap));
+                let want = [alone.union(Rect::new(1040.0, 1000.0, 1100.0, 1100.0)), alone];
+                assert_eq!(measured, want, "in a clip group: {in_clip_group}, with strokes: {strokes}, pieces by overlap: {by_overlap}");
+            }
+        }
+    }
+
+    /// The fills of the pieces of a clipping path are drawn inside the clip, so a contour gradient that
+    /// reaches past a piece does not widen the box. Its strokes do.
+    #[test]
+    fn a_contour_fill_of_a_clipping_piece_adds_nothing_to_the_box_of_its_type() {
+        use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+        let mut contour = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() });
+        contour.contour = Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() });
+        let (contour, black) = (Paint::Gradient(Box::new(contour)), Paint::solid(Color::BLACK));
+        let typed = |fill: &Paint, stroke: &Paint, x: f64| {
+            let mut n = (*type_node(1, "Clip")).clone();
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            (t.runs[0].style.fill, t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (fill.clone(), stroke.clone(), 10.0);
+            n.transform(Affine::translate((x, 0.0)), true);
+            n
+        };
+        let square = |fill: &Paint, stroke: &Paint| {
+            let path = craft_geom::shapes::rectangle(Rect::new(500.0, 0.0, 600.0, 100.0));
+            Node::path(NodeId(2), path, crate::Appearance::basic(fill.clone(), stroke.clone(), 10.0))
+        };
+        let with = |piece: Node| {
+            let mut pieces = Node::group(NodeId(3), vec![Arc::new(typed(&black, &black, 0.0)), Arc::new(piece)]);
+            pieces.extras_mut().clip_pieces = true;
+            let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(pieces)], clip: true });
+            content_box(&Arc::new(clipped), true, Affine::IDENTITY, true).expect("the type has a box")
+        };
+        for stroke in [&Paint::None, &black] {
+            for (what, filled, plain) in
+                [("type", typed(&contour, stroke, 500.0), typed(&black, stroke, 500.0)), ("a path", square(&contour, stroke), square(&black, stroke))]
+            {
+                let fills = |n: &Node| n.visual_bounds().expect("the piece has a box").width();
+                assert!(fills(&filled) > fills(&plain), "{what}: the contour reaches past it");
+                assert_eq!(with(filled), with(plain), "{what}, with a stroke: {}", !stroke.is_none());
+            }
+        }
+        // A live piece keeps the strokes of the art that it holds.
+        let art = || vec![Arc::new(square(&Paint::None, &black))];
+        let envelope = NodeKind::Envelope {
+            content: art(),
+            kind: Box::new(EnvelopeKind::top_object(craft_geom::shapes::rectangle(Rect::new(500.0, 0.0, 600.0, 100.0)))),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        for (what, kind) in [("a Repeat", NodeKind::Repeat(crate::RepeatSpec::grid(art(), 20.0, 20.0))), ("an envelope", envelope)] {
+            let piece = |fill: &Paint| {
+                let mut n = Node::new(NodeId(5), kind.clone());
+                n.appearance = crate::Appearance::basic(fill.clone(), black.clone(), 10.0).into();
+                n
+            };
+            let (filled, plain) = (piece(&contour), piece(&black));
+            let right = |b: Option<Rect>| b.expect("the piece has a box").x1;
+            let painted = right(plain.visual_bounds());
+            assert!(painted > right(plain.geometric_bounds()), "{what}: the strokes of its art reach past it");
+            assert_eq!(with(filled).x1, painted, "{what} with a contour fill");
+            assert_eq!(with(plain).x1, painted, "{what} with a plain fill");
+        }
     }
 
     /// A group of type and a square with its own 10 pt miter-joined stroke reaches 5 pt past the

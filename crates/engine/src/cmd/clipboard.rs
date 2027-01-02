@@ -46,6 +46,7 @@ pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
+use resources::{Res, Used};
 
 use super::links::LinkPaths;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, optional_point, recorded_number_or, str_param};
@@ -824,19 +825,22 @@ impl Clipboard {
 
     /// How many more objects `d` holds with the symbols, patterns and graph designs added because objects
     /// in their art share opacity masks. `same_doc`: `d` is the document the objects came from, which gets
-    /// only the definitions it no longer has. Once the clipboard gives each object a mask of its own, the
+    /// only the definitions it no longer has. Another document gets those that are `used`, without the graph
+    /// designs whose name it has. Once the clipboard gives each object a mask of its own, the
     /// share of each definition is not known: all of [`Self::shared_definition_masks`] counts when one is
     /// added.
-    fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {
-        if !same_doc || self.shared_definition_masks == 0 {
-            return self.shared_definition_masks;
+    fn added_definition_masks(&self, d: &Document, used: &Used, same_doc: bool) -> usize {
+        if self.shared_definition_masks == 0 {
+            return 0;
         }
         let symbols: BTreeSet<&str> = d.symbols.iter().map(|s| s.name.as_str()).collect();
         let patterns: BTreeSet<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
         let designs: BTreeSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
-        let symbols = self.symbols.iter().filter(|s| !symbols.contains(s.name.as_str())).map(|s| &s.art);
-        let patterns = self.patterns.iter().filter(|p| !patterns.contains(p.name.as_str())).flat_map(|p| &p.art);
-        let designs = self.graph_designs.iter().filter(|g| !designs.contains(g.name.as_str())).map(|g| &g.art);
+        let adds = |res: Res, name: &str, held: &BTreeSet<&str>| if same_doc { !held.contains(name) } else { used.has(res, name) };
+        let symbols = self.symbols.iter().filter(|s| adds(Res::Symbol, &s.name, &symbols)).map(|s| &s.art);
+        let patterns = self.patterns.iter().filter(|p| adds(Res::Pattern, &p.name, &patterns)).flat_map(|p| &p.art);
+        let new_designs = self.graph_designs.iter().filter(|g| !designs.contains(g.name.as_str()));
+        let designs = new_designs.filter(|g| same_doc || used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
         let art: Vec<&Node> = symbols.chain(patterns).chain(designs).map(|art| &**art).collect();
         if art.is_empty() {
             return 0;
@@ -848,20 +852,27 @@ impl Clipboard {
         super::object::shared_mask_objects(self.nodes.iter().chain(art)).saturating_sub(super::object::shared_mask_objects(&self.nodes))
     }
 
-    /// An error when adding the symbols, patterns and graph designs to `d` would copy the opacity masks
-    /// shared in their art into too many objects ([`Self::added_definition_masks`]).
-    pub(super) fn check_added_masks(&self, d: &Document, same_doc: bool) -> Result<()> {
-        super::object::check_mask_objects(self.added_definition_masks(d, same_doc))
+    /// An error when adding the `used` symbols, patterns and graph designs to `d` would copy the opacity
+    /// masks shared in their art into too many objects ([`Self::added_definition_masks`]).
+    fn check_added_masks(&self, d: &Document, used: &Used, same_doc: bool) -> Result<()> {
+        super::object::check_mask_objects(self.added_definition_masks(d, used, same_doc))
     }
 
     /// An error when pasting the objects `times` times into the document of `st` would copy shared opacity
     /// masks into too many objects: those of the objects, and those in the art of the symbols, patterns
     /// and graph designs that the paste adds. A paste that converts the colors copies the art of them all.
     pub(crate) fn check_paste_masks(&self, st: &DocState, times: usize) -> Result<()> {
-        let same_doc = self.source_doc == Some(st.uid)
-            && self.source_profiles.as_ref().is_none_or(|from| *from == super::colormgmt::effective_profiles(&st.doc));
+        let same_doc = self.source_doc == Some(st.uid);
+        // As `paste_profiles` converts: between profiles, and RGB colors into another document that is not in RGB mode.
+        let converts = !same_doc && st.doc.color_mode != ColorMode::Rgb
+            || self.source_profiles.as_ref().is_some_and(|from| *from != super::colormgmt::effective_profiles(&st.doc));
+        let definitions = if converts || self.shared_definition_masks == 0 {
+            self.shared_definition_masks
+        } else {
+            self.added_definition_masks(&st.doc, &self.used(&st.doc), same_doc)
+        };
         let objects = self.shared_mask_objects.saturating_mul(times);
-        super::object::check_mask_objects(objects.saturating_add(self.added_definition_masks(&st.doc, same_doc)))
+        super::object::check_mask_objects(objects.saturating_add(definitions))
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and

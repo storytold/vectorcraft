@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -34,7 +34,7 @@ use vectorcraft_doc::placed_document::{
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, LayerColor, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
@@ -44,7 +44,7 @@ use super::super::clipboard::resources::used_images;
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
-use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
+use super::super::links::{AlternatePaths, LinkBase, OutputSearch, ProfileNotes};
 use super::super::{EngineError, NodeId, Result, bad};
 use super::PdfArtUse;
 use crate::file_access::ScopeHandle;
@@ -87,6 +87,13 @@ pub(crate) fn is_postscript(bytes: &[u8]) -> bool {
 /// file or an EPS or PostScript file ([`is_native`], [`is_pdf`], [`is_postscript`])?
 pub(crate) fn is_document(name: &str, bytes: &[u8]) -> bool {
     is_pdf(name, bytes) || is_native(name, bytes) || is_postscript(bytes)
+}
+
+/// Does the extension of the file at `path` name a format that is placed as a document ([`is_document`])? An
+/// `.eps` file can still be a DCS file, which is placed as a linked image.
+pub(crate) fn names_document(path: &str) -> bool {
+    fileio::extension(path) == "ps"
+        || fileio::format_for_name(path).is_some_and(|f| NATIVE.contains(&f.id) || matches!(f.id, "pdf" | "ai" | "ait" | "eps"))
 }
 
 /// The editing data of the `.ai` file `name` (`bytes`) when its PDF part is only a placeholder, or
@@ -335,13 +342,18 @@ fn loaded_art(
         l.doc = filled;
     }
     let layers = std::mem::take(&mut l.doc.layers);
-    let drawn = l.doc.without_template_sublayers();
-    let symbols = drawn.symbol_boxes();
-    let (nodes, bounds, approximated) = super::on_artboard(&symbols, &layers, board, !bounding);
+    let (nodes, mut bounds, approximated) = {
+        let drawn = l.doc.without_template_sublayers();
+        let symbols = drawn.symbol_boxes();
+        super::on_artboard(&symbols, &layers, board, !bounding)
+    };
     if approximated {
         l.warnings.push(super::OPENED_CLIP_BOUNDS.into());
     }
-    let (nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
+    let (mut nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
+    if flows_between_layers {
+        (nodes, bounds) = wrapped_together(&mut l.doc, &layers, (nodes, bounds), board, &mut l.warnings);
+    }
     // The ids are those in the file, not in the document that it is placed in.
     l.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&l.doc, &nodes, false));
     let frame = if bounding { bounds } else { Some(board) };
@@ -359,6 +371,68 @@ fn loaded_art(
         source_layers,
         flows_between_layers,
     })
+}
+
+/// `nodes`, the art of `layers` on `board` that [`join_layers`] put on one layer, with its type wrapped around the
+/// objects it is together with there and measured again, in the composite fonts of `doc`. Its `bounds`, if any,
+/// are measured again too. `doc` has no layers, before and after. `warnings` gets what that warns of, each once.
+pub(super) fn wrapped_together(
+    doc: &mut Document,
+    layers: &[Arc<Node>],
+    (nodes, bounds): (Vec<Node>, Option<Rect>),
+    board: Rect,
+    warnings: &mut Vec<String>,
+) -> (Vec<Node>, Option<Rect>) {
+    let mut layer = Node::layer(doc.alloc_id(), "", LayerColor::Preset(0));
+    if let Some(children) = layer.children_mut() {
+        *children = nodes.into_iter().map(Arc::new).collect();
+    }
+    doc.layers = vec![Arc::new(layer)];
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    for warning in crate::Session::refresh_text_bounds(doc) {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    let mut wrapped = vec![];
+    for layer in std::mem::take(&mut doc.layers) {
+        if let Some(children) = Arc::unwrap_or_clone(layer).children_mut() {
+            wrapped.extend(std::mem::take(children).into_iter().map(Arc::unwrap_or_clone));
+        }
+    }
+    let bounds = bounds.and_then(|_| bounds_with_type_of(doc, layers, &wrapped, board));
+    (wrapped, bounds)
+}
+
+/// The bounds of the art of `layers` on `board`, as [`super::on_artboard`] measures them, with its type as it is
+/// in `nodes`, the same art put together by [`wrapped_together`]. `doc` has the resources of the art.
+fn bounds_with_type_of(doc: &Document, layers: &[Arc<Node>], nodes: &[Node], board: Rect) -> Option<Rect> {
+    fn replace(n: &mut Arc<Node>, types: &HashMap<NodeId, &NodeKind>) {
+        let mut holds_type = false;
+        n.walk(&mut |c| holds_type |= types.contains_key(&c.id));
+        if !holds_type {
+            return;
+        }
+        let n = Arc::make_mut(n);
+        if let Some(wrapped) = types.get(&n.id) {
+            n.kind = NodeKind::clone(wrapped);
+        }
+        n.children_mut().into_iter().flatten().for_each(|child| replace(child, types));
+    }
+
+    let mut types = HashMap::new();
+    for n in nodes {
+        n.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                types.insert(n.id, &n.kind);
+            }
+        });
+    }
+    let mut layers = layers.to_vec();
+    layers.iter_mut().for_each(|layer| replace(layer, &types));
+    let drawn = doc.without_template_sublayers();
+    super::on_artboard(&drawn.symbol_boxes(), &layers, board, false).1
 }
 
 /// The links of the document of `bytes` being resolved ([`Resolving::enter`]).
@@ -1708,12 +1782,24 @@ pub(in crate::cmd) fn editable_documents<'a>(d: &'a Document, base: LinkBase<'_>
 }
 
 fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
+    use super::super::links::{OutputArt, output_linked_images};
+
+    let mut files = ProfileNotes::default();
+    let (mut out, mut others) = output_linked_images(d, d, base, OutputArt::All, &mut files);
     if !art.warns_of_images() {
-        warnings.clear();
+        files = ProfileNotes::default();
+        others.clear();
     }
-    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
-    (out, warnings)
+    recover_placed(&mut out, d, d, base, (&mut others, &mut files), (None, PlacementPass::All), art);
+    (out, output_warnings(&files, others))
+}
+
+/// The warnings of an output: the notes `files` of the image files read for the document and for the files
+/// placed in it, then the `others`.
+fn output_warnings(files: &ProfileNotes, others: Vec<String>) -> Vec<String> {
+    let mut warnings = files.warnings();
+    warnings.extend(others);
+    warnings
 }
 
 /// `d` for measuring its output: the placed documents that count in its size
@@ -1759,7 +1845,7 @@ fn with_placed_files_of<'a>(d: &'a Document, part: &Document, keys: &HashSet<Str
     let mut out = Cow::Borrowed(d);
     if !keys.is_empty() {
         let art = super::super::links::OutputArt::Placed(keys);
-        recover_placed(&mut out, part, part, base, &mut vec![], (None, PlacementPass::All), art);
+        recover_placed(&mut out, part, part, base, (&mut vec![], &mut ProfileNotes::default()), (None, PlacementPass::All), art);
     }
     out
 }
@@ -1781,20 +1867,23 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     use super::super::links::{OutputArt, output_linked_images};
 
     let art = OutputArt::AllWithReadableLinks(checks);
-    let (mut out, mut warnings) = output_linked_images(d, d, base, art);
-    recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
-    (out, warnings)
+    let mut files = ProfileNotes::default();
+    let (mut out, mut others) = output_linked_images(d, d, base, art, &mut files);
+    recover_placed(&mut out, d, d, base, (&mut others, &mut files), (None, PlacementPass::All), art);
+    (out, output_warnings(&files, others))
 }
 
 /// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
 /// from the image reads. Fallback warnings are collected from the sheets after layout.
 pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
+    use super::super::links::{OutputArt, output_linked_images};
 
     let colors = RefCell::new(ProfileNotes::default());
     let art = OutputArt::Print(&colors);
-    let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
-    recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
+    // The notes of the image files go to `colors`, so `files` stays empty.
+    let mut files = ProfileNotes::default();
+    let (mut out, mut others) = output_linked_images(d, sources, base, art, &mut files);
+    recover_placed(&mut out, d, sources, base, (&mut others, &mut files), (None, PlacementPass::All), art);
     (out, colors.into_inner().warnings())
 }
 
@@ -1882,12 +1971,15 @@ fn load_equal_file<'a>(
     None
 }
 
+/// Gives the placed documents of `out` their files back, found through the links in `selected`, then in
+/// `sources`. `files` gets the notes of the image files read for the files placed, and `warnings` the other
+/// warnings.
 fn recover_placed(
     out: &mut Cow<'_, Document>,
     selected: &Document,
     sources: &Document,
     base: LinkBase<'_>,
-    warnings: &mut Vec<String>,
+    (warnings, files): (&mut Vec<String>, &mut ProfileNotes),
     (remaining, pass): (Option<&AtomicUsize>, PlacementPass<'_>),
     art: super::super::links::OutputArt<'_>,
 ) {
@@ -1929,7 +2021,8 @@ fn recover_placed(
     }
     let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
         LoadedPlacedFile::Document(file) => {
-            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files) {
+            let notes = (&mut *warnings, &mut *files);
+            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, notes, remaining, in_files) {
                 apply_placed_file(out, p, file, &mut recovered, &mut previews);
             }
         }
@@ -2167,7 +2260,8 @@ fn stage_primary_placements(
 ) -> PrimaryPlacements {
     let mut staged = PrimaryPlacements::default();
     let base = LinkBase::file(Some(&link.path));
-    recover_placed(&mut Cow::Borrowed(doc), doc, sources, base, &mut Vec::new(), (Some(remaining), PlacementPass::PrimaryOnly(&mut staged)), art);
+    let notes = (&mut Vec::new(), &mut ProfileNotes::default());
+    recover_placed(&mut Cow::Borrowed(doc), doc, sources, base, notes, (Some(remaining), PlacementPass::PrimaryOnly(&mut staged)), art);
     for (_, file) in &mut staged.loaded {
         let LoadedPlacedFile::Document(child) = file else { continue };
         if let Some(_drawing) = Drawing::enter() {
@@ -2184,7 +2278,7 @@ fn finish_placed_file<'c>(
     file: LoadedPlacedDocument,
     copies: impl Iterator<Item = &'c PlacedDocument> + Send,
     base: LinkBase<'_>,
-    warnings: &mut Vec<String>,
+    (warnings, files): (&mut Vec<String>, &mut ProfileNotes),
     remaining: Option<&AtomicUsize>,
     art: super::super::links::OutputArt<'_>,
 ) -> Option<RecoveredFile> {
@@ -2216,12 +2310,14 @@ fn finish_placed_file<'c>(
             paths.get(index).cloned()
         };
         let base = LinkBase { alternate: Some(AlternatePaths { get: &alternate, limited: &limited }), ..LinkBase::file(Some(&link.path)) };
-        let mut images = OutputImageCache::for_art(art);
+        let mut images = OutputImageCache::noting(art, std::mem::take(files));
         let (mut prepared, _) = output_linked_images_with_cache(&source, &sources, base, true, art, OutputSearch::Primary, &mut images);
         images.finish_primary();
-        recover_placed(&mut prepared, &source, &sources, base, warnings, (Some(remaining), PlacementPass::AfterPrimaries(primaries)), art);
+        let pass = (Some(remaining), PlacementPass::AfterPrimaries(primaries));
+        recover_placed(&mut prepared, &source, &sources, base, (&mut *warnings, images.notes_mut()), pass, art);
         let (with_copies, image_warnings) = output_linked_images_with_cache(&prepared, &sources, base, true, art, OutputSearch::Copies, &mut images);
         warnings.extend(image_warnings);
+        *files = images.into_notes();
         match with_copies {
             Cow::Borrowed(_) => prepared,
             Cow::Owned(output) => Cow::Owned(output),

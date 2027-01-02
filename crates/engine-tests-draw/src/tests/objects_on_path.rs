@@ -662,6 +662,28 @@ fn options_and_expand_take_ids_without_a_selection() {
     assert!(s.execute("object.objectsOnPath.expand", &json!({"ids": [g.0]})).is_err(), "no longer an Objects on Path group");
 }
 
+/// Expand refuses an id that names a locked or a hidden object of an editable group, as it refuses a locked
+/// group, and changes nothing. An editable object of the same group still names it.
+#[test]
+fn expand_refuses_a_hidden_or_locked_object_that_an_id_names() {
+    for command in ["object.lock", "object.hide"] {
+        let mut s = session();
+        let ([left, middle, right], path) = squares_and_line(&mut s);
+        let g = attach(&mut s, path, &[left, middle, right], json!({}));
+        select(&mut s, &[middle]);
+        s.execute(command, &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        for ids in [json!([middle.0]), json!([left.0, middle.0]), json!([g.0, middle.0])] {
+            assert!(s.execute("object.objectsOnPath.expand", &json!({ "ids": ids })).is_err(), "{command}: {ids}");
+            assert_eq!(s.doc().unwrap().doc, before, "{command}: {ids}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}: {ids}");
+        }
+        let v = s.execute("object.objectsOnPath.expand", &json!({"ids": [left.0]})).unwrap();
+        assert_eq!(v["ids"], json!([g.0]), "{command}");
+    }
+}
+
 /// The Space and start of group `g`.
 fn space(s: &Session, g: NodeId) -> (Option<f64>, f64) {
     let rec = s.doc().unwrap().doc.node(g).unwrap().extras().objects_on_path.as_deref().cloned().unwrap();

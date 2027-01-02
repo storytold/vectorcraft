@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
+use crate::adjust::adjusts_evaluated_art;
+
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
@@ -409,7 +411,7 @@ fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one() {
 /// makes a Rendered image, and when a 3D effect shades a member and no member makes a Rendered image. An
 /// instance that stays one, as it does when its Transform effect places at most 64 Rasterize images of it or
 /// when the boundary of a Repeater only moves its copies, does not count, and neither does a live object
-/// without instances.
+/// without instances or a hidden member, unless the steps of a blend can show that member.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -434,6 +436,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         Node::new(NodeId(51), kind)
     };
     let blend = |n: Node| Node::new(NodeId(51), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let steps = |n: Node| {
+        let children = vec![Arc::new(n), Arc::new(blue_square(57, 10.0))];
+        Node::new(NodeId(58), NodeKind::Blend { children, spec: Default::default() })
+    };
     let repeater = |n: Node, (id, params): &(&str, serde_json::Value)| distorted_repeater_of(60, n, 100.0, fx(id, params.clone()));
     let beside_shaded = |n: Node| {
         let shaded = with_effects(blue_square(54, 100.0), std::slice::from_ref(&extrude));
@@ -443,6 +449,18 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         let image = with_effects(blue_square(55, 100.0), std::slice::from_ref(&rendered));
         Node::group(NodeId(51), vec![Arc::new(image), Arc::new(n)])
     };
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let in_changed = |n: &Node, params| with_effects(Node::group(NodeId(51), vec![Arc::new(n.clone())]), &[("distort.transform", params)]);
+    let reshaped_group = || with_effects(Node::group(NodeId(56), vec![Arc::new(blue_square(53, 10.0))]), std::slice::from_ref(&offset));
+    let solid_beside_hidden = |n: Node| {
+        let members = vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))];
+        with_effects(Node::group(NodeId(56), members), std::slice::from_ref(&extrude))
+    };
+    let holding_hidden = |n: Node| Node::group(NodeId(59), vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))]);
+    let reshaped = with_effects(mark.clone(), std::slice::from_ref(&offset));
     let cases = [
         ("a plain instance", mark.clone(), false),
         ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
@@ -452,7 +470,14 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a turned image of an instance", image.clone(), false),
         ("65 images of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), copies]), true),
         ("a flattened image of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), flat.clone()]), true),
-        ("a turned image in a flattened copy of a group", with_effects(Node::group(NodeId(51), vec![Arc::new(image)]), &[flat]), true),
+        ("a turned image in a flattened copy of a group", in_changed(&image, flat.1), true),
+        (
+            "a turned image in a group that scales strokes in place",
+            in_changed(&image, json!({"scaleH": 50, "objects": false, "strokes": true})),
+            true,
+        ),
+        ("a turned image in a group that moves patterns in place", in_changed(&image, json!({"moveH": 5, "objects": false, "patterns": true})), true),
+        ("a turned image in a group that moves its strokes alone", in_changed(&image, json!({"moveH": 5, "objects": false, "strokes": true})), false),
         ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
         ("a solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&extrude)), true),
         ("a rendered solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)), false),
@@ -461,6 +486,14 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a rendered solid beside type with an inline graphic", beside_rendered(graphic_type(52)), true),
         ("a rendered solid beside a reshaped instance", beside_rendered(with_effects(mark.clone(), std::slice::from_ref(&offset))), true),
         ("a shaded solid beside a plain path", beside_shaded(blue_square(53, 10.0)), true),
+        ("a rendered solid beside a hidden reshaped group", beside_rendered(hidden(reshaped_group())), false),
+        ("a rendered solid beside a visible reshaped group", beside_rendered(reshaped_group()), true),
+        ("a rendered solid beside a solid whose instance is hidden", beside_rendered(solid_beside_hidden(mark.clone())), false),
+        (
+            "a shaded solid beside a hidden rendered solid",
+            beside_shaded(hidden(with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)))),
+            true,
+        ),
         ("a beveled path", with_effects(blue_square(53, 10.0), &[(crate::VECTOR_BEVEL, json!({}))]), false),
         ("type", type_node(52), false),
         ("type with an inline graphic", graphic_type(52), true),
@@ -469,6 +502,17 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("an envelope of a placed document", warped(file), true),
         ("an envelope of an instance", warped(mark.clone()), true),
         ("an envelope of a path", warped(blue_square(53, 10.0)), false),
+        ("a group with a hidden reshaped instance", holding_hidden(reshaped.clone()), false),
+        ("a blend with a hidden reshaped instance in a key", steps(holding_hidden(reshaped.clone())), true),
+        (
+            "a blend with a hidden reshaped instance in a group in a key",
+            steps(Node::group(NodeId(56), vec![Arc::new(holding_hidden(reshaped.clone()))])),
+            true,
+        ),
+        ("a blend of one key with a hidden reshaped instance", blend(holding_hidden(reshaped.clone())), false),
+        ("a blend with a hidden instance in an envelope that is a key", steps(warped(holding_hidden(mark.clone()))), false),
+        ("a reshaped blend with a hidden instance in a key", with_effects(steps(holding_hidden(mark.clone())), std::slice::from_ref(&offset)), true),
+        ("a blend with a solid of a hidden instance in a key", steps(beside_rendered(solid_beside_hidden(mark.clone()))), true),
         ("a blend of an instance", blend(mark.clone()), false),
         ("a reshaped blend of an instance", with_effects(blend(mark), std::slice::from_ref(&offset)), true),
         ("a reshaped blend of a path", with_effects(blend(blue_square(53, 10.0)), &[offset]), false),
@@ -477,6 +521,13 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     for (what, member, art) in cases {
         let group = with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects);
         assert_eq!(adjusts_evaluated_art(None, &group), art, "{what}");
+    }
+    // The group is itself a key of a blend, or a hidden member of it stays hidden.
+    for in_blend in [true, false] {
+        let group = with_effects(holding_hidden(reshaped.clone()), &effects);
+        assert_eq!(adjusts_evaluated_art_in(None, &group, in_blend), in_blend, "a hidden reshaped instance, in a blend: {in_blend}");
+        let group = with_effects(holding_hidden(image.clone()), &effects);
+        assert_eq!(moves_placed_instances(None, &group, in_blend), in_blend, "a hidden image of an instance, in a blend: {in_blend}");
     }
 }
 
@@ -878,7 +929,7 @@ fn copies_out_of_reach_do_not_count_as_images_of_an_instance() {
     d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(blue_square(60, 10.0)), dynamic: false });
     let answers = [&growing, &moving].map(|n| [Some(&d), None].map(|d| adjusts_evaluated_art(d, n)));
     assert_eq!(answers, [[false, true], [true, true]]);
-    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing));
+    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing, false));
     let drawn = crate::drawn_container(Some(&d), &growing).unwrap();
     assert!(matches!(drawn.children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "the canvas keeps the instance");
 }
@@ -3058,21 +3109,23 @@ fn an_effect_on_a_fill_makes_its_path_a_face_reader() {
 }
 
 /// Expanding an instance with an effect makes art of its symbol, which has a shadow the faces leave out.
-/// An instance without effects stays an instance.
+/// An instance without effects stays an instance, and so does one with a Pathfinder effect, which has nothing
+/// to combine there.
 #[test]
 fn a_shadow_in_a_symbol_makes_an_instance_with_an_effect_a_face_reader() {
-    for (shadow, moved, expected) in [(true, true, vec![802_u64]), (true, false, vec![]), (false, true, vec![])] {
+    let (moves, combines) = (Some(("distort.transform", json!({"moveH": 5.0}))), Some(("pathfinder.add", json!({}))));
+    for (shadow, effect, expected) in [(true, &moves, vec![802_u64]), (true, &None, vec![]), (false, &moves, vec![]), (true, &combines, vec![])] {
         let mut art = moved_square(800);
         if shadow {
             art.appearance.effects.push(fx("stylize.dropShadow", json!({})));
         }
         let mut placed = instance(802, "Dot", Affine::IDENTITY);
-        if moved {
-            placed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+        if let Some((id, params)) = effect {
+            placed.appearance.effects.push(fx(id, params.clone()));
         }
         let mut d = doc_with(placed.clone());
         add_symbol(&mut d, "Dot", art);
-        assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {moved}");
+        assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {effect:?}");
     }
 }
 
@@ -12013,6 +12066,51 @@ fn nine_slice_cells_count_the_clip_copies_that_they_draw() {
     }
 }
 
+/// The clipping path of a placed file is measured with the copies of its effects when a group around the file
+/// paints its shape, in the layers, in an opacity mask and in a pattern tile alike. The paint of a group that
+/// has the mask does not reach the art in it.
+#[test]
+fn clips_of_placed_files_are_measured_with_their_copies_where_a_group_paints_them() {
+    let painted = |mut n: Node| {
+        n.appearance = Appearance::default_art().into();
+        n
+    };
+    let masked = |art: Node| {
+        let mut n = Node::group(NodeId(740), vec![Arc::new(blue_square(741, 10.0))]);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        n
+    };
+    for (place, width) in [("group", 25.0), ("mask", 25.0), ("tile", 25.0), ("plain group", 10.0), ("painted mask holder", 10.0)] {
+        let mut d = doc_with(clipped_by_copies(15));
+        let mut art = clipped_by_copies(15);
+        // The path itself is not painted. Its copies come from an effect of the whole object.
+        let clip = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        clip.appearance.effects = clip.appearance.items.remove(0).effects().to_vec();
+        assert_eq!((clip.appearance.items.len(), clip.appearance.effects.len()), (0, 1));
+        let key = format!("measured-file-in-{place}");
+        let file = placed_in(&mut d, &key, 730, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+        let around = Node::group(NodeId(731), vec![Arc::new(file)]);
+        let shown = match place {
+            "group" => painted(around),
+            "mask" => masked(painted(around)),
+            "tile" => {
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(painted(around))]));
+                patterned(742, "Tile")
+            }
+            "plain group" => around,
+            _ => painted(masked(around)),
+        };
+        d.insert(Some(d.layers[0].id), 1, shown).unwrap();
+        let before = made::LIMIT.replace(8);
+        let measured = measured_layers_without_clip_copies(&d, &d.layers, HiddenClips::LeftOut);
+        made::LIMIT.set(before);
+        let files = measured.unwrap().0.placed_art();
+        let (_, art) = files.iter().find(|(file, _)| *file == key).unwrap();
+        let region = clipped_region(&art.children().unwrap()[0]).width();
+        assert!((region - width).abs() < 1e-6, "{place}: {region}, not {width}");
+    }
+}
+
 /// Where the copies do not fit, a painted clipping path is measured with those of its effects, and with one
 /// instance of its Repeat only when the export keeps one.
 #[test]
@@ -12391,6 +12489,7 @@ fn inline_graphics_with_page_position_effects_bake_at_each_position() {
     let cases = [
         (crate::addons::halftone::HALFTONE, false),
         ("video.deinterlace", false),
+        ("plugin.test.effects.absent", false),
         ("pixelate.colorHalftone", true),
         ("sketch.halftonePattern", true),
     ];

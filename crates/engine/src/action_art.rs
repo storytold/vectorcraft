@@ -205,16 +205,21 @@ impl Session {
     /// `before` being the next object ids from before it ran: nothing when no type is among it. `steps` is
     /// what the steps of a `command.batch` made, when they are known one by one ([`links_own_steps`]).
     pub(crate) fn made_with_type(&self, command: &str, params: &Value, before: &[NextId], steps: Vec<MadeArt>) -> Vec<MadeArt> {
-        if restores_art(command, params) {
-            return Vec::new();
+        if !steps.is_empty() {
+            return steps;
         }
-        if steps.is_empty() { self.type_made_since(before, None).into_iter().collect() } else { steps }
+        if restores_art(command, params) { Vec::new() } else { self.type_made_since(before, None).into_iter().collect() }
     }
 
-    /// What step `at` of the batch that runs now, prepared as `step`, made in the active document:
-    /// `None` when no type is among it.
-    pub(crate) fn step_made_type(&self, step: &StepArt, at: usize) -> Option<MadeArt> {
-        self.type_made_since(&step.before, Some(at))
+    /// Adds to `made` what step `at` of the batch that runs now, `(command, params)` prepared as `step`, made in the
+    /// active document, when type is among it. A step that moves in the undo history makes nothing: it drops what
+    /// it took back of the steps before it, whose ids later objects can have.
+    pub(crate) fn note_step_type(&self, made: &mut Vec<MadeArt>, (command, params): (&str, &Value), step: &StepArt, at: usize) {
+        if !restores_art(command, params) {
+            made.extend(self.type_made_since(&step.before, Some(at)));
+        } else if let Some(st) = self.active() {
+            made.retain(|made| made.roots.iter().chain(&made.inner).any(|&id| st.doc.node(NodeId(id)).is_some()));
+        }
     }
 
     fn type_made_since(&self, before: &[NextId], step: Option<usize>) -> Option<MadeArt> {

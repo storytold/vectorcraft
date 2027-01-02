@@ -1473,13 +1473,18 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// `step`, the answer of document `uid`'s comparison `check`, or the step of a new comparison when the answer is about an
-/// older version of the file: the app wrote a copy over it meanwhile, or the save would write over a file that changed
-/// since the comparison started.
+/// older version of the file: the app wrote a copy over it meanwhile, the save would write over a file that changed since
+/// the comparison started, or the app wrote a data file since then that the save replaces without a question
+/// ([`replaceable_data_file`]).
 fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
     let Some(check) = check else { return step };
-    let changed = matches!(&step, SaveStep::Write { path, .. }
-        if app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path)));
+    let (SaveStep::Write { path, .. } | SaveStep::AskChangedOnDisk { path, .. }) = &step else { return step };
+    let changed = app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path));
     if !check.copied && !changed {
+        return step;
+    }
+    let data = replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid));
+    if !check.copied && data.is_none() && matches!(step, SaveStep::AskChangedOnDisk { .. }) {
         return step;
     }
     // The flow names the write its question holds; [`compare_again`] ends that write before it starts.
@@ -1487,7 +1492,7 @@ fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: Sa
         SaveStep::AskChangedOnDisk { .. } => app.saves.flows.get_mut(&uid).map_or(SaveStep::Busy, SaveFlow::replace),
         step => step,
     };
-    compare_again(app, uid, write, check.started)
+    compare_again(app, uid, write, check.started, data)
 }
 
 /// Whether the file at `path` differs from `compared`, the version the save compared or was allowed to replace.
@@ -1496,16 +1501,28 @@ fn changed_since_compared(compared: &OwnVersion, path: &Path) -> bool {
     compared.stamp != FileStamp::at(path)
 }
 
+/// What the file of document `uid` holds when that is a data file that the app wrote over the drawing and a save to
+/// `target` replaces it without a question. A save in place that the person asks for does. An `automatic` save asks
+/// before it replaces that file.
+#[cfg(not(target_arch = "wasm32"))]
+fn replaceable_data_file(app: &VectorcraftApp, uid: u64, target: SaveTarget, automatic: bool) -> Option<Arc<Vec<u8>>> {
+    if target != SaveTarget::InPlace || automatic {
+        return None;
+    }
+    app.session.documents().iter().find(|d| d.uid == uid)?.data_file_contents().map(Arc::new)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Compares document `uid`'s file again before `write`, a [`SaveStep::Write`] of it that has not started, with the version
 /// the app last read or wrote now → the step that comparison gives. Any other step is given back. `started` is when the
-/// save's first comparison started.
-fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, started: f64) -> SaveStep<SaveKey> {
+/// save's first comparison started. `data` is what [`replaceable_data_file`] gives now for a save in place.
+fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, started: f64, data: Option<Arc<Vec<u8>>>) -> SaveStep<SaveKey> {
     let SaveStep::Write { path, target, file_type, .. } = &write else { return write };
     let Some(done) = app.saves.done.get_mut(&uid) else { return write };
     let (path, target) = (path.clone(), *target);
-    let document = done.document.clone();
+    let mut document = done.document.clone();
     done.compared = OwnVersion::at(&path);
+    document.saved = data.filter(|_| target == SaveTarget::InPlace);
     let compare = compare_for(Some(&path.to_string_lossy()));
     // A file named in the save panel is given to the flow as that panel's answer, so no panel opens.
     let picked = ScriptedFiles::answering([Picked::Saved { path: path.clone(), file_type: *file_type }]);
@@ -1566,7 +1583,8 @@ fn compare_overtaken(app: &mut VectorcraftApp, uid: u64, save: Overtaken<'_>) ->
     }
     let started = crate::export_progress::now(app);
     let write = SaveStep::Write { key: save_key(uid), path: path.clone(), target: SaveTarget::InPlace, file_type: None };
-    let step = compare_again(app, uid, write, started);
+    let data = replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid));
+    let step = compare_again(app, uid, write, started, data);
     crate::autosave::compares_again(app, uid);
     after_start(app, uid, step, (path, started), later)
 }
@@ -1841,6 +1859,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
     // document, or one saved in another format, keeps the file it was read from (#11305).
     let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
+    // The watcher goes on with the drawing's version, so a close does not take the data file for the drawing.
+    let saved = replaceable_data_file(app, uid, target, crate::autosave::is_starting(app));
     let document = SaveDocument {
         key: save_key(uid),
         name: s.name.clone(),
@@ -1848,7 +1868,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         extension: first.format.extensions.first().map_or_else(String::new, |e| (*e).to_string()),
         filters: file_asks::filters(&if template { fileio::template_filters(id) } else { fileio::save_filters(id) }),
         purpose: if template { "template" } else { "document" }.into(),
-        saved: None,
+        saved,
         directory: s.directory,
     };
     // A scope that may not read the file gets no comparison of its bytes.
@@ -2017,12 +2037,13 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
 }
 
 /// [`write_to`] for a file that holds something else than the drawing: a set of shortcuts or actions, a
-/// library, a report. It does not replace the file of an open document ([`fileio::check_data_file`]).
+/// library, a report. It keeps the files of the open documents as the engine's commands keep them
+/// ([`fileio::write_data_file_with`]).
 pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) -> Result<(), String> {
-    if !is_web(app) {
-        fileio::check_data_file(&app.session, path)?;
+    if is_web(app) {
+        return write_to(&mut app.services, path, bytes);
     }
-    write_to(&mut app.services, path, bytes)
+    fileio::write_data_file_with(&app.session, path, || write_to(&mut app.services, path, bytes))
 }
 
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that

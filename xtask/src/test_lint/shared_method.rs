@@ -483,6 +483,43 @@ const ROWS: &[Row] = &[
     },
     Row {
         calls: &[
+            "vectorcraft_tools::params::stops_json",
+            "vectorcraft_ui_egui::panels::gradient::set_stops",
+            "vectorcraft_ui_egui::panels::gradient::set_stops_keeping_models",
+        ],
+        within: &["crates/tools/src/", "crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "the `stop` of `paint.editGradient`, which `edit_stop` and `run_stop_edits` of crates/ui-egui/src/panels/gradient.rs send",
+        reason: "`stops` gives each selected gradient all the stops of the one shown, in place of its own colors and locations",
+        keeps: &[
+            Keep { file: "crates/tools/src/params.rs", function: "gradient_params", why: "it writes a whole gradient paint" },
+            Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "set_stops", why: "it is for a whole ramp" },
+            Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "set_stops_keeping_models", why: "it is for a whole ramp" },
+            Keep {
+                file: "crates/ui-egui/src/panels/gradient.rs",
+                function: "reset_to_linear_white_black",
+                why: "it paints the selection with the default gradient",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/gradient.rs",
+                function: "write_ramp",
+                why: "it is for a change of the slider that edits of single stops do not make",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/gradient.rs",
+                function: "stops_editor",
+                why: "the selection has no gradient yet, and gets the one of the slider",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/gradient.rs",
+                function: "run",
+                why: "Reset to White, Black gives each gradient the default stops",
+            },
+        ],
+        older: &[],
+    },
+    Row {
+        calls: &[
             "vectorcraft_engine::cmd::links::LinkBase::default",
             "vectorcraft_engine::cmd::fileio::encode",
             "vectorcraft_engine::cmd::fileio::encode::encode",
@@ -1701,6 +1738,28 @@ mod tests {
         assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
         let dashes = "fn put_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
+    }
+
+    /// An edit of one stop sends that stop alone. All stops of one gradient would replace those of each selected gradient.
+    #[test]
+    fn an_edit_of_one_gradient_stop_sends_no_whole_ramp() {
+        const PANEL: &str = "crates/ui-egui/src/panels/gradient.rs";
+        const SET: &str = "vectorcraft_ui_egui::panels::gradient::set_stops";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let tool = "fn deleted(stops: &[GradientStop]) -> Value {\n    json!({ \"stops\": crate::params::stops_json(stops) })\n}\n";
+        assert_eq!(told("crates/tools/src/xform/gradient.rs", tool), [(2, "vectorcraft_tools::params::stops_json")]);
+        let panel = "use vectorcraft_tools::params::stops_json;\nfn set_stops(app: &mut App, stops: &[GradientStop]) {\n    write(app, stops_json(stops));\n}\nfn stop_fields(app: &mut App, stops: &[GradientStop]) {\n    set_stops(app, stops);\n}\nfn run(app: &mut App) {\n    set_stops(app, &Gradient::default().stops);\n}\n";
+        assert_eq!(told(PANEL, panel), [(6, SET)], "a control of one stop, and not the menu item for the whole ramp");
+        let color = "fn recolor(app: &mut App, stops: &[GradientStop]) {\n    super::gradient::set_stops(app, stops);\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/color.rs", color), [(2, SET)]);
+        let one = "fn recolor(app: &mut App, stop: Value) {\n    super::gradient::edit_stop(app, 1, stop);\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/color.rs", one), [(0, ""); 0]);
+        let tabs =
+            "fn set_stops(app: &mut App, stops: &[TabStop]) {\n    write(app, stops);\n}\nfn clear(app: &mut App) {\n    set_stops(app, &[]);\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/tabs.rs", tabs), [(0, ""); 0], "another function of that name");
     }
 
     /// A file of some objects is written from a copy that leaves out the resources of the others.

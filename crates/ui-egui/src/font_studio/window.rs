@@ -136,8 +136,8 @@ pub(super) struct Contents<'a> {
     /// What the controls of the installed font show; `None` hides them.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) install: Option<install::Shown>,
-    /// Whether an outline report or a spacing proof starts to scroll into view in this frame.
-    pub(super) revealed: bool,
+    /// Where the body shows a message that is new in this frame.
+    pub(super) new_message: Option<egui::Rect>,
     /// The actions requested in this frame.
     pub(super) asked: Asked,
 }
@@ -219,7 +219,8 @@ impl Contents<'_> {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
             scroll_beside_bar(ui, scroll, false, |ui| {
                 self.region(ui, "import", Self::no_drawing);
-                reveal_focused(ui, &mut self.s.reveal);
+                self.show_new_message(ui);
+                reveal_focused(ui, self.s);
             })
         } else if !painted || self.s.parts.scroll_together(room, gap) {
             let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
@@ -232,7 +233,8 @@ impl Contents<'_> {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
                 parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, true));
-                reveal_focused(ui, &mut self.s.reveal);
+                self.show_new_message(ui);
+                reveal_focused(ui, self.s);
             })
         } else {
             parts.pinned = true;
@@ -242,13 +244,16 @@ impl Contents<'_> {
             let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).max_height(room).min_scrolled_height(room.min(64.));
             let scrolled = scroll_beside_bar(ui, scroll, true, |ui| {
                 parts.content = self.tab(ui);
-                reveal_focused(ui, &mut self.s.reveal);
+                reveal_focused(ui, self.s);
             });
             parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, false));
             let last = self.s.parts;
             parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
             scrolled
         };
+        if painted {
+            self.s.body_scroll.end_frame(ui);
+        }
         if painted && parts != self.s.parts {
             self.s.parts = parts;
             ui.ctx().request_repaint();
@@ -318,20 +323,29 @@ impl Contents<'_> {
         let Some(error) = &self.state.font_import_error else { return };
         let response = show_error_text(ui, panel_error_text(self.lang, self.state.font_import_error_export, error));
         if scroll_to_error {
-            self.scroll_to_message(ui, response.rect);
+            self.scroll_to_message(response.rect);
         }
     }
 
-    /// Scrolls the start of the message at `rect` to the top of the view, in place of the focused control. A view that
-    /// shows the message and is not scrolling away from it stays. The view can still be scrolling to that control: egui
-    /// ends a scroll without an alignment short of its target by the last step of the scroll in progress, and an aligned
-    /// one at the exact place. The view only scrolls up and down, so a message wider than the view, or one a fraction of
-    /// a point past its edge, is in sight too.
-    fn scroll_to_message(&mut self, ui: &egui::Ui, rect: egui::Rect) {
-        let scrolling = self.s.reveal.take().is_some() || self.revealed;
+    /// Brings the new message at `rect` into view once the body is laid out ([`Self::show_new_message`]), in place of the
+    /// focused control. Of two new messages, the lower one counts.
+    fn scroll_to_message(&mut self, rect: egui::Rect) {
+        self.s.reveal = None;
+        self.new_message = Some(rect);
+    }
+
+    /// Scrolls the start of a new message to the top of the view. It runs after the parts of the body `ui`, so the message
+    /// takes the place of a result or a letter that starts a scroll in the same frame. A view that shows the message and
+    /// is not scrolling stays. One that still scrolls to a control, a letter, a result or an earlier message could move
+    /// the message out of sight, so it scrolls to this message instead. During a scroll, egui ends a new one without an
+    /// alignment short of its target by the last step of the scroll in progress, and an aligned one at the exact place.
+    /// The view only scrolls up and down, so a message wider than the view, or one a fraction of a point past its edge,
+    /// is in sight too.
+    pub(super) fn show_new_message(&mut self, ui: &egui::Ui) {
+        let Some(rect) = self.new_message.take() else { return };
         let view = ui.clip_rect().expand(0.5);
-        if scrolling || rect.top() < view.top() || rect.bottom() > view.bottom() {
-            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+        if self.s.body_scroll.running() || rect.top() < view.top() || rect.bottom() > view.bottom() {
+            self.s.body_scroll.start(ui, rect, Some(egui::Align::Min));
         }
     }
 
@@ -852,13 +866,12 @@ impl Contents<'_> {
                     self.asked.jump = self.asked.jump.or(jump);
                 });
                 if reveal == Some(Results::OutlineReport) {
-                    self.revealed = true;
                     // The report names the glyphs to fix, so it stays in view instead of the font's error. The notice or
                     // the warning of an export that ended since the check is newer and still scrolls into view.
                     if !audit_passed(audit) && s.show_message == Some(Message::Error) {
                         s.show_message = None;
                     }
-                    shown.response.scroll_to_me(Some(egui::Align::Min));
+                    s.body_scroll.start(ui, shown.response.rect, Some(egui::Align::Min));
                 }
             }
             if let Some(rows) = &s.spacing {
@@ -870,8 +883,7 @@ impl Contents<'_> {
                     }
                 });
                 if reveal == Some(Results::SpacingProof) {
-                    self.revealed = true;
-                    shown.response.scroll_to_me(Some(egui::Align::Min));
+                    s.body_scroll.start(ui, shown.response.rect, Some(egui::Align::Min));
                 }
             }
         });
@@ -910,7 +922,7 @@ impl Contents<'_> {
                 });
             }
             if new_status || moved_status {
-                self.scroll_to_message(ui, status);
+                self.scroll_to_message(status);
             }
             return;
         }
@@ -1046,7 +1058,7 @@ impl Contents<'_> {
             found(Message::Warnings, notice(ui, Tone::Warn, warnings.join(" ")));
         }
         if shown.is_positive() {
-            self.scroll_to_message(ui, shown);
+            self.scroll_to_message(shown);
         }
     }
 }
@@ -1364,6 +1376,119 @@ mod tests {
         }
     }
 
+    /// Runs Check with an outline report that names 26 glyphs to fix, and a font that does not build because of `error`.
+    fn fail_the_check(panel: &Panel, error: &str) {
+        let mut app = panel.app();
+        let mut studio = app.ui.font_studio.take().unwrap();
+        studio.perform_action(&mut app, "check");
+        let (_, audit) = studio.audit.as_mut().unwrap();
+        audit.issues = ('A'..='Z')
+            .map(|character| vectorcraft_engine::font_export::OutlineIssue {
+                character,
+                index: 0,
+                message: "The outline extends outside its artboard.".into(),
+                detail: String::new(),
+            })
+            .collect();
+        studio.fail(error.into());
+        app.ui.font_studio = Some(studio);
+    }
+
+    /// Starts a scroll of the window.
+    type StartScroll = fn(&mut Panel);
+
+    /// Create Font with the letter A selected, in a window so short that all parts scroll together.
+    fn short_window_on_a_letter() -> Panel {
+        let mut panel = studio_with_a_clean_glyph();
+        settle_preview(&mut panel);
+        panel.click("Letter A");
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        panel
+    }
+
+    /// An error that appears in sight while the window still scrolls to a report, a letter or an earlier message stays in
+    /// sight, also when the next frame is drawn after the end of the scroll's animation. Without a new error, the same
+    /// scroll moves the error shown before out of sight.
+    #[test]
+    fn a_new_error_ends_the_scroll_in_progress() {
+        const ABOVE: &str = "Choose a font file of at most 32 MiB.";
+        let below = "Use an integer margin from 0 to 500.";
+        let scrolls: [(&str, StartScroll); 3] = [
+            ("the report", |panel| panel.app().ui.font_studio.as_mut().unwrap().show_results = Some(Results::OutlineReport)),
+            ("a letter", |panel| panel.key(egui::Key::End, egui::Modifiers::NONE)),
+            ("an earlier message", |panel| set_import_error(&mut panel.app(), Some(ABOVE.into()))),
+        ];
+        for (target, scroll) in scrolls {
+            // The seconds from the last frame before the new error to the frame that shows it.
+            for new_error in [None, Some(0.25), Some(20.)] {
+                let mut panel = short_window_on_a_letter();
+                // A scroll takes ten seconds, so that a few frames move the view by a few points only.
+                panel.ctx().global_style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::duration(10.));
+                let settle = |panel: &mut Panel| {
+                    for _ in 0..5 {
+                        panel.advance(10.);
+                        panel.frame();
+                    }
+                };
+                let fail = |panel: &Panel| panel.app().ui.font_studio.as_mut().unwrap().fail(below.into());
+                set_import_error(&mut panel.app(), Some(ABOVE.into()));
+                fail_the_check(&panel, below);
+                settle(&mut panel);
+                fail(&panel);
+                settle(&mut panel);
+                assert!(in_sight(&panel, below) && !in_sight(&panel, ABOVE), "{target}: the error below the settings is in sight");
+
+                let before = panel.rect(below);
+                scroll(&mut panel);
+                panel.frame();
+                for _ in 0..2 {
+                    panel.advance(0.25);
+                    panel.frame();
+                }
+                assert!(in_sight(&panel, below) && panel.rect(below).top() > before.top(), "{target}: the window starts to scroll to it");
+                if let Some(seconds) = new_error {
+                    fail(&panel);
+                    panel.advance(seconds);
+                    panel.frame();
+                }
+                settle(&mut panel);
+                let shown = in_sight(&panel, below);
+                assert_eq!(shown, new_error.is_some(), "{target}, {new_error:?}: a new error is in sight at the end, and an old one is not");
+            }
+        }
+    }
+
+    /// An error above the settings that appears in the frame that starts a scroll to a report or to a letter scrolls into
+    /// view in place of that target.
+    #[test]
+    fn an_error_above_the_settings_takes_the_place_of_a_target_of_its_frame() {
+        let error = "Choose a font file of at most 32 MiB.";
+        let targets: [(&str, StartScroll); 2] = [
+            ("the report", |panel| fail_the_check(panel, "Use an integer margin from 0 to 500.")),
+            ("a letter", |panel| panel.key(egui::Key::End, egui::Modifiers::NONE)),
+        ];
+        for (target, scroll) in targets {
+            for new_error in [false, true] {
+                let mut panel = short_window_on_a_letter();
+                let settle = |panel: &mut Panel| {
+                    for _ in 0..5 {
+                        panel.advance(1.);
+                        panel.frame();
+                    }
+                };
+                set_import_error(&mut panel.app(), Some(error.into()));
+                settle(&mut panel);
+                assert!(in_sight(&panel, error), "{target}: the window shows its start");
+                if new_error {
+                    set_import_error(&mut panel.app(), Some(error.into()));
+                }
+                scroll(&mut panel);
+                settle(&mut panel);
+                assert_eq!(in_sight(&panel, error), new_error, "{target}: a new error is in sight at the end, and an old one is not");
+            }
+        }
+    }
+
     /// Where all parts scroll together, Check shows the start of an outline report that names glyphs to fix, also when
     /// the font does not build. The warning of an export that ends before the report is drawn scrolls into view instead.
     #[test]
@@ -1371,22 +1496,6 @@ mod tests {
         let mut panel = studio_with_a_clean_glyph();
         panel.exact_window(egui::vec2(800., 260.)).frame();
         let error = "Use an integer margin from 0 to 500.";
-        let fail_the_check = |panel: &mut Panel| {
-            let mut app = panel.app();
-            let mut studio = app.ui.font_studio.take().unwrap();
-            studio.perform_action(&mut app, "check");
-            let (_, audit) = studio.audit.as_mut().unwrap();
-            audit.issues = ('A'..='Z')
-                .map(|character| vectorcraft_engine::font_export::OutlineIssue {
-                    character,
-                    index: 0,
-                    message: "The outline extends outside its artboard.".into(),
-                    detail: String::new(),
-                })
-                .collect();
-            studio.fail(error.into());
-            app.ui.font_studio = Some(studio);
-        };
         let settle = |panel: &mut Panel| {
             for _ in 0..5 {
                 panel.advance(1.);
@@ -1394,12 +1503,12 @@ mod tests {
             }
         };
         let report = "Glyphs with outline issues 26. Outline issues 26.";
-        fail_the_check(&mut panel);
+        fail_the_check(&panel, error);
         settle(&mut panel);
         assert!(in_sight(&panel, report) && !in_sight(&panel, error));
 
         let warning = "UFOZ omits Windows ascent above 65,535 font units.";
-        fail_the_check(&mut panel);
+        fail_the_check(&panel, error);
         let uid = panel.app().session.active().map(|st| st.uid);
         show_export_warnings(&mut panel.app(), uid, [warning]);
         settle(&mut panel);

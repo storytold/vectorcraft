@@ -629,6 +629,30 @@ impl TextObject {
         let l = self.xf.transform_rect_bbox(letters).inflate(o, o);
         Vec2::new((b.x0 - l.x0).max(l.x1 - b.x1).max(0.0), (b.y0 - l.y0).max(l.y1 - b.y1).max(0.0)).hypot()
     }
+    /// How far, in document space, the letters of type on a path that is not laid out yet can stand from
+    /// the path: twice the largest character size with its baseline shift, and all that their strokes
+    /// and fills can paint ([`Self::char_paint_reach`]). An inline graphic adds half its height, its width and
+    /// its own shift to that of its run; one without [`crate::InlineArt::bounds`] counts as a square. 0 for
+    /// other type, for type that [`Self::letters_box`] measures, and without letters.
+    pub(crate) fn unmeasured_letters_reach(&self) -> f64 {
+        let waits = matches!(self.kind, TextKind::OnPath { .. }) && self.cached_bounds.is_none();
+        if !waits || self.runs.iter().all(|r| r.text.is_empty()) {
+            return 0.0;
+        }
+        let graphic = |r: &TextRun| {
+            r.inline.as_ref().map_or(0.0, |art| {
+                let height = art.safe_scale() * r.style.size.abs();
+                let sized = art.bounds.filter(|b| b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite());
+                let width = sized.map_or(height, |b| b.width() * (height / b.height()));
+                // Stair Step puts the left edge on the path, and the other effects put the middle there.
+                height / 2.0 + width + art.safe_shift().abs()
+            })
+        };
+        let letters = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.baseline_shift.abs();
+        let scaled = |r: &TextRun| letters(r) + graphic(r);
+        let local = self.runs.iter().map(scaled).filter(|reach| reach.is_finite()).fold(0.0, f64::max);
+        local * crate::image_quad::max_stretch(self.xf) + self.char_paint_reach()
+    }
     /// Can letters of area type paint outside its frame ([`Self::letters_box`], with
     /// [`Self::char_paint_reach_local`])? Taken to be so in a frame that is not an upright rectangle in
     /// text space, whose edges the letters can cross inside its box, and for type on a path with

@@ -690,8 +690,26 @@ fn crop_marks_draw_without_paint_rows() {
     let mut n = leaf(5, 0.0, vec![]);
     n.appearance.effects.push(crate::new_effect(crate::CROP_MARKS, &json!({})).unwrap());
     assert!(draws(&n));
+    let mut guide_path = n.clone();
+    let NodeKind::Path { guide, .. } = &mut guide_path.kind else { panic!("a path") };
+    *guide = true;
+    assert!(!draws(&guide_path), "a guide draws no marks");
     n.appearance.effects[0].visible = false;
     assert!(!draws(&n));
+}
+
+/// Art of a brush takes the color of the stroke whole only when it, its fill and its stroke blend normally.
+#[test]
+fn art_with_a_blend_mode_does_not_take_the_strokes_color_whole() {
+    use BlendMode::{Multiply, Normal};
+    let blends = [(Normal, Normal, Normal), (Multiply, Normal, Normal), (Normal, Multiply, Normal), (Normal, Normal, Multiply)];
+    for (node, fill_mode, stroke_mode) in blends {
+        let fill = FillLayer { blend: fill_mode, ..FillLayer::new(Paint::solid(BLACK)) };
+        let stroke = StrokeLayer { blend: stroke_mode, ..StrokeLayer::new(Paint::solid(BLACK), 1.0) };
+        let mut patch = leaf(1, 0.0, vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+        patch.blend = node;
+        assert_eq!(tints_art(&patch), (node, fill_mode, stroke_mode) == (Normal, Normal, Normal), "{node:?}, {fill_mode:?}, {stroke_mode:?}");
+    }
 }
 
 #[test]

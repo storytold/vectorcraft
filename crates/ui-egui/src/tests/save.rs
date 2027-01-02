@@ -1079,6 +1079,74 @@ fn asks_and_leaves(app: &VectorcraftApp, path: &str) -> (bool, bool, bool) {
     (io::save::asks(app, front.uid), front.is_dirty(), std::fs::read(path).unwrap() == OTHER)
 }
 
+/// A command or the window writes a data file over the document's own file. The next File › Save replaces that file
+/// without a question, and it asks about a version that another app writes after the data file. A close still takes the
+/// data file for another version than the drawing.
+#[test]
+fn file_save_replaces_a_data_file_over_the_documents_own_file_without_asking() {
+    type Write = fn(&mut VectorcraftApp, &str);
+    let command: Write = |app, path| {
+        app.run("prefs.export", json!({"path": path})).unwrap();
+    };
+    let window: Write = |app, path| io::save::write_data_to(app, path, b"a set of shortcuts").unwrap();
+    for (name, write) in [("command", command), ("window", window)] {
+        let (d, path, mut app) = saved_then_changed(&format!("data-file-{name}"), "a.vectorcraft", |_| {});
+        app.services.write =
+            Some(Box::new(|p: &str, b: &[u8]| vectorcraft_engine::cmd::fileio::write_atomic(std::path::Path::new(p), b).map_err(|e| e.to_string())));
+        let drawing = std::fs::read(&path).unwrap();
+        write(&mut app, &path);
+        let replaced = std::fs::read(&path).unwrap() != drawing;
+        let uid = app.session.active().unwrap().uid;
+        let no_drawing = app.saves.changed_on_disk(uid, std::path::Path::new(&path));
+        app.run("file.save", json!({})).unwrap();
+        finish_saving(&mut app);
+        let (asked, unsaved, _) = asks_and_leaves(&app, &path);
+        let holds_document = objects_in(&path) == Some(objects(&app));
+
+        rect(&mut app);
+        write(&mut app, &path);
+        std::fs::write(&path, OTHER).unwrap();
+        app.run("file.save", json!({})).unwrap();
+        finish_saving(&mut app);
+        let other = asks_and_leaves(&app, &path);
+        let _ = std::fs::remove_dir_all(d);
+        assert!(replaced, "{name}: the data file replaces the drawing");
+        assert!(no_drawing, "{name}: a close keeps the drawing, which the file no longer holds");
+        assert_eq!((asked, unsaved, holds_document), (false, false, true), "{name}: (asked, unsaved, the drawing saved)");
+        assert_eq!(other, (true, true, true), "{name}: (asked, unsaved, the other file kept)");
+    }
+}
+
+/// The app writes a second data file over the document's own file while File › Save compares the first one. The save
+/// replaces the second one without a question, and it asks about a version that another app writes after that.
+#[test]
+fn file_save_replaces_a_data_file_written_while_it_compares_an_earlier_one() {
+    const FIRST: &[u8] = b"a set of shortcuts";
+    const SECOND: &[u8] = b"a longer set of shortcuts";
+    for theirs in [false, true] {
+        let (d, path, mut app) = saved_then_changed(&format!("data-file-meanwhile-{theirs}"), "a.vectorcraft", |_| {});
+        app.services.write =
+            Some(Box::new(|p: &str, b: &[u8]| vectorcraft_engine::cmd::fileio::write_atomic(std::path::Path::new(p), b).map_err(|e| e.to_string())));
+        io::save::write_data_to(&mut app, &path, FIRST).unwrap();
+        // The comparison stays pending until the test waits for it.
+        app.saves.hold_answers = true;
+        let started = app.run("file.save", json!({})).unwrap();
+        io::save::write_data_to(&mut app, &path, SECOND).unwrap();
+        let second = std::fs::read(&path).unwrap() == SECOND;
+        if theirs {
+            std::fs::write(&path, OTHER).unwrap();
+        }
+        finish_saving(&mut app);
+        let ended = asks_and_leaves(&app, &path);
+        let holds_document = objects_in(&path) == Some(objects(&app));
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(started["pending"], "checkingFile", "another app's version: {theirs}");
+        assert!(second, "the second data file is written during the comparison");
+        assert_eq!(ended, (theirs, theirs, theirs), "(asked, unsaved, the other file kept)");
+        assert_eq!(holds_document, !theirs, "the drawing is saved unless another app's version is there");
+    }
+}
+
 /// [`saved_then_changed`] whose save by `command` has started and waits for the worker, which writes another document's file
 /// until the gate opens.
 fn save_behind_another(tag: &str, command: &str) -> (std::path::PathBuf, String, VectorcraftApp, super::background::Gate) {

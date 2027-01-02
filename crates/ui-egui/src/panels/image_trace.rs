@@ -623,10 +623,7 @@ fn trace_with(app: &mut VectorcraftApp, preset: &str) {
 
 /// Reveal the editable tracing controls, including fidelity, in the panel's current location.
 pub(crate) fn open_settings(app: &mut VectorcraftApp) {
-    // Icon panels toggle when activated, so an already open flyout must stay open.
-    if app.ui.open_panel.as_deref() != Some("imageTrace")
-        && let Err(e) = app.run("window.panel.activate", json!({ "panel": "imageTrace" }))
-    {
+    if let Err(e) = crate::panel_docking::reveal_panel(app, "imageTrace") {
         app.status(e);
         return;
     }
@@ -1059,8 +1056,8 @@ fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, boo
     (value != preview, trace_clicked, expand_clicked)
 }
 
-/// Renames the saved preset `key` of the Preset row; a refused name goes to the status bar. The name prompt can still
-/// name a preset that has been deleted, and then the rename is refused.
+/// Renames the saved preset `key` of the Preset row; a refused name goes to the status bar, and so does the
+/// refusal for a preset that is gone. The name prompt closes with its preset.
 fn rename_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64, to: &str) {
     match keys.name(key) {
         Some(name) => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "newName": to })),

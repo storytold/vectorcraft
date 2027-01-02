@@ -247,6 +247,7 @@ impl Session {
             rotate_pivot_rel: None,
             step_origins: Vec::new(),
             watched_effects: Default::default(),
+            effect_watches_made: 0,
             replaced_effects: Vec::new(),
             closed: Default::default(),
             batch_step_prefix: None,
@@ -1105,18 +1106,18 @@ impl Session {
 
     /// Measure the clipboard's type measured before the fonts last changed, in the fonts now, so
     /// it pastes with the bounds the same type of an open document has. When a panic (a bug)
-    /// stops that, the clipboard stays as it was, counted as measured. So does one whose objects share
-    /// too large an opacity mask ([`Clipboard::check_document_masks`]): measuring copies the mask of each
-    /// object.
+    /// stops that, the clipboard stays as it was, counted as measured. One whose objects share too large
+    /// an opacity mask ([`Clipboard::check_document_masks`]) is not measured, which copies the mask of each
+    /// object: the type of its objects loses its measurements, and pasting measures it.
     fn measure_clipboard_type(&mut self) {
         // Read before measuring: a change made meanwhile is measured by the next call.
         let now = cmd::fonts::generation();
         if type_is_measured(&self.clipboard, now) {
             return;
         }
-        if self.clipboard.check_document_masks().is_ok()
-            && let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard))
-        {
+        if self.clipboard.check_document_masks().is_err() {
+            self.clipboard.nodes.iter_mut().for_each(forget_measurements);
+        } else if let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard)) {
             self.clipboard = measured;
         }
         self.clipboard.type_measured.set(now);
@@ -1710,6 +1711,22 @@ fn refit_graphs(before: &Document, doc: &mut Document) {
 /// ([`cmd::fonts::generation`]).
 fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
     clip.is_empty() || clip.type_measured.get() == now
+}
+
+/// Takes the measurements off the type in the tree `n`, so that it is measured where it is pasted. The art of
+/// opacity masks stays as it is, shared between the objects.
+fn forget_measurements(n: &mut Node) {
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        let mut measured = false;
+        child.walk(&mut |c| measured |= matches!(&c.kind, NodeKind::Text(t) if t.cached_bounds.is_some()));
+        if measured {
+            forget_measurements(Arc::make_mut(child));
+        }
+    }
 }
 
 /// `clip` with its type measured in the fonts now, in the clipboard's own composite fonts, as

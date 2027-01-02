@@ -271,8 +271,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // the presets saved in them and the snap to a marked size, whose mark is in the documents, the
     // Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected gradient stop,
     // midpoint and freeform point, its saved press selection, the Appearance panel's active row, the
-    // Caps Lock state and whether `view.capsLock` set it, the last color and gradient and Recent
-    // Colors).
+    // Caps Lock state and whether `view.capsLock` set it, the last color and gradient, Recent
+    // Colors and the watched effects).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -294,6 +294,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
     let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
+    let watched_effects = s.watched_effects.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -385,6 +386,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
+            s.watched_effects = watched_effects;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -609,7 +611,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
     let prefs = SavedPrefs::of(s);
-    let repeater_last = s.repeater_last.clone();
+    let (repeater_last, watched_effects) = (s.repeater_last.clone(), s.watched_effects.clone());
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
     let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
@@ -690,6 +692,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
+            s.watched_effects = watched_effects;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;
@@ -1064,7 +1067,7 @@ fn run_steps(
             && let Some(live) = live.as_deref_mut()
         {
             if links_steps {
-                live.made.extend(s.step_made_type(&step_art, live.commands.len()));
+                s.note_step_type(&mut live.made, (&id, &c["params"]), &step_art, live.commands.len());
             }
             live.commands.push(recorded_batch_step(&c, origin));
         }

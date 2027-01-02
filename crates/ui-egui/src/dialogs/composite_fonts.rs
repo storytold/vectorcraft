@@ -601,8 +601,8 @@ impl CompositeFontsDialog {
         Some(())
     }
 
-    /// Rename the font `key` to `text`. The name prompt can still name a font that the open list has deleted, and then
-    /// the rename is refused.
+    /// Rename the font `key` to `text`. The rename is refused once that font is gone. The name prompt closes with its
+    /// font.
     fn rename_font(&mut self, key: u64, text: String) {
         if self.font_at(key).and_then(|i| self.name_font(i, text)).is_none() {
             self.refusal = Some("no such composite font".into());
@@ -677,8 +677,8 @@ impl CompositeFontsDialog {
         }
     }
 
-    /// Rename the custom set `key` of the font picked to `text`. The name prompt can still name a set that the open
-    /// list has deleted, or a set of the font picked before, and then the rename is refused.
+    /// Rename the custom set `key` of the font picked to `text`. The rename is refused for a set that is gone
+    /// and for one of another font. The name prompt closes once its set is no longer listed.
     fn rename_set(&mut self, key: u64, text: String) -> Result<(), String> {
         self.set_at(key).and_then(|i| self.name_set(i, text)).ok_or_else(|| "no such character set".into())
     }
