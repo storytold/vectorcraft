@@ -528,12 +528,22 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
 /// `_rasterEffects` for Transform must be a list of raster and Transform effects. A `textureImage` must be
 /// a texture's text or name a file with text ([`super::effectcmd::check_texture_type`]).
-/// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
-/// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
-/// and an unknown effect is the command's to report.
+/// A number lies in the range the effect is documented with ([`check_effect_ranges`]). An installed
+/// effect plug-in's parameters are checked against its manifest ([`check_plugin_params`]), and an unknown
+/// effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
+    check_edited_effect_params(id, effect, params, &[])
+}
+
+/// [`check_effect_params`] for an edit of effects that have the parameters `stored`: what one of them has already, a
+/// number outside the range or a parameter that an earlier version of a plug-in declared, also passes, so that an
+/// editor can give back all the values of an effect.
+pub(crate) fn check_edited_effect_params(id: &str, effect: &str, params: &Value, stored: &[&Value]) -> Result<()> {
     let Value::Object(given) = params else { return Ok(()) };
     if effect.starts_with(vectorcraft_plugins::effect::PREFIX) {
+        if let Some(plugin) = vectorcraft_plugins::effect::installed(effect) {
+            check_plugin_params(id, "params.", &plugin.manifest().params, params, stored)?;
+        }
         return check_effect_types(id, effect, params);
     }
     let Some(info) = vectorcraft_render::effects::effect_info(effect) else { return Ok(()) };
@@ -619,7 +629,32 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_halftone_screening(id, effect, params)?;
     check_effect_halftone_inks(id, effect, params)?;
     check_effect_vector_bevel(id, effect, params)?;
-    check_effect_pathfinder(id, effect, params)
+    check_effect_pathfinder(id, effect, params)?;
+    check_effect_ranges(id, effect, given, stored)
+}
+
+/// Each number that command `id` gives effect `effect` in `given` lies in the range the effect takes it from
+/// ([`vectorcraft_render::effects::taken_range`]). Mosaic Tiles and Patchwork take the sizes that scaling the object
+/// gave them too, by the `_scaled` among `given` or among the parameters `stored` of the effects the command edits. A
+/// number that one of those effects has already passes, and so does any number in a saved step that plays: the effect
+/// draws the nearer end of the range.
+fn check_effect_ranges(id: &str, effect: &str, given: &serde_json::Map<String, Value>, stored: &[&Value]) -> Result<()> {
+    if super::is_reading_saved_step() {
+        return Ok(());
+    }
+    let params = Value::Object(given.clone());
+    for (key, v) in given {
+        let Some(number) = v.as_f64() else { continue };
+        let Some(range) = vectorcraft_render::effects::taken_range(effect, key, &params) else { continue };
+        let kept = |kept: &&Value| {
+            kept.get(key).and_then(Value::as_f64) == Some(number)
+                || vectorcraft_render::effects::taken_range(effect, key, kept).is_some_and(|range| range.contains(&number))
+        };
+        if !range.contains(&number) && !stored.iter().any(kept) {
+            return Err(bad(id, format!("`{key}` must be from {} to {}", range.start(), range.end())));
+        }
+    }
+    Ok(())
 }
 
 /// The `style` in `params` of Vector Halftone (`effect`), as command `id` was given it: a parameter
@@ -932,18 +967,50 @@ pub(super) fn check_option_keys(
 ) -> Result<()> {
     for (key, value) in given {
         if !keys.contains(&key.as_str()) {
-            let near = nearest(key, keys);
-            let key = format!("{within}{}", shown_key(key));
-            return Err(match near {
-                Some(near) => misspelled(id, &key, &format!("{within}{near}")),
-                None => bad(id, format!("unknown parameter `{key}`; {why_not}")),
-            });
+            return Err(unknown_option(id, within, key, keys, why_not));
         }
         if let (Some(Value::Object(schema)), Value::Object(value)) = (trees.get(key), value) {
             check_option_tree(id, &format!("{within}{key}."), value, schema)?;
         }
     }
     Ok(())
+}
+
+/// The parameter error of command `id` for `key` of the object at `within`, which takes `keys`: with the nearest of
+/// them, when one is near, or with `why_not`.
+fn unknown_option(id: &str, within: &str, key: &str, keys: &[&str], why_not: &str) -> crate::EngineError {
+    let near = nearest(key, keys);
+    let key = format!("{within}{}", shown_key(key));
+    match near {
+        Some(near) => misspelled(id, &key, &format!("{within}{near}")),
+        None => bad(id, format!("unknown parameter `{key}`; {why_not}")),
+    }
+}
+
+/// `given`, the values that command `id` has for a plug-in at `within` (`params.`, `formats[0].params.`), names only
+/// parameters that the plug-in's manifest declares (`declared`). A name that one of the objects `stored` has passes:
+/// they are values that the document keeps for the plug-in from an earlier version of it. So does every name in a saved
+/// step that plays.
+pub(crate) fn check_plugin_params(
+    id: &str,
+    within: &str,
+    declared: &[(String, vectorcraft_plugins::Param)],
+    given: &Value,
+    stored: &[&Value],
+) -> Result<()> {
+    let Value::Object(given) = given else { return Ok(()) };
+    if super::is_reading_saved_step() {
+        return Ok(());
+    }
+    let names: Vec<&str> = declared.iter().map(|(name, _)| name.as_str()).collect();
+    let taken = |key: &str| names.contains(&key) || stored.iter().any(|kept| kept.get(key).is_some());
+    let Some(key) = given.keys().find(|key| !taken(key)) else { return Ok(()) };
+    let why = if names.is_empty() {
+        "the plug-in takes no parameters".to_string()
+    } else {
+        format!("`{}` takes: {}", within.trim_end_matches('.'), names.join(", "))
+    };
+    Err(unknown_option(id, within, key, &names, &why))
 }
 
 /// The object in which command `id` takes settings that it also takes beside it (the `options` of the
@@ -1002,9 +1069,22 @@ fn screen_option_keys() -> Vec<&'static str> {
 
 /// A format row of Export for Screens without the keys the export refuses in it
 /// ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too: a saved row
-/// that holds a key that is no longer read loads without it. The settings of a format go through
+/// that holds a key that is no longer read loads without it, and without a parameter that the exporter
+/// plug-in of its format does not declare. The settings of a format go through
 /// [`drop_unread_format_settings`].
 pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
+    let exporter = exporter(row.get("format").and_then(Value::as_str), None);
+    drop_unread_options(row, exporter.as_deref());
+}
+
+/// The exporter plug-in that writes `format` (an id or extension), or else the file at `path`.
+fn exporter(format: Option<&str>, path: Option<&str>) -> Option<std::sync::Arc<vectorcraft_plugins::Plugin>> {
+    let format = super::fileio::writable_format(format, path).ok()?;
+    vectorcraft_plugins::export::by_format(format.id)
+}
+
+/// [`drop_unread_row_options`] of a row or settings whose format `exporter` writes, when a plug-in does.
+fn drop_unread_options(row: &mut serde_json::Map<String, Value>, exporter: Option<&vectorcraft_plugins::Plugin>) {
     fn retain_tree(o: &mut serde_json::Map<String, Value>, schema: &serde_json::Map<String, Value>) {
         o.retain(|k, _| schema.contains_key(k));
         for (k, v) in o.iter_mut() {
@@ -1021,6 +1101,10 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
             retain_tree(v, schema);
         }
     }
+    if let (Some(plugin), Some(Value::Object(params))) = (exporter, row.get_mut("params")) {
+        let declared = &plugin.manifest().params;
+        params.retain(|name, _| declared.iter().any(|(declared, _)| declared == name));
+    }
 }
 
 /// The settings of format `format` in Export for Screens without the keys the export refuses in them
@@ -1028,7 +1112,7 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
 /// only a row of `formats` sets. DXF and DWG settings keep `scale`, an option of the drawing.
 pub fn drop_unread_format_settings(format: &str, settings: &mut serde_json::Map<String, Value>) {
     settings.retain(|k, _| !super::fileio::is_screen_row_key(format, k));
-    drop_unread_row_options(settings);
+    drop_unread_options(settings, exporter(Some(format), None).as_deref());
 }
 
 /// [`option_trees`] of Export for Screens: its remembered settings mark PDF security whose
@@ -1057,14 +1141,20 @@ fn option_trees() -> Value {
 
 /// The format rows (`formats`) and the per-format `settings` of Export for Screens params `p`, at
 /// `within` (`settings.` in `document.exportPresets.save`). A row, and the settings of a format,
-/// take [`screen_option_keys`]; `settings` takes the formats Export for Screens writes.
-fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>) -> Result<()> {
+/// take [`screen_option_keys`]; `settings` takes the formats Export for Screens writes. The `params` of a
+/// format that an exporter plug-in writes take the parameters it declares ([`check_exporter_params`]),
+/// unless `plugins_change`.
+fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>, plugins_change: bool) -> Result<()> {
     let keys = screen_option_keys();
     let trees = &screen_option_trees();
     if let Some(Value::Array(rows)) = p.get("formats") {
         for (i, row) in rows.iter().enumerate() {
             if let Value::Object(row) = row {
-                check_option_keys(id, &format!("{within}formats[{i}]."), row, &keys, NO_FORMAT, trees)?;
+                let within = format!("{within}formats[{i}].");
+                check_option_keys(id, &within, row, &keys, NO_FORMAT, trees)?;
+                if !plugins_change {
+                    check_exporter_params(id, &within, row, row.get("format").and_then(Value::as_str))?;
+                }
             }
         }
     }
@@ -1083,11 +1173,25 @@ fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>)
                 });
             }
             if let Value::Object(options) = options {
-                check_option_keys(id, &format!("{within}settings.{format}."), options, &keys, NO_FORMAT, trees)?;
+                let within = format!("{within}settings.{format}.");
+                check_option_keys(id, &within, options, &keys, NO_FORMAT, trees)?;
+                if !plugins_change {
+                    check_exporter_params(id, &within, options, Some(format))?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// The `params` in `given`, the options at `within` of an export, name only parameters that the exporter plug-in
+/// writing `format`, or else the file at the `path` in `given`, declares. Without such a plug-in they pass.
+fn check_exporter_params(id: &str, within: &str, given: &serde_json::Map<String, Value>, format: Option<&str>) -> Result<()> {
+    let Some(params) = given.get("params") else { return Ok(()) };
+    match exporter(format, given.get("path").and_then(Value::as_str)) {
+        Some(plugin) => check_plugin_params(id, &format!("{within}params."), &plugin.manifest().params, params, &[]),
+        None => Ok(()),
+    }
 }
 
 /// The options of an export or save command `id`. `document.export`, `document.exportSelection`
@@ -1100,9 +1204,10 @@ fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>)
 /// settings ([`check_screen_rows`]), as `document.exportPresets.save` does in its `settings` and
 /// `assets.export` and `assets.settings.set` do in theirs.
 /// Where a command takes `marks`, `bleed`, `flattener`, `svg` or another object option of PDF,
-/// EPS or SVG, only the object's own keys pass ([`option_trees`]). Saved presets are not checked:
-/// one with a key that is no longer read keeps loading.
-fn check_export_options(id: &str, params: &Value) -> Result<()> {
+/// EPS or SVG, only the object's own keys pass ([`option_trees`]). The `params` of a format that an
+/// exporter plug-in writes take the parameters it declares, unless `plugins_change`. Saved presets are not
+/// checked: one with a key that is no longer read keeps loading.
+fn check_export_options(id: &str, params: &Value, plugins_change: bool) -> Result<()> {
     use super::fileio::{FORMATS, SAVE_FORMATS, SCREEN_PARAM_KEYS, TEMPLATE_FORMATS, dxf, eps, pdf};
     let Value::Object(given) = params else { return Ok(()) };
     match (id, given.get("settings")) {
@@ -1110,15 +1215,15 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
             if let Some(key) = given.keys().find(|k| !SCREEN_PARAM_KEYS.contains(&k.as_str())) {
                 return Err(unknown(id, key, &SCREEN_PARAM_KEYS));
             }
-            return check_screen_rows(id, "", given);
+            return check_screen_rows(id, "", given, plugins_change);
         }
         ("document.exportPresets.save", Some(Value::Object(settings))) => {
             let why = format!("`settings` takes: {}", SCREEN_PARAM_KEYS.join(", "));
             check_option_keys(id, "settings.", settings, &SCREEN_PARAM_KEYS, &why, &Value::Null)?;
-            return check_screen_rows(id, "settings.", settings);
+            return check_screen_rows(id, "settings.", settings, plugins_change);
         }
         // Export Assets exports with, and stores, Export for Screens' format rows and settings.
-        ("assets.export" | "assets.settings.set", _) => return check_screen_rows(id, "", given),
+        ("assets.export" | "assets.settings.set", _) => return check_screen_rows(id, "", given, plugins_change),
         ("pdf.preset.save", _) if given.contains_key("tagged") => {
             return Err(bad(id, "a PDF preset doesn't keep `tagged`: give it to the export (document.exportPdf)"));
         }
@@ -1141,6 +1246,9 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         "document.export" | "document.exportSelection" | "document.serialize" => {
             keys.extend(super::fileio::EXPORT_PARAMS);
             keys.extend(FORMATS.iter().filter(|f| f.write).flat_map(|f| f.options).map(|o| o.name));
+            if !plugins_change {
+                check_exporter_params(id, "", given, given.get("format").and_then(Value::as_str))?;
+            }
             NO_FORMAT
         }
         "document.exportPdf" | "document.pdfSettings" | "pdf.preset.save" => {
@@ -1294,7 +1402,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mu
     {
         super::effectcmd::check_texture_type(id, texture)?;
     }
-    check_export_options(id, params)?;
+    check_export_options(id, params, *plugins_change)?;
     check_loss_answer(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
     if id == "object.ungroup" {
@@ -1407,7 +1515,7 @@ pub(crate) fn unknown_command(id: &str) -> crate::EngineError {
 }
 
 impl crate::Session {
-    /// [`check_params`], and [`check_effect_params`] for the effects `effect.setParams` edits in
+    /// [`check_params`], and [`check_edited_effect_params`] for the effects `effect.setParams` edits in
     /// this session's document (not as a step of a `command.batch`: what it edits is only there
     /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
@@ -1415,8 +1523,14 @@ impl crate::Session {
         // A plug-in that is still loading is installed before a command of a plug-in runs, which checks the params again.
         check_params_in(id, documented.as_ref().unwrap_or(params), false, &mut self.plugins_loading())?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
-            for effect in super::effectcmd::set_params_effects(self, params) {
-                check_effect_params(id, &effect, given)?;
+            let edited = super::effectcmd::set_params_edited(self, params);
+            let mut checked: Vec<&str> = Vec::new();
+            for (effect, _) in &edited {
+                if !checked.contains(&effect.as_str()) {
+                    checked.push(effect);
+                    let stored: Vec<&Value> = edited.iter().filter(|(other, _)| other == effect).map(|(_, stored)| *stored).collect();
+                    check_edited_effect_params(id, effect, given, &stored)?;
+                }
             }
         }
         Ok(())

@@ -262,9 +262,8 @@ fn check_run_keys(c: &str, declared: &[(String, Param)], p: &Value) -> Result<()
     let Value::Object(given) = p else { return Ok(()) };
     let own: &[&str] = if c == RUN { &["id", "ids", "params", "useSelection"] } else { &["ids", "params"] };
     let names: Vec<&str> = declared.iter().map(|(name, _)| name.as_str()).collect();
-    if let Some(Value::Object(params)) = given.get("params") {
-        let why = if names.is_empty() { "the plug-in takes no parameters".to_string() } else { format!("`params` takes: {}", names.join(", ")) };
-        super::params::check_option_keys(c, "params.", params, &names, &why, &Value::Null)?;
+    if let Some(params) = given.get("params") {
+        super::params::check_plugin_params(c, "params.", declared, params, &[])?;
     }
     let recorded = [RESOLVED_SELECTION_IDS, RECORDED_DECLARED_SCOPE, RECORDED_PICKED_FILES];
     let beside: Vec<&str> = given.keys().map(String::as_str).filter(|key| !own.contains(key) && !recorded.contains(key)).collect();
@@ -1566,12 +1565,9 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
         }
         let refuse = |why: String| format!("[{j}] `{}`: {why}", e.id);
         let params = if e.params.is_null() { json!({}) } else { e.params.clone() };
-        match effect::installed(&e.id) {
-            Some(plugin) => {
-                plugin.manifest().resolve_params(&params).map_err(|why| refuse(why.to_string()))?;
-            }
-            None => super::params::check_effect_params(cmd, &e.id, &params).map_err(|why| refuse(why.to_string()))?,
-        }
+        // The object's effects of that kind may hold what an edit of them gives back.
+        let stored: Vec<&Value> = n.appearance.effects.iter().filter(|had| had.id == e.id).map(|had| &had.params).collect();
+        super::params::check_edited_effect_params(cmd, &e.id, &params, &stored).map_err(|why| refuse(why.to_string()))?;
         if super::effectcmd::texture_load_effect(&e.id)
             && let Some(t) = params.get(effects::pixel::TEXTURE_IMAGE)
             && t.as_str().is_none_or(|t| effects::pixel::texture(t).is_none())

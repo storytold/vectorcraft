@@ -323,7 +323,8 @@ fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
 /// Last Effect…: a new dialog of `effect` opened with the values it was last applied with.
 /// `params` is those values, or a recorded step's whole params (Action Studio's Effect Settings…
 /// passes those): an object under `params` unwraps to the effect's own values, so the step's
-/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse.
+/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse. The values of an effect
+/// plug-in are those the installed version of it takes.
 pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -> Result<Value, String> {
     vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
     check_target(app, effect)?;
@@ -356,6 +357,10 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
             m.remove("ids");
             m
         }
+    };
+    let seed = match super::plugin::effect_values(effect, Value::Object(seed)) {
+        Value::Object(seed) => seed,
+        _ => Map::new(),
     };
     launch(app, open, defaults_of(effect), seed)
 }
