@@ -24,6 +24,7 @@ pub const SYMBOLISM_STYLE: &str = "symbolismStyle";
 
 const ROWS: &[Row] = &[
     (&["dimension"], None, &["mode", "style"]),
+    (&[crate::connector::ID], None, &["route", "arrow"]),
     (&[crate::quickpen::ID], None, &["action", "turn"]),
     // Global Brush Dimensions.
     (LIQUIFY, Some("liquify"), &["width", "height", "angle", "intensity", "usePressure", "showBrush"]),
