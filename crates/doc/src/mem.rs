@@ -59,7 +59,8 @@ impl Document {
     /// that any edit makes of what was there. A child list that replaces the list of the same object,
     /// and each of the document's own lists, counts only for the places it has more. A changed name
     /// or value in the document's own lists and settings counts in full, without the unchanged ones
-    /// beside it; a changed [`Shared`] list counts with all its names and values. Adding up
+    /// beside it. A changed [`Shared`] list counts with all its names and values, and its places count
+    /// only as far as it has more of them. Adding up
     /// the edits of a long run then gives what the run added, whatever the number of objects beside
     /// the ones it changed.
     pub fn added_bytes(&self, newer: &Document) -> usize {
@@ -78,6 +79,7 @@ impl Document {
             docs: [self, other],
             seen: [None, None],
             bytes: [own, own],
+            growth,
             copied_lists: 0,
             unplaced: Default::default(),
             counted: Default::default(),
@@ -317,6 +319,8 @@ struct Walk<'a> {
     seen: [Option<HashSet<usize, AddressHasher>>; 2],
     /// For each side, what it keeps that the other doesn't, without what is in `counted`.
     bytes: [usize; 2],
+    /// Whether `copied_lists` and `unplaced` are filled in.
+    growth: bool,
     /// The part of the second side's `bytes` that child lists take for the places that the list of
     /// the same object on the first side has too, and for room they don't use.
     copied_lists: usize,
@@ -502,7 +506,9 @@ impl<'a> Walk<'a> {
         let [ca, cb] = &mut self.counted;
         self.bytes[0] += node_bytes(a, Some(b), ca);
         self.bytes[1] += node_bytes(b, Some(a), cb);
-        self.copied_lists += copied_list_bytes(a, b);
+        if self.growth {
+            self.copied_lists += copied_list_bytes(a, b);
+        }
         match (a.children(), b.children()) {
             (Some(x), Some(y)) => self.list(x, y),
             (x, y) => {
@@ -531,7 +537,8 @@ impl<'a> Walk<'a> {
         if let (Some(b), Some(counted)) = (self.bytes.get_mut(side), self.counted.get_mut(side)) {
             *b += node_bytes(n, None, counted);
         }
-        if n.children().is_some()
+        if self.growth
+            && n.children().is_some()
             && let Some(nodes) = self.unplaced.get_mut(side)
         {
             nodes.push(n);
