@@ -68,6 +68,8 @@ fn shared_masks_are_baked_once_and_stay_shared() {
         let mut found = vec![];
         mask_arts(&n, &HashSet::new(), &mut HashSet::new(), &mut found);
         assert_eq!(found.len(), arts, "{what}");
+        let held = ids(&n);
+        assert!(!held.is_empty(), "{what}");
         for definitions in [false, true] {
             let what = format!("{what}, with definitions: {definitions}");
             let baked = baked_masks(&doc, definitions, &mut HashSet::new());
@@ -79,7 +81,7 @@ fn shared_masks_are_baked_once_and_stay_shared() {
                 let Some(art) = art else { continue };
                 let left = read_each(art, |n| vectorcraft_effects::needs_bake(n).then_some(n.id));
                 assert!(left.is_empty(), "{what}, {place}: {left:?}");
-                assert!(ids(art).is_superset(&ids(&n)), "{what}, {place}");
+                assert!(ids(art).is_superset(&held), "{what}, {place}");
                 assert_eq!(shared_levels(art), levels, "{what}, {place}");
             }
         }
