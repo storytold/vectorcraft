@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
-use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
+use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, Preview};
 use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
@@ -48,7 +48,10 @@ use vectorcraft_tools::{Mods, ToolKey};
 // PLAN: assumed crate::edits::{apply_event, EditPath} (wg.A16, widgets-w13).
 use super::Live;
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_event, commit_panel_preview, end_preview, removed_preview_may_commit, settle_open_preview, settle_other_preview};
+use crate::edits::{
+    EditPath, apply_event, blank_commit, commit_panel_preview, end_preview, removed_preview_may_commit, restart_scope, settle_open_preview,
+    settle_other_preview,
+};
 use crate::font_menu;
 use crate::panels::{option_rows, pstate, set_pstate};
 
@@ -988,6 +991,41 @@ pub(crate) fn apply_text_event<V: Clone>(app: &mut VectorcraftApp, event: &EditE
             apply(app, value);
         }
     });
+}
+
+/// Applies one event of a number field that sets the type, as [`apply_text_event`] does. A blank field has no value to
+/// run, so the text goes back to what it was when the edit began, and a field left blank keeps it so. Typing in progress
+/// is kept as its own undo step when the edit begins, so taking the number back leaves the typed characters.
+pub(crate) fn apply_text_number(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: impl Fn(&mut VectorcraftApp, f64)) {
+    let blank = blank_commit(event);
+    let event = blank.as_ref().unwrap_or(event);
+    match event {
+        EditEvent::Begin { id, .. } if !app.settled_previews.contains(id) => end_typing(app),
+        EditEvent::Update { id, value: None, .. } if !app.edit_scopes.contains_key(id) && take_back_text_preview(app, *id) => return,
+        _ => {}
+    }
+    let id = event.id();
+    apply_text_event(app, event, |app, value| match (*value, id) {
+        (Some(value), _) => apply(app, value),
+        (None, Some(id)) => {
+            restart_scope(app, id);
+        }
+        (None, None) => {}
+    });
+}
+
+/// Ends the preview gesture `id` owns without keeping it, so the gesture's next value previews on the text the gesture
+/// began with. A preview that another edit has changed or taken over stays. Returns false, and does nothing, when the
+/// Type tool's target has changed: [`apply_text_event`] then keeps the preview as its own undo step.
+fn take_back_text_preview(app: &mut VectorcraftApp, id: GestureId) -> bool {
+    if app.edit_previews.get(&id).is_some_and(|open| crate::edits::is_open(open, app) && !open.matches_text_target(app)) {
+        return false;
+    }
+    if removed_preview_may_commit(app, id) {
+        app.edit_previews.remove(&id);
+        end_preview(app, CancelReason::Dismissed);
+    }
+    true
 }
 
 /// Whether a field can preview edits to one frame of a threaded story. It can do so with no open interaction,
@@ -2679,11 +2717,7 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     };
     font_menu::apply_style_preview(app, out.edit.response.id, preview);
     for event in out.edit.events.iter() {
-        apply_text_event(app, event, |app, value| {
-            if let Some(v) = value {
-                style(app, json!({ "size": v }));
-            }
-        });
+        apply_text_number(app, event, |app, size| style(app, json!({ "size": size })));
     }
 }
 

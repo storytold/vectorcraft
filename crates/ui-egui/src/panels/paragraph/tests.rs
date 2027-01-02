@@ -535,6 +535,67 @@ fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((250, 250)), "Reset Panel restores preset spacing");
 }
 
+/// The fields for the space beside Latin text are blank while the selected paragraphs differ. A percentage typed there
+/// and deleted again gives each paragraph its own back, the field left blank adds no undo step, and the next number sets
+/// both paragraphs in one.
+#[test]
+fn a_cleared_latin_spacing_gives_each_paragraph_its_own_back() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = editing_text("Ab\nCd");
+    for (at, percent) in [(0, 10), (3, 40)] {
+        let spacing = json!({"id": id, "start": at, "end": at, "mojikumiBeforeRoman": percent, "mojikumiAfterRoman": percent});
+        app.run("text.setFormat", spacing).unwrap();
+    }
+    app.session.set_tool_option("selectAll", &json!(true));
+    let steps = |p: &Panel| p.app().session.active().unwrap().history.undo.len();
+    let mut p = Panel::new(app, mojikumi_roman_rows);
+    // The space before and after Latin text of each paragraph, in tenths of a percent.
+    let spaces = |p: &Panel| {
+        let mut all = Vec::new();
+        visit_paragraphs(&p.app(), |para| {
+            all.push(para.mojikumi_roman_spacing());
+            true
+        });
+        all
+    };
+    let type_over = |p: &mut Panel, text: &str| {
+        p.key(Key::A, Modifiers::COMMAND);
+        if text.is_empty() {
+            p.key(Key::Backspace, Modifiers::NONE);
+        } else {
+            p.type_text(text);
+        }
+    };
+    let own = vec![(100, 100), (400, 400)];
+    let undo = steps(&p);
+    for (label, typed, next) in [
+        (tl!("Before Latin Text"), [(300, 100), (300, 400)], [(200, 100), (200, 400)]),
+        (tl!("After Latin Text"), [(100, 300), (400, 300)], [(100, 200), (400, 200)]),
+    ] {
+        p.focus_role(label, Role::SPIN_BUTTON);
+        type_over(&mut p, "30");
+        assert_eq!(spaces(&p), typed, "{label}: typed");
+        type_over(&mut p, "");
+        assert_eq!(spaces(&p), own, "{label}: cleared");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((spaces(&p), steps(&p)), (own.clone(), undo), "{label}: left blank");
+
+        p.focus_role(label, Role::SPIN_BUTTON);
+        for text in ["30", "", "20"] {
+            type_over(&mut p, text);
+        }
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(spaces(&p), next, "{label}: the next number");
+        assert_eq!(steps(&p), undo + 1, "{label}: it is one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(spaces(&p), own, "{label}: one undo takes it back");
+        p.app().session.set_tool_option("selectAll", &json!(true));
+        p.frame();
+    }
+}
+
 /// The three presets that space the characters inside a line follow YakumonoZenkaku in the Paragraph
 /// panel's Mojikumi Set menu, and picking one sets it.
 #[test]
