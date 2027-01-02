@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::super::{EngineError, Result, Session, bad, fileio};
 use super::{
-    EditedItem, ItemKind, ItemRef, Libraries, Library, LibraryColor, LibraryGradient, LibraryPattern, LibraryStyle, LibraryTheme, end_edits,
-    library_bytes, open_to_edit, parse_library, parses,
+    EditedItem, ItemKind, ItemRef, Libraries, Library, LibraryColor, LibraryGradient, LibraryPattern, LibraryStyle, LibraryTheme, ParsedLibrary,
+    end_edits, library_bytes, open_to_edit, parse_library, parse_library_typed,
 };
 use crate::store::LockedFile;
 
@@ -51,7 +51,8 @@ impl Libraries {
     /// for want of memory (the bytes are too large to read, or the library they hold too large to build), may hold a
     /// library that is still valid, so it is not one of those.
     pub(super) fn readable_non_library(&self, id: &str) -> bool {
-        self.path(id).is_some_and(|path| library_bytes(&path).is_some_and(|bytes| parses(&bytes) && parse_library(&path, &bytes).is_none()))
+        self.path(id)
+            .is_some_and(|path| library_bytes(&path).is_some_and(|bytes| matches!(parse_library_typed(&path, &bytes), ParsedLibrary::Invalid)))
     }
 
     /// Library `id` is what its file has from now on, when the file is not the one that was taken over or written

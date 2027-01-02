@@ -484,9 +484,12 @@ is normally more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
 
-The limit is 10 % everywhere except for 0.28.0, which `release.yml` allows 50 %: a waiver recorded against
-v0.27.0 for the shipped-code growth of that cycle (+31 % to +49.4 %). Later releases get 10 %, and the waiver is
-removed before them. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
+The limit is 10 % everywhere except for the 0.28.0 pre-release, which `release.yml` allows 50 %: a waiver
+recorded against v0.27.0 for the shipped-code growth of that cycle (+31 % to +49.4 %), for that pre-release
+only. The size job runs while the draft is built, before the pre-release flag is set at publication, so the
+waiver is bound in `release.yml` to version 0.28.0 with its pre-release-only marker: that build is to be
+published as a pre-release only, and before any stable 0.28.0 build the marker and waiver are removed, the
+limit is 10 % again, and stable needs its own size decision. Later releases get 10 %. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
 #17340, #17341 and #17342.
 
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers

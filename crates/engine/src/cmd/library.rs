@@ -1229,15 +1229,36 @@ fn library_bytes(path: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// The library in `bytes`, those of file `path`, made safe ([`Library::sanitize`]); `None` when they hold none.
-fn parse_library(path: &str, bytes: &[u8]) -> Option<Library> {
+/// What parsing a library file's bytes found, with the memory allowance checked once: a file refused for want of
+/// memory may still hold a valid library, so it is never taken for one that holds none.
+pub(super) enum ParsedLibrary {
+    Library(Library),
+    Invalid,
+    MemoryRefused,
+}
+
+/// [`parse_library`], keeping why there is no library: [`ParsedLibrary::MemoryRefused`] when the one allowance
+/// check refuses, [`ParsedLibrary::Invalid`] when the bytes hold no library.
+pub(super) fn parse_library_typed(path: &str, bytes: &[u8]) -> ParsedLibrary {
     if !parses(bytes) {
         log::warn!("Skipping library `{path}`: {}", library_read_refusal());
-        return None;
+        return ParsedLibrary::MemoryRefused;
     }
-    let mut lib = serde_json::from_slice::<Library>(bytes).ok()?;
-    lib.sanitize();
-    Some(lib)
+    match serde_json::from_slice::<Library>(bytes) {
+        Ok(mut lib) => {
+            lib.sanitize();
+            ParsedLibrary::Library(lib)
+        }
+        Err(_) => ParsedLibrary::Invalid,
+    }
+}
+
+/// The library in `bytes`, those of file `path`, made safe ([`Library::sanitize`]); `None` when they hold none.
+fn parse_library(path: &str, bytes: &[u8]) -> Option<Library> {
+    match parse_library_typed(path, bytes) {
+        ParsedLibrary::Library(lib) => Some(lib),
+        ParsedLibrary::Invalid | ParsedLibrary::MemoryRefused => None,
+    }
 }
 
 /// The library files in folder `dir`, without folders and devices that have a library's extension. Of a
