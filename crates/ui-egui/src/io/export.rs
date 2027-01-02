@@ -94,6 +94,18 @@ pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str,
     fileio::check_acknowledge_loss(params, cmd, lists).map_err(|e| e.to_string())
 }
 
+/// An error when `path` is the path of a folder ([`fileio::refuse_folder`]). The files of several artboards have
+/// other names than `path`, so the checks of the written files don't look at it. The web downloads its files.
+fn refuse_export_folder(app: &VectorcraftApp, path: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !is_web(app) {
+        return fileio::refuse_folder(path).map_err(|e| e.to_string());
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, path);
+    Ok(())
+}
+
 /// Prepare and write an export using `crop` to measure and isolate the selection.
 fn export_with_crop(
     app: &mut VectorcraftApp,
@@ -112,11 +124,7 @@ fn export_with_crop(
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     app.session.finish_fonts().map_err(|e| e.to_string())?;
-    // The files of several artboards have other names than `path`, so the checks of the written files don't see it.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = path.as_deref().filter(|_| !is_web(app)) {
-        fileio::refuse_folder(path).map_err(|e| e.to_string())?;
-    }
+    path.as_deref().map_or(Ok(()), |path| refuse_export_folder(app, path))?;
     let f = fileio::writable_format(format, path.as_deref())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
@@ -262,6 +270,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         made_at,
         document_fonts,
     } = export;
+    // A path from the save panel has its extension now.
+    refuse_export_folder(app, &path)?;
     let (mut own_file, over_own) = own_file_of(app, uid, &path, names_artboard_files(&doc, expanded.as_ref().unwrap_or(&params)))?;
     let params = &params;
     let mut again = params.clone();
