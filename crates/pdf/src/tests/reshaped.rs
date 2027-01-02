@@ -23,17 +23,20 @@ struct TestFont {
     program: Vec<u8>,
     family: &'static str,
     chars: Vec<char>,
+    /// More glyphs of some of these characters, which features give.
+    forms: Vec<(char, u32)>,
 }
 
 impl TestFont {
     /// [`matra_font`]: Ka and the vowel sign I.
     fn matra() -> Self {
-        Self { program: matra_font().expect("the test font builds"), family: MATRA_FAMILY, chars: vec![KA, SIGN_I] }
+        Self { program: matra_font().expect("the test font builds"), family: MATRA_FAMILY, chars: vec![KA, SIGN_I], forms: vec![] }
     }
 
     /// [`joining_alternates_font`]: beh, teh, noon and alef, each mapped to its isolated form.
     fn arabic() -> Self {
-        Self { program: joining_alternates_font().expect("the test font builds"), family: JOINING_ALTERNATES_FAMILY, chars: JOINING_LETTERS.to_vec() }
+        let program = joining_alternates_font().expect("the test font builds");
+        Self { program, family: JOINING_ALTERNATES_FAMILY, chars: JOINING_LETTERS.to_vec(), forms: vec![] }
     }
 
     /// The font's glyph of `c` (Source Sans 3's glyph of the Latin letter that draws it) and its
@@ -42,6 +45,15 @@ impl TestFont {
         let face = FontDb::global().face(self.family, "Regular").expect("the test font is added");
         let g = face.glyph_for(c);
         (g, (face.advance(g) * 1000.0 / face.units_per_em()).round())
+    }
+
+    /// Each character that the ToUnicode map names, with its glyph and the advance of that in thousandths of an
+    /// em.
+    fn mapped(&self) -> Vec<(char, u32, f64)> {
+        let face = FontDb::global().face(self.family, "Regular").expect("the test font is added");
+        let usual = self.chars.iter().map(|&c| (c, face.glyph_for(c)));
+        let advance = |g| (face.advance(g) * 1000.0 / face.units_per_em()).round();
+        usual.chain(self.forms.iter().copied()).map(|(c, g)| (c, g, advance(g))).collect()
     }
 }
 
@@ -89,9 +101,10 @@ fn pages_of(font: &TestFont, encoding: &str, ops: &[&Ops<'_>], extra: &str, cata
     let name = format!("{}-Regular", font.family.replace(' ', ""));
     let hex: String = program.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
     let n = first_extra(ops.len());
-    let rows: Vec<String> = font.chars.iter().map(|&c| format!("<{:04X}> <{:04X}>", glyph(c).0, c as u32)).collect();
-    let width = |c| sign_width.filter(|_| c == SIGN_I).unwrap_or(glyph(c).1);
-    let widths: Vec<String> = font.chars.iter().map(|&c| format!("{} [{}]", glyph(c).0, width(c))).collect();
+    let mapped = font.mapped();
+    let rows: Vec<String> = mapped.iter().map(|&(c, gid, _)| format!("<{gid:04X}> <{:04X}>", c as u32)).collect();
+    let width = |c: char, own: f64| sign_width.filter(|_| c == SIGN_I).unwrap_or(own);
+    let widths: Vec<String> = mapped.iter().map(|&(c, gid, own)| format!("{gid} [{}]", width(c, own))).collect();
     let objs = [
         stream(&format!("/Length1 {} /Filter /ASCIIHexDecode", program.len()), &hex),
         format!(
@@ -151,6 +164,37 @@ fn a_syllable_drawn_out_of_reading_order_is_read_in_it() {
     assert_eq!(texts(&report.document), [format!("{KA}{KA}{SIGN_I}")]);
     assert_eq!(outlines(&report.document), 0);
     assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
+}
+
+/// A Ka in a form of its font, drawn after its vowel sign in the usual form, is read before the sign and opens with
+/// the feature that gives the form. A letter and its vowel sign take a feature together: where it has another form
+/// for the sign too, no type draws the file's glyphs, and the line keeps its outlines.
+#[test]
+fn a_letter_in_another_form_is_read_before_its_sign() {
+    use vectorcraft_text::test_fonts::{Substitution, source_sans_gid, with_features};
+    let [sign, form] = ['i', 'b'].map(|c| u32::from(source_sans_gid(c).expect("a glyph of the base font")));
+    // The glyph of `a` draws Ka, and that of `i` draws the sign.
+    let opened = |family: &'static str, postscript: &str, pairs: &[(char, char)]| {
+        let names = (family, "Regular", "Version 1.000", postscript);
+        let base = matra_font().expect("the test font builds");
+        let program = with_features(&base, names, &[(b"ss01", &[0])], &[Substitution::Single(pairs)]).expect("the test font builds");
+        let font = TestFont { program, family, chars: vec![KA, SIGN_I], forms: vec![(KA, form)] };
+        open(&page_of(&font, "Identity-H", |id| format!("[{}<{form:04X}>] TJ", id(SIGN_I)), "", &[], None))
+    };
+    let both = opened("Matra Signtest Sans", "MatraSigntestSans-Regular", &[('a', 'b'), ('i', 'j')]);
+    assert_eq!((texts(&both.document), outlines(&both.document)), (vec![], 1));
+    let report = opened("Matra Formtest Sans", "MatraFormtestSans-Regular", &[('a', 'b')]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|w| is_outlines_note(w) || w == crate::import_forms::LOST_FORMS_NOTE), "{:?}", report.warnings);
+    let (mut runs, mut glyphs) = (vec![], vec![]);
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            runs.extend(t.runs.iter().map(|run| (run.text.clone(), run.style.features.join(" "))));
+            glyphs.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| g.gid));
+        }
+    });
+    assert_eq!(runs, [(format!("{KA}{SIGN_I}"), "ss01".to_string())]);
+    assert_eq!(glyphs, [sign, form]);
 }
 
 /// A syllable put in reading order keeps the place the file gives it, on a line whose syllables the
