@@ -109,6 +109,28 @@ fn a_picture_copied_after_a_write_that_emptied_the_clipboard_is_pasted() {
     }
 }
 
+/// On a host without a change counter, a Copy whose write fails and leaves only its picture still pastes as the copied
+/// art when the formats on offer can't be listed after the write and can be at the paste.
+#[test]
+fn a_copy_that_left_only_its_picture_pastes_as_the_art_once_the_formats_are_listed() {
+    let (mut app, board) = app();
+    app.services.clipboard_changes = None;
+    copy_elsewhere(&board, vec![(TEXT, b"Older words".to_vec())]);
+    fail_writes_after_emptying(&board, true);
+    board.lock().unwrap().unlisted = true;
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    {
+        let mut board = board.lock().unwrap();
+        board.flavours.retain(|flavour| flavour.mime == PNG);
+        board.unlisted = false;
+    }
+    assert_eq!((written(&board), count(&app)), (vec![PNG], 1));
+    run(&mut app, "edit.paste", json!({}));
+    assert_eq!(count(&app), 2);
+    assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }), "the copied art, not its picture");
+}
+
 #[test]
 fn objects_copied_after_guides_paste_as_objects() {
     let (mut app, board) = app();

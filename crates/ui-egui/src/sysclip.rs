@@ -1321,8 +1321,8 @@ struct Unwritten {
     /// ([`crate::Services::clipboard_changes`]).
     changes: Option<u64>,
     /// The formats on offer after the write failed, by name, on a host without a change counter
-    /// ([`VectorcraftApp::offered_formats`]).
-    offer: Vec<String>,
+    /// ([`VectorcraftApp::offered_formats`]). `None` when they could not be listed although the write left some.
+    offer: Option<Vec<String>>,
 }
 
 /// What a Copy or Cut notes of the system clipboard, to tell whether another app copied before its formats are written.
@@ -1585,7 +1585,8 @@ impl VectorcraftApp {
 
     /// Drops the record of the failed write once another app copied, as far as that shows without reading the clipboard:
     /// its change counter has moved ([`Self::drop_counted_copy`]) or, without a counter, a clipboard that the write left
-    /// with no text has other formats on offer. An empty clipboard holds no later copy.
+    /// with no text has other formats on offer. An empty clipboard holds no later copy, and formats that could not be
+    /// listed after the write show none.
     pub(crate) fn drop_replaced_copy(&mut self) {
         self.drop_counted_copy();
         let left_textless = |unwritten: &Unwritten| unwritten.changes.is_none() && unwritten.held.is_none();
@@ -1594,7 +1595,7 @@ impl VectorcraftApp {
         }
         let offer = self.offered_formats();
         if !offer.is_empty() {
-            self.clipboard_publishing.unwritten.take_if(|unwritten| unwritten.offer != offer);
+            self.clipboard_publishing.unwritten.take_if(|unwritten| unwritten.offer.as_ref().is_some_and(|then| *then != offer));
         }
     }
 
@@ -1830,18 +1831,19 @@ impl VectorcraftApp {
         // A change during the write is the failed write emptying the clipboard and writing some of
         // the formats, or another app's copy: the clipboard then holds nothing to paste, this copy's
         // text, or no text and one of this copy's formats only after the former.
+        let left_ours =
+            |cb: &mut Clipboard| flavours.iter().any(|(mime, hash)| cb.read(&[mime]).ok().flatten().is_some_and(|now| hash_of(&now.data) == *hash));
         let unchanged = if before_write.changes.is_some() { changes == before_write.changes } else { held == before_write.text };
         let left_by_write = unchanged
             || match cb.read(&[TEXT]).ok().flatten() {
                 Some(now) => text.as_deref().is_some_and(|ours| now.data == ours.as_bytes()),
-                None => {
-                    !(offers_paste || cb.has(&PASTE_ORDER))
-                        || flavours.iter().any(|(mime, hash)| cb.read(&[mime]).ok().flatten().is_some_and(|now| hash_of(&now.data) == *hash))
-                }
+                None => !(offers_paste || cb.has(&PASTE_ORDER)) || left_ours(cb),
             };
         // A clipboard with no text can't tell an empty clipboard from one that couldn't be read: unless it held text the
         // write emptied, and it reads. The formats on offer then show a later copy of a picture.
         let trackable = held.is_some() || (had_text && cb.read(&[TEXT]).is_ok());
+        let unlisted = changes.is_none() && held.is_none() && offer.is_empty() && left_ours(cb);
+        let offer = (!unlisted).then_some(offer);
         self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes, offer });
         left_by_write
     }

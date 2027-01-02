@@ -126,7 +126,8 @@ fn an_incompatible_parameter_preset_is_renamed_and_deleted_from_the_preset_list(
 
 /// New… keeps a color as the hex the dialog shows, not in the numbers of the RGB space active then, and the Preset field
 /// names the new preset, also when the picked color was finer than the 8 bits a channel that were saved. A CMYK color
-/// that nobody edited is saved with its inks, and the dialog keeps an RGB color object that nobody edited.
+/// that nobody edited is saved with its inks, and the dialog keeps an RGB color object that nobody edited, also when
+/// another preset already holds the same values.
 #[test]
 fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
     use crate::tests::panel_harness::Panel;
@@ -136,8 +137,13 @@ fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
     let red = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
     let params = json!({"tint": {"type": "color", "default": red}, "ink": {"type": "color", "default": ink}});
     let manifest = json!({"id": id, "name": "Tint Test", "version": "1", "kind": "filter", "params": params}).to_string();
-    for (picked, hex) in [(Some([0.5037, 0.2, 0.0]), "#803300"), (None, "#ff0000")] {
+    for (picked, hex, same) in [(Some([0.5037, 0.2, 0.0]), "#803300", false), (None, "#ff0000", false), (None, "#ff0000", true)] {
+        let case = format!("{hex}, another preset with the same values: {same}");
+        let saved = Map::from_iter([("tint".to_owned(), json!(hex)), ("ink".to_owned(), ink.clone())]);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        if same {
+            app.ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Earlier".into(), saved.clone());
+        }
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
         app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
@@ -156,10 +162,9 @@ fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         panel.frame();
         let app = panel.app();
-        let saved = Map::from_iter([("tint".to_owned(), json!(hex)), ("ink".to_owned(), ink.clone())]);
-        assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved));
-        assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one: {hex}");
-        assert_eq!(given_tint(&app), if picked.is_some() { Value::Null } else { opened }, "{hex}");
+        assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved), "{case}");
+        assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one: {case}");
+        assert_eq!(given_tint(&app), if picked.is_some() { Value::Null } else { opened }, "{case}");
     }
 }
 
