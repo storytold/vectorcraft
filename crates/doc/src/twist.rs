@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use crate::halftone_radii::fix_objects;
 use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
-use crate::{Appearance, Document, Effect, Node};
+use crate::{Appearance, ChangedMasks, Document, Effect, Node};
 
 /// The Twist effect's id.
 pub const TWIST: &str = "distort.twist";
@@ -91,36 +92,27 @@ fn shaper_appearances(n: &Node) -> impl Iterator<Item = &Appearance> {
     faces.chain(edges)
 }
 
-/// Does `n`'s subtree (opacity-mask art and Shaper edits included) hold a Twist effect?
-fn node_has_twist(n: &Node) -> bool {
-    appearance_has_twist(&n.appearance)
-        || n.extras().mask.as_ref().is_some_and(|m| node_has_twist(&m.art))
-        || shaper_appearances(n).any(appearance_has_twist)
-        || n.children().is_some_and(|c| c.iter().any(|c| node_has_twist(c)))
+/// Does `n` itself (its Shaper edits included, its opacity mask and the objects in it not) hold a Twist effect?
+fn object_has_twist(n: &Node) -> bool {
+    appearance_has_twist(&n.appearance) || shaper_appearances(n).any(appearance_has_twist)
 }
 
-/// Negate the Twist angles of `a`'s subtree, copying only the nodes on the way to them.
-fn negate_node(a: &mut Arc<Node>) {
-    if !node_has_twist(a) {
-        return;
-    }
-    let n = Arc::make_mut(a);
+/// Negate the Twist angles of `a`'s subtree, copying only the nodes on the way to them. `masks` is for all the
+/// trees of one document or library.
+fn negate_node(a: &mut Arc<Node>, masks: &mut ChangedMasks) {
+    fix_objects(a, &object_has_twist, &mut negate_object, masks);
+}
+
+/// [`negate_node`] for `n` itself, without its opacity mask and the objects in it.
+fn negate_object(n: &mut Node) {
     if appearance_has_twist(&n.appearance) {
         negate_appearance(&mut n.appearance);
     }
-    if let Some(x) = n.extras_if_any() {
-        if let Some(m) = x.mask.as_mut() {
-            negate_node(&mut m.art);
+    if let Some(s) = n.extras_if_any().and_then(|x| x.shaper.as_mut()) {
+        let faces = s.faces.iter_mut().filter_map(|f| f.paint.as_mut());
+        for p in faces.chain(s.edges.iter_mut().filter_map(|e| e.paint.as_mut())) {
+            negate_appearance(p);
         }
-        if let Some(s) = x.shaper.as_mut() {
-            let faces = s.faces.iter_mut().filter_map(|f| f.paint.as_mut());
-            for p in faces.chain(s.edges.iter_mut().filter_map(|e| e.paint.as_mut())) {
-                negate_appearance(p);
-            }
-        }
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        negate_node(c);
     }
 }
 
@@ -155,8 +147,9 @@ pub(crate) fn negate_library(lib: &mut StyleLibrary) {
     for g in &mut lib.styles {
         negate_appearance(&mut g.appearance);
     }
-    for p in &mut lib.patterns {
-        p.art.iter_mut().for_each(negate_node);
+    let mut masks = ChangedMasks::default();
+    for art in lib.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        negate_node(art, &mut masks);
     }
 }
 
@@ -186,14 +179,7 @@ impl Document {
 
     /// Does any Twist effect sit where [`Document::negate_twist_angles`] negates them?
     fn has_twist(&self) -> bool {
-        let mut roots = self
-            .layers
-            .iter()
-            .chain(self.symbols.iter().map(|s| &s.art))
-            .chain(self.graph_designs.iter().map(|g| &g.art))
-            .chain(self.patterns.iter().flat_map(|p| p.art.iter()))
-            .chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| p.art.iter()));
-        roots.any(|r| node_has_twist(r))
+        self.any_saved_object(&object_has_twist)
             || self.graphic_styles.iter().any(|g| appearance_has_twist(&g.appearance))
             || self.unknown.get(BRUSHES_KEY).is_some_and(json_has_twist)
     }
@@ -209,8 +195,9 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        let mut masks = ChangedMasks::default();
         for root in roots {
-            negate_node(root);
+            negate_node(root, &mut masks);
         }
         if self.graphic_styles.iter().any(|g| appearance_has_twist(&g.appearance)) {
             for g in self.graphic_styles.iter_mut() {

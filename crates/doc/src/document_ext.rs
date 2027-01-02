@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::graphic_style::GraphicStyle;
@@ -36,24 +37,13 @@ impl Document {
     /// the key shows other pixels.
     pub fn adopt_pixels(&mut self, n: &mut Node) {
         // Only what holds such pixels is copied out of the art it shares.
-        fn holds(n: &Node) -> bool {
-            matches!(&n.kind, NodeKind::Image(im) if im.pixels.is_some())
-                || n.extras().mask.as_ref().is_some_and(|m| holds(&m.art))
-                || n.children().into_iter().flatten().any(|c| holds(c))
-        }
-        if let NodeKind::Image(im) = &mut n.kind {
-            self.adopt_image_pixels(im);
-        }
-        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-            && holds(&m.art)
-        {
-            self.adopt_pixels(Arc::make_mut(&mut m.art));
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            if holds(c) {
-                self.adopt_pixels(Arc::make_mut(c));
+        let has_pixels = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if im.pixels.is_some());
+        let mut adopt = |n: &mut Node| {
+            if let NodeKind::Image(im) = &mut n.kind {
+                self.adopt_image_pixels(im);
             }
-        }
+        };
+        edit_node_where(n, &has_pixels, &mut adopt, &mut ChangedMasks::default());
     }
 
     pub(crate) fn adopt_image_pixels(&mut self, im: &mut ImageObject) {
@@ -289,15 +279,16 @@ impl Document {
             copies.insert(&s.name, copy);
         }
         let inside = Reads { effect: true, ..Reads::default() };
+        let mut masks = ChangedMasks::default();
         for (i, (root, whole)) in d.art_roots_mut().zip(self.art_roots()).enumerate() {
             let is_read = symbol_of(i).is_some_and(|name| read.contains(name) && !copies.contains_key(name));
-            if let Some(new) = with_read_instances_apart(whole, if is_read { inside } else { Reads::default() }, &copies, self) {
+            if let Some(new) = with_read_instances_apart(whole, if is_read { inside } else { Reads::default() }, &copies, self, &mut masks) {
                 *root = new;
             }
         }
         for s in shared {
             if let Some(copy) = copies.get(s.name.as_str()) {
-                let art = with_read_instances_apart(&s.art, inside, &copies, self).unwrap_or_else(|| s.art.clone());
+                let art = with_read_instances_apart(&s.art, inside, &copies, self, &mut masks).unwrap_or_else(|| s.art.clone());
                 d.symbols.push(Symbol { name: copy.clone(), art, dynamic: s.dynamic });
             }
         }
@@ -352,10 +343,12 @@ impl Document {
         }
         let boxes = self.symbol_boxes();
         let first = self.layers.len();
+        let masks = EmptiedMasks::default();
         let emptied = |(i, n): (usize, &Arc<Node>)| {
             let symbol = i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
             let is_in = |names: &HashSet<&str>| symbol.is_some_and(|name| names.contains(name));
-            with_template_sublayers_emptied(n, is_in(&read), all, is_in(&sliced).then_some(Sliced { boxes: &boxes, always: keeps_boxes }))
+            let sliced = is_in(&sliced).then_some(Sliced { boxes: &boxes, always: keeps_boxes });
+            with_template_sublayers_emptied(n, is_in(&read), all, sliced, &masks)
         };
         let changed: Vec<Option<Arc<Node>>> = self.art_roots().enumerate().map(emptied).collect();
         if changed.iter().all(Option::is_none) {
@@ -512,8 +505,9 @@ impl Document {
 
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
     pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
+        let masks = EmptiedMasks::default();
         for layer in layers {
-            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None) {
+            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None, &masks) {
                 *layer = new;
             }
         }
@@ -522,7 +516,7 @@ impl Document {
     /// `n` with every template layer inside it hidden and emptied, as [`Self::without_template_layers`] does, or `None`
     /// when there is none. When `n` is a template layer itself, it stays as it is.
     pub fn with_all_template_sublayers_emptied(n: &Arc<Node>) -> Option<Arc<Node>> {
-        if n.is_template() { None } else { with_template_sublayers_emptied(n, false, true, None) }
+        if n.is_template() { None } else { with_template_sublayers_emptied(n, false, true, None, &EmptiedMasks::default()) }
     }
 
     /// Put an empty group, which has no box, in place of each symbol instance, blend, envelope and
@@ -547,9 +541,9 @@ impl Document {
     /// any depth of symbols, and the symbols with 9-slice guides, with the symbols in their art. The
     /// guides cut the box of the whole art. Both are empty when no symbol's art holds a template layer.
     fn appearance_symbols(&self) -> (HashSet<&str>, HashSet<&str>) {
-        let mut template = false;
+        let (mut template, mut seen) = (false, HashSet::new());
         for s in &self.symbols {
-            crate::swatches::walk_with_masks(&s.art, &mut |n| template |= n.is_template());
+            crate::swatches::walk_with_masks_once(&s.art, &mut seen, &mut |n| template |= n.is_template());
         }
         if !template {
             return (HashSet::new(), HashSet::new());
@@ -683,8 +677,10 @@ impl Document {
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()))
             .map(|root| (root, decimals))
             .chain(self.symbols.iter_mut().map(|s| &mut s.art).zip(symbol_decimals));
+        // A mask in the art of two symbols can be rounded to different places.
+        let mut masks: HashMap<i32, ChangedMasks> = HashMap::new();
         for (root, decimals) in roots {
-            placed_document::each_mut(Arc::make_mut(root), &mut |n| fix(n, decimals));
+            placed_document::each_mut_with(Arc::make_mut(root), masks.entry(decimals).or_default(), &mut |n| fix(n, decimals));
         }
         if self.unknown.contains_key("brushes")
             && let Some(brushes) = self.unknown.get_mut("brushes")
@@ -780,24 +776,27 @@ impl Reads {
 
 /// Call `f` with the symbol of every instance in `n`, whether an appearance reads its art and whether
 /// its box places other art ([`Reads::placed`]), with `around` for the objects that hold `n`. An
-/// object's appearance does not read its opacity mask.
-fn each_instance<'a>(n: &'a Node, around: Reads, f: &mut dyn FnMut(&'a str, bool, bool)) {
+/// object's appearance does not read its opacity mask, so the art of a mask that objects share gives the
+/// same for each of them and is visited once. `seen` holds the masks visited in the tree.
+fn each_instance<'a>(n: &'a Node, around: Reads, seen: &mut HashSet<*const Node>, f: &mut dyn FnMut(&'a str, bool, bool)) {
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
         f(symbol, around.instance(n), around.placed);
     }
-    if let Some(mask) = n.extras().mask.as_deref() {
-        each_instance(&mask.art, Reads::default(), f);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        each_instance(&mask.art, Reads::default(), seen, f);
     }
     let around = around.inside(n);
     for c in n.children().into_iter().flatten() {
-        each_instance(c, around, f);
+        each_instance(c, around, seen, f);
     }
 }
 
 /// Add to `found` the symbols of the instances in `n` whose art an appearance reads
 /// ([`each_instance`]).
 fn symbols_read_in<'a>(n: &'a Node, around: Reads, found: &mut Vec<&'a str>) {
-    each_instance(n, around, &mut |symbol, read, _| {
+    each_instance(n, around, &mut HashSet::new(), &mut |symbol, read, _| {
         if read {
             found.push(symbol);
         }
@@ -808,7 +807,7 @@ fn symbols_read_in<'a>(n: &'a Node, around: Reads, found: &mut Vec<&'a str>) {
 /// whether the box of the instance places other art: `n` is placed by boxes itself (`places`), or a
 /// blend, envelope or repeat in it holds the instance.
 fn symbols_unread_in<'a>(n: &'a Node, places: bool, found: &mut Vec<(&'a str, bool)>) {
-    each_instance(n, Reads { placed: places, ..Reads::default() }, &mut |symbol, read, placed| {
+    each_instance(n, Reads { placed: places, ..Reads::default() }, &mut HashSet::new(), &mut |symbol, read, placed| {
         if !read {
             found.push((symbol, placed));
         }
@@ -816,8 +815,15 @@ fn symbols_unread_in<'a>(n: &'a Node, places: bool, found: &mut Vec<(&'a str, bo
 }
 
 /// `n` with the instances whose art an appearance reads ([`each_instance`]) showing the copies of their
-/// symbols that `copies` gives by name, or `None` when nothing changes. `doc`: the document of `n`.
-fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str, String>, doc: &Document) -> Option<Arc<Node>> {
+/// symbols that `copies` gives by name, or `None` when nothing changes. `doc`: the document of `n`. `masks`
+/// keeps the changed art of each mask for the other objects of `doc` that have it.
+fn with_read_instances_apart(
+    n: &Arc<Node>,
+    around: Reads,
+    copies: &HashMap<&str, String>,
+    doc: &Document,
+    masks: &mut ChangedMasks,
+) -> Option<Arc<Node>> {
     let mut new: Option<Node> = None;
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
         && around.instance(n)
@@ -826,14 +832,15 @@ fn with_read_instances_apart(n: &Arc<Node>, around: Reads, copies: &HashMap<&str
     {
         symbol.clone_from(copy);
     }
-    if let Some(art) = n.extras().mask.as_deref().and_then(|m| with_read_instances_apart(&m.art, Reads::default(), copies, doc))
+    let mask = n.extras().mask.as_deref();
+    if let Some(art) = mask.and_then(|m| masks.changed(&m.art, |art, masks| with_read_instances_apart(art, Reads::default(), copies, doc, masks)))
         && let Some(mask) = new.get_or_insert_with(|| Node::clone(n)).extras_if_any().and_then(|e| e.mask.as_mut())
     {
         mask.art = art;
     }
     let inside = around.inside(n);
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        let Some(mut changed) = with_read_instances_apart(c, inside, copies, doc) else { continue };
+        let Some(mut changed) = with_read_instances_apart(c, inside, copies, doc, masks) else { continue };
         if matches!(n.kind, NodeKind::Repeat(_)) {
             keep_template_name(&mut changed, template_name_in(c, Some(doc)), doc);
         }
@@ -855,13 +862,14 @@ fn keep_template_name(n: &mut Arc<Node>, name: Option<&str>, doc: &Document) {
 /// Whether [`Document::without_template_sublayers`] empties more of the symbol art `art` when an
 /// appearance around an instance reads it.
 fn emptied_when_read(art: &Arc<Node>) -> bool {
-    let unread = with_template_sublayers_emptied(art, false, false, None);
-    with_template_sublayers_emptied(unread.as_ref().unwrap_or(art), true, false, None).is_some()
+    let masks = EmptiedMasks::default();
+    let unread = with_template_sublayers_emptied(art, false, false, None, &masks);
+    with_template_sublayers_emptied(unread.as_ref().unwrap_or(art), true, false, None, &masks).is_some()
 }
 
 /// Add to `found` the symbol of every instance in `n`, the art of opacity masks included.
 fn symbols_shown_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) {
-    crate::swatches::walk_with_masks(n, &mut |n| {
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             found.push(symbol);
         }
@@ -893,6 +901,29 @@ struct Sliced<'s, 'd> {
     always: bool,
 }
 
+/// The art of an opacity mask, and the art with its template layers emptied, which is `None` when nothing changes.
+type EmptiedMask = (Arc<Node>, Option<Arc<Node>>);
+
+/// What emptying the template layers made of the art of each opacity mask, by its address and by whether every
+/// template layer is emptied. The objects that share a mask share the result. The art before the change is kept
+/// here, so that no other art gets its address. One value serves one pass over some trees.
+#[derive(Default)]
+struct EmptiedMasks(RefCell<HashMap<(*const Node, bool), EmptiedMask>>);
+
+impl EmptiedMasks {
+    /// `art`, the art of an opacity mask, with its template layers emptied: every one for `all`. `None` when
+    /// nothing changes.
+    fn emptied(&self, art: &Arc<Node>, all: bool) -> Option<Arc<Node>> {
+        let key = (Arc::as_ptr(art), all);
+        if let Some((_, made)) = self.0.borrow().get(&key) {
+            return made.clone();
+        }
+        let made = with_template_sublayers_emptied(art, false, all, None, self);
+        self.0.borrow_mut().insert(key, (art.clone(), made.clone()));
+        made
+    }
+}
+
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: an object that holds `n` has a visible fill, stroke or
 /// effect. `all`: every template layer is to be emptied, except in a blend, envelope or repeat that
@@ -904,26 +935,26 @@ struct Sliced<'s, 'd> {
 /// `sliced`, the boxes of the symbols: 9-slice guides cut the box of the art `n` is in, which counts
 /// the hidden members of a group, so without `all`, or with [`Sliced::always`], a template layer keeps
 /// its box, as a guide in place of its art.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
+fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>, masks: &EmptiedMasks) -> Option<Arc<Node>> {
     // The guide paths left in emptied layers are not other art.
     let holds_other_art = |bare: &Node| {
         if sliced.is_some_and(|s| s.always) {
-            with_template_members_emptied(n, read, true, None).is_some_and(|bare| holds_objects(&bare))
+            with_template_members_emptied(n, read, true, None, masks).is_some_and(|bare| holds_objects(&bare))
         } else {
             holds_objects(bare)
         }
     };
-    let new = match with_template_members_emptied(n, read, all, sliced) {
-        Some(bare) if all && places_by_boxes(n) && holds_other_art(&bare) => with_template_members_emptied(n, read, false, sliced),
+    let new = match with_template_members_emptied(n, read, all, sliced, masks) {
+        Some(bare) if all && places_by_boxes(n) && holds_other_art(&bare) => with_template_members_emptied(n, read, false, sliced, masks),
         new => new,
     };
-    with_mask_templates_emptied(n, new, all)
+    with_mask_templates_emptied(n, new, all, masks)
 }
 
 /// `new`, which is `n` changed or `None` for `n` as it is, with the template layers in the art of the
 /// opacity mask of `n` emptied, or `None` when nothing changes.
-fn with_mask_templates_emptied(n: &Arc<Node>, new: Option<Arc<Node>>, all: bool) -> Option<Arc<Node>> {
-    let Some(art) = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, false, all, None)) else {
+fn with_mask_templates_emptied(n: &Arc<Node>, new: Option<Arc<Node>>, all: bool, masks: &EmptiedMasks) -> Option<Arc<Node>> {
+    let Some(art) = n.extras().mask.as_deref().and_then(|m| masks.emptied(&m.art, all)) else {
         return new;
     };
     let mut masked = Arc::unwrap_or_clone(new.unwrap_or_else(|| n.clone()));
@@ -1035,7 +1066,7 @@ fn holds_objects(n: &Node) -> bool {
 
 /// [`with_template_sublayers_emptied`], with every template layer in a blend, envelope or repeat `n`
 /// emptied for `all`.
-fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
+fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>, masks: &EmptiedMasks) -> Option<Arc<Node>> {
     let children = match &n.kind {
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
@@ -1092,18 +1123,18 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
     let read = read || paint || effect;
     with_changed_children(n, |i, c| {
         if i < members && Some(i) != clip_at {
-            with_template_sublayers_emptied(c, read, all, sliced)
+            with_template_sublayers_emptied(c, read, all, sliced, masks)
         } else {
-            with_templates_emptied_in_masks_alone(c, all)
+            with_templates_emptied_in_masks_alone(c, all, masks)
         }
     })
 }
 
 /// `n`, a clipping path or a boundary, with the template layers in the art of its opacity mask and
 /// of those of the objects in it emptied, or `None` when nothing changes.
-fn with_templates_emptied_in_masks_alone(n: &Arc<Node>, all: bool) -> Option<Arc<Node>> {
-    let new = with_changed_children(n, |_, c| with_templates_emptied_in_masks_alone(c, all));
-    with_mask_templates_emptied(n, new, all)
+fn with_templates_emptied_in_masks_alone(n: &Arc<Node>, all: bool, masks: &EmptiedMasks) -> Option<Arc<Node>> {
+    let new = with_changed_children(n, |_, c| with_templates_emptied_in_masks_alone(c, all, masks));
+    with_mask_templates_emptied(n, new, all, masks)
 }
 
 /// `n` with each child that `change` gives a new node for, by its index, replaced by that node, or
@@ -1387,7 +1418,7 @@ pub(crate) fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
 /// Adds to `names` the names of the symbols that the instances in `root` (its opacity masks
 /// included) show, which may be missing.
 pub(crate) fn add_shown_symbol_names(root: &Node, names: &mut std::collections::HashSet<String>) {
-    crate::swatches::walk_with_masks(root, &mut |n| {
+    crate::swatches::walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && !names.contains(symbol)
         {
@@ -1500,15 +1531,25 @@ impl<'a> crate::SymbolBoxes<'a> {
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,
-/// copying out of the shared art only the branches that hold one. `masks` keeps the changed art of each
-/// mask for the other objects that have it. [`Document::edit_nodes_where`] does it in every tree of a document.
+/// copying out of the shared art only the branches that hold one. `masks` keeps, for the other objects that
+/// have a mask, whether its art holds one and its changed art, so all calls with one `masks` have the same
+/// `wants` and `f`. [`Document::edit_nodes_where`] does it in every tree of a document.
 pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node), masks: &mut ChangedMasks) {
-    let mut any = false;
-    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| any = any || wants(c));
-    if !any {
-        return;
+    if holds_node(n, wants, masks) {
+        edit_node_where(Arc::make_mut(n), wants, f, masks);
     }
-    let node = Arc::make_mut(n);
+}
+
+/// Does `wants` hold for a node of `n`'s tree, opacity-mask art included? `masks` keeps the answer for the art
+/// of each mask, which is searched once.
+fn holds_node(n: &Node, wants: &impl Fn(&Node) -> bool, masks: &mut ChangedMasks) -> bool {
+    wants(n)
+        || n.extras().mask.as_deref().is_some_and(|m| masks.holds(&m.art, |art, masks| holds_node(art, wants, masks)))
+        || n.children().into_iter().flatten().any(|c| holds_node(c, wants, masks))
+}
+
+/// [`edit_branches_where`] for a `node` that is copied already.
+fn edit_node_where(node: &mut Node, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node), masks: &mut ChangedMasks) {
     if wants(node) {
         f(node);
     }

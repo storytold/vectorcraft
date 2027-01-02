@@ -1318,7 +1318,8 @@ impl Document {
         self.layers.iter().map(|l| l.count()).sum()
     }
 
-    /// The object and anchor counts used when reading this document's saved form.
+    /// The object and anchor counts used when reading this document's saved form, which holds the art of an
+    /// opacity mask for each object that has it. Each mask is looked at once. At most [`usize::MAX`] each.
     pub fn native_read_size(&self) -> (usize, usize) {
         use crate::geom::path::PathData;
         use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
@@ -1342,17 +1343,18 @@ impl Document {
         let mut objects = self.saved_guides.len() + self.materials.len();
         let mut points = self.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>()
             + self.repeater_styles.values().map(|grid| grid.boundary_outline_anchors()).sum::<usize>();
-        let mut count = |node: &Node| {
+        let mut count = |node: &Node, uses: usize| {
             let extras = node.extras();
-            objects += 1
+            let held = 1
                 + extras.intertwine_tiers.len()
                 + extras.symbol_overrides.len()
                 + extras.clip_paint_bounds.as_ref().map_or(0, |bounds| bounds.paint.len());
-            points += appearance_anchors(&node.appearance)
+            objects = objects.saturating_add(held.saturating_mul(uses));
+            let own = appearance_anchors(&node.appearance)
                 + extras.intertwine.as_deref().map_or(0, PathData::anchor_count)
                 + extras.intertwine_tiers.iter().map(PathData::anchor_count).sum::<usize>()
                 + extras.shaper.iter().flat_map(|shaper| shaper.looks()).map(appearance_anchors).sum::<usize>();
-            points += match &node.kind {
+            let shape = match &node.kind {
                 NodeKind::Path { path, live, .. } => {
                     let base = match live.as_deref() {
                         Some(LiveShape::Path { base, .. }) => base.anchor_count(),
@@ -1381,17 +1383,11 @@ impl Document {
                 },
                 _ => 0,
             };
+            points = points.saturating_add(own.saturating_add(shape).saturating_mul(uses));
         };
-        self.visit_stored(|node, place| {
-            if !matches!(place.root, StoredRoot::Mounted(_)) {
-                count(node);
-            }
-        });
-        if let Some(original) = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
-            for root in &original.art {
-                crate::swatches::walk_with_masks(root, &mut count);
-            }
-        }
+        let stored = self.stored_roots().filter(|(_, root)| !matches!(root, StoredRoot::Mounted(_))).map(|(root, _)| root);
+        let original = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()).into_iter().flat_map(|pattern| &pattern.art);
+        crate::swatches::walk_with_mask_uses(stored.chain(original).map(|root| &**root), &mut count);
         (objects, points)
     }
 

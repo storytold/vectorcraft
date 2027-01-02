@@ -2,7 +2,7 @@
 //! low-resolution preview a linked image keeps for when its file can't be read
 //! ([`ImageBlob::proxy`]), and every image object of a document ([`Document::visit_images`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -434,16 +434,22 @@ impl Document {
         }
         // Per key: (shown linked, shown embedded).
         let mut uses: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
-        self.visit_images(|_, im| {
-            let u = uses.entry(im.key.as_str()).or_default();
-            if im.link.is_some() {
-                u.0 = true;
-            } else {
-                u.1 = true;
-            }
-        });
-        // A placed document saves its file's preview the same way.
-        self.visit_placed(|_, p| uses.entry(p.key.as_str()).or_default().0 = true);
+        let mut seen = HashSet::new();
+        for root in crate::placed_document::roots(self) {
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| match &n.kind {
+                NodeKind::Image(im) => {
+                    let u = uses.entry(im.key.as_str()).or_default();
+                    if im.link.is_some() {
+                        u.0 = true;
+                    } else {
+                        u.1 = true;
+                    }
+                }
+                // A placed document saves its file's preview the same way.
+                NodeKind::PlacedDocument(p) => uses.entry(p.key.as_str()).or_default().0 = true,
+                _ => {}
+            });
+        }
         uses.into_iter().filter(|(_, (linked, embedded))| *linked && !embedded).map(|(k, _)| k.to_string()).collect()
     }
 }

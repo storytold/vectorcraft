@@ -1689,7 +1689,7 @@ impl FileBrush {
 /// Whether brush art `n` uses resources or brushes of the file it is from.
 fn uses_file(n: &Node) -> bool {
     let mut brushed = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| brushed |= brushed_strokes(n).next().is_some());
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |n| brushed |= brushed_strokes(n).next().is_some());
     brushed || vectorcraft_doc::placed_document::uses_resources(n)
 }
 
@@ -1714,8 +1714,9 @@ fn file_brushes(
                 continue;
             };
             let brush = as_drawn(&source, brush);
+            let mut masks = HashSet::new();
             for root in brush.art() {
-                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                walk_with_masks_once(root, &mut masks, &mut |n| {
                     let used = brushed_strokes(n).filter_map(|stroke| stroke.brush.as_ref());
                     pending.extend(used.filter(|name| seen.insert((*name).clone())).cloned());
                 });
@@ -1732,8 +1733,9 @@ fn file_brushes(
 fn names_in_use(doc: &Document, library: &[Brush]) -> std::collections::HashSet<String> {
     let mut names: std::collections::HashSet<String> = library.iter().map(|b| b.name.clone()).collect();
     names.extend(stored_names(doc).map(str::to_owned));
+    let mut masks = HashSet::new();
     for root in doc.art_roots().map(Arc::as_ref).chain(library.iter().flat_map(Brush::art)) {
-        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+        walk_with_masks_once(root, &mut masks, &mut |n| {
             names.extend(brushed_strokes(n).filter(|stroke| stroke.brush_placement.is_none()).filter_map(|stroke| stroke.brush.clone()));
         });
     }
@@ -1780,8 +1782,9 @@ pub fn carry_placed_brushes(doc: &Document, editable: bool) -> std::borrow::Cow<
 /// not hold, is not added, and its strokes name the document's own brush of that name.
 pub fn join_placed_brushes(doc: &mut Document) {
     let mut uses = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    let mut masks = HashSet::new();
     for root in doc.art_roots() {
-        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+        walk_with_masks_once(root, &mut masks, &mut |n| {
             for stroke in brushed_strokes(n) {
                 if let (Some(key), Some(name)) = (&stroke.brush_placement, &stroke.brush) {
                     uses.entry(key.to_string()).or_default().insert(name.clone());

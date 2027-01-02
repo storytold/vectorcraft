@@ -3,9 +3,11 @@
 //! by id or changes it, then written back into the library entries whose art changed. The Links
 //! panel finds the images and placed documents in that art this way.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{Brush, BrushKind, DOC_KEY, update_entry, update_entry_with_copy};
@@ -68,14 +70,14 @@ fn tiles(b: &Brush) -> Vec<Option<&'static str>> {
 /// Whether `n` or its subtree, opacity-mask art included, holds an image or a placed document.
 pub(crate) fn holds_files(n: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= matches!(c.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)));
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= matches!(c.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)));
     found
 }
 
 /// Whether `n` or its subtree, opacity-mask art included, holds a graph.
 fn holds_graph(n: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= c.extras().graph.is_some());
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= c.extras().graph.is_some());
     found
 }
 

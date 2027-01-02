@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::halftone_radii::{BRUSHES, fix_objects};
-use crate::{Document, Mojikumi, Node, NodeKind, ParaStyle};
+use crate::{ChangedMasks, Document, Mojikumi, Node, NodeKind, ParaStyle};
 
 /// The key of a paragraph's set, in type and in a paragraph style.
 const MOJIKUMI: &str = "mojikumi";
@@ -81,9 +81,10 @@ fn store_json(key: &str, v: &mut Value) {
     }
 }
 
-/// Put the known sets in `n`'s subtree, copying only the objects on the way to them.
-fn store_node(n: &mut Arc<Node>) {
-    fix_objects(n, &has_late, &mut |n| {
+/// Put the known sets in `n`'s subtree, copying only the objects on the way to them. `masks` is for all the trees
+/// of one document.
+fn store_node(n: &mut Arc<Node>, masks: &mut ChangedMasks) {
+    let mut store = |n: &mut Node| {
         if let NodeKind::Text(t) = &mut n.kind {
             t.para_styles_mut().for_each(store_para);
         }
@@ -91,7 +92,8 @@ fn store_node(n: &mut Arc<Node>) {
             let l = &mut g.label_styles;
             [&mut l.values_para, &mut l.categories_para, &mut l.legend_para].into_iter().flatten().for_each(store_para);
         }
-    });
+    };
+    fix_objects(n, &has_late, &mut store, masks);
 }
 
 impl Document {
@@ -132,17 +134,18 @@ impl Document {
         if !has_late {
             return false;
         }
+        let mut masks = ChangedMasks::default();
         for l in &mut self.layers {
-            store_node(l);
+            store_node(l, &mut masks);
         }
         for s in &mut self.symbols {
-            store_node(&mut s.art);
+            store_node(&mut s.art, &mut masks);
         }
         for p in self.patterns.iter_mut().chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut())) {
-            p.art.iter_mut().for_each(store_node);
+            p.art.iter_mut().for_each(|art| store_node(art, &mut masks));
         }
         for g in &mut self.graph_designs {
-            store_node(&mut g.art);
+            store_node(&mut g.art, &mut masks);
         }
         true
     }

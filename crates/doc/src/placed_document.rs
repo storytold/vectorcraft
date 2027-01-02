@@ -37,8 +37,8 @@ use crate::inline::InlineSizes;
 use crate::source_icc::{InkSource, note_inks, watch_inks};
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
-    Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared, Symbol,
-    SymbolNineSlice,
+    Appearance, AppearanceItem, ChangedMasks, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared,
+    Symbol, SymbolNineSlice,
 };
 
 mod baked;
@@ -636,8 +636,10 @@ impl Document {
 
     /// Does the document hold a placed document anywhere?
     pub fn has_placed(&self) -> bool {
-        let mut any = false;
-        self.visit_placed(|_, _| any = true);
+        let (mut any, mut seen) = (false, HashSet::new());
+        for root in roots(self) {
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| any |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+        }
         any
     }
 
@@ -3619,6 +3621,25 @@ pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
     }
     for c in n.children_mut().into_iter().flatten() {
         each_mut(Arc::make_mut(c), f);
+    }
+}
+
+/// [`each_mut`] for one tree of a pass over several, with `masks` for all of them: `f` runs once for each object
+/// in an opacity mask that objects share, and they go on sharing the mask.
+pub(crate) fn each_mut_with(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(&mut Node)) {
+    f(n);
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let art = masks.changed(&m.art, |art, masks| {
+            let mut art = (**art).clone();
+            each_mut_with(&mut art, masks, f);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = art {
+            m.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        each_mut_with(Arc::make_mut(c), masks, f);
     }
 }
 

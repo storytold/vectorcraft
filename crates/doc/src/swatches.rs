@@ -868,6 +868,44 @@ pub fn walk_with_masks_once<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f:
     }
 }
 
+/// Visit each object of `roots` and of the opacity masks in them once, with the number of times that
+/// [`walk_with_masks`] visits it from those roots, at most [`usize::MAX`]: the art of a mask that objects share
+/// counts for each of them. The art of a mask comes after every object that has it, so this is not the order of
+/// [`walk_with_masks`].
+pub fn walk_with_mask_uses<'a>(roots: impl IntoIterator<Item = &'a Node>, f: &mut dyn FnMut(&'a Node, usize)) {
+    /// Add the art of the masks in `n` to `arts`, each once and after the art of the masks in it.
+    fn arts_in<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, arts: &mut Vec<&'a Arc<Node>>) {
+        n.walk(&mut |c| {
+            if let Some(mask) = c.extras().mask.as_deref()
+                && seen.insert(Arc::as_ptr(&mask.art))
+            {
+                arts_in(&mask.art, seen, arts);
+                arts.push(&mask.art);
+            }
+        });
+    }
+    /// Visit `n`'s tree for `times` uses of it, which count for the masks in it too.
+    fn visit<'a>(n: &'a Node, times: usize, uses: &mut HashMap<*const Node, usize>, f: &mut dyn FnMut(&'a Node, usize)) {
+        n.walk(&mut |c| {
+            f(c, times);
+            if let Some(mask) = c.extras().mask.as_deref() {
+                let held = uses.entry(Arc::as_ptr(&mask.art)).or_default();
+                *held = held.saturating_add(times);
+            }
+        });
+    }
+    let (mut seen, mut arts, mut uses) = (HashSet::new(), vec![], HashMap::new());
+    for root in roots {
+        arts_in(root, &mut seen, &mut arts);
+        visit(root, 1, &mut uses, f);
+    }
+    // From the last one back, every object that has a mask is visited before the art of the mask.
+    for art in arts.into_iter().rev() {
+        let times = uses.get(&Arc::as_ptr(art)).copied().unwrap_or_default();
+        visit(art, times, &mut uses, f);
+    }
+}
+
 /// [`Document::map_solid_paints`] for art a document keeps outside its trees, such as the art of a
 /// brush: `f` applied to the linkable colors of `n` and its subtree (opacity masks included). Only
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.

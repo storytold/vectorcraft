@@ -217,9 +217,9 @@ pub enum FormatError {
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
-    /// The saved document would exceed the native reader's object or anchor budget, which only happens in
-    /// the web app: what VectorCraft writes for an object or an anchor takes more of the JSON than its
-    /// share of [`DOCUMENT_CHUNK`].
+    /// The saved document would have more objects than any memory holds ([`check_size`]), or it would exceed the
+    /// native reader's object or anchor budget. That only happens in the web app: what VectorCraft writes for an
+    /// object or an anchor takes more of the JSON than its share of [`DOCUMENT_CHUNK`].
     #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
     TooMuchArt,
     /// Every artboard reaches beyond the canvas, whose coordinate limit this holds. Reading removes such
@@ -414,6 +414,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         return Err(FormatError::ArtboardsBeyondCanvas(doc.coord_limit()));
     }
     let mut d = doc.without_edit_modes().into_owned();
+    check_objects(&d)?;
     // Ruler guides are saved in the document's `guides` list, as before they were nodes, so every
     // version reads them.
     d.guides_to_saved();
@@ -474,6 +475,23 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         None
     };
     Ok(Body { d, v1, blobs, linked, limited })
+}
+
+/// The bytes that one program can address at most: 47 bits on a 64-bit processor.
+const ADDRESS_SPACE: u64 = if usize::BITS < 64 { usize::MAX as u64 } else { 1 << 47 };
+
+/// Fails with [`FormatError::TooMuchArt`] when the file of `doc` would have more objects than any memory holds,
+/// so that nothing could open it. A file has the art of an opacity mask once for each object that shares the
+/// mask, so masks in the art of shared masks can make that many objects of a small document. Every save checks
+/// this before it writes. Call it before other work on a file that can take long.
+pub fn check_size(doc: &Document) -> Result<(), FormatError> {
+    check_objects(&doc.without_edit_modes())
+}
+
+/// [`check_size`] for a document without editing-mode working copies.
+fn check_objects(d: &Document) -> Result<(), FormatError> {
+    let (objects, _) = d.native_read_size();
+    if objects as u64 > ADDRESS_SPACE / size_of::<vectorcraft_doc::Node>() as u64 { Err(FormatError::TooMuchArt) } else { Ok(()) }
 }
 
 /// `f` run on `d` with the art of its stored brushes set on it with the ids it is stored with
