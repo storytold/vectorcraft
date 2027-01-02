@@ -7285,14 +7285,22 @@ fn canceling_pattern_editing_brings_back_a_tile_with_the_renamed_design() {
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
 }
 
-/// The User Defined copy of a library offers the graph designs, also in a later session. The loaded id
-/// finds them in the copy until the library is deleted.
+/// The User Defined copy of a library offers the graph designs, also in a later session, with the color
+/// settings of the document they are from. The loaded id finds them in the copy until the library is
+/// deleted.
 #[test]
 fn a_library_copied_to_user_defined_keeps_its_graph_designs() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-user");
     let mut s = Session::new();
     s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().to_string()));
-    let loaded = load_coin_library(&mut s);
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut src);
+    assert!(src.doc().unwrap().doc.spot_use_lab, "the option differs from a new document's");
+    src.execute("swatch.spotOptions", &json!({"useLab": false})).unwrap();
+    let bytes = vectorcraft_format::save_file(&src.doc().unwrap().doc);
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": "Coins.vectorcraft"});
+    let loaded = s.execute("swatch.library.load", &p).unwrap()["library"].as_str().unwrap().to_string();
     let copy = s.execute("swatch.library.copyToUser", &json!({"library": loaded})).unwrap()["library"].as_str().unwrap().to_string();
     assert_ne!(copy, loaded);
     let mut later = Session::new();
@@ -7302,6 +7310,7 @@ fn a_library_copied_to_user_defined_keeps_its_graph_designs() {
         let libraries = s.execute("graph.design", &json!({})).unwrap()["libraries"].clone();
         assert_eq!(libraries, json!([{"library": copy, "name": "Coins", "designs": ["Coin"]}]));
         assert_eq!(s.execute("graph.design", &json!({"library": copy})).unwrap(), json!({"designs": ["Coin"]}));
+        assert!(!s.swatch_libraries.pattern_doc(&copy).unwrap().spot_use_lab, "the designs keep the Spot Colors option");
     }
     assert_eq!(s.execute("graph.design", &json!({"library": loaded})).unwrap(), json!({"designs": ["Coin"]}));
     let added = later.execute("graph.design", &json!({"library": copy, "add": "Coin"})).unwrap();

@@ -156,6 +156,14 @@ fn native_files_keep_pattern_swatches_in_their_places() {
         assert_eq!((lines.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), missing), (want.to_vec(), true));
     }
 
+    // A place that two swatches share, or that is past the end, is damage; every swatch is kept.
+    for at in [1, 99] {
+        let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+        file["patterns"][0]["at"] = at.into();
+        let (all, damaged) = read_parts(file.to_string().as_bytes(), "x").unwrap().into_library(|_| true);
+        assert_eq!((all.iter().count(), damaged), (lib.iter().count(), true), "{at}");
+    }
+
     // Without the document that holds the patterns, the file is the one of a library without them.
     assert_eq!(write_native(&lib, None), write(&plain, PaletteFormat::Native).unwrap());
 }

@@ -318,7 +318,8 @@ pub const LIBRARY_EXTS: &[&str] = &["vcswatches", "gpl", "ase", "acb"];
 pub const LIBRARY_PICK_EXTS: &[&str] = &["vcswatches", "gpl", "ase", "acb", "ai", "ait", "eps", "epsf"];
 
 impl Libraries<SwatchLibrary> {
-    /// Keep `doc`, the document loaded library `id` was read from, for its pattern swatches.
+    /// Keep `doc`, the document loaded library `id` was read from, for its pattern swatches and for
+    /// copying its graph designs.
     fn set_pattern_doc(&mut self, id: &str, doc: Option<Arc<vectorcraft_doc::Document>>) {
         if let Some(e) = self.extra.iter_mut().find(|e| e.info.id == id) {
             e.doc = doc;
@@ -1218,7 +1219,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, super::place::document::no_room()));
     }
     let mut designs = None;
-    // The document a library with pattern swatches was read from, which holds their patterns.
+    // The document a library with pattern swatches or graph designs was read from.
     let mut patterns = None;
     let mut warnings = vec![];
     // The file is read no further than the limit, so a file that grew since it was checked is
@@ -1253,7 +1254,8 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         }
         designs = doc_designs.map(Arc::new);
         warnings = loaded.take_library_notes();
-        if lib.iter().any(|w| native::pattern_of(w).is_some()) {
+        // Copy to User Defined writes the graph designs from it too, with the document's color settings.
+        if designs.is_some() || lib.iter().any(|w| native::pattern_of(w).is_some()) {
             patterns = Some(Arc::new(loaded.doc));
         }
         Ok(lib)
@@ -1300,8 +1302,7 @@ fn copy_to_user(s: &mut Session, p: &Value) -> Result<Value> {
     let (info, lib, copied) = match info.category {
         "loaded" => {
             // The document the library was read from has both its patterns and its graph designs.
-            let designs = || s.graph_design_libraries.get(&info.id).map(|l| l.doc.clone());
-            let source = s.swatch_libraries.pattern_doc(&info.id).or_else(designs);
+            let source = s.swatch_libraries.pattern_doc(&info.id);
             let native = |lib: &SwatchLibrary| match &source {
                 Some(source) => native::encode(source, lib, true, C),
                 None => palette_io::write(lib, PaletteFormat::Native).map_err(|e| bad(C, e)),

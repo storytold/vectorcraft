@@ -82,10 +82,14 @@ pub(super) fn read(bytes: &[u8], stem: &str) -> std::result::Result<LibraryWithD
     Ok(LibraryWithDocument { lib, notes, doc })
 }
 
-/// The document that the Base64 text `document` holds, with the color profiles it carries, and the
-/// warnings of reading it.
+/// The document that the Base64 text `document` holds, with the color profiles and the fonts it
+/// carries, and the warnings of reading it.
 fn read_document(document: &str) -> std::result::Result<(Document, Vec<String>), String> {
     let bytes = vectorcraft_format::base64_decode(document).ok_or("bad Base64")?;
-    let read = || decode_native_file(&bytes).map(|(doc, _, warnings)| (doc, warnings)).map_err(|e| e.to_string());
+    let read = || -> std::result::Result<_, String> {
+        let (mut doc, _, mut warnings) = decode_native_file(&bytes).map_err(|e| e.to_string())?;
+        warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+        Ok((doc, warnings))
+    };
     crate::guard::catch_panic(read).flatten()
 }

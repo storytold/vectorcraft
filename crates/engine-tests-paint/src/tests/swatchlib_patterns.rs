@@ -294,6 +294,107 @@ fn a_library_keeps_the_profile_its_documents_file_carried() {
     assert_eq!(cms::icc_bytes(&info.name).unwrap().as_ref(), icc.as_slice());
 }
 
+/// Makes pattern `name` of object `id`.
+fn make_pattern(s: &mut Session, name: &str, id: &Value) {
+    run(s, "select.set", json!({ "ids": [id] }));
+    run(s, "object.pattern.make", json!({"name": name, "width": 40, "height": 40}));
+    run(s, "object.pattern.done", json!({}));
+}
+
+/// The document that the saved swatches `names` of `s` come with, and the library's pattern swatches.
+fn saved_document(s: &mut Session, names: Value) -> (std::sync::Arc<Document>, Vec<String>) {
+    let saved = run(s, "swatch.library.save", json!({"name": "Kit", "names": names}));
+    let mut t = session();
+    let loaded = run(&mut t, "swatch.library.load", json!({"data": saved["data"], "name": "Kit.vcswatches"}));
+    assert_eq!(loaded["warnings"], json!([]));
+    let id = loaded["library"].as_str().unwrap();
+    let (_, lib) = library(&t, id).unwrap();
+    (t.swatch_libraries.pattern_doc(id).unwrap(), pattern_swatches(&lib).into_iter().map(str::to_string).collect())
+}
+
+/// A tile with a plug-in effect that gives paints of its own is saved with every pattern and swatch the
+/// effect can name, and only the chosen pattern swatch is in the library.
+#[test]
+fn a_library_holds_what_a_plug_in_effect_of_a_tile_can_paint_with() {
+    let manifest = r#"{"id":"test.engine.tilepaint","name":"Test tilepaint","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{}}"#;
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(manifest, r#"{"objects":[]}"#)).unwrap();
+    let mut s = patterned();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true}));
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 9, "height": 9}))["id"].clone();
+    run(&mut s, "effect.apply", json!({"ids": [id], "effect": "plugin.test.engine.tilepaint", "params": {}}));
+    make_pattern(&mut s, "Painted", &id);
+    let rows: [(&str, &[&str], bool); _] = [("Inner", &["Inner"], false), ("Painted", &["Inner", "Outer", "Painted"], true)];
+    for (name, patterns, swatches) in rows {
+        let (d, listed) = saved_document(&mut s, json!([name]));
+        assert_eq!(listed, [name]);
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), patterns, "{name}");
+        // Ink is global, and Paper is a plain color in a color group.
+        for swatch in ["Ink", "Paper"] {
+            assert_eq!(d.swatch(swatch).map(|w| &w.paint), doc(&s).swatch(swatch).map(|w| &w.paint).filter(|_| swatches), "{name}: {swatch}");
+        }
+    }
+}
+
+/// A document with pattern Letter, whose tile is type in a font that the document carries as `font`.
+fn lettered(font: Vec<u8>) -> Session {
+    use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+    let mut s = session();
+    let mut text = TextObject::point(
+        craft_geom::Point::new(5.0, 30.0),
+        "x",
+        CharStyle { font_family: "Carried Letters".into(), font_style: "Regular".into(), size: 20.0, ..Default::default() },
+    );
+    let carried = FileFont { family: "Carried Letters".into(), style: "Regular".into(), key: "carried".into() };
+    text.file_fonts = Some(Box::new(FileFonts::new(vec![carried], "x")));
+    let mut id = Value::Null;
+    s.edit("Type", |d, _| {
+        d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, font));
+        let node = d.alloc_id();
+        id = json!(node.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(node, NodeKind::Text(Box::new(text))))?;
+        Ok(())
+    })
+    .unwrap();
+    make_pattern(&mut s, "Letter", &id);
+    s
+}
+
+/// The type in a library's tile is drawn in the font that the file carries.
+#[test]
+fn a_library_draws_the_type_of_a_tile_in_the_font_it_carries() {
+    use kurbo::Shape;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+    let info = FileFontInfo { family: "Carried Letters".into(), style: "Regular".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'x', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+    let (d, _) = saved_document(&mut lettered(build_file_font(&info, &[glyph]).unwrap()), json!(["Letter"]));
+    let mut bound = vec![];
+    for art in &d.pattern("Letter").unwrap().art {
+        art.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+                let fonts = t.file_fonts.as_ref().unwrap();
+                bound.push(fonts.face(&fonts.fonts[0].key).is_some());
+            }
+        });
+    }
+    assert_eq!(bound, [true]);
+}
+
+/// A font in a User Defined library that can't be used is named once by the command that adds the
+/// pattern, which reads the font again for the document.
+#[test]
+fn a_damaged_font_of_a_library_is_named_once() {
+    let dir = vectorcraft_testkit::TempDir::new("swatchlib-patterns-font");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, mut t) = (lettered(b"no font".to_vec()), session());
+    use_folder(&mut s, &dir);
+    run(&mut s, "swatch.library.save", json!({"name": "Kit", "user": true}));
+    use_folder(&mut t, &dir);
+    let added = run(&mut t, "swatch.library.add", json!({"library": "user/Kit.vcswatches", "names": ["Letter"]}));
+    let named = added["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    assert_eq!(named.filter(|w| w.starts_with("the file font Carried Letters Regular could not be used")).count(), 1, "{added}");
+}
+
 /// A pattern swatch whose pattern the document lacks can't be saved in any format, and Copy to User
 /// Defined leaves it out with the same warning.
 #[test]

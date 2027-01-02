@@ -2273,7 +2273,7 @@ impl Imported {
     }
 
     /// Give the reply `out` of a command that adds resources from a library the warnings of the import, after its own:
-    /// joined in `warning`, and one by one in `warningDetails`.
+    /// joined in `warning`, and one by one in `warningDetails`. A warning the reply has already is not repeated.
     pub(crate) fn warn(warnings: &[String], out: &mut Value) {
         if warnings.is_empty() {
             return;
@@ -2282,7 +2282,8 @@ impl Imported {
         if details.is_empty() {
             details.extend(out["warning"].as_str().map(Value::from));
         }
-        details.extend(warnings.iter().map(|warning| json!(warning)));
+        let mut seen: HashSet<String> = details.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        details.extend(warnings.iter().filter(|warning| seen.insert((*warning).clone())).map(|warning| json!(warning)));
         out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
         out["warningDetails"] = json!(details);
     }
@@ -3738,13 +3739,15 @@ pub(crate) fn graph_design_library(src: &Document) -> Result<Option<Document>> {
 
 /// A document holding patterns `patterns` of `src`, with `designs` also its graph designs, and the
 /// swatches, patterns, symbols, styles, brushes and images their art uses: what the file of a swatch
-/// library keeps for its pattern swatches. It has the color settings of `src`; the ICC files of the
-/// profiles that the file of `src` carried come beside it, by name. An error when the document would copy
-/// the opacity masks shared in that art into too many objects ([`Clipboard::check_document_masks`]).
+/// library keeps for its pattern swatches. What the plug-in effects of that art can name counts as used,
+/// which is every swatch and pattern of `src` for an effect that gives paints of its own. The document has
+/// the color settings of `src`; the ICC files of the profiles that the file of `src` carried come beside
+/// it, by name. An error when the document would copy the opacity masks shared in that art into too many
+/// objects ([`Clipboard::check_document_masks`]).
 pub(crate) fn swatch_library_document(src: &Document, patterns: &[&str], designs: bool) -> Result<(Document, BTreeMap<String, Vec<u8>>)> {
     let library = OnceCell::new();
     let defs = Defs::of(src, &library);
-    let (mut used, mut todo) = (Used::default(), vec![]);
+    let (mut used, mut todo) = (Used { follow_settings: true, ..Used::default() }, vec![]);
     for name in patterns {
         used.note(&defs, Ref::Name(Res::Pattern, name), &mut todo);
     }
@@ -3752,7 +3755,10 @@ pub(crate) fn swatch_library_document(src: &Document, patterns: &[&str], designs
         used.note(&defs, Ref::Name(Res::GraphDesign, &design.name), &mut todo);
     }
     used.follow(&defs, todo);
-    let clip = Clipboard::with_used(src, &used, &library, vec![]);
+    let mut clip = Clipboard::with_used(src, &used, &library, vec![]);
+    // A plug-in effect can also link its paints to swatches that are not global, which a clipboard leaves out.
+    let named = |w: &&Swatch| used.carries(w) || !w.is_reserved() && used.has(Res::Swatch, &w.name);
+    clip.swatches = src.swatches_iter().filter(named).cloned().collect();
     clip.check_document_masks()?;
     let clip = Session::resolve_clipboard_fonts(src, clip);
     let mut d = definitions_document(src, &clip);

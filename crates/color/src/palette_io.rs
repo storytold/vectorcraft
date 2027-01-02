@@ -1,5 +1,5 @@
 //! Swatch library files: the native `.vcswatches` JSON (colour models, global, spot, gradients
-//! and colour groups exactly, and pattern swatches with the document that holds their patterns),`.gpl` palettes (8-bit RGB; colour groups as `# Group:` comment
+//! and colour groups exactly, and pattern swatches with the document that holds their patterns), `.gpl` palettes (8-bit RGB; colour groups as `# Group:` comment
 //! headers), swatch exchange `.ase` files (binary: solid colors in their own model, global, spot
 //! and process colors, color groups), color books `.acb` (read only: the books a user owns, such
 //! as a Pantone book) and CSS custom properties (written only).
@@ -131,7 +131,7 @@ pub struct LibraryParts {
 
 impl LibraryParts {
     /// The library, with the pattern swatches whose pattern `holds` has in their places. → the library,
-    /// and whether pattern swatches are missing from it.
+    /// and whether pattern swatches are missing from it or can't have the places the file gives them.
     pub fn into_library(self, holds: impl Fn(&str) -> bool) -> (SwatchLibrary, bool) {
         let (mut library, mut missing) = (self.library, false);
         let mut lists: Vec<Vec<(usize, Option<Swatch>)>> = Vec::new();
@@ -146,7 +146,7 @@ impl LibraryParts {
         }
         let own = std::iter::once(&mut library.swatches).chain(library.groups.iter_mut().map(|g| &mut g.swatches));
         for (list, added) in own.zip(lists) {
-            put_in_places(list, added);
+            missing |= !put_in_places(list, added);
         }
         (library, missing)
     }
@@ -154,21 +154,24 @@ impl LibraryParts {
 
 /// Put each of `added` into `list` at its position in the result, or at the end when that is past it.
 /// `None` is a swatch that is missing: the positions after it count it, and the result closes the gap.
-fn put_in_places(list: &mut Vec<Swatch>, mut added: Vec<(usize, Option<Swatch>)>) {
+/// → whether each has the position given for it: two can't share one, and none can be past the end.
+fn put_in_places(list: &mut Vec<Swatch>, mut added: Vec<(usize, Option<Swatch>)>) -> bool {
     if added.is_empty() {
-        return;
+        return true;
     }
     added.sort_by_key(|(at, _)| *at);
     let mut rest = std::mem::take(list).into_iter();
-    let mut gaps = 0;
+    let (mut gaps, mut placed) = (0, true);
     for (at, swatch) in added {
         list.extend(rest.by_ref().take(at.saturating_sub(list.len() + gaps)));
+        placed &= list.len() + gaps == at;
         match swatch {
             Some(swatch) => list.push(swatch),
             None => gaps += 1,
         }
     }
     list.extend(rest);
+    placed
 }
 
 const NATIVE_FORMAT: &str = "vcswatches";

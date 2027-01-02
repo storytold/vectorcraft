@@ -14630,6 +14630,8 @@ swatches selected in the Swatches panel (#4919). → `{id, count}`
 `swatch.library.save {path?, format?: "vcswatches"|"gpl"|"ase"|"css", names?, name?, user?}` writes the document's
 swatches as a library. `.vcswatches` keeps color models, global and spot swatches, gradients, color
 groups, and pattern swatches with their patterns and the nested patterns, symbols, images and colors the tiles use.
+A pattern swatch whose pattern is missing from the document is left out, and a warning names it. When a tile has a
+plug-in effect that gives its own paints, the file keeps all the document's swatches and patterns for it.
 A linked image in a tile stays linked: the file keeps its link and a preview of at most 256 pixels on a side. An ICC
 profile that the document's own file carried is kept with the patterns.
 Earlier versions of VectorCraft open such a file without its pattern swatches. `.gpl` is 8-bit RGB. A swatch exchange `.ase` file keeps solid colors in their own model
@@ -14655,8 +14657,9 @@ them as process colors; `.acb` files are read, never written. A file in the user
 same extension and bytes as one there, loads as that User Defined library (category `user`). A file larger than 256 MB
 is refused before it is read when the free memory has no room for it, and always in the web app.
 When the pattern swatches or graph designs in a `.vcswatches` file are damaged, the rest of the library loads and
-`warnings` says so. For a User Defined library, `swatch.library.add`, `graph.column`, `graph.marker` and
-`graph.design {library, add}` repeat that in `warning`.
+`warnings` says so. For a User Defined library, `swatch.library.add` repeats that in `warning`, and so do
+`graph.column`, `graph.marker` and `graph.design {library, add}` when they bring a design in from the library. A
+design that the document already has gives no such warning.
 From a document, such as a `.ai` or `.eps` swatch library, it reads the colors, tints, gradients and pattern swatches
 in the document's order and color groups; `swatch.library.add` brings a pattern swatch's pattern, with its tile and
 art, into the document as a pattern swatch under the library swatch's name. The swatch goes into its color group when
