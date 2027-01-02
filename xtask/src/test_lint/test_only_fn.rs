@@ -23,8 +23,8 @@ use super::loaded::LintsOff;
 use super::loops::{shipped, test_only, without_tests};
 use super::types::{DEAD_CODE, WARNINGS, turned_off};
 use super::{
-    File, Hit, Rule, allows, cached_read, cfgs_at, changed_files, crate_of, discover_path_overrides, is_allowed, is_ident, is_test_file, module_cfgs,
-    parallel, read_all, read_small, texts_at, with_root_routes, words,
+    File, Hit, Rule, allows, before_name, cached_read, cfgs_at, changed_files, crate_of, discover_path_overrides, is_allowed, is_ident, is_test_file,
+    module_cfgs, parallel, read_all, read_small, texts_at, with_root_routes, words,
 };
 
 /// The names in a file.
@@ -49,13 +49,15 @@ pub(super) fn since(root: &Path, base: &str, files: &[String], lints_off: &Lints
     let mut before = texts_at(root, base, &changed.iter().cloned().collect::<Vec<_>>())?;
     let read = cached_read(|path| read_small(root, path));
     let read_old = cached_read(|path| if changed.contains(path) { before.get(path).cloned() } else { read(path) });
-    let inherited = |paths: &mut dyn Iterator<Item = &String>, read: &dyn Fn(&str) -> Option<String>| {
+    // The modules that `tree` loads, the work tree without a name, whose files are `files`.
+    let inherited = |paths: &mut dyn Iterator<Item = &String>, tree: Option<&str>, files: &[String], read: &dyn Fn(&str) -> Option<String>| {
         let shipping: Vec<String> = paths.filter(|path| !is_test_file(path)).cloned().collect();
-        Ok::<_, String>(module_cfgs(&shipping, read, &with_root_routes(discover_path_overrides(root, None, read)?, files)))
+        Ok::<_, String>(module_cfgs(&shipping, read, &with_root_routes(discover_path_overrides(root, tree, read)?, files)))
     };
-    let cfgs = inherited(&mut own.iter(), &read)?;
+    let cfgs = inherited(&mut own.iter(), None, files, &read)?;
     let unchanged = || own.iter().filter(|path| !changed.contains(*path));
-    let old_cfgs = inherited(&mut unchanged().chain(before.keys()), &read_old)?;
+    let old_files: Vec<String> = files.iter().filter(|path| !changed.contains(*path)).chain(before.keys()).cloned().collect();
+    let old_cfgs = inherited(&mut unchanged().chain(before.keys()), Some(base), &old_files, &read_old)?;
     // The change of a `mod` can keep the code of an unchanged file to the tests.
     let regated: Vec<(String, String)> =
         unchanged().filter(|path| cfgs.get(*path) != old_cfgs.get(*path)).filter_map(|path| Some((path.clone(), read(path)?))).collect();
@@ -147,9 +149,14 @@ impl<'a> Names<'a> {
                 at += 1;
                 continue;
             }
+            // `r#run` is another way to write the name `run`.
+            if m[at..].starts_with(b"r#") && m.get(at + 2).copied().is_some_and(is_ident) {
+                at += 2;
+                continue;
+            }
             let name = &src[at..at + len];
             let is_code = code.get(at) == Some(&m[at]);
-            match after_fn(&m[..at]) {
+            match after_fn(before_name(m, at)) {
                 None if is_code => {
                     names.used.insert(name);
                 }
@@ -289,6 +296,20 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_name_is_the_name_after_its_prefix() {
+        let old = [(LIB, CALLS), (MENU, RUN), (TESTS, TESTED)];
+        let raw = |src: &str| src.replace("run_raw", "r#run_raw");
+        let (declared, used, tested) = (raw(RUN), raw(CALLS), raw(TESTED));
+        let unused = "mod menu;\npub fn expand() -> u8 {\n    1\n}\n";
+        for menu in [RUN, &declared] {
+            for tests in [TESTED, &tested] {
+                assert_eq!(places(&found(&old, &[(LIB, unused), (MENU, menu), (TESTS, tests)])), [(MENU, 1)], "{menu}{tests}");
+                assert_eq!(places(&found(&old, &[(LIB, &used), (MENU, menu), (TESTS, tests)])), [], "{menu}{tests}");
+            }
+        }
+    }
+
+    #[test]
     fn a_comment_and_a_function_of_another_crate_are_no_use() {
         let old = [(LIB, CALLS), (MENU, RUN), (TESTS, TESTED)];
         let other = ("crates/y/src/lib.rs", "pub fn run_raw() {}\npub fn b() {\n    run_raw();\n}\n");
@@ -355,5 +376,27 @@ mod tests {
         assert_eq!(places(&found(&tree, &files)), []);
         std::fs::write(root.join(LIB), gate("#[cfg(test)]\n")).unwrap();
         assert_eq!(places(&found(&tree, &files)), [(MENU, 1)]);
+    }
+
+    #[test]
+    fn a_path_attribute_that_the_change_removes_counts_for_the_old_modules() {
+        let repo = tempfile::Builder::new().prefix("test-lint-old-path-").tempdir().unwrap();
+        let root = repo.path();
+        let (menu, parts) = ("crates/x/src/parts/menu.rs", "crates/x/src/parts/mod.rs");
+        std::fs::create_dir_all(root.join("crates/x/src/parts")).unwrap();
+        // The function is in test code by the `cfg` of the declaration with the `path`.
+        let old = "#[cfg(test)]\n#[path = \"parts/menu.rs\"]\nmod menu;\n#[cfg(test)]\nmod tests;\n";
+        for (path, src) in [(LIB, old), (menu, RUN), (TESTS, TESTED)] {
+            std::fs::write(root.join(path), src).unwrap();
+        }
+        git(root, &["init", "--quiet"]).unwrap();
+        git(root, &["add", "-A"]).unwrap();
+        let tree = git(root, &["write-tree"]).unwrap();
+        // No file of the work tree has a `path` any more, and the function ships.
+        std::fs::write(root.join(LIB), "mod parts;\n#[cfg(test)]\nmod tests;\n").unwrap();
+        std::fs::write(root.join(parts), "pub(crate) mod menu;\n").unwrap();
+        let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|path| is_scanned(path)).collect();
+        assert!(files.iter().any(|path| path == parts), "{files:?}");
+        assert_eq!(places(&since(root, &tree, &files, &LintsOff::default()).unwrap()), [(menu, 1)]);
     }
 }

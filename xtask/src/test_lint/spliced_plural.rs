@@ -20,7 +20,9 @@ use super::flow::{Callable, KEYWORDS, Source, Span, callables, called, source, u
 use super::loops::shipped;
 use super::name_scopes::{self, Arm};
 use super::thread_spawn::ends_with_word;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, literals_in, matching, name_at, skip_ws, split_args, words};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, literals_in, matching, name_at, skip_ws, split_args, words,
+};
 
 /// The macros that put values into a text, with the place of that text among the arguments.
 const FORMATS: &[(&str, usize)] = &[("format!", 0), ("format_args!", 0), ("write!", 1), ("writeln!", 1)];
@@ -115,7 +117,11 @@ impl Code<'_> {
 
     /// Finds all choices that the expression can give.
     fn choice_of(&self, span: Span, steps: usize) -> Vec<usize> {
-        let (from, to) = unborrowed(self.m, span);
+        let (mut from, mut to) = unborrowed(self.m, span);
+        // `(if … )` and `{ if … }` give the value inside them.
+        while matches!(self.m.get(from), Some(b'(' | b'{')) && matching(self.m, from) == Some(to - 1) && !self.m[from..to].contains(&b';') {
+            (from, to) = unborrowed(self.m, (from + 1, to - 1));
+        }
         if let Some(own) = self.choices.iter().position(|choice| choice.span == (from, to)) {
             return vec![own];
         }
@@ -218,10 +224,25 @@ fn if_before(m: &[u8], at: usize) -> Option<(usize, Span)> {
 /// Finds the plural choice in the arms of the `match` at `at`. `arms` are those of all of `m`.
 fn match_choice(src: &[u8], m: &[u8], arms: &[Arm], at: usize) -> Option<Choice> {
     let mut open = at + "match".len();
-    while m.get(open)? != &b'{' {
-        open = if matches!(m[open], b'(' | b'[') { matching(m, open)? + 1 } else { open + 1 };
-    }
-    let close = matching(m, open)?;
+    let close = loop {
+        open = match m.get(open)? {
+            b'{' => {
+                let close = matching(m, open)?;
+                if arms.iter().any(|arm| arm.owner.is_some_and(|(owner, _)| owner == open)) {
+                    break close;
+                }
+                // `match { n } { … }` asks for the value of a block. A word starts other code after an empty `match`.
+                let next = skip_ws(m, close + 1);
+                if m.get(next).is_none_or(|&c| is_ident(c)) {
+                    return None;
+                }
+                next
+            }
+            b'(' | b'[' => matching(m, open)? + 1,
+            b';' | b',' | b')' | b']' | b'}' => return None,
+            _ => open + 1,
+        };
+    };
     let mut arms = arms.iter().filter(|arm| arm.owner.is_some_and(|(owner, _)| owner == open)).peekable();
     let mut texts = Vec::new();
     while let Some(arm) = arms.next() {
@@ -324,6 +345,13 @@ mod tests {
             r#"format!("{n} {} left out", if n == 1 { "page" } else if n > 1 { "pages" } else { "nothing" })"#,
             r#"format!("{n} {}", match n { 1 => "entry", _ => "entries" })"#,
             r#"format!("{n} {}", match n { 1 => { "entry" }, _ => { "entries" } })"#,
+            // A value in parentheses or in a block, and a block that `match` asks for.
+            r#"format!("{n} page{} left out", (if n == 1 { "" } else { "s" }))"#,
+            r#"format!("{n} page{} left out", { if n == 1 { "" } else { "s" } })"#,
+            r#"format!("{n} page{} left out", &({ (if n == 1 { "" } else { "s" }) }))"#,
+            r#"let s = |n: usize| (if n == 1 { "" } else { "s" }); format!("{n} page{} left out", s(n))"#,
+            r#"format!("{n} {} left out", match { n } { 1 => "page", _ => "pages" })"#,
+            r#"format!("{n} {} left out", match { n }.min(2) { 1 => "page", _ => "pages" })"#,
             r#"format!("{n} {}", match n as isize { 1 => { "page" } -1 => { "pages" } _ => { "other" } })"#,
             r#"let detail = if n == 1 { "The page was skipped" } else { "The pages were skipped" }; format!("{{Import}} {detail}")"#,
             r#"let pages = if n == 1 { "page" } else { "pages" }; format!("{n} {pages} left out")"#,
@@ -394,6 +422,7 @@ fn note(n: usize) -> String {
             r#"let label = if n == 1 { "Delete Guide" } else { "Delete Guides" }; label.to_string()"#,
             r#"format!("{n} {}", if n == 1 { "m" } else { "ms" })"#,
             r#"format!("{n} {} left out", if n == 1 { "page" } else { "artboards" })"#,
+            r#"format!("{n} {} left out", { log(if n == 1 { "page" } else { "pages" }); other })"#,
             r#"format!("ui.{}", if n == 1 { "layer" } else { "layers" })"#,
             r#"let pages = if n == 1 { "page" } else { "pages" }; log(pages); let pages = "all"; format!("{n} {pages} left out")"#,
             r#"let pages = if n == 1 { "page" } else { "pages" }; log(pages); format!("{n} {{pages}} left out")"#,

@@ -13,7 +13,8 @@
 //! - a `Rect` that the file declares, whose `new` can take a width and a height;
 //! - a corner that is not written as a number.
 
-use super::flow::Span;
+use super::flow::{Span, path_start};
+use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, contains, enclosing_open, float_value, in_regions, is_ident, matching, norm, skip_ws, split_args, statement_end,
     statement_start, words,
@@ -37,7 +38,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let Some(close) = matching(m, open) else { continue };
         let corners: Vec<f64> = split_args(m, open + 1, close).into_iter().map_while(|arg| number(m, arg)).collect();
         let [x0, y0, x1, y1] = corners[..] else { continue };
-        if x1 >= x0 && y1 >= y0 || is_put_in_order(m, close) || is_meant(file, at, close) {
+        if x1 >= x0 && y1 >= y0 || is_put_in_order(m, at, close) || is_meant(file, at, close) {
             continue;
         }
         let (side, size) = if x1 < x0 { ("width", x1 - x0) } else { ("height", y1 - y0) };
@@ -58,11 +59,20 @@ fn declares_rect(m: &[u8]) -> bool {
     })
 }
 
-/// Whether `.abs()` follows the bracket at `close`, also on another line or after a comment.
-fn is_put_in_order(m: &[u8], close: usize) -> bool {
-    let dot = skip_ws(m, close + 1);
-    let name = skip_ws(m, dot + 1);
-    m.get(dot) == Some(&b'.') && words(m, b"abs", name, name + "abs".len()) == [name] && m.get(skip_ws(m, name + "abs".len())) == Some(&b'(')
+/// Whether `.abs()` follows the rectangle from `at` to the bracket at `close`, also on another line, after a comment or
+/// after parentheses around the rectangle alone.
+fn is_put_in_order(m: &[u8], at: usize, mut close: usize) -> bool {
+    let mut from = path_start(m, at);
+    loop {
+        let next = skip_ws(m, close + 1);
+        let name = skip_ws(m, next + 1);
+        if m.get(next) == Some(&b'.') {
+            return words(m, b"abs", name, name + "abs".len()) == [name] && m.get(skip_ws(m, name + "abs".len())) == Some(&b'(');
+        }
+        let group = m[..from].trim_ascii_end().len().checked_sub(1).filter(|&open| m[open] == b'(' && grouping_paren(m, open));
+        let Some(open) = group.filter(|&open| matching(m, open) == Some(next)) else { return false };
+        (from, close) = (open, next);
+    }
 }
 
 /// The value of an argument that is a number.
@@ -107,6 +117,10 @@ mod tests {
             BAD,
             "let r = Rect::new(0.0, 50.0, 100.0, 20.0);",
             "let r = Rect::new(10.0, 0.0, 5.0, 5.0).absent();",
+            // `.abs()` is not called on the rectangle.
+            "let r = width(Rect::new(10.0, 0.0, 5.0, 5.0)).abs();",
+            "let r = (Rect::new(10.0, 0.0, 5.0, 5.0).width()).abs();",
+            "let r = (-1.0, Rect::new(10.0, 0.0, 5.0, 5.0)).0.abs();",
             "let r = craft_geom::Rect::new(-10.0, 0.0, -20.5, 5.0);",
             "let r = Rect::new(\n    1_000.0,\n    0.,\n    10f64,\n    5.0,\n);",
             "assert_eq!(bounds(&s), Rect::new(10.0, 10.0, 5.0, 5.0), \"the art moved\");",
@@ -126,6 +140,8 @@ mod tests {
             "let r = Rect::new(10.0, 0.0, 5.0, 5.0).abs();",
             "let r = Rect::new(10.0, 0.0, 5.0, 5.0)\n    .abs();",
             "let r = Rect::new(10.0, 0.0, 5.0, 5.0)\n    /* put the coordinates in order before the query */\n    .abs();",
+            "let r = (Rect::new(10.0, 0.0, 5.0, 5.0)).abs();",
+            "let r = ((craft_geom::Rect::new(10.0, 0.0, 5.0, 5.0) ) )\n    .abs();",
             "let r = Rect::new(x, 0.0, 5.0, 5.0);",
             "let r = Rect::new(10.0, 0.0, 5.0 + w, 5.0);",
             "(\"the image has a negative width\", 16, 2, 2, img, 2, 2, Rect::new(2.0, 0.0, 0.0, 2.0));",

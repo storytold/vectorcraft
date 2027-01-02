@@ -23,7 +23,10 @@ use super::flow::{Span, arguments, receiver};
 use super::loops::{checked_open, is_word};
 use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
 use super::os_paths::is_group;
-use super::{File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, skip_ws, statement_start, words};
+use super::{
+    File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, name_at, skip_turbofish, skip_ws, statement_start,
+    words,
+};
 
 /// The ends of the names of lists of messages.
 const MESSAGES: [&str; 2] = ["warnings", "notes"];
@@ -47,20 +50,58 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// the code that adds it, or a known one ends the pass.
 fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
     let (from, to) = receiver(m, at);
-    let mut negated = m[..from].trim_ascii_end().ends_with(b"!");
-    // `!(list.contains(&item))`, `!(list.contains(&item) || full)`.
-    let mut inside = from;
-    while let Some(group) = enclosing_open(m, inside).filter(|&open| is_group(m, open)) {
-        negated ^= m[..group].trim_ascii_end().ends_with(b"!");
-        inside = group;
-    }
+    let Some((negated, loose)) = is_negated(m, from, at + name.len()) else { return false };
     let new = negated != (name == "all");
-    let Some(ends) = ending_block(m, from, to) else { return new };
+    let Some(ends) = ending_block(m, from, to) else { return new && !loose };
     // `if !ids.contains(&id) { continue; }` keeps the known ones, and a block that adds the item itself
     // can end with a `continue` too.
     let block = text(m, ends);
     let adds = scan.grows.iter().any(|grow| block.contains(&format!("{}.{grow}(", scan.list)));
-    new == adds
+    if adds { new && !loose } else { !new }
+}
+
+/// Whether the condition around the search from `from`, whose name ends at `end`, asks for the opposite of the search:
+/// `!list.contains(&item)`, `!(list.contains(&item) || full)` or `list.contains(&item) == false`. `None` when it compares
+/// the search with something else than `true` or `false`. The second value tells whether the condition can also hold
+/// whatever the search finds, as `!(list.contains(&item) && full)` does.
+fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
+    let mut last = matching(m, skip_turbofish(m, skip_ws(m, end)))?;
+    let (mut negated, mut loose) = (false, false);
+    // The part of the group from `from` that has the search.
+    let mut inner = from;
+    loop {
+        let before = negated;
+        let mut head = m[..from].trim_ascii_end();
+        while let Some(before) = head.strip_suffix(b"!") {
+            negated = !negated;
+            head = before.trim_ascii_end();
+        }
+        let next = skip_ws(m, last + 1);
+        let differs = |equal: bool, value: &[u8]| match value {
+            b"true" => Some(!equal),
+            b"false" => Some(equal),
+            _ => None,
+        };
+        if m[next..].starts_with(b"==") || m[next..].starts_with(b"!=") {
+            let (start, end) = name_at(m, next + 2);
+            negated ^= differs(m[next] == b'=', &m[start..end])?;
+        } else if head.ends_with(b"==") || head.ends_with(b"!=") {
+            let value = head[..head.len() - 2].trim_ascii_end();
+            let word = value.len() - value.iter().rev().take_while(|&&c| is_ident(c)).count();
+            negated ^= differs(head.ends_with(b"=="), &value[word..])?;
+        }
+        loose |= negated != before && inner > from && is_in_and(m, (from, last), inner);
+        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else { return Some((negated, loose)) };
+        (inner, from, last) = (from, group, matching(m, group)?);
+    }
+}
+
+/// Whether the part at `inner` of the group `m[open..close]` is an operand of an `&&`. An `||` ends the operands of one.
+fn is_in_and(m: &[u8], (open, close): Span, inner: usize) -> bool {
+    let of_group = |at: &usize, operator: &[u8]| m[*at..].starts_with(operator) && enclosing_open(m, *at) == Some(open);
+    let from = (open..inner).rfind(|at| of_group(at, b"||")).unwrap_or(open);
+    let to = (inner..close).find(|at| of_group(at, b"||")).unwrap_or(close);
+    (from..to).any(|at| of_group(&at, b"&&"))
 }
 
 /// The block of the `if` whose condition has the search in `from..to`, when it ends with `continue`.
@@ -180,6 +221,39 @@ mod tests {
         ] {
             assert_eq!(lines_of(body), Vec::<usize>::new(), "{body}");
         }
+    }
+
+    #[test]
+    fn a_comparison_with_true_or_false_keeps_or_turns_the_answer() {
+        for (condition, count) in [
+            ("ids.contains(&i.id) == false", 1),
+            ("ids.contains(&i.id) != true", 1),
+            ("false == ids.contains(&i.id)", 1),
+            ("!(ids.contains(&i.id) == true)", 1),
+            ("(i.hidden || ids.contains(&i.id)) == false", 1),
+            ("!ids.contains(&i.id) != false", 1),
+            // These add an item that the list has.
+            ("!(ids.contains(&i.id) == false)", 0),
+            ("!(false == ids.contains(&i.id))", 0),
+            ("!ids.contains(&i.id) == false", 0),
+            ("ids.contains(&i.id) == true", 0),
+            // They add an item that the list has when the other value is false.
+            ("(ids.contains(&i.id) && i.shown) == false", 0),
+            ("!(ids.contains(&i.id) && i.shown)", 0),
+            ("!(force || i.shown && ids.contains(&i.id))", 0),
+            ("!(ids.contains(&i.id) || i.hidden(a && b))", 1),
+            ("!(force && full || ids.contains(&i.id))", 1),
+            ("!(ids.contains(&i.id) || force && full)", 1),
+            // The answer depends on another value.
+            ("!(ids.contains(&i.id) == keep)", 0),
+            ("keep != ids.contains(&i.id)", 0),
+        ] {
+            let body = PLAIN.replace("!ids.contains(&i.id)", condition);
+            assert_eq!(lines_of(&body).len(), count, "{condition}");
+        }
+        let skipped = "for i in items {\n    if ids.contains(&i.id) == true {\n        continue;\n    }\n    ids.push(i.id);\n}";
+        assert_eq!(lines_of(skipped), [3]);
+        assert_eq!(lines_of(&skipped.replace("true", "false")), Vec::<usize>::new());
     }
 
     #[test]

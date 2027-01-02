@@ -188,8 +188,8 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
-//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
-//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
+//! - `unread-params`: a command of the engine whose params text the lint cannot read, so `unlisted-param`
+//!   leaves the command out ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -1260,7 +1260,7 @@ impl Rule {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
             Rule::UnreadParams => {
-                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
+                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. Write the text as a string literal, a constant of the file or a `concat!` of these, because the lint reads no other form, such as a raw string. A command without a parameter schema checks no parameter name when the app cannot read its text"
             }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
@@ -2244,7 +2244,7 @@ fn declared_names(src: &str) -> Vec<String> {
     words(&m, b"mod", 0, m.len())
         .into_iter()
         .filter_map(|at| {
-            let start = skip_ws(&m, at + 3);
+            let start = plain_name_start(&m, at + 3);
             let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
             (end > start && matches!(m.get(skip_ws(&m, end)), Some(b';' | b'{'))).then(|| String::from_utf8_lossy(&m[start..end]).into_owned())
         })
@@ -3938,6 +3938,19 @@ fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
     calls_at(m, from, to).into_iter().map(|(_, name, method)| (name, method)).collect()
 }
 
+/// The code before the name at `at`, without the whitespace at its end and the `r#` of a raw name.
+fn before_name(m: &[u8], at: usize) -> &[u8] {
+    let head = &m[..at];
+    let raw = head.strip_suffix(b"r#").filter(|before| !before.last().copied().is_some_and(name_byte));
+    raw.unwrap_or(head).trim_ascii_end()
+}
+
+/// Where the name after `at` starts, past the whitespace and the `r#` of a raw name.
+fn plain_name_start(m: &[u8], at: usize) -> usize {
+    let start = skip_ws(m, at);
+    start + if m[start..].starts_with(b"r#") { 2 } else { 0 }
+}
+
 /// [`calls`] with the index where each name starts.
 fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
     let m = &m[..to];
@@ -3957,7 +3970,7 @@ fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
         let after = if bang { skip_ws(m, bang_at + 1) } else { skip_turbofish(m, skip_ws(m, end)) };
         if matches!(m.get(after), Some(b'(' | b'[' | b'{')) && (bang || m[after] == b'(') {
             let name = String::from_utf8_lossy(&m[i..end]).into_owned();
-            let head = m[..i].trim_ascii_end();
+            let head = before_name(m, i);
             let method = head.ends_with(b".") && !head.ends_with(b"..");
             if !KEYWORDS.contains(&name.as_str()) {
                 out.push((i, if bang { format!("{name}!") } else { name }, method));
@@ -4432,6 +4445,11 @@ impl<'a> File<'a> {
         let line = self.lines.of(at);
         let (path, test) = (self.path.to_owned(), test.to_owned());
         Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
+    }
+
+    /// Whether a `cfg` that never holds, such as `#[cfg(any())]`, covers the code at `pos`.
+    fn is_never_built(&self, pos: usize) -> bool {
+        self.cfgs.iter().any(|cfg| cfg.span.0 <= pos && pos <= cfg.span.1 && cfg_expr_value(&cfg.pred, &|_| None) == Some(false))
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -17179,7 +17197,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
     let (mut each, mut at_lines) = (vec![], vec![]);
     // Each declaration that can load `want`, once for each directory that the inline modules around it start in.
     let declarations = words(m, b"mod", 0, m.len()).into_iter().flat_map(|at| {
-        let start = skip_ws(m, at + 3);
+        let start = plain_name_start(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
         if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
             return vec![];
@@ -17273,7 +17291,7 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
     let mod_rs = owns_its_dir(parent);
     let mut out = vec![];
     for at in words(&m, b"mod", 0, m.len()) {
-        let start = skip_ws(&m, at + 3);
+        let start = plain_name_start(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
         if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
             continue;
@@ -24499,6 +24517,20 @@ mod tests {
         };
         assert_eq!(gate("crates/x/src/a/b.rs"), Some(vec!["all(windows)".to_owned()]));
         assert_eq!(gate("crates/x/src/foo/a/b.rs"), Some(vec!["all(not(any(windows)))".to_owned()]));
+    }
+
+    #[test]
+    fn a_module_with_a_raw_name_loads_the_file_of_the_plain_name() {
+        let lib = "#[cfg(test)]\nmod r#checks;\n#[cfg(windows)]\n#[path = \"own.rs\"]\nmod r#try;\nmod r#match {}\n";
+        let gate = |path: &str, name: &str| {
+            let want = Loaded { path, name, chain: &[] };
+            declared_cfgs(lib, "crates/x/src/lib.rs", &want, false, Via::Any).map(|(preds, _)| preds)
+        };
+        assert_eq!(gate("crates/x/src/checks.rs", "checks"), Some(vec!["test".to_owned()]));
+        assert_eq!(gate("crates/x/src/own.rs", "own"), Some(vec!["windows".to_owned()]));
+        assert_eq!(gate("crates/x/src/match.rs", "match"), None);
+        assert_eq!(path_children(lib, "crates/x/src/lib.rs"), [("crates/x/src/own.rs".to_owned(), vec![])]);
+        assert_eq!(declared_names(lib), ["checks", "try", "match"]);
     }
 
     #[test]

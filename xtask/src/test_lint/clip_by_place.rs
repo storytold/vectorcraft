@@ -28,8 +28,8 @@ use super::flow::{Span, arguments, receiver, unborrowed};
 use super::loops::{checked_open, is_word, shipped};
 use super::name_scopes::{Arm, binders};
 use super::{
-    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, is_ident, let_body, let_pattern_end, matching, name_byte, norm, pattern_binds,
-    skip_turbofish, skip_ws, split_args, statement_end, top_level_at, top_level_contains, turbofish_head, words,
+    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, is_ident, let_body, let_pattern_end, matching, name_byte, norm, norm_words,
+    pattern_binds, skip_turbofish, skip_ws, split_args, statement_end, top_level_at, top_level_contains, turbofish_head, words,
 };
 
 /// The file of the functions that find a clipping path.
@@ -77,6 +77,8 @@ const BY_PLACE: &[&str] = &[
 /// Code where the members of a clip are in the list `list`, or in the children of `owner`.
 struct Known {
     code: Span,
+    /// Where the check for a clip reads the name of `owner`.
+    checked: usize,
     list: String,
     owner: Option<String>,
     /// Whether the pattern of the clip gives `list` its name.
@@ -105,16 +107,19 @@ fn finds_by_mark(m: &[u8], (from, to): Span) -> bool {
 /// The name that a pattern of a clip group or clipping layer gives its children: `children` when it
 /// leaves them out. `None` for another pattern.
 fn clip_pattern(pattern: &[u8]) -> Option<String> {
-    let pattern = norm(pattern);
-    if !(pattern.contains("Group{") || pattern.contains("Layer{")) || !pattern.split(['{', ',', '}']).any(|f| f == "clip:true") {
+    let text = norm(pattern);
+    if !(text.contains("Group{") || text.contains("Layer{")) || !text.split(['{', ',', '}']).any(|f| f == "clip:true") {
         return None;
     }
-    Some(child_name(&pattern))
+    Some(child_name(pattern))
 }
 
-/// The name a normalized pattern gives its children.
-fn child_name(pattern: &str) -> String {
-    pattern.split(['{', ',', '}']).find_map(|f| f.strip_prefix("children:")).unwrap_or("children").to_owned()
+/// The name a pattern gives its children, without the `ref` and the `mut` in front of it.
+fn child_name(pattern: &[u8]) -> String {
+    let text = norm_words(pattern);
+    let given = text.split(['{', ',', '}']).find_map(|field| field.strip_prefix("children:")).unwrap_or("children");
+    let given = given.strip_prefix("ref ").unwrap_or(given);
+    given.strip_prefix("mut ").unwrap_or(given).to_owned()
 }
 
 /// The first separator outside the value's delimiters, or the given end.
@@ -215,14 +220,16 @@ fn arms(m: &[u8]) -> Vec<Known> {
             (list, vec![match_value(m, arm).and_then(|value| kind_owner(m, value))])
         } else {
             let guard = (arm.guard < arm.arrow).then(|| (arm.guard + "if".len(), arm.arrow))?;
-            (child_name(&norm(pattern)), asks_for_clip(m, guard))
+            (child_name(pattern), asks_for_clip(m, guard))
         };
         let binds_list = pattern_binds(m, list.as_bytes(), arm.start, arm.guard);
         let value = (binds_list && owners.iter().any(Option::is_some)).then(|| match_value(m, arm)).flatten();
         let owners = owners
             .into_iter()
             .filter(move |owner| !binds_list || owner.as_deref().is_none_or(|owner| value.is_some_and(|value| reads_owner(m, value, owner))));
-        Some(owners.map(move |owner| Known { code, list: list.clone(), owner, binds_list }))
+        // The names of the pattern and of the guard are in scope after the `=>`.
+        let checked = arm.arrow + 1;
+        Some(owners.map(move |owner| Known { code, checked, list: list.clone(), owner, binds_list }))
     };
     binders(m).arms().iter().filter_map(known).flatten().collect()
 }
@@ -239,7 +246,7 @@ fn lets(m: &[u8]) -> Vec<Known> {
         let owner = (m.get(pattern) == Some(&b'=') && pattern < code.0)
             .then(|| (pattern + 1, value_end(m, pattern + 1, code.0, |at| m[at] == b';' || is_word(m, at, b"else"))))
             .and_then(|value| kind_owner(m, value));
-        Some(Known { code, list, owner, binds_list })
+        Some(Known { code, checked: at, list, owner, binds_list })
     };
     words(m, b"let", 0, m.len()).into_iter().filter_map(known).collect()
 }
@@ -250,7 +257,9 @@ fn ifs(m: &[u8]) -> Vec<Known> {
         let open = checked_open(m, at + "if".len())?;
         let code = (at, matching(m, open)?);
         let owners = asks_for_clip(m, (at + "if".len(), open));
-        Some(owners.into_iter().map(move |owner| Known { code, list: "children".to_owned(), owner, binds_list: false }))
+        // The names of an `if let` in the condition are in scope inside the brace.
+        let checked = open + 1;
+        Some(owners.into_iter().map(move |owner| Known { code, checked, list: "children".to_owned(), owner, binds_list: false }))
     };
     // The guard of a match arm is read with the arm.
     let guards: BTreeSet<usize> = binders(m).arms().iter().map(|arm| arm.guard).collect();
@@ -286,6 +295,20 @@ fn same_owner(m: &[u8], of: Span, owner: Option<&str>) -> bool {
     of.0 == of.1 || owner.is_some_and(|owner| norm(&m[of.0..of.1]) == owner)
 }
 
+/// Whether the list belongs to the object of `known` and the object's name still stands for it there.
+fn of_known(m: &[u8], of: Span, known: &Known) -> bool {
+    let owner = known.owner.as_deref();
+    if !same_owner(m, of, owner) {
+        return false;
+    }
+    let Some(owner) = owner.filter(|_| of.0 != of.1) else { return true };
+    let name = owner.split('.').next().unwrap_or_default().as_bytes();
+    let scopes = binders(m);
+    let bound =
+        |at: usize| scopes.let_at(name, at, &|_| true).max(scopes.for_at(name, at)).max(scopes.arm_at(name, at)).max(scopes.closure_at(name, at));
+    bound(of.0) == bound(known.checked)
+}
+
 /// The receiver of the method that takes the closure starting at `pipe` as an argument.
 fn closure_receiver(m: &[u8], pipe: usize) -> Option<Span> {
     let open = enclosing_open(m, pipe).filter(|&open| m[open] == b'(')?;
@@ -316,7 +339,6 @@ fn local_source(m: &[u8], from: usize, at: usize, name: &[u8]) -> Option<(usize,
 fn reads_clip_list(m: &[u8], known: &Known, at: usize) -> bool {
     let from = known.code.0;
     let name = known.list.as_bytes();
-    let owner = known.owner.as_deref();
     let scopes = binders(m);
     let local = local_source(m, from, at, name);
     let shadow =
@@ -325,17 +347,16 @@ fn reads_clip_list(m: &[u8], known: &Known, at: usize) -> bool {
     let last = local.map(|(bound, _)| bound).max(shadow).max(closure);
     match last {
         Some(bound) if closure == Some(bound) => {
-            closure_receiver(m, bound).and_then(|of| child_source(m, of, name)).is_some_and(|of| same_owner(m, of, owner))
+            closure_receiver(m, bound).and_then(|of| child_source(m, of, name)).is_some_and(|of| of_known(m, of, known))
         }
         Some(bound) if shadow == Some(bound) => false,
-        _ => local.is_none_or(|(_, value)| child_source(m, value, name).is_some_and(|of| same_owner(m, of, owner))),
+        _ => local.is_none_or(|(_, value)| child_source(m, value, name).is_some_and(|of| of_known(m, of, known))),
     }
 }
 
 /// Where the code reads a member of the list by its place.
 fn reads(m: &[u8], known: &Known) -> Vec<usize> {
     let (from, to) = known.code;
-    let owner = known.owner.as_deref();
     let name = known.list.as_bytes();
     let places = |word: &[u8]| {
         words(m, word, from, to)
@@ -347,12 +368,12 @@ fn reads(m: &[u8], known: &Known) -> Vec<usize> {
                 let rest = norm(&m[after..end]);
                 let rest = after_plain(&rest);
                 let by_place = BY_PLACE.iter().any(|read| rest.starts_with(read)) || taken_apart(m, from, of.0, (at, after));
-                by_place && if of.0 != of.1 { same_owner(m, of, owner) } else { word == name && reads_clip_list(m, known, at) }
+                by_place && if of.0 != of.1 { of_known(m, of, known) } else { word == name && reads_clip_list(m, known, at) }
             })
             .collect::<Vec<_>>()
     };
     let mut found = places(name);
-    if owner.is_some() {
+    if known.owner.is_some() {
         for word in CHILDREN.into_iter().filter(|&word| word != name) {
             found.extend(places(word));
         }
@@ -446,6 +467,10 @@ mod tests {
             "match &n.kind {\nNodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),\n_ => &[],\n}",
             "let clip = match &n.kind {\nNodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),\n_ => None,\n};",
             "match &n.kind {\nNodeKind::Group { children: under, clip: true } => under.get(1).map(|c| &**c),\n_ => None,\n}",
+            "match n.kind {\nNodeKind::Group { children: ref art, clip: true } => art.first(),\n_ => None,\n}",
+            "match n.kind {\nNodeKind::Group { children: ref mut art, clip } if *clip => art.first_mut(),\n_ => None,\n}",
+            "// The name of the object comes from the condition itself.\nif let Some(n) = picked() && n.clips() { n.children()?.first(); }",
+            "for n in all {\nif n.clips() { n.children()?.first(); }\n}",
             "match &n.kind {\nNodeKind::Group { clip: true, .. } => n.children().unwrap().first(),\n_ => None,\n}",
             "match lookup() {\nNodeKind::Group { children, clip: true } => children.first(),\n_ => None,\n}",
             "match &n.kind {\nNodeKind::Group { children, clip } if *clip => children[0].clone(),\n_ => n.clone(),\n}",
@@ -505,6 +530,14 @@ mod tests {
             "if !(shown && n.clips()) { n.children()?.first(); }",
             "if n.clips() && let Some(children) = art.children() { children.len(); children.first(); }",
             "if n.clips() { other.children().and_then(|children| children.first()); }",
+            // Another object has the name of the checked one.
+            "if n.clips() { let n = other; n.children().unwrap().first(); }",
+            "if n.clips() { let n = other; let children = n.children()?; children.first(); }",
+            "if n.clips() { let n = other; n.children().and_then(|children| children.first()); }",
+            "if n.clips() { for n in others { n.children()?.first(); } }",
+            "if n.clips() { others.iter().map(|n| n.children()?.first()); }",
+            "if n.clips() { match other { n => n.children()?.first() } }",
+            "let NodeKind::Group { clip: true, .. } = &n.kind else { return };\nlet n = other;\nn.children().unwrap().first();",
             "if n.clips() { n.children().and_then(|children| other.children().and_then(|children| children.first())); }",
             "if n.clips() { other.children_mut()?.first_mut(); }",
             "let NodeKind::Group { children, clip: true } = &n.kind else { return children.first() };",

@@ -10,8 +10,9 @@
 //! - a `"version": 2` in a row or in the arguments of a call that also has a text which says that the file is of a
 //!   newer or later version, as in `(json!({"format": "presets", "version": 2}), "newer")`.
 //!
-//! It does not report a `TooNew` that the test makes to look at its message or to convert it, version 1, or a
-//! number that the test calculates, such as `VERSION + 1`.
+//! It does not report a `TooNew` that the test makes to look at its message or to convert it, one that the test rules
+//! out with `assert_ne!` or `assert!(!matches!(…))`, version 1, or a number that the test calculates, such as
+//! `VERSION + 1`.
 
 use super::flow::Span;
 use super::{File, Hit, Rule, contains, enclosing_open, in_regions, is_assert_macro, is_ident, mask_parts, matching, skip_ws, split_args, words};
@@ -65,16 +66,22 @@ fn digits_end(m: &[u8], at: usize) -> usize {
 }
 
 /// Whether the variant at `at` is, with the variants around it, the pattern of a `matches!` or a compared operand of
-/// an assertion, and in an `Err`.
+/// an assertion, and in an `Err`. An assertion that the error is another one does not expect it.
 fn is_expected(m: &[u8], at: usize) -> bool {
     let (mut inner, mut refused) = (at, false);
     while let Some(open) = enclosing_open(m, inner).filter(|&open| m[open] == b'(') {
         let head = m[..open].trim_ascii_end();
         let is_macro = head.ends_with(b"!");
         let head = if is_macro { head[..head.len() - 1].trim_ascii_end() } else { head };
-        let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+        let (before, name) = head.split_at(head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count());
         if is_macro {
             let name = String::from_utf8_lossy(name);
+            // `assert!(!matches!(…))` and `assert_ne!` check that the reader does not refuse the version.
+            let asserted = before.trim_ascii_end().strip_suffix(b"!").and_then(|head| head.trim_ascii_end().strip_suffix(b"("));
+            let asserted = asserted.and_then(|head| head.trim_ascii_end().strip_suffix(b"!"));
+            if name.ends_with("_ne") || asserted.is_some_and(|head| head.ends_with(b"assert")) {
+                return false;
+            }
             // The first operand of a `matches!` is the value, which the test can make itself.
             let is_pattern = || {
                 let value = matching(m, open).and_then(|close| split_args(m, open + 1, close).first().copied());
@@ -177,6 +184,7 @@ mod tests {
              \"newer version of VectorCraft (version 2)\")];",
             "assert!(matches!(open(&bytes), Err(QuickLookError::Format(FormatError::TooNew(8)))), \"{bytes:?}\");",
             "assert_eq!(read(&bytes), Err(Error::TooNew(3)));",
+            "if !matches!(read(&bytes), Err(Error::TooNew(3))) { panic!(\"version 3 opened\"); }",
             "let bad = [(json!({\"version\": 2 /* previously \"version\": 99 */}), \"newer\")];",
             "let bad = [(json!({\"version\": 2 /* the next one */, \"presets\": []}), \"newer\")];",
             "assert_eq!(read(r#\"{\"version\": 3}\"#).unwrap_err(), \"the action set file needs a later version of VectorCraft\");",
@@ -192,6 +200,10 @@ mod tests {
             "assert!(matches!(load(&array(VERSION + 1)), Err(FormatError::TooNew(v)) if v == VERSION + 1));",
             "assert_eq!(read(&bytes), Err(Error::TooNew(VERSION + 1)));",
             "assert!(matches!(load(&bytes), Err(FormatError::TooNew(_))));",
+            // The version is not refused.
+            "assert_ne!(read(&array(3)), Err(FormatError::TooNew(3)));",
+            "assert!(!matches!(load(&array(3)), Err(FormatError::TooNew(3))));",
+            "debug_assert!( ! matches!(load(&array(3)), Err(FormatError::TooNew(3))), \"an old file\");",
             // The test makes the error.
             "assert!(matches!(FormatError::from(craft::Error::TooNew(9)), FormatError::TooNew(9)));",
             "assert_eq!(FormatError::TooNew(9).to_string(), \"needs a newer app\");",

@@ -19,9 +19,10 @@
 //! The rule does not check the order of the calls or find objects taken one at a time with `remove`.
 //!
 //! Both rules read code that ships and look at each function by itself. A closure belongs to the function
-//! around it.
+//! around it, and a call in it counts only when the closure runs: a closure with a name runs where its name is
+//! used, and the call that gets a closure without one runs it.
 
-use super::flow::{Span, callables, is_declared, receiver};
+use super::flow::{Callable, Span, callables, closure_around, is_declared, receiver, runs_before};
 use super::loops::shipped;
 use super::{File, Hit, Rule, arm_end, calls_at, contains, is_assignment, let_pattern_end, matching, norm, skip_turbofish, skip_ws, words};
 
@@ -50,8 +51,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let functions = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
-    let code = Code { m, functions, calls: calls_at(m, 0, m.len()).into_iter().filter(|&(at, ..)| !is_declared(m, at)).collect() };
+    let calls = calls_at(m, 0, m.len()).into_iter().filter(|&(at, ..)| !is_declared(m, at)).collect();
+    let code = Code { m, all: callables(m), calls };
     if looks {
         let note = "the new object takes other random shares than the one that had this appearance";
         code.looks().into_iter().map(|at| file.hit(at, Rule::UnsettledLook, "", note.to_owned())).collect()
@@ -64,8 +65,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// The code of a file, with its functions and calls.
 struct Code<'a> {
     m: &'a [u8],
-    /// The body of each function.
-    functions: Vec<Span>,
+    /// The functions, and the closures with a name.
+    all: Vec<Callable>,
     /// The calls as [`calls_at`] gives them, without the declarations of functions.
     calls: Vec<(usize, String, bool)>,
 }
@@ -73,12 +74,22 @@ struct Code<'a> {
 impl Code<'_> {
     /// The body of the innermost function around `at`.
     fn owner(&self, at: usize) -> Option<Span> {
-        self.functions.iter().copied().filter(|&(from, to)| from < at && at < to).max()
+        self.all.iter().filter(|c| c.scope.is_none()).map(|c| c.body).filter(|&(from, to)| from < at && at < to).max()
     }
 
     /// Whether `function` calls one of `names` before the given offset.
     fn calls_one_of(&self, names: &[&str], function: Span, before: usize) -> bool {
-        self.calls.iter().any(|(at, name, _)| *at < before && names.contains(&name.as_str()) && self.owner(*at) == Some(function))
+        let is_call = |at: usize, name: &str| at < before && names.contains(&name) && self.owner(at) == Some(function);
+        self.calls.iter().any(|(at, name, _)| is_call(*at, name) && runs_before(self.m, &self.all, *at, self.run_of(before, *at)))
+    }
+
+    /// Where the code at `at` runs first after the code at `other`: the first use of the closure with a name around `at`
+    /// that does not hold `other`, or `at` itself.
+    fn run_of(&self, at: usize, other: usize) -> usize {
+        let Some((span, Some(own))) = closure_around(self.m, &self.all, at).filter(|(span, _)| other < span.0) else { return at };
+        let closure = &self.all[own];
+        let end = closure.scope.map_or(span.1, |scope| scope.1).max(span.1);
+        words(self.m, closure.name.as_bytes(), span.1, end).first().copied().unwrap_or(at)
     }
 
     /// Where a new object gets the appearance of another one as it is.
@@ -198,6 +209,54 @@ mod tests {
         assert_eq!(lines("unsettled-look", FLATTEN, &declared), [4], "nothing calls it");
         let called = declared.replace("    g.appearance", "    settle_own(n);\n    g.appearance");
         assert_eq!(lines("unsettled-look", FLATTEN, &called), [0; 0]);
+    }
+
+    #[test]
+    fn a_closure_settles_nothing_until_it_runs() {
+        for (settle, found) in [
+            ("let deferred = || settle_own(n);", vec![4]),
+            ("let deferred = || settle_own(n); later(|| 1);", vec![4]),
+            ("let deferred = || settle_own(n); let unused = || deferred();", vec![4]),
+            ("drop(|| settle_own(n));", vec![4]),
+            ("let deferred = || settle_own(n); deferred();", vec![]),
+            ("let deferred = || settle_own(n); each(deferred);", vec![]),
+            ("let deferred = || settle_own(n); let used = || deferred(); used();", vec![]),
+            ("each(|| settle_own(n));", vec![]),
+            ("n.iter_mut().for_each(|n| settle_own(n));", vec![]),
+        ] {
+            let src = LOOK.replace("    g.appearance", &format!("    {settle}\n    g.appearance"));
+            assert_ne!(src, LOOK);
+            assert_eq!(lines("unsettled-look", FLATTEN, &src), found, "{settle}");
+        }
+        // It runs after the new object has the look.
+        let late =
+            LOOK.replace("    g.appearance", "    let deferred = || settle_own(n);\n    g.appearance").replace("    g\n", "    deferred();\n    g\n");
+        assert!(late.contains("deferred();"));
+        assert_eq!(lines("unsettled-look", FLATTEN, &late), [4]);
+        let inside = LOOK.replace(
+            "    g.appearance = n.appearance.clone();",
+            "    let fill = || {\n        settle_own(n);\n        g.appearance = n.appearance.clone();\n    };\n    fill();",
+        );
+        assert_ne!(inside, LOOK);
+        assert_eq!(lines("unsettled-look", FLATTEN, &inside), [0; 0], "both are in one closure");
+        // Each is in a closure of its own, and the order of the calls counts.
+        for (calls, found) in [("settle();\n    copy();", vec![]), ("copy();\n    settle();", vec![4]), ("copy();", vec![4])] {
+            let src = LOOK.replace(
+                "    g.appearance = n.appearance.clone();",
+                &format!("    let settle = || settle_own(n);\n    let copy = || g.appearance = n.appearance.clone();\n    {calls}"),
+            );
+            assert_ne!(src, LOOK);
+            assert_eq!(lines("unsettled-look", FLATTEN, &src), found, "{calls}");
+        }
+        // Nothing makes the object, or settles the ones that moved.
+        let unmade = LOOK.replace("Node::group(d.alloc_id(), vec![])", "black_square();\n    let renew = || d.alloc_id()");
+        assert_ne!(unmade, LOOK);
+        assert_eq!(lines("unsettled-look", FLATTEN, &unmade), [0; 0]);
+        for (call, found) in [("", vec![2]), ("    settle();\n", vec![])] {
+            let src = MOVE.replace("    insert(", &format!("    let settle = || settle_members(d, &[], &[], None);\n{call}    insert("));
+            assert_ne!(src, MOVE);
+            assert_eq!(lines("unsettled-members", COMMAND, &src), found, "{call}");
+        }
     }
 
     #[test]

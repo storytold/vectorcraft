@@ -6,18 +6,24 @@
 //! In code that ships, the rule reports `replace('\\', "/")` on the text that `to_string_lossy`,
 //! `to_str` or `display` gives, in the same expression or through one local. It does not report a call
 //! that runs only on Windows: under `#[cfg(windows)]`, or in the block of an `if cfg!(windows)` or of an
-//! `if windows`. It does not follow a parameter or a second local, so it does not find a path that the
-//! function gets as text, and it reports a call after `if !cfg!(windows) { return … }`.
+//! `if windows`. Of a local that holds a tuple or a struct it reads only the part that the call replaces in,
+//! and it skips a path that the value uses only in the condition of an `if`. It does not follow a parameter
+//! or a second local, so it does not find a path that the function gets as text, and it reports a call after
+//! `if !cfg!(windows) { return … }`.
 
-use super::flow::{Source, Span, arguments, callables, receiver, source};
-use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, is_ident, statement_start, words};
+use super::command_params::literal;
+use super::flow::{Source, Span, arguments, callables, receiver, source, unborrowed};
+use super::loops::{checked_open, shipped};
+use super::{
+    File, Hit, Rule, arm_end, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_at, name_byte, skip_turbofish,
+    skip_ws, split_args, statement_start, unescape, words,
+};
 
 /// The methods that give the text of a path.
 const TEXT_OF_PATH: [&str; 3] = ["to_string_lossy", "to_str", "display"];
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !contains(&file.m, b".replace") || !TEXT_OF_PATH.iter().any(|name| contains(&file.m, name.as_bytes())) {
+    if !contains(&file.m, b"replace") || !TEXT_OF_PATH.iter().any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     if module_cfgs.iter().any(|pred| only_windows(pred)) {
@@ -36,9 +42,10 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let (from, to) = receiver(m, at);
         let mut text = (from, to);
         if !of_path(m, text) {
-            let name = from + m[from..to].iter().take_while(|&&c| is_ident(c)).count();
+            let name = from + m[from..to].iter().take_while(|&&c| name_byte(c)).count();
             let Some(Source::Let(value)) = source(m, &all, &String::from_utf8_lossy(&m[from..name]), at) else { continue };
-            text = value;
+            let Some(part) = part_of(m, value, (name, to)) else { continue };
+            text = part;
         }
         if !of_path(m, text) || on_windows(file, m, at) {
             continue;
@@ -55,12 +62,66 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// Whether the arguments of `replace` write a `/` for each `\`.
 fn to_slashes(file: &File, args: &[Span]) -> bool {
     let [what, with] = args else { return false };
-    matches!(file.src_norm(*what).as_str(), r"'\\'" | r#""\\""# | r##"r"\""##) && file.src_norm(*with) == "\"/\""
+    let text = |arg: Span| literal(file.src, &file.m, arg);
+    let character = |arg: Span| {
+        let (from, to) = unborrowed(&file.m, arg);
+        file.m[from..to].strip_prefix(b"'")?.strip_suffix(b"'")?;
+        Some(unescape(&String::from_utf8_lossy(&file.src[from + 1..to - 1])))
+    };
+    text(*what).or_else(|| character(*what)).as_deref() == Some("\\") && text(*with).as_deref() == Some("/")
 }
 
-/// Whether the expression asks for the text of a path.
+/// The part of the value of a local that `rest`, the code after the name of the local, reads: the element of a
+/// tuple for `.1`, or what a struct gives its field for `.text`. It is the whole value for a method call, for
+/// an element of a value that is not written as a tuple, and for a field of a value without braces, as
+/// `Link::new(text)`. `None` is a field that the value does not show.
+fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
+    loop {
+        let dot = skip_ws(m, rest.0);
+        if dot >= rest.1 || m[dot] != b'.' {
+            return Some(value);
+        }
+        let (start, end) = name_at(m, dot + 1);
+        let name = &m[start..end];
+        let (from, to) = unborrowed(m, value);
+        if let Some(index) = std::str::from_utf8(name).ok().and_then(|name| name.parse::<usize>().ok()) {
+            if m.get(from) != Some(&b'(') || matching(m, from) != Some(to - 1) {
+                return Some(value);
+            }
+            value = *split_args(m, from + 1, to - 1).get(index)?;
+        } else if m.get(skip_turbofish(m, skip_ws(m, end))) == Some(&b'(') {
+            return Some(value);
+        } else {
+            let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|open| from + open) else { return Some(value) };
+            if matching(m, open)? + 1 != to {
+                // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
+                let given = |at: usize| {
+                    let colon = skip_ws(m, at + name.len());
+                    (m.get(colon) == Some(&b':') && m.get(colon + 1) != Some(&b':')).then(|| (colon + 1, arm_end(m, colon + 1)))
+                };
+                return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, field));
+            }
+            value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
+                let (start, end) = name_at(m, from);
+                let colon = skip_ws(m, end);
+                (&m[start..end] == name && colon < to && m[colon] == b':').then_some((colon + 1, to))
+            })?;
+        }
+        rest.0 = end;
+    }
+}
+
+/// Whether the expression asks for the text of a path, other than in the condition of an `if`.
 fn of_path(m: &[u8], (from, to): Span) -> bool {
-    calls_at(m, from, to).iter().any(|(_, name, method)| *method && TEXT_OF_PATH.contains(&name.as_str()))
+    // `if let Some(text) = dir.to_str()` takes the text.
+    let asked = |at: usize| {
+        words(m, b"if", from, at).into_iter().any(|own| {
+            let arrow = find(&m[..to], b"=>", own);
+            let end = checked_open(&m[..to], own + "if".len()).into_iter().chain(arrow).min().unwrap_or(to);
+            at < end && words(m, b"let", own, end).is_empty()
+        })
+    };
+    calls_at(m, from, to).iter().any(|(at, name, method)| *method && TEXT_OF_PATH.contains(&name.as_str()) && !asked(*at))
 }
 
 /// Whether the code at `at` runs only on Windows.
@@ -162,6 +223,20 @@ mod tests {
             r#"    dir.to_str().unwrap().replace('\\', "/")"#,
             "    dir\n        .to_string_lossy()\n        .replace('\\\\', \"/\")",
             "    let abs = std::path::absolute(dir).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());\n    abs.replace('\\\\', \"/\")",
+            // Other ways to write the call and its arguments.
+            r#"    dir.to_string_lossy(). replace('\\', "/")"#,
+            r#"    dir.to_string_lossy().replace('\\', r"/")"#,
+            r#"    dir.to_string_lossy().replace('\x5c', "/")"#,
+            r###"    dir.to_string_lossy().replace(r#"\"#, r#"/"#)"###,
+            r#"    let größe = dir.to_string_lossy(); größe.replace('\\', "/")"#,
+            // The part of a local, and the text that an `if let` takes.
+            r#"    let pair = ("a", dir.to_string_lossy()); pair.1.replace('\\', "/")"#,
+            r#"    let pair = ("a", (dir.to_string_lossy(), 1)); pair.1.0.replace('\\', "/")"#,
+            r#"    let link = Link { id: 1, text: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { text: name() } } else { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
+            r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
+            r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
             // The block of another system, and of a condition that also holds there.
             r#"    if !cfg!(windows) { dir.to_string_lossy().replace('\\', "/") } else { String::new() }"#,
             r#"    if cfg!(windows) { String::new() } else { dir.to_string_lossy().replace('\\', "/") }"#,
@@ -189,6 +264,12 @@ mod tests {
             // Other replacements, and text that is no path of this system.
             r#"    dir.to_string_lossy().replace('\\', "\\\\")"#,
             r#"    dir.to_string_lossy().replace(' ', "/")"#,
+            r#"    dir.to_string_lossy().replace(r"\\", "/")"#,
+            r#"    let pair = (dir.to_string_lossy(), r"a\b"); pair.1.replace('\\', "/")"#,
+            r#"    let link = Link { text: r"a\b", dir: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
+            r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,
+            r#"    let text = match dir { d if d.to_str().is_some() => r"a\b", _ => r"c\d" }; text.replace('\\', "/")"#,
             r#"    link.href.replace('\\', "/")"#,
             "    let name = dir.to_string_lossy();\n    let name = stored(&link);\n    name.replace('\\\\', \"/\")",
         ] {

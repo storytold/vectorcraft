@@ -218,6 +218,8 @@ fn is_block_value(m: &[u8], open: usize, child: usize, to: usize) -> bool {
     match &m[next..] {
         [b'.' | b'?', ..] => goes_on(m, open, to, preserves).unwrap_or(false),
         [b'=' | b'!' | b'<' | b'>', b'=', ..] | [b'+', ..] => false,
+        // After the block of a `match` arm, a `<` starts the next pattern (`<Mode as Kind>::FIRST => …`).
+        [b'<' | b'>', ..] => m[..open].trim_ascii_end().ends_with(b"=>"),
         _ => true,
     }
 }
@@ -268,6 +270,7 @@ mod tests {
             ("Entry::new(id, match on { (true,) => { m.label() } (false,) => tl!(\"Off\"), });", 2),
             ("Entry::new(id, match on { &true => { m.label() } &false => tl!(\"Off\"), });", 2),
             ("Entry::new(id, match on { true => { m.label() } | false => tl!(\"Off\"), });", 2),
+            ("Entry::new(id, match n { 0 => { m.label() } <Mode as Kind>::LAST => tl!(\"Last\"), _ => tl!(\"Other\"), });", 2),
             ("let list = Mode::ALL.map(|m| (m.id(), m.label().into())).into_iter().collect::<Vec<_>>();\n    ParamKind::choice(list, None);", 2),
             // Over several lines, the hit is on the line of the label.
             (
@@ -301,6 +304,8 @@ mod tests {
             "Mode::ALL.map(|m| Entry::new(m, m.label().replace('a', \"b\")));",
             "Mode::ALL.map(|m| Entry::new(m, if m.label() == NONE { tl!(\"None\") } else { name(m) }));",
             "Entry::new(id, if { mode.label() } == key { tl!(\"Known\") } else { tl!(\"Other\") });",
+            "Entry::new(id, if { mode.label() } < key { tl!(\"Known\") } else { tl!(\"Other\") });",
+            "Entry::new(id, if { mode.label() } > key { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if modes.iter().map(|m| m.label()).any(|s| s == key) { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if [a.label(), b.label()].contains(&key) { tl!(\"Known\") } else { tl!(\"Other\") });",
             "Entry::new(id, if shown.map(|m| m.label()) == Some(key) { tl!(\"Known\") } else { tl!(\"Other\") });",

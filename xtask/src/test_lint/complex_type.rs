@@ -8,8 +8,8 @@
 //! As in Clippy, a `type` alias, a method of a trait's `impl` and an item with
 //! `#[allow(clippy::type_complexity)]` are left out. The `allow` can also be on the `mod` of the file or of one
 //! above it, or at the top of a file above it. A change that takes such an `allow` out of a file above gives no
-//! hit on a type that it leaves alone. The rule does not read the parameters of closures, and an `impl Trait`
-//! counts nothing.
+//! hit on a type that it leaves alone. The rule does not read the parameters of closures or code that no build
+//! has (`#[cfg(any())]`), and an `impl Trait` counts nothing.
 
 use super::flow::trait_end;
 use super::loaded::LintsOff;
@@ -25,7 +25,10 @@ pub(super) fn hits(file: &File, lints_off: &LintsOff) -> Vec<Hit> {
     let mut found: Vec<Type> = of_functions(m);
     found.extend(of_values(m));
     found.extend(declared(m).into_iter().filter_map(|(_, open)| fields(m, open)).flatten().map(|field| field.ty));
-    found.retain(|ty| ty.score > LIMIT && !turned_off(m, TYPE_COMPLEXITY, ty.at) && !lints_off.covers(file.path, m, TYPE_COMPLEXITY, ty.at));
+    found.retain(|ty| {
+        let off = || turned_off(m, TYPE_COMPLEXITY, ty.at) || lints_off.covers(file.path, m, TYPE_COMPLEXITY, ty.at);
+        ty.score > LIMIT && !off() && !file.is_never_built(ty.at)
+    });
     let hit = |ty: Type| {
         let note = format!("the type scores {} and Clippy accepts {LIMIT}", ty.score);
         let last = file.lines.of(ty.end.saturating_sub(1));
@@ -160,6 +163,7 @@ mod tests {
             "struct Shape {\n    #[allow(clippy::type_complexity)]\n    a: u8,\n    b: TYPE,\n}\n",
             "struct Shape {\n    #[allow(clippy::type_complexity)]\n    a: Row<{ 4 }, u8>,\n}\nfn read() -> TYPE {\n    None\n}\n",
             "enum Shape {\n    #[allow(clippy::type_complexity)]\n    Empty,\n    Full(TYPE),\n}\n",
+            "#[cfg(windows)]\nfn read() -> TYPE {\n    None\n}\n",
         ] {
             assert_eq!(hits_in(&src.replace("TYPE", OVER)).len(), 1, "{src}");
             assert_eq!(hits_in(&src.replace("Mutex<TYPE>", "TYPE").replace("TYPE", AT_LIMIT)), [], "{src}");
@@ -187,6 +191,7 @@ mod tests {
             "fn outer() {\n    #[allow(clippy::type_complexity)]\n    let a: TYPE = None;\n}\n",
             "// fn read() -> TYPE {}\nconst TEXT: &str = \"fn read() -> TYPE {}\";\n",
             "fn read(a: impl FnOnce(TYPE)) {}\n",
+            "#[cfg(any())]\nfn read() -> TYPE {\n    None\n}\n",
         ] {
             assert_eq!(hits_in(&src.replace("TYPE", OVER)), [], "{src}");
         }

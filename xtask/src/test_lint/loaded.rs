@@ -91,6 +91,8 @@ impl Modules {
     /// The modules of `files`, read through `read`. `manifests` are the paths and the texts of each `Cargo.toml`.
     fn of(files: &[String], manifests: &[(String, String)], read: &(dyn Fn(&str) -> Option<String> + Sync)) -> Modules {
         let known: HashSet<&str> = files.iter().map(String::as_str).collect();
+        // An `include!` can read a file of another extension, which `files` leaves out, and its modules are in the build.
+        let is_followed = |file: &str| known.contains(file) || !file.ends_with(".rs");
         let mut modules = Modules { packages: vec![], roots: BTreeSet::new(), loads: BTreeMap::new() };
         let mut next: Vec<Visit> = vec![];
         for (path, manifest) in manifests {
@@ -102,11 +104,11 @@ impl Modules {
         }
         let mut seen: HashSet<Visit> = HashSet::new();
         while !next.is_empty() {
-            next.retain(|visit| known.contains(visit.file.as_str()) && seen.insert(visit.clone()));
+            next.retain(|visit| is_followed(&visit.file) && seen.insert(visit.clone()));
             let found = parallel::map(&next, |visit| read(&visit.file).map_or_else(Vec::new, |src| loads(visit, &src)));
             let mut below = vec![];
             for (visit, loaded) in next.iter().zip(found) {
-                for (load, parent) in loaded.into_iter().filter(|(load, _)| known.contains(load.file.as_str())) {
+                for (load, parent) in loaded.into_iter().filter(|(load, _)| is_followed(&load.file)) {
                     below.push(Visit { file: load.file.clone(), in_own_folder: load.in_own_folder, package: visit.package.clone() });
                     modules.loads.entry(load.file).or_default().push(parent);
                 }
@@ -326,7 +328,7 @@ fn texts(src: &str, m: &[u8], from: usize, to: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file};
+    use super::super::{Ctx, finish, is_scanned, lint_file};
     use super::*;
 
     const MANIFEST: &str = "crates/x/Cargo.toml";
@@ -334,7 +336,7 @@ mod tests {
 
     /// The modules of a package in `crates/x` with the manifest `manifest` and the files `files`.
     fn modules(manifest: &str, files: &[(&str, &str)]) -> (Modules, Vec<String>) {
-        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).filter(|path| is_scanned(path)).collect();
         let read = |path: &str| files.iter().find(|(own, _)| *own == path).map(|(_, src)| (*src).to_owned());
         (Modules::of(&paths, &[(MANIFEST.to_owned(), manifest.to_owned())], &read), paths)
     }
@@ -365,6 +367,18 @@ mod tests {
             "`crates/y` has no manifest"
         );
         assert_eq!(unloaded("[workspace]\nmembers = [\"src\"]\n", &files), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_included_file_of_another_extension_loads_its_modules() {
+        let files = [
+            ("crates/x/src/lib.rs", "include!(\"part.inc\");\ninclude!(\"gone.inc\");\ninclude!(\"gone.rs\");\n"),
+            ("crates/x/src/part.inc", "mod child;\n"),
+            ("crates/x/src/child.rs", ""),
+            ("crates/x/src/other.inc", "mod lost;\n"),
+            ("crates/x/src/lost.rs", ""),
+        ];
+        assert_eq!(unloaded(PACKAGE, &files), ["crates/x/src/lost.rs"], "nothing includes `other.inc`");
     }
 
     #[test]

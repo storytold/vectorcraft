@@ -7,9 +7,10 @@ use super::loops::is_word;
 use super::shared_process::{Scope, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
-    File, angle_end, annotation_start, arm_binding, block_close, block_like_close, calls_at, closure_binding, closure_body_end, closure_body_start,
-    closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, turbofish_head, words,
+    File, angle_end, annotation_start, arm_binding, before_name, block_close, block_like_close, calls_at, closure_binding, closure_body_end,
+    closure_body_start, closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding,
+    let_pattern_end, matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start,
+    turbofish_head, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -684,7 +685,7 @@ pub(super) fn block_expression(m: &[u8], open: usize) -> Option<Span> {
 /// `rows` in `0..rows.len()`.
 pub(super) fn receiver(m: &[u8], at: usize) -> Span {
     let dotted = |code: &[u8]| code.ends_with(b".") && !code.ends_with(b"..");
-    let head = m[..at].trim_ascii_end();
+    let head = before_name(m, at);
     let end = if dotted(head) { head[..head.len() - 1].trim_ascii_end().len() } else { at };
     let mut from = end;
     while let Some(&c) = m[..from].last() {
@@ -772,22 +773,34 @@ fn changes(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
 /// Whether the code at `at` can run before `pos`. A closure around it that does not hold `pos` runs, unless all that its
 /// scope does with it is to drop it: a use after `pos` can come before it in the next turn of a loop. `idle` has the start of each closure that was found not to run.
 pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &mut BTreeSet<usize>) -> bool {
+    is_run(m, all, at, (pos, true), idle)
+}
+
+/// Whether the code at `at` runs before `pos`, which comes after it. Unlike for [`can_run`], the name of a closure around
+/// `at` has to be used between the two.
+pub(super) fn runs_before(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
+    is_run(m, all, at, (pos, false), &mut BTreeSet::new())
+}
+
+/// [`can_run`] with `later` set, and [`runs_before`] without it.
+fn is_run(m: &[u8], all: &[Callable], at: usize, (pos, later): (usize, bool), idle: &mut BTreeSet<usize>) -> bool {
     let Some((span, own)) = closure_around(m, all, at).filter(|(span, _)| !(span.0 <= pos && pos <= span.1)) else { return true };
     // The search ends at the first closure that runs.
     if !idle.insert(span.0) {
         return false;
     }
-    let Some(own) = own else { return !is_dropped(m, all, span) && can_run(m, all, span.0, pos, idle) };
+    let Some(own) = own else { return !is_dropped(m, all, span) && is_run(m, all, span.0, (pos, later), idle) };
     let name = all[own].name.as_str();
     let is_use = |at: usize| {
         let head = m[..at].trim_ascii_end();
         let member = head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::");
         !member && !binds(m, at) && binder(m, all, name, at).is_some_and(|(from, _)| from == span.0)
     };
+    let end = all[own].scope.filter(|_| later).map_or(pos, |scope| scope.1).max(span.1);
     name != "_"
-        && words(m, name.as_bytes(), span.1, all[own].scope.map_or(pos, |scope| scope.1))
+        && words(m, name.as_bytes(), span.1, end)
             .into_iter()
-            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && can_run(m, all, at, pos, idle))
+            .any(|at| is_use(at) && !is_dropped(m, all, (at, at + name.len())) && is_run(m, all, at, (pos, later), idle))
 }
 
 /// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is

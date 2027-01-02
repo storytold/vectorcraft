@@ -18,8 +18,13 @@
 //! see into one of another file. It does not read the saves in a `Folder` that the file defines or gets
 //! from an `include!`, whose `new` can make folders in it.
 
-use super::flow::{arguments, callables, path_start, plain_let, receiver, unborrowed};
-use super::{File, Hit, Rule, TestFn, block_close, calls_at, contains, literals_in, norm, unescape, words};
+use std::cell::OnceCell;
+
+use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed};
+use super::loops::constant;
+use super::{
+    File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, statement_end, unescape, words,
+};
 
 /// The commands that write the document to their `path`.
 const SAVES: &[&str] = &["document.save", "file.save", "file.saveAs", "file.saveAsTemplate", "file.saveCopy"];
@@ -34,14 +39,16 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     }
     let makes = |name: &str| callables(m).iter().any(|f| f.name == name && !words(m, b"create_dir_all", f.body.0, f.body.1).is_empty());
     let own_save_makes = contains(m, b"fn save") && makes("save");
-    file.tests.iter().flat_map(|t| test_hits(file, t, own_save_makes)).collect()
+    // Only a test folder whose tag is a local needs them.
+    let all = OnceCell::new();
+    file.tests.iter().flat_map(|t| test_hits(file, &all, t, own_save_makes)).collect()
 }
 
-fn test_hits(file: &File, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
+fn test_hits(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn, own_save_makes: bool) -> Vec<Hit> {
     let m = &file.exec;
     // A `Folder` that the file defines, or takes from an `include!`, can make folders in itself.
     let own_folder = contains(m, b"struct Folder") || contains(m, b"include!");
-    let mut fresh = fresh_folders(file, t);
+    let mut fresh = fresh_folders(file, all, t);
     fresh.retain(|folder| !(own_folder && folder.made.ends_with("Folder::new")));
     if fresh.is_empty() {
         return vec![];
@@ -76,7 +83,8 @@ struct Fresh {
     made: String,
     /// Where its `let` ends, and where the block around it does.
     scope: (usize, usize),
-    /// What `temp_dir` got. A later call in the process with the same tag gives the same folder, with what is in it.
+    /// What `temp_dir` got, as [`tag_of`] tells it from another value. A later call in the process with the same tag
+    /// gives the same folder, with what is in it.
     tag: Option<String>,
 }
 
@@ -98,7 +106,7 @@ fn plain_path(path: &str) -> String {
 }
 
 /// The locals of the test that hold a folder made by one of [`FRESH`].
-fn fresh_folders(file: &File, t: &TestFn) -> Vec<Fresh> {
+fn fresh_folders(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn) -> Vec<Fresh> {
     let m = &file.exec;
     let mut found = vec![];
     for (at, (name, (from, to))) in words(m, b"let", t.open, t.close).into_iter().filter_map(|at| Some((at, plain_let(m, at)?))) {
@@ -114,12 +122,39 @@ fn fresh_folders(file: &File, t: &TestFn) -> Vec<Fresh> {
             .map(|(at, name, _)| (*at, norm(&m[path_start(m, *at)..*at]) + name));
         if let Some((call, made)) = paths.find(|(_, path)| FRESH.iter().any(|fresh| path.ends_with(fresh))) {
             let tag = arguments(m, call).first().copied().filter(|_| made.ends_with("temp_dir"));
-            // As written, with the spaces in a text.
-            let tag = tag.map(|(from, to)| String::from_utf8_lossy(file.src[from..to].trim_ascii()).into_owned());
+            let tag = tag.and_then(|tag| tag_of(file, all, tag));
             found.push(Fresh { name, made, scope: (to, block_close(m, at)), tag });
         }
     }
     found
+}
+
+/// What tells the tag `m[from..to]` from one with another value: the text of a literal, also one that a local holds, the
+/// name of a constant, or a local with the last place that gives it a value. Another expression stands for itself as it
+/// is written. `None` for a local that something else changes.
+fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Option<String> {
+    let m = &file.exec;
+    let of_text = |(from, to): Span| literal(file, from, to).map(|text| format!("{text:?}"));
+    if let Some(text) = of_text((from, to)) {
+        return Some(text);
+    }
+    let (start, end) = unborrowed(m, (from, to));
+    let name = String::from_utf8_lossy(&m[start..end]);
+    if constant(&name) || name.is_empty() || !name.bytes().all(is_ident) {
+        // With the spaces in a text.
+        return Some(String::from_utf8_lossy(file.src[start..end].trim_ascii()).into_owned());
+    }
+    let (at, source) = binding(m, all.get_or_init(|| callables(m)), &name, start)?;
+    match source {
+        Some(Source::Let(value)) => of_text(value).or_else(|| Some(format!("{name}@{at}"))),
+        None if plain_let(m, at).is_some() => {
+            let (_, value) = plain_let(m, at)?;
+            let given = words(m, name.as_bytes(), value.1, start).into_iter().rfind(|&at| is_assignment(m, skip_ws(m, at + name.len())))?;
+            let equals = skip_ws(m, given + name.len());
+            of_text((equals + 1, statement_end(m, equals))).or_else(|| Some(format!("{name}@{given}")))
+        }
+        _ => Some(format!("{name}@{at}")),
+    }
 }
 
 /// The path that the call of `name` at `at` writes a file to.
@@ -296,6 +331,36 @@ mod tests {
                 assert_eq!(in_test(&body), count, "{body}");
             }
         }
+    }
+
+    /// Two tags are the same when their values are, whatever their names.
+    #[test]
+    fn a_tag_in_a_local_is_read_by_its_value() {
+        for (before, first, between, second, count) in [
+            ("let tag = \"a\";", "tag", "", "tag", 0),
+            ("let tag = \"a\";", "tag", "", "&tag", 0),
+            ("let tag = \"a\";", "tag", "", "\"a\"", 0),
+            ("let (one, two) = (1, 2); let tag = name();", "tag", "", "tag", 0),
+            ("let one = \"a\"; let two = \"a\";", "one", "", "two", 0),
+            ("", "&name(1)", "", "&name(1)", 0),
+            ("let mut tag = \"a\"; tag = \"b\";", "tag", "", "tag", 0),
+            ("let mut tag = name(); tag = other();", "tag", "", "tag", 0),
+            ("let mut tag = \"a\";", "tag", "tag = \"a\";", "tag", 0),
+            ("let mut tag = \"a\"; tag = \"b\";", "tag", "tag = \"c\";", "tag", 1),
+            ("let tag = \"a\";", "tag", "let tag = \"b\";", "tag", 1),
+            ("let tag = name();", "tag", "let tag = name();", "tag", 1),
+            ("let mut tag = \"a\";", "tag", "tag = \"b\";", "tag", 1),
+            ("let one = \"a\"; let two = \"b\";", "one", "", "two", 1),
+        ] {
+            let body = format!(
+                "{before}\nlet dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\n{between}\nlet dir = temp_dir({second});\n\
+                 std::fs::write(dir.join(\"doc/a.txt\"), b\"a\").unwrap();"
+            );
+            assert_eq!(in_test(&body), count, "{body}");
+        }
+        let looped = "for tag in TAGS {\nlet dir = temp_dir(tag);\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\nlet dir = temp_dir(tag);\n\
+                      std::fs::write(dir.join(\"doc/a.txt\"), b\"a\").unwrap();\n}";
+        assert_eq!(in_test(looped), 0);
     }
 
     #[test]

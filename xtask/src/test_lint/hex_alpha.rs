@@ -120,7 +120,7 @@ impl Code<'_> {
         let m = self.m;
         let (from, to) = unborrowed(m, span);
         let Some(delimiter) = m[from..to].iter().position(|&c| matches!(c, b'(' | b'[')) else {
-            return (norm(&m[from..to]).trim_start_matches('*').to_owned(), vec![]);
+            return (norm(&m[from..to]).trim_start_matches('*').trim_end_matches('?').to_owned(), vec![]);
         };
         let open = from + delimiter;
         let head = norm(&m[from..open]);
@@ -169,23 +169,28 @@ impl Code<'_> {
         let (from, to) = unborrowed(m, span);
         let from = if m.get(from) == Some(&b'*') { from + 1 } else { from };
         let end = from + m[from..to.max(from)].iter().take_while(|&&c| is_ident(c)).count();
-        let whole = end > from && matches!(norm(&m[end..to]).as_str(), "" | "?" | ".trim()" | ".as_str()");
+        let tail = norm(m.get(end..to).unwrap_or_default());
+        let taken = after_option(&tail);
+        let whole = end > from && matches!(taken.unwrap_or(&tail), "" | ".trim()" | ".as_str()");
+        // `s?` and `s.unwrap()` take the `Option` that the local holds.
+        let some = some || taken.is_some();
         let name = String::from_utf8_lossy(&m[from..end]);
         let bound = if whole && steps > 0 { binding(m, &self.all, &name, pos) } else { None };
         match bound {
             Some((_, Some(Source::Let(value)))) => self.text(value, value.0, steps - 1, some),
-            Some((_, Some(Source::Param(callee, index)))) => self.passed(callee, index, steps - 1),
+            Some((_, Some(Source::Param(callee, index)))) => self.passed(callee, index, steps - 1, some),
             Some((at, None)) => self.in_pattern(name.as_bytes(), at, steps - 1),
             None => false,
         }
     }
 
     /// Whether a call in the file gives the parameter `index` of `callee` a text from outside that has no check.
-    fn passed(&self, callee: usize, index: usize, steps: usize) -> bool {
+    /// `some`: `callee` takes an `Option` there.
+    fn passed(&self, callee: usize, index: usize, steps: usize, some: bool) -> bool {
         calls_of(self.file, &self.all, callee).into_iter().any(|(call, given)| {
             // The masked source of the file has the tests too, which `self.m` leaves out.
             let ships = self.m[call..].starts_with(&self.file.m[call..=call]);
-            ships && given.get(index).is_some_and(|&text| self.text(text, call, steps, false))
+            ships && given.get(index).is_some_and(|&text| self.text(text, call, steps, some))
         })
     }
 
@@ -221,6 +226,16 @@ impl Code<'_> {
         });
         (is_let || some) && self.text(value, value.0, steps, some)
     }
+}
+
+/// The code after the `?`, the `.unwrap()` or the like at the start of `tail`, which takes the value out of an
+/// `Option`.
+fn after_option(tail: &str) -> Option<&str> {
+    let plain = ["?", ".unwrap()", ".unwrap_or_default()"].iter().find_map(|taker| tail.strip_prefix(*taker));
+    plain.or_else(|| {
+        let message = tail.strip_prefix(".expect").filter(|rest| rest.starts_with('('))?;
+        Some(&message[matching(message.as_bytes(), 0)? + 1..])
+    })
 }
 
 /// The arm pattern ending at `bound` and the expression its `match` asks about.
@@ -342,6 +357,12 @@ mod tests {
             "let hex = p.get(\"color\").and_then(Value::as_str);\nhex.and_then(Color::from_hex)",
             "let hex = p.as_str();\nhex.and_then(|hex| Color::from_hex(hex.trim()))",
             "let s = p.as_str()?.trim();\nColor::from_hex(s)",
+            // The use takes the `Option` out of the local.
+            "let s = p.as_str();\nColor::from_hex(s?)",
+            "let s = p.as_str();\nColor::from_hex(s.unwrap())",
+            "let s = p.as_str();\nColor::from_hex(s.expect(name(\"a color\")).trim())",
+            "let s = p.as_str();\nColor::from_hex(s.unwrap_or_default())",
+            "let pick = |s: Option<&str>| Color::from_hex(s?);\npick(p.as_str())",
             "match p.as_str() { Some(s) => Color::from_hex(s), None => None }",
             "let raw = p.as_str();\nmatch raw { None => None, Some (s) if ready() => Color::from_hex(s), _ => None }",
             "match p {\n    Value::Null => None,\n    Value::String(s) => Color::from_hex(s),\n    _ => None,\n}",
@@ -384,6 +405,10 @@ mod tests {
             "if p.as_str().is_some_and(hex_with_alpha) { return None; }\nmatch p.as_str() { Some(s) => Color::from_hex(s), None => None }",
             "match p.as_str() { Some(s) if !hex_with_alpha(s) => Color::from_hex(s), _ => None }",
             "let s = p.as_str()?.trim();\nColor::from_hex(s).filter(|_| !hex_with_alpha(s))",
+            "let s = p.as_str();\nif s.is_some_and(hex_with_alpha) { return None; }\nColor::from_hex(s?)",
+            "let s = p.as_str();\nif s.is_some_and(hex_with_alpha) { return None; }\nColor::from_hex(s.unwrap())",
+            // The `as_str` of a `String` gives no `Option`.
+            "let s = self.color.as_str();\nColor::from_hex(s)",
             "Color::from_hex(\"#ff0000\")",
             "Color::from_hex(&self.prefs.guide_color)",
             "Color::from_hex(self.color.as_str())",
