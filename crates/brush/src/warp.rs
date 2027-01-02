@@ -2387,7 +2387,7 @@ pub(crate) fn random_reach(
     if !charge_before_layout && !charge() {
         return None;
     }
-    let [size_mode, _, scatter_mode, _] = modes;
+    let [size_mode, _, scatter_mode, rotation_mode] = modes;
     let ends = |(first, second): (f64, f64), mode| {
         let (first, second) = (first.abs(), if mode == Variation::Fixed { first.abs() } else { second.abs() });
         (first.min(second), first.max(second))
@@ -2402,7 +2402,7 @@ pub(crate) fn random_reach(
         copy.transform(placed, true);
         effects_past(&copy, placed.transform_rect_bbox(stroked))
     };
-    let turns = sc.rotation_relative_to_path || sc.rotation != (0.0, 0.0);
+    let turns = sc.rotation_relative_to_path || ends(sc.rotation, rotation_mode).1 > 0.0;
     let quarter = turns.then_some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
     let sizes = [Some(size), Some(least).filter(|least| *least < size)];
     let copies = sizes.into_iter().flatten().flat_map(|size| {

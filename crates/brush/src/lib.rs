@@ -2577,8 +2577,10 @@ fn random_reach_measured(
             vectorcraft_doc::placed_document::place_file_art(&mut shown, placed);
             Some(reach_past(placed.transform_rect_bbox(outlines), art_box(&shown)?) / stretch)
         };
+        // `art_box` can have a limit on its work, and the even copy is measured first within it.
+        let enlarged = past(even);
         let as_drawn = if is_even { None } else { past(drawn) };
-        past(even).into_iter().chain(as_drawn).reduce(f64::max)
+        enlarged.into_iter().chain(as_drawn).reduce(f64::max)
     };
     own_random_reach(brush, &(placed.inverse() * bp), &stroke, doc, left, effects_in_file).map(|reach| reach * stretch)
 }
