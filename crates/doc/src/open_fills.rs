@@ -2004,8 +2004,8 @@ mod tests {
     }
 
     /// A live clipping path can draw past its own box, as a flipped Repeat does with the copies that it lays out
-    /// again, and a blend with a key at the end of its spine. An image that an outer clip shows there counts.
-    /// Past all that the path draws none does.
+    /// again, and a blend with a step at the far end of its spine. An image that an outer clip shows there counts.
+    /// Past all that the path draws none does, also where the keys of a blend have pulled its spine away.
     #[test]
     fn an_image_shows_where_a_live_clipping_path_draws_past_its_box() {
         // Copies at 0..10, 30..40 and 60..70.
@@ -2024,12 +2024,22 @@ mod tests {
         let mut bent = envelope();
         let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
         *content = vec![Arc::new(mirror.clone())];
-        // The last key is centered on the end of the spine, at 195..205.
-        let spine = PathData::single(SubPath::polyline(&[Point::new(5.0, 5.0), Point::new(200.0, 5.0)], false));
-        let spec = crate::BlendSpec { spine: Some(spine), ..Default::default() };
-        let blend = NodeKind::Blend { children: vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0)], spec: Box::new(spec) };
-        let blend = Node::new(NodeId(42), blend);
+        // A blend of two keys at 0..10 with one step, and how far to the right it draws.
+        let along = |spine: &[Point]| {
+            let spine = PathData::single(SubPath::polyline(spine, false));
+            let spec = crate::BlendSpec { spine: Some(spine), spacing: crate::BlendSpacing::Steps(1), ..Default::default() };
+            let keys = vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0.clone())];
+            let drawn = crate::blend::blend_expand(&keys, &spec).iter().filter_map(Node::geometric_bounds).map(|b| b.x1).fold(0.0, f64::max);
+            (Node::new(NodeId(42), NodeKind::Blend { children: keys, spec: Box::new(spec) }), drawn)
+        };
+        let (start, end) = (Point::new(5.0, 5.0), Point::new(200.0, 5.0));
+        // The spine goes out and back, so both keys sit on its ends and the step is centered on its far point.
+        let (blend, drawn) = along(&[start, end, start]);
+        assert!((drawn - 205.0).abs() < 1e-6, "{drawn}");
         assert!(blend.geometric_bounds().is_some_and(|b| b.x1 < 200.5), "{:?}", blend.geometric_bounds());
+        // The last key lies off the end of this spine and takes that end along, so nothing is drawn there.
+        let (pulled, drawn) = along(&[start, end]);
+        assert!((drawn - 10.0).abs() < 1e-6, "{drawn}");
         // A clip group of an image at `x` under the clipping path `area`.
         let under = |area: Node, x: f64| {
             let mut image = picture(44);
@@ -2046,6 +2056,7 @@ mod tests {
             ("an envelope of a flipped Repeat", under(Node::new(NodeId(42), bent), 250.0), 250.0, true),
             ("a blend", under(blend.clone(), 201.0), 201.0, true),
             ("past a blend", under(blend, 290.0), 290.0, false),
+            ("a blend whose key pulled its spine away", under(pulled, 201.0), 201.0, false),
             ("past a Repeat", under(row, 250.0), 250.0, false),
         ] {
             assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
