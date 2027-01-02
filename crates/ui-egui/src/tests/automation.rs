@@ -2812,6 +2812,35 @@ fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
     assert_eq!(undo_steps(&app), before + 2, "the squares of each group are an undo step");
 }
 
+/// The times in which a control client counts as idle go by when a request arrived, and not by when the app reads it. A
+/// request that arrived in time runs in the open undo group, and the begin of another owner leaves that group open.
+#[test]
+fn a_request_that_waited_in_the_queue_counts_from_its_arrival() {
+    // The group of `a` is last used at 0 seconds, and each request is read at 68 seconds, before its deadline.
+    for (arrived, command, params, owner) in [
+        (59.0, "shape.rectangle", square(40), Some("a")),
+        (60.0, "shape.rectangle", square(40), None),
+        (9.0, "edit.undoGroup.begin", json!({"owner": "b"}), Some("a")),
+        (10.0, "edit.undoGroup.begin", json!({"owner": "b"}), Some("b")),
+        (60.0, "edit.undoGroup.begin", json!({"owner": "b"}), Some("b")),
+    ] {
+        let case = format!("{command} that arrived at {arrived}");
+        let (mut app, tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        app.now_override = Some(0.0);
+        execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "a"}));
+        app.now_override = Some(arrived);
+        let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+        req.deadline = Some(app.instant() + craft::automation::control::REPLY_DEADLINE);
+        tx.send(req).unwrap();
+        app.now_override = Some(68.0);
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the request has its reply");
+        assert_eq!(r["ok"], true, "{case}: {r}");
+        assert_eq!(app.session.undo_group_owner(), owner, "{case}");
+    }
+}
+
 /// While the user drags a value in the undo group of a control client, neither a minute without a request nor a request that
 /// ran past its deadline ends the group, so a cancel of the drag still takes its edits back. The group ends a minute later.
 #[test]
@@ -2861,6 +2890,10 @@ fn an_undo_group_stays_open_while_queued_input_waits() {
         app.run_control(&ctx);
         assert_eq!(app.session.undo_group_owner(), Some("client"), "{now}: the move waits");
     }
+    // Another client's begin does not end the group while the move waits, also ten seconds after the last request.
+    app.now_override = Some(160.0);
+    let begun = app.run_for_client("edit.undoGroup.begin", json!({"owner": "other"})).unwrap();
+    assert_eq!((&begun["began"], app.session.undo_group_owner()), (&json!(false), Some("client")), "{begun}");
     host.end_injection();
     for (now, owner) in [(209.0, Some("client")), (210.0, None)] {
         app.now_override = Some(now);

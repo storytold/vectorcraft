@@ -680,6 +680,53 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     assert_eq!(placed(&app).1.width(), 80.0);
 }
 
+/// The dialog of a place starts with the crop box given as `crop` or as `cropTo`, which wins over `crop`, and OK places with
+/// it. Without one, or with null, it starts with the crop box of the page.
+#[test]
+fn the_place_dialog_starts_with_the_crop_box_given() {
+    for (given, shown, size) in [
+        (json!({"crop": "art"}), "art", (true, 50.0, 60.0)),
+        (json!({"cropTo": "bounding"}), "bounding", (false, 40.0, 40.0)),
+        (json!({"cropTo": "art", "crop": "bounding"}), "art", (true, 50.0, 60.0)),
+        (json!({"cropTo": null, "crop": "bounding"}), "bounding", (false, 40.0, 40.0)),
+        (json!({"cropTo": null}), "crop", (true, 200.0, 200.0)),
+        (json!({}), "crop", (true, 200.0, 200.0)),
+    ] {
+        let mut app = app();
+        let mut params = given.clone();
+        params["link"] = json!(false);
+        place(&mut app, &three_pages(), params).unwrap();
+        assert_eq!(field(&app, "cropTo"), json!(shown), "{given}");
+        set(&mut app, "page", json!(2));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), size, "{given}");
+    }
+}
+
+/// A crop box or an `editingData` that `file.place` does not take is an error that names the parameter, and no dialog opens
+/// for the file, also when the dialog would ask only for the password.
+#[test]
+fn a_place_with_a_wrong_crop_box_or_editing_data_opens_no_dialog() {
+    let locked = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+    for (bytes, ask) in [(three_pages(), true), (locked, false)] {
+        for (given, named) in [
+            (json!({"crop": "box"}), "cropTo"),
+            (json!({"cropTo": "box"}), "cropTo"),
+            (json!({"cropTo": 5}), "cropTo"),
+            (json!({"editingData": "never"}), "editingData"),
+            (json!({"embeddedFonts": "no"}), "embeddedFonts"),
+        ] {
+            let mut app = app();
+            let mut params = given.clone();
+            params["showImportOptions"] = json!(ask);
+            let error = place(&mut app, &bytes, params).unwrap_err();
+            assert!(error.contains(named), "{given}, ask: {ask}: {error}");
+            assert!(!is_open(&app), "{given}, ask: {ask}");
+        }
+    }
+}
+
 /// A crop box given as `crop` or as `cropTo` stands when the dialog asks only for the password. The full dialog places with
 /// the box that the user chooses in it.
 #[test]

@@ -988,7 +988,14 @@ fn check_option_tree(id: &str, within: &str, given: &serde_json::Map<String, Val
 /// `formats[0].`), has only `keys`, and only their own keys in the PDF and EPS object options
 /// (`trees`). `why_not` says why a key that is not near any of `keys` is refused, and where the
 /// keys are listed.
-fn check_option_keys(id: &str, within: &str, given: &serde_json::Map<String, Value>, keys: &[&str], why_not: &str, trees: &Value) -> Result<()> {
+fn check_option_keys<'a>(
+    id: &str,
+    within: &str,
+    given: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    keys: &[&str],
+    why_not: &str,
+    trees: &Value,
+) -> Result<()> {
     for (key, value) in given {
         if !keys.contains(&key.as_str()) {
             let near = nearest(key, keys);
@@ -1151,11 +1158,16 @@ fn check_screen_rows(id: &str, within: &str, p: &serde_json::Map<String, Value>)
 /// EPS or SVG, only the object's own keys pass ([`option_trees`]). Saved presets are not checked:
 /// one with a key that is no longer read keeps loading.
 fn check_export_options(id: &str, params: &Value) -> Result<()> {
+    params.as_object().map_or(Ok(()), |given| check_export_keys(id, given, |_| true))
+}
+
+/// [`check_export_options`] for the keys of `given` that `passed` accepts; the other ones are not the export's.
+fn check_export_keys(id: &str, given: &serde_json::Map<String, Value>, passed: impl Fn(&str) -> bool) -> Result<()> {
     use super::fileio::{FORMATS, SAVE_FORMATS, SCREEN_PARAM_KEYS, TEMPLATE_FORMATS, dxf, eps, pdf};
-    let Value::Object(given) = params else { return Ok(()) };
-    match (id, given.get("settings")) {
+    let value = |key: &str| given.get(key).filter(|_| passed(key));
+    match (id, value("settings")) {
         ("document.exportForScreens", _) => {
-            if let Some(key) = given.keys().find(|k| !SCREEN_PARAM_KEYS.contains(&k.as_str())) {
+            if let Some(key) = given.keys().find(|k| passed(k) && !SCREEN_PARAM_KEYS.contains(&k.as_str())) {
                 return Err(unknown(id, key, &SCREEN_PARAM_KEYS));
             }
             return check_screen_rows(id, "", given);
@@ -1167,7 +1179,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         }
         // Export Assets exports with, and stores, Export for Screens' format rows and settings.
         ("assets.export" | "assets.settings.set", _) => return check_screen_rows(id, "", given),
-        ("pdf.preset.save", _) if given.contains_key("tagged") => {
+        ("pdf.preset.save", _) if value("tagged").is_some() => {
             return Err(bad(id, "a PDF preset doesn't keep `tagged`: give it to the export (document.exportPdf)"));
         }
         _ => {}
@@ -1179,7 +1191,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" => {
             let saved = FORMATS.iter().filter(|f| SAVE_FORMATS.contains(&f.id) || TEMPLATE_FORMATS.contains(&f.id));
             let options: Vec<&str> = saved.flat_map(|f| f.options).map(|o| o.name).collect();
-            if let Some(Value::Object(o)) = given.get("options") {
+            if let Some(Value::Object(o)) = value("options") {
                 inner = Some((o, options.clone()));
             }
             keys.extend(["options", "modified", "useRememberedOptions", "rememberCompression"]);
@@ -1216,7 +1228,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     if let Some((o, options)) = inner {
         check_option_keys(id, "options.", o, &options, NO_SAVE_FORMAT, &trees)?;
     }
-    check_option_keys(id, "", given, &keys, why_not, &trees)
+    check_option_keys(id, "", given.iter().filter(|(key, _)| passed(key)), &keys, why_not, &trees)
 }
 
 /// [`check_export_options`] for a command of the app whose description `doc` has a `…` entry that
@@ -1230,11 +1242,11 @@ pub fn check_passed_options(doc: &'static str, params: &Value) -> Result<()> {
         return Ok(());
     }
     let Ok(described) = doc_keys(doc) else { return Ok(()) };
-    described.more.into_iter().flat_map(named_commands).try_for_each(|export| {
-        let passed = given.iter().filter(|(key, _)| !described.keys.contains(&key.as_str()) || takes_key(export.params, key));
-        let passed = Value::Object(passed.map(|(key, value)| (key.clone(), value.clone())).collect());
-        check_export_options(export.id, &passed)
-    })
+    described
+        .more
+        .into_iter()
+        .flat_map(named_commands)
+        .try_for_each(|export| check_export_keys(export.id, given, |key| !described.keys.contains(&key) || takes_key(export.params, key)))
 }
 
 /// The `acknowledgeLoss` of a save, which can list files, or of an export to the file at its `path`

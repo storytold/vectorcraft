@@ -298,6 +298,7 @@ impl VectorcraftApp {
             control_rotate_press: None,
             pointer_waits: Vec::new(),
             undo_group_heard: None,
+            request_arrived: None,
             context: 0,
             ui_ctx: None,
             #[cfg(not(target_arch = "wasm32"))]

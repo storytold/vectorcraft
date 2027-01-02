@@ -598,6 +598,12 @@ pub(crate) struct ExplicitUndoGroup {
     /// Who began it. An `edit.undoGroup.end` that names an owner ends only the group of that owner. `None`: the begin named
     /// none.
     pub(crate) owner: Option<String>,
+    /// The number of the open step that its begin joined, when that step belongs to no group of a begin. Edits in that
+    /// step's document belong to the step, and the group opens only in the documents opened while the step is open. `None`:
+    /// the group holds the document that was active at the begin.
+    pub(crate) beside: Option<u64>,
+    /// Whether the journal has the begin. A group begun beside a step is recorded when it first holds a document.
+    pub(crate) recorded: bool,
 }
 
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
@@ -607,6 +613,9 @@ pub struct UndoGroup {
     pub(crate) id: u64,
     /// Whether it was opened for the group that `edit.undoGroup.begin` began ([`ExplicitUndoGroup`]).
     pub(crate) explicit: bool,
+    /// The number of the first journal entry after the group opened, moved down when a canceled group or scope of another
+    /// document takes out entries before it.
+    pub(crate) start: usize,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.

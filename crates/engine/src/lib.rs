@@ -453,7 +453,8 @@ pub struct Session {
     /// appearance ([`Session::inherit_new_art`]).
     pub(crate) weight_given_back: Option<(f64, cmd::newart::NewArtSource)>,
     /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the group begun. Each document opened or
-    /// created meanwhile opens an undo group of its own ([`Session::add_document`]). `None` otherwise.
+    /// created meanwhile opens an undo group of its own ([`Session::add_document`]). `None` otherwise. It can be one that no
+    /// document has open yet ([`Session::begun_undo_group`]).
     pub(crate) explicit_undo_group: Option<interaction::ExplicitUndoGroup>,
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.

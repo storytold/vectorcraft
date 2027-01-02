@@ -834,6 +834,24 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert_eq!(layer_children(&s), 40, "one undo step");
 }
 
+/// A begin that only asks whether an undo step is open answers while the merge is computed, and leaves it pending.
+#[test]
+fn a_question_about_an_undo_step_leaves_a_merge_pending() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    square_row(&mut s);
+    click_row(&mut s, v);
+    assert!(s.tool_editing(), "the merge is pending");
+    let reply = s.execute("edit.undoGroup.begin", &json!({"joined": 0})).unwrap();
+    assert_eq!(reply, json!({"began": false, "open": false}));
+    assert!(s.tool_editing());
+    assert_eq!(layer_children(&s), 40);
+    // A null asks nothing: the begin opens a group, after the merge.
+    s.execute("edit.undoGroup.begin", &json!({"joined": null})).unwrap();
+    assert!(!s.tool_editing(), "a group begins once the merge is taken");
+    assert_eq!(layer_children(&s), 41);
+}
+
 /// A find that does not select reads the document while the merge is computed, and leaves it pending.
 #[test]
 fn a_find_that_only_counts_leaves_a_merge_pending() {

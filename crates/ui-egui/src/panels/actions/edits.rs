@@ -983,6 +983,14 @@ fn require_idle(app: &VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses params `p` of a whole-list command that have another key than `only`.
+fn refuse_other_keys(p: &Value, only: &str) -> Result<(), String> {
+    match p.as_object().and_then(|params| params.keys().find(|key| *key != only)) {
+        Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {only}")),
+        None => Ok(()),
+    }
+}
+
 /// `ui.actionSet.reset {mode?: "replace" | "append"}`: Reset Actions. `replace` (the default)
 /// replaces every set in the panel with a new copy of the built-in sets ([`model::default_sets`]),
 /// makes the first one current and selected, clears the panel's selected action and step and its
@@ -990,10 +998,11 @@ fn require_idle(app: &VectorcraftApp) -> Result<(), String> {
 /// panel already shows the built-in sets that way, nothing changes. `append` adds a new copy of the
 /// built-in sets after the sets there are, a name already in use getting the next free number
 /// (`Default Actions 2`), and keeps the current set and the selection. Omitted params (`null`) count as
-/// `{}`. Another `mode` is an error, and so is a reset while
+/// `{}`. Another key or another `mode` is an error, and so is a reset while
 /// an action records or plays (also while it waits at a stop); then nothing changes. No undo step is
 /// recorded. → {changed, mode, set: the index of the first built-in set}
 pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    refuse_other_keys(p, "mode")?;
     let append = match p.get("mode") {
         None => false,
         Some(v) => match v.as_str() {
@@ -1035,11 +1044,12 @@ pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// panel's selected action and step and its expanded actions are cleared, and an open Set Options,
 /// Batch or step dialog that names a set closes. `names` holds the panel's set names in panel order,
 /// which the menu's question passes: when the sets are no longer exactly those, nothing is deleted.
-/// With no sets, nothing changes. Omitted params (`null`) count as `{}`. `names` that is not a list
-/// of names, or a clear while an action records or plays
+/// With no sets, nothing changes. Omitted params (`null`) count as `{}`. Another key, `names` that is
+/// not a list of names, or a clear while an action records or plays
 /// (also while it waits at a stop) is an error, and then nothing changes. No undo step is recorded.
 /// → {cleared: the number of sets deleted}
 pub fn clear(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    refuse_other_keys(p, "names")?;
     let names = match p.get("names") {
         None => None,
         Some(v) => Some(

@@ -1658,8 +1658,7 @@ impl Session {
     /// back first ([`Session::put_back_interaction`]), as it found it. An `edit.undoGroup.begin` that only asks whether a
     /// step is open (`joined`) leaves the interaction where it is.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        let asks_about_a_step = id == "edit.undoGroup.begin" && !params["joined"].is_null();
-        if asks_about_a_step || cmd::typing_in_progress(self) {
+        if crate::command_sets::asks_about_a_step(id, params) || cmd::typing_in_progress(self) {
             return f(self);
         }
         if id == cmd::patch::CMD {

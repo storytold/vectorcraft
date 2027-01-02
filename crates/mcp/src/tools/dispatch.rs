@@ -348,7 +348,7 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     if label.is_some() && !atomic {
         return Err("`label` names the undo step of an atomic batch: give atomic:true too".into());
     }
-    let group = atomic.then(|| BatchGroup::begin(b, label.unwrap_or(&Value::Null))).transpose()?;
+    let mut group = atomic.then(|| BatchGroup::begin(b, label.unwrap_or(&Value::Null))).transpose()?;
     let (mut completed, mut failed, mut results) = (0, 0, Vec::new());
     // Each step's result (null for a failed one), for later steps' `"$N.path"` references.
     let mut values: Vec<Value> = vec![];
@@ -357,7 +357,6 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut kept_bytes = 0usize;
     // The objects the drawing steps made (#2113).
     let mut created: Vec<Value> = vec![];
-    let mut step_ended_group = false;
     for step in steps {
         let result = vectorcraft_engine::guard::catch_panic(|| {
             let args = step.as_object().ok_or("each step must be an object")?;
@@ -383,7 +382,9 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                 }
                 _ => {
                     let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
-                    step_ended_group |= group.as_ref().is_some_and(|group| group.ended_by(Some(id), &params, &result));
+                    if let Some(group) = &mut group {
+                        group.note_ended(Some(id), &params, &result);
+                    }
                     Ok(result)
                 }
             }
@@ -418,8 +419,13 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         }
     }
     // The steps that ran stay, as one undo step.
-    let group_error = group.and_then(|group| group.end(b, step_ended_group).err());
+    let group_error = group.and_then(|group| group.end(b).err());
+    // Work that a step left running can edit after the group ended.
+    let background: Vec<usize> = (0..results.len()).filter(|&step| atomic && results[step]["result"]["background"] == true).collect();
     let mut reply = json!({"completed":completed,"failed":failed,"results":results,"created":created});
+    if !background.is_empty() {
+        reply["background"] = json!(background);
+    }
     if let Some(error) = &group_error {
         reply["undoGroupError"] = json!(error);
     }

@@ -156,7 +156,7 @@ impl Session {
         let tool = std::mem::replace(&mut self.tool, held);
         let selection = text.selection.clone();
         // An undo group that is open already holds the run's step.
-        let grouped = self.explicit_undo_group.is_some() || self.docs.iter().any(|st| st.undo_group.is_some());
+        let grouped = self.begun_undo_group().is_some() || self.docs.iter().any(|st| st.undo_group.is_some());
         let run_step = text.run_step.take().filter(|_| !grouped);
         self.select_user_text(text, &selection);
         let joins = run_step.is_some();

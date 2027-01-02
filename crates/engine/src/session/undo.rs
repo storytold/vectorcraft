@@ -63,14 +63,55 @@ impl Session {
 
     /// Open an undo group in the active document for the group that `edit.undoGroup.begin` began, when one is begun.
     pub(crate) fn open_explicit_undo_group(&mut self) {
+        self.forget_unused_undo_group();
         if let Some(ExplicitUndoGroup { label, .. }) = self.explicit_undo_group.clone() {
             self.open_undo_group(label, true);
         }
     }
 
+    /// The group that `edit.undoGroup.begin` began. One that was begun beside a step ([`ExplicitUndoGroup::beside`]) counts
+    /// from the first document that opens in it, also after that document closed, as any other group does.
+    pub(crate) fn begun_undo_group(&self) -> Option<&ExplicitUndoGroup> {
+        let opened = || self.docs.iter().any(|st| st.undo_group.as_ref().is_some_and(|group| group.explicit));
+        self.explicit_undo_group.as_ref().filter(|begun| begun.beside.is_none() || begun.recorded || opened())
+    }
+
+    /// Forgets the group that was begun beside a step ([`ExplicitUndoGroup::beside`]) when that step is over and no document
+    /// has opened in the group.
+    pub(crate) fn forget_unused_undo_group(&mut self) {
+        if !self.begun_undo_group_is_open() {
+            self.explicit_undo_group = None;
+        }
+    }
+
+    /// Whether a group is begun that still takes edits or documents. One that was begun beside a step
+    /// ([`ExplicitUndoGroup::beside`]) is over with that step when no document has opened in it.
+    fn begun_undo_group_is_open(&self) -> bool {
+        let beside = self.explicit_undo_group.as_ref().and_then(|begun| begun.beside);
+        self.begun_undo_group().is_some() || beside.is_some_and(|step| self.step_is_open(step))
+    }
+
+    /// Records the documents held by a group begun beside a step after the first command that opens any of them.
+    /// Playback opens the group in later documents as they open.
+    pub(super) fn journal_begin_beside_step(&mut self) {
+        let Some(begun) = self.explicit_undo_group.as_mut().filter(|begun| !begun.recorded) else { return };
+        let documents: Vec<_> =
+            self.docs.iter().enumerate().filter_map(|(index, st)| st.undo_group.as_ref().filter(|group| group.explicit).map(|_| index)).collect();
+        if documents.is_empty() {
+            return;
+        }
+        begun.recorded = true;
+        let names = [("label", &begun.label), ("owner", &begun.owner)];
+        let mut params: serde_json::Map<_, _> =
+            names.into_iter().filter_map(|(key, name)| Some((key.to_owned(), Value::from(name.clone()?)))).collect();
+        params.insert("documents".to_owned(), serde_json::json!(documents));
+        self.journal.push(("edit.undoGroup.begin".to_owned(), Value::Object(params)));
+    }
+
     /// Open an undo group in the active document, unless one is open there. Its undo step is named `label`, and
     /// `explicit` is its [`UndoGroup::explicit`].
     fn open_undo_group(&mut self, label: Option<String>, explicit: bool) {
+        let start = self.journal.len();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
@@ -84,6 +125,7 @@ impl Session {
             st.undo_group = Some(UndoGroup {
                 id: new_step_id(),
                 explicit,
+                start,
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
@@ -110,9 +152,12 @@ impl Session {
     /// group's name in each document that the top-level command just run opened or created (its
     /// [`DocState::uid`] is not in `open`). The group takes the edits after that command: the
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
-    /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
-    pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
+    /// entry that made the document stays. A replayed begin passes the uids of the documents outside
+    /// its recorded group as `open`. Paints and gradient marks are captured when each group opens.
+    pub(crate) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
+        self.forget_unused_undo_group();
         let Some(ExplicitUndoGroup { label, .. }) = &self.explicit_undo_group else { return };
+        let start = self.journal.len();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {
@@ -124,6 +169,7 @@ impl Session {
                 st.undo_group = Some(UndoGroup {
                     id: new_step_id(),
                     explicit: true,
+                    start,
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
@@ -150,14 +196,14 @@ impl Session {
     /// The owner of the open undo group that `edit.undoGroup.begin` began; `None` when none is open or its begin named no
     /// owner.
     pub fn undo_group_owner(&self) -> Option<&str> {
-        self.explicit_undo_group.as_ref()?.owner.as_deref()
+        self.begun_undo_group()?.owner.as_deref()
     }
 
     /// Whether the undo group or the step with the number `number` ([`crate::interaction::new_step_id`]) is still open, in
     /// whichever document: the group that `edit.undoGroup.begin` began, another undo group of a document, or an
     /// interaction, also one that is set aside while a command runs.
     pub(crate) fn step_is_open(&self, number: u64) -> bool {
-        self.explicit_undo_group.as_ref().is_some_and(|group| group.id == number)
+        self.explicit_undo_group.as_ref().is_some_and(|group| group.id == number) && self.begun_undo_group_is_open()
             || self.held_interaction.as_ref().is_some_and(|held| held.interaction.id == number)
             || self
                 .docs
@@ -166,9 +212,10 @@ impl Session {
     }
 
     /// The numbers of the undo groups that [`Session::end_undo_group`] closes, as [`Session::step_is_open`] takes them: that of
-    /// the group that `edit.undoGroup.begin` began, which is one in all its documents, and those of the other groups.
+    /// the group that `edit.undoGroup.begin` began, which is one in all its documents, also when none has opened in it yet,
+    /// and those of the other groups.
     pub(crate) fn undo_group_numbers(&self) -> Vec<u64> {
-        let begun = self.explicit_undo_group.as_ref().map(|begun| begun.id);
+        let begun = self.explicit_undo_group.as_ref().filter(|_| self.begun_undo_group_is_open()).map(|begun| begun.id);
         let others = self.docs.iter().filter_map(|st| st.undo_group.as_ref()).filter(|group| !group.explicit).map(|group| group.id);
         begun.into_iter().chain(others).collect()
     }
@@ -252,7 +299,7 @@ impl Session {
     /// else changed the document since its last one. Without an undo step, or while another group
     /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
     pub fn extend_newest_undo_step(&mut self) -> bool {
-        let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
+        let (start, paint, gradient_marks) = (self.journal.len(), self.paint.clone(), self.gradient_marks());
         let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
         let (Some(new_type), Some(st)) = (new_type, self.active_mut().filter(|st| st.undo_group.is_none())) else {
             return false;
@@ -266,6 +313,7 @@ impl Session {
         st.undo_group = Some(UndoGroup {
             id: new_step_id(),
             explicit: false,
+            start,
             first: Some(newest.doc.clone()),
             redo: vec![],
             earlier_redo: vec![],
@@ -301,7 +349,7 @@ impl Session {
     /// documents opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
         self.explicit_undo_group = None;
-        let documents: Vec<u64> = self.docs.iter().map(|st| st.uid).collect();
+        let documents: Vec<u64> = self.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| st.uid).collect();
         self.close_undo_groups(cancel, &documents, None);
     }
 
@@ -320,6 +368,7 @@ impl Session {
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
     /// It puts back the character settings for new type also when the group has no undo step.
     fn close_undo_groups(&mut self, cancel: bool, documents: &[u64], scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
+        let documents: HashSet<u64> = documents.iter().copied().collect();
         if cancel {
             cmd::repeater::last::refresh(self);
             let canceled = self.docs.iter().filter(|st| documents.contains(&st.uid));
@@ -527,6 +576,7 @@ impl Session {
         }
         self.journal.remove(&gone);
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+            g.start -= below(g.start);
             for scope in &mut g.joined_scopes {
                 scope.journal -= below(scope.journal);
             }
@@ -781,10 +831,21 @@ impl Session {
         })
     }
 
+    /// The number of the first journal entry of `scope` as the journal is now. A canceled group or scope of another document
+    /// takes entries out before it, which the number that `scope` began with does not show.
+    fn scope_start(&self, scope: &UndoScope) -> usize {
+        let group = self.docs.iter().find(|st| st.uid == scope.uid).and_then(|st| st.undo_group.as_ref());
+        let start = group.and_then(|group| match scope.joined {
+            Some(_) => group.joined_scopes.iter().find(|own| own.id == scope.id).map(|own| own.journal),
+            None => (group.id == scope.id).then_some(group.start),
+        });
+        start.unwrap_or(scope.journal)
+    }
+
     /// Whether an undo group ended in `scope` and a step of another document keeps, since `scope` began, other new-art paints
     /// for Redo than the ones from before it. The journal without the scope's entries would give that Redo other paints.
     fn ended_group_kept_paints_of(&self, scope: &UndoScope) -> bool {
-        self.journal.since(scope.journal).iter().any(|ran| command_ids(ran).into_iter().any(ends_undo_group))
+        self.journal.since(self.scope_start(scope)).iter().any(|ran| command_ids(ran).into_iter().any(ends_undo_group))
             && self.paints_kept_elsewhere(scope.uid).any(|(step, paint)| *paint != scope.paint && !scope.paint_steps.contains(&step))
     }
 
@@ -829,8 +890,8 @@ impl Session {
             if !self.undo_group_owns_tail(group, own.journal) {
                 return false;
             }
-            scope.journal = own.journal;
         }
+        scope.journal = self.scope_start(&scope);
         if self.ended_group_kept_paints_of(&scope) {
             return false;
         }

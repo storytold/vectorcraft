@@ -257,9 +257,19 @@ struct State {
     /// The Text choice was set with `ui.dialog.set`, also to the one shown: it stays when the file is
     /// unlocked, and the file `path` is set to takes it.
     text_as_set: bool,
+    /// OK reads the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or Preferences say so.
+    without_file_fonts: bool,
 }
 
 impl State {
+    /// Whether the preview draws type in the fonts that the file embeds. A linked page always shows them, also one placed
+    /// with Editable given as its text.
+    fn previews_file_fonts(&self) -> bool {
+        let linked =
+            if self.place.is_some() { self.places_linked() || (self.can_place_linked() && self.text_as == TextAs::Text) } else { self.links_on() };
+        linked || !self.without_file_fonts
+    }
+
     /// The page shown (1-based, within the file).
     fn page(&self) -> usize {
         self.page.max(1).min(self.page_count.max(1))
@@ -308,10 +318,12 @@ impl State {
     /// the Text choice then decides, and Outlines embeds the page). A linked page shows the file's own
     /// text, so the Text choice does not apply to it.
     fn places_linked(&self) -> bool {
-        self.place.as_ref().is_some_and(|p| p.get("link").and_then(Value::as_bool) != Some(false))
-            && self.path.is_some()
-            && self.password().is_none()
-            && !self.text_as_given
+        self.can_place_linked() && !self.text_as_given
+    }
+
+    /// A place from a path, with Link on and without a password, which links the page unless its text becomes outlines.
+    fn can_place_linked(&self) -> bool {
+        self.place.as_ref().is_some_and(|p| p.get("link").and_then(Value::as_bool) != Some(false)) && self.path.is_some() && self.password().is_none()
     }
 
     /// Can the file's pages open linked: it was read from a path (a linked page is read from its
@@ -491,7 +503,8 @@ impl State {
     /// The revision of the preview of what is shown: the page, its crop and text, the password it is read with, and
     /// what pictures show besides the document ([`crate::panels::picture_key`]).
     fn preview_revision(&self) -> Revision {
-        let read = (self.page(), self.crop.id(), self.preview_text_as().id(), self.preview_uses_default(), &self.password);
+        let text = (self.preview_text_as().id(), self.preview_uses_default(), self.previews_file_fonts());
+        let read = (self.page(), self.crop.id(), text, &self.password);
         Revision::of(&(read, crate::panels::picture_key()))
     }
 
@@ -1012,6 +1025,13 @@ fn offer_with(
     question(name, file, place.is_some()).is_some_and(|question| ask(app, name, question, Held::Bytes(file.to_shared()), from, place, password_only))
 }
 
+/// The options of `file.place`'s params `p` that the dialog starts and previews with: the crop box, `editingData` and
+/// `embeddedFonts`.
+fn place_options(p: &Value) -> vectorcraft_engine::Result<fileio::LoadOptions> {
+    let read = ["crop", "cropTo", "editingData", "embeddedFonts"].into_iter().filter_map(|key| Some((key.to_string(), p.get(key)?.clone())));
+    fileio::LoadOptions::from_params("file.place", &Value::Object(read.collect()))
+}
+
 /// Opens the dialog with `question` about the file `name` (`held`), as [`offer_with`] does.
 fn ask(
     app: &mut VectorcraftApp,
@@ -1023,7 +1043,10 @@ fn ask(
     password_only: bool,
 ) -> bool {
     let Question { format, opened, pages, locked } = question;
-    let crop = if place.is_none() { opening_crop(opened.as_ref(), format != "pdf") } else { CropTo::default() };
+    let crop = match place {
+        None => opening_crop(opened.as_ref(), format != "pdf"),
+        Some(p) => place_options(p).map_or_else(|_| CropTo::default(), |given| given.crop),
+    };
     let Some(dialogs) = app.dialogs() else { return false };
     let mut state = State {
         place: None,
@@ -1043,6 +1066,7 @@ fn ask(
         start_crop: crop,
         locked,
         password_only: password_only && place.is_some(),
+        without_file_fonts: app.session.prefs.with_pdf_font_choice(place.unwrap_or(&Value::Null))["embeddedFonts"] == false,
         // The Text choice and what it starts from follow in `start_text_as`.
         ..Default::default()
     };
@@ -1100,9 +1124,10 @@ fn place_on_disk(app: &VectorcraftApp, p: &Value) -> Option<PlaceOnDisk> {
 
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`. A large file stays on disk while the dialog asks.
-/// An invalid `password` goes to `file.place` for validation.
+/// The dialog starts with the `cropTo` (or `crop`) given. An invalid `password`, crop box, `editingData` or
+/// `embeddedFonts` goes to `file.place` for validation.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
-    if p.get("page").is_some() || p.get("password").is_some_and(|v| !v.is_null() && !v.is_string()) {
+    if p.get("page").is_some() || p.get("password").is_some_and(|v| !v.is_null() && !v.is_string()) || place_options(p).is_err() {
         return false;
     }
     if let Some(PlaceOnDisk { path, file, origin, format, pages }) = place_on_disk(app, p) {
@@ -1124,8 +1149,8 @@ fn gives_password(p: &Value) -> bool {
 /// its first page (or `page`) and crop box once it is unlocked; any other PDF is placed that way
 /// without asking.
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
-    // A `page` that isn't a page number is left for `file.place` to refuse.
-    if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+    // A `page` that isn't a page number, and what `place_options` refuses, are left for `file.place` to refuse.
+    if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) || place_options(p).is_err() {
         return false;
     }
     let path = p.get("path").and_then(Value::as_str);
@@ -1289,7 +1314,8 @@ fn unlock_other(app: &mut VectorcraftApp, s: &mut State, place: &Value, path: St
     if let Some(opened) = &opened
         && !fileio::any_page_holds_art(&bytes, opened)
     {
-        let options = fileio::LoadOptions { password: Some(password.clone()).filter(|p| !p.is_empty()), ..Default::default() };
+        let given = s.place.as_ref().map(place_options).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let options = fileio::LoadOptions { password: Some(password.clone()).filter(|p| !p.is_empty()), ..given };
         fileio::check_opens_placeholder(&path, &bytes, opened, &options).map_err(|e| e.to_string())?;
     }
     s.replace_file(app, path, Held::Bytes(bytes), origin);
@@ -1483,12 +1509,16 @@ fn preview_image(
 ) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();
+    let given = s.place.as_ref().map(place_options).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
     let opts = fileio::LoadOptions {
         crop: s.crop,
         password: s.password(),
         text_as: if use_default { TextAs::Text } else { text_as },
         text_as_default: use_default.then_some(text_as),
         text_as_default_for_ai: use_default,
+        editing_data: given.editing_data,
+        trust_editing_data: given.trust_editing_data,
+        embedded_fonts: s.previews_file_fonts(),
         ..Default::default()
     };
     let page = s.page().saturating_sub(1);
@@ -2028,6 +2058,60 @@ pub(super) mod tests {
         let opened = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
         assert!(opened.has_illustrator_data() && opened.has_editing_file() && opened.editing().is_none());
         assert_eq!(opening_crop(Some(&opened), false), CropTo::Crop);
+    }
+
+    /// The preview draws type without the fonts of the file when the place gives `embeddedFonts: false` or Preferences leave
+    /// them out. An `embeddedFonts` given wins over Preferences, and a linked page shows its file's fonts.
+    #[test]
+    fn the_preview_uses_the_fonts_of_the_file_when_the_place_does() {
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+        let bytes = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(100.0, 100.0, "")], None);
+        for (embedded, preference, used) in
+            [(Value::Null, true, true), (Value::Null, false, false), (json!(false), true, false), (json!(true), false, true)]
+        {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.session.prefs.pdf_import_embedded_fonts = preference;
+            let place = json!({"link": false, "embeddedFonts": embedded});
+            assert!(offer(&mut app, "pages.pdf", &bytes, None, Some(&place)));
+            let uses = |app: &VectorcraftApp, linked: bool| {
+                let state = app.dialogs().unwrap().with(|host| host.get::<ImportPdfDialog>().unwrap().s.clone());
+                let path = linked.then(|| "pages.pdf".to_owned());
+                State { place: Some(json!({ "link": linked })), path, ..state }.previews_file_fonts()
+            };
+            assert_eq!((uses(&app, false), uses(&app, true)), (used, true), "{embedded}, preference: {preference}");
+            // With its text given, a linked page is embedded only for outlines.
+            for (text_as, used) in [(TextAs::Text, true), (TextAs::Outlines, used)] {
+                let (place, path) = (Some(json!({"link": true})), Some("pages.pdf".to_owned()));
+                let state = State { place, path, text_as, text_as_given: true, without_file_fonts: !used, ..Default::default() };
+                assert_eq!(state.previews_file_fonts(), used, "{embedded}, preference: {preference}, {}", text_as.id());
+            }
+        }
+    }
+
+    /// The preview of a place reads the editing data of a file only when the place does: with `editingData: false`, a file
+    /// whose pages are placeholders shows why there is no picture.
+    #[test]
+    fn a_place_preview_leaves_out_the_editing_data_that_the_place_leaves_out() {
+        let mut session = Session::new();
+        session.add_document(vectorcraft_engine::doc::Document::new(100.0, 100.0), None);
+        session.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let bytes = Arc::new(fileio::encode_all(doc, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        for (editing_data, shown) in [(Value::Null, true), (json!(true), true), (json!("always"), true), (json!(false), false)] {
+            let state = State {
+                place: Some(json!({"link": false, "editingData": editing_data})),
+                name: "drawing.ai".into(),
+                file: DialogFile::new(Held::Bytes(bytes.clone()), ReadOrigin::default()),
+                page_count: 1,
+                crop: CropTo::Crop,
+                ..Default::default()
+            };
+            let error = preview_image(&mut renderer, 1.0, &page_look(), &state).err();
+            let placeholder = error.as_ref().is_some_and(|error| error.contains(&PdfError::PlaceholderOnly.to_string()));
+            assert_eq!((error.is_none(), placeholder), (shown, !shown), "{editing_data}: {error:?}");
+        }
     }
 
     #[test]

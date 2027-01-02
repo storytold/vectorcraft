@@ -334,6 +334,12 @@ fn clear_refuses_bad_params_changed_sets_and_a_running_action() {
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(current_set(&app).as_deref(), Some("Mine"));
     }
+    // The handlers refuse another key too, also in a release build, where a call of the app's own is not checked before.
+    for handler in [edits::clear, edits::reset] {
+        let error = handler(&mut app, &json!({"sets": [0]})).unwrap_err();
+        assert!(error.starts_with("unknown parameter `sets`"), "{error}");
+        assert_eq!(saved_sets(&app), before);
+    }
     let asked = json!({ "names": names });
     push_set(&mut app, "Later", vec![]);
     assert_eq!(app.run(CLEAR, asked.clone()).unwrap_err(), changed);

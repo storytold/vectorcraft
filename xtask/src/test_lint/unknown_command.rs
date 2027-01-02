@@ -82,7 +82,7 @@ pub(super) fn rows(path: &str, src: &str, m: &[u8]) -> Option<Vec<Row>> {
 }
 
 /// The literals that are patterns of a `match method { … }` in `src`: the ones of its own arms before a `=>`, a `|` or a
-/// guard.
+/// guard. A literal in a guard is none.
 fn patterns(src: &str, m: &[u8]) -> HashSet<String> {
     let dispatches: Vec<usize> = words(m, b"match", 0, m.len())
         .into_iter()
@@ -96,7 +96,10 @@ fn patterns(src: &str, m: &[u8]) -> HashSet<String> {
     let is_pattern = |open: usize, close: usize| {
         let next = &m[skip_ws(m, close + 1).min(m.len())..];
         let arm = next.starts_with(b"=>") || next.starts_with(b"if ") || next.starts_with(b"|") && !next.starts_with(b"||");
-        arm && enclosing_open(m, open).is_some_and(|at| dispatches.contains(&at))
+        // A pattern comes after the brace of the `match`, another arm, an attribute, a `|` or the `@` of a binding.
+        let before = m[..open].trim_ascii_end();
+        let begins = matches!(before.last(), Some(b'{' | b'}' | b',' | b']' | b'@')) || before.ends_with(b"|") && !before.ends_with(b"||");
+        arm && begins && enclosing_open(m, open).is_some_and(|at| dispatches.contains(&at))
     };
     literals(src, m).into_iter().filter(|&(open, close, _)| is_pattern(open, close)).map(|(.., text)| text).collect()
 }
@@ -245,7 +248,7 @@ pub(super) fn statement(m: &[u8], at: usize) -> usize {
 mod tests {
     use super::super::command_params::Known;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
-    use super::{Ids, MIRROR, PANELS, is_id, mask, rows};
+    use super::{Ids, MIRROR, PANELS, is_id, mask, patterns, rows};
 
     /// Commands as the engine declares them.
     const COMMANDS: &str = r#"
@@ -319,6 +322,30 @@ fn first() -> Option<&str> {
 
     const UNKNOWN: &str = "no command has the id `document.close`";
     const DROPPED: &str = "no command has the id `document.close`, and the refusal is dropped";
+
+    /// Each pattern of an arm is a method of the control channel: alone, beside others, with a guard, a binding or an
+    /// attribute, and after a block. A literal that a guard compares with is none, wherever it stands in the guard.
+    #[test]
+    fn a_literal_in_a_guard_is_no_pattern_of_the_control_channel() {
+        let src = r#"
+fn dispatch(method: &str) -> Reply {
+    match method {
+        "ui.first" | "ui.second" => point(),
+        "ui.guarded" if mode == "ui.compared" => text(),
+        "ui.negated" if on() && mode != "ui.refused" => { text() }
+        // Runs a menu.
+        "ui.afterBlock" if "ui.before" == mode || mode == "ui.last" => text(),
+        bound @ "ui.bound" => named(bound),
+        #[cfg(feature = "x")]
+        "ui.withAttribute" => text(),
+        _ => run(),
+    }
+}
+"#;
+        let mut found: Vec<String> = patterns(src, &mask(src)).into_iter().collect();
+        found.sort_unstable();
+        assert_eq!(found, ["ui.afterBlock", "ui.bound", "ui.first", "ui.guarded", "ui.negated", "ui.second", "ui.withAttribute"]);
+    }
 
     #[test]
     fn each_app_table_must_give_command_ids() {

@@ -770,6 +770,9 @@ impl Session {
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
+            if !self.previewing {
+                self.journal_begin_beside_step();
+            }
             self.trim_histories();
             self.after_command(Some(id));
         } else if matches!(id, "edit.undo" | "edit.redo") {
@@ -1144,8 +1147,12 @@ impl Session {
     /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
     /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
     /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+    /// An `edit.undoGroup.begin` with `documents` is left out too, because other documents can be open when the
+    /// action plays.
     pub fn action_records(id: &str, params: &Value) -> bool {
-        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
+        let names_documents = id == "edit.undoGroup.begin" && params.get("documents").is_some_and(|v| !v.is_null());
+        !names_documents
+            && !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through

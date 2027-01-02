@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string, owner?: string (a name the caller makes up for this group), joined?: n (the number that an earlier begin gave, without label and owner: begins nothing, and `open` in the reply says whether that group or step is still open, whichever document is active)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document that the edits would join (such as a number that the user drags in the Transform panel, but not typing, a drag with a tool other than the Quick Pen or a dialog's preview), so that the edits belong to that group or step → {began, number?: the number of the group that it began, joined?: the number of that group or step, when the begin opens none; a number stays the same until the group or step ends, added?: true when the open group was begun in another document and now takes the edits of the active document too} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner after they were idle for 10 seconds, and once they were idle for 60 seconds (while a request runs or waits for its answer, keys or pointer moves that a request queued wait for the window, a script or a plug-in runs, or the user drags a value in a step of the group, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string, owner?: string (a name the caller makes up for this group), documents?: [index…] (the zero-based indexes of open documents the group holds in place of the active document; a recorded action leaves it out, so a begin in a batch then takes the active document;recorded for journal playback), joined?: n (the number that an earlier begin gave, without label, owner or documents: begins nothing, and `open` in the reply says whether that group or step is still open, whichever document is active)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document that the edits would join (such as a number that the user drags in the Transform panel, but not typing, a drag with a tool other than the Quick Pen or a dialog's preview), so that the edits belong to that group or step → {began, number?: the number of the group that it began, joined?: the number of that group or step, when the begin opens none; a number stays the same until the group or step ends. A begin that joins a step returns both when no group is open: `number` is then that of a group for the documents opened while the step is open, whose edits are one undo step in each until the end with that owner, added?: true when the open group was begun in another document and now takes the edits of the active document too} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner after they were idle for 10 seconds, and once they were idle for 60 seconds (while a request runs or waits for its answer, keys or pointer moves that a request queued wait for the window, a script or a plug-in runs, or the user drags a value in a step of the group, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -751,7 +751,9 @@ fn dialog_preview_open(s: &Session) -> bool {
 fn open_step(s: &Session) -> Option<u64> {
     let st = s.active();
     let group = st.and_then(|st| st.undo_group.as_ref());
-    if let Some(begun) = s.explicit_undo_group.as_ref().filter(|_| group.is_none_or(|group| group.explicit)) {
+    // A group begun beside a step takes only the edits of the documents that have it open.
+    let holds = |begun: &ExplicitUndoGroup| group.map_or(begun.beside.is_none(), |group| group.explicit);
+    if let Some(begun) = s.explicit_undo_group.as_ref().filter(|begun| holds(begun)) {
         return Some(begun.id);
     }
     let preview = || st?.interaction.as_ref().filter(|it| s.batch_stash.is_none() && it.label != "Typing").map(|it| it.id);
@@ -765,8 +767,8 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(joined) = p.get("joined").filter(|v| !v.is_null()) {
         let number = joined.as_u64().ok_or_else(|| bad(C, "`joined` must be the number that an earlier begin gave"))?;
-        if ["label", "owner"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
-            return Err(bad(C, "`joined` goes without `label` and `owner`: it begins no group"));
+        if ["label", "owner", "documents"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(C, "`joined` goes without `label`, `owner` and `documents`: it begins no group"));
         }
         return Ok(json!({ "began": false, "open": s.step_is_open(number) }));
     }
@@ -776,24 +778,63 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
     let owner = undo_group_owner(p, C)?;
-    if owner.is_some()
-        && let Some(joined) = open_step(s)
-    {
-        let mut reply = json!({ "began": false, "joined": joined });
-        // The open group may have begun in another document, and this one was open then.
-        if s.explicit_undo_group.is_some() && s.active().is_some_and(|st| st.undo_group.is_none()) {
-            s.open_explicit_undo_group();
-            reply["added"] = json!(true);
+    let documents = if let Some(documents) = p.get("documents").filter(|v| !v.is_null()) {
+        let indexes = documents.as_array().ok_or_else(|| bad(C, "`documents` must be a list of document indexes"))?;
+        let mut included = BTreeSet::new();
+        for index in indexes {
+            let index =
+                index.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`documents` must be a list of document indexes"))?;
+            let doc = s.documents().get(index).ok_or_else(|| bad(C, format!("`documents` index {index} names no open document")))?;
+            included.insert(doc.uid);
         }
-        return Ok(reply);
+        Some(included)
+    } else {
+        None
+    };
+    s.forget_unused_undo_group();
+    let begun = s.explicit_undo_group.as_ref().map(|begun| begun.id);
+    if owner.is_some()
+        && let Some(joined) = open_step(s).or(begun)
+    {
+        return Ok(join_open_step(s, joined, label, owner));
     }
-    let id = s.explicit_undo_group.as_ref().map_or_else(new_step_id, |open| open.id);
+    let id = s.begun_undo_group().map_or_else(new_step_id, |begun| begun.id);
     let reply = if owner.is_some() { json!({ "began": true, "number": id }) } else { Value::Null };
     // A begin that names no owner joins the group that is open, which stays its owner's to end.
     let owner = owner.or_else(|| s.undo_group_owner().map(str::to_owned));
-    s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner });
-    s.open_explicit_undo_group();
+    s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner, beside: None, recorded: true });
+    if let Some(documents) = documents {
+        let outside: Vec<_> = s.documents().iter().map(|st| st.uid).filter(|uid| !documents.contains(uid)).collect();
+        s.open_undo_groups_in_new_documents(&outside);
+    } else {
+        s.open_explicit_undo_group();
+    }
     Ok(reply)
+}
+
+/// The reply to an `edit.undoGroup.begin` of `owner` whose edits belong to the open group or step with the number `joined`.
+/// The group that an earlier begin began takes in the active document. Beside another step, when no group is begun, one of
+/// `owner` begins that holds only the documents opened while the step is open, and the reply has its `number`.
+fn join_open_step(s: &mut Session, joined: u64, label: Option<String>, owner: Option<String>) -> Value {
+    let mut reply = json!({ "began": false, "joined": joined });
+    let outside = s.active().is_some_and(|st| st.undo_group.is_none());
+    match &mut s.explicit_undo_group {
+        // The open group may have begun in another document, and this one was open then.
+        Some(begun) if outside && begun.id == joined => {
+            begun.beside = None;
+            // This begin is journaled itself.
+            begun.recorded = true;
+            s.open_explicit_undo_group();
+            reply["added"] = json!(true);
+        }
+        Some(_) => {}
+        None => {
+            let id = new_step_id();
+            s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner, beside: Some(joined), recorded: false });
+            reply["number"] = json!(id);
+        }
+    }
+    reply
 }
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
@@ -808,7 +849,12 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
         s.end_undo_group(cancel);
         return Ok(json!({ "closed": closed }));
     }
-    let Some(begun) = s.explicit_undo_group.as_ref().filter(|begun| begun.owner == owner).map(|begun| begun.id) else {
+    if s.explicit_undo_group.as_ref().is_none_or(|begun| begun.owner != owner) {
+        return Ok(json!({ "ended": false }));
+    }
+    let Some(begun) = s.begun_undo_group().map(|begun| begun.id) else {
+        // No document opened in the group that was begun beside a step.
+        s.explicit_undo_group = None;
         return Ok(json!({ "ended": false }));
     };
     s.end_explicit_undo_group(cancel);
