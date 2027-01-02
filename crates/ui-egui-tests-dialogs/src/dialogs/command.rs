@@ -1313,4 +1313,87 @@ mod tests {
             assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
         }
     }
+
+    /// Rotate Bounding Box opens with `{"angle": 0}`, shows the interactive Rotate + B note, resets an edited angle
+    /// back to 0 via `ui.dialogReset`, and accepts a typed fractional angle (22.5) on OK.
+    #[test]
+    fn rotate_bounding_box_shows_note_resets_and_accepts_fraction() {
+        use craft::ui::dialog::StackDialog;
+        use egui::accesskit::Role;
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+        const NOTE: &str =
+            "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button.";
+
+        let mut app = windowed();
+        app.run("file.new", json!({})).unwrap();
+        let rect_id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [rect_id]})).unwrap();
+
+        let ctx = app.ui_ctx().clone().unwrap();
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+            ctx.enable_accesskit();
+            time.set(time.get() + 0.1);
+            crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time.get()), screen_rect: Some(viewport), ..Default::default() })
+        };
+        let locate = |app: &mut VectorcraftApp, label: &str, role: Role| {
+            frame(app, vec![]);
+            let nodes = frame(app, vec![]).platform_output.accesskit_update.unwrap().nodes;
+            let node = nodes
+                .iter()
+                .map(|(_, node)| node)
+                .find(|node| {
+                    node.role() == role
+                        && (node.label() == Some(label)
+                            || node.labelled_by().iter().any(|id| nodes.iter().any(|(key, name)| key == id && name.label() == Some(label))))
+                })
+                .unwrap_or_else(|| panic!("missing {role:?} {label}"));
+            let b = node.bounds().unwrap();
+            (pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5), b)
+        };
+        let click = |app: &mut VectorcraftApp, at: Pos2| {
+            frame(app, vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame(app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            frame(app, vec![]);
+        };
+
+        frame(&mut app, vec![]);
+        app.run("ui.paramDialog", json!({"command": "object.rotateBoundingBox", "params": {"angle": 0}})).unwrap();
+        let id = id_of(&app);
+        let (_, note_bounds) = locate(&mut app, NOTE, Role::Label);
+        assert!(note_bounds.width() > 0.0 && note_bounds.height() > 0.0, "note should be visible: {note_bounds:?}");
+
+        // Changing Angle and running Reset restores 0.
+        set(&mut app, "angle", json!(30));
+        frame(&mut app, vec![]);
+        let edited = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().json_fields().unwrap());
+        assert_eq!(edited["angle"], json!(30.0));
+        app.run("ui.dialogReset", json!({})).unwrap();
+        frame(&mut app, vec![]);
+        let reset = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().json_fields().unwrap());
+        assert_eq!(reset["angle"], json!(0.0));
+
+        // Reopen with {"angle": 0}, type 22.5 directly into the focused Angle field, and press OK.
+        answer_cancel(&mut app);
+        frame(&mut app, vec![]);
+        app.run("ui.paramDialog", json!({"command": "object.rotateBoundingBox", "params": {"angle": 0}})).unwrap();
+        let id = id_of(&app);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        frame(&mut app, vec![Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND }]);
+        frame(&mut app, vec![Event::Text(crate::testing::regional_text("22.5"))]);
+        frame(&mut app, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        frame(&mut app, vec![Event::Key { key: Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+        let (ok_pos, _) = locate(&mut app, "OK", Role::Button);
+        click(&mut app, ok_pos);
+        frame(&mut app, vec![]);
+        assert!(app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).is_none()), "OK closes the dialog");
+
+        let angle = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect_id)).unwrap().bbox_angle;
+        assert!((angle - 22.5).abs() < 1e-6, "expected box angle 22.5, got {angle}");
+    }
 }

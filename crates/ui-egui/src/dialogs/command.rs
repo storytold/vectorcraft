@@ -4,20 +4,10 @@
 
 use std::{ops::Range, sync::Arc};
 
-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{
-    Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id,
-};
-use craft::ui::display::{Shade, Text};
-use craft::ui::layout_components::Stack;
+use craft::ui::contract::Bind;
+use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
-use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
-use craft::ui::runtime::measure;
-use craft::ui::runtime::overlay::CloseReason;
-use craft::ui::runtime::words::CommonWords;
-use craft::ui::sections::{DialogRole, FooterBar, FooterButton};
-use craft::ui::style::TypeRole;
-use craft::ui::text::NumberField;
+use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -234,39 +224,31 @@ fn open_with_spacing(
     let recorded = RecordedColors::of(color_form(command), &rows, &params);
     let token = Arc::new(());
     let canvas = preview_canvas(app);
+    let dialog = {
+        let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
+        HostedParamDialog::command(&ctx, command, fields, move |fields| {
+            let dialog = ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
+                .previews_on(previews, canvas)
+                .values(Bind::bound(fields));
+            if key == ROTATE_BOUNDING_BOX {
+                dialog.footer_note(tl!(
+                    "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button."
+                ))
+            } else {
+                dialog
+            }
+        })
+        // The Preview box starts off, as production's dialogs did (#5360).
+        .preview_off()
+    };
     let ok_token = token.clone();
     let cancel_token = token.clone();
     let options = HeldOptions { cancel: Some(Box::new(move |app: &mut VectorcraftApp| cancel(app, &cancel_token))), ..Default::default() };
     let fixed_scope = (!fixed.is_empty()).then(ScopeHandle::capture_roots);
     let ok_scope = fixed_scope.clone();
-    let id = if command == ROTATE_BOUNDING_BOX && params.len() == 1 && params.get("angle").is_some_and(Value::is_number) {
-        let opening_angle = params.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
-        let dialog = RotateBoundingBoxDialog::new(command, heading_label(label), opening_angle);
-        open_held_with(
-            app,
-            dialog,
-            move |app, angle| {
-                let mut fields = DialogFields::new();
-                fields.set("angle", FieldValue::Number(*angle));
-                within(ok_scope.clone(), || confirm(app, &ok_token, &fields).map(|_| ()))
-            },
-            options,
-        )
-        .ok_or("no window")?
-    } else {
-        let dialog = {
-            let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
-            HostedParamDialog::command(&ctx, command, fields, move |fields| {
-                ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
-                    .previews_on(previews, canvas)
-                    .values(Bind::bound(fields))
-            })
-            // The Preview box starts off, as production's dialogs did (#5360).
-            .preview_off()
-        };
+    let id =
         open_held_with(app, dialog, move |app, answer| within(ok_scope.clone(), || confirm(app, &ok_token, &answer.fields).map(|_| ())), options)
-            .ok_or("no window")?
-    };
+            .ok_or("no window")?;
     app.command_dialog.open = Some(Open {
         id,
         command: command.to_string(),
@@ -964,143 +946,6 @@ const STEP_COUNTS: &[&str] = &[
 
 const ROTATE_BOUNDING_BOX: &str = "object.rotateBoundingBox";
 
-/// The `Rotate Bounding Box…` dialog: uses a custom footer stack so the interactive-tip note sits below OK and Cancel.
-struct RotateBoundingBoxDialog {
-    command: String,
-    heading: String,
-    angle: f64,
-    scope: Option<egui::Id>,
-    held: HeldAnswer<f64>,
-}
-
-impl RotateBoundingBoxDialog {
-    fn new(command: &str, heading: String, angle: f64) -> Self {
-        Self { command: command.to_owned(), heading, angle, scope: None, held: HeldAnswer::new() }
-    }
-}
-
-impl HoldsOk for RotateBoundingBoxDialog {
-    type Answer = f64;
-
-    fn held_ok(self) -> Self {
-        self
-    }
-
-    fn take_ok(&mut self) -> Option<Self::Answer> {
-        self.held.take()
-    }
-
-    fn answer_ok(&mut self, answer: Result<(), Label>) {
-        self.held.answer(answer);
-    }
-}
-
-impl StackDialog for RotateBoundingBoxDialog {
-    type Result = ();
-
-    fn id(&self) -> DialogId {
-        dialog_id(ROTATE_BOUNDING_BOX)
-    }
-
-    fn key(&self) -> Option<&str> {
-        Some(self.command.as_str())
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        let common = Env::of(ui).words::<CommonWords>();
-        let finish = self.held.is_accepted();
-        let refusal = self.held.refusal().map(|(reason, _)| reason.clone());
-        let waiting = self.held.is_waiting();
-        let mut ok_picked = false;
-        let ok_label = common.ok.clone();
-        let cancel_label = common.cancel.clone();
-        let mut angle = Some(self.angle);
-        let mut scope = self.scope;
-        let dialog = Dialog::new(self.heading.clone())
-            .automation_key(self.command.as_str())
-            .close_on_enter(false)
-            .refusal(move || refusal.clone())
-            .footer(|ui, footer| {
-                let parses = craft::ui::runtime::focus::open_scope(ui.ctx()).is_none_or(|scope| craft::ui::contract::drafts_parse(ui.ctx(), scope));
-                let mut picked = None;
-                Stack::new().show(ui, |ui, _| {
-                    let buttons = [
-                        FooterButton::new(ok_label.clone(), DialogRole::Accept).key("ok").stays_open(true).enabled(!waiting && parses),
-                        FooterButton::new(cancel_label.clone(), DialogRole::Cancel).key("cancel"),
-                    ];
-                    let out = FooterBar::buttons(buttons).enter_activates(true).show_footer(ui);
-                    picked = out.picked;
-                    Text::new(tl!(
-                        "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button."
-                    ))
-                    .role(TypeRole::Caption)
-                    .shade(Shade::Muted)
-                    .show(ui);
-                });
-                match picked {
-                    Some(0) => ok_picked = true,
-                    Some(_) => footer.request_close_as(CloseReason::Requested),
-                    None => {}
-                }
-            });
-        let shown = dialog.show(ui, |ui, cx| {
-            scope = craft::ui::runtime::focus::open_scope(ui.ctx());
-            if finish && !measure::active(ui.ctx()) {
-                cx.request_close_as(CloseReason::Activated);
-            }
-            let _ = NumberField::new(tl!("Angle:"), Bind::bound(&mut angle)).step(1.0).commit_decimals(3).scrub_by_label().show(ui);
-        });
-        self.scope = scope;
-        if let Some(value) = angle.filter(|v| v.is_finite()) {
-            self.angle = value;
-        }
-        let DialogOutput { closed, .. } = shown.output;
-        if ok_picked && !waiting {
-            self.held.file(self.angle);
-        }
-        match closed {
-            Some(CloseReason::Activated) if finish => self.held.finish().map(|_| DialogResult::Ok(())),
-            Some(_) => Some(DialogResult::Cancel),
-            None => None,
-        }
-    }
-
-    fn confirm(&mut self, ctx: &egui::Context) -> Option<()> {
-        if self.held.is_accepted() {
-            return self.held.finish().map(drop);
-        }
-        if self.scope.is_some_and(|scope| !craft::ui::contract::drafts_parse(ctx, scope)) {
-            return None;
-        }
-        if !self.held.is_waiting() {
-            self.held.file(self.angle);
-        }
-        None
-    }
-
-    fn held_state(&self) -> Option<HeldOk> {
-        self.held.state()
-    }
-
-    fn json_fields(&self) -> Option<Value> {
-        Some(serde_json::json!({ "angle": self.angle }))
-    }
-
-    fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
-        if field != "angle" {
-            return Err(FieldRefusal::Unknown.message(field));
-        }
-        let Some(angle) = value.as_f64().filter(|v| v.is_finite()) else {
-            return Err(FieldRefusal::Rejects(&value).message(field));
-        };
-        self.angle = angle;
-        if let Some(scope) = self.scope {
-            craft::ui::contract::retire_drafts(ctx, scope, None);
-        }
-        Ok(())
-    }
-}
-
 /// The params that hold text a person writes ([`step_rows`]).
 const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
 
@@ -1149,6 +994,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             let decimals = match range {
                 Some(_) if crate::menus::smart_guides::step(command).is_some() => 3,
                 Some(_) => u32::try_from(crate::addons::packaging::angle_places(n.as_f64())).unwrap_or(u32::MAX),
+                None if (command, key) == (ROTATE_BOUNDING_BOX, "angle") => 3,
                 None if whole => 0,
                 None => 3,
             };
