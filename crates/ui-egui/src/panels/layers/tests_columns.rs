@@ -73,3 +73,20 @@ fn the_lock_key_changes_only_the_rows_own_lock() {
         assert_eq!(undo_len(&panel.app()), steps + 1, "{name}");
     }
 }
+
+/// Cmd/Ctrl-click on a layer's eye switches only between Preview and Outline: the sweep's closing
+/// Commit must not also hide the layer; clicking again returns to Preview with the layer visible.
+#[test]
+fn ctrl_click_on_the_eye_toggles_only_outline() {
+    let (mut panel, [base, _, _]) = rig([false; 3]);
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        let node = app.session.active().unwrap().doc.node(base).unwrap();
+        (node.visible, !matches!(node.kind, NodeKind::Layer { preview: false, .. }))
+    };
+    assert_eq!(state(&panel), (true, true), "starts visible in preview");
+    panel.click_with("Visibility Base", Modifiers::COMMAND);
+    assert_eq!(state(&panel), (true, false), "Ctrl/Cmd-click switches to Outline, staying visible");
+    panel.click_with("Visibility Base", Modifiers::COMMAND);
+    assert_eq!(state(&panel), (true, true), "clicking again returns to Preview, still visible");
+}
