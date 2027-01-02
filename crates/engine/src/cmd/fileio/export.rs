@@ -2363,12 +2363,14 @@ fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<Node
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), to measure them. Hidden and template layers in `ids` are editing data and are left out.
-/// A template layer that holds one of the other objects shows it. It has all resources of `doc`:
-/// a file of the objects is a [`cut_out`].
+/// A template layer that holds one of the other objects shows it. Objects of an opacity mask or a symbol
+/// that is being edited are art like any other ([`Document::keep_edit_layers`]). It has all resources of
+/// `doc`: a file of the objects is a [`cut_out`].
 pub(super) fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     let mut d = doc.clone();
     let keep = ids.iter().copied().filter(|id| !doc.node(*id).is_some_and(|n| n.is_layer() && (!n.visible || n.is_template()))).collect();
     d.layers = enclosed(doc, &keep, true);
+    d.keep_edit_layers();
     d
 }
 

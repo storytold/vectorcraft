@@ -21,10 +21,12 @@ use super::{Brushes, Defs, Ref, Res, Source, Used, appearance_filter_names, node
 
 /// A copy of `doc` for a file or the clipboard, with `layers`, which hold some of its objects, in
 /// place of its own, with the threads of the frames they hold ([`crate::cmd::threads::keep_held_frames`])
-/// and with only the resources those objects use ([`with_used_resources`]).
+/// and with only the resources those objects use ([`with_used_resources`]). Objects of an opacity mask or a
+/// symbol that is being edited are art like any other in the copy ([`Document::keep_edit_layers`]).
 pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
     let mut d = doc.clone();
     d.layers = layers;
+    d.keep_edit_layers();
     crate::cmd::threads::keep_held_frames(&mut d);
     with_used_resources(d)
 }

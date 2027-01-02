@@ -1585,6 +1585,76 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
 }
 
+/// A copy that keeps the editing layers holds them after the edit modes are left out. It is a knockout page
+/// only when the document is one and all layers in the copy were drawn on that page: the layer of an edited
+/// symbol is, and the layer of an edited opacity mask is not.
+#[test]
+fn a_copy_that_keeps_the_editing_layers_leaves_the_modes() {
+    for knockout in [false, true] {
+        for (mode, with_page_art, on_page) in
+            [("mask", false, false), ("mask", true, false), ("symbol", false, true), ("symbol", true, true), ("none", false, true)]
+        {
+            let what = format!("{mode}, page art {with_page_art}, knockout {knockout}");
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.add_layer(Some("Editing"));
+            d.page_knockout = knockout;
+            match mode {
+                "mask" => d.mask_edit = Some(MaskEdit { object: NodeId(99), layer }),
+                "symbol" => d.symbol_edit = Some(symbol_edit_on(layer)),
+                _ => {}
+            }
+            if !with_page_art {
+                d.layers.retain(|l| l.id == layer);
+            }
+            let held: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
+            assert!(held.contains(&layer), "{what}");
+            d.keep_edit_layers();
+            assert!(d.mask_edit.is_none() && d.symbol_edit.is_none(), "{what}");
+            assert_eq!(d.without_edit_modes().layers.iter().map(|l| l.id).collect::<Vec<_>>(), held, "{what}");
+            assert_eq!(d.page_knockout, knockout && on_page, "{what}");
+        }
+    }
+}
+
+/// In a copy of a knockout page with the layer of an edited opacity mask, the layers of the page knock each
+/// other out and the layer of the mask knocks nothing out. A layer that sets Knockout Group itself keeps that.
+#[test]
+fn the_layer_of_an_edited_mask_stays_out_of_the_knockout_of_the_page_in_a_copy() {
+    let editing = |own: &[Knockout], mask_at: usize| {
+        let mut d = Document::new(100.0, 100.0);
+        d.layers.clear();
+        for knockout in own {
+            let id = d.add_layer(None);
+            d.node_mut(id).unwrap().knockout = *knockout;
+        }
+        let page: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
+        let layer = d.add_layer(Some("Mask"));
+        d.layers[mask_at..].rotate_right(1);
+        d.page_knockout = true;
+        d.mask_edit = Some(MaskEdit { object: NodeId(99), layer });
+        d.keep_edit_layers();
+        assert!(!d.page_knockout);
+        assert_eq!(d.layers.len(), 2, "what holds the page, and the mask");
+        let mask_index = usize::from(mask_at != 0);
+        assert_eq!((d.layers[mask_index].id, d.layers[mask_index].knockout), (layer, Knockout::Neutral));
+        (d.layers[1 - mask_index].clone(), page)
+    };
+    for (own, want) in [(Knockout::Neutral, Knockout::On), (Knockout::On, Knockout::On), (Knockout::Off, Knockout::Off)] {
+        for mask_at in [0, 1] {
+            let (layer, page) = editing(&[own], mask_at);
+            assert_eq!((layer.id, layer.knockout), (page[0], want), "{own:?}, {mask_at}");
+        }
+    }
+    // Also when the layer of the mask was moved between those of the page.
+    for mask_at in [0, 1, 2] {
+        let (layer, page) = editing(&[Knockout::Neutral, Knockout::Off], mask_at);
+        assert!(layer.is_layer() && !page.contains(&layer.id), "{mask_at}");
+        assert_eq!(layer.knockout, Knockout::On, "{mask_at}");
+        let held: Vec<_> = layer.children().unwrap().iter().map(|l| (l.id, l.knockout)).collect();
+        assert_eq!(held, [(page[0], Knockout::Neutral), (page[1], Knockout::Off)], "{mask_at}");
+    }
+}
+
 /// A symbol instance whose override paints the clipping path of its symbol's art holds art, wherever
 /// the path lies among its clip's members; one whose override paints another member doesn't by that.
 #[test]
