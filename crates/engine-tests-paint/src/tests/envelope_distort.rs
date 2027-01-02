@@ -570,6 +570,64 @@ fn pattern_fills_bend_when_asked() {
     assert!(!matches!(out[0].appearance.fill_paint(), Paint::Pattern { .. }));
 }
 
+/// In an envelope whose mesh keeps every point in place, a pattern fill shows the repeats of the flat
+/// fill, also of art that only an effect or a symbol takes out of its tile. Past the limit on tile
+/// positions it shows those of the tiles alone, as the flat fill does.
+#[test]
+fn a_bent_pattern_fill_shows_the_art_that_leaves_its_tile() {
+    let dot = |x: f64, y: f64| {
+        let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(x, y, x + 5.0, y + 5.0)), black)
+    };
+    let moved = |by: f64| {
+        let mut n = dot(0.0, 0.0);
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true });
+        n
+    };
+    let mark = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let far = |x: f64| Node::group(NodeId(0), vec![Arc::new(dot(0.0, 0.0)), Arc::new(dot(x, 12_000.0))]);
+    // (the tile's art, the art of the symbol in it, where in each 20 pt tile the fill shows the dot)
+    let rows = [
+        ("art inside the tile", dot(0.0, 0.0), dot(0.0, 0.0), 0.0),
+        ("art that stays inside the tile", moved(7.0), dot(0.0, 0.0), 7.0),
+        ("art moved by more than a tile", moved(30.0), dot(0.0, 0.0), 10.0),
+        ("art moved by more than a tile to the left", moved(-50.0), dot(0.0, 0.0), 10.0),
+        ("symbol art beside the tile", mark(), dot(30.0, 0.0), 10.0),
+        // With all of its repeats, this fill would show the far dot too, 10 pt right of the near one.
+        ("symbol art past the limit", mark(), far(12_010.0), 0.0),
+    ];
+    for (what, art, symbol, x) in rows {
+        let mut s = session();
+        let a = rect(&mut s);
+        s.edit("pattern", |d, _| {
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(symbol) });
+            let mut def = PatternDef::new("Dots", vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+            d.patterns.push(def);
+            d.node_mut(a).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots"));
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[a]);
+        let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
+        s.execute("object.envelope.options", &json!({"distortAppearance": true, "distortPatternFills": true})).unwrap();
+        // The corners of the dots that meet the fill, which covers (100, 100) to (300, 200).
+        let fill = Rect::new(100.0, 100.0, 300.0, 200.0);
+        let mut shown = vec![];
+        for n in evaluated(&s, e) {
+            n.walk(&mut |c| {
+                let Some(b) = c.path_data().and_then(|p| p.bounds()).filter(|b| b.width() < 10.0) else { return };
+                if b.intersect(fill).area() > 0.1 {
+                    shown.push((b.x0.round() as i32, b.y0.round() as i32));
+                }
+            });
+        }
+        shown.sort_unstable();
+        let expected: Vec<(i32, i32)> = (0..10).flat_map(|i| (0..5).map(move |j| (100 + 20 * i + x as i32, 100 + 20 * j))).collect();
+        assert_eq!(shown, expected, "{what}");
+    }
+}
+
 #[test]
 fn new_envelopes_distort_appearance_and_old_ones_keep_their_look() {
     let mut s = session();

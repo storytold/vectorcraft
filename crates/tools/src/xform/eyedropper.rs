@@ -1323,22 +1323,22 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     }
     // Symbol instances in the art are measured by their symbols' art.
     s.spend(1 + art_nodes + if instances { s.symbol_nodes } else { 0 })?;
-    let symbols = doc.symbol_boxes();
+    let (symbols, brushes) = (doc.symbol_boxes(), vectorcraft_effects::preview::BrushBoxes::default());
     // Geometry effects can move the art, except in Outline mode, which samples it without them.
     let measure = |a: &Node| {
         if s.opts.outline {
             return (a.visual_bounds_with(&symbols), None);
         }
-        let boxes = vectorcraft_effects::preview::art_and_painted_bounds(&symbols, a);
+        let boxes = vectorcraft_effects::preview::art_and_painted_bounds(&symbols, &brushes, a);
         (boxes.art, boxes.painted)
     };
     let (bounds, painted): (Vec<Option<Rect>>, Vec<Option<Rect>>) = def.art.iter().filter(|a| a.visible).map(|a| measure(a)).unzip();
     let reaches = |m: Affine| bounds.iter().any(|b| b.is_none_or(|b| m.transform_rect_bbox(b).inflate(1e-6, 1e-6).contains(q)));
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
     let own = def.art_bounds();
-    // The canvas lists its tiles by the boxes of all that the art paints, raster effects included.
-    // The boxes here include those effects too, with less room for a blur. Outline mode leaves the
-    // effects out.
+    // The canvas lists its tiles by the boxes of all that the art paints, with the room of its raster
+    // effects and its brush art. These boxes have the same room, so a pattern past the limit on tile
+    // positions is past it here too. Outline mode leaves the effects out.
     let outside = |b: &Rect| !def.tile.contains_rect(*b) && own.is_none_or(|own| !own.contains_rect(*b));
     let painted: Vec<Rect> = if s.opts.outline {
         bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
@@ -4569,6 +4569,35 @@ mod tests {
             let (s, p) = (Selection::default(), paint());
             let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
             assert_eq!((at(165.0), at(175.0)), (None, Some("#00ff00".into())), "moved by {by} pt");
+        }
+    }
+
+    /// A blur beside moved art takes the pattern past the limit on tile positions in a sample exactly when
+    /// its room on the canvas does, which is 1.5 times its radius. The moved art then shows in neither.
+    #[test]
+    fn art_moved_beside_a_large_blur_samples_as_the_canvas_draws_it() {
+        use craft_geom::Rect;
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+        let art = |r: Rect, effect: &str, params: serde_json::Value| {
+            let mut n = (*filled_rect(r, green.clone())).clone();
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+            Arc::new(n)
+        };
+        // On the 4 by 2 pt tile, a box that is 1,100 pt wide and high takes about 150,000 positions and
+        // one of 1,650 pt about 340,000. The limit is 250,000.
+        for (radius, color) in [(1.0, Some("#00ff00")), (550.0, None)] {
+            let (mut d, id) = doc_with_rect();
+            let speck = art(Rect::new(0.2, 0.2, 0.8, 0.8), "blur.gaussian", json!({"radius": radius}));
+            // The square fills the left half of its tile. The effect moves it over the right half of the next one.
+            let moved = art(Rect::new(0.0, 0.0, 2.0, 2.0), "distort.transform", json!({"moveH": 6}));
+            let mut def = vectorcraft_doc::PatternDef::new("Blurred", vec![speck, moved]);
+            def.tile = Rect::new(0.0, 0.0, 4.0, 2.0);
+            d.patterns.push(def);
+            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Blurred"));
+            let (s, p) = (Selection::default(), paint());
+            let sampled = sample_color_at(&cx(&d, &s, &p), Point::new(151.0, 151.0)).map(|c| c.to_hex());
+            assert_eq!(sampled.as_deref(), color, "a blur of {radius} pt");
         }
     }
 

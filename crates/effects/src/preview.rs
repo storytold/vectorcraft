@@ -547,19 +547,31 @@ fn shown_box_in(drawn: &Drawn, shown: &Node, a: Affine, m: Measure) -> Option<Re
 pub struct ArtAndPainted {
     /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
     pub art: Option<Rect>,
-    /// The box with what they paint, as [`bounds_in_with`] gives for Use Preview Bounds.
+    /// The box with its brush art and the room that the renderer leaves for its raster effects
+    /// ([`BlurReach::Room`]), which decides which tiles of a pattern the canvas draws.
     pub painted: Option<Rect>,
 }
 
-/// The [`ArtAndPainted`] boxes of `n`.
-pub fn art_and_painted_bounds(symbols: &SymbolBoxes, n: &Node) -> ArtAndPainted {
-    let (drawn, a) = (Drawn::new(symbols), Affine::IDENTITY);
+/// The [`ArtAndPainted`] boxes of `n`, with the brush art that `brushes` makes
+/// ([`shown_bounds_in_with`]).
+pub fn art_and_painted_bounds(symbols: &SymbolBoxes, brushes: &BrushBoxes, n: &Node) -> ArtAndPainted {
+    let (drawn, a) = (Drawn { blurs: BlurReach::Room, ..Drawn::with_brushes(symbols, brushes) }, Affine::IDENTITY);
     let m = Measure { preview: true, glyphs: false };
     let art = drawn.next().drawn_art(n);
     let shown = art.as_ref().unwrap_or(n);
-    let own = shown_box_in(&drawn, shown, a, m);
+    let own = drawn.with_shown_brushes(n, a, shown_box_in(&drawn, shown, a, m));
     let painted = drawn.with_raster_reach(n, a, own, &|c| drawn_box_in(&drawn, c, a, m));
     ArtAndPainted { art: shown.visual_bounds_with(symbols), painted }
+}
+
+/// The box of what each visible object of a pattern tile's `art` paints ([`ArtAndPainted::painted`]),
+/// for [`vectorcraft_doc::PatternDef::offsets_as_drawn`]. A box that is not finite is left out.
+pub(crate) fn painted_tile_boxes(doc: &Document, art: &[Arc<Node>]) -> Vec<Rect> {
+    crate::geometry::measuring_effects(|| {
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let painted = |n: &Arc<Node>| art_and_painted_bounds(&symbols, &brushes, n).painted;
+        art.iter().filter(|n| n.visible).filter_map(painted).filter(Rect::is_finite).collect()
+    })
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached
@@ -1447,7 +1459,7 @@ impl RasterBounds {
 /// clipping mask. `blurs` says how far the blurs in it reach.
 fn spread_stack(fx: &[RasterFx], r: RasterBounds, clip: Option<RasterBounds>, a: Affine, ppi: f64, blurs: BlurReach) -> RasterBounds {
     let spread = |(s, clip): (RasterBounds, Option<RasterBounds>), fx: &RasterFx| {
-        if fx.is_below() && !reaches(fx) {
+        if fx.is_below() && !reaches(fx) && !matches!(blurs, BlurReach::Room) {
             // It paints nothing, and still gives the next ones more room.
             return (RasterBounds { extent: s.grown_extent(fx, ppi), ..s }, clip);
         }
@@ -1479,6 +1491,10 @@ enum BlurReach {
     /// As far as the renderer draws it ([`RasterFx::outset`]), with the growth of an Outer Glow's
     /// silhouette ([`RasterFx::silhouette_growth`]).
     Drawn,
+    /// As [`Self::Drawn`], with the same room on all sides of the paint for each effect
+    /// ([`RasterFx::spread`]), also for a shadow that falls on one side and for one at zero opacity: the
+    /// box by which the renderer decides what it draws. For the frame of the document only.
+    Room,
 }
 
 impl BlurReach {
@@ -1486,7 +1502,7 @@ impl BlurReach {
     fn of(self, blur: f64) -> f64 {
         match self {
             BlurReach::Preview => blur,
-            BlurReach::Drawn => 1.5 * blur,
+            BlurReach::Drawn | BlurReach::Room => 1.5 * blur,
         }
     }
 }
@@ -1498,11 +1514,12 @@ fn spread_in(fx: &RasterFx, r: Rect, a: Affine, blurs: BlurReach, line: f64) -> 
     let linear = [p, q, s, t] == [1.0, 0.0, 0.0, 1.0];
     let grow = |r: Rect, d: f64| grown_in(r, d, a);
     match fx {
+        fx if matches!(blurs, BlurReach::Room) => fx.spread(r, line),
         RasterFx::DropShadow { dx, dy, blur, .. } => r.union(grow(r + Vec2::new(p * dx + s * dy, q * dx + t * dy), blurs.of(*blur))),
         RasterFx::OuterGlow { blur, .. } => {
             let silhouette = match blurs {
                 BlurReach::Preview => r,
-                BlurReach::Drawn => grown_square_in(r, fx.silhouette_growth(line), a),
+                BlurReach::Drawn | BlurReach::Room => grown_square_in(r, fx.silhouette_growth(line), a),
             };
             grow(silhouette, blurs.of(*blur))
         }
@@ -4673,27 +4690,33 @@ mod tests {
         }
     }
 
-    /// The two boxes measured together are those that each measurement gives alone: a Transform effect
-    /// moves both, and only the painted one takes in a drop shadow.
+    /// Of the two boxes measured together, a Transform effect moves both, and only the painted one takes
+    /// in the room of a drop shadow and a blur, which is the same on all sides.
     #[test]
-    fn the_art_and_painted_boxes_match_separate_measurements() {
+    fn the_painted_box_takes_in_the_room_of_raster_effects() {
         let doc = Document::new(400.0, 300.0);
-        let symbols = doc.symbol_boxes();
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
         let moved = ("distort.transform", serde_json::json!({"moveH": 90}));
         let shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0}));
-        for (effects, art_right, painted_right) in
-            [(vec![], 10.0, 10.0), (vec![moved.clone()], 100.0, 100.0), (vec![shadow.clone()], 10.0, 40.0), (vec![moved, shadow], 100.0, 130.0)]
-        {
+        let blur = ("blur.gaussian", serde_json::json!({"radius": 20}));
+        for (effects, art_x, room) in [
+            (vec![], 0.0, 0.0),
+            (vec![moved.clone()], 90.0, 0.0),
+            (vec![shadow.clone()], 0.0, 30.0),
+            (vec![blur], 0.0, 30.0),
+            (vec![moved, shadow], 90.0, 30.0),
+        ] {
             let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
             let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
             n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
             for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
-                let boxes = art_and_painted_bounds(&symbols, &n);
-                assert_eq!(boxes.art, visual_bounds(&symbols, &n));
-                assert_eq!(boxes.painted, bounds_in_with(&symbols, &n, Affine::IDENTITY, Measure { preview: true, glyphs: false }));
-                let right = |b: Option<Rect>| b.unwrap().x1;
-                assert!((right(boxes.art) - art_right).abs() < 1e-6, "{boxes:?}");
-                assert!((right(boxes.painted) - painted_right).abs() < 1.0, "{boxes:?}");
+                let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
+                let art = Rect::new(art_x, 0.0, art_x + 10.0, 10.0);
+                for (found, expected) in [(boxes.art, art), (boxes.painted, art.inflate(room, room))] {
+                    let found = found.unwrap();
+                    let off = farthest_side(found, expected).max(farthest_side(expected, found));
+                    assert!(off < 1e-6, "{found:?} for {expected:?}");
+                }
             }
         }
     }

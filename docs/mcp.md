@@ -4129,6 +4129,10 @@ that is not a whole number, is refused; a lossless file ignores `quality`. A Web
 JPEG XL (`{"format": "jxl"}`) is always lossless: 8 bits a channel in sRGB, with the transparency. It has no options of
 its own. An export less than 2 pixels wide or high is refused.
 
+Exports to pixel formats warn once when a pattern fill in the picture is missing repeats of art that effects, symbols or
+brushes take out of its tile. This happens when one period of the tiles would need more than 250,000 positions, or copies
+with more than 10,000,000 objects and points. `document.exportForWeb` and Export for Screens give the same warning.
+
 GIF and PNG-8 exports take Save for Web's `transparencyDither` (`none`, the default, `diffusion`, `pattern` or `noise`)
 and `transparencyDitherAmount` (0 to 100, default 100) next to `dither` and `ditherAmount`, and they change the file as
 in `document.exportForWeb`: with `transparency` on, some partly transparent pixels become transparent and the rest keep
@@ -33282,7 +33286,8 @@ art, for an instance that has geometry or raster effects on its fill or stroke. 
 pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
 bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
 on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
-a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+a pattern fill. Art that an effect, a symbol or a brush takes out of its tile shows in the same repeats as in a fill
+without an envelope. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
 part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph

@@ -15,6 +15,7 @@
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
 //! - `outlines`: type as outlines in all the art of a document read from an editor's own copy.
+//! - `pattern_repeats`: the warning of raster files about a pattern fill that lacks repeats of its art.
 //! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
@@ -75,6 +76,10 @@ mod naming;
 mod native;
 mod outlines;
 mod own_file;
+mod pattern_repeats;
+pub(crate) use pattern_repeats::repeats_left_out_warning;
+#[cfg(test)]
+pub(crate) use pattern_repeats::{PATTERN_REPEATS_LEFT_OUT, shadowed_tile_fill};
 pub mod pdf;
 mod pdfimport;
 pub mod progress;

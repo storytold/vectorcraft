@@ -164,7 +164,9 @@ pub fn clip_region_hooks(symbols: Option<&Document>) -> Hooks<'_> {
 /// to bend. `art` evaluates the tile's art where the pattern stores it, which cuts the symbols in it
 /// at the size they have there. Their art keeps its own origin ([`Mounted`]), as the fill that places
 /// the tile is rebased already. Everything in a tile then scales with the pattern, as the canvas
-/// draws it. `reserve` is charged for the objects of the tiles before they are made.
+/// draws it. The tiles are those that the canvas draws there, also where only an effect, a symbol or a
+/// brush takes the art of a tile into `region`. `reserve` is charged for the objects of the tiles before
+/// they are made.
 pub(crate) fn warp_tiles(
     doc: Option<&Document>,
     name: &str,
@@ -178,7 +180,13 @@ pub(crate) fn warp_tiles(
         let _origin = Mounted::enter(Vec2::ZERO);
         crate::geometry::with_outlines_placed(xf, || art(n))
     };
-    doc?.pattern(name)?.instances_in_for_warp_reserving(xf, region, scaling, &art, reserve)
+    let doc = doc?;
+    // The evaluated art is measured where the pattern stores it, as `art` evaluates it.
+    let painted = |art: &[Arc<Node>]| {
+        let _origin = Mounted::enter(Vec2::ZERO);
+        crate::preview::painted_tile_boxes(doc, art)
+    };
+    doc.pattern(name)?.instances_in_for_warp_reserving(xf, region, scaling, &art, painted, reserve)
 }
 
 /// [`outline_object`], with the art of a symbol instance rebased to `origin`. Its 9-slice cells are

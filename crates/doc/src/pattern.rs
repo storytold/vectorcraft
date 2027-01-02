@@ -539,6 +539,20 @@ impl PatternDef {
         let offsets = self.offsets_in(region, &boxes, &ranges);
         self.copies_fit(offsets.len()).then_some(offsets)
     }
+
+    /// Whether the `painted` boxes show art from more instances in a whole [period](Self::period) than
+    /// those of [`Self::offsets_covering`], and [`Self::offsets_reaching`] leaves them out because the
+    /// period with them is past a limit.
+    pub fn leaves_out_painted(&self, painted: &[Rect]) -> bool {
+        let (w, h) = self.period();
+        let period = Rect::new(0.0, 0.0, w, h);
+        let Some((own, own_ranges)) = self.covering_ranges(period) else { return false };
+        // The boxes that the art's own box does not hold take the positions past the limit.
+        let Some((boxes, ranges)) = self.ranges_reaching(period, painted) else { return true };
+        let count = self.offsets_in(period, &boxes, &ranges).len();
+        !self.copies_fit(count) && count > self.offsets_in(period, &own, &own_ranges).len()
+    }
+
     /// The offsets in `ranges` at which one of `boxes` touches `region` ([`Self::ranges_reaching`]),
     /// in paint order.
     fn offsets_in(&self, region: Rect, boxes: &[Rect], ranges: &[IndexRange]) -> Vec<Vec2> {
@@ -760,41 +774,51 @@ impl PatternDef {
     /// cloning it. `None` when the expansion has no room for the art or the tiles, for a fill that
     /// needs too many tiles ([`Self::exceeds_tile_limit`]), and when the tiles are too detailed, as
     /// stored ([`Self::copies_fit`]) or as evaluated, so the caller keeps the pattern fill. A placement
-    /// that can't be inverted lays none.
+    /// that can't be inverted lays none. The tiles are those of [`Self::offsets_covering`].
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>, art: crate::live::TileArt) -> Option<Vec<Node>> {
-        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| true)
+        self.instances_in_for_warp_reserving(paint_xf, region, scaling, art, |_| Vec::new(), |_| true)
     }
 
-    /// [`Self::instances_in_for_warp`] with `reserve` also charged for the tiles' objects: those of the
-    /// art as it is stored before it is evaluated, and what evaluating adds to them before any tile
-    /// is cloned. `None` also when it refuses.
+    /// [`Self::instances_in_for_warp`] with the instances that only the painted art shows in
+    /// `region` too ([`Self::offsets_as_drawn`]): `painted` measures the box of what each evaluated
+    /// object paints with its effects, once, in the art's coordinates. `None` also when a whole period
+    /// with these instances fits the limits and `region` with them does not. `reserve` is charged for
+    /// the objects of the tiles: those of the art as it is stored before it is evaluated, and, before
+    /// any tile is cloned, what evaluating adds to them and the objects of the tiles that the painted
+    /// boxes add. `None` also when it refuses.
     pub fn instances_in_for_warp_reserving(
         &self,
         paint_xf: Affine,
         region: Rect,
         scaling: impl Into<Scaling>,
         art: crate::live::TileArt,
+        painted: impl Fn(&[Arc<Node>]) -> Vec<Rect>,
         reserve: impl Fn(usize) -> bool,
     ) -> Option<Vec<Node>> {
         if self.exceeds_tile_limit(paint_xf, region) {
             return None;
         }
-        let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        if offsets.is_empty() {
+        let near = paint_xf.inverse().transform_rect_bbox(region);
+        let covering = self.offsets_covering(near).len();
+        if covering == 0 {
             return Some(vec![]);
         }
-        if !self.copies_fit(offsets.len()) {
+        if !self.copies_fit(covering) {
             return None;
         }
         let size = |art: &[Arc<Node>], of: fn(&Node) -> usize| art.iter().map(|a| of(a)).fold(0usize, usize::saturating_add);
         // Evaluating the art spends its work an object at a time, which is lost where the tiles then
         // do not fit: look for room for the tiles first.
-        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), offsets.len())?;
+        let work = crate::live::TileWork::start(|| size(&self.art, crate::live::placement_size), covering)?;
         let stored = size(&self.art, Node::count_with_masks);
-        if !reserve(stored.saturating_mul(offsets.len())) {
+        if !reserve(stored.saturating_mul(covering)) {
             return None;
         }
+        let refusals = crate::live::generation_refusals();
         let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
+        // Measuring evaluates the effects that are left on the art again.
+        let boxes = crate::live::without_second_charge(refusals, || painted(&art));
+        let offsets = self.offsets_as_drawn(near, &boxes)?;
         if !art_copies_fit(&art, offsets.len()) {
             return None;
         }
@@ -803,7 +827,8 @@ impl PatternDef {
         let objects = size(&art, Node::count);
         let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
         let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
-        let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
+        let more = stored.saturating_mul(offsets.len().saturating_sub(covering));
+        let fits = work_fits && reserve(added.saturating_mul(offsets.len()).saturating_add(more));
         fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
 
@@ -8315,6 +8340,37 @@ mod tests {
         }
     }
 
+    /// Repeats count as left out only where a painted box outside the art shows them and takes a period
+    /// past a limit: on positions, or on copies of the art.
+    #[test]
+    fn repeats_are_left_out_where_painted_boxes_pass_a_limit() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let points: Vec<Point> = (0..4_000).map(|i| Point::new(f64::from(i % 2) * 10.0, 5.0)).collect();
+        let detailed = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let heavy = PatternDef { tile: def.tile, ..PatternDef::new("p", vec![Arc::new(Node::path(NodeId(1), detailed, Appearance::default()))]) };
+        let (near, past) = (Rect::new(-10.0, 0.0, 20.0, 10.0), Rect::new(-3_000.0, -3_000.0, 3_000.0, 3_000.0));
+        // A period with this box takes about 10,000 tiles: few positions, but many copies of detailed art.
+        let wide = Rect::new(0.0, 0.0, 1_000.0, 1_000.0);
+        let unbounded = Rect::new(0.0, 0.0, f64::INFINITY, 10.0);
+        let rows = [
+            ("no box", &def, vec![], false),
+            ("a box inside the tile", &def, vec![Rect::new(2.0, 2.0, 8.0, 8.0)], false),
+            ("a box over the tiles beside it", &def, vec![near], false),
+            ("a box past the positions", &def, vec![near, past], true),
+            ("a box without an end", &def, vec![unbounded], false),
+            ("plain art over many tiles", &def, vec![wide], false),
+            ("detailed art over the tiles beside it", &heavy, vec![near], false),
+            ("detailed art over many tiles", &heavy, vec![wide], true),
+        ];
+        let period = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (what, def, painted, expected) in rows {
+            assert_eq!(def.leaves_out_painted(&painted), expected, "{what}");
+            if expected {
+                assert_eq!(def.offsets_reaching(period, &painted), def.offsets_covering(period), "{what}");
+            }
+        }
+    }
+
     /// Separate painted boxes can add repeats even when their enclosing box exceeds the position limit.
     #[test]
     fn diagonally_separated_painted_boxes_add_their_own_repeats() {
@@ -8434,11 +8490,42 @@ mod tests {
         let past = Rect::new(0.0, 0.0, 470.0, 47_110.0);
         let as_stored = |a: &Node| Some(a.clone());
         assert!(def.instances_in_for_warp(Affine::IDENTITY, past, false, &as_stored).is_none());
-        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| true).is_none());
+        assert!(def.instances_in_for_warp_reserving(Affine::IDENTITY, past, false, &as_stored, |_| Vec::new(), |_| true).is_none());
         let near = Rect::new(1.0, 1.0, 9.0, 9.0);
         assert_eq!(def.instances_in_for_warp(Affine::IDENTITY, near, false, &as_stored).map(|tiles| tiles.len()), Some(1));
-        assert_eq!(def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| true).map(|tiles| tiles.len()), Some(1));
+        let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, near, false, &as_stored, |_| Vec::new(), |_| true);
+        assert_eq!(tiles.map(|tiles| tiles.len()), Some(1));
         assert!(def.instances_in(Affine::IDENTITY, past).is_empty());
+    }
+
+    /// An envelope gets the tiles whose painted boxes touch the region too, and its caller is charged
+    /// for them. With boxes too large for a whole period it gets the tiles of the art alone, and where
+    /// only the region is too large it gets none.
+    #[test]
+    fn a_warp_takes_the_tiles_that_painted_boxes_add() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let as_stored = |a: &Node| Some(a.clone());
+        let placed = |region: Rect, painted: Rect| {
+            let charged = std::cell::Cell::new(0);
+            let reserve = |count: usize| {
+                charged.set(charged.get() + count);
+                true
+            };
+            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, region, false, &as_stored, |_| vec![painted], reserve);
+            (tiles.map(|tiles| tiles.len()), charged.get())
+        };
+        let near = Rect::new(1.0, 1.0, 9.0, 9.0);
+        let rows = [
+            (near, Rect::new(2.0, 2.0, 8.0, 8.0), (Some(1), 1)),
+            // The tile to the left paints into the region.
+            (near, Rect::new(10.0, 0.0, 20.0, 10.0), (Some(2), 2)),
+            (near, Rect::new(0.0, 0.0, 6_000.0, 6_000.0), (Some(1), 1)),
+            // 40 by 40 tiles, which the painted box widens by 480 in each direction.
+            (Rect::new(0.0, 0.0, 400.0, 400.0), Rect::new(0.0, 0.0, 4_800.0, 4_800.0), (None, 1_600)),
+        ];
+        for (region, painted, expected) in rows {
+            assert_eq!(placed(region, painted), expected, "{region:?} with {painted:?}");
+        }
     }
 
     /// A caller is charged for the tiles' objects as the art is stored before it is evaluated, and
@@ -8459,7 +8546,8 @@ mod tests {
                 charged.borrow().iter().sum::<usize>() <= room
             };
             evaluated.set(0);
-            let tiles = def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, reserve);
+            let tiles =
+                def.instances_in_for_warp_reserving(Affine::IDENTITY, Rect::new(1.0, 1.0, 19.0, 19.0), false, &grouped, |_| Vec::new(), reserve);
             (tiles.map(|tiles| tiles.len()), charged.into_inner(), evaluated.get())
         };
         assert_eq!(placed(8), (Some(4), vec![4, 4], 1));

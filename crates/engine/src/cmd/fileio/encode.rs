@@ -2311,6 +2311,10 @@ fn with_drawing_notes(doc: &Document, f: &Format, base: LinkBase<'_>, encode: im
     if !matches!(f.id, "vectorcraft" | "template" | "ai" | "ait" | "pdf" | "eps" | "svg" | "svgz") {
         enc.add_warnings(crate::cmd::rasterfx::cut_brush_warning(cut_before));
     }
+    if f.raster {
+        let repeats = super::repeats_left_out_warning(doc, enc.areas.as_deref());
+        enc.add_warnings(repeats);
+    }
     // Formats that draw type: missing fonts come out in the fallback font. The encoders of PSD, PDF,
     // SVG, EPS and legacy .ai check the type they write themselves.
     if (f.raster && f.id != "psd") || matches!(f.id, "emf" | "wmf" | "pict" | "hpgl" | "cmx") {
