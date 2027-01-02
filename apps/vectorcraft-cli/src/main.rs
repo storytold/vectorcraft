@@ -344,6 +344,8 @@ fn main() -> ExitCode {
 /// `VECTORCRAFT_CONFIG_DIR` apply as they do there. `document.installFont` installs into the font store the Craft apps
 /// share.
 fn with_stores(mut h: Headless) -> Headless {
+    // Before the Color Settings, which may name an installed profile.
+    vectorcraft_engine::store::configure_os_color_profiles(true);
     prefs_dir::attach_scripts_dir(&mut h.session);
     prefs_dir::attach_startup_scripts_dir(&mut h.session);
     prefs_dir::attach_script_data(&mut h.session);
@@ -352,6 +354,10 @@ fn with_stores(mut h: Headless) -> Headless {
     prefs_dir::attach_proof_setups(&mut h.session);
     prefs_dir::attach_profile_store(&mut h.session);
     prefs_dir::attach_color_settings(&mut h.session);
+    // No window shows the message about saved Color Settings that can't be used.
+    for toast in h.session.take_toasts() {
+        errln!("vectorcraft-cli: warning: {}", toast.message);
+    }
     prefs_dir::attach_plugin_store(&mut h.session);
     prefs_dir::attach_pdf_preset_store(&mut h.session);
     prefs_dir::attach_custom_dictionary(&mut h.session);
@@ -367,8 +373,17 @@ fn in_system_region(mut h: Headless) -> Headless {
     h
 }
 
-/// A headless session with a new document, confined to the agent folders `roots`: none of the user's stores.
+/// A headless session that opens a file for a command that keeps nothing: none of the user's stores, and the color
+/// profiles installed in the operating system, which the file may be assigned.
+fn file_session() -> Headless {
+    vectorcraft_engine::store::configure_os_color_profiles(true);
+    Headless::new()
+}
+
+/// A headless session with a new document, confined to the agent folders `roots`: none of the user's stores, and no
+/// color profiles installed in the operating system for the rest of the process.
 fn confined(roots: Arc<AutomationRoots>) -> Headless {
+    vectorcraft_engine::store::configure_os_color_profiles(false);
     in_system_region(Headless::with_document()).with_automation_roots(Some(roots))
 }
 
@@ -546,7 +561,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     if template && (artboard.is_some() || range.is_some()) {
         return Err("a .ait template holds every artboard: --artboard and --range don't apply".into());
     }
-    let mut h = Headless::new();
+    let mut h = file_session();
     let opened = if editing_data || legacy_names.is_some() {
         let mut params = json!({"path": input});
         if editing_data {
@@ -688,7 +703,7 @@ fn with_pixel_scale(mut params: Value, path: &str, size: &RasterSize) -> Value {
 
 fn info(args: &[String]) -> Result<(), String> {
     let file = args.first().ok_or("info needs a FILE")?;
-    let mut h = Headless::new();
+    let mut h = file_session();
     let opened = h.call("app.open", json!({"path": file})).map_err(|e| format!("open {file}: {e}"))?;
     let base = h.call("engine.execute", json!({"command": "file.info", "params": {}}))?;
     let doc = h.session.doc().map_err(|e| e.to_string())?.doc.clone();
@@ -755,7 +770,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         return write_thumbnail(input, output, &png);
     }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
-    let mut h = Headless::new();
+    let mut h = file_session();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
     let doc = &h.session.doc().map_err(|e| e.to_string())?.doc;
     let left_out = vectorcraft_render::made_art_left_out();
@@ -1117,7 +1132,7 @@ fn bench(args: &[String]) -> Result<(), String> {
         }
     }
     let file = file.ok_or("bench needs a FILE")?;
-    let mut hl = Headless::new();
+    let mut hl = file_session();
     hl.call("app.open", json!({ "path": file })).map_err(|e| format!("open {file}: {e}"))?;
     let doc = hl.session.doc().map_err(|e| e.to_string())?.doc.clone();
     let b = doc.artboards.first().map(|a| a.rect).ok_or("document has no artboard")?;
@@ -1155,6 +1170,17 @@ mod live_config_tests {
             assert_eq!(launch_variables(channel), ["VECTORCRAFT_CONFIG_DIR"], "{channel:?}");
         }
         assert_eq!(launch_variables(Some("nightly-v1")), <[&str; 0]>::default());
+    }
+
+    /// Opening a file for a command lists the installed color profiles. An `mcp` session inside folders lists none.
+    #[test]
+    fn a_confined_session_lists_no_installed_profiles() {
+        use vectorcraft_color::cms::installed;
+        let _ = file_session();
+        assert_eq!(installed::folders(), installed::os_folders());
+        assert!(!installed::folders().is_empty());
+        let _ = confined(AutomationRoots::none());
+        assert_eq!(installed::folders(), Vec::<std::path::PathBuf>::new());
     }
 
     // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets

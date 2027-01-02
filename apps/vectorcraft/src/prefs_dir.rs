@@ -63,7 +63,8 @@ pub fn attach_profile_store(session: &mut vectorcraft_engine::Session) {
 }
 
 /// Make Edit › Color Settings kept in `Color Settings.json` the active ones (#6335), and keep them
-/// there when they change. After [`attach_profile_store`]: they may name a loaded profile.
+/// there when they change. After [`attach_profile_store`] and
+/// [`vectorcraft_engine::store::configure_os_color_profiles`]: they may name a loaded or an installed profile.
 pub fn attach_color_settings(session: &mut vectorcraft_engine::Session) {
     if let Some(path) = store_dir("Color Settings.json") {
         session.attach_color_settings(path);

@@ -3718,6 +3718,19 @@ styles and brushes.
 `color.removeProfile`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`, `view.overprintPreview`,
 `view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as `"bpc": "no"`, `"on": 1`,
 `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
+`color.installedProfiles {kind?, rescan?}` lists the RGB and CMYK ICC profiles installed in the operating system:
+`{profiles: [{name, kind, path}], folders, warnings}`. `kind` is `"rgb"` or `"cmyk"`, and a param of the wrong type is an error.
+The folders are `%SystemRoot%\System32\spool\drivers\color` on Windows, the `ColorSync/Profiles` folders of `/System/Library`,
+`/Library` and `~/Library` on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and
+`~/.color/icc` on Linux, each with up to 3 levels of subfolders. They are read at most every 5 seconds, or at once with `rescan: true`,
+which reads every file again. One reading looks at 100,000 entries and 1,000 files of up to 32 MB each; `warnings` says what was left
+out or could not be read, and the Separations Preview panel shows the same warnings. Edit › Color Settings, Assign Profile, Document
+Setup, Proof Setup and the profile lists of the export dialogs offer these profiles, and every command that takes a profile
+name accepts them. `edit.colorSettings` marks them with `"system": true`. A built-in profile or one of `color.loadProfile` keeps its name over an
+installed one. A profile that is in use stays as it was first read until the app starts again. A native file that carries a
+profile with the name of an installed one, but other contents, keeps its own. Installed profiles are not listed in the web build,
+in an `mcp` session that runs without a window, in an app started with `--control`, and in a window that agents may use; that
+window lists them again at the next start after agents are turned off.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded, or that only an open document carries, is an error), `preserveNumbers` sends the colors' numbers in the document's
@@ -5387,12 +5400,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   copy is what counts: the original may move or be deleted. A file with the same name as a working profile must
   match that working space. If the color space differs, the command reports an error and keeps the existing
   registration and copy. `color.removeProfile {name}` forgets a profile and its
-  copy (not while it is a working space).
+  copy (not while it is a working space). A profile installed in the operating system is removed there.
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
   settings again at the next start, after the profiles above are registered (#6335). Saved settings that name a
-  profile that is no longer there, or a damaged file, leave the defaults (logged), and the next change writes over
-  the file; settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
+  profile that is no longer there, or a damaged file, leave the defaults (logged; the desktop app shows a
+  message that names the profile, and `vectorcraft-cli` prints it on stderr), and the next change writes over the file; settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
   `preserveEmbedded`, `convert`) and `cmykPolicy` (the same and `preserveNumbers`) decide what `document.open`,
   `file.newFromTemplate` and `file.revert` do with an RGB or CMYK profile the file is tagged with that is not the
   working space: keep it, take it off and keep the color numbers (`off`, `preserveNumbers`), or convert the colors

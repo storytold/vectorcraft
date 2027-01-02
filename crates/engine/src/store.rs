@@ -56,6 +56,7 @@ use vectorcraft_plugins::storage::{self, Meter, Storage, StorageError};
 
 use crate::Session;
 use crate::cmd::pdfcmds::{PRESET_FORMAT, PresetFile};
+use crate::cmd::toast::{Level, Toast};
 
 pub mod grant_keys;
 
@@ -206,6 +207,33 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
             None
         }
     }
+}
+
+/// List the color profiles installed in the operating system from now on (`listed`), or stop for the
+/// rest of the process. Call it before anything names a profile, and with `false` before automation
+/// that is confined to folders runs its first command. Profiles already in use stay in use.
+pub fn configure_os_color_profiles(listed: bool) {
+    use vectorcraft_color::cms::installed;
+    static SETUP: std::sync::Once = std::sync::Once::new();
+    if listed {
+        SETUP.call_once(|| installed::use_folders(installed::os_folders()));
+    } else {
+        installed::disable_for_process();
+    }
+}
+
+/// The message about saved Color Settings that can't be used, which names the first working profile
+/// that is not available, without control characters and cut to 120 characters.
+fn unusable_color_settings(settings: &vectorcraft_color::cms::ColorSettings) -> String {
+    use vectorcraft_color::cms::{ProfileKind, check_profile};
+    let spaces = [(&settings.rgb, ProfileKind::Rgb), (&settings.cmyk, ProfileKind::Cmyk)];
+    spaces.into_iter().find(|(name, kind)| check_profile(name, *kind).is_err()).map_or_else(
+        || "The saved Color Settings could not be used. The current settings were kept.".to_owned(),
+        |(name, _)| {
+            let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+            format!("The saved Color Settings use the profile “{name}”, which is not available. The current settings were kept.")
+        },
+    )
 }
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
@@ -1408,6 +1436,7 @@ impl Session {
 
     /// Keep the ICC profiles this session loads in `dir`, and register the ones already there.
     /// Call it before anything that names a profile (restoring the preferences, the first command).
+    /// The profiles installed in the operating system are [`configure_os_color_profiles`]' part.
     pub fn attach_profile_store(&mut self, dir: PathBuf) {
         let mut left = MAX_PROFILE_STORE;
         for path in list_files(&dir, PROFILE_EXT) {
@@ -1441,16 +1470,21 @@ impl Session {
 
     /// Keep Edit › Color Settings (the working spaces, intent and black point compensation) in the
     /// file `path`, and make the settings saved there the active ones (#6335). After
-    /// [`Session::attach_profile_store`]: they may name a profile it registers. Settings that can't be
-    /// read, or that name a profile that is gone, leave the defaults with a log record, and the file
-    /// as it is until the settings change.
+    /// [`Session::attach_profile_store`] and [`configure_os_color_profiles`]: they may name a profile
+    /// either one makes available. Settings that can't be read, or that name a profile that is gone,
+    /// leave the current settings with a log record and a message for the app to show
+    /// ([`Session::take_toasts`]), and the file as it is until the settings change.
     pub fn attach_color_settings(&mut self, path: PathBuf) {
         if path.exists() {
-            let restored = read_capped(&path, MAX_PRESET_FILE)
-                .and_then(|bytes| serde_json::from_slice::<vectorcraft_color::cms::ColorSettings>(&bytes).map_err(|e| e.to_string()))
-                .and_then(|settings| vectorcraft_color::cms::set_active(&settings).map_err(|e| e.to_string()));
-            if let Err(e) = restored {
+            let read = read_capped(&path, MAX_PRESET_FILE)
+                .and_then(|bytes| serde_json::from_slice::<vectorcraft_color::cms::ColorSettings>(&bytes).map_err(|e| e.to_string()));
+            let problem = match read {
+                Err(e) => Some((e, "The saved Color Settings could not be read. The current settings were kept.".to_owned())),
+                Ok(settings) => vectorcraft_color::cms::set_active(&settings).err().map(|e| (e.to_string(), unusable_color_settings(&settings))),
+            };
+            if let Some((e, message)) = problem {
                 log::warn!("not using the saved color settings {}: {e}", path.display());
+                self.toast(Toast::own(message, Level::Warning));
             }
         }
         self.color_settings_file = Some(path);

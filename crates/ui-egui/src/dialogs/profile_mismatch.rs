@@ -30,6 +30,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
 use crate::panels::character::{TYPE_PASTE, type_paste_into};
+use crate::panels::separations::profile_label;
 use crate::placing::Taken;
 
 /// The key of the question opening asks (the `dialog` an open answers with).
@@ -168,8 +169,8 @@ fn ask(app: &mut VectorcraftApp, pending: Box<PendingOpen>, q: &ProfileQuestion)
 fn open_dialog(name: &str, q: &ProfileQuestion) -> ProfileMismatchDialog {
     let (mode, kind) = if q.model_label() == "CMYK" { (ProfileMode::Cmyk, ProfileKind::Cmyk) } else { (ProfileMode::Rgb, ProfileKind::Rgb) };
     let missing = q.issue.id() == "missing";
-    let question =
-        if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(q.profile.as_deref().unwrap_or_default(), &q.working) };
+    let embedded = profile_label(q.profile.as_deref().unwrap_or_default());
+    let question = if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(&embedded, &q.working) };
     let mut dialog = ProfileMismatchDialog::new(name, mode, question).rememberable(false);
     if let Some((_, action)) = ACTIONS.iter().find(|(id, _)| *id == q.default.id()) {
         dialog = dialog.action(*action);
@@ -443,9 +444,9 @@ fn paste_dialog(ctx: &egui::Context, mismatches: &[Value]) -> HostedParamDialog 
     for m in mismatches {
         let id = m["model"].as_str().unwrap_or_default();
         let model = id.to_ascii_uppercase();
-        let (from, to) = (m["clipboard"].as_str().unwrap_or_default(), m["document"].as_str().unwrap_or_default());
+        let [from, to] = ["clipboard", "document"].map(|key| profile_label(m[key].as_str().unwrap_or_default()));
         let text = tl!("The pasted colors come from a document whose {model} profile is “{from}”; this document's is “{to}”.");
-        let note = crate::i18n::fmt(text, &[("model", model.as_str()), ("from", from), ("to", to)]);
+        let note = crate::i18n::fmt(text, &[("model", model.as_str()), ("from", &from), ("to", &to)]);
         let blocked: Vec<&str> = PASTE_CHOICES.iter().map(|(value, _)| *value).filter(|value| !allowed(m, value)).collect();
         let kind = ParamKind::radio(options.clone(), Some(picked(&start, id).to_string()));
         params.push(Param::read_only_text(format!("{id}Note"), model.clone(), note));

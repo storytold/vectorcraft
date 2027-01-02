@@ -53,6 +53,13 @@ pub(crate) fn derived<T: PartialEq + Send + Sync + 'static, G: PartialEq + Send 
     version
 }
 
+/// What the last reading of the installed color profiles could not read. The folders can change
+/// without a command, so an old listing is read again first, which changes the profiles' generation
+/// when the list did.
+fn installed_profile_warnings() -> Vec<String> {
+    vectorcraft_color::cms::installed::listing_and_warnings(false).1
+}
+
 /// Share encoding while the actual tool options compare equal, including across reads in one pass.
 pub(crate) fn tool_options(app: &VectorcraftApp, ctx: &Context) -> u64 {
     let options = app.session.tool_options();
@@ -185,6 +192,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             id,
             (
                 vectorcraft_render::proof::view(),
+                installed_profile_warnings(),
                 vectorcraft_color::cms::working_settings(),
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),

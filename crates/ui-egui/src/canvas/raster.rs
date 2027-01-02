@@ -1189,8 +1189,18 @@ pub(super) fn pixel_region(view: &CanvasView, max_side: usize) -> Option<[i64; 4
 /// way; `Pane` hands over to the pane's own picture.
 pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win, kind: BodyKind) {
     if kind == BodyKind::Pane {
-        return super::panes::pane_picture(app, ui, space, win);
+        super::panes::pane_picture(app, ui, space, win);
+    } else {
+        live_picture(app, ui, space);
     }
+    // Drawing can be what finds that a profile is missing. An idle canvas looks for it again.
+    if let Some(wait) = vectorcraft_color::cms::installed::retry_after() {
+        ui.ctx().request_repaint_after(wait);
+    }
+}
+
+/// [`picture`] of the current document.
+fn live_picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     let view = space.view;
     let rect = view.rect;
     let env = Env::of(ui);
@@ -1362,8 +1372,10 @@ pub(super) fn cache_key(
 }
 
 /// [`CacheKey::color`] now: the active color settings, the working color settings and the loaded
-/// profiles' generation.
+/// profiles' generation. A profile that could not be read is looked for first, at most every few
+/// seconds, so that art drawn without it is drawn again.
 fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms::ColorSettings, u64) {
+    vectorcraft_color::cms::installed::refresh_failed();
     (vectorcraft_color::cms::active_settings(), vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation())
 }
 
