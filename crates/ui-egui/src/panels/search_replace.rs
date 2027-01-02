@@ -13,14 +13,14 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft::behavior::{ColumnWidth, IconId, Mixed, NavShape};
+use craft::behavior::{ColumnWidth, IconId, Mixed, NavShape, Proposal};
 use craft::color_ui::ui::DropperButton;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::{Radio, RadioGroup, Segmented, Swatch, SwatchFill};
-use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Badge, Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::{CellAlign, RowAlign};
@@ -70,6 +70,9 @@ const GUTTER_W: f32 = 58.0;
 const ONE_LINE_WIDTH: f32 = 400.0;
 const GROUP_COLS: [ColumnWidth; 2] = [ColumnWidth::Fixed(GUTTER_W), ColumnWidth::fill(1.0).giving_way()];
 const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content];
+/// The header with its `Search in:` caption as a cell of its own, shown where
+/// the measured parts and gaps fit on one row.
+const HEADER_COLS_CAPTION: [ColumnWidth; 4] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
 
 /// Search scope shown in the panel header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1805,22 +1808,40 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         })
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Advanced Search & Replace")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
-                // Header row: title text and close button removed; "From Selection" and right-aligned "Search in:" scope picker.
-                Grid::new(&HEADER_COLS).fill_width().cells(CellAlign::Center).id_salt("sr-header").show(ui, |ui, _| {
+                // Header row: title text and close button removed; "From Selection", the "Search in:"
+                // caption as a grid cell of its own when the measured row fits, and the
+                // right-aligned scope picker. In narrow panels the caption is left out so the
+                // scope icons share one row; the picker keeps its accessible name either way.
+                let from_selection = || {
+                    Button::new(tl!("From Selection"))
+                        .variant(Variant::PRIMARY)
+                        .text_role(TypeRole::Caption)
+                        .enabled(has_selection)
+                        .tooltip(tl!("Populate conditions from the current selection"))
+                        .id_salt("sr-from-sel")
+                };
+                let caption = || Text::new(tl!("Search in:")).role(TypeRole::Caption).shade(Shade::Muted);
+                let gap = Env::of(ui).tokens.space.gap.item;
+                let mut measured_scope = app.ui.search_replace_panel.scope;
+                let needed = from_selection().measure_in(ui, Proposal::Ideal).x
+                    + caption().measure_in(ui, Proposal::Ideal).x
+                    + Segmented::new(tl!("Search in:"), Bind::bound(&mut measured_scope), &scope_entries)
+                        .id_salt("sr-scope")
+                        .measure_in(ui, Proposal::Ideal)
+                        .x
+                    + 3.0 * gap;
+                let show_caption = needed <= ui.available_width();
+                let header_cols: &[ColumnWidth] = if show_caption { &HEADER_COLS_CAPTION } else { &HEADER_COLS };
+                Grid::new(header_cols).fill_width().cells(CellAlign::Center).gap(Gap::Item).id_salt("sr-header").show(ui, |ui, _| {
                     Stack::new().id_salt("sr-header-spacer").show(ui, |_, _| {});
                     Row::new().align(RowAlign::End).wrap(false).id_salt("sr-header-sel").show(ui, |ui, _| {
-                        if Button::new(tl!("From Selection"))
-                            .variant(Variant::PRIMARY)
-                            .text_role(TypeRole::Caption)
-                            .enabled(has_selection)
-                            .tooltip(tl!("Populate conditions from the current selection"))
-                            .id_salt("sr-from-sel")
-                            .show(ui)
-                            .clicked()
-                        {
+                        if from_selection().show(ui).clicked() {
                             body_clicks.from_selection = true;
                         }
                     });
+                    if show_caption {
+                        caption().show(ui);
+                    }
                     Stack::new().id_salt("sr-header-scope").show(ui, |ui, _| {
                         Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
                             .id_salt("sr-scope")
@@ -2059,6 +2080,61 @@ mod tests {
             assert_eq!(ends.len(), 3, "{field:?}: {ends:?}");
             for end in ends {
                 assert!(end.max.x <= PANEL_MIN_WIDTH, "{field:?}: a row runs past the panel's {PANEL_MIN_WIDTH} points: {end:?}");
+            }
+        }
+    }
+
+    /// The header measures its parts and leaves its `Search in:` caption out when the row
+    /// would not fit on one line, so the three scope icons share one row in any language.
+    #[test]
+    fn header_scope_icons_share_one_row_at_the_narrowest_panel() {
+        use crate::i18n::LangExt as _;
+        use crate::panel_docking::PANEL_MIN_WIDTH;
+        use crate::tests::panel_harness::Panel;
+
+        // (room width, language, caption cell expected): `None` where only the
+        // icon row is asserted.
+        for (width, lang, caption) in [
+            (PANEL_MIN_WIDTH, "en", Some(false)),
+            (260.0, "en", Some(true)),
+            (700.0, "en", Some(true)),
+            (PANEL_MIN_WIDTH, "fr", Some(false)),
+            (260.0, "fr", Some(false)),
+            (300.0, "fr", None),
+            (400.0, "fr", Some(true)),
+        ] {
+            let ui_lang = crate::i18n::Lang::from_code(lang).expect("UI language is available");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let mut panel = Panel::showing(VectorcraftApp::new(s, Default::default()), show);
+            panel.app().session.prefs.interface_language = lang.into();
+            crate::i18n::set_current(ui_lang);
+            panel.room(egui::vec2(width, 600.0));
+            panel.frame();
+            panel.frame();
+            let mut icons = Vec::new();
+            for name in ["Search in Document", "Search in Artboard", "Search in Selection"] {
+                icons.extend(panel.rects(crate::i18n::tr(ui_lang, name)));
+            }
+            let captions = panel.rects(crate::i18n::tr(ui_lang, "Search in:"));
+            crate::i18n::set_current(crate::i18n::Lang::EN);
+            assert_eq!(icons.len(), 3, "three scope icons at {width} pt {lang}: {icons:?}");
+            for icon in &icons {
+                assert!((icon.center().y - icons[0].center().y).abs() < 1.5, "the scope icons share one row at {width} pt {lang}: {icons:?}");
+            }
+            match caption {
+                Some(true) => {
+                    assert!(captions.len() >= 2, "the caption cell is shown at {width} pt {lang}: {captions:?}");
+                    for cap in &captions {
+                        assert!(
+                            (cap.center().y - icons[0].center().y).abs() < 1.5,
+                            "the caption cell shares the icons' row at {width} pt {lang}: cap={cap:?} icon={:?}",
+                            icons[0]
+                        );
+                    }
+                }
+                Some(false) => assert_eq!(captions.len(), 1, "only the picker keeps its name at {width} pt {lang}: {captions:?}"),
+                None => {}
             }
         }
     }
