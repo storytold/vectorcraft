@@ -1266,9 +1266,9 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let mut nodes = vec![];
                 let mut outlines = Default::default();
-                // A copied layer's ruler guides are copied with it, and a copied connector is attached to
-                // the objects copied with it.
-                for ((id, mut n), freed) in ids.iter().zip(d.reid_connector_parts(&rows)).zip(&copies) {
+                // A copied layer's ruler guides are copied with it, and a copied connector or dimension is
+                // linked to the objects copied with it.
+                for ((id, mut n), freed) in ids.iter().zip(d.reid_linked_parts(&rows)).zip(&copies) {
                     // A copy outside the live object or compound path the row is in has its text wrap.
                     let from = d.parent_of(*id).filter(|_| *freed);
                     if let Some(wrap) = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, *id, from, parent, &mut outlines)) {

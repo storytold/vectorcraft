@@ -209,8 +209,14 @@ and label, which become a plain group, and a blur, feather or inner glow turns t
 image that replaces the group's art. Type › Create Outlines still outlines the label of a dimension
 selected with its art, which turns the dimension into a plain group.
 
-Pasted dimensions keep their geometry and drop their links, so they never bind to unrelated art in
-another document.
+A dimension duplicated or pasted together with everything it measures measures the copies, and the
+original goes on measuring the original art. The copy is first moved, turned or scaled as a dimension
+without a link would be, then measures the copied art; an end that is not on the art stays where the
+copy put it. The line of a copied dimension of a whole path stays as far outside the copied path as the
+original's was, on the side the copy put it. One copied without all of that art, with only some segments
+of a path it measures, or with art it can no longer measure (a circle scaled into an ellipse) keeps its
+geometry and drops its link, so it never binds to unrelated art. One the copy leaves nothing to draw
+(its ends meet) becomes a plain group beside the copied art.
 
 ## Commands
 

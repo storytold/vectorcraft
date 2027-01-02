@@ -591,6 +591,20 @@ pub(crate) fn extract_direct_selection(node: &Node, selection: &Selection) -> Op
     if pieces.is_empty() { None } else { Some(pieces) }
 }
 
+/// Unlinks the dimensions in `node` that measure any of the paths `cut`.
+fn unlink_measuring(node: &mut Node, cut: &std::collections::HashSet<NodeId>) {
+    if let Some(dimension) = node.extras_if_any().and_then(|e| e.dimension.as_mut())
+        && dimension.source.as_ref().is_some_and(|s| s.nodes().iter().any(|id| cut.contains(id)))
+    {
+        dimension.source = None;
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            unlink_measuring(Arc::make_mut(child), cut);
+        }
+    }
+}
+
 /// Does Copy take `node` unchanged under direct selection, as [`extract_direct_selection`]
 /// returning `None` means: no anchors or segments of it are picked, it is not a path, or the
 /// picked ones cover every segment?
@@ -730,6 +744,8 @@ impl Clipboard {
         let mut source_layers = vec![];
         // Each compound's bounds, measured once however many of its members are copied.
         let mut compound_bounds: std::collections::HashMap<NodeId, Option<craft_geom::Rect>> = std::collections::HashMap::new();
+        // The paths only some segments of which are copied.
+        let mut cut = std::collections::HashSet::new();
         for id in roots {
             let (Some(n), Some(anc)) = (d.node(*id), d.ancestry(*id)) else { continue };
             let source_layer = SourceLayer::of(d, &anc);
@@ -774,6 +790,7 @@ impl Clipboard {
                 piece
             };
             if let Some(pieces) = pieces {
+                cut.insert(*id);
                 for piece in pieces {
                     nodes.push(inherit_appearance(piece));
                     source_layers.push(source_layer.clone());
@@ -782,6 +799,11 @@ impl Clipboard {
                 nodes.push(inherit_appearance(n.clone()));
                 source_layers.push(source_layer);
             }
+        }
+        if !cut.is_empty() {
+            // A piece keeps its path's id, but not its subpaths, segments or anchors: a dimension
+            // copied with it keeps its geometry and label, unlinked.
+            nodes.iter_mut().for_each(|n| unlink_measuring(n, &cut));
         }
         let shared_mask_objects = super::object::shared_mask_objects(&nodes);
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).

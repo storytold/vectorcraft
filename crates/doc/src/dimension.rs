@@ -789,10 +789,26 @@ pub struct Dimension {
     /// it into a new placement unless the measured art moved too.
     #[serde(skip)]
     pub moved: Option<Vec2>,
+    /// For a copy made in this edit with everything it measures, the link to those copies. It stays
+    /// unlinked until the refresh at the end of the edit ([`Self::relinked`]), so that the transform
+    /// that places the copy moves all its points, as it does a dimension that is not linked.
+    #[serde(skip)]
+    pub relink: Option<Relink>,
     /// In a CMYK document, the saved separations of the line, extension and label option colors.
     /// Redraws reuse them while the option colors stay the same. Profile conversions update them.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub inks: DimensionInks,
+}
+
+/// The link a copy takes up at the end of the edit that made it ([`Dimension::relink`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Relink {
+    /// What the copy measures: the copies of what the original measured.
+    pub source: DimensionSource,
+    /// For a dimension of a whole path, how far outside the path the original's line lay, read
+    /// before the copy was placed ([`Dimension::gap`]); None when it lay across the path or the
+    /// original path could not be read.
+    pub gap: Option<f64>,
 }
 
 /// An option color of a dimension and the CMYK color it was converted to.
@@ -897,23 +913,30 @@ impl Dimension {
         if self.mode != DimensionMode::Linear || old.mode != DimensionMode::Linear {
             return;
         }
-        let gap = {
-            let n = old.normal();
-            let across = |p: Point| p.to_vec2().dot(n);
-            let line = across(old.a) + old.offset;
-            let (low, high) = old.span(docs.map(|(before, _)| before));
-            if line >= high {
-                line - high
-            } else if line <= low {
-                low - line
-            } else {
-                return;
-            }
-        };
+        if let Some(gap) = old.gap(docs.map(|(before, _)| before)) {
+            self.put_beyond(gap, image, docs.map(|(_, after)| after));
+        }
+    }
+    /// How far a linear dimension's line lies outside its art along the normal ([`Self::span`],
+    /// read from `doc`); None when it lies between.
+    pub(crate) fn gap(&self, doc: Option<&Document>) -> Option<f64> {
+        let line = self.a.to_vec2().dot(self.normal()) + self.offset;
+        let (low, high) = self.span(doc);
+        if line >= high {
+            Some(line - high)
+        } else if line <= low {
+            Some(low - line)
+        } else {
+            None
+        }
+    }
+    /// Puts a linear dimension's line `gap` past the outermost point of its art ([`Self::span`],
+    /// read from `doc`) on the side that `side` is on.
+    fn put_beyond(&mut self, gap: f64, side: Point, doc: Option<&Document>) {
         let n = self.normal();
         let across = |p: Point| p.to_vec2().dot(n);
-        let (low, high) = self.span(docs.map(|(_, after)| after));
-        let at = if 2.0 * across(image) >= low + high { high + gap } else { low - gap };
+        let (low, high) = self.span(doc);
+        let at = if 2.0 * across(side) >= low + high { high + gap } else { low - gap };
         let offset = at - across(self.a);
         if offset.is_finite() && offset.abs() <= 1e6 {
             self.offset = offset;
@@ -1023,6 +1046,27 @@ impl Dimension {
                 }
             }
         }
+    }
+    /// This dimension, placed by the transform of a copy made in this edit as if it were not linked,
+    /// linked to `link`, the copies of what it measured, in `doc`. The points `link` reads are read
+    /// again, the others stay where the transform put them, and the line keeps where the transform
+    /// put it. A dimension of a whole path keeps the original's distance from the path ([`Relink::gap`]),
+    /// on the side the transform put its line. None when the copied art cannot be measured (a circle
+    /// scaled into an ellipse): the copy then stays unlinked.
+    pub fn relinked(&self, link: Relink, doc: &Document) -> Option<Dimension> {
+        let mut placed = self.clone();
+        placed.source = Some(link.source);
+        let mut next = placed.clone();
+        next.resolve(doc).ok()?;
+        if next.mode == DimensionMode::Linear {
+            next.place(placed.handle());
+            match link.gap {
+                Some(gap) if matches!(next.source, Some(DimensionSource::Extent { .. })) => next.put_beyond(gap, placed.handle(), Some(doc)),
+                _ => next.keep_gap(&placed, Some((doc, doc))),
+            }
+        }
+        next.validate().ok()?;
+        Some(next)
     }
     pub fn transform(&mut self, xf: Affine) {
         if self.source.is_some() {

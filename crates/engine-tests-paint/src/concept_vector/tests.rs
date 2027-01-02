@@ -627,6 +627,7 @@ fn insert_puts_the_results_outside_the_other_generated_groups() {
                 source: None,
                 orientation: Default::default(),
                 moved: None,
+                relink: None,
                 inks: Default::default(),
             }));
         }),

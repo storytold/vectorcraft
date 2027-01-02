@@ -9227,6 +9227,7 @@ pub(crate) mod tests {
             source: Some(DimensionSource::Circle { node: NodeId(70) }),
             orientation: Default::default(),
             moved: None,
+            relink: None,
             inks: Default::default(),
         }));
         let art = Node::group(NodeId(0), [rect(60), wire, measure].map(Arc::new).to_vec());

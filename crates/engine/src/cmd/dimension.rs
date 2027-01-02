@@ -109,6 +109,7 @@ fn recipe(s: &Session, p: &Value) -> Result<Dimension> {
         source,
         orientation,
         moved: None,
+        relink: None,
         inks: Default::default(),
     };
     if mode == DimensionMode::Linear {
@@ -472,6 +473,23 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
     for (id, old) in dimensions {
         let mut next = old.clone();
         let moved = next.moved.take();
+        if let Some(link) = next.relink.take() {
+            // Copied in this edit with the art it measures, and placed by the copy's transform: it
+            // measures the copied art, or stays where the transform put it, unlinked, when that art
+            // cannot be measured.
+            if let Some(linked) = next.relinked(link, doc) {
+                next = linked;
+            }
+            if replace(doc, id, next).is_err()
+                && let Some(n) = doc.node_mut(id)
+            {
+                // The transform left it nothing to draw (its ends met): the copied art stays, as a
+                // plain group.
+                n.extras_mut().dimension = None;
+            }
+            changed = true;
+            continue;
+        }
         // Whether the path a dimension of a whole path measures changed: when it did not, the
         // dimension keeps its points without reading the path again, and is only checked.
         let whole_changed = match &next.source {

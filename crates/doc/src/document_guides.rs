@@ -1,3 +1,4 @@
+use super::dimension::{DimensionSource, Relink};
 use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
@@ -148,6 +149,54 @@ fn restore_connector(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> 
     };
     copy.extras_mut().connector = Some(connector);
     true
+}
+
+/// The ids of the objects in `copies` by those of the objects in `parts` they were copied from, None for an
+/// id that repeats in `parts`.
+fn copied_ids(parts: &[Arc<Node>], copies: &[Node]) -> HashMap<NodeId, Option<NodeId>> {
+    let mut renamed = HashMap::new();
+    let mut pairs: Vec<_> = parts.iter().zip(copies).map(|(a, b)| (&**a, b)).collect();
+    while let Some((source, copy)) = pairs.pop() {
+        renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
+        if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+            pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+        }
+    }
+    renamed
+}
+
+/// Sets the dimensions in `copy` to be linked to the copies of what those in `source` measure, once the
+/// copy is placed ([`Dimension::relink`](crate::dimension::Dimension::relink)). One that measures anything
+/// `renamed` has no copy of stays unlinked. A dimension of a whole path that `doc` holds as in `parts`
+/// also carries how far outside the path its line is ([`Relink::gap`](crate::dimension::Relink::gap)).
+fn restore_measured(doc: &Document, parts: &[Arc<Node>], source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) {
+    let copied = |id: NodeId| renamed.get(&id).copied().flatten();
+    if let Some(original) = source.extras().dimension.as_deref()
+        && let Some(mut measured) = original.source.clone()
+        && measured.nodes().into_iter().all(|id| copied(id).is_some())
+        && let Some(dimension) = copy.extras_if_any().and_then(|e| e.dimension.as_mut())
+    {
+        let gap = match &measured {
+            DimensionSource::Extent { node, .. } if doc.node(*node).is_some_and(|n| holds(parts, n)) => original.gap(Some(doc)),
+            _ => None,
+        };
+        measured.map_nodes(|id| copied(id).unwrap_or(id));
+        dimension.relink = Some(Relink { source: measured, gap });
+    }
+    if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
+        for (source, copy) in a.iter().zip(b) {
+            restore_measured(doc, parts, source, Arc::make_mut(copy), renamed);
+        }
+    }
+}
+
+/// Whether `parts` hold a node with the id and content of `node`.
+fn holds(parts: &[Arc<Node>], node: &Node) -> bool {
+    let mut found = false;
+    for part in parts {
+        part.walk(&mut |n| found |= n.id == node.id && n == node);
+    }
+    found
 }
 
 fn restore_unique_connectors(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) -> bool {
@@ -1485,6 +1534,20 @@ impl Document {
         self.reid_parts_with(parts, &densities)
     }
 
+    /// [`Self::reid_connector_parts`] for objects that are copied onto a layer: a dimension also keeps its
+    /// link when everything it measures is copied with it, and measures the copies. It takes up the link in
+    /// the refresh at the end of the edit, after the copy is placed.
+    pub fn reid_linked_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies = self.reid_connector_parts(parts);
+        let mut measured = false;
+        parts.iter().for_each(|part| part.walk(&mut |n| measured |= n.extras().dimension.as_ref().is_some_and(|d| d.source.is_some())));
+        if measured {
+            let renamed = copied_ids(parts, &copies);
+            parts.iter().zip(&mut copies).for_each(|(part, copy)| restore_measured(self, parts, part, copy, &renamed));
+        }
+        copies
+    }
+
     /// [`Self::reid_connector_parts`] with the Symbol Set Densities that the copies take.
     fn reid_parts_with(&mut self, parts: &[Arc<Node>], densities: &SourceDensities) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid_with(part, densities)).collect();
@@ -1604,22 +1667,8 @@ impl Document {
         if !linked {
             return;
         }
-        let mut renamed = HashMap::new();
-        let mut repeated = false;
-        let mut pairs: Vec<_> = parts.iter().zip(copies.iter()).map(|(a, b)| (&**a, b)).collect();
-        while let Some((source, copy)) = pairs.pop() {
-            renamed
-                .entry(source.id)
-                .and_modify(|target| {
-                    repeated = true;
-                    *target = None;
-                })
-                .or_insert(Some(copy.id));
-            if let (Some(a), Some(b)) = (source.children(), copy.children()) {
-                pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
-            }
-        }
-        if drawn && repeated {
+        let renamed = copied_ids(parts, copies);
+        if drawn && renamed.values().any(Option::is_none) {
             for (source, copy) in parts.iter().zip(copies) {
                 let mut scopes = ConnectorScopes::default();
                 scopes.index(source, copy);
@@ -1680,7 +1729,7 @@ impl Document {
             self.adopt_image_pixels(im);
         }
         // A copied annotation must never bind its source ids to unrelated art in a different
-        // document. Keep the measured geometry; new measurements can be linked after pasting.
+        // document. Keep the measured geometry; [`Self::reid_linked_parts`] links it to copied art.
         if let Some(e) = n.extras_if_any()
             && let Some(dimension) = &mut e.dimension
         {
