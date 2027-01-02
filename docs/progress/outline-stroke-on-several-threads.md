@@ -1,0 +1,10 @@
+# Outline Stroke works on several threads
+
+Object → Path → Outline Stroke, and the Stroke option of Object → Expand, work out the outlines of a selection on up to
+eight threads, limited by the number of processors. The art, its order, its IDs, the warnings and the errors are the same
+as on one thread, and the command is still one undo step.
+
+- The outlines of one run stay in memory until the command has used them. A selection whose outlines take more than 64 MB
+  is outlined in parts, and each outline is made once.
+- In the browser, in a document that draws plug-in effects, and for a single object, the command works on one thread.
+- Compound shapes and strokes with a brush are outlined one after another.
