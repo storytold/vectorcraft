@@ -15,9 +15,9 @@ pub(super) struct BatchGroup {
     /// Whether the app began the group, as it said. It begins none while another group is open or a step is being made, and
     /// the batch's edits belong to that one then. `None` for an app that does not say.
     began: Option<bool>,
-    /// The number of the group or step that the edits belong to when the app began none. `None` for an app that gives no
-    /// number.
-    joined: Option<u64>,
+    /// The number of the group or step that the edits belong to: the one that the app began, or the one that was open. `None`
+    /// for an app that gives no number.
+    number: Option<u64>,
 }
 
 impl BatchGroup {
@@ -25,7 +25,7 @@ impl BatchGroup {
     /// whether the app began the group, as a cancel does, the group is ended again.
     pub(super) fn begin(b: &mut dyn Backend, label: &Value) -> Result<Self, String> {
         let params = json!({"label": label});
-        let mut group = Self { owner: Some(new_owner()?), began: None, joined: None };
+        let mut group = Self { owner: Some(new_owner()?), began: None, number: None };
         let mut begun = group.run(b, BEGIN, params.clone());
         if begun.as_ref().is_err_and(|error| error.contains("unknown parameter `owner`")) {
             group.owner = None;
@@ -34,7 +34,7 @@ impl BatchGroup {
         match begun {
             Ok(reply) => {
                 group.began = reply["began"].as_bool();
-                group.joined = reply["joined"].as_u64();
+                group.number = reply["number"].as_u64().or_else(|| reply["joined"].as_u64());
                 Ok(group)
             }
             Err(error) if never_ran(&error) => Err(error),
@@ -65,7 +65,7 @@ impl BatchGroup {
     /// without an edit.
     fn check_joined(&self, b: &mut dyn Backend) -> Result<(), String> {
         let unknown = |error: String| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}");
-        let open = if let Some(number) = self.joined {
+        let open = if let Some(number) = self.number {
             let reply = b.call("engine.execute", json!({"command": BEGIN, "params": {"joined": number}})).map_err(unknown)?;
             reply["open"] == true
         } else {
@@ -81,14 +81,13 @@ impl BatchGroup {
         Err("the undo step that the batch's edits joined ended before the batch did. Edits made after that are not in it".into())
     }
 
-    /// Whether the command `id` with `params`, which gave `result`, ended this group: an end that names no owner does, and one
-    /// that names another owner does not. When the app began no group, whether it ended the open one, whoever owns that.
-    /// For a `command.batch`, whether one of its steps did. `params` are the ones that the app got, with the values of earlier
-    /// steps in place of their references.
+    /// Whether the command `id` with `params`, which gave `result`, ended the group or step that the edits of the batch belong
+    /// to: an end whose reply has its number among those it closed. An end that came after that group was over closed others
+    /// at most. For a `command.batch`, whether one of its steps ended it. `params` are the ones that the app got, with the
+    /// values of earlier steps in place of their references.
     pub(super) fn ended_by(&self, id: Option<&str>, params: &Value, result: &Value) -> bool {
-        let own = || self.began == Some(false) || params["owner"].is_null() || params["owner"].as_str() == self.owner.as_deref();
         match id {
-            Some(END) => result["ended"] != false && own(),
+            Some(END) => self.number.zip(result["closed"].as_array()).is_some_and(|(number, closed)| closed.contains(&json!(number))),
             Some("command.batch") => params["commands"].as_array().zip(result["results"].as_array()).is_some_and(|(steps, results)| {
                 steps.iter().zip(results).any(|(step, result)| self.ended_by(step["command"].as_str(), &step["params"], result))
             }),

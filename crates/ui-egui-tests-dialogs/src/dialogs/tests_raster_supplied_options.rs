@@ -57,6 +57,9 @@ fn raster_options_preserve_supplied_values_through_the_png_command() {
     assert_eq!(fields(&app).number("ppi"), Some(0.0));
     assert!(try_confirm(&mut app).unwrap_err().contains("ppi must be a positive number"));
     assert_eq!(written.borrow().len(), 2);
+    // The error message waits until the options close.
+    cancel(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("message"));
     for scale in [json!(3e306), json!(0), json!(-1)] {
         cancel(&mut app);
         assert_eq!(kind(&app), None, "{scale}: the dialog before is closed");
