@@ -347,6 +347,22 @@ fn a_letter_is_read_in_a_font_that_fewer_letters_fit_only_when_it_fits_that_font
 }
 
 #[test]
+fn a_letter_is_read_in_a_font_that_as_many_letters_fit() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let (start, after) = (Point::ORIGIN, Point::new(SIZE, 0.0));
+    let letter = |ch: char, at: Point| vec![near(&regular, ch, at, 0.0), near(&bold, ch, at, 0.0)];
+    let other = |ch: char, at: Point| vec![near(&bold, ch, at, 0.0)];
+    // How many letters fit the bold style, and the lines that a letter of both styles makes after an M and before a
+    // hyphen of the bold style alone. Three letters fit the regular style, which comes first for its shorter distances.
+    for (of_bold, after_m, before_hyphen) in [(2, "M Bold, i Regular", "T Regular, - Bold"), (3, "Mi Bold", "T- Bold")] {
+        let votes = [(regular.id(), 3, 0.03), (bold.id(), of_bold, 0.04)];
+        assert_eq!(Votes::new(&votes).most, Some(regular.id()), "{of_bold} letters fit the bold style");
+        assert_eq!(glyphs(&lines(&[other('M', start), letter('i', after)], &votes)), after_m, "{of_bold} letters fit the bold style");
+        assert_eq!(glyphs(&lines(&[letter('T', start), other('-', after)], &votes)), before_hyphen, "{of_bold} letters fit the bold style");
+    }
+}
+
+#[test]
 fn the_fonts_after_the_first_take_no_comparisons() {
     let (regular, bold) = (sans("Regular"), sans("Bold"));
     let (start, after) = (Point::ORIGIN, Point::new(0.6 * SIZE, 0.0));

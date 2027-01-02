@@ -1522,7 +1522,8 @@ fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
     let mut s = session();
     let (t, ..) = traced_t_and_y(&mut s);
     let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
-    let db = FontDb::with_font_dirs(vec![]);
+    // A line is checked against a layout in the fonts of this list.
+    let db = FontDb::global();
     let serif = db.face("Source Serif 4", "Regular").unwrap();
     let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
     let d = &s.doc().unwrap().doc;
@@ -1536,7 +1537,7 @@ fn a_bar_that_starts_no_line_for_lack_of_comparisons_is_reported() {
     // left to look the bar up in the font of the T.
     let read = |work: u64| {
         let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
-        let mut m = super::match_shapes(&db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
+        let mut m = super::match_shapes(db, d, (vec![bar.clone(), t.clone()], false, vec![]), &asked, Some(handed), false).unwrap();
         assert_eq!((m.pieces.len(), m.truncated), (2, false));
         // The bar matches the combining macron of another font, and nothing else.
         m.found[0] = vec![vec![GlyphMatch {

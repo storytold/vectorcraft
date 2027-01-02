@@ -66,6 +66,11 @@ impl Votes {
         more_b.cmp(&more_a).then(apart_a.total_cmp(&apart_b))
     }
 
+    /// How many letters fit the face with id `face`.
+    fn letters(&self, face: u32) -> usize {
+        self.of.get(&face).map_or(0, |(letters, _)| *letters)
+    }
+
     /// The font of `matches` taken first, the first of them where fonts come level.
     fn first<'m>(&self, matches: impl Iterator<Item = &'m GlyphMatch>) -> Option<u32> {
         matches.map(|m| m.face.id()).min_by(|a, b| self.order(*a, *b))
@@ -352,13 +357,14 @@ impl<'a> Compared<'a> {
         Posed { middle, poses: self.poses_in(face) }
     }
 
-    /// Can this letter's line be read again in the face with id `face`? That font is the first one by the
-    /// votes of those the letter matches, or the letter fits it closer than that first one, by more than
-    /// [`CLOSER_FIT`] of the tolerance.
+    /// Can this letter's line be read again in the face with id `face`? As many letters fit that font as the
+    /// first one by the votes of those the letter matches, or the letter fits it closer than that first one,
+    /// by more than [`CLOSER_FIT`] of the tolerance.
     fn is_read_in(&mut self, face: u32) -> bool {
         let part = self.part;
-        let voted = part.choice.votes.first(part.matches.iter());
-        if voted.is_none_or(|voted| voted == face) {
+        let votes = part.choice.votes;
+        let voted = votes.first(part.matches.iter());
+        if voted.is_none_or(|voted| voted == face || votes.letters(voted) <= votes.letters(face)) {
             return true;
         }
         let leftover = closest_fit(part.matches.iter().filter(|m| Some(m.face.id()) == voted));

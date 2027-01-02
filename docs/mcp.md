@@ -28943,8 +28943,8 @@ smallest sum of squares, so the bar before the V of IVORY becomes an I in the fo
 
 A letter among these shapes limits the fonts they are read in, the line's own included. The letter is the next shape or,
 when that is a bar or a dot, the one before it. Of the fonts that the letter matches, the one that most shapes match is
-always allowed. Another font is allowed only when the letter's leftover distance in it is smaller by more than 7.5% of
-the tolerance.
+always allowed, and so is a font that as many shapes match as that one. Another font is allowed only when the letter's
+leftover distance in it is smaller by more than 7.5% of the tolerance.
 
 Bars and dots one below the other can fit a line that runs downward, as two bars fit two turned hyphens. When the first
 of them started the line as an upright glyph, such a line stays only if a letter continues it. Otherwise, and when the
