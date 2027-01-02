@@ -159,24 +159,27 @@ fn bends_repeat(n: &Node) -> bool {
     bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
 }
 
-/// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
-/// of `n`? One lays them out again when a copy in `n` or `place` turns, flips or stretches it, and `n` is
-/// then measured as it is placed. An envelope around such a Repeat can draw it past its own shape, so it
-/// counts wherever `clip` is. So does such a Repeat without `place`. `n` holds no symbol instances, and `clip`
-/// has an area.
-fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
-    let turned = crate::pattern::turns_repeats(n, false);
-    let Some(place) = place else { return turned };
-    let boxes = place.symbols.symbol_boxes();
-    if !turned && !boxes.lays_out_repeats_again(n, place.xf) {
-        return false;
-    }
-    if bends_repeat(n) {
-        return true;
-    }
+/// Can a Repeat in `n`, which holds no symbol instances, lay its copies out again at `place`, past the box of
+/// `n`? One does when a copy in `n` or `place` turns, flips or stretches it.
+fn lays_out_again(n: &Node, place: Option<Place<'_>>) -> bool {
+    crate::pattern::holds_repeat(n)
+        && (crate::pattern::turns_repeats(n, false) || place.is_some_and(|place| place.symbols.symbol_boxes().lays_out_repeats_again(n, place.xf)))
+}
+
+/// The box that `n`, which [`lays_out_again`] is true of, draws in at `place`, measured as it is placed. `None`
+/// without `place`, and for an envelope around a Repeat, which can draw it past its own shape.
+fn laid_out_box(n: &Node, place: Option<Place<'_>>) -> Option<Rect> {
+    let place = place.filter(|_| !bends_repeat(n))?;
     let mut placed = n.clone();
     placed.transform(place.xf, true);
-    placed.reach_bounds_with(&boxes).is_none_or(|b| b.intersect(clip).area() > 0.0)
+    placed.reach_bounds_with(&place.symbols.symbol_boxes())
+}
+
+/// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
+/// of `n` ([`lays_out_again`])? It counts wherever `clip` is when those copies have no known box
+/// ([`laid_out_box`]). `n` holds no symbol instances, and `clip` has an area.
+fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
+    lays_out_again(n, place) && laid_out_box(n, place).is_none_or(|b| b.intersect(clip).area() > 0.0)
 }
 
 /// Does `clip`, the box that the clipping paths around an object show together, show nothing?
@@ -186,31 +189,33 @@ fn is_empty(clip: Rect) -> bool {
 
 /// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
 /// with a symbol instance or with effects, whose region is not its own box, and once `objects` passes
-/// [`MAX_OBJECTS`]. Also `None` for a path that can draw past its own box: one with a blend, with a Repeat that
-/// a copy or `place` lays out again, or with an envelope around a Repeat. Each object of the path adds to
-/// `objects` twice: for this look and for its box.
+/// [`MAX_OBJECTS`]. The box of a path with a blend takes in where its steps can lie, and that of a path with a
+/// Repeat that is laid out again takes in those copies, or is `None` where they have no known box
+/// ([`laid_out_box`]). Each object of the path adds to `objects` twice: for this look and for its box.
 fn clip_box(n: &Node, place: Option<Place<'_>>, objects: &mut usize) -> Option<Rect> {
     use std::ops::ControlFlow::{Break, Continue};
     let path = n.clipping_path()?;
     let unknown = |n: &Node| {
-        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. })
+        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
             || has_visible_effects(n)
             || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
     };
+    let mut blends = false;
     let mut look = |n: &Node| {
         *objects += 2;
+        blends |= matches!(n.kind, NodeKind::Blend { .. });
         if *objects > MAX_OBJECTS || unknown(n) { Break(()) } else { Continue(()) }
     };
     if path.try_walk(&mut look).is_break() {
         return None;
     }
-    let laid_out_again = || place.is_some_and(|place| place.symbols.symbol_boxes().lays_out_repeats_again(path, place.xf));
-    if crate::pattern::holds_repeat(path) && (crate::pattern::turns_repeats(path, false) || bends_repeat(path) || laid_out_again()) {
-        return None;
+    if lays_out_again(path, place) {
+        return laid_out_box(path, place);
     }
     let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+    let steps = if blends { path.reach_bounds() } else { None };
     // An empty clipping path shows nothing.
-    Some(path.geometric_bounds().map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
+    Some(craft_geom::union_opt(path.geometric_bounds(), steps).map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
 }
 
 impl Search {

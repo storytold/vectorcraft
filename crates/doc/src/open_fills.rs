@@ -1945,7 +1945,8 @@ mod tests {
     }
 
     /// A live clipping path can draw past its own box, as a flipped Repeat does with the copies that it lays out
-    /// again. An image that an outer clip shows there counts. Past a Repeat that draws inside its box none does.
+    /// again, and a blend with a key at the end of its spine. An image that an outer clip shows there counts.
+    /// Past all that the path draws none does.
     #[test]
     fn an_image_shows_where_a_live_clipping_path_draws_past_its_box() {
         // Copies at 0..10, 30..40 and 60..70.
@@ -1963,8 +1964,13 @@ mod tests {
         assert!(mirror.geometric_bounds().is_some_and(|b| b.x1 < 201.0), "{:?}", mirror.geometric_bounds());
         let mut bent = envelope();
         let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
-        *content = vec![Arc::new(row.clone())];
-        let blend = NodeKind::Blend { children: vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0)], spec: Default::default() };
+        *content = vec![Arc::new(mirror.clone())];
+        // The last key is centered on the end of the spine, at 195..205.
+        let spine = PathData::single(SubPath::polyline(&[Point::new(5.0, 5.0), Point::new(200.0, 5.0)], false));
+        let spec = crate::BlendSpec { spine: Some(spine), ..Default::default() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0)], spec: Box::new(spec) };
+        let blend = Node::new(NodeId(42), blend);
+        assert!(blend.geometric_bounds().is_some_and(|b| b.x1 < 200.5), "{:?}", blend.geometric_bounds());
         // A clip group of an image at `x` under the clipping path `area`.
         let under = |area: Node, x: f64| {
             let mut image = picture(44);
@@ -1974,14 +1980,16 @@ mod tests {
         // The flipped instance places the image of its symbol at 250..252.
         let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", under(row.clone(), -52.0))]);
         let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
-        for (what, art, shows) in [
-            ("a flipped Repeat", under(mirror, 250.0), true),
-            ("a Repeat in a flipped instance", instance(46, "Row", flip), true),
-            ("an envelope of a Repeat", under(Node::new(NodeId(42), bent), 250.0), true),
-            ("a blend", under(Node::new(NodeId(42), blend), 250.0), true),
-            ("a Repeat", under(row, 250.0), false),
+        for (what, art, x, shows) in [
+            ("a flipped Repeat", under(mirror.clone(), 250.0), 250.0, true),
+            ("past a flipped Repeat", under(mirror, 290.0), 290.0, false),
+            ("a Repeat in a flipped instance", instance(46, "Row", flip), 250.0, true),
+            ("an envelope of a flipped Repeat", under(Node::new(NodeId(42), bent), 250.0), 250.0, true),
+            ("a blend", under(blend.clone(), 201.0), 201.0, true),
+            ("past a blend", under(blend, 290.0), 290.0, false),
+            ("past a Repeat", under(row, 250.0), 250.0, false),
         ] {
-            assert_eq!(clipped(50, 250.0, art).shows_image_in(Some(&d)).shows, shows, "{what}");
+            assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
         }
     }
 

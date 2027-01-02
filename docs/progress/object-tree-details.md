@@ -11,7 +11,7 @@
 - The box of an envelope's type leaves out how far a contour fill of a clipping path reaches past the clip, and takes a group that clips to where its members overlap by that overlap, also beside type.
 - An image in a clipped Repeat, blend or envelope counts as shown where the object draws it.
 - An image in a symbol does not count as shown in clips that do not meet, also when its instance is in a Repeat, blend or envelope, has 9-slice guides or is in perspective.
-- An image under a clipping path that is a blend, a flipped Repeat or an envelope of a Repeat counts as shown where that path draws past its own box.
+- An image under a clipping path that is a blend, a flipped Repeat or an envelope of a flipped Repeat counts as shown where that path draws past its own box.
 - A click hits clipped art through the letters of type on a path that is not laid out yet, as a marquee does.
 - The box that decides whether a click is near type on a path that is not laid out yet takes in the size and shift of its inline graphics.
 - An envelope of a symbol instance no longer changes the measured box of the objects beside it, in a group, layer or blend. A slice of a Repeat in a compound path covers all its copies.
