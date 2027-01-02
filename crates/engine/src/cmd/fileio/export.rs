@@ -506,6 +506,8 @@ pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: Hi
     let mut out =
         if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
     out.layers = shown(&out.layers);
+    // Type that shows a symbol is laid out with the box of the symbol's whole art.
+    out.keep_inline_sizes_of(doc);
     for symbol in &mut out.symbols {
         if let Some(art) = reference_art(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden, true) {
             symbol.art = shown_reference(art, hidden);
