@@ -10,7 +10,6 @@ use super::{
     switch_or, symbol_art_roots,
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
-use crate::cmd::object::check_shared_masks;
 use crate::cmd::repeater::{WrappedMasks, refresh_stored_inline_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap_results::{
     append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
@@ -216,9 +215,10 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
 }
 
 /// The symbols that the objects of `n` (its opacity masks included) show, pushed onto `out`: as an
-/// instance, as an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
+/// instance, as an inline graphic of type, or as a graphic of a type path's or their own 3D effect. Those in an
+/// opacity mask that objects share are pushed once.
 pub(crate) fn art_symbols(n: &Node, out: &mut Vec<String>) {
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| {
         match &m.kind {
             NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
             NodeKind::Text(t) => {
@@ -407,11 +407,10 @@ fn refuse_clipping_path(d: &Document, ids: &[NodeId], cmd: &str, what: &str) -> 
 
 /// The objects `ids` as the art of a symbol, each with the text wrap options it takes along from a live
 /// object it leaves ([`crate::cmd::textwrap::taken_to`]). An instance goes where the last of them is, or,
-/// with `keep_art`, the art is a copy and the objects stay. The symbol gets a copy of an opacity mask for
-/// each object that shares it, so too many of them are an error ([`check_shared_masks`]). The second value
-/// is whether type in the art can flow around an object that was on another layer ([`joined_art`]).
+/// with `keep_art`, the art is a copy and the objects stay. Objects that share an opacity mask go on sharing
+/// it in the art. The second value is whether type in the art can flow around an object that was on another
+/// layer ([`joined_art`]).
 fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<(Node, bool)> {
-    check_shared_masks(ids.iter().filter_map(|id| d.node(*id)))?;
     let to = ids.last().filter(|_| !keep_art).and_then(|id| d.parent_of(*id));
     let taken = ids.iter().filter_map(|id| crate::cmd::textwrap::taken_to(d, *id, to));
     let (art, flows_between_layers) = joined_art(d, taken.map(std::borrow::Cow::into_owned).collect());
@@ -1720,7 +1719,6 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let name = d.base_symbol(name_param(p, C)?).to_string();
     let sym = d.symbols.iter().find(|x| x.name == name).cloned().ok_or_else(|| bad(C, format!("no symbol named `{name}`")))?;
-    check_shared_masks([&*sym.art])?;
     let given = crate::cmd::trimmed_param(p, "newName", C)?;
     let new = d.unique_symbol_name(&given.map_or_else(|| format!("{} copy", name.trim()), str::to_string));
     let size = natural_size(d, &name);

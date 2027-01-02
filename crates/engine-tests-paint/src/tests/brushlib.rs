@@ -1101,6 +1101,36 @@ fn library_brushes_bring_their_patterns_and_symbols_rename_clashes_and_apply() {
     assert!(s.execute("brush.addFromLibrary", &json!({"name": "Wave"})).is_err());
 }
 
+/// A line here is stroked with a brush that the document lacks, and a square is painted with a pattern that it
+/// lacks. The library's brush of that name and the pattern in the art of its other brush come in under numbered
+/// names, so the two objects do not show them. Added again, the brushes are found under those names.
+#[test]
+fn library_brushes_take_no_names_that_objects_give_for_missing_resources() {
+    let mut s = session();
+    let line = NodeId(run(&mut s, "shape.line", json!({"x1": 10, "y1": 10, "x2": 150, "y2": 60}))["id"].as_u64().unwrap());
+    let square = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 80, "width": 40, "height": 40}))["id"].as_u64().unwrap());
+    let lacking = vectorcraft_doc::pattern::pattern_paint("Pinstripes");
+    s.edit("Paint", |d, _| {
+        let stroked = &mut d.node_mut(line).unwrap().appearance;
+        stroked.set_stroke(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        stroked.stroke_mut().unwrap().brush = Some("Wave".into());
+        d.node_mut(square).unwrap().appearance.set_fill(lacking.clone());
+        Ok(())
+    })
+    .unwrap();
+    let add = json!({"library": "art-ribbons", "names": ["Striped Ribbon", "Wave"]});
+    let r = run(&mut s, "brush.addFromLibrary", add.clone());
+    assert_eq!(strs(&r["added"]), ["Striped Ribbon", "Wave 2"]);
+    assert_eq!(art_patterns(&brush(&s, "Striped Ribbon")), ["Pinstripes 2"]);
+    let steps = undo_len(&s);
+    let again = run(&mut s, "brush.addFromLibrary", add);
+    assert_eq!((strs(&again["existing"]), undo_len(&s)), (vec!["Striped Ribbon", "Wave 2"], steps));
+    let d = doc(&s);
+    assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pinstripes 2"]);
+    assert_eq!(d.node(line).unwrap().appearance.stroke().unwrap().brush.as_deref(), Some("Wave"));
+    assert_eq!(d.node(square).unwrap().appearance.fill_paint(), lacking);
+}
+
 /// The undo step is Add to Brushes when a brush comes in (applied or not), and Apply Brush when
 /// the brushes are all there and the click only applies one; undo and redo of either restore the
 /// document as it was and as the step left it.

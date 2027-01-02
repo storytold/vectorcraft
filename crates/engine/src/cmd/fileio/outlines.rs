@@ -769,7 +769,7 @@ impl Wraps {
 /// Does `n` hold type, opacity masks included?
 fn holds_type(n: &Node) -> bool {
     let mut found = false;
-    walk_with_masks(n, &mut |c| found |= is_type(c));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= is_type(c));
     found
 }
 

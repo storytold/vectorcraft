@@ -220,8 +220,9 @@ pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
     Some(look)
 }
 
-/// The most objects that the copies of opacity masks made by one command may hold in all, for the
-/// paths that leave compound paths, the parts of released ones and the copies of objects that share a mask.
+/// The most objects that the opacity masks copied by one command may hold in all, for the paths that leave
+/// compound paths and the parts of released ones, and for objects that share a mask where the mask is stored
+/// with each of them ([`shared_mask_objects`]).
 /// Also the most that the copies [`check_copied_objects`] and [`check_replacement_copies`] count may hold.
 const MAX_COPIED_MASK_OBJECTS: usize = 250_000;
 
@@ -262,7 +263,7 @@ pub(crate) fn check_mask_objects(objects: usize) -> Result<()> {
 /// How many objects the opacity masks that paths leaving `containers` take ([`compound_look`]) hold in
 /// all. `containers` has the container of each of the paths, so one appears for every path that leaves
 /// it. One that is not a compound path gives no mask.
-pub(crate) fn taken_mask_objects(d: &Document, containers: impl IntoIterator<Item = NodeId>) -> usize {
+fn taken_mask_objects(d: &Document, containers: impl IntoIterator<Item = NodeId>) -> usize {
     let mut sizes = std::collections::HashMap::new();
     let size = |id: NodeId| d.node(id).filter(|n| matches!(n.kind, NodeKind::Compound { .. })).map_or(0, mask_objects);
     containers.into_iter().fold(0, |all: usize, id| all.saturating_add(*sizes.entry(id).or_insert_with(|| size(id))))
@@ -274,17 +275,17 @@ pub(crate) fn check_mask_copies(d: &Document, containers: impl IntoIterator<Item
     check_mask_objects(taken_mask_objects(d, containers))
 }
 
-/// Counts what copies of objects with new ids hold, walking the art of each opacity mask once.
+/// Counts objects with the opacity mask of each in full, walking the art of a mask that several share once.
 #[derive(Default)]
-pub(crate) struct CopyCount {
-    /// How many objects a copy of each mask's art makes, by the address of the art.
+struct CopyCount {
+    /// How many objects the art of each mask holds, by the address of the art.
     sizes: std::collections::HashMap<*const Node, usize>,
-    /// How many objects the copies of each mask after the first hold, for all the masks.
+    /// How many objects the masks hold for the objects that share one after the first, for all the masks.
     shared: usize,
 }
 
 impl CopyCount {
-    /// How many objects a copy of `n` makes, the art of its masks included.
+    /// How many objects `n` holds, the art of its masks included.
     fn count(&mut self, n: &Node) -> usize {
         let mut objects: usize = 0;
         n.walk(&mut |c| {
@@ -303,20 +304,12 @@ impl CopyCount {
         });
         objects
     }
-
-    /// Counts a copy of `art` too, which stays in place while the count goes on. An error when the copies
-    /// counted would copy the opacity masks shared in them into too many objects ([`shared_mask_objects`]).
-    pub(crate) fn add_shared(&mut self, art: &[Arc<Node>]) -> Result<()> {
-        for n in art {
-            self.count(n);
-        }
-        check_mask_objects(self.shared)
-    }
 }
 
-/// How many more objects a copy of `nodes` with new ids holds because objects in them share the art of
-/// an opacity mask: each object that shares it gets a copy of its own, and the copies after the first
-/// count. Paths copied out of one compound path share its mask, and so do the pieces of a cut path.
+/// How many more objects `nodes` hold where the opacity mask is stored with each object that has it, as in a
+/// file, a brush and the clipboard's formats for other apps: the art of a mask that objects share counts for
+/// each of them after the first. Paths copied out of one compound path share its mask, and so do the pieces
+/// of a cut path.
 /// The objects in mask art count too. Art of a mask that one object has does not count, whatever its size.
 pub(crate) fn shared_mask_objects<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> usize {
     let mut masks = CopyCount::default();
@@ -326,8 +319,8 @@ pub(crate) fn shared_mask_objects<'a>(nodes: impl IntoIterator<Item = &'a Node>)
     masks.shared
 }
 
-/// An error when `copies` would hold more than [`MAX_COPIED_MASK_OBJECTS`] objects in all, the art of
-/// their opacity masks included. Each of `copies` is an object and how many copies of it are made.
+/// An error when `copies` would hold more than [`MAX_COPIED_MASK_OBJECTS`] objects in all, the opacity mask
+/// of each object included. Each of `copies` is an object and how many copies of it are made.
 pub(crate) fn check_copied_objects<'a>(copies: impl IntoIterator<Item = (&'a Node, usize)>) -> Result<()> {
     let mut masks = CopyCount::default();
     let objects = copies.into_iter().fold(0, |all: usize, (n, times)| all.saturating_add(masks.count(n).saturating_mul(times)));
@@ -335,7 +328,8 @@ pub(crate) fn check_copied_objects<'a>(copies: impl IntoIterator<Item = (&'a Nod
 }
 
 /// An error when `count` copies of `n` would add more than [`MAX_COPIED_MASK_OBJECTS`] objects: every object
-/// of the copies after the first, and in the first the copies of masks that objects in `n` share.
+/// of the copies after the first, and in the first the masks that objects in `n` share
+/// ([`shared_mask_objects`]).
 pub(crate) fn check_replacement_copies(n: &Node, count: usize) -> Result<()> {
     if count == 0 {
         return Ok(());
@@ -352,8 +346,8 @@ fn check_copy_limit(objects: usize) -> Result<()> {
     Ok(())
 }
 
-/// An error when a copy of `nodes` with new ids would copy the opacity masks they share into too many
-/// objects ([`shared_mask_objects`]).
+/// An error when `nodes` would hold too many more objects where the opacity mask is stored with each object
+/// that has it ([`shared_mask_objects`]).
 pub(crate) fn check_shared_masks<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Result<()> {
     check_mask_objects(shared_mask_objects(nodes))
 }
@@ -770,7 +764,7 @@ pub(super) fn clip_edit(s: &mut Session, mask: bool) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use crate::cmd::clipboard::DOCUMENTS_MADE;
@@ -1157,6 +1151,24 @@ mod tests {
         assert_eq!(DOCUMENTS_MADE.get(), 0);
     }
 
+    /// How many objects in the layers, the patterns and the symbols have each opacity mask, the smallest number
+    /// first. Objects that share the art of a mask count together.
+    fn mask_uses(s: &Session) -> Vec<usize> {
+        let d = &s.doc().unwrap().doc;
+        let mut uses = BTreeMap::new();
+        let definitions = d.patterns.iter().flat_map(|p| &p.art).chain(d.symbols.iter().map(|x| &x.art));
+        for root in d.layers.iter().chain(definitions) {
+            root.walk(&mut |n| {
+                if let Some(m) = n.extras().mask.as_deref() {
+                    *uses.entry(Arc::as_ptr(&m.art)).or_insert(0) += 1;
+                }
+            });
+        }
+        let mut uses: Vec<usize> = uses.into_values().collect();
+        uses.sort_unstable();
+        uses
+    }
+
     /// Replace with Top Object counts the full size of each copy after the first, including its opacity mask.
     #[test]
     fn replace_with_top_object_is_refused_over_the_copy_limit() {
@@ -1252,63 +1264,58 @@ mod tests {
         .unwrap()
     }
 
-    /// Commands that copy the art of a pattern or a symbol, or put it in a library, count the opacity
-    /// masks shared in that art.
+    /// A library stores a mask for each object, so Add to Library and Save Symbol Library count the opacity
+    /// masks shared in the art of a pattern or a symbol.
     #[test]
-    fn copies_of_definitions_that_share_a_large_opacity_mask_are_refused() {
+    fn a_library_takes_no_definition_that_shares_a_large_opacity_mask() {
         let (mut s, ..) = masked_compound(1, 1000);
         add_definitions_with_the_first_mask(&mut s, 252);
-        let commands = [
-            ("object.pattern.edit", json!({"name": "Marks"})),
-            ("pattern.placeArt", json!({"name": "Marks"})),
-            ("library.add", json!({"kind": "fillPattern", "swatch": "Marks"})),
-            ("symbol.edit", json!({"name": "Mark"})),
-            ("symbol.duplicate", json!({"name": "Mark"})),
-            ("symbol.saveLibrary", json!({"names": ["Mark"]})),
-        ];
+        let commands = [("library.add", json!({"kind": "fillPattern", "swatch": "Marks"})), ("symbol.saveLibrary", json!({"names": ["Mark"]}))];
         assert_refused(&mut s, &commands);
         assert!(s.libraries.current().is_none(), "no library is made for the pattern");
-
-        let (mut s, ..) = masked_compound(1, 1000);
-        add_definitions_with_the_first_mask(&mut s, 3);
-        s.execute("symbol.duplicate", &json!({"name": "Mark"})).unwrap();
-        let copy = s.doc().unwrap().doc.symbols.last().unwrap().art.clone();
-        assert_eq!(copy.children().unwrap().len(), 3);
-        assert_eq!(shared_mask_objects([&*copy]), 0, "each path of the copy has a mask of its own");
     }
 
-    /// A recolor of an object painted with a pattern makes a new pattern, with a mask for each object of its
-    /// tile. Over the limit neither the object nor the patterns change.
+    /// Commands that copy the art of a pattern or a symbol in its document make one copy of an opacity mask
+    /// that the objects of this art share.
     #[test]
-    fn a_recolor_of_a_pattern_that_shares_a_large_opacity_mask_is_refused() {
-        let painted_with = |count: usize| {
+    fn a_copy_of_a_definition_has_one_copy_of_a_mask_that_its_objects_share() {
+        for (command, p) in [
+            ("object.pattern.edit", json!({"name": "Marks"})),
+            ("pattern.placeArt", json!({"name": "Marks"})),
+            ("symbol.edit", json!({"name": "Mark"})),
+            ("symbol.duplicate", json!({"name": "Mark"})),
+        ] {
             let (mut s, ..) = masked_compound(1, 1000);
-            let [painted, _] = add_definitions_with_the_first_mask(&mut s, count);
-            s.edit("Fill", |d, _| {
-                let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
-                for n in d.patterns.iter_mut().find(|p| p.name == "Marks").unwrap().art.iter_mut() {
-                    Arc::make_mut(n).appearance = Appearance::basic(black.clone(), vectorcraft_color::Paint::None, 0.0).into();
-                }
-                Ok(())
-            })
-            .unwrap();
-            (s, json!({"ids": [painted]}))
-        };
-        let (mut s, ids) = painted_with(252);
-        assert_refused(&mut s, &[("edit.colors.invert", ids)]);
-
-        let (mut s, ids) = painted_with(3);
-        let had = s.doc().unwrap().doc.patterns.len();
-        s.execute("edit.colors.invert", &ids).unwrap();
-        let patterns = &s.doc().unwrap().doc.patterns;
-        assert_eq!(patterns.len(), had + 1);
-        let art = &patterns.last().unwrap().art;
-        assert_eq!((art.len(), shared_mask_objects(art.iter().map(|n| &**n))), (3, 0), "each path has a mask of its own");
+            add_definitions_with_the_first_mask(&mut s, 252);
+            s.execute(command, &p).unwrap();
+            // The compound path, the pattern and the symbol have the first mask.
+            assert_eq!(mask_uses(&s), [252, 505], "{command}");
+        }
     }
 
-    /// Save a Copy counts the masks shared by the art on the pattern's editing layer.
+    /// A recolor of an object painted with a pattern makes a new pattern, whose objects share one copy of the
+    /// opacity mask that the objects of the first pattern share.
     #[test]
-    fn a_copy_of_an_edited_pattern_that_shares_a_large_opacity_mask_is_not_saved() {
+    fn a_recolored_pattern_has_one_copy_of_a_mask_that_its_objects_share() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 252);
+        s.edit("Fill", |d, _| {
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            for n in d.patterns.iter_mut().find(|p| p.name == "Marks").unwrap().art.iter_mut() {
+                Arc::make_mut(n).appearance = Appearance::basic(black.clone(), vectorcraft_color::Paint::None, 0.0).into();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let had = s.doc().unwrap().doc.patterns.len();
+        s.execute("edit.colors.invert", &json!({"ids": [painted]})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.patterns.len(), had + 1);
+        assert_eq!(mask_uses(&s), [252, 505]);
+    }
+
+    /// Save a Copy makes one copy of an opacity mask that the objects on the pattern's editing layer share.
+    #[test]
+    fn a_saved_copy_of_an_edited_pattern_has_one_copy_of_a_mask_that_its_objects_share() {
         let (mut s, ..) = masked_compound(1, 1000);
         add_definitions_with_the_first_mask(&mut s, 1);
         s.execute("object.pattern.edit", &json!({"name": "Marks"})).unwrap();
@@ -1323,7 +1330,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_refused(&mut s, &[("object.pattern.saveCopy", json!({}))]);
+        s.execute("object.pattern.saveCopy", &json!({})).unwrap();
+        // The path on the editing layer that came from the pattern has a copy of the mask, and the copy of this path
+        // has another. The compound path, the pattern, the symbol and the 252 new paths have the first mask.
+        assert_eq!(mask_uses(&s), [1, 1, 252, 255]);
     }
 
     /// A brush library counts the masks shared in the pattern that the art of a brush is painted with.
@@ -1364,25 +1374,43 @@ mod tests {
         assert_refused(&mut s, &[("text.paste", json!({"id": into, "start": 0, "end": 0}))]);
     }
 
-    /// Art made into a pattern, a symbol or a brush gets a mask for each object, so it has the same limit.
+    /// A brush stores a mask for each object of its art, so objects that share a large opacity mask make none.
     #[test]
-    fn definitions_of_objects_that_share_a_large_opacity_mask_are_refused() {
+    fn a_brush_of_objects_that_share_a_large_opacity_mask_is_refused() {
         let (mut s, ..) = masked_compound(1, 1000);
-        add_definitions_with_the_first_mask(&mut s, 1);
-        // The pattern commands read the unpainted rectangle at the back as the tile, which is not copied.
-        let ids = add_paths_with_the_first_mask(&mut s, 253);
+        let [painted, _] = add_definitions_with_the_first_mask(&mut s, 1);
+        s.execute("select.set", &json!({"ids": [painted]})).unwrap();
+        let name = s.execute("brush.new", &json!({"type": "art"})).unwrap()["name"].clone();
+        let ids = add_paths_with_the_first_mask(&mut s, 252);
         s.execute("select.set", &json!({"ids": ids})).unwrap();
-        let commands = [
-            ("object.pattern.make", json!({})),
-            ("object.pattern.replaceArt", json!({"name": "Marks"})),
-            ("symbol.new", json!({})),
-            ("symbol.new", json!({"keepArt": true})),
-            ("symbol.update", json!({"name": "Mark"})),
-            ("symbol.duplicateLinked", json!({})),
-            ("brush.new", json!({"type": "art"})),
-            ("brush.selectionArt", json!({})),
-        ];
+        let commands = [("brush.new", json!({"type": "art"})), ("brush.selectionArt", json!({})), ("brush.replaceArt", json!({"name": name}))];
         assert_refused(&mut s, &commands);
+    }
+
+    /// Objects made into a pattern or a symbol share one copy of an opacity mask there when they share the mask.
+    #[test]
+    fn a_definition_has_one_copy_of_a_mask_that_its_objects_share() {
+        // The compound path, the pattern, the symbol and the 253 selected paths have the first mask. A symbol takes the
+        // place of the paths unless `keepArt` keeps them.
+        let rows: [(&str, Value, &[usize]); _] = [
+            // The layer that the new pattern is edited on has a copy too.
+            ("object.pattern.make", json!({}), &[253, 253, 256]),
+            // The unpainted rectangle at the back is the tile, and the pattern loses its first art.
+            ("object.pattern.replaceArt", json!({"name": "Marks"}), &[252, 255]),
+            ("symbol.new", json!({}), &[3, 253]),
+            ("symbol.new", json!({"keepArt": true}), &[253, 256]),
+            // The symbol loses its first art.
+            ("symbol.update", json!({"name": "Mark"}), &[2, 253]),
+            ("symbol.duplicateLinked", json!({}), &[3, 253]),
+        ];
+        for (command, p, expected) in rows {
+            let (mut s, ..) = masked_compound(1, 1000);
+            add_definitions_with_the_first_mask(&mut s, 1);
+            let ids = add_paths_with_the_first_mask(&mut s, 253);
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            s.execute(command, &p).unwrap();
+            assert_eq!(mask_uses(&s), expected, "{command} {p}");
+        }
     }
 
     /// A copy of an object whose pattern or symbol shares too large an opacity mask pastes back into its
@@ -1490,25 +1518,42 @@ mod tests {
         assert!(read.check_paste_masks(&st, 2).is_err(), "without the pattern, on two artboards");
     }
 
-    /// A dynamic symbol whose instances have replacements gets no art whose masks its variants would copy
-    /// past the limit.
+    /// An instance of a dynamic symbol that shows another symbol in place of a nested one draws a variant of the
+    /// dynamic symbol. The objects of the variant share one copy of an opacity mask that the objects of the symbol
+    /// share, also after the art of the symbol changed.
     #[test]
-    fn a_symbol_variant_does_not_copy_a_large_shared_opacity_mask() {
+    fn a_symbol_variant_has_one_copy_of_a_mask_that_its_objects_share() {
+        fn art_of_mark(d: &mut Document) -> &mut Vec<Arc<Node>> {
+            let mark = d.symbols.iter_mut().find(|x| x.name == "Mark").unwrap();
+            Arc::make_mut(&mut mark.art).children_mut().unwrap()
+        }
+
         let (mut s, ..) = masked_compound(1, 1000);
-        add_definitions_with_the_first_mask(&mut s, 252);
-        let error = s
-            .edit("Variant", |d, _| {
-                let mark = d.symbols.iter_mut().find(|x| x.name == "Mark").unwrap();
-                mark.dynamic = true;
-                let star = vectorcraft_doc::Symbol { name: "Star".into(), art: mark.art.clone(), dynamic: false };
-                d.symbols.push(star);
-                let swaps = vec![vectorcraft_doc::SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0, 1.0] }];
-                d.set_symbol_variant("Star", Some(&vectorcraft_doc::SymbolVariant { of: "Mark".into(), swaps }));
-                crate::cmd::brushsym::derive_variants(d, &mut crate::cmd::textwrap::WrapRefreshBudget::new())
-            })
-            .unwrap_err()
-            .to_string();
-        assert_eq!(error, check_mask_objects(usize::MAX).unwrap_err().to_string());
+        let [_, instance] = add_definitions_with_the_first_mask(&mut s, 252);
+        s.edit("Nested Symbol", |d, _| {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
+            for name in ["Dot", "Star"] {
+                let art = Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()));
+                d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art, dynamic: false });
+            }
+            let nested = NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY };
+            let nested = Arc::new(Node::new(d.alloc_id(), nested));
+            art_of_mark(d).insert(0, nested);
+            d.symbols.iter_mut().find(|x| x.name == "Mark").unwrap().dynamic = true;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.replace", &json!({"name": "Star", "ids": [instance], "path": [0]})).unwrap();
+        let objects_of_variant = |s: &Session| s.doc().unwrap().doc.symbols.last().unwrap().art.children().unwrap().len();
+        assert_eq!((objects_of_variant(&s), mask_uses(&s)), (253, vec![252, 505]));
+
+        s.edit("More Art", |d, _| {
+            let path = Arc::new(Node::path(d.alloc_id(), PathData::default(), Appearance::default()));
+            art_of_mark(d).push(path);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((objects_of_variant(&s), mask_uses(&s)), (254, vec![252, 505]));
     }
 
     /// `pattern.addFromDocument` counts the masks shared in the pattern before it converts its colors.
@@ -1571,7 +1616,7 @@ mod tests {
 
     /// A paste whose copies of a shared opacity mask would hold over 250,000 objects is an error that
     /// leaves the document, the undo steps and the clipboard as they were. The same paths copied with a
-    /// smaller mask paste.
+    /// smaller mask paste, and share one copy of it.
     #[test]
     fn pastes_of_paths_that_share_a_large_opacity_mask_are_refused() {
         let (mut s, _, compound, paths) = masked_compound(253, 1000);
@@ -1605,8 +1650,8 @@ mod tests {
         .unwrap();
         copy_paths(&mut s, &paths[..252]);
         let out = s.execute("edit.paste", &json!({})).unwrap();
-        let arts: BTreeSet<NodeId> = mask_arts(&s, &out).into_iter().collect();
-        assert_eq!(arts.len(), 252, "each pasted path has a mask of its own");
+        assert_eq!(out["ids"].as_array().unwrap().len(), 252);
+        assert_eq!(mask_uses(&s), [1, 252], "the compound path has its mask, and the pasted paths share a copy");
     }
 
     /// A paste on several artboards counts the masks of the copy on each. The same clipboard pastes on
@@ -1634,8 +1679,9 @@ mod tests {
 
         let out = s.execute("edit.pasteInPlace", &json!({})).unwrap();
         let shared = s.doc().unwrap().doc.node(compound).unwrap().extras().mask.as_ref().unwrap().art.id;
-        let arts: BTreeSet<NodeId> = mask_arts(&s, &out).into_iter().collect();
+        let arts = mask_arts(&s, &out);
         assert_eq!(arts.len(), 26);
+        assert_eq!(mask_uses(&s), [1, 26], "the pasted paths share one copy of the mask");
         assert!(!arts.contains(&shared), "the compound path keeps its mask to itself");
     }
 
@@ -1681,25 +1727,19 @@ mod tests {
         assert_eq!(s.clipboard.with_colors(&|c| *c, &|c| *c, false).shared_mask_objects, 4);
     }
 
-    /// Commands that copy objects of the document count the masks these objects share.
+    /// A drop of objects and Cut Artboard copy them as Copy does, so both count the opacity masks that the
+    /// objects share.
     #[test]
-    fn copies_of_objects_that_share_a_large_opacity_mask_are_refused() {
-        let (mut s, layer, compound, _) = masked_compound(1, 1000);
-        let ids: Vec<u64> = s
-            .edit("Paths", |d, _| {
-                // Cut Artboard leaves the document an artboard.
-                let first = d.artboards[0].clone();
-                crate::cmd::panelcmds::push_artboard_copy(d, &first, first.rect + craft_geom::Vec2::new(300.0, 0.0));
-                let mask = d.node(compound).and_then(|n| n.extras().mask.clone());
-                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0));
-                let mut ids = vec![];
-                for _ in 0..252 {
-                    let n = Node::path(d.alloc_id(), square.clone(), Appearance::default()).with_mask(mask.clone());
-                    ids.push(d.insert(Some(layer), usize::MAX, n)?.0);
-                }
-                Ok(ids)
-            })
-            .unwrap();
+    fn a_drop_or_a_cut_artboard_of_objects_that_share_a_large_opacity_mask_is_refused() {
+        let (mut s, ..) = masked_compound(1, 1000);
+        s.edit("Artboard", |d, _| {
+            // Cut Artboard leaves the document an artboard.
+            let first = d.artboards[0].clone();
+            crate::cmd::panelcmds::push_artboard_copy(d, &first, first.rect + craft_geom::Vec2::new(300.0, 0.0));
+            Ok(())
+        })
+        .unwrap();
+        let ids = add_paths_with_the_first_mask(&mut s, 252);
         let d = &s.doc().unwrap().doc;
         let children: Vec<Arc<Node>> = ids[..3].iter().map(|id| Arc::new(d.node(NodeId(*id)).unwrap().clone())).collect();
         let art = Node::new(NodeId(1), NodeKind::Group { children, clip: false });
@@ -1707,30 +1747,42 @@ mod tests {
         let outer = outer.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
         assert_eq!(shared_mask_objects([&outer]), 2000, "three paths in the mask art share a mask");
 
-        // A Contour is made of the selection.
-        s.execute("select.set", &json!({"ids": ids})).unwrap();
-        let before = s.doc().unwrap().doc.clone();
         let source = s.doc().unwrap().uid;
-        for (command, p) in [
-            ("edit.duplicate", json!({"ids": ids})),
-            ("object.transform", json!({"ids": ids, "matrix": [1, 0, 0, 1, 5, 0], "copy": true})),
-            ("layer.duplicate", json!({"ids": ids})),
-            ("layer.move", json!({"ids": ids, "target": layer.0, "place": "inside", "copy": true})),
+        let commands = [
             ("edit.dropSelection", json!({"ids": ids, "sourceDocument": source, "grab": [0, 0], "at": [5, 0]})),
-            ("artboard.duplicate", json!({"index": 0, "art": true})),
             ("artboard.cut", json!({"index": 0, "art": true})),
-            ("addon.contour.set", json!({"offset": 5})),
+        ];
+        assert_refused(&mut s, &commands);
+    }
+
+    /// Commands that copy objects of the document make one copy of an opacity mask that the objects share.
+    #[test]
+    fn copies_of_objects_share_one_copy_of_an_opacity_mask() {
+        let (mut s, layer, ..) = masked_compound(1, 1000);
+        let ids = add_paths_with_the_first_mask(&mut s, 252);
+        for (command, p, expected) in [
+            ("edit.duplicate", json!({"ids": ids}), [252, 253]),
+            ("object.transform", json!({"ids": ids, "matrix": [1, 0, 0, 1, 5, 0], "copy": true}), [252, 253]),
+            ("layer.duplicate", json!({"ids": ids}), [252, 253]),
+            ("layer.move", json!({"ids": ids, "target": layer.0, "place": "inside", "copy": true}), [252, 253]),
+            ("addon.contour.set", json!({"offset": 5}), [252, 253]),
+            ("object.path.offsetPath", json!({"offset": 5}), [252, 253]),
+            // The compound path is on the artboard too.
+            ("artboard.duplicate", json!({"index": 0, "art": true}), [253, 253]),
         ] {
-            let error = s.execute(command, &p).unwrap_err().to_string();
-            assert!(error.contains("would hold too many objects"), "{command}: {error}");
-            assert_eq!(s.doc().unwrap().doc, before, "{command}");
+            // Contour and Offset Path work on the selection.
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            s.execute(command, &p).unwrap();
+            assert_eq!(mask_uses(&s), expected, "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(mask_uses(&s), [253], "{command}");
         }
     }
 
-    /// Duplicate Artboards and a move with a copy count the art of all their artboards together. One
-    /// artboard whose art is within the limit is copied.
+    /// Duplicate Artboards and a move with a copy make one copy of an opacity mask that objects on several
+    /// artboards share.
     #[test]
-    fn artboard_copies_count_shared_masks_across_all_artboards() {
+    fn copies_of_several_artboards_share_one_copy_of_an_opacity_mask() {
         let (mut s, layer, compound, _) = masked_compound(1, 1000);
         s.edit("Artboards and Paths", |d, _| {
             let first = d.artboards[0].clone();
@@ -1750,21 +1802,19 @@ mod tests {
         })
         .unwrap();
 
-        let before = s.doc().unwrap().doc.clone();
-        let steps = s.doc().unwrap().history.undo.len();
         for (command, p) in [
             ("artboard.duplicate", json!({"indices": [0, 1], "art": true})),
             ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 150, "moveArt": true, "copy": true})),
         ] {
-            let error = s.execute(command, &p).unwrap_err().to_string();
-            assert!(error.contains("would hold too many objects"), "{command}: {error}");
-            assert_eq!(s.doc().unwrap().doc, before, "{command}");
-            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
+            s.execute(command, &p).unwrap();
+            assert_eq!(mask_uses(&s), [252, 252], "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
         }
 
         let out = s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap();
         assert_eq!(out["indices"].as_array().unwrap().len(), 1);
         assert_eq!(out["ids"].as_array().unwrap().len(), 126);
+        assert_eq!(mask_uses(&s), [126, 252]);
     }
 
     /// A row copied out of a compound path takes the compound path's mask, and its own is not copied

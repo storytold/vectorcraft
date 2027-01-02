@@ -1420,17 +1420,20 @@ fn bake_random_brushes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n
 /// Does `n`, something in it or one of their opacity masks have a visible geometry effect?
 fn has_geometry_effects(n: &Node) -> bool {
     let geometry = |e: &vectorcraft_doc::Effect| e.visible && vectorcraft_render::effects::is_geometry(&e.id);
-    n.appearance.effects.iter().any(geometry)
-        || n.appearance.items.iter().any(|i| i.effects().iter().any(geometry))
-        || n.extras().mask.as_ref().is_some_and(|m| has_geometry_effects(&m.art))
-        || n.children().is_some_and(|c| c.iter().any(|c| has_geometry_effects(c)))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        found |= n.appearance.effects.iter().any(geometry) || n.appearance.items.iter().any(|i| i.effects().iter().any(geometry));
+    });
+    found
 }
 
 /// Does `n`, something in it or one of their opacity masks hold a symbol instance?
 fn has_instances(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. })
-        || n.extras().mask.as_ref().is_some_and(|m| has_instances(&m.art))
-        || n.children().is_some_and(|c| c.iter().any(|c| has_instances(c)))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        found |= matches!(n.kind, NodeKind::SymbolInstance { .. });
+    });
+    found
 }
 
 /// Does `a` only move (no scale, turn, flip, stretch or shear)?
@@ -1448,9 +1451,13 @@ pub(crate) fn seeded_here(n: &Node) -> bool {
 /// Does `n`, something in it or one of their opacity masks have a random Transform effect
 /// ([`seeded_here`])?
 pub fn has_seeded(n: &Node) -> bool {
-    seeded_here(n)
-        || n.extras().mask.as_ref().is_some_and(|m| has_seeded(&m.art))
-        || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| has_seeded(c))))
+    // `searched` has the art of the opacity masks looked at.
+    fn holds(n: &Node, searched: &mut HashSet<*const Node>) -> bool {
+        seeded_here(n)
+            || n.extras().mask.as_ref().is_some_and(|m| searched.insert(Arc::as_ptr(&m.art)) && holds(&m.art, searched))
+            || (!matches!(n.kind, NodeKind::Compound { .. }) && n.children().is_some_and(|c| c.iter().any(|c| holds(c, searched))))
+    }
+    holds(n, &mut HashSet::new())
 }
 
 /// `n` with the paths in it that have a random Transform effect baked ([`seeds_baked`]). `None`
@@ -1483,12 +1490,13 @@ pub fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
 /// cannot bake: a raster or 3D effect, or a geometry effect on something other than a path?
 fn has_unbakeable_effects(n: &Node) -> bool {
     use vectorcraft_render::effects::{is_geometry, is_raster, is_three_d};
-    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let unbakeable = |e: &vectorcraft_doc::Effect| e.visible && (is_raster(&e.id) || is_three_d(&e.id) || (!path && is_geometry(&e.id)));
-    n.appearance.effects.iter().any(unbakeable)
-        || n.appearance.items.iter().any(|i| i.effects().iter().any(unbakeable))
-        || n.extras().mask.as_ref().is_some_and(|m| has_unbakeable_effects(&m.art))
-        || n.children().is_some_and(|c| c.iter().any(|c| has_unbakeable_effects(c)))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let unbakeable = |e: &vectorcraft_doc::Effect| e.visible && (is_raster(&e.id) || is_three_d(&e.id) || (!path && is_geometry(&e.id)));
+        found |= n.appearance.effects.iter().any(unbakeable) || n.appearance.items.iter().any(|i| i.effects().iter().any(unbakeable));
+    });
+    found
 }
 
 /// Tile art `n` ready for a turn, flip, stretch or shear: the strokes and geometry effects of its

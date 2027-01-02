@@ -467,6 +467,42 @@ fn a_library_file_brings_patterns_renames_clashes_and_places_an_instance() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An instance here shows a symbol that the document lacks. A library symbol of that name comes in under a
+/// numbered name, so the instance does not show it. The library symbol that it comes in with shows it under
+/// its new name, and adding that one again adds nothing.
+#[test]
+fn a_library_symbol_takes_no_name_that_an_instance_gives_for_a_missing_one() {
+    let mut s = kit();
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    let lib = run(&mut s, "symbol.loadLibrary", json!({"dataBase64": b64, "name": "Kit.vectorcraft"}))["library"].clone();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    let own = NodeId(run(&mut s, "symbol.new", json!({"name": "Star"}))["id"].as_u64().unwrap());
+    s.edit("Symbols", |d, _| {
+        d.symbols.clear();
+        Ok(())
+    })
+    .unwrap();
+    let add = json!({"library": lib, "names": ["Badge"]});
+    let r = run(&mut s, "symbol.addFromLibrary", add.clone());
+    assert_eq!((strs(&r["added"]), symbols(&s)), (vec!["Badge"], vec!["Star 2".to_string(), "Badge".to_string()]), "{r}");
+    let shown = |n: &vectorcraft_doc::Node| {
+        let mut names = vec![];
+        n.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                names.push(symbol.clone());
+            }
+        });
+        names
+    };
+    let d = doc(&s);
+    let badge = d.symbols.iter().find(|x| x.name == "Badge").unwrap();
+    assert_eq!((shown(d.node(own).unwrap()), shown(&badge.art)), (vec!["Star".to_string()], vec!["Star 2".to_string()]));
+    let steps = undo_len(&s);
+    let again = run(&mut s, "symbol.addFromLibrary", add);
+    assert_eq!((strs(&again["existing"]), symbols(&s).len(), undo_len(&s)), (vec!["Badge"], 2, steps), "{again}");
+}
+
 #[test]
 fn other_documents_symbols_load_and_unreadable_files_are_errors() {
     let mut s = kit();

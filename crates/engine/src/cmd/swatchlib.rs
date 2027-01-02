@@ -29,6 +29,7 @@ use super::fileio::{self, DataFiles, create_dir, extension, read_file, write_new
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
+use super::place::adopt::NamesInArt;
 use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Swatches",
             ["Window", "Swatch Libraries"],
             None,
-            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), meshPoints?: [{id, index | points: [index…]}…] (with apply \"fill\" and a color as the first swatch, as paint.setFill; the journal records the picked ones), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it; it has the color the document shows for a Lab spot color it links to (swatch.spotOptions), as a pattern's art does. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name another pattern or swatch has gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name, warning?: as symbol.addFromLibrary}",
+            "{library: id or name, names?: [swatch or colour group names in the library] (default: all of it; a group comes as a colour group, a single swatch ungrouped), apply?: \"fill\"|\"stroke\" (also apply the first one to the selection and the defaults, as paint.setFill / paint.setStroke), focus?: true (with apply: false keeps the active proxy), meshPoints?: [{id, index | points: [index…]}…] (with apply \"fill\" and a color as the first swatch, as paint.setFill; the journal records the picked ones), defaultsOnly?: bool (with apply: apply it to the defaults only, as paint.setFill does; the journal records it for swatches applied while the Live Paint Bucket is the active tool)} copy library swatches into the document as one undo step. A swatch the document already has (same name and paint, and for a color the same process, global or spot kind, or a numbered copy of that name with the same color when the name has another color there) isn't added again; a name taken by another swatch gets a number (\"Clay 1 2\"); a tint or gradient whose global or spot color comes in under a numbered name, or is in the document as such a numbered copy, links to that copy; a global or spot color it links to that the document lacks comes in with it; it has the color the document shows for a Lab spot color it links to (swatch.spotOptions), as a pattern's art does. A pattern swatch brings its pattern, as pasting art painted with it does: the same pattern the document has is used, also when its art links to the document's own color of a name, and a name that another pattern or swatch has, or that the document uses for a pattern it does not have, gets a number; a global or spot color its art links to whose name the document gives another color comes in numbered, skipping the names of the library's other swatches, and the pattern links to it, not to a numbered copy that is the library's other swatch of that name; a swatch of a numbered library name that the art brings, such as a tint \"Ink 2\" or a pattern's swatch when its pattern comes in under another name, keeps that name when the document does not use it, and a pattern swatch or a pattern the art is painted with that comes in numbered skips the library's other names too → {library, added: [names in the document, the colors patterns, tints and gradients brought included], existing: [names already there], applied?: name, warning?: as symbol.addFromLibrary}",
             has_doc,
             add
         ),
@@ -1764,11 +1765,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // The picked patterns the document already has, each probed once: library pattern name → its
     // name in the document and the colors of the document its art takes under other names.
     let mut present: HashMap<&str, Option<(String, patternlib::SwatchNames)>> = HashMap::new();
+    // The names that art gives for resources the document does not have, looked up once for all the
+    // patterns this call imports, with those that the library does not have either.
+    let mut in_art = NamesInArt::default();
     if let Some(src) = &patterns {
         for (_, w) in &picked {
             let Paint::Pattern { pattern, .. } = &w.paint else { continue };
-            present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names));
+            present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names, &in_art));
         }
+        let new = present.iter().filter(|(_, held)| held.is_none()).map(|(pattern, _)| *pattern);
+        in_art.add(patternlib::lacking_names(d, src, new));
     }
     // Whether the document's swatch `x` of the name of library swatch `w` is `w` with its colors
     // linked to swatches of the document → the library's global and spot colors to bring back,
@@ -1987,7 +1993,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     let mut learned = vec![];
                     if pending.iter().any(|(_, w)| linked_names(&w.paint).iter().any(waited)) {
                         let mut probe = d.clone();
-                        let (_, colors, took) = patternlib::try_import(&mut probe, src, pattern, &lib_names)?;
+                        let (_, colors, took) = patternlib::try_import(&mut probe, src, pattern, &lib_names, &in_art)?;
                         for (from, to) in colors_of(&probe, &colors, &took) {
                             if let std::collections::hash_map::Entry::Vacant(e) = links.entry(from.clone()) {
                                 e.insert(to);
@@ -1997,7 +2003,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     let settled = settle(d, &mut pending, &links);
                     let had = d.swatches.len();
-                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &mut wrap, &mut warnings)?;
+                    let (target, colors, took) = patternlib::import(d, src, pattern, &lib_names, &in_art, &mut wrap, &mut warnings)?;
                     // Those colors are the ones the library's tints of them link to, unless the
                     // document already has one for them. A name the copy gave that the import
                     // into the document did not give is replaced, and the tints linked to it are

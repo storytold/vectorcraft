@@ -2,17 +2,18 @@
 //! the strokes in the tiles of their patterns name, standing alone like the styles
 //! ([`standalone`]), and how they come into a document with the styles.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::{art_brushes, unlink_art_with_inks};
+use vectorcraft_doc::style_libs::{art_brush_strokes, art_brushes, patterns_with_tiles, unlink_art_with_inks};
 use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StrokeLayer, StyleLibrary};
 
 use super::clipping_paths_on_top;
+use super::tiles::{rename_patterns, rewrite_members};
 use crate::cmd::brushsym::referenced_brush_names;
 use crate::cmd::unique_name;
 
@@ -78,6 +79,32 @@ fn used(lib: &StyleLibrary) -> HashSet<&str> {
     lib.styles.iter().flat_map(|g| g.brushes_with_tiles(&lib.patterns)).collect()
 }
 
+/// The names of those of `brushes` that a stroke of `lib`'s styles `picked`, or of the tiles of the patterns they paint
+/// with, draws with a random variation ([`Brush::varies_on`]).
+fn varying(lib: &StyleLibrary, picked: &[&GraphicStyle], brushes: &[Brush]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if brushes.is_empty() {
+        return names;
+    }
+    let mut add = |stroke: &StrokeLayer, name: &str| {
+        if !names.contains(name) && brushes.iter().find(|b| b.name == name).is_some_and(|b| b.varies_on(stroke)) {
+            names.insert(name.to_string());
+        }
+    };
+    for item in picked.iter().flat_map(|g| &g.appearance.items) {
+        if let AppearanceItem::Stroke(stroke) = item
+            && stroke.brush_placement.is_none()
+            && let Some(name) = stroke.brush.as_deref()
+        {
+            add(stroke, name);
+        }
+    }
+    for art in patterns_with_tiles(picked.iter().flat_map(|g| g.patterns()), &lib.patterns).into_iter().flat_map(|p| &p.art) {
+        art_brush_strokes(art, false, &mut add);
+    }
+    names
+}
+
 /// The first of `lib`'s styles that draws with brush `name` ([`used`]).
 pub(super) fn style_using<'a>(lib: &'a StyleLibrary, name: &str) -> Option<&'a GraphicStyle> {
     lib.styles.iter().find(|g| g.brushes_with_tiles(&lib.patterns).contains(&name))
@@ -95,10 +122,12 @@ pub(super) fn fill_in(lib: &mut StyleLibrary, d: &Document) -> Vec<String> {
 /// Keep the brushes a library file holds that its styles use and that stand alone, in the form
 /// [`standalone`] gives them.
 pub(super) fn tidy(lib: &mut StyleLibrary) {
-    if !lib.brushes.is_empty() {
-        let brushes = read(lib);
-        keep(lib, brushes, None);
+    if lib.brushes.is_empty() {
+        lib.brush_seed_names.clear();
+        return;
     }
+    let brushes = read(lib);
+    keep(lib, brushes, None);
 }
 
 /// Make those of `brushes`, the brushes of `doc` when given, that `lib`'s styles use its brushes. Returns the names of
@@ -106,13 +135,24 @@ pub(super) fn tidy(lib: &mut StyleLibrary) {
 fn keep(lib: &mut StyleLibrary, brushes: Vec<Brush>, doc: Option<&Document>) -> Vec<String> {
     let used = used(lib);
     let (mut kept, mut left_out) = (vec![], vec![]);
+    let mut seeds = BTreeMap::new();
     for b in brushes.into_iter().filter(|b| used.contains(b.name.as_str())) {
         match standalone(&b, doc).and_then(|b| serde_json::to_value(b).ok()) {
-            Some(v) => kept.push(v),
+            Some(v) => {
+                if b.varies_by_name() {
+                    let seed = doc
+                        .map_or_else(|| lib.brush_seed_names.get(&b.name).map_or(b.name.as_str(), String::as_str), |d| brush::seed_name(d, &b.name));
+                    if seed != b.name {
+                        seeds.insert(b.name.clone(), seed.to_string());
+                    }
+                }
+                kept.push(v);
+            }
             None => left_out.push(b.name),
         }
     }
     lib.brushes = kept;
+    lib.brush_seed_names = seeds;
     left_out
 }
 
@@ -123,6 +163,13 @@ pub(super) struct Brushes {
     ours: Vec<Brush>,
     /// How many of `ours` the document had.
     had: usize,
+    /// The name that the random variation of each of `ours` starts from ([`brush::seed_name`]): for a brush
+    /// that came along, the one that the library gives it ([`Self::seed_of`]).
+    seeds: Vec<String>,
+    /// The library's [`StyleLibrary::brush_seed_names`].
+    lib_seeds: BTreeMap<String, String>,
+    /// The library's brushes that the styles to add draw with a random variation ([`varying`]).
+    varying: HashSet<String>,
     /// The names of the document's stored brushes, those that can't be read included
     /// ([`brush::stored_names`]).
     stored: HashSet<String>,
@@ -135,19 +182,27 @@ pub(super) struct Brushes {
     /// Brush names referenced by document strokes, including in type paths, opacity masks,
     /// Shaper edits, symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
     doc_used: HashSet<String>,
+    /// The library's brushes that the styles and tiles matched since [`Self::start_matching`] name in the document.
+    matched: HashSet<String>,
+    /// The library's brushes that are not restored under their own names ([`Self::drop_unmatched`]).
+    refused: HashSet<String>,
 }
 
 impl Brushes {
-    /// The brushes of `lib` and `d` (none are read when the library holds none).
-    pub(super) fn new(d: &Document, lib: &StyleLibrary) -> Self {
+    /// The brushes of `lib` and `d` (none are read when the library holds none), to add `lib`'s styles `picked`.
+    pub(super) fn new(d: &Document, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Self {
         let theirs = if lib.brushes.is_empty() { vec![] } else { read(lib) };
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
+        let seeds = ours.iter().map(|b| brush::seed_name(d, &b.name).to_string()).collect();
         let plain = ours.iter().map(|b| standalone(b, Some(d))).collect();
         let had = ours.len();
         let stored = brush::stored_names(d).map(str::to_string).collect();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
-        Self { theirs, ours, had, stored, plain, names: HashMap::new(), lib_used, doc_used }
+        let lib_seeds = lib.brush_seed_names.clone();
+        let varying = varying(lib, picked, &theirs);
+        let (names, matched, refused) = Default::default();
+        Self { theirs, ours, had, seeds, lib_seeds, varying, stored, plain, names, lib_used, doc_used, matched, refused }
     }
 
     /// Whether the document has a brush called `name`, one that can't be read or that came along included.
@@ -159,13 +214,22 @@ impl Brushes {
         self.plain[i].as_ref().is_some_and(|b| b.kind == def.kind)
     }
 
-    /// Compare document brush `kept` with library brush `name` by definition when both exist,
+    /// Compare document brush `kept` with brush `name` of the library's `stroke` by definition when both exist,
     /// or by name when either is missing. A document brush that can't be read matches no brush
-    /// that the library has.
-    fn matches_name(&self, kept: &str, name: &str) -> bool {
+    /// that the library has. One that draws the stroke with another random variation matches only when no brush of the
+    /// document varies as the library's does ([`Self::varies_best`]).
+    fn matches_name(&self, kept: &str, name: &str, stroke: &StrokeLayer) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
         let ours = self.ours.iter().position(|b| b.name == kept);
-        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def))
+        let restorable = || kept == name && !self.stored.contains(kept) && !self.refused.contains(kept);
+        ours.map_or_else(restorable, |i| self.is_at(i, def) && self.varies_best(i, def, stroke))
+    }
+
+    /// Whether the random variation of document brush `i`, which matches library brush `def`, starts from the
+    /// same name as that of `def`, or that of no other matching brush does. Always so when `stroke` has none.
+    fn varies_best(&self, i: usize, def: &Brush, stroke: &StrokeLayer) -> bool {
+        let seed = self.seed_of(&def.name);
+        self.seeds[i] == seed || !def.varies_on(stroke) || !(0..self.ours.len()).any(|j| self.seeds[j] == seed && self.is_at(j, def))
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same
@@ -174,17 +238,17 @@ impl Brushes {
     pub(super) fn match_names(&self, candidate: &mut GraphicStyle, have: &GraphicStyle) -> bool {
         candidate.appearance.items.iter_mut().zip(&have.appearance.items).all(|(item, have)| {
             let AppearanceItem::Stroke(stroke) = item else { return true };
-            let Some(name) = &mut stroke.brush else { return true };
+            let Some(name) = stroke.brush.as_deref() else { return true };
             let kept = match have {
                 AppearanceItem::Stroke(s) => s.brush.as_deref(),
                 AppearanceItem::Fill(_) => None,
             };
             if let Some(kept) = kept {
-                if !self.matches_name(kept, name) {
+                if !self.matches_name(kept, name, stroke) {
                     return false;
                 }
-                if *name != kept {
-                    *name = kept.to_string();
+                if name != kept {
+                    stroke.brush = Some(kept.to_string());
                 }
             }
             true
@@ -195,8 +259,12 @@ impl Brushes {
     /// each clip keeps its clipping path.
     pub(super) fn match_tile_names(&self, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
         let (have, wanted) = (clipping_paths_on_top(have), clipping_paths_on_top(wanted));
-        let (have, wanted) = (tile_brushes(&have), tile_brushes(&wanted));
-        have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
+        let have = tile_brushes(&have);
+        let mut strokes = vec![];
+        for n in wanted.iter() {
+            art_brush_strokes(n, false, &mut |stroke, name| strokes.push((stroke, name)));
+        }
+        have.len() == strokes.len() && have.into_iter().zip(strokes).all(|(kept, (stroke, name))| self.matches_name(kept, name, stroke))
     }
 
     /// Would [`Self::restore_tile`] add a brush for the document's pattern tile `art`?
@@ -210,13 +278,20 @@ impl Brushes {
         self.restore_names(tile_brushes(art).into_iter());
     }
 
+    /// The name that the random variation of library brush `name` starts from: its own unless the library lists another.
+    fn seed_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.lib_seeds.get(name).map_or(name, String::as_str)
+    }
+
     /// The name of the document's brush that library brush `def` matches: the one of the same name
-    /// when that matches, else the first that does.
+    /// when that matches, else the first that does. For a brush that the styles to add draw with a random
+    /// variation, those whose variation starts from the same name as that of `def` come before the others.
     fn ours_for(&self, def: &Brush) -> Option<String> {
-        if self.ours.iter().position(|b| b.name == def.name).is_some_and(|i| self.is_at(i, def)) {
-            return Some(def.name.clone());
-        }
-        (0..self.ours.len()).find(|&i| self.is_at(i, def)).map(|i| self.ours[i].name.clone())
+        let varies = self.varying.contains(&def.name);
+        let matching = (0..self.ours.len()).filter(|&i| self.is_at(i, def));
+        let seed = self.seed_of(&def.name);
+        let best = matching.min_by_key(|&i| (varies && self.seeds[i] != seed, self.ours[i].name != def.name));
+        best.map(|i| self.ours[i].name.clone())
     }
 
     /// Restore the missing brushes the strokes of a reused style use, under the names they reference.
@@ -227,12 +302,29 @@ impl Brushes {
     /// Add the library's brushes `names` that the document doesn't have, under those names.
     fn restore_names<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         for name in names {
-            if !self.has(name)
-                && let Some(def) = self.theirs.iter().find(|b| b.name == name)
-            {
-                self.add(def.clone());
+            let Some(at) = self.theirs.iter().position(|b| b.name == name && !self.refused.contains(name)) else { continue };
+            self.matched.insert(name.to_string());
+            if !self.has(name) {
+                self.add(self.theirs[at].clone(), name);
             }
         }
+    }
+
+    /// Match the library's styles and tiles with the document's from the start, with the brushes restored so far.
+    pub(super) fn start_matching(&mut self) {
+        self.matched.clear();
+    }
+
+    /// Take back the restored brushes when a style or tile that one of them was restored for matches no more, and
+    /// restore that one under its own name no more. False when all are still in use. Call it before the first
+    /// [`Self::bring`].
+    pub(super) fn drop_unmatched(&mut self) -> bool {
+        let Some(unused) = self.ours[self.had..].iter().rev().find(|b| !self.matched.contains(&b.name)) else { return false };
+        self.refused.insert(unused.name.clone());
+        self.ours.truncate(self.had);
+        self.seeds.truncate(self.had);
+        self.plain.truncate(self.had);
+        true
     }
 
     /// Whether any brushes will be added to the document.
@@ -244,9 +336,12 @@ impl Brushes {
         self.ours.len()
     }
 
-    fn add(&mut self, new: Brush) {
+    /// Brings along `new`, which the library calls `theirs`.
+    fn add(&mut self, new: Brush, theirs: &str) {
         self.plain.push(Some(new.clone()));
         self.ours.push(new);
+        let seed = self.seed_of(theirs).to_string();
+        self.seeds.push(seed);
     }
 
     /// Bring along the brushes of library style `g`, naming them as the document does: its own
@@ -301,14 +396,18 @@ impl Brushes {
         // strokes from picking up this brush by accident. The checks above find a reused style's
         // missing brush after [`Self::restore`] brings it in.
         let placed = unique_name(name, |n| self.has(n) || self.doc_used.contains(n) || (n != name && self.lib_used.contains(n)));
-        self.add(Brush { name: placed.clone(), kind: def.kind.clone() });
+        self.add(Brush { name: placed.clone(), kind: def.kind.clone() }, name);
         placed
     }
 
     /// Add the brushes that came along to those `d` stores. Entries of its list that can't be read
-    /// as brushes stay.
+    /// as brushes stay. Each added brush keeps the name that its random variation starts from in the library.
     pub(super) fn store(&self, d: &mut Document) {
-        brush::append(d, &self.ours[self.had..]);
+        let added = &self.ours[self.had..];
+        brush::append(d, added);
+        for (b, seed) in added.iter().zip(&self.seeds[self.had..]) {
+            brush::set_seed_name(d, &b.name, seed);
+        }
     }
 }
 
@@ -326,8 +425,8 @@ pub(super) fn missing_tile_brush<'a>(art: &'a [Arc<Node>], held: &[&str]) -> Opt
     tile_brushes(art).into_iter().find(|name| !held.contains(name))
 }
 
-/// Pattern tile `art` with its brush names blanked for artwork comparison, those of Shaper looks
-/// that are never drawn included.
+/// Pattern tile `art` with its brush names and the names of the patterns it is painted with blanked for
+/// artwork comparison, those of Shaper looks that are never drawn included.
 pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut renamed = HashMap::new();
     for n in art {
@@ -344,6 +443,7 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
             }
         }
     }
+    rename_patterns(&mut art, &|_| Some(String::new()));
     art
 }
 
@@ -351,23 +451,7 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// Return a copy only when the node or a descendant has a renamed stroke. `masks` is for all the trees
 /// renamed with the same `renamed`.
 fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
-    let mut out = None;
-    if let Some(mask) = n.extras().mask.as_deref()
-        && let Some(art) = masks.changed(&mask.art, |art, masks| rename_strokes(art, renamed, masks))
-    {
-        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
-        if let Some(mask) = copy.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-            mask.art = art;
-        }
-    }
-    for (i, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(child) = rename_strokes(child, renamed, masks) {
-            let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
-            if let Some(slot) = copy.children_mut().and_then(|children| children.get_mut(i)) {
-                *slot = child;
-            }
-        }
-    }
+    let mut out = rewrite_members(n, masks, &|member, masks| rename_strokes(member, renamed, masks));
     let rename = |items: &mut [AppearanceItem]| {
         for it in items {
             if let AppearanceItem::Stroke(s) = it

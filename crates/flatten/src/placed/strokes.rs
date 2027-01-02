@@ -90,7 +90,9 @@ fn is_stroked(n: &Node) -> bool {
 
 /// Is an object in `n`, itself and opacity masks included, stroked ([`is_stroked`])?
 fn holds_stroke(n: &Node) -> bool {
-    is_stroked(n) || n.extras().mask.as_deref().is_some_and(|m| holds_stroke(&m.art)) || n.children().into_iter().flatten().any(|c| holds_stroke(c))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found = found || is_stroked(n));
+    found
 }
 
 /// Does the app draw `n`, or the objects in it, from settings that outlines would not have?

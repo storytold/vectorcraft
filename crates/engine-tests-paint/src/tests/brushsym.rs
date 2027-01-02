@@ -669,6 +669,29 @@ fn deleting_a_brush_can_expand_its_strokes() {
     assert_eq!(brushes(&s), ["10 pt. Oval", "10 pt. Oval", "Charcoal"]);
 }
 
+/// The name that a brush's random variation starts from stays with the brush when it gets another name and goes when
+/// the brush is deleted, also as an unused one. Undo brings it back.
+#[test]
+fn renaming_and_deleting_a_brush_move_its_seed_name_through_undo() {
+    let mut s = session();
+    s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    vectorcraft_brush::set_seed_name(doc, "Nib", "Original");
+    let record = |s: &Session| s.doc().unwrap().doc.unknown.get(vectorcraft_brush::SEED_NAMES).cloned();
+    s.execute("brush.options", &json!({"name": "Nib", "newName": "Quill"})).unwrap();
+    let renamed = Some(json!({"Quill": "Original"}));
+    assert_eq!(record(&s), renamed);
+    for (cmd, params) in [("brush.delete", json!({"name": "Quill"})), ("document.deleteUnused", json!({}))] {
+        s.execute(cmd, &params).unwrap();
+        assert_eq!(record(&s), None, "{cmd}");
+        assert!(vectorcraft_brush::find(&s.doc().unwrap().doc, "Quill").is_none(), "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(record(&s), renamed, "{cmd}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(record(&s), Some(json!({"Nib": "Original"})));
+}
+
 /// Strokes that brush art can't replace (a symbol's, a graphic style's) become plain strokes when
 /// `expandStrokes` deletes their brush, and the reply says how many. A brush nothing uses is just deleted.
 #[test]

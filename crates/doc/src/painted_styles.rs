@@ -329,6 +329,7 @@ mod tests {
             styles: vec![GraphicStyle::new("Painted", before.clone())],
             patterns: vec![PatternDef::new("Tile", vec![Arc::new(square(1, before.clone()))])],
             brushes: vec![json!({"typePath": before})],
+            brush_seed_names: Default::default(),
         };
         let mut file: Value = serde_json::from_str(&crate::style_libs::write(&lib)).unwrap();
         for (version, want) in [(2, &**now), (3, before)] {

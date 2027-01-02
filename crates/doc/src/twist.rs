@@ -93,10 +93,11 @@ fn shaper_appearances(n: &Node) -> impl Iterator<Item = &Appearance> {
 
 /// Does `n`'s subtree (opacity-mask art and Shaper edits included) hold a Twist effect?
 fn node_has_twist(n: &Node) -> bool {
-    appearance_has_twist(&n.appearance)
-        || n.extras().mask.as_ref().is_some_and(|m| node_has_twist(&m.art))
-        || shaper_appearances(n).any(appearance_has_twist)
-        || n.children().is_some_and(|c| c.iter().any(|c| node_has_twist(c)))
+    let mut found = false;
+    crate::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| {
+        found = found || appearance_has_twist(&n.appearance) || shaper_appearances(n).any(appearance_has_twist);
+    });
+    found
 }
 
 /// Negate the Twist angles of `a`'s subtree, copying only the nodes on the way to them.

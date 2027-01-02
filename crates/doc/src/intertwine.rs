@@ -570,7 +570,9 @@ fn paints_alike(a: &AppearanceItem, b: &AppearanceItem) -> bool {
 /// held, all marks stay.
 pub fn settle_raised_copies(n: &mut Node, takes_shapes: fn(&Node) -> bool) {
     fn marked(n: &Node) -> bool {
-        n.extras().raised_copy || n.extras().mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
+        let mut found = false;
+        crate::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| found |= n.extras().raised_copy);
+        found
     }
     fn settle(n: &mut Node, takes_shapes: fn(&Node) -> bool, taken: bool) {
         if !taken && n.extras().raised_copy {

@@ -1981,7 +1981,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  and opacity-mask art whose ids are missing or taken get ids of their own. A random Transform effect in such mask art
+  keeps the values that it had, with Random off. Ruler guides in the art of a symbol or
   pattern are left out, as they are when a file is opened. A Mockup whose settings can't be used is an error,
   and so is a distortion of an image that can't be used or a matched point of a blend that can't be read.
 - The artwork of a Mockup is laid on its surface when a patch inserts the Mockup, sends another surface or puts another
@@ -11568,7 +11569,8 @@ already walks Image Trace. Short agent entry points:
   way), `symbol.placeFromDocument {sourceDocument, name, x?, y?}` (an instance of a symbol
   of another open document, as a symbol dragged from that document's Symbols panel onto the canvas places it: the
   symbol, the symbols it nests and the resources they use are added as `edit.dropSelection` adds them, in the same
-  undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
+  undo step, and a symbol with the same name but other art or Symbol Options, or whose name the active document uses for
+  a symbol it does not have, is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
   `object.resetBoundingBox`; it keeps the effects on the whole instance except a visible Pathfinder effect, which an instance
   does not draw, and leaves out the effects on the instance's own fill or stroke; a hidden or locked instance's
@@ -11872,7 +11874,9 @@ already walks Image Trace. Short agent entry points:
   Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs,
   patterns and the art of other brushes) become plain strokes: the reply counts them in `plainStrokes` and has a
   `warning`. When an object can't be expanded in full, the command fails and nothing changes. Renaming a brush updates its references
-  in type path strokes and Shaper edits, and deleting it removes those references. F2 in the panel renames the brush
+  in type path strokes and Shaper edits, and deleting it removes those references. A calligraphic, scatter or bristle
+  brush that came in under another name keeps the random variation of its first name, and it still does after a rename. A
+  new brush with the name of a deleted one varies from its own name. F2 in the panel renames the brush
   with the keyboard cursor: in List View a field in its row runs `brush.options {name, newName}`, and in Thumbnail View,
   whose tiles show no names, Brush Options opens on it.
 - Brushes: `brush.list`, `brush.get {name}`, `brush.apply {name, ids?}`, `brush.new {type, name?, params?, ids?}`,
@@ -14669,7 +14673,9 @@ document does not use it. Of two library swatches with one numbered name, the fi
 when the other is a swatch the pattern's art brings or a pattern swatch. A pattern the art is painted with keeps a
 numbered name; when the library's swatch of that name places the pattern otherwise, the swatch that comes with the
 pattern gets another name. When the document gives that name to another pattern, the pattern comes in under a new
-number, and its swatch keeps the library swatch's name when no swatch or color group uses it. A library color whose
+number, and its swatch keeps the library swatch's name when no swatch or color group uses it. A pattern, and an image,
+symbol or brush that its art uses, also gets a number when the document, or another pattern added with it, uses its name
+for one that is missing there, as with `edit.paste`. A library color whose
 name the document gives another color is the document's numbered copy of the same color when it has one, so adding the
 pattern and its color again adds nothing; a numbered copy whose name the library gives another swatch, and which is
 that swatch, is not a copy of another color, whether or not the pattern's art uses that swatch. A pattern the document
@@ -14728,13 +14734,25 @@ styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphic
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look, whether or not the document's colors are linked to swatches) are reported
 under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
-use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
+the patterns and brushes the styles paint with come along, including the library's patterns that those patterns' tiles
+are painted with and the brushes the strokes in the tiles use (a tile that comes in names each pattern and brush as the
+document does, whatever the order of the styles). A pattern the document already has is used as it is: one with the same
+tile, which is painted with the same patterns, whatever the names. If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
-document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
-brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
-Shaper edits, graphic styles and the art of every stored brush, even unused ones. The random placement of a scatter, calligraphic or bristle brush
-follows its name in the document, so it can differ when that name differs. When a brush is in neither the library nor the document (a
+document already has under any name is used as it is, with the random placement it has in the document. When the document
+has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the
+same name when none has it. A style or pattern of the document that uses another of these brushes is then a different
+one, so the library's comes in beside it. Strokes whose brush values are all fixed have no random placement to compare. A
+brush that the added styles draw only such strokes with is the document's one of the same name, or its first when none has that
+name. An incoming brush gets a number when its name belongs to a different brush or is referenced
+by a document stroke whose brush is missing.
+That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
+unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
+An incoming pattern gets a number when its name belongs to a different pattern or to a swatch, or when art, a swatch or a
+style of the document, or a style or a pattern tile of the library, paints with a missing pattern of that name. A
+numbered pattern never gets the name of another pattern of the library, nor a numbered brush that of another brush that
+the library's styles use. When a brush is in neither
+the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
@@ -14768,7 +14786,8 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
 they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
-their source swatches. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
+their source swatches. When the random variation of a brush starts from another name than its own, the file lists that
+name by the brush's name under `brushSeedNames`, and the brush draws the same after the library is loaded. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
 over each other. The file is version 2, which earlier releases draw with the same Scribble angles and Pucker & Bloat
 anchors, or version 4 when a Pucker & Bloat amount is past 100% either way (earlier releases draw that file differently,
 and the reply has a warning).
@@ -14804,7 +14823,8 @@ and `symbol.library {library}` returns one's symbols (`name`, `size`, `registrat
 id or a name). `symbol.addFromLibrary {library, name? | names?}` copies symbols into the document's Symbols as one
 undo step (no names: the whole library), with their Symbol Options and the resources they use: the symbols they nest,
 patterns, swatches (`swatchConflict` as for `edit.paste`), brushes, graphic styles and images. Symbols the document
-already has (same name and art) are reported under `existing`; a name another symbol has gets a number, and `names`
+already has (same name and art) are reported under `existing`; a name that another symbol has, or that the document uses
+for a symbol it does not have, gets a number, and `names`
 gives each one's name in the document. The first one becomes the current symbol. `place: true` also places an
 instance of it with its registration point at `x`, `y` (default: the first artboard's centre) in the same step:
 what dragging a symbol out of the library panel onto the canvas does.
@@ -14840,7 +14860,8 @@ selects it too when no library is named `Artistic`.
 `brush.addFromLibrary {library, name? | names?}` copies brushes into the document's Brushes as one undo step (no
 names: the whole library), with the resources their art uses: patterns, symbols, swatches (`swatchConflict` as for
 `edit.paste`), graphic styles and images. Brushes the document already has (same name and definition) are reported
-under `existing`; a name another brush has gets a number, and `names` gives each one's name in the document. The
+under `existing`; a name that another brush has, or that the document uses for a brush it does not have, gets a number,
+and `names` gives each one's name in the document. The
 first one becomes the current brush. `apply: true` also applies it to the paths `ids` (default: the selected ones)
 in the same step, as `brush.apply` does: what clicking a library brush with paths selected, or dragging one onto a
 path, does.
@@ -15074,8 +15095,8 @@ swatch, else `Gradient`; `library.use` paints the selection's fill or stroke wit
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
 its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
 the item's name (the same pattern there is reused, whatever name the document gives it; a name the document gives another
-pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number, so an item "Checks" whose tile is
-painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
+pattern or swatch or uses for a pattern it does not have, or that a pattern or swatch the item's art uses has, gets a
+number, so an item "Checks" whose tile is painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
@@ -15883,7 +15904,8 @@ instance adds nothing to the region, and those in a group whose own fill or stro
 become paths. Sampled copies in an envelope stay linked too, as the envelope maps an instance from a square of a fixed
 size and not from its art. When Object Expand expands that envelope, the copies become art with it, and so do the nested
 Repeats in it that hold such copies. Both commands return the IDs of the copies that stay linked, including copies
-in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Repeat Expand does not list
+in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. A copy in an opacity mask that
+several objects share is listed once. Repeat Expand does not list
 those in the nested Repeats that it leaves live. Object Expand reports the
 final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
@@ -16323,7 +16345,8 @@ same pattern already there, under its name or a numbered copy of it, is used. Wh
 it with the same transform (scale, rotation, shear and offset), there is no edit (`added: false`); otherwise that swatch is added in an undo
 step (`added: true`). A pattern swatch with a name other than its pattern's needs a swatch of its own name, or of a
 numbered copy of it ("Dots 2"), there. A pattern with the same name
-but other art or options, and a global or spot color of its art with the same name but another color, get a number
+but other art or options, one whose name the active document uses for a pattern it does not have, and a global or spot
+color of its art with the same name but another color, get a number
 ("Dots 2"). Its colors convert as `edit.dropSelection` converts them by default, so RGB colors become CMYK in a CMYK
 document. With the active document's own uid, a pattern that has no swatch gets one. It returns an error, changing
 nothing, when that document is no longer open or has no such pattern or pattern swatch, and unless exactly one of `name`
@@ -23227,7 +23250,13 @@ swatches their gradients came from, graphic styles the objects are linked to, ch
 brushes, with the swatches, patterns and text styles a graph keeps for its series and labels. Width profiles live in the preferences, so they need no copying. Every `edit.paste*` command (also `edit.pasteWithoutFormatting`, which leaves
 text styles behind, those of graph labels included) brings them into the active document in the same undo step: an identical resource is reused,
 a missing one added, and one of the same name that differs is added renamed ("Mark 2"; a copy an earlier paste
-added is reused), which the pasted objects follow. Linked colours show the document's swatch at their tint (a Lab
+added is reused), which the pasted objects follow. An image, symbol, pattern or brush is also added renamed when art, a
+swatch or a style of the document uses its name for one that the document does not have, or when the copied art, or a
+resource it uses, does so for one that was missing where it was copied, so it does not show in that art. One pasted
+back into the document it was copied from comes back under its own name, and an image whose key is made from its bytes
+keeps the key. A calligraphic, scatter or bristle brush that is added renamed keeps the random variation of its strokes,
+which starts from its first name. When the document's brush of the same name and definition varies from another name, the
+pasted one is another brush and is added renamed. Linked colours show the document's swatch at their tint (a Lab
 spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
 and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
 the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is
@@ -23262,30 +23291,44 @@ a light one), unless the legend labels have a fill of their own. The same applie
 pattern, brush or graph design that the paste brings in. Pasting back into the document the objects came from
 uses its resources as they are now and raises no conflict.
 
-Paths copied out of a compound path share its opacity mask, and each pasted path gets a copy of the mask. When the copies
-after the first would hold more than 250,000 objects in all, on every artboard the command pastes on, the paste is an
-error: the document and the clipboard stay as they were. `clipboard.conflicts` and `clipboard.profileMismatch` give the same error when
-one copy of the objects is over the limit. Cut also fails when one paste would exceed the limit. `edit.dropSelection`,
-`edit.duplicate`, `layer.duplicate`, and `artboard.duplicate` have the same limit for objects that share a mask, such as
-the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
-`copy: true`, and to the copies that `addon.contour.set` and `addon.pathtools.shape.duplicateReverseSlice` make.
-Artboard copies count the artwork from all artboards in the command together. A mask that only one of
-the objects has does not count.
+Objects can share an opacity mask, as paths copied out of a compound path and the pieces of a cut path do. Their copies
+share one copy of the mask: those of a paste on one artboard, and those that `edit.duplicate`, `layer.duplicate`,
+`artboard.duplicate`, `addon.contour.set`, `addon.pathtools.shape.duplicateReverseSlice`, and `object.transform`,
+`layer.move` and `artboard.move` with `copy: true` make in one command. So do the objects that `object.path.offsetPath`
+makes of them, the outlines that `addon.pathtools.bridge` adds with `keepOriginals: true`, and the objects of each copy
+that `object.repeat.expand` or `object.expand` makes of the objects in a repeat. Random effects in the mask then look the
+same for all of them. Each object gets a mask of its own when the paste converts the colors, when another VectorCraft
+window made the copy, and when the copy holds type and the fonts changed after it.
+
+The link commands change an image or a placed document in a shared mask for every object that has the mask, and the
+objects still share it. An object that is moved or transformed without the others gets a copy of the mask, whose objects
+have the same ids. `links.list` lists an image in both masks once, and the link commands change it in both by its id.
+`links.embed` gives a placed document in the later mask an id of its own, and lists both ids in `embedded`. A placed
+document whose own Transform effect has Random on takes its random values from its id, so it keeps the id: the command
+embeds the one in the first mask, the one in the later mask stays linked, and `warnings` says so.
+
+A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
+the file is opened, each object has a mask of its own, whose objects have ids of their own. In the masks after the first
+one, random Transform effects keep the values that they had, with Random off, and symbol sets keep their density. The
+keys of a blend keep Random on there, so they can look different.
+
+When the masks of the pasted objects after the first would hold more than 250,000 objects in all in a file, on every
+artboard the command pastes on, the paste is an error: the document and the clipboard stay as they were.
+`clipboard.conflicts` and `clipboard.profileMismatch` give the same error when one copy of the objects is over the limit.
+Cut also fails when one paste would exceed the limit, and `edit.dropSelection` has the same limit. A mask that only one
+of the objects has does not count.
 Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
 status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
-`clipboard.exportPdf` are errors. A library graphic has a mask for each object, so `library.add` and the `document.save`
-of a graphic that `library.editGraphic` opened have the same limit.
+`clipboard.exportPdf` are errors. `library.add` and the `document.save` of a graphic that `library.editGraphic` opened
+have the same limit, and so do `brush.new` and `brush.replaceArt` for the objects of the brush.
 
 The objects in the art of a pattern or symbol can share a mask too, as when a path is cut while the pattern is edited.
-Copies of that art have the same limit: `object.pattern.edit`, `object.pattern.saveCopy`, `pattern.placeArt`,
-`symbol.edit`, `symbol.duplicate`, a replacement in a dynamic symbol (`symbol.replace` with `path`), `symbol.saveLibrary`,
-`brush.saveLibrary`, `library.add`, `graphicStyle.addFromLibrary`, `swatch.library.load`, a recolor that makes a new
-pattern of the tile (`edit.colors.*` and `recolor.apply`), and a paste or an import that brings the pattern or symbol into
-another document. An object that uses such a pattern or symbol still pastes into its own document, unless the color
-profiles of that document changed after the copy, but other apps get no art of it. The commands that make a definition of
-objects count the masks these share: `object.pattern.make`, `object.pattern.replaceArt`, `symbol.new`, `symbol.update`,
-`symbol.duplicateLinked`, `brush.new`, `brush.replaceArt` and the commands that make a graph design. A change of the fonts
-measures the type in a shared mask once, and the objects still share the mask.
+The commands that copy this art in its document make one copy of the mask, and so do those that make a pattern, a symbol
+or a graph design of objects. The limit applies when the pattern or symbol goes into a library (`symbol.saveLibrary`,
+`brush.saveLibrary`, `library.add`, `swatch.library.load`) and when a paste or an import brings it into another document.
+An object that uses such a pattern or symbol still pastes into its own document, unless the color profiles of that
+document changed after the copy, but other apps get no art of it. A change of the fonts measures the type in a shared
+mask once, and the objects still share the mask.
 
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). Copied artboards and their art ignore `center`, `dx` and `dy`: they go right
@@ -25269,7 +25312,9 @@ graph designs, patterns and stored brushes, one row per stored object (never one
 brushed stroke): `{id, name, linked, status: ok|modified|missing|embedded, format, pixelWidth, pixelHeight, path?,
 found?, page?, preview?, note?, owner?}` (`owner`, for an object outside the layer tree:
 `{kind: layers|symbol|graphDesign|pattern|brush, name?, maskOf?, index?, tile?}`, `maskOf` naming the object whose
-opacity mask holds it, `index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
+opacity mask holds it (the first one when objects share the mask or have copies of it with the same ids; the link
+commands change it for all of them),
+`index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
 or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file
 is long enough for the size it declares; 512 MiB in the web app;

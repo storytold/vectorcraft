@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::{GraphicStyle, Node, NodeId, PatternDef};
+use vectorcraft_doc::{GraphicStyle, Node, NodeId, OpacityMask, PatternDef};
 
 use crate::*;
 
@@ -845,6 +845,269 @@ fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
     assert!(doc(&target).pattern("Dots 2").is_none());
     assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
     assert!(doc(&target).node(existing).is_some());
+}
+
+/// An object here, or a style or a pattern tile of the library, names a pattern that neither the document nor the
+/// library has. A pattern of the library does not come in under that name, so none of them is painted with it. Added
+/// again, the style is the one that came in.
+#[test]
+fn a_library_pattern_takes_no_name_that_art_or_a_style_gives_for_a_missing_one() {
+    // Whether a style and whether the pattern's own tile are painted with a missing "Dots 2".
+    for (of_style, of_tile, name) in [(false, false, "Dots 2"), (true, false, "Dots 3"), (false, true, "Dots 3")] {
+        let mut source = session();
+        add_pattern(&mut source, "Dots", 4.0);
+        if of_tile {
+            source
+                .edit("Fill", |d, _| {
+                    Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(pattern("Dots 2"));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+        let mut styles = vec![];
+        if of_style {
+            styles.push("Lost");
+            source
+                .edit("Fill", |d, _| {
+                    d.node_mut(shape).unwrap().appearance.set_fill(pattern("Dots 2"));
+                    Ok(())
+                })
+                .unwrap();
+            run(&mut source, "graphicStyle.new", json!({"name": "Lost", "id": shape.0}));
+        }
+        styles.push("Dotted");
+        run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+        run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+        // A library file holds no tile that is painted with a pattern, but a document can be the library.
+        let file = if of_tile {
+            json!({"dataBase64": run(&mut source, "document.serialize", json!({}))["dataBase64"], "name": "dots.vectorcraft"})
+        } else {
+            json!({"data": run(&mut source, "graphicStyle.saveLibrary", json!({"names": styles}))["data"], "name": "dots.vcstyles"})
+        };
+
+        let mut target = session();
+        let ours = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+        target
+            .edit("Fill", |d, _| {
+                d.node_mut(ours).unwrap().appearance.set_fill(pattern("Dots"));
+                Ok(())
+            })
+            .unwrap();
+        let library = run(&mut target, "graphicStyle.loadLibrary", file)["library"].clone();
+        let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!(first["added"], json!(styles), "{first}");
+        let painted = |style: &str| doc(&target).graphic_style(style).unwrap().appearance.fill_paint();
+        assert_eq!(painted("Dotted"), pattern(name), "{first}");
+        if of_style {
+            assert_eq!(painted("Lost"), pattern("Dots 2"), "{first}");
+        }
+        if of_tile {
+            assert_eq!(doc(&target).pattern(name).unwrap().art[0].appearance.fill_paint(), pattern("Dots 2"), "{first}");
+        }
+        assert_eq!(doc(&target).node(ours).unwrap().appearance.fill_paint(), pattern("Dots"), "{first}");
+        let patterns: Vec<&str> = doc(&target).patterns.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(patterns, [name], "{first}");
+
+        let steps = undo_len(&target);
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(styles), &json!([])), "{first}");
+        assert_eq!(undo_len(&target), steps, "{first}");
+    }
+}
+
+/// The tile of the library's "Dots" is painted with its "Dots 2", and an object here names a missing "Dots". The
+/// library's "Dots" gets a number that leaves "Dots 2" to the other pattern, whether or not a style that comes in paints
+/// with that one and whichever comes in first, so its tile is not painted with itself.
+#[test]
+fn a_numbered_library_pattern_takes_no_name_of_another_pattern_of_the_library() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    add_pattern(&mut source, "Dots 2", 6.0);
+    source
+        .edit("Fill", |d, _| {
+            Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(pattern("Dots 2"));
+            Ok(())
+        })
+        .unwrap();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    for (style, swatch) in [("Dotted", "Dots"), ("Second", "Dots 2")] {
+        run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": swatch}));
+        run(&mut source, "graphicStyle.new", json!({"name": style, "id": shape.0}));
+    }
+    let file = run(&mut source, "document.serialize", json!({}))["dataBase64"].clone();
+
+    for (styles, brought) in [
+        (&["Dotted"][..], &["Dots 3", "Dots 2"][..]),
+        (&["Dotted", "Second"][..], &["Dots 3", "Dots 2"][..]),
+        (&["Second", "Dotted"][..], &["Dots 2", "Dots 3"][..]),
+    ] {
+        let mut target = session();
+        let ours = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+        target
+            .edit("Fill", |d, _| {
+                d.node_mut(ours).unwrap().appearance.set_fill(pattern("Dots"));
+                Ok(())
+            })
+            .unwrap();
+        let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "dots.vectorcraft"}));
+        let library = loaded["library"].clone();
+        let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!(first["added"], json!(styles), "{first}");
+        let patterns: Vec<&str> = doc(&target).patterns.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(patterns, brought, "{first}");
+        let painted = |style: &str| doc(&target).graphic_style(style).unwrap().appearance.fill_paint();
+        assert_eq!(painted("Dotted"), pattern("Dots 3"), "{first}");
+        if styles.contains(&"Second") {
+            assert_eq!(painted("Second"), pattern("Dots 2"), "{first}");
+        }
+        assert_eq!(doc(&target).pattern("Dots 3").unwrap().art[0].appearance.fill_paint(), pattern("Dots 2"), "{first}");
+
+        let steps = undo_len(&target);
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(styles), &json!([])), "{again}");
+        assert_eq!(undo_len(&target), steps, "{again}");
+    }
+}
+
+/// Patterns of a dot with the given radius. With a third entry, the dot and its opacity mask are painted with the
+/// pattern of that name.
+fn add_painted_patterns(s: &mut Session, tiles: &[(&str, f64, Option<&str>)]) {
+    for &(name, radius, painted) in tiles {
+        add_pattern(s, name, radius);
+        let Some(painted) = painted else { continue };
+        s.edit("Paint", |d, _| {
+            let id = d.alloc_id();
+            let dot = Arc::make_mut(&mut d.pattern_mut(name).unwrap().art[0]);
+            dot.appearance.set_fill(pattern(painted));
+            let mut mask = dot.clone();
+            mask.id = id;
+            dot.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// A document with [`add_painted_patterns`] and a graphic style "Style X" that fills with each pattern "X".
+fn painted_patterns_source(tiles: &[(&str, f64, Option<&str>)]) -> Session {
+    let mut source = session();
+    add_painted_patterns(&mut source, tiles);
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    for (name, ..) in tiles {
+        run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": name}));
+        run(&mut source, "graphicStyle.new", json!({"name": format!("Style {name}"), "id": shape.0}));
+    }
+    source
+}
+
+/// The library of the styles of `source`, read from its document file and loaded in `target`.
+fn load_document_library(target: &mut Session, source: &mut Session) -> Value {
+    let file = run(source, "document.serialize", json!({}))["dataBase64"].clone();
+    run(target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "tiles.vectorcraft"}))["library"].clone()
+}
+
+/// The patterns of the document in panel order, each with the patterns its dot and the mask of the dot are painted with.
+fn painted_patterns(s: &Session) -> Vec<(&str, Vec<String>)> {
+    let name = |paint: Paint| match paint {
+        Paint::Pattern { pattern, .. } => Some(pattern),
+        _ => None,
+    };
+    let painted = |p: &PatternDef| {
+        let dot = &p.art[0];
+        let mask = dot.extras().mask.as_deref().map(|mask| mask.art.appearance.fill_paint());
+        [Some(dot.appearance.fill_paint()), mask].into_iter().flatten().filter_map(name).collect()
+    };
+    doc(s).patterns.iter().map(|p| (p.name.as_str(), painted(p))).collect()
+}
+
+/// The names that [`painted_patterns`] gives when the dot and its mask are painted with the same pattern.
+fn twice(name: &str) -> Vec<String> {
+    vec![name.to_string(); 2]
+}
+
+/// The tile of the library's "A" is painted with its "B", whose tile is painted with "C". An object here names a missing
+/// "B", so the library's comes in as "B 2", and the tile of "A" names it so, whichever style comes in first and also when
+/// no style that comes in paints with "B". The object keeps its name, and the same styles again add nothing.
+#[test]
+fn a_library_tile_names_the_patterns_it_is_painted_with_as_the_document_does() {
+    let mut source = painted_patterns_source(&[("A", 4.0, Some("B")), ("B", 6.0, Some("C")), ("C", 2.0, None)]);
+    for (styles, brought) in
+        [(&["Style A"][..], ["A", "B 2", "C"]), (&["Style A", "Style B"][..], ["A", "B 2", "C"]), (&["Style B", "Style A"][..], ["B 2", "C", "A"])]
+    {
+        let mut target = session();
+        let ours = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+        target
+            .edit("Fill", |d, _| {
+                d.node_mut(ours).unwrap().appearance.set_fill(pattern("B"));
+                Ok(())
+            })
+            .unwrap();
+        let library = load_document_library(&mut target, &mut source);
+        let steps = undo_len(&target);
+        let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!(first["added"], json!(styles), "{first}");
+        assert_eq!(undo_len(&target), steps + 1, "{first}");
+        let painted = painted_patterns(&target);
+        assert_eq!(painted.iter().map(|(name, _)| *name).collect::<Vec<_>>(), brought, "{first}");
+        for (name, wanted) in [("A", twice("B 2")), ("B 2", twice("C")), ("C", vec![])] {
+            assert!(painted.contains(&(name, wanted)), "{name}: {painted:?}");
+        }
+        assert_eq!(doc(&target).node(ours).unwrap().appearance.fill_paint(), pattern("B"), "{first}");
+
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(styles), &json!([])), "{again}");
+        assert_eq!(undo_len(&target), steps + 1, "{again}");
+        assert_eq!(doc(&target).patterns.len(), brought.len(), "{again}");
+    }
+}
+
+/// The document has a pattern with the tile of the library's "A". It is used for the library's style when the pattern
+/// that its tile is painted with is the library's "B" too, under any name. Otherwise the library's "A" comes in beside
+/// it, with the "B" that its tile names, and the document's tile keeps its name.
+#[test]
+fn a_library_pattern_matches_by_the_patterns_its_tile_is_painted_with() {
+    let mut source = painted_patterns_source(&[("A", 4.0, Some("B")), ("B", 6.0, None)]);
+    let same = [("A", 4.0, Some("Ink")), ("Ink", 6.0, None)];
+    let other = [("A", 4.0, Some("B")), ("B", 2.0, None)];
+    let missing = [("A", 4.0, Some("Gone"))];
+    for (own, painted, style) in [
+        (&same[..], vec![("A", twice("Ink")), ("Ink", vec![])], "A"),
+        (&other[..], vec![("A", twice("B")), ("B", vec![]), ("A 2", twice("B 2")), ("B 2", vec![])], "A 2"),
+        (&missing[..], vec![("A", twice("Gone")), ("A 2", twice("B")), ("B", vec![])], "A 2"),
+    ] {
+        let mut target = session();
+        add_painted_patterns(&mut target, own);
+        let library = load_document_library(&mut target, &mut source);
+        let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Style A"]}));
+        assert_eq!(added["added"], json!(["Style A"]), "{own:?}");
+        assert_eq!(painted_patterns(&target), painted, "{own:?}");
+        assert_eq!(doc(&target).graphic_style("Style A").unwrap().appearance.fill_paint(), pattern(style), "{own:?}");
+
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Style A"]}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(["Style A"]), &json!([])), "{own:?}");
+        assert_eq!(painted_patterns(&target), painted, "{own:?}");
+    }
+}
+
+/// A library file whose two tiles are painted with each other can't be drawn, so adding a style that fills with one of
+/// them is refused and the document stays as it is.
+#[test]
+fn library_patterns_painted_with_each_other_are_refused_without_an_edit() {
+    let source = painted_patterns_source(&[("A", 4.0, None), ("B", 6.0, None)]);
+    let styles = ["Style A".to_string(), "Style B".to_string()];
+    let mut lib = vectorcraft_doc::StyleLibrary::from_document(doc(&source), &styles, "Loop".into()).unwrap();
+    for (tile, painted) in lib.patterns.iter_mut().zip(["B", "A"]) {
+        Arc::make_mut(&mut tile.art[0]).appearance.set_fill(pattern(painted));
+    }
+    let mut target = session();
+    let data = vectorcraft_doc::style_libs::write(&lib);
+    let library = run(&mut target, "graphicStyle.loadLibrary", json!({"data": data, "name": "loop.vcstyles"}))["library"].clone();
+    let steps = undo_len(&target);
+    let refused = target.execute("graphicStyle.addFromLibrary", &json!({"library": library, "names": ["Style A"]}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(undo_len(&target), steps);
+    assert!(doc(&target).patterns.is_empty() && doc(&target).graphic_style("Style A").is_none());
 }
 
 /// The connector in a library pattern's tile stays attached to a square in a clip group of the tile

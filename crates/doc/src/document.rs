@@ -516,6 +516,19 @@ impl Document {
     /// (opacity-mask art, symbols, graph designs and patterns), and the document's own objects before
     /// the art of placed documents that a file saved for an older version holds as groups.
     pub fn fix_next_id(&mut self) {
+        self.fix_ids(false);
+    }
+
+    /// [`Self::fix_next_id`] for a document that is to look as before. Objects can share an opacity mask, which a
+    /// file has once for each of them with the same ids. An object in the mask of the second one takes a new id, and
+    /// keeps the values that its random Transform effects took by the old one, with Random off. What a repeat copies
+    /// and the keys of a blend with random effects stay random.
+    pub fn fix_next_id_keeping_random(&mut self) {
+        self.fix_ids(true);
+    }
+
+    /// [`Self::fix_next_id`], or [`Self::fix_next_id_keeping_random`] with `keep_random`.
+    fn fix_ids(&mut self, keep_random: bool) {
         // Ids from [`MAX_NEXT_ID`] up (a damaged or hand-made file: #1718) are left out, as is a
         // counter up there: new ids start under them and never reach them, where counting on from
         // the largest would run out and hand out ids the document already uses.
@@ -547,7 +560,7 @@ impl Document {
             layer_ids.first() == Some(&0) || layer_ids.windows(2).any(|ids| ids[0] == ids[1])
         };
         if has_art_outside_layers || repeated() {
-            self.renumber_stored_duplicates();
+            self.renumber_stored_duplicates(keep_random);
         }
     }
 

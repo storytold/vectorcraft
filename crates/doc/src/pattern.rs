@@ -4035,7 +4035,8 @@ impl RepeatSpec {
         count.repeat_costs.borrow_mut().insert(key, cost);
         cost
     }
-    /// One placed copy of the repeated art.
+    /// One placed copy of the repeated art. With `keep_source_ids` its objects share the opacity masks
+    /// that their sources share. Without it, each object has a mask of its own.
     fn copy(&self, instance: RepeatInstance, keep_source_ids: bool) -> Node {
         #[cfg(test)]
         tests::COPIES_MADE.with(|n| n.set(n.get() + 1));
@@ -4044,12 +4045,17 @@ impl RepeatSpec {
             let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
             Paint::solid(Color::lab(lab.l, lab.a, lab.b))
         });
+        let mut masks = TransformedMasks::default();
         let children = self
             .instance_art(instance.source)
             .iter()
             .map(|s| {
                 let mut n = (**s).clone();
-                place_art(&mut n, instance.transform, false);
+                if keep_source_ids {
+                    place_art_with(&mut n, instance.transform, false, &mut masks);
+                } else {
+                    place_art(&mut n, instance.transform, false);
+                }
                 if let Some(own) = crate::placed_document::laid_out_space(s) {
                     crate::placed_document::keep_laid_out_space(&mut n, &own);
                 }

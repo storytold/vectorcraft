@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. An object in an opacity mask is embedded for every object that has the mask; a placed document in the mask of an object that moved without the others gets an id of its own, which embedded lists too, or stays linked there when a random Transform effect of its own takes its values from the id. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; that some in opacity masks stay for their random effects; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -320,7 +320,7 @@ fn linked(n: &Node) -> Option<(&LinkInfo, &str, Option<Shown>)> {
 /// Whether `node`, or anything it holds, its mask art included, links to a file.
 pub(crate) fn holds_link(node: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| found |= linked(n).is_some());
+    vectorcraft_doc::swatches::walk_with_masks_once(node, &mut std::collections::HashSet::new(), &mut |n| found |= linked(n).is_some());
     found
 }
 
@@ -3123,7 +3123,8 @@ fn placed_clip_to(old: Option<&FileClip>, clip: Option<Clip>, file: Option<FileC
 type Remake<'a> = dyn FnMut(&Node, Option<(&PathData, FillRule)>) -> (Node, ClipTo) + 'a;
 
 /// Remakes the linked objects outside the layer tree (in symbols, graph designs, patterns and
-/// opacity masks, where [`Document::node`] does not find them) that `pick` holds for.
+/// opacity masks, where [`Document::node`] does not find them) that `pick` holds for. Objects that
+/// share an opacity mask go on sharing it.
 struct Nested<'a> {
     pick: &'a dyn Fn(&Node) -> bool,
     make: &'a mut Remake<'a>,
@@ -3145,14 +3146,15 @@ impl Nested<'_> {
     fn run_on(mut self, d: &mut Document, layers_too: bool) {
         let first = d.peek_next_id();
         self.next = first;
+        let mut masks = ChangedMasks::default();
         for l in d.layers.iter_mut() {
-            let _ = self.update(l, layers_too);
+            let _ = self.update(l, layers_too, &mut masks);
         }
         for root in d.symbols.iter_mut().map(|s| &mut s.art).chain(d.graph_designs.iter_mut().map(|g| &mut g.art)) {
-            self.root(root);
+            self.root(root, &mut masks);
         }
         for root in d.patterns.iter_mut().flat_map(|p| &mut p.art).chain(d.mounted_art.iter_mut().map(|(n, _)| n)) {
-            self.root(root);
+            self.root(root, &mut masks);
         }
         for _ in first..self.next {
             d.alloc_id();
@@ -3160,17 +3162,17 @@ impl Nested<'_> {
     }
 
     /// The art at a root outside the layer tree (a symbol's, graph design's or pattern's art, or
-    /// mask art).
-    fn root(&mut self, n: &mut Arc<Node>) {
+    /// mask art). `masks` has the opacity masks looked at so far.
+    fn root(&mut self, n: &mut Arc<Node>, masks: &mut ChangedMasks) {
         if !(self.pick)(n) {
-            if let Some(placement) = self.update(n, true) {
+            if let Some(placement) = self.update(n, true, masks) {
                 *n = self.wrap_root(Arc::clone(n), |this, root| Arc::new(this.clip_group(root, (placement, FillRule::NonZero))));
             }
             return;
         }
         let (new, clip) = (self.make)(n, None);
         let mut new = Arc::new(new);
-        let _ = self.update(&mut new, true);
+        let _ = self.update(&mut new, true, masks);
         *n = match clip {
             ClipTo::Path(path) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, (path, FillRule::NonZero)))),
             ClipTo::File(file) | ClipTo::Nest(file) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, file))),
@@ -3195,13 +3197,15 @@ impl Nested<'_> {
     /// result is Placement Options' clip that `n` itself, now the clip group of a file's clipping
     /// path holding a picked object (or the plain group [`ClipTo::Off`] leaves), takes:
     /// the clipping path of the clip group holding just `n` becomes it, else `n` goes into a new
-    /// clip group of it.
+    /// clip group of it. `masks` has the opacity masks looked at so far.
     #[must_use]
-    fn update(&mut self, n: &mut Arc<Node>, nested: bool) -> Option<PathData> {
+    fn update(&mut self, n: &mut Arc<Node>, nested: bool, masks: &mut ChangedMasks) -> Option<PathData> {
         let mask = n.extras().mask.as_ref().and_then(|m| {
-            let mut art = Arc::clone(&m.art);
-            self.root(&mut art);
-            (!Arc::ptr_eq(&art, &m.art)).then_some(art)
+            masks.changed(&m.art, |art, masks| {
+                let mut new = Arc::clone(art);
+                self.root(&mut new, masks);
+                (!Arc::ptr_eq(&new, art)).then_some(new)
+            })
         });
         let mut slots: Vec<(usize, Arc<Node>)> = vec![];
         // Apply geometry after the clipping path's recursive edits, including its opacity mask.
@@ -3223,7 +3227,7 @@ impl Nested<'_> {
             for (i, c) in children.iter().enumerate() {
                 if !(nested && (self.pick)(c)) {
                     let mut new = Arc::clone(c);
-                    match (self.update(&mut new, nested), clip_path) {
+                    match (self.update(&mut new, nested, masks), clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
                         (Some(placement), Some((k, _))) if i != k => {
@@ -3240,7 +3244,7 @@ impl Nested<'_> {
                 });
                 let (new, clip) = (self.make)(c, held);
                 let mut new = Arc::new(new);
-                let _ = self.update(&mut new, true);
+                let _ = self.update(&mut new, true, masks);
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
                     (ClipTo::Path(clip), Some((k, _))) if i != k => {
@@ -3837,14 +3841,19 @@ impl<'a> LinkColors<'a> {
 /// Images `restored` of `d`, each with what it was in the first read, have the color they had then,
 /// also when a file read since took it off or changed it ([`LinkColors::settle`]).
 fn give_back_colors(d: &mut Document, restored: &[(NodeId, &Node)]) {
-    for (id, was) in restored {
-        let color = &was.extras().colorize;
-        if stored(d, *id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize != *color)
-            && let Some(n) = d.stored_node_mut(*id)
+    let colors: BTreeMap<NodeId, &Option<Box<Paint>>> = restored
+        .iter()
+        .filter(|(id, was)| stored(d, *id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize != was.extras().colorize))
+        .map(|(id, was)| (*id, &was.extras().colorize))
+        .collect();
+    let ids: Vec<NodeId> = colors.keys().copied().collect();
+    change_objects(d, &ids, |n| {
+        if let Some(color) = colors.get(&n.id)
+            && matches!(n.kind, NodeKind::Image(_))
         {
             n.extras_mut().colorize.clone_from(color);
         }
-    }
+    });
 }
 
 /// The warnings for what the image files in `reads` leave off ([`LinkColors::loss`]), each file once.
@@ -5342,25 +5351,49 @@ pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, Li
     editing_brush_art(d, |d| Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d));
 }
 
-/// Linked image objects (or placed documents) `ids`, in the layers or outside them, link to `link`.
-fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
+/// Run `change` on the stored objects `ids` of `d`. One outside the layer tree changes in each opacity mask that
+/// has an object with its id, since the masks of two objects that shared one have the same ids after one of the two
+/// moved. Objects that share a mask go on sharing it.
+fn change_objects(d: &mut Document, ids: &[NodeId], mut change: impl FnMut(&mut Node)) {
     let nested = nested_ids(d, ids);
     for id in ids.iter().filter(|id| !nested.contains(id)) {
-        if let Some(l) = d.node_mut(*id).and_then(link_mut) {
-            *l = link.clone();
+        if let Some(n) = d.node_mut(*id) {
+            change(n);
         }
     }
     if !nested.is_empty() {
-        let pick = |n: &Node| nested.contains(&n.id) && linked(n).is_some();
+        let pick = |n: &Node| nested.contains(&n.id);
         let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
             let mut out = n.clone();
-            if let Some(l) = link_mut(&mut out) {
-                *l = link.clone();
-            }
+            change(&mut out);
             (out, ClipTo::Keep)
         };
         Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
     }
+}
+
+/// Linked image objects (or placed documents) `ids`, in the layers or outside them, link to `link`.
+fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
+    change_objects(d, ids, |n| {
+        if let Some(l) = link_mut(n) {
+            l.clone_from(link);
+        }
+    });
+}
+
+/// The colors that the color mask of an image hid, and those that it hides in the image's new pixels.
+type HiddenColors = (Vec<[u8; 3]>, Vec<[u8; 3]>);
+
+/// The color mask of each image in `hidden` that hides the colors it hid before hides the new ones.
+fn hide_new_colors(d: &mut Document, hidden: &BTreeMap<NodeId, HiddenColors>) {
+    let ids: Vec<NodeId> = hidden.keys().copied().collect();
+    change_objects(d, &ids, |n| {
+        if let Some((was, now)) = hidden.get(&n.id)
+            && Document::color_mask_of(n).is_some_and(|m| m.colors == *was)
+        {
+            super::set_hidden_colors(n, now.clone());
+        }
+    });
 }
 
 /// `link` as [`StoredLinks`] holds it.
@@ -7300,6 +7333,12 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
     })
 }
 
+/// The Embed warning for files that stay linked in opacity masks to preserve their random effects.
+const MASK_FILES_STAY_LINKED: &str = concat!(
+    "Some placed files in opacity masks stay linked because embedding them would change their random effects ",
+    "(edit the opacity mask and embed them there)"
+);
+
 fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EMBED;
     let handed = s.embed_hand_off.take();
@@ -7330,16 +7369,16 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     // The note of a CMYK image that keeps its pixels is about the profile its file embeds: each file is
     // named. The notes of the images the document holds, by key, name every file they are from.
     let (mut profile_notes, mut profile_note_of) = (ProfileNotes::default(), BTreeMap::<String, String>::new());
-    // The colors the color masks of those images hide, in the numbers of their new pixels.
-    let mut hidden = vec![];
-    let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, Vec<[u8; 3]>)> {
+    // The colors the color masks of those images hide, and the same colors in the numbers of their new pixels.
+    let mut hidden = BTreeMap::new();
+    let hides = |ids: &[NodeId], blob: &ImageBlob| -> Vec<(NodeId, HiddenColors)> {
         let mask = |id: &NodeId| stored(&doc, *id).and_then(Document::color_mask_of).filter(|m| !m.colors.is_empty());
         // The policies read the colors as numbers of the pixels they change.
         let new = |m: &ColorMask| {
             let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
             policies.picked_colors(blob, &colors).unwrap_or(colors)
         };
-        ids.iter().filter_map(|id| Some((*id, new(mask(id)?)))).collect()
+        ids.iter().filter_map(|id| mask(id).map(|m| (*id, (m.colors.clone(), new(m))))).collect()
     };
     for g in groups_by_relative(&st.doc, Some(&ids)) {
         if !previewing(&st.doc, &g.key) {
@@ -7422,6 +7461,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     // Placed documents whose art a fill or stroke of a group around them would paint.
     let mut left: Vec<NodeId> = vec![];
     let mut painted_over = false;
+    let mut stays_linked = false;
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
@@ -7429,27 +7469,23 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                     let Read::Image((_, img)) = read else { continue };
                     install_with(d, &ids, (None, img), Some(Preserve::Bounds), None, &BTreeMap::new(), false)?;
                 }
-                for id in &done {
-                    if let Some(n) = d.stored_node_mut(*id)
-                        && let NodeKind::Image(im) = &mut n.kind
-                    {
-                        im.link = None;
-                        if let Some(img) = recolored.get(&im.key) {
-                            im.key.clone_from(&img.key);
-                            show_as_read(n, img);
-                        }
+                change_objects(d, &done, |n| {
+                    let NodeKind::Image(im) = &mut n.kind else { return };
+                    im.link = None;
+                    if let Some(img) = recolored.get(&im.key) {
+                        im.key.clone_from(&img.key);
+                        show_as_read(n, img);
                     }
-                }
-                for (id, colors) in hidden {
-                    if let Some(n) = d.stored_node_mut(id) {
-                        super::set_hidden_colors(n, colors);
-                    }
-                }
+                });
+                hide_new_colors(d, &hidden);
                 for (old, img) in recolored {
                     if old != img.key {
                         store_image(d, &img.key, img.blob, false);
                     }
                 }
+                // Each placed document becomes art of its own, also in the masks of two objects that shared one
+                // before one of them moved.
+                (documents, stays_linked) = d.make_ids_unique(&documents);
                 // A placed document in a clipping path keeps its frame as the clipping region.
                 let reshaped: Vec<_> = documents.iter().copied().filter(|id| !d.stored_in_clipping_path(*id)).collect();
                 let limit = vectorcraft_doc::live::max_generated();
@@ -7473,6 +7509,9 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if painted_over {
         warnings.push(vectorcraft_flatten::own_paint::PAINTED_OVER.into());
+    }
+    if stays_linked {
+        warnings.push(MASK_FILES_STAY_LINKED.into());
     }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -7674,22 +7713,22 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let img = linked_image(&bytes, Some(&path), &LinkedPixels::File, Some(&inks))?;
     write_data_file(s, &path, &bytes, C)?;
     let link = link_info(&path, &bytes);
-    // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
-    // keeps its numbers.
-    let hidden = Document::color_mask_of(n).filter(|m| !m.colors.is_empty()).map(|m| {
-        let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
-        let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
-        converted.unwrap_or(colors)
-    });
+    // The colors the image's mask hides, and the same colors in the numbers of the file's pixels. A colorized
+    // image keeps its numbers.
+    let hidden: BTreeMap<NodeId, HiddenColors> = Document::color_mask_of(n)
+        .filter(|m| !m.colors.is_empty())
+        .map(|m| {
+            let colors = super::mask_colors_in_numbers_of(&st.doc, blob, m).unwrap_or_else(|| m.colors.clone());
+            let converted = if colorized { None } else { converted_colors(blob, &img.blob, &colors) };
+            (id, (m.colors.clone(), converted.unwrap_or(colors)))
+        })
+        .into_iter()
+        .collect();
     drop(doc);
     s.edit("Unembed", |d, _| {
         editing_brush_art(d, |d| {
             unembed_as(d, id, &link, img)?;
-            if let Some(colors) = hidden
-                && let Some(n) = d.stored_node_mut(id)
-            {
-                super::set_hidden_colors(n, colors);
-            }
+            hide_new_colors(d, &hidden);
             Ok(())
         })
     })?;
@@ -8145,11 +8184,11 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.edit("Placement Options", |d, _| {
         editing_brush_art(d, |d| {
-            for id in &ids {
-                if let Some(o) = d.stored_node_mut(*id).and_then(placement_mut) {
+            change_objects(d, &ids, |n| {
+                if let Some(o) = placement_mut(n) {
                     set(o);
                 }
-            }
+            });
         });
         Ok(())
     })?;
@@ -8464,7 +8503,7 @@ mod tests {
                 1 => (n.clone(), ClipTo::File((rect(30.0), FillRule::EvenOdd))),
                 _ => (path(3, 15.0), ClipTo::Keep),
             };
-            Nested { pick: &pick, make: &mut make, next: 5 }.root(&mut group);
+            Nested { pick: &pick, make: &mut make, next: 5 }.root(&mut group, &mut ChangedMasks::default());
             let clip = group.clipping_path().unwrap();
             assert_eq!(clip.path_data(), Some(&rect(30.0)));
             let mask = clip.extras().mask.as_ref().unwrap();
