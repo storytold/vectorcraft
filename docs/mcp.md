@@ -4591,9 +4591,10 @@ does the same. A box checked or cleared by hand keeps that state until the other
 `document.open` refuses `linkPages` for a file that is not a PDF or a PDF-compatible `.ai`, for a file given as
 `dataBase64` without a path, with a `password`, with `textAs: "outlines"` and for a file over 256 MB, and rejects a `linkPages` that is not
 true or false. Save then asks for a name.
-`document.open`, `file.place` and `document.pdfInfo` reject a `cropTo`, `crop`, `password`, `colorMode` or `textAs`
-that is not a string, and `document.pdfInfo` rejects a `thumbnailSize` that is not a number. The error names the param,
-and nothing opens or is placed. Leaving a param out or giving null keeps its default.
+`document.open`, `file.place` and `document.pdfInfo` reject a `cropTo`, `crop`, `password` or `textAs` that is not a
+string, and so do `document.open` and `document.pdfInfo` for a `colorMode`. `file.place` takes no `colorMode` and rejects
+any value of it. `document.pdfInfo` rejects a `thumbnailSize` that is not a number. The error names the param, and
+nothing opens or is placed. Leaving a param out or giving null keeps its default.
 Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
 and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). A gradient from one

@@ -1245,7 +1245,7 @@ mod tests {
             assert!(app.command_dialog_id().is_none(), "{params}: no dialog opens");
         }
         assert_eq!(fill(&app), before);
-        for (picked, hex) in [(None, "#ff0000"), (Some(json!("#00ff00")), "#00ff00")] {
+        for (picked, hex) in [(None, "#ff0000"), (Some(json!([0.0, 1.0, 0.0])), "#00ff00")] {
             app.run_as_request("ui.paramDialog", request(json!({"color": [1, 0, 0]}))).unwrap();
             pump(&mut app);
             if let Some(picked) = picked {

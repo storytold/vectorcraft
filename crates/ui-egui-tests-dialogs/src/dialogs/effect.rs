@@ -172,17 +172,17 @@ mod tests {
     #[test]
     fn a_new_effects_dialog_for_a_path_and_a_group_has_no_on_art_box() {
         let effect = "stylize.scribble";
-        for (command, last, want) in [
-            ("effect.dialog", json!({"onArt": false}), true),
-            ("effect.last", json!({"onArt": false}), false),
-            ("effect.last", json!({"onArt": true}), true),
+        for (command, params, last, want) in [
+            ("effect.dialog", json!({"effect": effect}), json!({"onArt": false}), true),
+            ("effect.last", json!({}), json!({"onArt": false}), false),
+            ("effect.last", json!({}), json!({"onArt": true}), true),
         ] {
             let mut app = app();
             let (path, member) = (rect(&mut app, 10), rect(&mut app, 80));
             let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].as_u64().unwrap();
             app.run("select.set", json!({"ids": [path, group]})).unwrap();
             app.last_effect = Some((effect.into(), last.clone()));
-            app.run(command, json!({"effect": effect})).unwrap();
+            app.run(command, params).unwrap();
             assert_eq!(on_art_box(&app), None, "{command} {last}");
             ok(&mut app);
             assert_eq!(on_art(&app, path), Some(want), "{command} {last}");
