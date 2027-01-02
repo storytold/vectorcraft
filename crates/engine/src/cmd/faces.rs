@@ -152,10 +152,11 @@ impl Unexpanded {
     }
 
     /// Those in `art`, which takes the place of object `at` of `d`. An instance shows the art of its symbol with a
-    /// visible root, whether the root is hidden in the symbol or not.
+    /// visible root, whether the root is hidden in the symbol or not. None for an object in a compound shape
+    /// ([`only_shapes`]), where the art only gives shapes.
     pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Self {
         let mut stays = Self::default();
-        if faces.any_around(d, at) {
+        if faces.any_around(d, at) && !d.node(at).is_some_and(|n| only_shapes(d, n)) {
             stays.add(d, art, Some(at), faces);
         }
         stays
@@ -179,6 +180,10 @@ impl Unexpanded {
             _ => {
                 if n.is_compound_shape() {
                     self.add_path(d, n, place, faces);
+                    // `d` does not hold the art, so [`only_shapes`] can't tell that its members only give shapes.
+                    if at.is_some() {
+                        return;
+                    }
                 }
                 // Hidden members of the art give no faces. Those of the document are checked where they are.
                 for c in n.children().into_iter().flatten().filter(|c| at.is_none() || c.visible) {

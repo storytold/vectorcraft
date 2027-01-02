@@ -2333,6 +2333,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
+        // The pasted compound paths whose paths went into another compound path without them.
+        let mut dissolved = std::collections::HashSet::new();
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
@@ -2379,6 +2381,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                     // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
                         NodeKind::Compound { children, .. } if c.visible => {
+                            dissolved.insert(c.id);
                             *placed.entry(par).or_default() += children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
@@ -2429,6 +2432,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 }
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
+        }
+        if !dissolved.is_empty() {
+            for id in &new_ids {
+                if let Some(n) = d.node_mut(*id) {
+                    n.detach_connectors_from(&dissolved);
+                }
+            }
         }
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;

@@ -14,7 +14,8 @@ use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPie
 
 use super::{
     Clip, EngineError, Operands, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, has_points,
-    holds_uncombined, leaves, node_path, offsets_stay_outside, operated_leaves, placed_style_of, shape_node, takes_offsets, too_complex,
+    holds_uncombined, last_operation, leaves, node_path, offsets_stay_outside, operated_leaves, placed_style_of, shape_node, takes_offsets,
+    too_complex,
 };
 
 /// An object on the way from a top-level layer down to a selected shape, the shape included.
@@ -137,7 +138,8 @@ impl TrapArt {
     /// The shown shapes of `roots`, objects in paint order. The clipping path of a clip group is not
     /// among them, nor are the source shapes of a Shaper Group, which are not drawn: not even when a
     /// root is one of them or lies inside one. The group around it then counts as the selected object
-    /// that traps go above.
+    /// that traps go above. An error for shapes that are too complex to combine. The regions of the clip groups
+    /// that cut the shapes are checked in [`Self::scopes`].
     pub(super) fn of(d: &Document, roots: &[NodeId]) -> Result<Self> {
         let mut art = TrapArt::default();
         let mut known: HashMap<NodeId, usize> = HashMap::new();
@@ -161,7 +163,7 @@ impl TrapArt {
                 }
                 None => {
                     let root = place.len();
-                    art.add(d, n, &mut place, root);
+                    art.add(d, n, &mut place, root)?;
                 }
             }
         }
@@ -267,8 +269,15 @@ impl TrapArt {
         self.objects.push(Object { place: place.to_vec(), root });
     }
 
-    /// Adds `n`, which is in the last step of `place`.
-    fn add(&mut self, d: &Document, n: &Node, place: &mut Vec<usize>, root: usize) {
+    /// Adds `n`, which is in the last step of `place`. An error when `n` gives shapes that are too complex to
+    /// combine ([`holds_uncombined`]); objects that give none, such as the source shapes of a Shaper Group, are not
+    /// looked at.
+    fn add(&mut self, d: &Document, n: &Node, place: &mut Vec<usize>, root: usize) -> Result<()> {
+        let gives_its_members =
+            matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && last_operation(n).is_none();
+        if !gives_its_members && holds_uncombined(d, n, false) {
+            return Err(too_complex(effects::trap::TRAP_LABEL));
+        }
         let combined = self.combines(place.last().copied());
         place.push(self.step(n, combined));
         let hook = |c: &Node| effects::outline_object(Some(d), c);
@@ -290,11 +299,11 @@ impl TrapArt {
                 if combined { c.visible && !(i == 0 && n.extras().shaper.is_some()) } else { takes_offsets(n, i, c, true) }
             };
             for (_, c) in children.iter().enumerate().filter(|(i, c)| shown(*i, c)) {
-                self.add(d, c, place, root);
+                self.add(d, c, place, root)?;
             }
             if self.objects.len() > before {
                 place.pop();
-                return;
+                return Ok(());
             }
             // A group with nothing to trap can still be the topmost selected object.
         } else if combined && matches!(n.kind, NodeKind::Path { clipping: true, guide: false, .. }) {
@@ -304,6 +313,7 @@ impl TrapArt {
         }
         self.object_at(place, root, shapes);
         place.pop();
+        Ok(())
     }
 
     fn step_at(&self, place: &[usize], i: usize) -> Option<&Step> {

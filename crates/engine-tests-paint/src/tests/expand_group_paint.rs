@@ -1044,6 +1044,21 @@ fn expand_info_leaves_out_the_strokes_of_symbol_art_that_3d_faces_keep() {
     }
 }
 
+/// The art of an instance in a compound shape only gives shapes, whatever the faces of a 3D effect around it are
+/// built from, so Expand outlines its strokes and the Stroke option counts them.
+#[test]
+fn expand_info_counts_the_strokes_of_symbol_art_in_a_compound_shape_with_3d_faces() {
+    for (compound, stroke) in [(false, false), (true, true)] {
+        let mut shape = Node::group(NodeId(150), vec![dot(100, 60.0, 60.0), square(151, 80.0, 60.0)]);
+        shape.extras_mut().compound_shape = compound;
+        let mut s = in_3d_group(shape, "threeD.extrude");
+        s.select(|_, sel| sel.set([NodeId(100)])).unwrap();
+        put_stroked_art(&mut s, true, true);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "compound {compound}: {info}");
+    }
+}
+
 /// Makes the art of `Dot` a group of a square and of a square with a fill and a stroke. `root` and `member` tell
 /// whether the group and the second square are visible.
 fn put_stroked_art(s: &mut Session, root: bool, member: bool) {
