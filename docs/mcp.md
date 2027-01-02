@@ -15940,7 +15940,9 @@ Expand that object first to convert the Repeater. So is a call that places more 
 Repeats in the shapes, over all the targets together. Each object in a new symbol gets its own copy of an opacity mask
 that objects in the shapes share, and so does each copy that a Repeat in a shape draws. When the copies after the first
 of each mask would hold more than 250,000 objects in all the new symbols together, the command is refused. The masks of a
-Repeat that draws no copies are not in a symbol and do not count there. The objects that shared masks repeat in the
+Repeat that draws no copies are not in a symbol and do not count there. An envelope that holds a Repeat becomes the art it
+draws, and the masks that a placed document in it brings are told apart only by their number of objects: two different
+ones of the same size count as copies of one mask. The objects that shared masks repeat in the
 shapes before the Repeats are expanded are also limited, to as many objects as one Expand may place.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
 shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
