@@ -1478,7 +1478,13 @@ fn encode_carrying_at(
     notes.extend(lost.into_iter().map(Note::loss));
     // With stroke trimming on, the pages hold only the objects that meet their exact area, as in write_pages.
     let paged = super::export::trim_raster_export_source(&art, &regions);
-    for w in super::export::shaded_faces_warnings(&paged, Some(&shown), held_art(&set, hidden)) {
+    let mut drawn = vec![];
+    // The writer applies the effects of placed documents as it draws them, and counts none that it leaves incomplete.
+    if super::encode::places_files(&paged) {
+        super::export::note_incomplete_effects(&paged, Some(&shown), held_art(&set, hidden), &mut drawn);
+    }
+    drawn.extend(super::export::shaded_faces_warnings(&paged, Some(&shown), held_art(&set, hidden)));
+    for w in drawn {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     let uncut = if uncut_in_copy {

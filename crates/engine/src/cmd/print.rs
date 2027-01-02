@@ -1275,7 +1275,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
-        super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
+        note_printed_left_out(warning_art, &printed_areas, left_out, bitmap, &mut warnings);
         warnings.extend(printed_face_warnings(warning_art, &shown_areas(&printed_areas, bitmap), bitmap));
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1379,7 +1379,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             warnings.push(w.clone());
         }
     }
-    super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
+    note_printed_left_out(warning_art, &areas, left_out, bitmap, &mut warnings);
     warnings.extend(printed_face_warnings(warning_art, &shown_areas(&areas, bitmap), bitmap));
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1416,16 +1416,23 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
     super::fileio::uncut_strokes_warning_over(art, areas, super::fileio::HiddenArtwork::Omitted, before).map(str::to_owned)
 }
 
-/// `before`, the count that a print job compares with, without the steps of blends that baking all of
-/// `art` left out when no such blend reaches the printed `areas`, and without the effects it left
-/// incomplete when none of those reaches them. The areas are extended by 1 pt on each side for vector
-/// printing only.
-fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
-    // Vector pages write objects within 1 pt of their area.
-    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
-    let hidden = super::fileio::HiddenArtwork::Omitted;
-    let held = super::fileio::HeldArt::with_hidden(hidden);
-    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden)
+/// Add to `warnings` those of a print job for what baking all of `art` left out since `before`. The steps of a blend
+/// count when the blend reaches the printed `areas`, and so does an effect left incomplete. A page printed as a
+/// `bitmap` is drawn without a bake, and so are the placed documents of a vector page, so their art is checked for
+/// incomplete effects here ([`super::fileio::note_incomplete_effects`]).
+fn note_printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool, warnings: &mut Vec<String>) {
+    let shown = shown_areas(areas, bitmap);
+    let held = printed_art(bitmap);
+    let left_out = before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, held.hidden);
+    super::rasterfx::note_left_out(left_out, warnings);
+    if bitmap || super::fileio::places_files(art) {
+        super::fileio::note_incomplete_effects(art, Some(&shown), held, warnings);
+    }
+}
+
+/// The art that prints. A page printed as a `bitmap` shows what a picture does.
+fn printed_art(bitmap: bool) -> super::fileio::HeldArt {
+    if bitmap { super::fileio::HeldArt::picture() } else { super::fileio::HeldArt::default() }
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
@@ -1521,13 +1528,10 @@ pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
 }
 
 /// Why 3D objects of `art` in Rendered mode print with their shaded faces ([`super::fileio::note_shaded_faces`]).
-/// `areas` are those whose objects print ([`shown_areas`]). A page printed as a `bitmap` shows what a picture does.
+/// `areas` are those whose objects print ([`shown_areas`]).
 fn printed_face_warnings(art: &Document, areas: &[Rect], bitmap: bool) -> Vec<String> {
-    use super::fileio::HeldArt;
-
     let mut warnings = vec![];
-    let held = if bitmap { HeldArt::picture() } else { HeldArt::default() };
-    super::fileio::note_shaded_faces(art, Some(areas), held, &mut warnings);
+    super::fileio::note_shaded_faces(art, Some(areas), printed_art(bitmap), &mut warnings);
     warnings
 }
 

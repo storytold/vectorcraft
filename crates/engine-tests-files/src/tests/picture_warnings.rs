@@ -1,4 +1,4 @@
-//! Which incomplete effects in placed documents, symbols, pattern tiles, brushes and clip groups a picture tells of.
+//! Which incomplete effects in placed documents, symbols, pattern tiles, brushes and clip groups an export tells of.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind, OpacityMask, Symbol};
 use vectorcraft_render::effects::{EXTRUDE, INCOMPLETE_EFFECTS, new_effect};
 
 use crate::tests_links::{Folder, open, save};
@@ -26,7 +26,12 @@ fn new_document(width: f64) -> Session {
 
 /// How often a PNG picture of the artboard tells of incomplete effects.
 fn warnings(s: &mut Session) -> usize {
-    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    warnings_of(s, "document.exportForWeb", &json!({"format": "png24"}))
+}
+
+/// How often the reply of `command` tells of incomplete effects.
+fn warnings_of(s: &mut Session, command: &str, params: &Value) -> usize {
+    let out = s.execute(command, params).unwrap();
     let told = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
     told.filter(|w| **w == INCOMPLETE_EFFECTS).count()
 }
@@ -51,10 +56,10 @@ fn save_square(path: &str, effect: Effect, visible: bool, beside: f64) {
     s.execute("file.saveCopy", &json!({"path": path})).unwrap();
 }
 
-/// The art of a placed document counts as that of a group does, also in a symbol and in another placed document. A
-/// placed document whose file is gone shows its saved preview, which is an image without effects.
+/// The art of a placed document counts in pictures, vector files and print jobs, also in a symbol and in another placed
+/// document. A placed document whose file is gone shows its saved preview, which is an image without effects.
 #[test]
-fn a_picture_tells_of_an_incomplete_effect_in_a_placed_document() {
+fn an_export_tells_of_an_incomplete_effect_in_a_placed_document() {
     for (case, want) in [
         ("a complete effect", 0),
         ("an incomplete effect", 1),
@@ -77,6 +82,8 @@ fn a_picture_tells_of_an_incomplete_effect_in_a_placed_document() {
             outer.execute("file.saveCopy", &json!({"path": shown})).unwrap();
         }
         let mut s = new_document(200.0);
+        // Every file holds this square, also where it holds nothing of the placed document.
+        super::rect(&mut s, 170.0, 20.0, 20.0, 20.0);
         let placed = place(&mut s, &shown, if case == "beside the artboard" { 400.0 } else { 100.0 });
         match case {
             "in a symbol" => {
@@ -97,7 +104,20 @@ fn a_picture_tells_of_an_incomplete_effect_in_a_placed_document() {
             }
             _ => {}
         }
-        assert_eq!(warnings(&mut s), want, "{case}");
+        for (command, params) in [
+            ("document.exportForWeb", json!({"format": "png24"})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "svg", "artboard": 0})),
+            ("document.export", json!({"format": "eps", "useArtboards": true})),
+            ("document.export", json!({"format": "dxf", "useArtboards": true})),
+            ("document.export", json!({"format": "ai", "aiVersion": "7"})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+            ("file.print", json!({"format": "pdf"})),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}})),
+            ("file.print", json!({"format": "postscript"})),
+        ] {
+            assert_eq!(warnings_of(&mut s, command, &params), want, "{case}, {command} {params}");
+        }
     }
 }
 
@@ -214,21 +234,27 @@ fn a_picture_tells_of_an_instance_or_a_placed_document_in_a_group_where_its_effe
     }
 }
 
-/// A picture draws no stroke at weight 0, so the art of its brush does not count. An object at 0% opacity in the art of a
-/// brush does not count either.
+/// A picture draws no stroke at weight 0, so the art of its brush and the symbols in that art do not count. A page printed
+/// as a bitmap is such a picture. An object at 0% opacity in the art of a brush does not count either.
 #[test]
 fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
 
-    for (width, opacity, want) in [(1.0, 1.0, 1), (0.001, 1.0, 1), (0.0, 1.0, 0), (1.0, 0.0, 0)] {
+    let bitmap = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}});
+    for (width, opacity, in_symbol, want) in [
+        (1.0, 1.0, false, 1),
+        (0.001, 1.0, false, 1),
+        (0.0, 1.0, false, 0),
+        (1.0, 0.0, false, 0),
+        (1.0, 1.0, true, 1),
+        (0.0, 1.0, true, 0),
+        (1.0, 0.0, true, 0),
+    ] {
         let mut s = new_document(200.0);
         let [square, other, shown] = [20.0, 50.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
         s.edit("Set Up", |d, _| {
-            let mut members = [square, other].map(|id| d.remove(id).unwrap());
-            let first = Arc::make_mut(&mut members[0]);
-            first.appearance.effects = vec![absent()];
-            first.opacity = opacity;
-            let art = Node::group(d.alloc_id(), members.into());
+            add_pair(d, square, other, opacity);
+            let art = if in_symbol { pair(d.alloc_id(), None) } else { Arc::unwrap_or_clone(d.symbols.pop().unwrap().art) };
             vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
             let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width);
             look.stroke_mut().unwrap().brush = Some("Mark".into());
@@ -236,7 +262,110 @@ fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(warnings(&mut s), want, "weight {width}, opacity {opacity} in the brush");
+        let case = format!("weight {width}, opacity {opacity} in the brush, in a symbol: {in_symbol}");
+        assert_eq!(warnings(&mut s), want, "{case}");
+        assert_eq!(warnings_of(&mut s, "file.print", &bitmap), want, "{case}, a page printed as a bitmap");
+    }
+}
+
+/// A scatter brush draws no stamp on a stroke of 1 pt, so an incomplete effect in its art does not count in a vector file,
+/// also when the document places another one. It counts on a longer stroke.
+#[test]
+fn a_vector_file_does_not_tell_of_a_brush_that_its_stroke_is_too_short_to_draw() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let dir = Folder::new("vector-warning-short-stroke");
+    let file = dir.file("square.vectorcraft");
+    save_square(&file, new_effect("distort.transform", &json!({"moveH": 5})).unwrap(), true, 60.0);
+
+    for (length, want) in [(1, 0), (60, 1)] {
+        let mut s = new_document(200.0);
+        place(&mut s, &file, 50.0);
+        let line = s.execute("shape.line", &json!({"x1": 120, "y1": 50, "x2": 120 + length, "y2": 50})).unwrap();
+        let line = NodeId(line["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+            let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            art.appearance.effects.push(absent());
+            let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+            vectorcraft_brush::store(d, &[brush]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Stamps".into());
+            d.node_mut(line).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        for params in
+            [json!({"format": "svg", "artboard": 0}), json!({"format": "eps", "useArtboards": true}), json!({"format": "dxf", "useArtboards": true})]
+        {
+            assert_eq!(warnings_of(&mut s, "document.export", &params), want, "{length} pt, {params}");
+        }
+    }
+}
+
+/// A plot and a drawing that writes strokes as lines hold no art of brushes, so an incomplete effect in that art does not
+/// count, with a placed document and in one.
+#[test]
+fn an_export_of_plain_lines_does_not_tell_of_an_incomplete_brush() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    let dir = Folder::new("picture-warning-lines");
+    let [complete, brushed] = ["complete", "brushed"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    save_square(&complete, new_effect("distort.transform", &json!({"moveH": 5})).unwrap(), true, 60.0);
+    let mut source = new_document(200.0);
+    let [square, other, shown] = [20.0, 50.0, 100.0].map(|x| super::rect(&mut source, x, 20.0, 20.0, 20.0));
+    source
+        .edit("Set Up", |d, _| {
+            add_pair(d, square, other, 1.0);
+            let art = Arc::unwrap_or_clone(d.symbols.pop().unwrap().art);
+            vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            d.node_mut(shown).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+    source.execute("file.saveCopy", &json!({"path": brushed})).unwrap();
+    let mut outer = new_document(200.0);
+    place(&mut outer, &brushed, 100.0);
+    place(&mut source, &complete, 150.0);
+    for (case, s) in [("beside a placed document", &mut source), ("in a placed document", &mut outer)] {
+        for (params, want) in [
+            (json!({"format": "dxf", "useArtboards": true}), 1),
+            (json!({"format": "dxf", "useArtboards": true, "preserve": "editability"}), 0),
+            (json!({"format": "hpgl"}), 0),
+        ] {
+            assert_eq!(warnings_of(s, "document.export", &params), want, "{case}, {params}");
+        }
+    }
+}
+
+/// A version 7 `.ai` file can leave out the hidden objects that are not on a hidden layer. An incomplete effect of such an
+/// object in a symbol on a visible layer then does not count, also when the file has a hidden layer.
+#[test]
+fn a_version_7_file_does_not_tell_of_an_incomplete_effect_that_it_leaves_out_of_a_symbol() {
+    let dir = Folder::new("picture-warning-hidden-layer");
+    let file = dir.file("square.vectorcraft");
+    save_square(&file, new_effect("distort.transform", &json!({"moveH": 5})).unwrap(), true, 60.0);
+    let mut s = new_document(200.0);
+    let [square, other, noted] = [20.0, 50.0, 80.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+    place(&mut s, &file, 150.0);
+    s.edit("Set Up", |d, _| {
+        let id = d.alloc_id();
+        d.node_mut(square).unwrap().visible = false;
+        add_pair(d, square, other, 1.0);
+        d.insert(Some(d.layers[0].id), 0, pair(id, None)).unwrap();
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        notes.visible = false;
+        notes.children_mut().unwrap().push(d.remove(noted).unwrap());
+        d.layers.push(Arc::new(notes));
+        Ok(())
+    })
+    .unwrap();
+    for (hidden, want) in [("layer", 1), ("omit", 0)] {
+        let params = json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden});
+        assert_eq!(warnings_of(&mut s, "document.export", &params), want, "{params}");
     }
 }
 

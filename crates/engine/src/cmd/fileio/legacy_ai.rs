@@ -312,7 +312,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
         incomplete =
             incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &absent));
-        note_written_faces(&source, hidden, &absent, &mut enc.warnings);
+        note_written_effects(&source, hidden, &absent, &mut enc.warnings);
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     if !incomplete {
@@ -387,20 +387,33 @@ fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> O
 
 /// Adds to `warnings` why 3D effects draw their shaded faces and not their image in the art of `source`
 /// that its file holds ([`super::export::note_all_shaded_faces`]), without the objects `absent`, whose images are left
-/// out or whose effects draw them off the artboard.
-fn note_written_faces(source: &Document, hidden: HiddenObjects, absent: &[NodeId], warnings: &mut Vec<String>) {
+/// out or whose effects draw them off the artboard. When `source` places documents, adds the warning for incomplete
+/// effects in that art too ([`super::export::note_incomplete_effects`]): expanding counts none of those in placed art.
+fn note_written_effects(source: &Document, hidden: HiddenObjects, absent: &[NodeId], warnings: &mut Vec<String>) {
     let mut d = source.clone();
     for id in absent {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let d = super::export::with_placed_as_groups(&d, super::export::HiddenArtwork::Included).into_owned();
-    // Taking out what the file does not hold copies the art, so a document without such an effect skips it.
-    if !super::export::holds_rendered_effects(&d) {
+    let (places, renders) = (super::encode::places_files(source), super::export::holds_rendered_effects(&d));
+    // Taking out what the file does not hold copies the art, so a document that needs neither check skips it.
+    if !places && !renders {
         return;
     }
     // The writer leaves out opacity masks and the objects at 0% opacity.
     let held = super::HeldArt { masks: false, clear: false, ..super::HeldArt::editing_copy() };
-    super::export::note_all_shaded_faces(&in_one_document(written_art(d, hidden, false)), held, warnings);
+    // The hidden layers and the visible ones show different members of the symbols and patterns.
+    let (written, visible) = written_art(d, hidden, false);
+    for written in std::iter::once(written).chain(visible) {
+        if renders {
+            super::export::note_all_shaded_faces(&written, held, warnings);
+        }
+        if places {
+            let page = written.artboards.first().map(|a| a.rect);
+            // The file holds template layers as ordinary ones.
+            super::export::note_incomplete_effects(&with_plain_templates(written), page.as_ref().map(std::slice::from_ref), held, warnings);
+        }
+    }
 }
 
 /// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file

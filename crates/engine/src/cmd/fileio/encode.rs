@@ -2241,7 +2241,8 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 /// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
 /// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
 /// counts in the art that the files hold: a writer bakes the whole document. Pictures are drawn without a
-/// bake, so the art they hold is baked here ([`super::export::note_incomplete_effects`]). 3D effects in that
+/// bake, and so are the placed documents of a vector file. The art that such files hold is baked here
+/// ([`super::export::note_incomplete_effects`]). 3D effects in that
 /// art that draw their shaded faces and not their image add the reason
 /// ([`super::export::note_shaded_faces`]), but not for a text file, which holds no art. The layer records of
 /// a PSD hold its hidden layers too ([`Encoded::layer_art`]), and each PSD counts with its own. The encoders
@@ -2252,14 +2253,17 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
     let doc = &*doc.without_edit_modes();
     // The encoders of these formats are given the document without the files it links to. The art of those files counts.
     let prepares = prepares_its_files(format) && !matches!(format, "ai" | "ait") && enc.areas.as_ref().is_none_or(|areas| !areas.is_empty());
-    let full = (prepares && (before.left_incomplete() || places_files(doc))).then(|| crate::cmd::place::document::full_documents(doc, base).0);
+    let places = places_files(doc);
+    let full = (prepares && (before.left_incomplete() || places)).then(|| crate::cmd::place::document::full_documents(doc, base).0);
     let _reads = full.as_deref().map(Document::use_prepared_placed_reads);
     let doc = full.as_deref().unwrap_or(doc);
+    let raster = super::format(format).is_some_and(|f| f.raster);
+    let held = if raster { enc.held.in_picture() } else { enc.held };
     let before = if matches!(format, "ai" | "ait") {
-        before.incomplete_effects_over(doc, Some(&[]), enc.held)
+        before.incomplete_effects_over(doc, Some(&[]), held)
     } else if before.left_incomplete() {
         let _reads = full.is_none().then(|| doc.use_prepared_placed_reads());
-        before.incomplete_effects_over(doc, enc.areas.as_deref(), enc.held)
+        before.incomplete_effects_over(doc, enc.areas.as_deref(), held)
     } else {
         before
     };
@@ -2273,9 +2277,7 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
         if pictures.is_empty() {
             pictures.push((Cow::Borrowed(doc), areas));
         }
-        let raster = super::format(format).is_some_and(|f| f.raster);
-        let held = if raster { enc.held.in_picture() } else { enc.held };
-        if raster {
+        if raster || places {
             for (drawn, areas) in &pictures {
                 super::export::note_incomplete_effects(drawn, *areas, held, &mut enc.warnings);
             }
@@ -2287,7 +2289,7 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
 }
 
 /// Does the art of `doc`, or that of its stored brushes, hold a placed document?
-fn places_files(doc: &Document) -> bool {
+pub(crate) fn places_files(doc: &Document) -> bool {
     let places = |n: &Node| {
         let mut found = false;
         vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| {

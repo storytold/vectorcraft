@@ -736,7 +736,7 @@ impl OverriddenArt {
 /// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]). With
 /// them, the keys of the placed files that all of this art shows.
 pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
-    let drawn = drawn_resources(art);
+    let drawn = drawn_resources(art, true);
     (drawn.names, drawn.files)
 }
 
@@ -759,8 +759,9 @@ fn piece_art(doc: &Document, tile: &Node) -> Option<Node> {
     Some(art)
 }
 
-/// [`drawn_definitions`], with the art of the brushes that strokes draw with.
-fn drawn_resources(art: &Document) -> DrawnResources {
+/// [`drawn_definitions`], with the art of the brushes that strokes draw with. Without `with_brushes` the strokes draw
+/// with none.
+fn drawn_resources(art: &Document, with_brushes: bool) -> DrawnResources {
     /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
     /// root of a symbol. The first of a name is the one drawn.
     fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
@@ -805,7 +806,8 @@ fn drawn_resources(art: &Document) -> DrawnResources {
                 }
                 let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
                 for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
-                    if let AppearanceItem::Stroke(stroke) = item
+                    if with_brushes
+                        && let AppearanceItem::Stroke(stroke) = item
                         && (in_blend || (stroke.visible && !stroke.paint.is_none() && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                         && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
                     {
@@ -1127,6 +1129,8 @@ pub(crate) struct HeldArt {
     /// The hidden members of compound shapes, and of groups and layers whose Pathfinder effect gives the members
     /// other shapes. They count only where `hidden` includes them.
     pub(crate) replaced: bool,
+    /// The art of brushes. A file that writes each stroke as a line leaves it out.
+    pub(crate) brushes: bool,
     /// The art of the brushes of strokes at weight 0. A vector file writes it as at weight 1, and a picture leaves it
     /// out.
     pub(crate) weightless_brushes: bool,
@@ -1139,11 +1143,11 @@ impl Default for HeldArt {
 }
 
 impl HeldArt {
-    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says. A file with every
+    /// Opacity masks, pattern tiles, brushes, non-printing layers and the objects that `hidden` says. A file with every
     /// hidden object holds those at 0% opacity too.
     pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
         let clear = hidden == HiddenArtwork::Included;
-        Self { hidden, masks: true, tiles: true, non_printing: true, clear, replaced: false, weightless_brushes: true }
+        Self { hidden, masks: true, tiles: true, non_printing: true, clear, replaced: false, brushes: true, weightless_brushes: true }
     }
 
     /// What a picture shows.
@@ -1288,6 +1292,27 @@ fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
     for art in out.layers.iter_mut().chain(symbols).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
         take_off(art, &mut masks);
     }
+    Cow::Owned(out)
+}
+
+/// `doc` with an empty group for the art of each of its own brushes, except a brush whose art shows a placed document. The
+/// brushes of placed files stay as they are.
+fn without_own_brush_art(doc: &Document) -> Cow<'_, Document> {
+    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+        return Cow::Borrowed(doc);
+    }
+    let mut copy = doc.clone();
+    let mut brushes = vectorcraft_brush::library(doc);
+    for brush in &mut brushes {
+        let (empty, art) = brush.apart();
+        copy.layers = art;
+        copy.drop_lookup_cache();
+        if drawn_resources(&copy, false).files.is_empty() {
+            *brush = empty;
+        }
+    }
+    let mut out = doc.clone();
+    vectorcraft_brush::store(&mut out, &brushes);
     Cow::Owned(out)
 }
 
@@ -1591,7 +1616,7 @@ fn resources_in_file(doc: &Document, held: HeldArt) -> DrawnResources {
     // draws nothing.
     art.symbols.iter_mut().filter(|s| s.art.opacity <= 0.0).for_each(|s| s.art = Arc::new(Node::group(NodeId(0), vec![])));
     art.edit_nodes_where(|n| n.extras().mask.as_ref().is_some_and(|m| m.art.opacity <= 0.0), |n| n.extras_mut().mask = None);
-    drawn_resources(&art)
+    drawn_resources(&art, held.brushes)
 }
 
 /// `doc` with only the symbols and patterns that its layers draw in a file that holds `held` ([`resources_in_file`]).
@@ -1734,11 +1759,16 @@ pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mu
 /// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
 /// none, because the two share a limit. Pattern tiles share limits with all layers. Placed files are
 /// baked before the layers, and clipping copies are checked across the whole document.
-/// Template layers are excluded. An empty region list checks the whole document.
+/// Template layers are excluded. An empty region list checks the whole document. A bake counts the symbols and
+/// patterns of every brush in the library. Where `held` leaves out the brushes of strokes at weight 0 or of all strokes,
+/// no brush counts here, and [`note_incomplete_effects`] checks the brushes that the strokes draw with.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    let over = raster_art_over_any(&scoped, regions);
-    loses_effect_in(&scoped, &held_art_over(&over, &[], held, MembersElsewhere::Whole), held)
+    let mut scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let mut shown = held_art_over(&raster_art_over_any(&scoped, regions), &[], held, MembersElsewhere::Whole);
+    if !(held.brushes && held.weightless_brushes) && shown.unknown.remove(vectorcraft_brush::DOC_KEY).is_some() {
+        scoped.to_mut().unknown.remove(vectorcraft_brush::DOC_KEY);
+    }
+    loses_effect_in(&scoped, &shown, held)
 }
 
 /// `doc` with the art shown in `regions` ([`shown_art_in`]) that `held` lets a file hold. Template layers are left
@@ -1753,19 +1783,22 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, el
 }
 
 /// Add [`INCOMPLETE_EFFECTS`](vectorcraft_render::effects::INCOMPLETE_EFFECTS) to `warnings`, once, when an
-/// effect in the art over one of `areas` that `held` lets a picture of `doc` hold could not be applied in full.
-/// Each area is that of a picture of its own. The renderer applies effects as it draws and does not count those it
-/// leaves incomplete, so this bakes the art over each area to find them, with the symbols, pattern tiles and placed
-/// files it uses. Each live object may make as much as when it is drawn, and an effect that does not fit in the
-/// limit on the whole check counts as incomplete ([`leaves_drawn_effect_incomplete`]).
+/// effect in the art over one of `areas` that `held` lets a file of `doc` hold could not be applied in full. This is
+/// for pictures, and for vector files of a document that places others ([`super::encode::places_files`]).
+/// Each area is that of a picture or a page of its own. The renderer applies effects as it draws and does not count
+/// those it leaves incomplete, and a vector writer does the same with the effects of placed files. So this bakes the
+/// art over each area to find them, with the symbols, pattern tiles and placed files it uses. Each live object may
+/// make as much as when it is drawn, and an effect that does not fit in the limit on the whole check counts as
+/// incomplete ([`leaves_drawn_effect_incomplete`]).
 /// The art of one picture takes nothing from what the effects in another may make. Members of a clip
 /// group outside its clipping path do not count. Neither do the effects of a member that its group draws outside the
 /// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
-/// opacity do not count in a picture that leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
-/// strokes that draw with it, which strokes at weight 0 do not ([`without_weightless_brushes`]), and the art of a placed
-/// file as that of a group ([`with_placed_as_groups`]). The fill of an open path that the document setup leaves out does
-/// not count ([`Document::with_open_fills_hidden`]). `None` checks the whole document, and an empty list no art
-/// ([`Encoded::areas`]).
+/// opacity do not count where `held` leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
+/// strokes that draw with it, which strokes at weight 0 do not in a picture ([`without_weightless_brushes`]). In a
+/// vector file the writer counts the brush art that strokes draw, so this check skips the document's own brushes except
+/// those whose art shows a placed document ([`without_own_brush_art`]). The art of a placed file counts as that of a
+/// group ([`with_placed_as_groups`]). The fill of an open path that the document setup leaves out does not count
+/// ([`Document::with_open_fills_hidden`]). `None` checks the whole document, and an empty list no art ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1777,7 +1810,9 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     let shows = || {
         let doc = &*doc.without_template_sublayers();
         let doc = &*doc.with_open_fills_hidden();
-        let mut scoped = without_weightless_brushes(with_placed_as_groups(doc, held.hidden));
+        let doc = &*if held.weightless_brushes { without_own_brush_art(doc) } else { Cow::Borrowed(doc) };
+        let placed = with_placed_as_groups(doc, held.hidden);
+        let mut scoped = if held.weightless_brushes { placed } else { without_weightless_brushes(placed) };
         if !held.clear {
             scoped = with_clear_art_of_instances(scoped);
         }

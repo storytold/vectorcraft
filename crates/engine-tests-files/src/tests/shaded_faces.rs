@@ -938,7 +938,8 @@ fn an_export_tells_of_the_shaded_faces_in_a_placed_document() {
 }
 
 /// A vector file writes the brush of a stroke at weight 0 as at weight 1, so the 3D object in the art of the brush gives a
-/// reason. A picture draws no such stroke, and neither does a page printed as a bitmap.
+/// reason. A picture draws no such stroke, and neither does a page printed as a bitmap. A plot and a drawing that writes
+/// strokes as lines hold no brush art at any weight.
 #[test]
 fn an_export_tells_of_the_shaded_faces_of_a_brush_where_it_draws_the_stroke() {
     for (width, in_picture) in [(1.0, [1, 0]), (0.0, [0, 0])] {
@@ -956,11 +957,42 @@ fn an_export_tells_of_the_shaded_faces_of_a_brush_where_it_draws_the_stroke() {
         .unwrap();
         for (command, params, want) in [
             ("document.export", json!({"format": "svg", "artboard": 0}), [1, 0]),
+            ("document.export", json!({"format": "dxf", "useArtboards": true}), [1, 0]),
+            ("document.export", json!({"format": "dxf", "useArtboards": true, "preserve": "editability"}), [0, 0]),
+            ("document.export", json!({"format": "hpgl"}), [0, 0]),
             ("document.export", json!({"format": "png", "artboard": 0}), in_picture),
             ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}), in_picture),
         ] {
             assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{command} {params}, weight {width}");
         }
+    }
+}
+
+/// A version 7 `.ai` file can leave out the hidden objects that are not on a hidden layer. A hidden 3D object in a symbol
+/// on a visible layer then gives no reason, also when the file has a hidden layer.
+#[test]
+fn a_version_7_file_does_not_tell_of_the_hidden_3d_object_that_it_leaves_out_of_a_symbol() {
+    let (mut s, [first, second, third]) = squares();
+    s.edit("Set Up", |d, _| {
+        let mut raised = d.remove(first).unwrap();
+        let n = Arc::make_mut(&mut raised);
+        n.visible = false;
+        n.appearance.effects = with_graphic();
+        let art = Arc::new(Node::group(d.alloc_id(), vec![raised, d.remove(second).unwrap()]));
+        d.symbols.push(Symbol { name: "Two Squares".into(), art, dynamic: false });
+        let instance = NodeKind::SymbolInstance { symbol: "Two Squares".into(), xf: Affine::IDENTITY };
+        let instance = Node::new(d.alloc_id(), instance);
+        d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        notes.visible = false;
+        notes.children_mut().unwrap().push(d.remove(third).unwrap());
+        d.layers.push(Arc::new(notes));
+        Ok(())
+    })
+    .unwrap();
+    for (hidden, want) in [("layer", [1, 0]), ("omit", [0, 0])] {
+        let params = json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden});
+        assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
     }
 }
 

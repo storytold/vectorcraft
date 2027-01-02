@@ -112,7 +112,9 @@ pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, EDITING_LEFT_OUT, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes,
     encode_with_warnings, export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
-pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
+pub(crate) use encode::{
+    anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, places_files, with_single_artboard,
+};
 pub(crate) use export::{
     EXPORT_PARAMS, HeldArt, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, note_incomplete_effects,
     note_shaded_faces, shown_art, shows_blend_left_out, shows_incomplete_effect,
