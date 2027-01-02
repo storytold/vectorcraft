@@ -25,7 +25,7 @@ use crate::placement::{finite_placement, gradient, missing_placement};
 /// effects are drawn with a 3D effect or a plug-in effect. So does the paint of type, symbol instances, blends,
 /// envelopes and repeats.
 ///
-/// The effects of an object in `art` are not drawn again while the object stays the same one ([`KEPT`]).
+/// The effects of an object in `art` are not drawn again while the object stays the same one.
 pub fn pinned_as_drawn(doc: &Document, art: &Node) -> Option<Node> {
     pinned_tree(doc, art, &mut MaskArt::default())
 }
@@ -94,7 +94,8 @@ fn pinned_member(doc: &Document, art: &Arc<Node>, masks: &mut MaskArt) -> Option
 
 /// Does [`pinned_tree`] give the same for `n` in every document, whatever else changes? Type, symbol instances, images
 /// and live objects can depend on other parts of the document, and so can brush art, color adjustments, and
-/// 3D and plug-in effects. Objects with an opacity mask are left out because they share its art with others ([`MaskArt`]).
+/// 3D and plug-in effects. Objects with Crop Marks, Vector Halftone or Vector Bevel are left out too, and so are those
+/// with an opacity mask, because they share its art with others ([`MaskArt`]).
 fn depends_on_itself_alone(n: &Node) -> bool {
     fn steady(e: &Effect) -> bool {
         let geometry = crate::is_geometry(&e.id) && vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
