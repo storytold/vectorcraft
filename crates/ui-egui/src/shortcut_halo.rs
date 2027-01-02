@@ -50,7 +50,7 @@ const MAX_FOLDER_ITEMS: usize = 7;
 /// Maximum profiles saved in preferences.
 const MAX_PROFILES: usize = 24;
 
-/// Curated quick-pick VectorCraft actions for the Settings panel dropdown.
+/// Curated quick-pick icon registration list for Shortcut Halo.
 const QUICK_COMMANDS: &[(&str, &str)] = &[
     ("tool:pen", "Pen Tool"),
     ("tool:selection", "Selection"),
@@ -501,6 +501,7 @@ pub(crate) struct Runtime {
     pub hold_active: bool,
     pub hold_mods: craft::keymap::Mods,
     pub hold_keys: Vec<egui::Key>,
+    pub hold_viewport: Option<egui::ViewportId>,
     pub settings_folder_idx: Option<usize>,
     pub settings_sel_idx: usize,
     /// Active drag-to-reorder inside the settings mini Halo: `(folder_idx, src_idx, target_idx)`.
@@ -518,6 +519,7 @@ impl Runtime {
         self.hold_active = false;
         self.hold_mods = craft::keymap::Mods::default();
         self.hold_keys.clear();
+        self.hold_viewport = None;
     }
 
     fn start_open(&mut self, center: Pos2, pointer: Option<Pos2>, doc_uid: Option<u64>) {
@@ -576,7 +578,7 @@ fn set_settings_panel(app: &mut VectorcraftApp, want: Option<bool>) -> Result<Va
     match want {
         Some(true) => crate::panel_docking::reveal_panel(app, PANEL_ID).map(|_| json!({ "open": true })),
         Some(false) => app.run("window.panel.close", json!({ "panel": PANEL_ID })),
-        None => app.run("window.panel", json!({ "panel": PANEL_ID })),
+        None => app.run("window.panel", json!({ "panel": PANEL_ID, "toggle": true })),
     }
 }
 
@@ -619,6 +621,7 @@ pub(crate) fn note_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, mods:
         let bound_keys = active_shortcut_keys(app);
         app.shortcut_halo.hold_active = true;
         app.shortcut_halo.hold_mods = mods;
+        app.shortcut_halo.hold_viewport = Some(ctx.viewport_id());
         app.shortcut_halo.hold_keys = ctx.input(|i| bound_keys.into_iter().filter(|k| i.key_down(*k)).collect());
     }
 }
@@ -695,11 +698,16 @@ fn pick_target_label(app: &VectorcraftApp, pending: PendingPick) -> String {
     }
 }
 
+fn command_icon_key(command: &str) -> String {
+    CommandRef::parse_key(command).map_or_else(|| command.to_owned(), |c| crate::keymap::entry_key(&c))
+}
+
 fn friendly_command_label(command: &str) -> String {
     if let Some(tool) = command.strip_prefix("tool:") {
         return vectorcraft_tools::tool_info(tool).map_or_else(|| tool.to_owned(), |info| info.label.to_owned());
     }
-    if let Some(panel) = command.strip_prefix("panel:") {
+    let entry = command_icon_key(command);
+    if let Some(panel) = entry.strip_prefix("panel:") {
         return crate::state::rail_panel(panel).map_or_else(|| panel.to_owned(), |(_, label, _)| label.to_owned());
     }
     if let Some(found) = QUICK_COMMANDS.iter().find(|(id, _)| *id == command) {
@@ -713,6 +721,16 @@ fn friendly_command_label(command: &str) -> String {
         return ui_cmd.1.trim_end_matches('…').to_owned();
     }
     base_id
+}
+
+fn fallback_slot_label(slot: &HaloSlot) -> String {
+    if slot.folder.is_some() {
+        "Folder".to_owned()
+    } else if !slot.command.trim().is_empty() {
+        friendly_command_label(&slot.command)
+    } else {
+        "Empty".to_owned()
+    }
 }
 
 /// Returns true when a picked menu row is tied to a specific right-clicked object, artboard, or text range.
@@ -731,7 +749,7 @@ fn is_object_specific_pick(id: &str, params: &Value) -> bool {
 }
 
 /// Intercepts a menu click or command while in pick mode; returns `true` when consumed.
-pub(crate) fn intercept_pick_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> bool {
+pub(crate) fn intercept_pick_command(app: &mut VectorcraftApp, id: &str, params: &Value, row_label: Option<&str>) -> bool {
     let Some(target) = app.shortcut_halo.pick_target else {
         return false;
     };
@@ -746,14 +764,13 @@ pub(crate) fn intercept_pick_command(app: &mut VectorcraftApp, id: &str, params:
         && let Some(tool) = params.get("tool").and_then(Value::as_str)
     {
         format!("tool:{tool}")
-    } else if id == "window.panel"
-        && let Some(panel) = params.get("panel").and_then(Value::as_str)
-    {
-        format!("panel:{panel}")
     } else {
         CommandRef::with_params(id, params.clone()).key()
     };
-    let label = friendly_command_label(&key);
+    let label = row_label
+        .map(|s| s.trim().trim_end_matches('…').trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| friendly_command_label(&key), str::to_owned);
     assign_picked(app, target, &key, &label);
     true
 }
@@ -858,30 +875,31 @@ fn cursor_or_center(app: &VectorcraftApp) -> Pos2 {
 }
 
 fn register_profile_icons(profile: &HaloProfile) {
-    let mut ids: Vec<&str> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
     for s in &profile.slots {
         if !s.command.is_empty() {
-            ids.push(s.command.as_str());
+            ids.push(command_icon_key(&s.command));
         }
         if let Some(f) = s.folder.as_ref() {
             for item in &f.items {
                 if !item.command.is_empty() {
-                    ids.push(item.command.as_str());
+                    ids.push(command_icon_key(&item.command));
                 }
             }
         }
     }
     for (id, _) in QUICK_COMMANDS {
-        ids.push(id);
+        ids.push((*id).to_owned());
     }
-    cmd_icons::register_for(ids);
+    cmd_icons::register_for(ids.iter().map(String::as_str));
 }
 
 fn resolve_icon(command: &str, tools: ToolIcons) -> Option<&'static str> {
     if command.trim().is_empty() {
         return None;
     }
-    cmd_items::icon(command, tools).or_else(|| {
+    let entry = command_icon_key(command);
+    cmd_items::icon(&entry, tools).or_else(|| cmd_items::icon(command, tools)).or_else(|| {
         let cmd = command.strip_prefix("tool:").map_or(command, |t| t);
         let mapped = tools.tool_icon(cmd);
         has_icon(&IconId::new(mapped)).then_some(mapped)
@@ -993,8 +1011,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 
     // Close a tap-opened ring on focus loss, modal dialog open, active document change, or outside press.
+    let focused = crate::font_library::reading::app_focused(&ctx);
     if app.shortcut_halo.open {
-        let focused = ctx.input(|i| i.focused);
         let cur_doc_uid = app.session.active().map(|s| s.uid);
         let outside_press =
             ctx.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !point_hits_halo(&app.shortcut_halo, &profile, p)));
@@ -1009,9 +1027,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         update_halo_hover(app, &ctx, &profile);
     }
 
-    // Flick-to-Fire: releasing the chord that opened the Halo while focused runs the live hovered command.
+    // Flick-to-Fire: releasing the chord that opened the Halo while any app window is focused runs the live hovered command.
     if app.shortcut_halo.open && app.shortcut_halo.hold_active && profile.flick_to_fire {
-        let focused = ctx.input(|i| i.focused);
         if !focused {
             app.shortcut_halo.clear_hold();
         } else {
@@ -1020,8 +1037,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 || app.shortcut_halo.hold_mods.ctrl
                 || app.shortcut_halo.hold_mods.shift
                 || app.shortcut_halo.hold_mods.cmd;
+            let key_vp = app.shortcut_halo.hold_viewport.unwrap_or_else(|| ctx.viewport_id());
             let released = has_chord
-                && ctx.input(|i| {
+                && ctx.input_for(key_vp, |i| {
                     let mod_up = (app.shortcut_halo.hold_mods.alt && !i.modifiers.alt)
                         || (app.shortcut_halo.hold_mods.ctrl && !i.modifiers.ctrl)
                         || (app.shortcut_halo.hold_mods.shift && !i.modifiers.shift)
@@ -2258,6 +2276,34 @@ fn draw_mini_halo_buttons(
     slot_replaced
 }
 
+fn draw_mini_halo_move_buttons(app: &mut VectorcraftApp, ui: &mut egui::Ui, folder_idx: Option<usize>, sel_idx: usize, n: usize, changed: &mut bool) {
+    if n <= 1 {
+        return;
+    }
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let row_w = 154.0;
+            let gap = ((ui.available_width() - row_w) * 0.5).max(0.0);
+            ui.add_space(gap);
+            if ui.small_button(tl!("Move Left")).clicked() {
+                let target = (sel_idx + n - 1) % n;
+                if reorder_halo_slot(app, folder_idx, sel_idx, target).is_some() {
+                    app.shortcut_halo.settings_sel_idx = target;
+                    *changed = true;
+                }
+            }
+            if ui.small_button(tl!("Move Right")).clicked() {
+                let target = (sel_idx + 1) % n;
+                if reorder_halo_slot(app, folder_idx, sel_idx, target).is_some() {
+                    app.shortcut_halo.settings_sel_idx = target;
+                    *changed = true;
+                }
+            }
+        });
+    });
+    ui.add_space(2.0);
+}
+
 fn draw_mini_halo_label_field(
     app: &mut VectorcraftApp,
     ui: &mut egui::Ui,
@@ -2299,7 +2345,7 @@ fn draw_mini_halo_label_field(
         }
         if edit_resp.lost_focus() && !slot_replaced {
             let trimmed = label_buf.trim().to_owned();
-            let final_label = if trimmed.is_empty() { "Empty".to_owned() } else { trimmed };
+            let final_label = if trimmed.is_empty() { fallback_slot_label(sel_slot) } else { trimmed };
             match folder_idx {
                 Some(fi) => {
                     if let Some(it) =
@@ -2400,7 +2446,7 @@ fn draw_folder_icon_picker(app: &mut VectorcraftApp, ui: &mut egui::Ui, sel_idx:
                 let tint = if is_cur { accent } else { dark_icon };
                 Icon::new(IconSpec::svg(IconId::new(icon_id)).data_color(DataColor::new(tint))).show_at(ui, tile_rect.shrink(4.0));
             }
-            if resp.on_hover_text(label).clicked() {
+            if resp.on_hover_text(tl!(label)).clicked() {
                 chosen_icon = Some(icon_id);
             }
         }
@@ -2529,6 +2575,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
     }
 
     let slot_replaced = draw_mini_halo_buttons(app, ui, folder_idx, sel_idx, &sel_slot, n, changed);
+    draw_mini_halo_move_buttons(app, ui, folder_idx, sel_idx, n, changed);
     let editing_folder_root = folder_idx.is_none() && sel_slot.folder.is_some();
     draw_mini_halo_label_field(app, ui, folder_idx, sel_idx, &sel_slot, slot_replaced, changed);
 
@@ -2595,10 +2642,54 @@ mod tests {
     }
 
     #[test]
-    fn default_shortcuts_are_not_conflicting() {
+    fn shortcut_halo_commands_have_no_default_key() {
         let snap = crate::shortcut_editor::snapshot();
         assert!(snap.entries.iter().any(|e| e.key == CMD_OPEN), "ui.shortcutHalo must be registered");
         assert!(snap.entries.iter().any(|e| e.key == CMD_SETTINGS), "ui.shortcutHalo.settings must be registered");
+        assert_eq!(crate::shortcut_editor::default_command_shortcut(CMD_OPEN), None);
+        assert_eq!(crate::shortcut_editor::default_command_shortcut(CMD_SETTINGS), None);
+    }
+
+    #[test]
+    fn show_stays_open_when_secondary_viewport_is_focused() {
+        let mut app = VectorcraftApp::new(Default::default(), Default::default());
+        let center = pos2(400.0, 400.0);
+        app.shortcut_halo.start_open(center, Some(center), None);
+        app.shortcut_halo.anim = 1.0;
+        let floating = egui::ViewportId::from_hash_of("shortcut_halo_floating_test");
+        app.shortcut_halo.hold_active = true;
+        app.shortcut_halo.hold_viewport = Some(floating);
+        app.shortcut_halo.hold_keys.push(egui::Key::Q);
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: false, ..Default::default() };
+        raw.viewports.insert(floating, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+        assert!(app.shortcut_halo.open, "ring must stay open while another app window has focus");
+        assert!(app.shortcut_halo.hold_active, "hold must remain active while secondary viewport is focused");
+    }
+
+    #[test]
+    fn picked_effects_keep_distinct_labels_and_resolve_icons() {
+        crate::icons::register();
+        let mut app = VectorcraftApp::new(Default::default(), Default::default());
+        start_pick(&mut app, PickTarget::Root(0));
+        assert!(intercept_pick_command(&mut app, "effect.dialog", &json!({ "effect": "threeD.extrude" }), Some("Extrude & Bevel…")));
+        start_pick(&mut app, PickTarget::Root(1));
+        assert!(intercept_pick_command(&mut app, "effect.dialog", &json!({ "effect": "threeD.revolve" }), Some("Revolve…")));
+        let slots = &app.ui.shortcut_halo.active().slots;
+        assert_eq!(slots[0].label, "Extrude & Bevel");
+        assert_eq!(slots[1].label, "Revolve");
+        assert_ne!(slots[0].label, slots[1].label);
+        register_profile_icons(app.ui.shortcut_halo.active());
+        assert!(resolve_icon(&slots[0].command, ToolIcons::Current).is_some());
+        assert!(resolve_icon(&slots[1].command, ToolIcons::Current).is_some());
+    }
+
+    #[test]
+    fn blank_label_falls_back_to_command_or_folder_name() {
+        assert_eq!(fallback_slot_label(&HaloSlot::action("tool:pen", "", 0)), "Pen Tool");
+        assert_eq!(fallback_slot_label(&HaloSlot::folder("Modify", 4, vec![])), "Folder");
+        assert_eq!(fallback_slot_label(&HaloSlot::empty(0)), "Empty");
     }
 
     #[test]

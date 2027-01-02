@@ -14,7 +14,7 @@ use craft::ui::runtime::env::Label;
 use crate::VectorcraftApp;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod reading;
+pub(crate) mod reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reading::use_font_library;
 #[cfg(not(target_arch = "wasm32"))]

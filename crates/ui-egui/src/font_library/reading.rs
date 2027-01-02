@@ -166,7 +166,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
 }
 
 /// Whether the main window or another window of the app, such as a floating panel's, is the active one.
-pub(super) fn app_focused(ctx: &egui::Context) -> bool {
+pub(crate) fn app_focused(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.focused || i.raw.viewports.values().any(|window| window.focused == Some(true)))
 }
 
