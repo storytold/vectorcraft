@@ -298,7 +298,7 @@ fn carets_at_one_place_are_in_the_order_of_the_arrows() {
 }
 
 /// Of two carets on different lines, the one that the Right arrow comes to later is further right, wherever the
-/// two stand on their lines.
+/// two stand on their lines. Between paragraphs of opposite directions, it is the one drawn further right.
 #[test]
 fn carets_on_two_lines_are_in_the_order_of_the_arrows() {
     let (ltr, rtl) = (
@@ -309,6 +309,15 @@ fn carets_on_two_lines_are_in_the_order_of_the_arrows() {
     for (first, second) in [(0, 2), (0, 3), (1, 2), (1, 3), (1, 4)] {
         assert!(caret_right_of(&ltr, second, first) && !caret_right_of(&ltr, first, second), "left to right, {first} and {second}");
         assert!(caret_right_of(&rtl, first, second) && !caret_right_of(&rtl, second, first), "right to left, {first} and {second}");
+    }
+    // Both lines start at the anchor point of the type: the Hebrew one runs to the left from there, and the other one
+    // to the right.
+    for (s, left, right) in [("שלום\nab", 8, 9), ("ab\nשלום", 3, 2), ("שלום\nab", 0, 9)] {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
+        t.para.justify = vectorcraft_doc::Justify::Auto;
+        let l = layout(FontDb::global(), &t);
+        assert_ne!(l.lines[0].rtl, l.lines[1].rtl, "{s:?}");
+        assert!(caret_right_of(&l, right, left) && !caret_right_of(&l, left, right), "{s:?}, {left} and {right}");
     }
 }
 

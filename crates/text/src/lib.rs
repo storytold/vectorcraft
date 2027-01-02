@@ -1405,17 +1405,25 @@ fn caret_stop(layout: &TextLayout, glyphs: &[PositionedGlyph], byte: usize) -> (
 }
 
 /// Whether the caret for byte `a` stands to the right of the one for byte `b`, in the order in which
-/// [`caret_horizontal`] goes right through them. On a path, that is further along the path. Of two lines, the later
-/// one is to the right where the lines run left to right, and the earlier one where they run right to left.
+/// [`caret_horizontal`] goes right through them. On a path, that is further along the path. Of two lines that run
+/// left to right, the later one is to the right, and of two that run right to left, the earlier one. The arrows have
+/// no such order for two lines that run in opposite directions: there, the caret with the larger x is to the right,
+/// and at one x the later one.
 pub fn caret_right_of(layout: &TextLayout, a: usize, b: usize) -> bool {
     let (line_a, line_b) = (layout.line_of(a), layout.line_of(b));
-    let Some(line) = layout.lines.get(line_a.min(line_b)) else { return false };
-    if line_a != line_b {
-        return (line_a > line_b) != line.rtl;
+    let (Some(la), Some(lb)) = (layout.lines.get(line_a), layout.lines.get(line_b)) else { return false };
+    if line_a != line_b && la.rtl == lb.rtl {
+        return (line_a > line_b) != la.rtl;
     }
-    let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
-    let ((xa, place_a), (xb, place_b)) = (caret_stop(layout, glyphs, a), caret_stop(layout, glyphs, b));
-    if (xa - xb).abs() <= 1e-6 { place_a > place_b } else { xa > xb }
+    let stop = |line: &LineInfo, byte| caret_stop(layout, layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default(), byte);
+    let ((xa, place_a), (xb, place_b)) = (stop(la, a), stop(lb, b));
+    if (xa - xb).abs() > 1e-6 {
+        xa > xb
+    } else if line_a == line_b {
+        place_a > place_b
+    } else {
+        a > b
+    }
 }
 
 /// Move horizontally through visual caret stops; source offsets stay in logical order. On a path,
