@@ -762,6 +762,12 @@ impl Writer<'_> {
         self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
     }
 
+    /// How many more objects and anchors of the pieces of brushes may be made to measure the strokes in
+    /// envelopes ([`Writer::outline_box`]), as many in all as of copies ([`Self::made_room`]).
+    pub(super) fn measure_room(&self) -> usize {
+        self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.measured_pieces)
+    }
+
     /// How many objects and anchors of copies are worth making for one stroke: one more than fit. Art
     /// that holds `anchors` has the room for anchors too, as far as they may still be made
     /// ([`Self::made_room`]). Other art has the room for objects alone.

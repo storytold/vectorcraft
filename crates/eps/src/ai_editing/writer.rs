@@ -502,6 +502,9 @@ pub(super) struct Writer<'a> {
     /// them, written or not ([`Self::copy_left_out`], [`Self::outlines_made`],
     /// [`Self::image_text_made`]).
     made_anchors: usize,
+    /// The objects and anchors of the pieces of brushes made to measure the strokes in envelopes
+    /// ([`Self::measure_room`]).
+    measured_pieces: usize,
     /// The boxes of the symbols' art, once objects are measured ([`Self::cut_away`]).
     symbol_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// The most anchors of copies written ([`copies::MAX_COPIED_ANCHORS`]).
@@ -1287,6 +1290,7 @@ impl<'a> Writer<'a> {
             refused_anchors: 0,
             refused_texts: 0,
             made_anchors: 0,
+            measured_pieces: 0,
             symbol_boxes: None,
             max_copied_anchors: copies::copied_anchor_limit(),
             copied_names: 0,

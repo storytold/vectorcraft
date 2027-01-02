@@ -25736,8 +25736,97 @@ fn an_envelope_drawn_with_an_unbent_stroke_keeps_the_stroke_weight() {
     }
 }
 
-/// A warp whose file keeps its contents at another size than its drawn art, as after it was scaled,
-/// opens as a mesh envelope on the grid the file saves for it, with its contents at their size.
+/// A Flag warp at `bend` percent.
+fn flag_warp(bend: f64) -> vectorcraft_doc::live::EnvelopeKind {
+    use vectorcraft_doc::live::{EnvelopeKind, WARP_NET};
+    EnvelopeKind::Warp { style: "flag".into(), bend, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET }
+}
+
+/// The grid of a Flag warp at `bend` percent of box `src`, scaled by `scale` about (40, 20): one patch
+/// whose top and bottom sides run down by twice the bend's share of the height at their first handle and
+/// up by as much at their second.
+fn flag_grid(src: Rect, bend: f64, scale: (f64, f64)) -> String {
+    let place = move |x: f64, y: f64| (40.0 + (x - 40.0) * scale.0, 100.0 - (20.0 + (y - 20.0) * scale.1));
+    let rise = 2.0 * bend / 100.0 * src.height();
+    let corner = move |(i, j): (usize, usize)| (src.x0 + i as f64 * src.width(), src.y1 - j as f64 * src.height());
+    let at = move |p: (usize, usize)| {
+        let (x, y) = corner(p);
+        place(x, y)
+    };
+    let handle = move |p: (usize, usize), q: (usize, usize)| {
+        let ((x, y), (u, v)) = (corner(p), corner(q));
+        let bent = match (p.1 == q.1, p.0) {
+            (false, _) => 0.0,
+            (true, 0) => rise,
+            (true, _) => -rise,
+        };
+        place(x + (u - x) / 3.0, y + (v - y) / 3.0 + bent)
+    };
+    mesh_text(1, 1, &at, &handle, None)
+}
+
+/// A warp whose file keeps its contents at another size than its saved grid and its drawn art, as after
+/// it was scaled, opens as that warp, with its contents at the size it is drawn at. A Flag keeps its
+/// shape when it is scaled unevenly.
+#[test]
+fn a_scaled_warp_opens_with_its_style_at_the_drawn_size() {
+    let src = Rect::new(40.0, 20.0, 160.0, 80.0);
+    for scale in [(0.5, 0.5), (0.5, 0.75)] {
+        let size = Rect::new(40.0, 20.0, 40.0 + 120.0 * scale.0, 20.0 + 60.0 * scale.1);
+        let body = envelope_of(
+            &flag_grid(src, 50.0, scale),
+            &warp_keys(8, 0.5, 0.0, 0.0, 0),
+            &envelope_content(),
+            1,
+            &drawn_box(&flag_warp(50.0), size, size),
+        );
+        let r = read_ok(&layer(&body));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{scale:?}: {a:#?}");
+        assert!(r.warnings.is_empty(), "{scale:?}: {:?}", r.warnings);
+        let (content, kind, ..) = live_envelope(&a[0]);
+        assert_eq!(*kind, flag_warp(50.0), "{scale:?}");
+        let b = content[0].geometric_bounds().unwrap();
+        assert!((b.origin() - size.origin()).hypot() < 1e-3 && (b.width() - size.width()).abs() < 1e-3, "{scale:?}: {b:?}");
+        assert!((b.height() - size.height()).abs() < 1e-3, "{scale:?}: {b:?}");
+    }
+}
+
+/// The strokes in a scaled warp open as its drawn art has them: at the weight the contents have, on
+/// paths that are scaled, or scaled and bent with the art. Both map from the box with the strokes that
+/// the file saves at the contents' first size. Scaled unevenly, which a stroke can't hold, the warp
+/// opens as a mesh envelope.
+#[test]
+fn a_scaled_warp_keeps_its_strokes_as_they_are_drawn() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    let keys = format!("{}70 /Real (AIDeformArtHeightKey) ,\n130 /Real (AIDeformArtWidthKey) ,\n", warp_keys(8, 0.2, 0.0, 0.0, 0));
+    let first = Rect::new(35.0, 15.0, 165.0, 85.0);
+    let (outer, inner) = (Rect::new(37.5, 17.5, 102.5, 52.5), Rect::new(40.0, 20.0, 100.0, 50.0));
+    let filled = drawn_box(&flag_warp(20.0), outer, inner);
+    let own = format!("0 1 1 0 1 0 0 XA\n10 w\n{}b\n", filled.strip_suffix("f\n").unwrap());
+    for (drawn, keeps, weight) in [(own, true, 10.0), (drawn_box(&flag_warp(20.0), outer, outer), false, 5.0)] {
+        let r = read_ok(&layer(&envelope_of(&flag_grid(first, 20.0, (0.5, 0.5)), &keys, &stroked_content(), 1, &drawn)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "keeps {keeps}: {a:#?}");
+        assert!(r.warnings.is_empty(), "keeps {keeps}: {:?}", r.warnings);
+        let (content, kind, .., options) = live_envelope(&a[0]);
+        assert_eq!(*kind, flag_warp(20.0), "keeps {keeps}");
+        assert_eq!(options.keep_stroke_weight, keeps);
+        assert!((content[0].appearance.stroke_width() - weight).abs() < 1e-3, "keeps {keeps}: {}", content[0].appearance.stroke_width());
+        let b = content[0].geometric_bounds().unwrap();
+        assert!((b.width() - 60.0).abs() < 1e-3 && (b.height() - 30.0).abs() < 1e-3, "keeps {keeps}: {b:?}");
+        assert_eq!(options.bounds_margin, [5.0_f32 / 60.0, 5.0 / 60.0, 5.0 / 120.0, 5.0 / 120.0], "keeps {keeps}");
+    }
+    let outer = Rect::new(37.5, 16.25, 102.5, 68.75);
+    let drawn = drawn_box(&flag_warp(20.0), outer, outer);
+    let r = read_ok(&layer(&envelope_of(&flag_grid(first, 20.0, (0.5, 0.75)), &keys, &stroked_content(), 1, &drawn)));
+    let a = art(&r.doc);
+    let (_, kind, ..) = live_envelope(&a[0]);
+    assert!(matches!(kind, EnvelopeKind::Mesh { .. }), "{kind:?}");
+}
+
+/// A warp whose saved grid and drawn art have another shape than the warp at any size opens as a mesh
+/// envelope on that grid, with its contents at their size.
 #[test]
 fn a_warp_with_contents_of_another_size_opens_on_its_saved_grid() {
     use vectorcraft_doc::live::EnvelopeKind;
