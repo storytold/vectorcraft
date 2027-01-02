@@ -4039,7 +4039,7 @@ impl<'p> Builder<'p> {
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let size = self.art_size.of_cell(t.matrix);
         let readings = [false, self.in_alpha_mask].map(|uncounted| self.pattern_keys.get(&(id, stroke, white, uncounted)));
-        let known = readings.into_iter().flatten().find_map(|r| r.known(&size, lifts, t.is_coloured()));
+        let known = readings.into_iter().flatten().filter_map(|r| r.known(&size, lifts, t.is_coloured())).min_by_key(|(_, nearest)| *nearest);
         if let Some((made, nearest)) = known {
             self.art_size.add(&made.size, t.matrix);
             let paint = (Paint::Pattern { pattern: made.name.clone(), xf }, made.art.object_blend());

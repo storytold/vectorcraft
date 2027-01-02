@@ -890,9 +890,10 @@ fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&
 /// How far short of a whole turn [`function_sweep`] reads the last stop: just before the seam.
 const SWEEP_SEAM: f32 = 1e-4;
 
-/// How near the origin (in points on the page) [`function_sweep`] takes an edge of the domain as running
-/// through it. The strip between them is too narrow to see: a rounding error of the file or the end of
-/// one part of a divided path. A function of the angle can have a color of its own next to the axes, so
+/// How near the origin [`function_sweep`] takes an edge of the domain as running through it, in points of
+/// the page, or of the cell of the tiling pattern that the shading is in (the size the pattern is placed at
+/// is not taken into account). The strip between them is a rounding error of the file or the end of one
+/// part of a divided path. A function of the angle can have a color of its own next to the axes, so
 /// the colors along a ray in a strip that narrow can all differ.
 const SLIVER: f32 = 1e-2;
 
