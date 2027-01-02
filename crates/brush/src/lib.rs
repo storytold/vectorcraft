@@ -2539,7 +2539,8 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 
 /// The farthest that `brush` can paint past `bp` with any random values: they come from where the
 /// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
-/// scatter brush with its effects, and gives `None` for artwork that paints nothing. The stroke's
+/// scatter brush with its effects, and gives `None` for artwork that paints nothing. For a stroke of a
+/// placed file it gets the artwork at the size that the placement gives it. The stroke's
 /// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
 /// when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
@@ -2565,29 +2566,34 @@ fn random_reach_measured(
     left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
 ) -> Option<f64> {
-    random_reach_parts(brush, bp, stroke, doc, left, art_box).map(|(outlines, effects)| outlines + effects)
+    let Some((stroke, placed)) = file_stroke(stroke) else {
+        return own_random_reach(brush, bp, stroke, doc, left, art_box);
+    };
+    let stretch = vectorcraft_doc::image_quad::max_stretch(placed);
+    // Effects use the placed size: some keep their distances there, and others grow with the art.
+    let box_in_file = |art: &Node| {
+        let mut shown = art.clone();
+        vectorcraft_doc::placed_document::place_file_art(&mut shown, Affine::scale(stretch));
+        art_box(&shown).map(|b| Affine::scale(1.0 / stretch).transform_rect_bbox(b))
+    };
+    own_random_reach(brush, &(placed.inverse() * bp), &stroke, doc, left, box_in_file).map(|reach| reach * stretch)
 }
 
-/// [`random_reach`] as how far the outlines of the brush art reach and how far effects reach past them. A
-/// placement scales the outlines and keeps the distances of the effects.
-fn random_reach_parts(
+/// [`random_reach`] of a stroke whose art is made in the coordinates of `bp`.
+fn own_random_reach(
     brush: &Brush,
     bp: &BezPath,
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
-) -> Option<(f64, f64)> {
-    if let Some((stroke, placed)) = file_stroke(stroke) {
-        let (outlines, effects) = random_reach_parts(brush, &(placed.inverse() * bp), &stroke, doc, left, art_box)?;
-        return Some((outlines * vectorcraft_doc::image_quad::max_stretch(placed), effects));
-    }
+) -> Option<f64> {
     let brush = with_stroke_settings(brush, stroke);
     let w = stroke_weight(stroke);
     let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
     match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()).map(|reach| (reach, 0.0)),
-        BrushKind::Bristle(b) => drawn().then(|| (calli::bristle_reach(b, w, stroke), 0.0)),
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
+        BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }

@@ -5776,17 +5776,20 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
     assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
 
-    // The copies of a scatter brush take the size of the placement, and the effects of its art keep theirs.
+    // The copies of a scatter brush take the size of the placement, and the distances of its art's effects stay.
     let mut turned = scatter_brush(100.0);
     let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
     s.rotation = (-180.0, 180.0);
     let copy = 5.0_f64.hypot(2.0);
     let effect = 30.0_f64.hypot(30.0);
     let with_effect = |art: &Node| art.visual_bounds().map(|b| b.inflate(30.0, 30.0));
-    for scale in [0.1, 1.0, 10.0] {
-        let placed = Affine::scale(scale);
-        let got = random_reach(&turned, &(placed * &path), &moved(placed), with_effect).unwrap();
-        assert!(near(got, copy * scale + effect, 1e-6), "{scale}: {got}");
+    // An effect that enlarges the art ten times grows with it.
+    let enlarged = |art: &Node| art.visual_bounds().map(|b| b.inflate(4.5 * b.width(), 4.5 * b.height()));
+    for (placed, scale) in [0.1, 1.0, 10.0].map(|scale| (Affine::scale(scale), scale)).into_iter().chain([(longer, 4.0)]) {
+        let reach = |art_box: fn(&Node) -> Option<Rect>| random_reach(&turned, &(placed * &path), &moved(placed), art_box).unwrap();
+        let (fixed, grown) = (reach(with_effect), reach(enlarged));
+        assert!(near(fixed, copy * scale + effect, 1e-6), "{scale}: {fixed}");
+        assert!(near(grown, 10.0 * copy * scale, 1e-6), "{scale}: {grown}");
     }
 }
 

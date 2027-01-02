@@ -287,11 +287,15 @@ impl Key {
     }
     fn same(&self, o: &Key) -> bool {
         let ptrs = |a: &[Arc<Node>], b: &[Arc<Node>]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y));
-        let puppet = match (&self.puppet, &o.puppet) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        self.ids == o.ids && ptrs(&self.nodes, &o.nodes) && puppet && self.expand == o.expand
+        self.ids == o.ids && ptrs(&self.nodes, &o.nodes) && same_list(&self.puppet, &o.puppet) && self.expand == o.expand
+    }
+}
+
+/// Whether `a` and `b` are the same stored pins, or neither holds any.
+fn same_list(a: &Option<Arc<PuppetPins>>, b: &Option<Arc<PuppetPins>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -314,6 +318,8 @@ pub struct PuppetWarpTool {
     ids: Vec<NodeId>,
     /// The stored pins and the indices kept when some pins are left out.
     short: Option<(Arc<PuppetPins>, Vec<usize>)>,
+    /// The stored pins that `selected` counts (`None`: the automatic ones).
+    stored: Option<Arc<PuppetPins>>,
     /// Where each of the pins that `selected` counts is on the rest shape.
     rests: Vec<Point>,
     /// Selected pins (indices into the pins).
@@ -341,6 +347,7 @@ impl Default for PuppetWarpTool {
         Self {
             ids: vec![],
             short: None,
+            stored: None,
             rests: vec![],
             selected: vec![],
             drag: None,
@@ -393,6 +400,7 @@ impl PuppetWarpTool {
             self.ids = ids.to_vec();
         }
         self.short = pins.and_then(Cached::short).map(|(p, kept)| (p.clone(), kept.to_vec()));
+        self.stored = pins.and_then(|c| c.key.puppet.clone());
         self.rests = pins.map_or_else(Vec::new, |c| c.set.pins.iter().map(|q| q.rest).collect());
     }
     /// Whether `pins` begins with the pins that `selected` counts, or has just the first ones of them.
@@ -405,8 +413,11 @@ impl PuppetWarpTool {
                 (Some((a, n)), Some((b, m))) => Arc::ptr_eq(a, b) && n.as_slice() == m,
                 // The pins that were left out are back, or a warp has removed them for good.
                 (Some((a, _)), None) => !pins.key.puppet.as_ref().is_some_and(|b| Arc::ptr_eq(a, b)) && self.continues(pins),
-                // As many pins are the same ones, also when an edit of the art has started them again elsewhere.
-                (None, None) => self.rests.len() == pins.set.pins.len() || self.continues(pins),
+                // The same list has the same pins, also when an edit of the art has started them again elsewhere.
+                (None, None) => {
+                    let same = same_list(&self.stored, &pins.key.puppet) && self.rests.len() == pins.set.pins.len();
+                    same || self.continues(pins)
+                }
                 (None, Some(_)) => false,
             }
     }
@@ -1048,6 +1059,55 @@ mod tests {
         assert!(r.key(ToolKey::Delete).is_empty());
         assert_eq!(r.pins(), pins);
         assert!(!r.claims(ToolKey::Delete), "nothing is selected: Delete is Clear's");
+    }
+
+    /// Another list with as many pins does not take over the selection: after Undo of a deleted and an added
+    /// pin, and after a command that sets other pins.
+    #[test]
+    fn a_list_with_as_many_other_pins_does_not_keep_the_selection() {
+        let pin = |x: f64, y: f64| PuppetPin { rest: Point::new(x, y), at: Point::new(x, y), angle: None };
+        let pins = [pin(120.0, 120.0), pin(150.0, 150.0), pin(180.0, 180.0)];
+        let replaced = [pin(150.0, 150.0), pin(180.0, 180.0), pin(170.0, 130.0)];
+        for (undone, list) in [(true, pins), (false, replaced)] {
+            let mut r = Rig::new();
+            let ids = r.sel.objects.clone();
+            warp_from_rest(&mut r.doc, &ids, pins.to_vec(), 3.0).unwrap();
+            let before = r.doc.clone();
+            r.click(120.0, 120.0, Mods::default());
+            r.key(ToolKey::Delete);
+            r.click(130.0, 170.0, Mods::default());
+            let added = r.doc.clone();
+            r.drag((130.0, 170.0), (134.0, 170.0), Mods::default());
+            assert_eq!((r.pins().len(), r.tool.selected.as_slice()), (3, &[2][..]));
+            // Undo of the drag alone leaves the same pins.
+            r.doc = added;
+            assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(130.0, 170.0))));
+            if undone {
+                r.doc = before;
+            } else {
+                warp_from_rest(&mut r.doc, &ids, list.to_vec(), 3.0).unwrap();
+            }
+            assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { filled: true, .. })), "undone: {undone}");
+            assert!(r.key(ToolKey::Delete).is_empty(), "undone: {undone}");
+            assert_eq!(r.pins(), list, "undone: {undone}");
+        }
+    }
+
+    /// An edit of the art starts the pins of the same list again where they are, and the selected one stays selected.
+    #[test]
+    fn an_edit_of_the_art_keeps_the_selected_pin() {
+        let mut r = Rig::new();
+        let ids = r.sel.objects.clone();
+        let pins = [(120.0, 120.0), (180.0, 180.0)].map(Point::from).map(|p| PuppetPin { rest: p, at: p, angle: None });
+        warp_from_rest(&mut r.doc, &ids, pins.to_vec(), 3.0).unwrap();
+        r.drag((120.0, 120.0), (126.0, 120.0), Mods::default());
+        assert_eq!(r.pins()[0], PuppetPin { at: Point::new(126.0, 120.0), ..pins[0] });
+        r.doc.node_mut(ids[0]).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        let again = PuppetPin { rest: Point::new(126.0, 120.0), at: Point::new(126.0, 120.0), angle: None };
+        assert_eq!(rest_and_pins(&r.doc, &ids).unwrap().1, Some(vec![again, pins[1]]));
+        assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Anchor { p, filled: true, .. } if *p == Point::new(126.0, 120.0))));
+        r.key(ToolKey::Delete);
+        assert_eq!(r.pins(), pins[1..]);
     }
 
     /// A list that replaces one with a pin left out keeps the selection only when its first pins are those that

@@ -2362,7 +2362,7 @@ pub(crate) fn random_reach(
     doc: Option<&Document>,
     mut left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
-) -> Option<(f64, f64)> {
+) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
         return None;
@@ -2393,7 +2393,7 @@ pub(crate) fn random_reach(
     let shown = art_box(&art)?.union(stroked);
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
     let effects = (stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1));
-    Some((off + corner * size, effects * size.max(1.0)))
+    Some(off + corner * size + effects * size.max(1.0))
 }
 
 /// A scatter brush's copies along `bp`, taken off `room`. `anchors`: those of the stroke's art so
