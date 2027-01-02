@@ -16,7 +16,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, la
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Alternate;
-use craft::ui::runtime::commands::{AppCatalog, CommandGate, CommandInput, CommandState, CommandStates};
+use craft::ui::runtime::commands::{AppCatalog, CommandGate, CommandInput, CommandSet as _, CommandState, CommandStates, EditCommands};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
