@@ -132,7 +132,10 @@ fn relocked(file: &File) -> Vec<Hit> {
         // A name alone can be a function of the file, and a path can lead to another module.
         let is_render = |call: usize, name: &str| {
             let path = norm(&m[path_start(m, call)..call]);
-            if path.is_empty() { !contains(m, format!("fn {name}(").as_bytes()) } else { path.ends_with("images::") || path.ends_with("blobs::") }
+            match path.trim_end_matches("::").rsplit("::").next() {
+                None | Some("") => !contains(m, format!("fn {name}(").as_bytes()),
+                module => matches!(module, Some("images" | "blobs")),
+            }
         };
         let again = |(call, name, method): &(usize, String, bool)| {
             !method && RELOCKS.contains(&name.as_str()) && is_render(*call, name) && !runs_later(m, open, *call)
@@ -624,6 +627,8 @@ mod tests {
             "images::store_size().max(blobs::blob_key(&blob).0);",
             "images::store().remove(&keys.blob_key(&blob).0);",
             "images::store().remove(&keys::lookup(id));",
+            "images::store().remove(&test_images::blob_key(&blob).0);",
+            "images::store().remove(&kit::old_blobs::blob_key(&blob).0);",
             "fn blob_key(id: u32) -> Key {\n    Key(id)\n}\nimages::store().remove(&blob_key(3));",
             "let note = \"images::store().remove(&blob_key(blob).0)\";",
         ] {

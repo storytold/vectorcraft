@@ -12,17 +12,21 @@
 //! Types are told apart by their names and fields: the rule reports an initializer that has every older
 //! field and none that the type never had. It leaves out one that fits another type of the name, a
 //! declaration that moved to another file, a name that a file declares twice, and one whose path leads to a
-//! crate outside the workspace. It reads a variant only after the name of its enum (`Kind::Sized { … }`). It
-//! knows another name of a type (`use shape::Shape as S;` or `type S = Shape;`) within the block or file that declares it.
+//! crate outside the workspace. In a block or a file that gives the name to another type, with an import or with a
+//! `type`, only a path with modules names the type of the workspace, or the name alone after a nearer import of it or of
+//! all of the module that declares it. The rule reads a variant only after the name of its enum
+//! (`Kind::Sized { … }`). It knows another name of a type (`use shape::Shape as S;` or `type S = Shape;`) within the
+//! block or file that declares it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
 
-use super::flow::{path_start, type_path};
-use super::missing_param::imports_at;
-use super::shared_process::{enclosing_brace, type_head};
-use super::types::{after_attributes, declared, fields, name_len};
+use super::flow::{path_before, trait_end, type_path};
+use super::loops::is_word;
+use super::missing_param::{import_at, import_leaves, import_scope, imports_at, inline_modules, module_start};
+use super::shared_process::type_head;
+use super::types::{after_attributes, declared, fields, name_len, plain_name};
 use super::{
     File, Hit, Lines, Rule, allows, angle_end, changed_files, enclosing_open, git, git_search, is_allowed, is_ident, is_scanned, line_diff, mask,
     matching, moved_code, norm, parallel, read_all, skip_ws, split_args, statement_end, texts_at, words,
@@ -40,6 +44,8 @@ struct Grown {
     /// `Shape`, or `Kind::Sized` for a variant.
     name: String,
     path: String,
+    /// The modules that lead to the declaration, as [`modules_of`] gives them, with the ones inside the file.
+    modules: Vec<String>,
     /// The new fields.
     new: Vec<String>,
     /// The older ones that an initializer has to have.
@@ -111,7 +117,7 @@ fn on_main(root: &Path, main: &str) -> Result<Vec<Hit>, String> {
         let Some(old) = before.get(path) else { return true };
         let Some(line) = hunks.get(path).map_or(Some(line), |hunks| hunks.base_line(line)) else { return true };
         let lines = Lines::new(old);
-        !initializers(&mask(old), &grown.name).iter().any(|(at, _)| lines.of(*at) == line)
+        !initializers(path, &mask(old), &grown.name, &grown.modules).iter().any(|(at, _)| lines.of(*at) == line)
     };
     let note = |grown: &Grown| format!("`{}` needs {} on {main} ({})", grown.name, listed(&grown.new), grown.path);
     lacking(root, &types, &read_all(root, &own)?, &note, &is_new)
@@ -147,7 +153,12 @@ fn grown(before: &HashMap<String, String>, after: &[(String, String)]) -> Vec<Gr
             let new: Vec<String> = needed().filter(|name| !was_there(name)).collect();
             let kept: BTreeSet<String> = needed().filter(|name| was_there(name)).collect();
             let known = now.iter().chain(old).map(|(name, _)| name.clone()).collect();
-            (!new.is_empty() && (!kept.is_empty() || old.is_empty())).then(|| Grown { name, path: path.clone(), new, kept, known })
+            (!new.is_empty() && (!kept.is_empty() || old.is_empty())).then(|| {
+                let m = mask(src);
+                let open = declared(&m).into_iter().find(|(own, _)| *own == name).map_or(0, |(_, open)| open);
+                let modules = modules_at(path, &m, open);
+                Grown { name, path: path.clone(), modules, new, kept, known }
+            })
         };
         types_of(src).into_iter().filter_map(grew).collect()
     });
@@ -192,8 +203,8 @@ fn lacking(
             return vec![];
         }
         let m = mask(src);
-        let given: Vec<(usize, usize, BTreeSet<String>)> =
-            named.into_iter().flat_map(|of| initializers(&m, &types[of].name).into_iter().map(move |(at, given)| (of, at, given))).collect();
+        let of_type = |of: usize| initializers(path, &m, &types[of].name, &types[of].modules).into_iter().map(move |(at, given)| (of, at, given));
+        let given: Vec<(usize, usize, BTreeSet<String>)> = named.into_iter().flat_map(of_type).collect();
         let lacks = |grown: &Grown, given: &BTreeSet<String>| {
             given.is_subset(&grown.known) && given.is_superset(&grown.kept) && grown.new.iter().any(|name| !given.contains(name))
         };
@@ -234,7 +245,9 @@ fn import_of<'i>(imports: &'i [(usize, String)], name: &str) -> Option<&'i str> 
 /// `is_import` whether `path` is one of them.
 fn is_foreign(m: &[u8], imports: &[(usize, String)], path: &str, is_import: bool) -> bool {
     let first = path.trim_start_matches("::").split("::").next().unwrap_or_default();
-    let is_module = || words(m, b"mod", 0, m.len()).into_iter().any(|at| m[skip_ws(m, at + "mod".len())..].starts_with(first.as_bytes()));
+    let first = first.strip_prefix("r#").unwrap_or(first);
+    let is_named = |(from, to): (usize, usize)| &m[from..to] == first.as_bytes();
+    let is_module = || words(m, b"mod", 0, m.len()).into_iter().any(|at| is_named(plain_name(m, skip_ws(m, at + "mod".len()))));
     if matches!(first, "crate" | "self" | "super" | "Self") || first.starts_with("vectorcraft") || is_module() {
         return false;
     }
@@ -248,20 +261,102 @@ fn is_foreign(m: &[u8], imports: &[(usize, String)], path: &str, is_import: bool
 
 /// The names of a type in a file: its own, and the ones of [`aliases`].
 struct Names<'a> {
+    m: &'a [u8],
+    imports: &'a [(usize, String)],
     name: &'a str,
+    /// Where the name without modules is another type, as [`given_away`] finds it.
+    given_away: Vec<Range<usize>>,
     others: Vec<(String, Range<usize>)>,
 }
 
 impl Names<'_> {
     /// Whether `path` is the type. Its own name can have modules before it, and another name has none.
     fn has(&self, path: &str, at: usize) -> bool {
-        last_name(path) == self.name || self.others.iter().any(|(other, scope)| other == path && scope.contains(&at))
+        let is_own = || {
+            if path == self.name {
+                !is_given_away(self.m, self.imports, (self.name, &self.given_away), at)
+            } else {
+                !is_foreign(self.m, self.imports, path, false)
+            }
+        };
+        last_name(path) == self.name && is_own() || self.others.iter().any(|(other, scope)| other == path && scope.contains(&at))
     }
 }
 
+/// Whether one of the `scopes`, which give `name` to another type, does so for the code at `at`.
+fn is_given_away(m: &[u8], imports: &[(usize, String)], (name, scopes): (&str, &[Range<usize>]), at: usize) -> bool {
+    scopes.iter().any(|scope| scope.contains(&at) && reaches(m, imports, (name, scope), at))
+}
+
+/// Whether the code at `at` gets `name` from the block or the module `scope` around it. A module gets the names of the
+/// one around it only with an import from there, as `use super::*;`. An import or a `type` of the name itself in a block
+/// or a module between the two comes first, unless such a `*` is in a block that is nearer to `at`.
+fn reaches(m: &[u8], imports: &[(usize, String)], (name, scope): (&str, &Range<usize>), at: usize) -> bool {
+    let start = module_start(m, at);
+    let in_sight = |place: usize| {
+        let block = import_scope(m, place).filter(|block| module_start(m, place) == start && block.contains(&at));
+        block.map(|block| block.start)
+    };
+    let module_of = |path: &str| Some(path.strip_suffix(name)?.strip_suffix("::")?.to_owned());
+    let imported = imports.iter().filter_map(|(place, import)| Some((*place, Some(module_of(import)?))));
+    let aliased = type_aliases(m).into_iter().filter(|(_, alias, _)| alias == name).map(|(place, _, path)| (place, module_of(&path)));
+    let named = imported.chain(aliased).filter_map(|(place, path)| Some((in_sight(place).filter(|&block| block > scope.start)?, path)));
+    // The block of the nearest `*` that brings in the other type from a module around this one.
+    let brings_all = |(place, import): &(usize, String)| {
+        let block = in_sight(*place)?;
+        let around = module_around(m, import.strip_suffix("::*")?, at)?;
+        (around < start && reaches(m, imports, (name, scope), around)).then_some(block)
+    };
+    let brought = imports.iter().filter_map(brings_all).max();
+    if let Some((block, path)) = named.max_by_key(|&(block, _)| block).filter(|&(block, _)| brought.is_none_or(|nearer| nearer <= block)) {
+        // `use self::Shape;` in a function and `use super::Shape;` give what the name is there, and so does a `type` with
+        // such a path. Another `type` has nothing to do with `scope`.
+        let place = path.and_then(|path| module_around(m, &path, at));
+        return place.is_some_and(|place| place < block && reaches(m, imports, (name, scope), place));
+    }
+    scope.contains(&at) && scope.start >= start || brought.is_some()
+}
+
+/// The start of the module that `path` leads to from `at`, when that module is around `at`.
+fn module_around(m: &[u8], path: &str, at: usize) -> Option<usize> {
+    if let Some(rest) = path.strip_prefix(THIS_FILE) {
+        let (modules, _) = inline_modules(m, at);
+        let names: Vec<&str> = rest.split("::").filter(|name| !name.is_empty()).collect();
+        let is_around = modules.len() >= names.len() && modules.iter().zip(&names).all(|((_, module), name)| module == name);
+        return is_around.then(|| names.len().checked_sub(1).map_or(0, |last| modules[last].0 + 1));
+    }
+    // `self` or `self::super`, and not the module `selfsuper`.
+    let path = path.strip_prefix("self").filter(|rest| rest.is_empty() || rest.starts_with("::")).unwrap_or(path);
+    let mut start = module_start(m, at);
+    for part in path.split("::").filter(|part| !part.is_empty()) {
+        start = module_start(m, start.checked_sub(1).filter(|_| part == "super")?);
+    }
+    Some(start)
+}
+
+/// The names that `m` declares with `type`, each with its place and the path of its type without arguments. The
+/// `type` of a trait or an `impl` is named after `Self::` and is left out.
+fn type_aliases(m: &[u8]) -> Vec<(usize, String, String)> {
+    let alias = |at: usize| {
+        let (from, to) = plain_name(m, skip_ws(m, at + "type".len()));
+        let mut equals = skip_ws(m, to);
+        if m.get(equals) == Some(&b'<') {
+            equals = skip_ws(m, angle_end(m, equals));
+        }
+        if m.get(equals) != Some(&b'=') || type_head(m, at).is_some() {
+            return None;
+        }
+        let ty = norm(&m[equals + 1..statement_end(m, equals)]);
+        let path = ty.split('<').next().unwrap_or_default().replace("r#", "");
+        Some((at, String::from_utf8_lossy(&m[from..to]).into_owned(), path))
+    };
+    words(m, b"type", 0, m.len()).into_iter().filter_map(alias).collect()
+}
+
 /// The other names that `m` gives the type `name` of the workspace: `S` for `use shape::Shape as S;` and for
-/// `type S = Shape;`. A name that also stands for another type somewhere in the file is left out.
-fn aliases(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<(String, Range<usize>)> {
+/// `type S = Shape;`. A name that also stands for another type somewhere in the file is left out. `given_away`:
+/// where the name alone is another type.
+fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, given_away: &[Range<usize>]) -> Vec<(String, Range<usize>)> {
     let mut found = vec![];
     let mut declared: Vec<String> = declared(m).into_iter().map(|(name, _)| name).collect();
     for (at, import) in imports {
@@ -270,26 +365,15 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<(String, Ra
         let Some(alias) = renamed.filter(|alias| !matches!(*alias, "" | "_")) else { continue };
         // `use Shape as S;` names the type that the file already has.
         let path = import.rsplit_once("::").map(|(path, _)| path);
-        if path.is_none_or(|path| !is_foreign(m, imports, &format!("{path}::{name}"), true)) {
+        if path.map_or_else(|| !is_given_away(m, imports, (name, given_away), *at), |path| !is_foreign(m, imports, &format!("{path}::{name}"), true))
+        {
             found.push((alias.to_owned(), *at));
         }
     }
-    for at in words(m, b"type", 0, m.len()) {
-        let from = skip_ws(m, at + "type".len());
-        let to = from + name_len(m, from);
-        let mut equals = skip_ws(m, to);
-        if m.get(equals) == Some(&b'<') {
-            equals = skip_ws(m, angle_end(m, equals));
-        }
-        // The `type` of a trait or an `impl` is named after `Self::`.
-        if m.get(equals) != Some(&b'=') || type_head(m, at).is_some() {
-            continue;
-        }
-        let alias = String::from_utf8_lossy(&m[from..to]).into_owned();
+    for (at, alias, path) in type_aliases(m) {
         declared.push(alias.clone());
-        let ty = norm(&m[equals + 1..statement_end(m, equals)]);
-        let path = ty.split('<').next().unwrap_or_default();
-        if last_name(path) == name && (path == name || !is_foreign(m, imports, path, false)) {
+        let is_here = || last_name(&path) == name && !is_foreign(m, imports, &path, false);
+        if if path == name { !is_given_away(m, imports, (name, given_away), at) } else { is_here() } {
             found.push((alias, at));
         }
     }
@@ -298,55 +382,152 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<(String, Ra
         imports.iter().filter(|(_, import)| is_import(import, alias)).count() + declared.iter().filter(|own| own.as_str() == alias).count()
     };
     let is_only = |alias: &str| found.iter().filter(|(own, _)| own.as_str() == alias).count() == given(alias);
-    let scoped = |(alias, at): &(String, usize)| {
-        let scope = enclosing_brace(m, *at).map_or(Some(0..m.len()), |open| matching(m, open).map(|close| open + 1..close));
-        scope.map(|scope| (alias.clone(), scope))
-    };
+    let scoped = |(alias, at): &(String, usize)| import_scope(m, *at).map(|scope| (alias.clone(), scope));
     found.iter().filter(|(alias, _)| is_only(alias)).filter_map(scoped).collect()
 }
 
-/// Whether an import of `m` gives the name to another type (`use other::Size as Shape;`).
-fn is_given_away(m: &[u8], name: &str) -> bool {
+/// The blocks, or the file, where `m` gives the name to another type, with an import (`use other::Shape;`,
+/// `use other::Size as Shape;`) or with a `type` (`type Shape = Size;`).
+fn given_away(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<Range<usize>> {
     let is_name = |at: usize| &m[at..at + name_len(m, at)] == name.as_bytes();
     let renames = |at: usize| words(m, b"as", at, statement_end(m, at)).into_iter().any(|at| is_name(skip_ws(m, at + "as".len())));
-    words(m, b"use", 0, m.len()).into_iter().any(renames)
+    let is_another = |path: &str| last_name(path) != name || is_foreign(m, imports, path, false);
+    let brings = |import: &str| import.strip_suffix(name).is_some_and(|path| path.ends_with("::")) && is_foreign(m, imports, import, true);
+    let brought = imports.iter().filter(|(_, import)| brings(import)).map(|(at, _)| *at);
+    let renamed = words(m, b"use", 0, m.len()).into_iter().filter(|&at| renames(at));
+    let aliased = type_aliases(m).into_iter().filter(|(_, alias, path)| alias == name && is_another(path)).map(|(at, ..)| at);
+    brought.chain(renamed).chain(aliased).filter_map(|at| import_scope(m, at)).collect()
 }
 
-/// Each `name { … }` of `m` that writes all its fields: where its name is, and the fields.
-fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
-    let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
-    let (imports, of_file) = (imports_at(m).collect::<Vec<_>>(), of_enum.unwrap_or(last));
-    if is_given_away(m, of_file) || import_of(&imports, of_file).is_some_and(|import| is_foreign(m, &imports, import, true)) {
-        return vec![];
+/// The first name of a path in [`imports_of`] that starts at the file itself.
+const THIS_FILE: &str = "{file}";
+
+/// The imports of the file `path`, as [`imports_at`] gives them. A `*` of a module of this file by its path from the
+/// crate starts with [`THIS_FILE`]: in `src/a.rs`, `crate::a::b::*` is `{file}::b::*`.
+fn imports_of(path: &str, m: &[u8]) -> Vec<(usize, String)> {
+    let module = ["crate".to_owned()].into_iter().chain(modules_of(path).into_iter().skip(1)).collect::<Vec<_>>().join("::");
+    let own = |import: &str| {
+        let rest = import.strip_prefix(module.as_str())?;
+        (rest.starts_with("::") && rest.ends_with("::*")).then(|| format!("{THIS_FILE}{rest}"))
+    };
+    imports_at(m).map(|(at, import)| (at, own(&import).unwrap_or(import))).collect()
+}
+
+/// The folders whose files and folders are programs, each a crate of its own.
+const PROGRAMS: [&str; 4] = ["/src/bin/", "/tests/", "/benches/", "/examples/"];
+
+/// The modules that lead to the file `path`, after the name of its crate as other crates write it. In the folders of
+/// [`PROGRAMS`], the crate has the path of the file, or of the folder that the file is in: `crates/a/tests/it` and `child`
+/// for `crates/a/tests/it/child.rs`. Another file outside `src` is a crate of its own.
+fn modules_of(path: &str) -> Vec<String> {
+    let library = path.split_once("/src/").filter(|(_, file)| !file.starts_with("bin/")).map(|(folder, file)| {
+        let of_crate = folder.rsplit('/').next().unwrap_or(folder).replace('-', "_");
+        (format!("vectorcraft_{of_crate}"), file)
+    });
+    let program = || {
+        PROGRAMS.iter().find_map(|folder| {
+            let from = path.find(folder)? + folder.len();
+            let to = from + path[from..].find('/')?;
+            Some((path[..to].to_owned(), &path[to + 1..]))
+        })
+    };
+    let Some((of_crate, file)) = library.or_else(program) else { return vec![path.to_owned()] };
+    let file = file.strip_suffix(".rs").unwrap_or(file);
+    let file = file.strip_suffix("/mod").unwrap_or(file);
+    let modules = file.split('/').filter(|_| !matches!(file, "lib" | "main" | "mod")).map(str::to_owned);
+    [of_crate].into_iter().chain(modules).collect()
+}
+
+/// The modules that lead to the code at `at` of the file `path`: [`modules_of`] and the ones inside the file.
+fn modules_at(path: &str, m: &[u8], at: usize) -> Vec<String> {
+    modules_of(path).into_iter().chain(inline_modules(m, at).0.into_iter().map(|(_, module)| module)).collect()
+}
+
+/// The module path `path`, which the code at `at` uses, as the imports of the file lead to it, and the place from where that
+/// path leads there: `std::ops` and the place of the import for `shape` after `use std::ops as shape;`. `leaves` are the
+/// imports. A module that the code itself declares in a nearer block keeps its name.
+fn through_imports(m: &[u8], leaves: &[(usize, String)], mut at: usize, path: &str) -> (usize, String) {
+    let mut path = path.to_owned();
+    let mut followed = BTreeSet::new();
+    loop {
+        let parts: Vec<&str> = path.split("::").collect();
+        // `self` and `super` lead to the names of a module, and not to the ones of a block in it.
+        let around = parts.iter().take_while(|part| matches!(**part, "self" | "super")).count();
+        let start = if around > 0 { module_around(m, &parts[..around].join("::"), at) } else { Some(at) };
+        let (Some(start), Some(name)) = (start, parts.get(around)) else { return (at, path) };
+        let Some((place, module)) = import_at(m, leaves, name, start) else { return (at, path) };
+        let block = import_scope(m, place).map_or(0, |block| block.start);
+        let is_nearer = |own: usize| {
+            let (from, to) = plain_name(m, skip_ws(m, own + "mod".len()));
+            &m[from..to] == name.as_bytes() && import_scope(m, own).is_some_and(|scope| scope.contains(&start) && scope.start >= block)
+        };
+        // An import can lead to itself, as `use shape::shape;` does.
+        if words(m, b"mod", 0, m.len()).into_iter().any(is_nearer) || !followed.insert((place, module.clone())) {
+            return (at, path);
+        }
+        let rest: String = parts[around + 1..].iter().map(|part| format!("::{part}")).collect();
+        (at, path) = (place, module + &rest);
     }
-    let names = &Names { name: of_file, others: aliases(m, &imports, of_file) };
-    // `other::Shape { … }`
-    let is_elsewhere = |at: usize| {
-        let path = String::from_utf8_lossy(&m[path_start(m, at)..at]).into_owned();
-        if path.is_empty() {
-            return false;
+}
+
+/// Each `*` in the file `path` of the module `declared_in`, as an import of the type `name` itself:
+/// `self::crate::shape::Shape` for `use crate::shape::*;`. The `self` marks a path of the workspace.
+fn named_globs(path: &str, m: &[u8], name: &str, declared_in: &[String]) -> Vec<(usize, String)> {
+    let leaves: Vec<(usize, String)> = import_leaves(m).collect();
+    let leads = |at: usize, glob: &str| {
+        let (at, glob) = through_imports(m, &leaves, at, glob);
+        // `::shape` is a crate, and not a module of this one.
+        let mut modules = if glob.starts_with("::") { vec![] } else { modules_at(path, m, at) };
+        for (index, part) in glob.trim_start_matches("::").split("::").enumerate() {
+            match part {
+                "self" => {}
+                "crate" => modules.truncate(1),
+                "super" => modules.truncate(modules.len().saturating_sub(1)),
+                _ if index == 0 && part.starts_with("vectorcraft") => modules = vec![part.to_owned()],
+                _ => modules.push(part.to_owned()),
+            }
         }
-        let owner = path.trim_end_matches("::");
-        let written = if of_enum.is_some() { last_name(owner).as_bytes() } else { &m[at..at + name_len(m, at)] };
-        // Another name of the type has no path before it.
-        if names.others.iter().any(|(other, _)| other.as_bytes() == written) {
-            return of_enum.is_none() || owner.as_bytes() != written;
+        modules == declared_in
+    };
+    let named = |(at, import): &(usize, String)| {
+        let glob = import.strip_suffix("::*").filter(|glob| leads(*at, glob))?;
+        Some((*at, format!("self::{glob}::{name}")))
+    };
+    leaves.iter().filter_map(named).collect()
+}
+
+/// Each `name { … }` of `m`, the code of the file `path`, that writes all its fields: where its name is, and the fields.
+/// The module `declared_in` has the type.
+fn initializers(path: &str, m: &[u8], name: &str, declared_in: &[String]) -> Vec<(usize, BTreeSet<String>)> {
+    let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
+    let of_file = of_enum.unwrap_or(last);
+    // An import of the name itself in the same block comes later in the list, and so before the `*`.
+    let mut imports = named_globs(path, m, of_file, declared_in);
+    imports.extend(imports_of(path, m));
+    let given_away = given_away(m, &imports, of_file);
+    let others = aliases(m, &imports, of_file, &given_away);
+    let names = &Names { m, imports: &imports, name: of_file, given_away, others };
+    // Whether the word `name` at `at`, with the names `path` before it, is the type or the variant.
+    let is_type = |name: &str, path: &str, at: usize| {
+        let owner = path.strip_suffix("::").unwrap_or_default();
+        match of_enum {
+            Some(_) => names.has(owner, at) || owner == "Self" && self_type(m, at, names),
+            None if name == "Self" => self_type(m, at, names),
+            // `Kind::Shape { … }` is a variant.
+            None => !last_name(owner).starts_with(char::is_uppercase) && names.has(&format!("{path}{name}"), at),
         }
-        !path.starts_with(&format!("{of_file}::")) && is_foreign(m, &imports, &path, false)
     };
     // `Sized { w: f64 }` in an enum declares a variant.
     let declarations: Vec<usize> = declared(m).into_iter().map(|(_, open)| open).collect();
     let mut found = vec![];
-    let mut written_as = BTreeSet::new();
-    let own = if of_enum.is_none() { words(m, b"Self", 0, m.len()) } else { vec![] };
-    let own = own.into_iter().filter(|&at| self_type(m, at, names));
+    let mut written_as = vec![last];
     if of_enum.is_none() {
-        written_as.extend(names.others.iter().map(|(alias, _)| alias.as_str()).filter(|alias| *alias != last));
+        let others: BTreeSet<&str> = names.others.iter().map(|(alias, _)| alias.as_str()).filter(|alias| *alias != last).collect();
+        written_as.extend(others);
+        written_as.push("Self");
     }
-    let named = std::iter::once(last)
-        .chain(written_as)
-        .flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().filter(move |&at| name == last || names.has(name, at)));
-    for at in named.chain(own) {
+    let named = written_as.into_iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().map(move |at| (name, at)));
+    for (name, at) in named {
         let mut open = skip_ws(m, at + name_len(m, at));
         if m[open..].starts_with(b"::") {
             open = skip_ws(m, open + 2);
@@ -354,7 +535,11 @@ fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
                 open = skip_ws(m, angle_end(m, open));
             }
         }
-        if m.get(open) != Some(&b'{') || declarations.contains(&open) || !is_value(m, at, of_enum.map(|_| names)) || is_elsewhere(at) {
+        if m.get(open) != Some(&b'{') || declarations.contains(&open) {
+            continue;
+        }
+        let (start, path) = path_before(m, at);
+        if !is_value(m, start, open) || !is_type(name, &path, at) {
             continue;
         }
         found.extend(written(m, open).map(|given| (at, given)));
@@ -362,42 +547,26 @@ fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
     found
 }
 
-/// Whether the head that gives meaning to `Self` at `at` names the type.
+/// Whether the head that gives meaning to `Self` at `at` names the type. A path in the head of an `impl` without a trait
+/// leads to a type of the crate. A trait can also be for a type of another crate.
 fn self_type(m: &[u8], mut at: usize, names: &Names) -> bool {
     loop {
         if let Some((from, open)) = type_head(m, at) {
-            return names.has(&type_path(m, (from, open)), open);
+            let path = type_path(m, (from, open));
+            let is_own = || path != names.name && last_name(&path) == names.name && trait_end(m, (from, open)).is_none();
+            return names.has(&path, open) || is_own();
         }
         let Some(open) = enclosing_open(m, at) else { return false };
         at = open;
     }
 }
 
-/// Whether the name at `at`, with a `{` after it, is a value or a pattern of a struct, or of a variant of
-/// the enum with the names `of_enum`. It can also be a declaration, the type of an `impl`, or the result of a
-/// function before its body.
-fn is_value(m: &[u8], at: usize, of_enum: Option<&Names>) -> bool {
-    let mut head = m[..at].trim_ascii_end();
-    let mut parent: Option<&[u8]> = None;
-    while let Some(path) = head.strip_suffix(b"::") {
-        let path = path.trim_ascii_end();
-        let from = path.iter().rposition(|&c| !is_ident(c)).map_or(0, |end| end + 1);
-        parent = parent.or(Some(&path[from..]));
-        head = path[..from].trim_ascii_end();
-    }
-    let is_type = |name: &[u8]| name.first().is_some_and(u8::is_ascii_uppercase);
-    match of_enum {
-        Some(of_enum) => {
-            let is_named = parent.is_some_and(|parent| of_enum.has(&String::from_utf8_lossy(parent), at));
-            let is_self = || parent.is_some_and(|parent| parent == b"Self") && self_type(m, at, of_enum);
-            if !is_named && !is_self() {
-                return false;
-            }
-        }
-        // `Kind::Shape { … }` is a variant.
-        None if parent.is_some_and(is_type) => return false,
-        None => {}
-    }
+/// Whether the path that starts at `start`, with a `{` after it at `open`, is a value or a pattern. It can also be
+/// a declaration, the type of an `impl`, or the result of a function before its body.
+fn is_value(m: &[u8], start: usize, open: usize) -> bool {
+    let mut head = m[..start].trim_ascii_end();
+    // `for Shape { w, h } in shapes`, and not `impl Draw for Shape { … }`.
+    let is_loop = || matching(m, open).is_some_and(|close| is_word(m, skip_ws(m, close + 1), b"in"));
     // `-> &'a mut Shape {`
     loop {
         let from = head.iter().rposition(|&c| !is_ident(c)).map_or(0, |end| end + 1);
@@ -405,7 +574,8 @@ fn is_value(m: &[u8], at: usize, of_enum: Option<&Names>) -> bool {
         head = match &head[from..] {
             b"mut" => before,
             _ if head[..from].ends_with(b"'") => head[..from - 1].trim_ascii_end(),
-            b"struct" | b"enum" | b"union" | b"impl" | b"for" | b"trait" | b"mod" | b"dyn" | b"as" => return false,
+            b"for" => return is_loop(),
+            b"struct" | b"enum" | b"union" | b"impl" | b"trait" | b"mod" | b"dyn" | b"as" => return false,
             b"" if head.ends_with(b"&") => head[..head.len() - 1].trim_ascii_end(),
             // `impl<T> Shape {` and `-> Shape {`, and not the `=>` of an arm.
             _ => return !head.ends_with(b">") || head.ends_with(b"=>"),
@@ -419,12 +589,13 @@ fn written(m: &[u8], open: usize) -> Option<BTreeSet<String>> {
     let field = |(from, to): (usize, usize)| {
         let mut at = after_attributes(m, from, to);
         loop {
-            let name = &m[at..at + name_len(m, at)];
+            let (start, end) = plain_name(m, at);
+            let name = &m[start..end];
             // `Shape { ref mut w, h }`
-            if !matches!(name, b"ref" | b"mut") {
+            if start > at || !matches!(name, b"ref" | b"mut") {
                 return (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned());
             }
-            at = skip_ws(m, at + name.len());
+            at = skip_ws(m, end);
         }
     };
     split_args(m, open + 1, close).into_iter().filter(|&(from, to)| !m[from..to].trim_ascii().is_empty()).map(field).collect()
@@ -483,6 +654,7 @@ mod tests {
         let made = |name: &str, new: &str, kept: &[&str], known: &[&str]| Grown {
             name: name.to_owned(),
             path: SHAPE.to_owned(),
+            modules: vec!["vectorcraft_a".to_owned(), "shape".to_owned()],
             new: vec![new.to_owned()],
             kept: set(kept),
             known: set(known),
@@ -496,6 +668,11 @@ mod tests {
             grown(&before, &after(&format!("{new}mod other {{\n    struct Shape {{ a: u8 }}\n    enum Kind {{ Sized {{ a: u8 }} }}\n}}\n"))),
             []
         );
+        // A type in a module inside the file.
+        let inside = |src: &str| format!("use other::Shape;\nmod inner {{\n{src}}}\n");
+        let found = grown(&HashMap::from([(SHAPE.to_owned(), inside(OLD))]), &after(&inside(&new)));
+        let modules: Vec<_> = found.iter().map(|grown| (grown.name.as_str(), grown.modules.join("::"))).collect();
+        assert_eq!(modules, ["Kind::Sized", "Shape"].map(|name| (name, "vectorcraft_a::shape::inner".to_owned())));
         assert_eq!(grown(&HashMap::new(), &after(&new)), [], "a new file");
         let empty = HashMap::from([(SHAPE.to_owned(), "struct Shape {}\n".to_owned())]);
         assert_eq!(grown(&empty, &after("struct Shape {\n    r: u8,\n}\n")), [made("Shape", "r", &[], &["r"])], "its first field");
@@ -504,7 +681,7 @@ mod tests {
     #[test]
     fn the_initializers_and_the_patterns_of_a_type_are_read() {
         let fields = |src: &str, name: &str| {
-            let found = initializers(&mask(src), name);
+            let found = initializers(USES, &mask(src), name, &modules_of("crates/b/src/shape.rs"));
             found.into_iter().map(|(_, given)| given.into_iter().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
         };
         for src in [
@@ -517,6 +694,45 @@ mod tests {
             "use vectorcraft_doc::Shape; let a = Shape { w, h };",
             "impl<T> Default for Shape<T> { fn default() -> Self { f(Self { w, h }) } }",
             "impl Other { fn f() -> Self { Self { w } } }\nimpl a::Shape { fn f() -> Self { Self { w, h } } }",
+            "impl From<[u8; 4]> for Shape { fn from(_: [u8; 4]) -> Self { Self { w, h } } }",
+            "for Shape { w, h } in shapes {}",
+            "for &a::Shape { ref w, h } in &shapes {}\nmod a;",
+            "Shape { r#w: 1, h }",
+            // The name alone is another type, and a path with modules is not.
+            "use other::Shape; let a = crate::shape::Shape { w, h }; let b = Shape { w, h };",
+            "type Shape = Other; let a = crate::shape::Shape { w, h }; let b = Shape { w, h };",
+            "type Shape = crate::shape::Shape<u8>; let a = Shape { w, h };",
+            "impl Draw for A { type Shape = Other; }\nfn f() { Shape { w, h } }",
+            // Only the block with the `type` or the import gives the name to another type.
+            "mod a { type Shape = Other; }\nfn f() { Shape { w, h } }",
+            "fn a() { type Shape = Other; let a = Shape { w, h }; }\nfn f() { Shape { w, h } }",
+            "mod a { use other::Shape; }\nfn f() { Shape { w, h } }",
+            "mod a { use other::Size as Shape; }\nfn f() { Shape { w, h } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; fn f() { Shape { w, h } } }",
+            // A module has the names of the one around it only with `super::*`, and its own import comes first.
+            "type Shape = Other; mod a { use std::fmt::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; use std::fmt::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; use crate::shape::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; fn f() { use crate::shape::Shape; Shape { w, h } } }",
+            "type Shape = Other; mod a { mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; fn f() { use crate::shape::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { use crate::real::*; fn f() { Shape { w, h } } }",
+            "mod parent { type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } } }",
+            "fn f() { type Shape = Other; { use self::Shape; Shape { w, h } } }",
+            // A nearer `type` comes before the outer one and before an outer import.
+            "type Shape = Other; fn f() { type Shape = crate::shape::Shape; Shape { w, h } }",
+            "use other::Shape; fn f() { type Shape = crate::shape::Shape<u8>; Shape { w, h } }",
+            "type Shape = Other; mod a { use super::*; type Shape = crate::shape::Shape; fn f() { Shape { w, h } } }",
+            "fn f() { type Shape = Other; { type Shape = self::Shape; Shape { w, h } } }",
+            // So does a nearer `*` of the module that declares the type.
+            "type Shape = Other; fn f() { use crate::shape::*; Shape { w, h } }",
+            "use other::Shape; fn f() { use super::shape::{self, *}; Shape { w, h } }",
+            "type Shape = Other; mod a { use super::*; fn f() { use crate::shape::*; Shape { w, h } } }",
+            // The module `selfsuper` is not the one around it.
+            "type Shape = Other; mod a { mod selfsuper { pub use crate::shape::Shape; } use selfsuper::*; fn f() { Shape { w, h } } }",
+            "impl CopyShape for crate::shape::Shape { fn copy(&self) -> Self { Self { w, h } } }",
+            "mod r#other; use r#other::Shape; let a = Shape { w, h };",
         ] {
             assert_eq!(fields(src, "Shape"), ["h w"], "{src}");
         }
@@ -530,17 +746,50 @@ mod tests {
             "fn f<'a>() -> &'a mut Shape { w }",
             "fn f() -> a::Shape { w }",
             "Kind::Shape { w, h }",
+            "use crate::kinds::*; Étiquette::Shape { w, h }",
+            "mod a; let a = other::r#a::Shape { w, h };",
             "Shape { $w, h }",
             "OtherShape { w, h }",
             "enum Kind { Shape { w: f64, h: f64 } }",
             "use other::{a::Shape, b}; let a = Shape { w, h };",
             "use other::a; let a = a::Shape { w, h };",
             "let a = other::Shape { w, h };",
+            "mod other_helpers; let a = other::Shape { w, h };",
+            "type Shape = Other; let a = Shape { w, h };",
+            "type Shape = Other; mod a { use super::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; mod a { mod b { use super::super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; fn f() { use self::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { use super::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; fn f() { type Shape = self::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { type Shape = super::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; fn f() { type Shape = Size; Shape { w, h } }",
+            "type Shape = Other; fn f() { { type Shape = crate::shape::Shape; } Shape { w, h } }",
+            "type Shape = Other; mod a { use crate::tests::*; fn f() { Shape { w, h } } }",
+            "mod parent { type Shape = Other; mod a { use crate::tests::parent::*; fn f() { Shape { w, h } } } }",
+            // A `*` without the type, one of another block, and one beside or outside a nearer name.
+            "type Shape = Other; fn f() { use crate::size::*; Shape { w, h } }",
+            "type Shape = Other; fn f() { { use crate::shape::*; } Shape { w, h } }",
+            "type Shape = Other; fn f() { use self::Shape; use crate::shape::*; Shape { w, h } }",
+            "fn f() { use crate::shape::*; { type Shape = Other; Shape { w, h } } }",
+            "type Shape = Other; mod a { use crate::shape::*; fn f() { use super::*; Shape { w, h } } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; fn f() { use self::super::*; Shape { w, h } } }",
+            "use foreign::Shape; impl CopyShape for foreign::Shape { fn copy(&self) -> Self { Self { w, h } } }",
+            "type Shape<T> = other::Shape<T>; let a = Shape { w, h };",
+            "use other::Shape; impl Shape { fn f() -> Self { Self { w, h } } }",
         ] {
             assert_eq!(fields(src, "Shape"), Vec::<String>::new(), "{src}");
         }
         assert_eq!(fields("a(Kind::Sized { w }, Other::Sized { h }, Sized { h }, crate::Kind::Sized { d })", "Kind::Sized"), ["w", "d"]);
         assert_eq!(fields("impl Kind { fn f() { Self::Sized { w } } }\nimpl Other { fn f() { Self::Sized { h } } }", "Kind::Sized"), ["w"]);
+        for src in [
+            "a(Kind::<u8>::Sized { w }, Other::<u8>::Sized { h })",
+            "a(crate::Kind::<Vec<u8>>::Sized { w })",
+            "for Kind::Sized { w } in kinds {}",
+            "use other::Kind; a(Kind::Sized { h }, crate::shape::Kind::Sized { w })",
+        ] {
+            assert_eq!(fields(src, "Kind::Sized"), ["w"], "{src}");
+        }
         // Under another name.
         for src in [
             "use crate::shape::Shape as S; let a = S { w, h };",
@@ -551,6 +800,8 @@ mod tests {
             "use crate::shape::Shape; use Shape as S; let a = S { w, h };",
             "use Shape as S; let a = S { w, h };",
             "type S = Shape; let a = S { w, h };",
+            "mod r#other; use r#other::Shape as S; let a = S { w, h };",
+            "mod r#other; type S = r#other::Shape; let a = S { w, h };",
             "type S<T> = crate::shape::Shape<T>; let a = S { w, h };",
         ] {
             assert_eq!(fields(src, "Shape"), ["h w"], "{src}");
@@ -580,6 +831,62 @@ mod tests {
         assert_eq!(fields("use crate::Kind as K; a(K::Sized { w }, S::Sized { h }, crate::other::K::Sized { d })", "Kind::Sized"), ["w"]);
         let variant = "mod a { use crate::Kind as K; fn f() { K::Sized { w } } }\nmod b { fn f() { K::Sized { h } } }";
         assert_eq!(fields(variant, "Kind::Sized"), ["w"]);
+    }
+
+    #[test]
+    fn a_star_import_names_the_type_when_its_module_declares_it() {
+        let own = "struct Shape { w: u8, h: u8 }\nmod tests { type Shape = Other; fn f() { use super::*; Shape { w, h } } }";
+        let other = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::*; Shape { w, h } }";
+        let root = "type Shape = Other; fn f() { use crate::*; Shape { w, h } }";
+        let program = "struct Shape { w: u8, h: u8 }\nmod tests { type Shape = Other; fn f() { use crate::*; Shape { w, h } } }";
+        let inner = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::inner::*; Shape { w, h } }";
+        let there = "crates/text-import/src/shape.rs";
+        // The other files of a program are modules of its crate.
+        let child = "type Shape = Other; fn f() { use super::*; Shape { w, h } }";
+        let named = "type Shape = Other; mod a { use crate::child::*; fn f() { Shape { w, h } } }";
+        // A name of a module can come from an import.
+        let declared = "use other::Shape;\nmod shape { struct Shape { w: u8, h: u8 } }\n";
+        let [plain, renamed, through_self, foreign, whole, outside, gated] = [
+            "fn f() { use shape::*; Shape { w, h } }",
+            "fn f() { use crate::shape::shape as own; use own::*; Shape { w, h } }",
+            "use self::shape as own; fn f() { use self::own::*; Shape { w, h } }",
+            "fn f() { use other::size as shape; use shape::*; Shape { w, h } }",
+            "fn f() { use other::shape; use shape::*; Shape { w, h } }",
+            "fn f() { use ::shape::*; Shape { w, h } }",
+            "#[cfg(unix)] use other::size as own; #[cfg(windows)] use self::shape as own; fn f() { use own::*; Shape { w, h } }",
+        ]
+        .map(|uses| format!("{declared}{uses}"));
+        for (path, src, declared_in, module, count) in [
+            ("crates/b/tests/it/child.rs", child, "crates/b/tests/it/main.rs", "", 1),
+            ("crates/b/tests/it/child/mod.rs", child, "crates/b/tests/it/main.rs", "", 1),
+            ("crates/b/tests/it/child.rs", child, "crates/b/tests/other/main.rs", "", 0),
+            ("crates/b/tests/uses.rs", child, "crates/b/tests/shape.rs", "", 0),
+            ("apps/b/src/bin/view/child.rs", child, "apps/b/src/bin/view/main.rs", "", 1),
+            ("apps/b/src/bin/view/child.rs", child, "apps/b/src/main.rs", "", 0),
+            ("crates/b/tests/it/child.rs", named, there, "", 0),
+            (SHAPE, plain.as_str(), SHAPE, "shape", 1),
+            (SHAPE, renamed.as_str(), SHAPE, "shape", 1),
+            (SHAPE, through_self.as_str(), SHAPE, "shape", 1),
+            (SHAPE, foreign.as_str(), SHAPE, "shape", 0),
+            (SHAPE, whole.as_str(), SHAPE, "shape", 0),
+            (SHAPE, outside.as_str(), SHAPE, "shape", 0),
+            (SHAPE, gated.as_str(), SHAPE, "shape", 0),
+            (SHAPE, own, SHAPE, "", 1),
+            (SHAPE, own, SHAPE, "inner", 0),
+            (USES, other, there, "", 1),
+            (USES, other, "crates/text-import/src/shape/mod.rs", "", 1),
+            ("crates/b/tests/uses.rs", other, there, "", 1),
+            (USES, other, SHAPE, "", 0),
+            (USES, other, there, "inner", 0),
+            (USES, inner, there, "inner", 1),
+            (USES, root, "crates/b/src/lib.rs", "", 1),
+            (USES, root, "crates/a/src/lib.rs", "", 0),
+            ("apps/b/src/bin/view.rs", program, "apps/b/src/bin/view.rs", "", 1),
+        ] {
+            let mut modules = modules_of(declared_in);
+            modules.extend((!module.is_empty()).then(|| module.to_owned()));
+            assert_eq!(initializers(path, &mask(src), "Shape", &modules).len(), count, "{path} {declared_in} {module} {src}");
+        }
     }
 
     #[test]

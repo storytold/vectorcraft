@@ -4,9 +4,10 @@
 //! `bytes.as_chunks::<4>().0` gives the same chunks as arrays of 4 bytes, so an index in one is checked when
 //! the code compiles. The rule reports a size that is a number or a constant that the file declares, when the
 //! call is in the block of the constant. It does not report a size that the code works out, a constant of
-//! another file, or `rchunks_exact`.
+//! another file, `rchunks_exact`, or code that no build has (`#[cfg(any())]`).
 
 use super::flow::arguments;
+use super::shared_process::type_head;
 use super::{File, Hit, Rule, enclosing_open, matching, norm, skip_ws, words};
 
 /// The methods, each with the one to use.
@@ -20,7 +21,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let args = arguments(m, at);
             let [(from, to)] = args[..] else { continue };
             let size = norm(&m[from..to]);
-            if m[..at].trim_ascii_end().ends_with(b".") && (is_number(&size) || is_constant(m, &size, at)) {
+            if m[..at].trim_ascii_end().ends_with(b".") && (is_number(&size) || is_constant(m, &size, at)) && !file.is_never_built(at) {
                 let note = format!("`{method}({size})` has a fixed size: `{instead}::<{size}>().0` gives arrays");
                 hits.push(file.hit(at, Rule::FixedChunks, file.test_at(at), note));
             }
@@ -34,14 +35,14 @@ fn is_number(size: &str) -> bool {
 }
 
 /// Whether the file declares a constant of the name `size` that the code at `at` can use. A `const` parameter is
-/// none.
+/// none, and the constant of an `impl` or a trait has no name without its type.
 fn is_constant(m: &[u8], size: &str, at: usize) -> bool {
     words(m, b"const", 0, m.len()).into_iter().any(|keyword| {
         let name = skip_ws(m, keyword + "const".len());
         let is_parameter = matches!(m[..keyword].trim_ascii_end().last(), Some(b'<' | b','));
         let is_named = m[name..].strip_prefix(size.as_bytes()).is_some_and(|rest| !size.is_empty() && rest.trim_ascii_start().starts_with(b":"));
         let reaches = || enclosing_open(m, keyword).is_none_or(|open| open < at && matching(m, open).is_some_and(|close| at < close));
-        !is_parameter && is_named && reaches()
+        !is_parameter && is_named && reaches() && type_head(m, keyword).is_none()
     })
 }
 
@@ -95,6 +96,22 @@ mod tests {
         let inside = src.replace("    const SIZE: usize = 4;\n", "").replace(", SIZE: usize", "");
         let everywhere = format!("const SIZE: usize = 4;\n{inside}");
         assert_eq!(hits_in(&everywhere).iter().map(|h| h.line).collect::<Vec<_>>(), [4, 8]);
+    }
+
+    #[test]
+    fn a_constant_of_a_type_is_not_a_parameter_of_its_name() {
+        let src = "struct S;\nimpl S {\n    const WIDTH: usize = 4;\n    fn read(bytes: &[u8], WIDTH: usize) {\n        bytes.chunks_exact(WIDTH);\n    }\n}\n";
+        assert_eq!(hits_in(src), []);
+        let of_file = src.replace(", WIDTH: usize", "").replace("struct S;", "const WIDTH: usize = 4;");
+        assert_eq!(hits_in(&of_file).iter().map(|h| h.line).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn code_that_no_build_has_is_not_reported() {
+        let src = "fn read(bytes: &[u8]) {\n    bytes.chunks_exact(4);\n}\n";
+        for (gate, count) in [("any()", 0), ("all(windows, any())", 0), ("windows", 1), ("any(windows)", 1), ("not(any())", 1)] {
+            assert_eq!(hits_in(&format!("#[cfg({gate})]\n{src}")).len(), count, "{gate}");
+        }
     }
 
     #[test]

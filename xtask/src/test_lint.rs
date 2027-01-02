@@ -188,8 +188,8 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
-//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
-//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
+//! - `unread-params`: a command of the engine whose params text the lint cannot read, so `unlisted-param`
+//!   leaves the command out ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -1260,7 +1260,7 @@ impl Rule {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
             Rule::UnreadParams => {
-                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
+                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. Write the text as a string literal, a constant of the file or a `concat!` of these, because the lint reads no other form, such as a raw string. A command without a parameter schema checks no parameter name when the app cannot read its text"
             }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
@@ -2244,7 +2244,7 @@ fn declared_names(src: &str) -> Vec<String> {
     words(&m, b"mod", 0, m.len())
         .into_iter()
         .filter_map(|at| {
-            let start = skip_ws(&m, at + 3);
+            let start = plain_name_start(&m, at + 3);
             let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
             (end > start && matches!(m.get(skip_ws(&m, end)), Some(b';' | b'{'))).then(|| String::from_utf8_lossy(&m[start..end]).into_owned())
         })
@@ -3682,7 +3682,8 @@ fn split_args(m: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
             && matches!(norm_words(without_leading_attributes(&m[start..j])).as_str(), "" | "move" | "async" | "async move")
             && let Some(end) = closure_params_end(m, j, to)
         {
-            params_end = Some(end);
+            // Also past the type of `|id| -> Result<u64, Error> { … }`.
+            params_end = Some(end.max(closure_body_start(m, end, to).saturating_sub(1)));
             continue;
         }
         let in_angle = angles.last() == Some(&depth);
@@ -3720,11 +3721,18 @@ fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
 }
 
 /// Whether a `<` after `before` opens generic arguments: a turbofish (`f::<A, B>`) or a qualified
-/// path at the start of an operand (`<T as Trait<A, B>>::VALUE`). A `<` after an operand is a
-/// comparison, and one after another `<` is a shift.
+/// path at the start of an operand (`<T as Trait<A, B>>::VALUE`), also after a keyword such as
+/// `match`. A `<` after an operand is a comparison, and one after another `<` is a shift.
 fn opens_angle(before: &[u8]) -> bool {
     let before = before.trim_ascii_end();
-    before.ends_with(b"::") || matches!(before.last(), None | Some(b'(' | b'[' | b'{' | b',' | b'&' | b'*' | b'!' | b'=' | b';'))
+    let keyword = ends_with_keyword(before, &["as", "break", "if", "in", "match", "return", "while"]);
+    keyword || before.ends_with(b"::") || matches!(before.last(), None | Some(b'(' | b'[' | b'{' | b',' | b'&' | b'*' | b'!' | b'=' | b';'))
+}
+
+/// Whether `before` ends with one of `keywords` as a whole word. `r#match` is the name of a value.
+fn ends_with_keyword(before: &[u8], keywords: &[&str]) -> bool {
+    let (head, word) = before.split_at(before.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1));
+    !head.ends_with(b"r#") && keywords.iter().any(|keyword| keyword.as_bytes() == word)
 }
 
 /// `b` without whitespace.
@@ -3937,6 +3945,23 @@ fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
     calls_at(m, from, to).into_iter().map(|(_, name, method)| (name, method)).collect()
 }
 
+/// The code before the name at `at`, without the whitespace at its end and the `r#` of a raw name.
+fn before_name(m: &[u8], at: usize) -> &[u8] {
+    m[..raw_start(m, at)].trim_ascii_end()
+}
+
+/// Where the name at `at` starts with the `r#` of a raw one.
+fn raw_start(m: &[u8], at: usize) -> usize {
+    let raw = m[..at].strip_suffix(b"r#").filter(|before| !before.last().copied().is_some_and(name_byte));
+    raw.map_or(at, <[u8]>::len)
+}
+
+/// Where the name after `at` starts, past the whitespace and the `r#` of a raw name.
+fn plain_name_start(m: &[u8], at: usize) -> usize {
+    let start = skip_ws(m, at);
+    start + if m[start..].starts_with(b"r#") { 2 } else { 0 }
+}
+
 /// [`calls`] with the index where each name starts.
 fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
     let m = &m[..to];
@@ -3956,7 +3981,7 @@ fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
         let after = if bang { skip_ws(m, bang_at + 1) } else { skip_turbofish(m, skip_ws(m, end)) };
         if matches!(m.get(after), Some(b'(' | b'[' | b'{')) && (bang || m[after] == b'(') {
             let name = String::from_utf8_lossy(&m[i..end]).into_owned();
-            let head = m[..i].trim_ascii_end();
+            let head = before_name(m, i);
             let method = head.ends_with(b".") && !head.ends_with(b"..");
             if !KEYWORDS.contains(&name.as_str()) {
                 out.push((i, if bang { format!("{name}!") } else { name }, method));
@@ -4431,6 +4456,11 @@ impl<'a> File<'a> {
         let line = self.lines.of(at);
         let (path, test) = (self.path.to_owned(), test.to_owned());
         Hit { path, line, rule, test, note, first: line, last: line, gates: vec![], report_only: false, column: 0 }
+    }
+
+    /// Whether a `cfg` that never holds, such as `#[cfg(any())]`, covers the code at `pos`.
+    fn is_never_built(&self, pos: usize) -> bool {
+        self.cfgs.iter().any(|cfg| cfg.span.0 <= pos && pos <= cfg.span.1 && cfg_expr_value(&cfg.pred, &|_| None) == Some(false))
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -6346,7 +6376,8 @@ fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, 
 
 /// Finds the last non-whitespace byte of the closure body after the parameters opened at `pipe`.
 fn closure_body_end(b: &[u8], pipe: usize, to: usize) -> Option<usize> {
-    let body = skip_ws(b, closure_params_end(b, pipe, to)? + 1);
+    // A comma in the type after `->`, as in `Cow<'static, str>`, does not end the closure.
+    let body = closure_body_start(b, closure_params_end(b, pipe, to)?, to);
     let mut after = body;
     while after < to && !matches!(b[after], b',' | b';' | b')' | b']' | b'}') {
         let next = skip_turbofish(b, after);
@@ -14394,10 +14425,18 @@ fn arm_end(m: &[u8], from: usize) -> usize {
                 Some(close) => at = close + 1,
                 None => return m.len(),
             },
+            // The commas between the parameters of a closure, and in the type after them, end nothing.
+            b'|' if opens_closure(&m[from..at]) => at = closure_params_end(m, at, m.len()).map_or(at + 1, |end| closure_body_start(m, end, m.len())),
             _ => at += 1,
         }
     }
     m.len()
+}
+
+/// Whether a `|` after `before`, the start of an expression, opens the parameters of a closure and is no operator.
+fn opens_closure(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    matches!(before.last(), None | Some(b'=' | b'&')) || ends_with_keyword(before, &["move", "return", "async"])
 }
 
 /// Sibling arms exclude definite overwrites even when a loop could execute both arms.
@@ -17168,7 +17207,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
     let (mut each, mut at_lines) = (vec![], vec![]);
     // Each declaration that can load `want`, once for each directory that the inline modules around it start in.
     let declarations = words(m, b"mod", 0, m.len()).into_iter().flat_map(|at| {
-        let start = skip_ws(m, at + 3);
+        let start = plain_name_start(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
         if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
             return vec![];
@@ -17262,7 +17301,7 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
     let mod_rs = owns_its_dir(parent);
     let mut out = vec![];
     for at in words(&m, b"mod", 0, m.len()) {
-        let start = skip_ws(&m, at + 3);
+        let start = plain_name_start(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
         if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
             continue;
@@ -19185,6 +19224,14 @@ mod tests {
             let m = mask(&comparison);
             let args: Vec<&str> = split_args(&m, 0, m.len()).into_iter().map(|(from, to)| comparison[from..to].trim()).collect();
             assert_eq!(args, ["a < b", &format!("{operand} > c"), "message"], "comparisons around {operand}");
+        }
+        for keyword in ["as", "break", "if", "in", "match", "return", "while"] {
+            let m = mask(&format!("{keyword} <P as Trait<A, B>>::get() {{ 1 }}, message"));
+            assert_eq!(split_args(&m, 0, m.len()).len(), 2, "a path after `{keyword}`");
+        }
+        for comparison in ["r#match < b, c", "rematch < b, c"] {
+            let m = mask(comparison);
+            assert_eq!(split_args(&m, 0, m.len()).len(), 2, "a comparison of a name: {comparison}");
         }
         let shift = "a << b, c";
         let m = mask(shift);
@@ -24488,6 +24535,20 @@ mod tests {
         };
         assert_eq!(gate("crates/x/src/a/b.rs"), Some(vec!["all(windows)".to_owned()]));
         assert_eq!(gate("crates/x/src/foo/a/b.rs"), Some(vec!["all(not(any(windows)))".to_owned()]));
+    }
+
+    #[test]
+    fn a_module_with_a_raw_name_loads_the_file_of_the_plain_name() {
+        let lib = "#[cfg(test)]\nmod r#checks;\n#[cfg(windows)]\n#[path = \"own.rs\"]\nmod r#try;\nmod r#match {}\n";
+        let gate = |path: &str, name: &str| {
+            let want = Loaded { path, name, chain: &[] };
+            declared_cfgs(lib, "crates/x/src/lib.rs", &want, false, Via::Any).map(|(preds, _)| preds)
+        };
+        assert_eq!(gate("crates/x/src/checks.rs", "checks"), Some(vec!["test".to_owned()]));
+        assert_eq!(gate("crates/x/src/own.rs", "own"), Some(vec!["windows".to_owned()]));
+        assert_eq!(gate("crates/x/src/match.rs", "match"), None);
+        assert_eq!(path_children(lib, "crates/x/src/lib.rs"), [("crates/x/src/own.rs".to_owned(), vec![])]);
+        assert_eq!(declared_names(lib), ["checks", "try", "match"]);
     }
 
     #[test]

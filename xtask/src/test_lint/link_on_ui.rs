@@ -12,7 +12,7 @@
 use super::command_params::literal;
 use super::flow::arguments;
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, matching, skip_ws};
+use super::{File, Hit, Rule, calls_at, contains, matching, name_byte, skip_ws};
 
 const COMMANDS: [&str; 3] = ["links.embed", "links.relink", "links.update"];
 const SHARED: [&str; 4] = ["embed", "relink", "relink_one", "update"];
@@ -23,7 +23,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let calls = calls_at(&m, 0, m.len());
-    let shared = calls.iter().filter(|(at, name, method)| !method && SHARED.contains(&name.as_str()) && m[..*at].ends_with(b"placing::"));
+    let shared = calls.iter().filter(|(at, name, method)| !method && SHARED.contains(&name.as_str()) && is_of_placing(&m[..*at]));
     let shared: Vec<(usize, usize)> = shared.filter_map(|(at, name, _)| Some((*at, matching(&m, skip_ws(&m, at + name.len()))?))).collect();
     let mut out = vec![];
     for (at, name, method) in &calls {
@@ -36,6 +36,12 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         }
     }
     out
+}
+
+/// Whether the path `head` before a name ends with the module `placing`. Whitespace can be around the `::`.
+fn is_of_placing(head: &[u8]) -> bool {
+    let module = head.trim_ascii_end().strip_suffix(b"::").and_then(|path| path.trim_ascii_end().strip_suffix(b"placing"));
+    module.is_some_and(|before| !before.last().copied().is_some_and(name_byte))
 }
 
 #[cfg(test)]
@@ -74,7 +80,14 @@ mod tests {
     fn a_command_after_its_files_were_read_and_other_code_are_not_reported() {
         let shared = "fn show(app: &mut VectorcraftApp, p: Value) {\n    crate::placing::update(app, p, true, |app, p| {\n        app.run(\"links.update\", p).map(drop)\n    });\n}\n";
         assert_eq!(hits_in(PANEL, shared), []);
-        assert_eq!(hits_in(PANEL, &shared.replace("crate::placing::update", "other::update")).len(), 1);
+        for (path, count) in [
+            ("other::update", 1),
+            ("not_placing::update", 1),
+            ("crate::placing:: update", 0),
+            ("crate :: placing /* reads the files */ ::\n        update", 0),
+        ] {
+            assert_eq!(hits_in(PANEL, &shared.replace("crate::placing::update", path)).len(), count, "{path}");
+        }
         assert_eq!(hits_in(PANEL, &DIRECT.replace("links.update", "links.check")), []);
         assert_eq!(hits_in(PANEL, &DIRECT.replace("\"links.update\"", "r\"links.check\"")), []);
         for path in ["crates/engine/src/cmd/links.rs", "crates/ui-egui/src/panels/tests.rs", "crates/ui-egui-tests-canvas/src/tests/place.rs"] {

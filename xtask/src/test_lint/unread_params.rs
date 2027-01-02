@@ -2,13 +2,13 @@
 //!
 //! The params text starts with the object of the parameters, and each entry of the object starts with a key:
 //! `{ids?: the objects, size=12}`. In `{ids?: two or more objects, in any order}` the second comma starts
-//! another entry, and `in any order` is no key. `Session::execute` checks no parameter of such a command, and
-//! the `unlisted-param` rule leaves it out.
+//! another entry, and `in any order` is no key. `Session::execute` checks no parameter name of such a command
+//! when it has no parameter schema, and the `unlisted-param` rule leaves it out.
 //!
 //! The rule reads the text with the engine's own code ([`command_params::unread`]). A text that is not a
-//! string literal, a constant of the file or a `concat!` of these is reported too, because the checks of the
-//! params texts cannot read it ([`command_specs`]). The text can be in a constant or in a macro away from the
-//! command, so a change of any line of the file counts.
+//! string literal, a constant of the file or a `concat!` of these, such as a raw string, is reported too, because
+//! the checks of the params texts cannot read it ([`command_specs`]). The app can still read it.
+//! The text can be in a constant or in a macro away from the command, so a change of any line of the file counts.
 
 use super::{File, Hit, Rule, command_params, command_specs, in_regions, item_at, words};
 

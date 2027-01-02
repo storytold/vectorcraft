@@ -23,7 +23,11 @@ use super::flow::{Span, arguments, receiver};
 use super::loops::{checked_open, is_word};
 use super::name_scan::{GROWS, Scan, compares_name, scans, searched, text};
 use super::os_paths::is_group;
-use super::{File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_ident, matching, skip_ws, statement_start, words};
+use super::thread_spawn::ends_with_word;
+use super::{
+    File, Hit, Rule, closure_body_start, closure_params_end, enclosing_open, is_assignment, is_ident, matching, name_at, skip_turbofish, skip_ws,
+    statement_start, words,
+};
 
 /// The ends of the names of lists of messages.
 const MESSAGES: [&str; 2] = ["warnings", "notes"];
@@ -47,20 +51,113 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// the code that adds it, or a known one ends the pass.
 fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
     let (from, to) = receiver(m, at);
-    let mut negated = m[..from].trim_ascii_end().ends_with(b"!");
-    // `!(list.contains(&item))`, `!(list.contains(&item) || full)`.
-    let mut inside = from;
-    while let Some(group) = enclosing_open(m, inside).filter(|&open| is_group(m, open)) {
-        negated ^= m[..group].trim_ascii_end().ends_with(b"!");
-        inside = group;
-    }
+    let Some((negated, loose)) = is_negated(m, from, at + name.len()) else { return false };
     let new = negated != (name == "all");
-    let Some(ends) = ending_block(m, from, to) else { return new };
+    let Some(ends) = ending_block(m, from, to) else { return new && !loose };
     // `if !ids.contains(&id) { continue; }` keeps the known ones, and a block that adds the item itself
     // can end with a `continue` too.
     let block = text(m, ends);
     let adds = scan.grows.iter().any(|grow| block.contains(&format!("{}.{grow}(", scan.list)));
-    new == adds
+    if adds { new && !loose } else { !new }
+}
+
+/// Whether the condition around the search from `from`, whose name ends at `end`, asks for the opposite of the search:
+/// `!list.contains(&item)`, `!(list.contains(&item) || full)` or `list.contains(&item) == false`. `None` when it compares
+/// the search with something else than `true` or `false`. The second value tells whether the condition can also hold
+/// whatever the search finds, as `!(list.contains(&item) && full)` does. An `&&` that is negated twice still needs both.
+pub(super) fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
+    let mut last = matching(m, skip_turbofish(m, skip_ws(m, end)))?;
+    let mut negated = false;
+    // Whether the search is negated as an operand of each `&&` around it.
+    let mut ands = vec![];
+    // The part of the group from `from` that has the search.
+    let mut inner = from;
+    loop {
+        if inner > from && is_in_and(m, (from, last), inner) {
+            ands.push(negated);
+        }
+        let mut head = m[..from].trim_ascii_end();
+        while let Some(before) = head.strip_suffix(b"!") {
+            negated = !negated;
+            head = before.trim_ascii_end();
+        }
+        let next = skip_ws(m, last + 1);
+        if m[next..].starts_with(b"==") || m[next..].starts_with(b"!=") {
+            negated ^= bool_after(m, next + 2).filter(|_| starts_operand(head))? != (m[next] == b'=');
+        } else if head.ends_with(b"==") || head.ends_with(b"!=") {
+            negated ^= bool_before(&head[..head.len() - 2]).filter(|_| ends_operand(m, next))? != head.ends_with(b"==");
+        }
+        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else {
+            return Some((negated, ands.into_iter().any(|inside| inside != negated)));
+        };
+        (inner, from, last) = (from, group, matching(m, group)?);
+    }
+}
+
+/// The value of the operand from `at`, when all of it is `true` or `false`, also after a `!`.
+fn bool_after(m: &[u8], at: usize) -> Option<bool> {
+    let (mut at, mut kept) = (skip_ws(m, at), true);
+    while m.get(at) == Some(&b'!') {
+        (at, kept) = (skip_ws(m, at + 1), !kept);
+    }
+    let (start, end) = name_at(m, at);
+    bool_literal(&m[start..end]).filter(|_| ends_operand(m, end)).map(|value| value == kept)
+}
+
+/// The value of the operand that `head` ends with, when all of it is `true` or `false`, also after a `!`.
+fn bool_before(head: &[u8]) -> Option<bool> {
+    let head = head.trim_ascii_end();
+    let (head, word) = head.split_at(head.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1));
+    let (mut head, mut kept) = (head.trim_ascii_end(), true);
+    while let Some(before) = head.strip_suffix(b"!") {
+        (head, kept) = (before.trim_ascii_end(), !kept);
+    }
+    bool_literal(word).filter(|_| starts_operand(head)).map(|value| value == kept)
+}
+
+fn bool_literal(word: &[u8]) -> Option<bool> {
+    match word {
+        b"true" => Some(true),
+        b"false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether an operand of a comparison can end before `at`: a method call or an operator that binds tighter goes on with it.
+fn ends_operand(m: &[u8], at: usize) -> bool {
+    let rest = &m[skip_ws(m, at)..];
+    matches!(rest.first(), None | Some(b')' | b']' | b'}' | b'{' | b',' | b';'))
+        || [&b"&&"[..], b"||", b"=>"].iter().any(|next| rest.starts_with(next))
+}
+
+/// Whether an operand of a comparison can start after `head`: at the start of an expression or after an operator that
+/// binds looser, and not after one that binds tighter, as in `a | false == b`.
+fn starts_operand(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    let after_keyword = || ["break", "else", "if", "in", "match", "return", "while"].iter().any(|word| ends_with_word(head, word));
+    match head.last() {
+        None | Some(b'(' | b'[' | b'{' | b'}' | b',' | b';') => true,
+        Some(b'=') => is_assignment(head, head.len() - 1),
+        Some(b'|') => head.ends_with(b"||") || ends_closure_params(head),
+        _ => head.ends_with(b"&&") || head.ends_with(b"=>") || after_keyword(),
+    }
+}
+
+/// Whether the `|` that `head` ends with closes the params of a closure: `|item|`.
+fn ends_closure_params(head: &[u8]) -> bool {
+    let last = head.len() - 1;
+    let Some(pipe) = head[..last].iter().rposition(|&c| c == b'|') else { return false };
+    let before = head[..pipe].trim_ascii_end();
+    let is_value = before.last().is_some_and(|&c| is_ident(c) || matches!(c, b')' | b']')) && !ends_with_word(before, "move");
+    !is_value && closure_params_end(head, pipe, head.len()) == Some(last)
+}
+
+/// Whether the part at `inner` of the group `m[open..close]` is an operand of an `&&`. An `||` ends the operands of one.
+fn is_in_and(m: &[u8], (open, close): Span, inner: usize) -> bool {
+    let of_group = |at: &usize, operator: &[u8]| m[*at..].starts_with(operator) && enclosing_open(m, *at) == Some(open);
+    let from = (open..inner).rfind(|at| of_group(at, b"||")).unwrap_or(open);
+    let to = (inner..close).find(|at| of_group(at, b"||")).unwrap_or(close);
+    (from..to).any(|at| of_group(&at, b"&&"))
 }
 
 /// The block of the `if` whose condition has the search in `from..to`, when it ends with `continue`.
@@ -180,6 +277,77 @@ mod tests {
         ] {
             assert_eq!(lines_of(body), Vec::<usize>::new(), "{body}");
         }
+    }
+
+    /// The closure after a `take` of a few entries goes through the whole list again.
+    #[test]
+    fn a_range_up_to_the_length_of_the_list_is_a_search_of_all_of_it() {
+        for (turns, count) in [
+            ("0..ids.len()", 1),
+            ("0..ids.len().min(n)", 1),
+            ("0..n.min(ids.len())", 1),
+            ("0..window.0.min(ids.len())", 1),
+            ("0..sizes[0].min(ids.len())", 1),
+            // The list does not change how many there can be.
+            ("0..8", 0),
+            ("0..ids.len().min(8)", 0),
+            ("0..(ids.len() - 1).min(Id::MAX)", 0),
+            ("0..Id::MAX.min(ids.len())", 0),
+        ] {
+            let condition = format!("!ids.iter().take(1).flat_map(|_| {turns}).any(|j| kept[j] == i.id)");
+            assert_eq!(lines_of(&PLAIN.replace("!ids.contains(&i.id)", &condition)).len(), count, "{turns}");
+        }
+    }
+
+    #[test]
+    fn a_comparison_with_true_or_false_keeps_or_turns_the_answer() {
+        for (condition, count) in [
+            ("ids.contains(&i.id) == false", 1),
+            ("ids.contains(&i.id) != true", 1),
+            ("false == ids.contains(&i.id)", 1),
+            ("!(ids.contains(&i.id) == true)", 1),
+            ("(i.hidden || ids.contains(&i.id)) == false", 1),
+            ("!ids.contains(&i.id) != false", 1),
+            // These add an item that the list has.
+            ("!(ids.contains(&i.id) == false)", 0),
+            ("!(false == ids.contains(&i.id))", 0),
+            ("!ids.contains(&i.id) == false", 0),
+            ("ids.contains(&i.id) == true", 0),
+            // They add an item that the list has when the other value is false.
+            ("(ids.contains(&i.id) && i.shown) == false", 0),
+            ("!(ids.contains(&i.id) && i.shown)", 0),
+            ("!(force || i.shown && ids.contains(&i.id))", 0),
+            ("!(ids.contains(&i.id) || i.hidden(a && b))", 1),
+            ("!(force && full || ids.contains(&i.id))", 1),
+            ("!(ids.contains(&i.id) || force && full)", 1),
+            // The `&&` is negated twice, and then once more.
+            ("!(!(!ids.contains(&i.id) && i.shown))", 1),
+            ("!(!(!(ids.contains(&i.id) && i.shown)))", 0),
+            // The answer depends on another value.
+            ("!(ids.contains(&i.id) == keep)", 0),
+            ("keep != ids.contains(&i.id)", 0),
+            // A `!` before the other value turns it.
+            ("!false == ids.contains(&i.id)", 0),
+            ("!true == ids.contains(&i.id)", 1),
+            ("!!false == ids.contains(&i.id)", 1),
+            ("ids.contains(&i.id) == !false", 0),
+            ("ids.contains(&i.id) == ! true", 1),
+            ("i.shown && false == ids.contains(&i.id)", 1),
+            ("ids.contains(&i.id) == false && i.shown", 1),
+            // The word is only a part of the operand, or the search is.
+            ("ids.contains(&i.id) == false.then_some(()).is_none()", 0),
+            ("ids.contains(&i.id) == false | i.hidden", 0),
+            ("i.hidden | false == ids.contains(&i.id)", 0),
+            ("i.hidden | i.shown | false == ids.contains(&i.id)", 0),
+            ("false == ids.contains(&i.id).not()", 0),
+            ("i.hidden ^ ids.contains(&i.id) == false", 0),
+        ] {
+            let body = PLAIN.replace("!ids.contains(&i.id)", condition);
+            assert_eq!(lines_of(&body).len(), count, "{condition}");
+        }
+        let skipped = "for i in items {\n    if ids.contains(&i.id) == true {\n        continue;\n    }\n    ids.push(i.id);\n}";
+        assert_eq!(lines_of(skipped), [3]);
+        assert_eq!(lines_of(&skipped.replace("true", "false")), Vec::<usize>::new());
     }
 
     #[test]
