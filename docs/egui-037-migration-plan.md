@@ -997,7 +997,7 @@ cargo xtask ci
 cargo xtask wasm
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts
+cargo test -p vectorcraft-ui-egui --no-default-features --lib ui_fonts::install_fonts
 cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings
 cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts
 cargo xtask ui-deps

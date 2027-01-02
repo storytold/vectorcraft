@@ -1,8 +1,4 @@
 //! An action's opt-in Align To follows the selection at playback without rewriting its recording.
-// Integration tests may unwrap and panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::Mutex;
 
 use craft::automation::actions::{Action, ActionList, ActionStep};
 use serde_json::{Value, json};
@@ -10,8 +6,6 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::panels::actions;
 use vectorcraft_ui_egui::{UiState, VectorcraftApp};
-
-static CASE: Mutex<()> = Mutex::new(());
 
 struct CenterRecording {
     document: Document,
@@ -116,7 +110,6 @@ struct Observation {
 
 #[test]
 fn automatic_center_recording_resolves_all_three_playback_selections() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(true);
     let mut observed = vec![];
     for (label, only_a, key, expected) in [
@@ -153,7 +146,6 @@ fn automatic_center_recording_resolves_all_three_playback_selections() {
 
 #[test]
 fn legacy_center_without_the_option_keeps_its_frozen_key_target() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(false);
     assert!(recording.ui["action_sets"][0]["actions"][0].get("automaticAlignTo").is_none());
     let mut app = playback_app(&recording, true, false);
@@ -174,7 +166,6 @@ fn automatic_flag(app: &VectorcraftApp) -> bool {
 
 #[test]
 fn automatic_align_options_toggle_restores_the_original_recorded_targets() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(true);
     let mut app = playback_app(&recording, false, false);
     app.run(actions::ACTION_OPTIONS, json!({"set": 0, "action": 0, "automaticAlignTo": false})).unwrap();
@@ -196,7 +187,6 @@ fn automatic_align_options_toggle_restores_the_original_recorded_targets() {
 
 #[test]
 fn automatic_align_observes_selection_changed_by_an_earlier_accelerated_step() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(true);
     let mut app = playback_app(&recording, false, true);
     let i = index(&app, 0);
@@ -214,7 +204,6 @@ fn automatic_align_observes_selection_changed_by_an_earlier_accelerated_step() {
 
 #[test]
 fn automatic_align_step_speed_and_stop_continue_share_the_compiled_choice() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(true);
     let mut app = playback_app(&recording, true, false);
     let i = index(&app, 0);
@@ -271,7 +260,6 @@ fn load_only_file(app: &mut VectorcraftApp, path: &str) {
 
 #[test]
 fn automatic_align_files_preserve_enabled_and_raw_recorded_excluded_semantics() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let recording = record_center(true);
     let mut app = playback_app(&recording, false, false);
     let files = host_files(&mut app);
@@ -369,7 +357,6 @@ const LEGACY_V6: &str = r#"{
 
 #[test]
 fn automatic_align_legacy_files_keep_their_old_bytes_and_versions() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let files = host_files(&mut app);
     for (path, wire, version) in [("legacy-v1.vcactions", LEGACY_V1, 1), ("legacy-v6.vcactions", LEGACY_V6, 6)] {
@@ -386,7 +373,6 @@ fn automatic_align_legacy_files_keep_their_old_bytes_and_versions() {
 
 #[test]
 fn automatic_align_ignores_an_artboard_the_step_stores() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300, "artboards": 2, "profile": null})).unwrap();
     app.run("paint.setStroke", json!({"none": true})).unwrap();
@@ -413,7 +399,6 @@ fn automatic_align_ignores_an_artboard_the_step_stores() {
 
 #[test]
 fn automatic_align_inside_a_recorded_batch_run_needs_version_7() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let files = host_files(&mut app);
     let align = json!({"command": "object.align", "params": {"horizontal": "center", "to": "auto"}});

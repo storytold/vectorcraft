@@ -295,7 +295,7 @@ context. It replaces the context's font definitions, so an embedder's own faces 
 - `cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts` checks the
   configuration without them. `cargo xtask ci` runs it in its `no-bundled-fonts-tests` step, and its
   `no-bundled-fonts` step also lints `vectorcraft-ui-egui` without its default features. A test of
-  `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
+  `vectorcraft-ui-egui` (`--lib ui_fonts::install_fonts` included) can't check it, since its dev-dependency
   `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
   `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
   request that selects no tests, or that selects only some and touches no fonts code. CI's
@@ -1429,6 +1429,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `crate::under_test()` at run time, because Cargo turns the feature on for every program of a build that
   has a test crate. After a change to the interface, run them all:
   `cargo nextest run -p vectorcraft-ui-egui -p 'vectorcraft-ui-egui-tests-*'`.
+  The interface has no `tests` folder: a test of the whole window is a module of one of the three crates too. One that
+  changes state of the whole process, such as the Color Settings, Safe Mode or the scan of the installed fonts, starts
+  itself again with `testing::in_own_process`. One that needs the threads of the shipped app then calls
+  `testing::run_as_the_app`.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments; the desktop app's is `--test app_it`). A new test file gets a `mod` line in
@@ -1444,7 +1448,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
   do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
-  names.
+  names. Each binary links the crate once more, which takes minutes for a large one, so `cargo xtask test-lint`
+  fails for a test binary that is not in `PROGRAMS` in `xtask/src/test_lint/test_program.rs`, also when your
+  change did not add it. With `--all` it prints the same line and passes. Make a new test file a module of `tests/it/main.rs`, or for the engine and
+  the interface of one of their test crates, where a test that changes process-wide state starts itself again with
+  `in_own_process`. Only a file that cannot be one gets a row, with its reason. Take the row off when the tests move;
+  `TO_MOVE` marks the files that need no binary of their own.
 - The dev profile builds the workspace crates with line tables only (`debug = "line-tables-only"`),
   so panics and backtraces still name file and line, and dependencies without debug info. For a
   debugger session, `CARGO_PROFILE_DEV_DEBUG=true cargo build` gives full debug info.

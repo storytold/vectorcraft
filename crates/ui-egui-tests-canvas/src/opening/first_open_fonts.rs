@@ -1,8 +1,6 @@
 //! The app's frames while the first scan of the installed fonts is still running: files open and are
 //! drawn, and the question about missing fonts waits until it is known which are. One test in a
-//! binary of its own: it holds the scan, and there is one per process.
-// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! process of its own: it holds the scan, and there is one per process.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,6 +16,7 @@ use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
 use vectorcraft_text::{FontDb, FontWait};
+use vectorcraft_ui_egui::testing::{in_own_process, run_as_the_app};
 use vectorcraft_ui_egui::{Services, VectorcraftApp, background, opening, panels, placing, recovery, ui_fonts};
 
 const FAMILY: &str = "Late Scan Sans";
@@ -102,6 +101,11 @@ fn copies(store: &MemoryStore) -> usize {
 
 #[test]
 fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() {
+    if !in_own_process("opening::first_open_fonts::files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it") {
+        return;
+    }
+    run_as_the_app();
+    assert!(opening::available(), "the app reads files on a thread of its own");
     let dir = vectorcraft_testkit::TempDir::new("first-open-frames");
     std::fs::write(dir.join("Late.ttf"), named_copy(true, (FAMILY, "Regular", "Version 1.000", "LateScanSans-Regular")).unwrap()).unwrap();
     let held = hold_global_scan(vec![dir.to_path_buf()]).expect("no font has been looked up yet");

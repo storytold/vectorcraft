@@ -1,5 +1,4 @@
 //! Selected Dimension extension-line controls through the real Properties panel.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use craft::i18n::{Digits, Format, Region};
 use craft::ui::dialog::DialogId;

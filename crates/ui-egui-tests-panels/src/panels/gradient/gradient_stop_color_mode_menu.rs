@@ -1,8 +1,6 @@
 //! The stop/point popover uses the Color panel's real mode chooser.
-// Integration tests may unwrap and panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use craft::behavior::OwnerClass;
 use craft::color_ui::ui::ColorPanelMode as Mode;
@@ -19,29 +17,23 @@ use vectorcraft_color::{GradientPaint, Paint, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::{VectorcraftApp, i18n};
 
-static UI_STATE: Mutex<()> = Mutex::new(());
 const MODES: [&str; 5] = ["Grayscale Slider", "RGB Sliders", "HSB Sliders", "CMYK Sliders", "Web Color Sliders"];
 
-struct GlobalState {
+/// English on this thread until this is dropped.
+struct English {
     language: i18n::Lang,
-    colors: cms::ColorSettings,
-    _lock: MutexGuard<'static, ()>,
 }
 
-impl GlobalState {
+impl English {
     fn new() -> Self {
-        let lock = UI_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let language = i18n::current();
-        let colors = cms::active_settings();
         i18n::set_current(i18n::Lang::EN);
-        cms::set_active(&cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() }).unwrap();
-        Self { language, colors, _lock: lock }
+        Self { language }
     }
 }
 
-impl Drop for GlobalState {
+impl Drop for English {
     fn drop(&mut self) {
-        cms::set_active(&self.colors).unwrap();
         i18n::set_current(self.language);
     }
 }
@@ -274,7 +266,7 @@ impl Scene {
 /// stop where it was, so the popover the double click opened stays open (#10560).
 #[test]
 fn gradient_stop_popover_stays_open_when_the_double_click_drifts() {
-    let _globals = GlobalState::new();
+    let _english = English::new();
     let mut scene = Scene::new(vec2(960.0, 720.0), false);
     scene.idle(8);
     let marker = scene.nodes.iter().filter(|n| n.label() == Some("Color stop 1 of 2")).find_map(Scene::node_rect).expect("the stop's marker");
@@ -310,7 +302,7 @@ fn gradient_stop_popover_stays_open_when_the_double_click_drifts() {
 
 #[test]
 fn gradient_stop_mode_baseline_shift_and_menu_are_display_only() {
-    let _globals = GlobalState::new();
+    let _english = English::new();
     let mut scene = Scene::new(vec2(960.0, 720.0), false);
     scene.open_stop();
     let before = scene.snapshot();
@@ -344,7 +336,7 @@ fn gradient_stop_mode_baseline_shift_and_menu_are_display_only() {
 /// stay, and the menu marks the mode picked last.
 #[test]
 fn gradient_stop_mode_shows_the_stop_and_keeps_its_color_and_tint() {
-    let _globals = GlobalState::new();
+    let _english = English::new();
     for tint in [false, true] {
         let mut scene = Scene::new(vec2(960.0, 720.0), false);
         if tint {
@@ -431,7 +423,7 @@ fn gradient_stop_mode_shows_the_stop_and_keeps_its_color_and_tint() {
 
 #[test]
 fn gradient_stop_mode_freeform_point_uses_the_same_real_menu() {
-    let _globals = GlobalState::new();
+    let _english = English::new();
     let mut scene = Scene::new(vec2(960.0, 720.0), true);
     scene.open_stop();
     let before = scene.snapshot();

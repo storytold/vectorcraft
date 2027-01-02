@@ -1,7 +1,8 @@
 //! The interface fonts ([`ui_fonts`]) installed on a fresh context, as an embedder that draws the panels and dialogs
-//! installs them (`embed::install`): every family they draw in is bound, so an effect dialog draws. CI also runs it
-//! as an embedder that brings its own document fonts builds the crate
-//! (`cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts`).
+//! installs them (`embed::install`): every family they draw in is bound, so an effect dialog draws. To run it in a
+//! build without the interface's own faces, where the families have egui's built-in fonts:
+//! `cargo test -p vectorcraft-ui-egui --no-default-features --lib ui_fonts::install_fonts`. The document fonts are
+//! bundled there too, because `vectorcraft-testkit` turns them on.
 
 use craft::ui::fonts::SEMIBOLD;
 use craft::ui::shell::embed;
@@ -9,7 +10,8 @@ use egui::accesskit::Role;
 use egui::{FontFamily, Pos2, RawInput, Rect, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_ui_egui::{VectorcraftApp, ui_fonts};
+
+use crate::{VectorcraftApp, ui_fonts};
 
 /// One frame of the whole app → whether its accessibility tree holds a dialog.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {

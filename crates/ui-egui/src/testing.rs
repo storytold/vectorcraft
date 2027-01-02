@@ -42,11 +42,23 @@ pub fn regional_text(text: &str) -> String {
 /// Whether this program is the test program of one of the crates `vectorcraft-ui-egui-tests-*`. Cargo
 /// turns the feature `testing` on for every program of a build that has one of them, so what the
 /// interface does otherwise in a test (it draws and opens on the frame's thread, in English) is asked
-/// here while it runs.
+/// here while it runs. After [`run_as_the_app`] the answer is no.
 #[cfg(not(test))]
 pub(crate) fn in_test_crate() -> bool {
     static IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN.get_or_init(|| std::env::current_exe().is_ok_and(|exe| is_test_crate(&exe)))
+    !AS_THE_APP.load(std::sync::atomic::Ordering::Relaxed) && *IN.get_or_init(|| std::env::current_exe().is_ok_and(|exe| is_test_crate(&exe)))
+}
+
+/// Whether [`run_as_the_app`] was called in this process.
+#[cfg(not(test))]
+static AS_THE_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From here on the interface runs in this process as a person's app does: it opens files and draws the canvas on
+/// threads of its own, and has one language for the whole process. A test calls it first in a process of its own
+/// ([`in_own_process`]).
+#[cfg(not(test))]
+pub fn run_as_the_app() {
+    AS_THE_APP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether `exe` is named as Cargo names the test program of a crate `vectorcraft-ui-egui-tests-*`.

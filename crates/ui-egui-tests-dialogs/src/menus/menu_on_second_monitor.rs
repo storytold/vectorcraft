@@ -1,8 +1,7 @@
 //! A menu bar menu opens under its title when the window sits on a second monitor that does not start at a multiple
 //! of its own size (a landscape monitor beside a portrait one, their bottoms aligned).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use craft::behavior::{Monitor, MonitorKey};
 use craft::ui::testing::windows::FakeSystem;
@@ -11,9 +10,6 @@ use egui::{Event, Pos2, RawInput, Rect, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::{VectorcraftApp, i18n};
-
-// Integration tests link the production global shortcut mirror; each App owns it until its case ends.
-static INPUT: Mutex<()> = Mutex::new(());
 
 /// The window's content size in pixels, below a 44 px title bar on the landscape monitor.
 const WINDOW_PX: [f32; 2] = [1920.0, 1156.0];
@@ -78,7 +74,6 @@ impl Scene {
 
 #[test]
 fn the_file_menu_opens_under_its_title_on_a_monitor_beside_a_portrait_one() {
-    let _input = INPUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = i18n::current();
     i18n::set_current(i18n::Lang::EN);
     for scale in [1.0, 1.5] {

@@ -1,13 +1,10 @@
 //! Safe Mode in the app: the choice after a launch that stopped while a plug-in was loading
 //! (Disable and Continue, Start Normally, Start in Safe Mode), Help › Safe Mode with Enable on
 //! Re-launch, and Safe Mode in the window title. Safe Mode and installed plug-ins are
-//! process-wide, so these tests run in their own test binary, one at a time. The dialogs are
-//! answered through the control channel, the way agents do.
-// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! process-wide, so each test runs in a process of its own. The dialogs are answered through the
+//! control channel, the way agents do.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use craft::automation::{ControlRequest, Reply};
 use craft::ui::shell::embed;
@@ -18,38 +15,8 @@ use vectorcraft_plugins::{registry, wat as tpl};
 use vectorcraft_ui_egui::control::handle;
 use vectorcraft_ui_egui::dialogs::safe_mode as ui;
 use vectorcraft_ui_egui::panels::appearance;
+use vectorcraft_ui_egui::testing::in_own_process;
 use vectorcraft_ui_egui::{Services, VectorcraftApp, chrome};
-
-static LOCK: Mutex<()> = Mutex::new(());
-
-/// Safe Mode off, no launch marker, nothing pending, disabled or installed.
-fn reset() {
-    ui::end_launch();
-    safe_mode::set_active(None);
-    safe_mode::forget_previous();
-    safe_mode::set_disabled(vec![]);
-    for p in registry::list() {
-        registry::remove(p.id());
-    }
-}
-
-/// Holds the lock for one test and resets the process-wide state when the test starts and when it
-/// ends, so a test that fails leaves the next one as it would find a new process.
-struct Fresh {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-fn fresh() -> Fresh {
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    reset();
-    Fresh { _guard: guard }
-}
-
-impl Drop for Fresh {
-    fn drop(&mut self) {
-        reset();
-    }
-}
 
 fn filter(id: &str) -> Vec<u8> {
     wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap()
@@ -145,7 +112,9 @@ fn done(launch: &Path) {
 
 #[test]
 fn disable_and_continue_loads_every_plug_in_but_the_one_that_was_loading() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::disable_and_continue_loads_every_plug_in_but_the_one_that_was_loading") {
+        return;
+    }
     let dir = store_with_two("disable");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_x(&launch_dir, &dir);
@@ -186,7 +155,9 @@ fn stopped_while_loading_both(launch: &Path, dir: &Path) {
 
 #[test]
 fn a_launch_that_stopped_while_two_plug_ins_loaded_offers_to_disable_both() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::a_launch_that_stopped_while_two_plug_ins_loaded_offers_to_disable_both") {
+        return;
+    }
     let dir = store_with_two("both");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_both(&launch_dir, &dir);
@@ -219,7 +190,9 @@ fn a_launch_that_stopped_while_two_plug_ins_loaded_offers_to_disable_both() {
 
 #[test]
 fn startup_scripts_wait_for_the_choice_and_disable_and_continue_leaves_out_the_one_that_was_running() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::startup_scripts_wait_for_the_choice_and_disable_and_continue_leaves_out_the_one_that_was_running") {
+        return;
+    }
     let dir = tmp_dir("startup");
     let scripts = dir.join("Startup Scripts");
     std::fs::create_dir_all(&scripts).unwrap();
@@ -259,7 +232,9 @@ fn startup_scripts_wait_for_the_choice_and_disable_and_continue_leaves_out_the_o
 
 #[test]
 fn start_normally_loads_everything_and_start_in_safe_mode_loads_nothing() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::start_normally_loads_everything_and_start_in_safe_mode_loads_nothing") {
+        return;
+    }
     let dir = store_with_two("normal");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_x(&launch_dir, &dir);
@@ -297,7 +272,9 @@ fn start_normally_loads_everything_and_start_in_safe_mode_loads_nothing() {
 
 #[test]
 fn a_disabled_list_that_cannot_be_saved_says_so() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::a_disabled_list_that_cannot_be_saved_says_so") {
+        return;
+    }
     let dir = store_with_two("unsaved");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_x(&launch_dir, &dir);
@@ -326,7 +303,9 @@ fn a_disabled_list_that_cannot_be_saved_says_so() {
 
 #[test]
 fn a_dialog_that_replaces_the_choice_leaves_it_waiting() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::a_dialog_that_replaces_the_choice_leaves_it_waiting") {
+        return;
+    }
     let dir = store_with_two("replaced");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_x(&launch_dir, &dir);
@@ -350,7 +329,9 @@ fn a_dialog_that_replaces_the_choice_leaves_it_waiting() {
 /// The Safe Mode notice goes before a notice the start already shows, such as one about the saved preferences.
 #[test]
 fn the_safe_mode_notice_keeps_an_earlier_start_notice() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::the_safe_mode_notice_keeps_an_earlier_start_notice") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let launch_dir = temp.path().join("Launch");
     let stopped = ui::begin_launch(Some(&launch_dir), true);
@@ -363,7 +344,9 @@ fn the_safe_mode_notice_keeps_an_earlier_start_notice() {
 
 #[test]
 fn the_safe_mode_flag_asks_nothing_and_loads_nothing() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::the_safe_mode_flag_asks_nothing_and_loads_nothing") {
+        return;
+    }
     let dir = store_with_two("flag");
     let launch_dir = dir.join("Launch");
     let mut app = launch(&dir, &launch_dir, true);
@@ -391,7 +374,9 @@ fn the_safe_mode_flag_asks_nothing_and_loads_nothing() {
 
 #[test]
 fn a_safe_mode_flag_launch_leaves_the_stopped_plug_in_to_the_next_launch() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::a_safe_mode_flag_launch_leaves_the_stopped_plug_in_to_the_next_launch") {
+        return;
+    }
     let dir = store_with_two("flag-pending");
     let launch_dir = dir.join("Launch");
     stopped_while_loading_x(&launch_dir, &dir);
@@ -424,7 +409,9 @@ fn a_safe_mode_flag_launch_leaves_the_stopped_plug_in_to_the_next_launch() {
 
 #[test]
 fn help_safe_mode_enables_a_plug_in_for_the_next_launch_only() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::help_safe_mode_enables_a_plug_in_for_the_next_launch_only") {
+        return;
+    }
     let dir = store_with_two("help");
     let launch_dir = dir.join("Launch");
     let x = Item { id: Some("test.ui.x".into()), name: Some("X\u{202E}gnp".into()), file: None };
@@ -460,7 +447,9 @@ fn help_safe_mode_enables_a_plug_in_for_the_next_launch_only() {
 
 #[test]
 fn help_safe_mode_lists_a_plug_in_found_under_several_files_once() {
-    let _f = fresh();
+    if !in_own_process("dialogs::safe_mode::help_safe_mode_lists_a_plug_in_found_under_several_files_once") {
+        return;
+    }
     let dir = store_with_two("help-files");
     let launch_dir = dir.join("Launch");
     let mut app = launch(&dir, &launch_dir, false);

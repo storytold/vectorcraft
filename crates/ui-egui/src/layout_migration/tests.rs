@@ -10,12 +10,12 @@ include!("../tests/support/layout_migration/tests.rs");
 /// column 1; Libraries docked on the icon column; Symbols moved beside Swatches, then closed
 /// (0.16 then showed it in the icon column again);
 /// Swatches collapsed to its tab; the dock widened to 380; saved as workspace "Migration Test".
-const SAVED_BY_0_16: &str = include_str!("../../tests/fixtures/ui-before-canvas-layout.json");
+const SAVED_BY_0_16: &str = include_str!("fixtures/ui-before-canvas-layout.json");
 /// The panels as VectorCraft 0.27.0 (afcec8a0331) saved them with Libraries, Brushes, Symbols and Variables closed: the
 /// `ui.dock` table of its config.toml as JSON. TOML has no null, so a height that is not set is left out.
-const SAVED_BY_0_27: &str = include_str!("../../tests/fixtures/ui-0.27-layout.json");
+const SAVED_BY_0_27: &str = include_str!("fixtures/ui-0.27-layout.json");
 /// Preferences as the production app saves them, with Tools on the right, toolbars and strips.
-const PRODUCTION_TOOLBARS: &str = include_str!("../../tests/fixtures/ui-production-toolbars.json");
+const PRODUCTION_TOOLBARS: &str = include_str!("fixtures/ui-production-toolbars.json");
 
 /// The file's `dock_tab_order`, which its workspace records convert with.
 fn tab_order(saved: &Value) -> Vec<DockTab> {
