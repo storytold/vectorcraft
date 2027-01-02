@@ -1730,7 +1730,8 @@ fn pattern_brush_art_falls_back_to_tiles_when_it_uses_up_shared_room() {
 }
 
 /// A shadow of a brushed stroke draws around the pieces of its brush. A Radial Blur turns a piece about
-/// the center of all of them, and an SVG filter can offset it, so those can draw it elsewhere.
+/// the center of all of them, and an SVG filter can offset it, so those can draw it elsewhere. Crystallize
+/// gives a pixel the color of a piece some way off, and NTSC Colors changes each pixel by itself.
 #[test]
 fn raster_effects_that_move_a_brushed_stroke_leave_its_place_open() {
     use vectorcraft_render::BrushPlace;
@@ -1739,6 +1740,8 @@ fn raster_effects_that_move_a_brushed_stroke_leave_its_place_open() {
         ("stylize.dropShadow", json!({}), BrushPlace::Around),
         ("blur.radial", json!({"amount": 10}), BrushPlace::Anywhere),
         (vectorcraft_render::effects::SVG_FILTER, offset, BrushPlace::Anywhere),
+        ("pixelate.crystallize", json!({}), BrushPlace::Anywhere),
+        ("video.ntscColors", json!({}), BrushPlace::Around),
     ] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();

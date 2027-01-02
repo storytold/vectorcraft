@@ -1905,6 +1905,38 @@ fn isolation_mode_dims_the_members_of_a_clip_group_in_outline_view() {
     assert!(full[3] < 255 && none[3] == full[3] && half[3] == full[3], "the isolated path: {}, {}, {}", none[3], half[3], full[3]);
 }
 
+/// A layer with Preview off around the isolated object shows the outline of a clipped object whole, past
+/// its clipping path, also when a layer beside it blends and the two are dimmed as one.
+#[test]
+fn an_outlined_layer_around_the_isolated_object_is_whole_beside_a_blending_layer() {
+    let edge = |blend: Blend| {
+        let mut d = Document::new(100.0, 100.0);
+        let clip = clip_path(&mut d, Rect::new(5.0, 5.0, 25.0, 55.0));
+        let member = rect(&mut d, Rect::new(15.0, 15.0, 65.0, 35.0), [0.0; 3]);
+        let children = [clip, member].into_iter().map(Arc::new).collect();
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        let beside = rect(&mut d, Rect::new(5.0, 60.0, 25.0, 80.0), S);
+        let isolated = rect(&mut d, Rect::new(70.0, 70.0, 90.0, 90.0), S);
+        let id = isolated.id;
+        let mut layers = [clipped, beside, isolated].map(|art| {
+            let mut layer = Node::layer(d.alloc_id(), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(art));
+            layer
+        });
+        let NodeKind::Layer { preview, .. } = &mut layers[0].kind else { panic!("a layer") };
+        *preview = false;
+        layers[1].blend = blend;
+        d.layers = layers.into_iter().map(Arc::new).collect();
+        let opts = RenderOptions { background: Some([255; 4]), isolated: Some(id), isolation_dim: 0.5, ..Default::default() };
+        let img = render_with(&mut Renderer::new(), &d, &opts);
+        // The darkest pixel across the right edge of the clipped rectangle.
+        (63..67).map(|x| img.pixel(x, 25)[0]).min().unwrap()
+    };
+    let (normal, multiplied) = (edge(Blend::Normal), edge(Blend::Multiply));
+    assert!(normal < 250, "the edge shows beside a layer that does not blend: {normal}");
+    assert!(multiplied.abs_diff(normal) <= 2, "{multiplied} beside a layer that blends, not {normal}");
+}
+
 /// Symbol editing mode entered from an instance of art at 50% opacity, plain, with a drop shadow,
 /// or in a clip group in Outline view: the screen view draws the copy on the editing layer and not
 /// the instance, so the art shows once, as it does with the instance removed. Without the editing

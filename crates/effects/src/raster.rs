@@ -288,6 +288,14 @@ impl Rasterize {
         straight && (self.white || wide > 1.0 || (wide == 1.0 && self.color_model == RasterColorModel::Bitmap))
     }
 
+    /// Whether [`Self::compose`] gives the raster pixels along the image's edges the share of them that it
+    /// covers, or the image has soft edges itself. In a turned view whose pixels are no larger than the
+    /// image's, a raster pixel takes the image pixel at its middle.
+    pub fn composes_soft(&self, space: &PixelSpace) -> bool {
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        self.anti_alias || straight || space.px * (1.0 - 1e-9) > self.cell(space.line)
+    }
+
     /// These options at `ppi` when they take the document's resolution.
     pub fn at_document_ppi(self, ppi: f64) -> Self {
         Self { ppi: self.ppi.or(Some(ppi)), ..self }
@@ -1477,6 +1485,20 @@ pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath,
     crate::geometric_clip_outline(&Node::group(group.id, group.children()?.iter().filter_map(shape).collect()))
 }
 
+/// Does `map`, by which the Transform effects of one object place an image, draw it? Not when it flattens
+/// the image to a line or a point.
+pub fn places_image(map: Affine) -> bool {
+    let det = map.determinant();
+    det.is_finite() && det.abs() > 1e-12
+}
+
+/// Does `map` have an area? It can be several maps together ([`nested_places`]), which make an image
+/// smaller than one of them may ([`places_image`]).
+pub fn has_area(map: Affine) -> bool {
+    let det = map.determinant();
+    det.is_finite() && det.abs() > 0.0
+}
+
 /// The places of `maps`, the top one, their last, first, that the outline of an image holds: those
 /// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
 /// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
@@ -1484,8 +1506,7 @@ pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath,
 fn held_places(outline: &BezPath, maps: &[Affine], spent: &mut Option<Budget>) -> Vec<Affine> {
     let mut held = vec![];
     for map in maps.iter().rev() {
-        let det = map.determinant();
-        if !det.is_finite() || det.abs() <= 1e-12 {
+        if !has_area(*map) {
             continue;
         }
         let cost = Budget::of(&PathData::from_bezpath(&(*map * outline.clone())));
@@ -1519,9 +1540,15 @@ fn in_places(outline: &BezPath, places: &[Affine]) -> BezPath {
 }
 
 /// The places of an image that `inner` places inside another one, in each place `maps` put that
-/// one, in the order they paint.
+/// one, in the order they paint. A place of `maps` that does not draw the other image
+/// ([`places_image`]) is left out.
 pub fn nested_places(maps: &[Affine], inner: &[Affine]) -> Vec<Affine> {
-    maps.iter().flat_map(|m| inner.iter().map(move |x| *m * *x)).collect()
+    maps.iter().filter(|m| places_image(**m)).flat_map(|m| inner.iter().map(move |x| *m * *x)).collect()
+}
+
+/// Those of `maps`, the places of an image itself, that draw it ([`places_image`]).
+pub fn drawn_places(maps: &[Affine]) -> Vec<Affine> {
+    nested_places(maps, &[Affine::IDENTITY])
 }
 
 /// The contours of `outline` itself in the places that [`placed_outline`] holds, as one path: what a

@@ -2022,6 +2022,32 @@ fn deinterlace_fills_the_lines_of_a_rasterized_image_without_anti_aliasing() {
     }
 }
 
+/// In a turned view each pixel takes the pixel of a Rasterize image at its middle, so the image of
+/// translucent art without anti-aliasing has hard edges there. De-Interlace copies their lines at the
+/// opacity of the art.
+#[test]
+fn deinterlace_keeps_the_opacity_of_a_hard_image_in_a_turned_view() {
+    let view = Affine::translate((35.0, 30.0)) * Affine::rotate(10f64.to_radians()) * Affine::translate((-35.0, -30.0));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::None, ..Default::default() };
+    for resolution in [72, 36] {
+        let mut d = Document::new(100.0, 100.0);
+        let area = Rect::new(20.0, 20.0, 50.0, 40.0);
+        let mut child = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        child.opacity = 0.5;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        let image = json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "none", "background": "transparent"});
+        group.appearance.effects = [("rasterize", image), ("video.deinterlace", json!({"eliminate": "even"}))]
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .to_vec();
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let image = Renderer::new().render(&d, 100, 100, view, &opts);
+        let middle = lum(image.pixel(35, 30));
+        assert!((WHITE / 3..2 * WHITE / 3).contains(&middle), "{resolution} ppi: the art is half opaque: {middle}");
+        let darkest = (0..100 * 100).map(|i| lum(image.pixel(i % 100, i / 100))).min().unwrap();
+        assert!(darkest + 3 >= middle, "{resolution} ppi: a pixel is {darkest}, darker than the art at {middle}");
+    }
+}
+
 /// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
 /// outside the outline take some of the color and those just inside lose some.
 #[test]
@@ -10124,6 +10150,14 @@ fn places_of_type_share_a_grid_and_have_at_most_32() {
     assert_eq!(count(moved(33, 1.0)), Some((1, 33)));
     assert_eq!(count(vec![Affine::scale_non_uniform(1.0, 0.0), Affine::IDENTITY]), Some((1, 1)));
     assert_eq!(count(vec![Affine::scale(0.0)]), None);
+
+    // Each of two nested places draws its image, so the two together do, however small they make it.
+    let small = [Affine::scale(0.0005)];
+    let nested = effects::nested_places(&small, &small);
+    assert_eq!(count(nested.clone()), Some((1, 1)));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)).to_bezpath();
+    assert!(!effects::outline_in_places(&square, &nested).elements().is_empty());
+    assert!(effects::nested_places(&[Affine::scale(1e-7)], &small).is_empty(), "a place that flattens the image");
 }
 
 /// Output clips to the fill's image grid when the text paints a fill, and to the stroke's grid
@@ -12440,7 +12474,7 @@ fn inner_glow_reaches_the_image_on_white_of_a_stroke_whose_dashes_are_drawn_soli
     for solid_dashes in [false, true] {
         let rows = super::Rows::drawn(solid_dashes);
         let path_outline = super::path_outline_with_images(&symbols, path, rows).unwrap();
-        let object_outline = super::drawn_outline_in(&symbols, path, crate::view_items::ViewItems::EXPORT, rows).unwrap();
+        let object_outline = super::drawn_outline_in(&symbols, path, crate::view_items::ViewItems::EXPORT, rows, super::drawn_outline_with).unwrap();
         assert_eq!(covers_end(path_outline), solid_dashes, "the placed path outline follows the stroke");
         assert_eq!(covers_end(object_outline), solid_dashes, "the placed object outline follows the stroke");
     }
@@ -12656,6 +12690,109 @@ fn the_outline_of_a_group_leaves_images_out_of_a_compound_shape() {
     Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(shape);
     let shape = area(in_group(d, glow));
     assert!(shape.contains(inside) && !shape.contains(corner), "the compound shape is a triangle: {shape:?}");
+}
+
+/// A symbol instance in a compound shape adds the shape of its art to the outline of the group around it,
+/// without the image on white that its own Rasterize effect or one in its symbol makes, also where a
+/// Transform effect moves the instance. A frame draws the glow along that shape.
+#[test]
+fn the_outline_of_a_group_leaves_images_out_of_an_instance_in_a_compound_shape() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let [glow, _] = outline_effects();
+    let raster = || json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 7}), visible: true };
+    for (what, own_image, moved) in [("its own image", true, 0.0), ("an image in its symbol", false, 7.0)] {
+        let mut d = rasterized_triangle(raster(), &[]);
+        let mut art = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = if own_image { std::mem::take(&mut art.appearance.effects) } else { vec![transform.clone()] };
+        d.symbols.push(Symbol { dynamic: false, name: "Triangle".into(), art: Arc::new(art) });
+        let mut shape = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        shape.extras_mut().compound_shape = true;
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(shape);
+        let d = in_group(d, glow.clone());
+        let outline = crate::drawn_outline(&d, &d.layers[0].children().unwrap()[0]).unwrap().0;
+        let (corner, inside) = (Point::new(20.5 + moved, 33.5), Point::new(33.0 + moved, 21.0));
+        assert!(outline.contains(inside) && !outline.contains(corner), "{what}: the outline is a triangle: {outline:?}");
+        let drawn = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art));
+        let pixel = drawn.pixel(20 + moved as u32, 33);
+        assert!(pixel[0] <= pixel[1].saturating_add(32), "{what}: the corner of the image does not glow: {pixel:?}");
+    }
+}
+
+/// Inner Glow on a layer leaves out the art of a template sublayer that the frame does not draw, with and
+/// without an image on white: the frame shows the same as a page without the sublayer. An image on white
+/// beside it keeps its glow, and a frame that draws the sublayer shows another picture.
+#[test]
+fn inner_glow_on_a_layer_leaves_out_a_template_sublayer_that_is_not_drawn() {
+    use vectorcraft_doc::{LayerColor, NodeKind};
+
+    let [glow, _] = outline_effects();
+    for images in [true, false] {
+        let mut d = rasterized_triangle(json!({"background": "white", "useDocumentResolution": false, "resolution": 72}), &[]);
+        let layer = d.layers[0].id;
+        let id = d.layers[0].children().unwrap()[0].id;
+        if !images {
+            d.node_mut(id).unwrap().appearance.effects.clear();
+        }
+        d.node_mut(layer).unwrap().appearance.effects = vec![Effect { id: glow.0.into(), params: glow.1.clone(), visible: true }];
+        let plain = d.clone();
+        let mut traced = Node::clone(d.node(id).unwrap());
+        traced.id = d.alloc_id();
+        traced.transform(Affine::translate((7.0, 0.0)), false);
+        let mut template = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(0));
+        let NodeKind::Layer { template: flag, children, .. } = &mut template.kind else { panic!("a layer") };
+        *flag = true;
+        children.push(Arc::new(traced));
+        d.insert(Some(layer), 0, template).unwrap();
+
+        let page = page_options(crate::AntiAlias::Art);
+        let draw = |d: &Document, opts: &RenderOptions| Renderer::new().render(d, 60, 60, Affine::IDENTITY, opts);
+        let expected = draw(&plain, &page);
+        let corner = expected.pixel(20, 33);
+        assert_eq!(corner[0] > corner[1].saturating_add(32), images, "images on white {images}: {corner:?}");
+        for opts in [RenderOptions { hide_templates: true, ..page.clone() }, RenderOptions { skip_templates: true, ..page.clone() }] {
+            let off = most_off(&draw(&d, &opts).pixels, &expected.pixels);
+            assert!(off <= 1, "images on white {images}: a pixel is {off} levels off");
+        }
+        assert!(most_off(&draw(&d, &page).pixels, &expected.pixels) > 40, "images on white {images}: the template shows");
+    }
+}
+
+/// Inner Glow on a group cuts to the type of a symbol as the frame draws its Rasterize image, which is over
+/// the limits: on the pixels of the image in bands, and on those of the frame without them. A renderer that
+/// draws both kinds of frames in turn draws what a new one does.
+#[test]
+fn inner_glow_on_a_group_follows_type_in_a_symbol_in_frames_with_and_without_bands() {
+    use super::raster::RASTERIZE_BUDGET;
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let [glow, _] = outline_effects();
+    let mut d = type_page(Point::new(10.37, 40.61), "H", false, &[point_pixels("type", false)]);
+    let letter = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let instance = Node::new(letter.id, NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
+    let art = std::mem::replace(letter, Arc::new(instance));
+    d.symbols.push(Symbol { dynamic: false, name: "Letter".into(), art });
+    let d = in_group(d, glow);
+    let draw = |r: &mut Renderer, rasterize_bands: bool| {
+        let opts = RenderOptions { rasterize_bands, ..page_options(crate::AntiAlias::Art) };
+        r.render(&d, 480, 480, Affine::scale(8.0), &opts).pixels
+    };
+    let (kept, fresh) = with_fonts_unchanged(|| {
+        let budget = RASTERIZE_BUDGET.replace(200.0);
+        let mut renderer = Renderer::new();
+        let kept = [false, true, false].map(|bands| draw(&mut renderer, bands));
+        let fresh = [false, true].map(|bands| draw(&mut Renderer::new(), bands));
+        RASTERIZE_BUDGET.set(budget);
+        (kept, fresh)
+    });
+    assert!(most_off(&fresh[0], &fresh[1]) > 40, "the two kinds of frames draw the letter on other pixels");
+    assert!(kept[0] == fresh[0], "the first frame, without bands");
+    assert!(kept[1] == fresh[1], "the second frame, with bands");
+    assert!(kept[2] == fresh[0], "the third frame, without bands");
 }
 
 /// A renderer that drew Inner Glow or Feather on a group with an image on white follows a change of the

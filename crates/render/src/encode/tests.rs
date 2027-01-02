@@ -2370,9 +2370,9 @@ fn copied_clips_in_the_original_shapes_of_a_shaper_group_are_not_shown() {
     source.set_clips(true);
     let mut group = Node::group(NodeId(703), vec![Arc::new(source), Arc::new(square(704))]);
     let d = Document::new(200.0, 200.0);
-    assert!(shows_copied_clip(&d, vec![Arc::new(group.clone())]));
+    assert!(shows_copied_clip(&d, vec![Arc::new(group.clone())], &|_| true));
     group.extras_mut().shaper = Some(Box::default());
-    assert!(!shows_copied_clip(&d, vec![Arc::new(group)]));
+    assert!(!shows_copied_clip(&d, vec![Arc::new(group)], &|_| true));
 }
 
 #[test]

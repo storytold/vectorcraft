@@ -1244,12 +1244,19 @@ fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
         .unwrap_or_else(|| effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed)))
 }
 
-/// Does `holds` hold for an object of the art that fill or stroke `i` of layer or group `n` paints? `None`
+/// Does `holds` hold for an object of the art that `i`, one of the fills and strokes of layer or group `n`,
+/// paints? The others are hidden, as an effect can take the width of a stroke of `n` that is not `i`. `None`
 /// when a generation limit refuses that art.
 fn painted_art_has(doc: &Document, n: &Node, i: &AppearanceItem, holds: &dyn Fn(&Node) -> bool) -> Option<bool> {
     let mut own = n.clone();
-    own.appearance.items = vec![i.clone()];
-    own.appearance.contents_index = None;
+    for (item, from) in own.appearance.items.iter_mut().zip(&n.appearance.items) {
+        if !std::ptr::eq(from, i) {
+            match item {
+                AppearanceItem::Fill(fill) => fill.visible = false,
+                AppearanceItem::Stroke(stroke) => stroke.visible = false,
+            }
+        }
+    }
     let art = effects::evaluate_container(Some(doc), &own)?;
     let mut found = false;
     effects::each_own_paint_art_in(Some(doc), &own, &art, &mut |_, painted| painted.walk(&mut |c| found = found || holds(c)));
