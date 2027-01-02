@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use craft::color_ui::ui::PickerSwatches;
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::dialog::DialogId;
 use craft_geom::Rect;
 use serde_json::{Value, json};
@@ -174,8 +174,8 @@ impl HostApp for VectorcraftApp {
         super::host::preview_canvas(self)
     }
 
-    fn picker_swatches(&self) -> PickerSwatches {
-        super::color_picker::swatch_view(self)
+    fn with_picker_swatches(&self, picker: ColorPickerDialog) -> ColorPickerDialog {
+        super::color_picker::with_screen_swatches(self, picker)
     }
 
     fn open_simplify_options(&mut self, tolerance: f64) {

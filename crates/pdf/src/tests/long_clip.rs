@@ -446,6 +446,62 @@ fn several_opaque_objects_are_drawn_part_by_part_in_a_file_without_masks() {
     assert_eq!(found.too_long(), 1, "{found:?}");
 }
 
+/// The fill of a long clipping path is painted below the art, in parts of its own. Where the file holds no masks,
+/// in PDF 1.3 and in a job printed with a flattener preset, opaque art is drawn for each part of the path all the
+/// same.
+#[test]
+fn opaque_art_in_a_filled_clipping_path_is_drawn_part_by_part_in_a_file_without_masks() {
+    let d = squares(300, 255, |clip, _| clip.appearance = fill(Paint::solid(Color::BLACK), |_| {}).into());
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.too_long(), 0, "{found:?}");
+    let parts = draws(&pdf);
+    assert!(parts > 1);
+    assert_eq!(found.clips.len(), 2 * parts + found.fills.len(), "the rectangle and the path of each part of the image: {found:?}");
+    // The squares are 300 × 300 × 4 sides of 1 pt long: no part of the fill is left out.
+    let below = outlines(&pdf[..pdf.find(" Do\n").unwrap()]);
+    assert!(below.fills.iter().sum::<f64>() >= 360_000.0, "the fill is below the image: {found:?}");
+
+    let pdf = printed(&d, json!({"advanced": {"flattenerPreset": "high"}}));
+    assert!(!is_masked(&pdf), "a mask in a flattened job");
+    assert_eq!(outlines(&pdf).too_long(), 0);
+    assert!(draws(&pdf) > 1, "the image is drawn part by part");
+}
+
+/// Art that can't be drawn over itself keeps a long clipping path with a fill whole in a file without masks. The
+/// fill is painted once, below the art.
+#[test]
+fn a_filled_clipping_path_kept_whole_in_a_file_without_masks_paints_its_fill_once() {
+    let mut d = shaded_squares(|shade| shade.appearance.set_fill(pattern_paint("Tile")));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile())]));
+    let clip = d.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    d.node_mut(clip).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.too_long(), 1, "{found:?}");
+    assert_eq!(draws(&pdf), 1, "the image is drawn once");
+    let below = outlines(&pdf[..pdf.find(" Do\n").unwrap()]);
+    let length = below.fills.iter().sum::<f64>();
+    assert!((360_000.0..720_000.0).contains(&length), "the fill is painted once below the image: {below:?}");
+}
+
+/// The fill of clipping type can show outside its letters, as an underline does, so it is drawn in the whole
+/// outline. The image in the type is still drawn part by part.
+#[test]
+fn an_image_in_long_filled_type_is_drawn_part_by_part_in_a_file_without_masks() {
+    let text = vec!["W".repeat(70); 60].join("\n");
+    let d = squares(1, 255, |clip, _| {
+        let style = CharStyle { size: 8.0, underline: true, ..Default::default() };
+        clip.kind = NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 8.0), &text, style)));
+        clip.set_clipping_path(true);
+    });
+    let pdf = pdf_with(&d, json!({"compatibility": "1.3", "compression": {"compressText": false}}));
+    let found = outlines(&pdf);
+    assert_eq!(found.clips.iter().filter(|l| **l > LONGEST).count(), 1, "the clip of the letters: {found:?}");
+    assert!(draws(&pdf) > 1, "the image is drawn part by part");
+}
+
 /// The image of a contour gradient on a long path is clipped to that path in a PDF 1.3 file, and drawn
 /// once for each part of it.
 #[test]

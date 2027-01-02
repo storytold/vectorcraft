@@ -1997,7 +1997,8 @@ fn node_names(n: &Node, f: &mut dyn FnMut(ArtName<'_>)) {
     }
 }
 
-/// The names that art gives for resources that its document does not have, by kind.
+/// The names that art gives for resources that its document does not have, by kind, with those of the
+/// stored brushes that can't be read.
 #[derive(Clone, Default)]
 struct LackingNames {
     images: BTreeSet<String>,
@@ -2009,13 +2010,15 @@ struct LackingNames {
 
 impl LackingNames {
     /// The names that the art, graphic styles and swatches of `d` and the art of its `brushes` give for
-    /// resources that `d` does not have.
+    /// resources that `d` does not have, and the names of its stored brushes that are not in `brushes`, as
+    /// those that can't be read ([`vectorcraft_brush::stored_names`]).
     fn of(d: &Document, brushes: &[Brush]) -> Self {
         let held_symbols: HashSet<&str> = d.symbols.iter().map(|s| s.name.as_str()).collect();
         let held_patterns: HashSet<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
         let held_brushes: HashSet<&str> = brushes.iter().map(|b| b.name.as_str()).collect();
         let held_designs: HashSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
-        let mut lacking = Self::default();
+        let unread = vectorcraft_brush::stored_names(d).filter(|name| !held_brushes.contains(name));
+        let mut lacking = Self { brushes: unread.map(str::to_owned).collect(), ..Self::default() };
         let mut note = |named: ArtName<'_>| {
             let (names, name, held) = match named {
                 ArtName::Image(key) => (&mut lacking.images, key, d.images.contains_key(key)),
@@ -2055,8 +2058,9 @@ impl LackingNames {
 }
 
 /// The names that are not free for the definitions of placed files because art gives them for resources
-/// that the document lacks. One value serves for files whose art goes into the document only once all of
-/// them have joined it ([`adopt_among`]). A copy shares the names until one of the two changes.
+/// that the document lacks, or because stored brushes that can't be read have them. One value serves for
+/// files whose art goes into the document only once all of them have joined it ([`adopt_among`]). A copy
+/// shares the names until one of the two changes.
 #[derive(Clone, Default)]
 pub struct NamesInArt {
     /// Those that the art of the files so far gives.

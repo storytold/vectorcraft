@@ -28,6 +28,7 @@ use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, open_held_with};
 use super::offset_preview::OffsetPreview;
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 
@@ -102,7 +103,7 @@ pub(crate) struct Open {
     /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`:
     /// OK updates that entry's params in place instead of recording a new effect command.
     action_studio_entry: Option<(u64, u64, u64)>,
-    /// The Action Studio entry's colors, which the preview and OK keep until their rows are edited.
+    /// The colors of the values that the dialog opened with, which the preview and OK keep until their rows are edited.
     recorded: RecordedColors,
     /// Last Effect had `onArt` off and the dialog has no box for it: OK applies the effect with it off.
     off_art: bool,
@@ -164,6 +165,14 @@ impl Open {
         let (PromptChoice::Proceed, Some(index)) = (choice, self.index) else { return Ok(None) };
         let read = self.read.as_ref().filter(|read| read.unchanged(app, &self.edit_target));
         read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| changed().into())
+    }
+
+    /// The params that the rows show for `fields`, in the numbers of the drawing that the dialog opened on. A row that
+    /// still shows a recorded color keeps that color.
+    fn row_params(&self, fields: &DialogFields) -> Map<String, Value> {
+        let mut params = self.cx.profiles.scoped(|| params_of_rows(&self.cx.id, &effect_params(&self.cx, fields), fields));
+        self.recorded.restore(&mut params, fields);
+        params
     }
 
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
@@ -499,9 +508,14 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
     values
 }
 
+/// What `rows` show for the params `params` of the effect `id`.
+pub(crate) fn fields_of_params(id: &str, rows: &[Param], params: &Map<String, Value>) -> DialogFields {
+    form::fields_in(ColorForm::of_effect(id), rows, params)
+}
+
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
-    let mut params = form::json_of(rows, fields);
+    let mut params = form::json_in(ColorForm::of_effect(id), rows, fields);
     // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
     // plug-ins may declare parameters named `sliders` or `effect`.
     if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
@@ -563,16 +577,16 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let (mut baseline, mut shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
     open.resolve_on_art(app, &mut baseline, &mut shown);
     let rows = effect_params(&open.cx, &DialogFields::new());
-    open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
-    let mut fields = form::fields_of(&rows, &shown);
+    let baseline_fields = fields_of_params(&id, &rows, &baseline);
+    open.opened = params_of_rows(&id, &rows, &baseline_fields);
+    RecordedColors::new(&rows, baseline, &baseline_fields).restore(&mut open.opened, &baseline_fields);
+    let mut fields = fields_of_params(&id, &rows, &shown);
     let opened_without_texture = is_loaded_texture(fields.text("texture")) && fields.text(TEXTURE_IMAGE).and_then(texture).is_none();
     if given_stack_order {
         fields.set(super::effect_rows::STACK_ORDER_CHOSEN, true);
     }
-    if open.action_studio_entry.is_some() {
-        let opening = params_of_rows(&id, &effect_params(&open.cx, &fields), &fields);
-        open.recorded = RecordedColors::new(&rows, seed, opening);
-    }
+    shown.extend(seed);
+    open.recorded = RecordedColors::new(&rows, shown, &fields);
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
     // A new effect's dialog opens with the values it was last confirmed with; an edit (or an
@@ -648,9 +662,7 @@ fn finish(
         return Err(why);
     }
     if let Some((_, _, entry_id)) = open.action_studio_entry {
-        let rows = effect_params(&open.cx, &result.fields);
-        let mut edited = params_of_rows(&open.cx.id, &rows, &result.fields);
-        open.recorded.restore(&mut edited);
+        let mut edited = open.row_params(&result.fields);
         let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
@@ -738,7 +750,7 @@ pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: 
 /// other object through the first one's, by equal effects for an object's own effects and by equal fills and strokes
 /// for a row's. So an edit of the objects' own effects keeps those lists, and an edit of a row's effects keeps the
 /// fills and strokes with their effects; what the edit does not look at may change.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReadEffects {
     /// Whether the edit is of a fill's or stroke's effects.
     rows: bool,
@@ -785,17 +797,54 @@ impl ReadEffects {
     }
 }
 
-/// What a dialog says when the effects it read have changed.
+/// An applied effect that a control outside the effect's dialog edits later, with what the edit read when it began.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AppliedEffect {
+    /// The objects and the effect list that the edit names.
+    edit_target: Value,
+    /// The effect's index in that list.
+    index: usize,
+    read: ReadEffects,
+}
+
+impl AppliedEffect {
+    /// The effect at `index` of the list that `target` names in the selected objects: its `item`, with `aligned` for a
+    /// row that different stacks share. `None` when there is none.
+    pub(crate) fn of(app: &VectorcraftApp, target: &Value, index: usize) -> Option<Self> {
+        let (edit_target, _) = target_effects(app, target);
+        let read = ReadEffects::of(app, &edit_target)?;
+        let applied = Self { edit_target, index, read };
+        applied.effect().is_some().then_some(applied)
+    }
+
+    /// The effect as it was read.
+    pub(crate) fn effect(&self) -> Option<&vectorcraft_doc::Effect> {
+        self.read.effect(&self.edit_target, self.index)
+    }
+
+    /// Why an edit would no longer change the effect that was read, in English.
+    pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
+        (!self.read.unchanged(app, &self.edit_target)).then(changed)
+    }
+
+    /// Sets `params` on the effect, as one undo step.
+    pub(crate) fn set(&self, app: &mut VectorcraftApp, params: Map<String, Value>) -> Result<(), String> {
+        let mut edit = self.edit_target.clone();
+        edit["index"] = json!(self.index);
+        edit["params"] = Value::Object(params);
+        app.run("effect.setParams", edit).map(|_| ())
+    }
+}
+
+/// What a dialog says when the effects it read have changed, in English.
 fn changed() -> &'static str {
-    tl!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
+    tl_later!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
 }
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's
 /// effect, with the rows whose value differs from the opening values.
 fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
-    let rows = effect_params(&open.cx, fields);
-    let mut params = params_of_rows(&open.cx.id, &rows, fields);
-    open.recorded.restore(&mut params);
+    let mut params = open.row_params(fields);
     params.retain(|k, v| open.opened.get(k) != Some(v));
     if open.off_art {
         params.insert(ON_ART.into(), false.into());
@@ -961,14 +1010,14 @@ pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::Dial
 /// reads -90°.
 fn show_stored(cx: &EffectCx, d: &mut HostedParamDialog) {
     let rows = effect_params(cx, d.fields());
-    let shown = form::json_of(&rows, d.fields());
+    let shown = form::json_in(ColorForm::of_effect(&cx.id), &rows, d.fields());
     let Value::Object(stored) = vectorcraft_effects::upgrade_params(&cx.id, &Value::Object(shown.clone())) else { return };
     let same = |a: &Value, b: &Value| a.as_f64().zip(b.as_f64()).map_or(a == b, |(x, y)| x == y);
     let changed: Map<String, Value> = stored.into_iter().filter(|(k, v)| shown.get(k).is_some_and(|s| !same(s, v))).collect();
     if changed.is_empty() {
         return;
     }
-    for (k, v) in form::fields_of(&rows, &changed).iter() {
+    for (k, v) in fields_of_params(&cx.id, &rows, &changed).iter() {
         d.set_field(k, v.clone());
     }
 }

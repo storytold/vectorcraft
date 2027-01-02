@@ -83,6 +83,12 @@ for path in sorted(Path(".github/workflows").glob("*.y*ml")):
         waits = "start" in ([needs] if isinstance(needs, str) else needs) and joined and "||" not in others
         assert waits, f"{path}: `{name}` does not wait for `start`"
 assert found, "no workflow waits for start-ci.yml"
+# A pull request from a branch `group/…` runs every test on Windows, and another one only those of windows-paths.yml.
+every, some = (yaml.safe_load(Path(".github/workflows", name).read_text())["jobs"] for name in ("windows-tests.yml", "windows-paths.yml"))
+GROUP = "startsWith(github.head_ref, 'group/')"
+assert every["start"].get("if") == GROUP, "windows-tests.yml does not start for a branch `group/…`, or starts for the other pull requests"
+for name in ("engine", "tests", "gate"):
+    assert f" && !{GROUP} && " in some[name]["if"], f"windows-paths.yml: `{name}` tests a branch `group/…`, which windows-tests.yml tests"
 # The light tests are the same for a push to a pull request and for pr-tests.yml, and never stand in for the full tests.
 ci, by_hand = (yaml.safe_load(Path(".github/workflows", name).read_text())["jobs"] for name in ("ci.yml", "pr-tests.yml"))
 light = ci["light-tests"]

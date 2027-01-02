@@ -133,9 +133,10 @@ If a `CRAFT_FONTS_DIR` build includes a face tagged `Deva`, it is also installed
 each UI font family. No font binaries are added to this repository. Without either an embedded
 or installed covering face, Hindi cannot display correctly. The web has no system fonts. A web
 build made with craft-fonts serves Noto Sans Devanagari Regular beside the wasm and fetches it
-when the interface language is Hindi or the interface paints Devanagari
-(`crates/text/web-fonts.txt`, `demand`); until it arrives, Devanagari draws as missing-glyph boxes.
-Other languages do not fetch it.
+when the interface language is Hindi, when the interface paints Devanagari, or when type in a
+document needs it (`crates/text/web-fonts.txt`, `demand`; [what needs it](development.md#arabic-fonts-and-the-web-build)).
+Until it arrives, Devanagari that no loaded font has draws as missing-glyph boxes. The other interface
+languages do not fetch it by themselves.
 
 Before release: native-speaker review of the draft (especially less common labels and error
 messages), and visual checks for clipped labels and matras at different UI scales, on the

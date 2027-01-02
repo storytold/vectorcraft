@@ -128,7 +128,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let outline = view.outline;
     let list = frames(app, st, view, outline);
     // The pasteboard's colour is the canvas's (`Canvas::pasteboard`).
-    let out = Pasteboard::new("Artboards", &list)
+    let out = Pasteboard::new(tl!("Artboards"), &list)
         .border(border(app, outline))
         .artboard_edge(ArtboardEdge::Plain)
         .shows_outside()

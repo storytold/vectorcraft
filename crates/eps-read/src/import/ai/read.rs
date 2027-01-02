@@ -73,6 +73,11 @@
 //!   `AI11 PlacedPDFPageIndex` and its box in `AI11 PlacedPDFCropTo` (0 Art, 1 Crop, 2 Trim, 3 Bleed,
 //!   4 Media, 5 Bounding Box): each is a placed document of that page and box, showing the preview
 //!   until its file is found. A value outside those leaves it a linked image.
+//!   Versions 10 to 17 write no preview. A file without one that shows is a box, which the page's art
+//!   replaces. A raster file (`%%FileType: 1`) becomes a linked image there instead when the page has one
+//!   picture at its place, and shows that ([`UnreadLink`]). It shows a placeholder in a hidden group
+//!   or layer, on a layer the page doesn't draw (a template or one that doesn't print), or in a file
+//!   without a page.
 //!   The version 7 form (§16) has no `%AI5_BeginPlace`: `[matrix] llx lly urx ury (path)` and
 //!   `` ` ``, then `%%IncludeFile:` or the file between `%%BeginDocument:` and `%%EndDocument`,
 //!   then `~`; its box is the file's `%%BoundingBox`. Newer files have three more numbers before
@@ -91,7 +96,10 @@
 //! - Art with an appearance the format can't write as plain art (several fills or strokes,
 //!   effects, brushes) comes first as that look, drawn (a group, or an image where an effect
 //!   rasterizes it), then the object itself on `%_`
-//!   lines and `1 (style) XW`: the drawn look is kept, named after the object. Of a hidden object's
+//!   lines and `1 (style) XW`: the object takes the look's place with the style's fills, strokes and
+//!   effects when it draws as the look does, else the drawn look is kept, named after the object. It is
+//!   kept too where something in the object isn't read (a symbol the file doesn't have, for example),
+//!   apart from a path's pattern that the style's own fills or strokes replace. Of a hidden object's
 //!   look, the group is hidden and what it draws isn't.
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
@@ -159,7 +167,7 @@
 //!   ([`dynamic`]).
 //!
 //! Sections the reader doesn't need (styles, filters) are skipped; type, instances of symbols it
-//! can't read, fills with a pattern it can't read, placed files without a preview and operators
+//! can't read, fills with a pattern it can't read, other placed files without a preview and operators
 //! it doesn't know are errors. So is data that ends inside a layer, a group or a compound path.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -246,7 +254,6 @@ pub(crate) use perspective::{perspective_grid, scale_perspective, take_plane};
 pub(crate) use raster::with_image_limits;
 #[cfg(test)]
 pub(crate) use types::DEFINITIONS_LEFT_OUT;
-pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
 pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, STYLES_PAST_LIMIT, TYPE_STYLE_UNREAD};
@@ -259,7 +266,9 @@ use types::{
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{
     LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain,
+    UnreadLink,
 };
+pub(crate) use types::{MAX_PLACED_ELSEWHERE, PLACED_FILES};
 #[cfg(test)]
 pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
@@ -366,6 +375,9 @@ pub struct Structure {
     pub unread: Vec<(NodeId, Vec<String>)>,
     /// Other bounds for previewless placed files whose page art uses the file box's corner.
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// The placed raster files among [`Self::unread`], which can show the page's pictures of them: a list for each
+    /// top-level object that holds some. An object that also holds a placed file of another kind has none.
+    pub unread_links: Vec<Vec<UnreadLink>>,
     /// The symbol instances that another app gave a fill for hidden type, with the paths of that type's slots
     /// in the symbol's art. The fill doesn't overprint, which the type may.
     pub type_fills: TypeFills,
@@ -1169,17 +1181,19 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
-    /// The last object was left out and its dictionary can still follow.
+    /// The last object was left out, and its dictionary and style marker can still follow.
     after_unread_object: bool,
     /// An envelope's plugin `XP`, or that of a blend that wasn't made live, was just read, and the
     /// style marker of the object it ended ([`Reader::style_marker`]) may follow. The id of its drawn
     /// art, or of the last child of the innermost frame after a blend, and what ended.
     plugin_ended: Option<(NodeId, types::PluginEnded)>,
-    /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
-    /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
+    /// The last object read is an image, or one that isn't read ([`Self::unread_image_tail`]), and only the
+    /// operators that end its raster (`XH`, `Xr`, `N`, or an image mask's `F`) came since: its name, opacity
+    /// mask and style marker still follow.
     image_tail: bool,
     /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
-    /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
+    /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black. An image that
+    /// isn't read may be one.
     mask_tail: bool,
     /// The images whose alpha channel became their opacity mask.
     alpha_masked: HashSet<NodeId>,
@@ -1460,6 +1474,12 @@ struct Reader<'a> {
     /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]). Also
     /// records paths with a fill or stroke that couldn't be read, for version 8 brushed paths.
     partly_read: HashSet<NodeId>,
+    /// What the copies read so far ([`Self::reads_copies`]) lack of what their drawn looks show, where the look
+    /// of none of them stands for it. Hidden objects don't count, as in [`Self::skipped`].
+    missing: types::Missing,
+    /// The copies that lack some of that: with any style that doesn't give it back, their drawn look
+    /// stays ([`Self::style_marker`]).
+    missing_in: HashMap<NodeId, types::MissingIn>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
     ruler_guides: HashMap<NodeId, (Point, Point)>,
@@ -1533,6 +1553,11 @@ struct Reader<'a> {
     /// See [`Structure::placed_eps`].
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
+    /// See [`Structure::unread_links`]: each with where the top-level object it is in starts in the data, `None` for one
+    /// directly in a layer.
+    unread_links: Vec<(Option<usize>, UnreadLink)>,
+    /// Where the top-level objects start that hold a placed file that isn't read and isn't one of those.
+    unlinked: HashSet<usize>,
     /// See [`Structure::type_fills`].
     type_fills: TypeFills,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
@@ -2036,6 +2061,8 @@ impl<'a> Reader<'a> {
             skipped: 0,
             left_out: 0,
             partly_read: HashSet::new(),
+            missing: types::Missing::default(),
+            missing_in: HashMap::new(),
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
@@ -2066,6 +2093,8 @@ impl<'a> Reader<'a> {
             placed_eps: vec![],
             placed_tails: vec![],
             unread_elsewhere: vec![],
+            unread_links: vec![],
+            unlinked: HashSet::new(),
             type_fills: TypeFills::new(),
             mesh: None,
             mesh_link_bytes: 0,
@@ -2232,7 +2261,7 @@ impl<'a> Reader<'a> {
         }
         // A placed file that no `~` ends isn't read.
         if let Some(open) = self.place.take() {
-            self.unreadable("placed files", open.hidden);
+            self.unreadable(PLACED_FILES, open.hidden);
         }
         Ok(())
     }

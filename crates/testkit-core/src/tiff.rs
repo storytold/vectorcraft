@@ -2,7 +2,7 @@
 //! with each pixel's samples stored together (chunky) or one plane per sample (planar,
 //! PlanarConfiguration 2) (TIFF 6.0, sections 2 and 8); and 1-bit files compressed with CCITT
 //! Group 3 (ITU-T T.4; Compression 2 and 3, T4Options and FillOrder as libtiff's `tiff.h` defines
-//! them), coded by [`group3`].
+//! them), coded by [`group3`]. [`with_damaged_strips`] damages the pixels of a file.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -133,6 +133,32 @@ fn file(entries: impl Fn(&[u32]) -> Vec<Entry>, strips: Vec<Vec<u8>>) -> Vec<u8>
         align(&mut out);
     }
     assert_eq!(out.len(), at, "the strips sit where the directory says");
+    out
+}
+
+/// TIFF file `bytes`, whose images are one Deflate strip each, with a strip that doesn't decode in
+/// the images of `directories`, counted from 0 in the order the file chains them. Every header still
+/// reads.
+pub fn with_damaged_strips(bytes: &[u8], directories: &[usize]) -> Vec<u8> {
+    let little = bytes.starts_with(b"II");
+    let number = |at: usize, size: usize| {
+        let add = |n: usize, digit: &u8| (n << 8) | usize::from(*digit);
+        let digits = &bytes[at..at + size];
+        if little { digits.iter().rev().fold(0, add) } else { digits.iter().fold(0, add) }
+    };
+    let mut strips = vec![];
+    let mut directory = number(4, 4);
+    while directory != 0 {
+        let entries = number(directory, 2);
+        // The entry of the StripOffsets tag holds the offset of an only strip itself.
+        let entry = (0..entries).map(|i| directory + 2 + 12 * i).find(|&entry| number(entry, 2) == 273).unwrap();
+        strips.push(number(entry + 8, 4));
+        directory = number(directory + 2 + 12 * entries, 4);
+    }
+    let mut out = bytes.to_vec();
+    for &directory in directories {
+        out[strips[directory]..][..2].fill(0);
+    }
     out
 }
 

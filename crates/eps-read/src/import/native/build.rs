@@ -6,7 +6,7 @@ use super::mask_type::{
     MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, self_painted_type, shown_mask_slots, take_mask_type,
     take_tile_type, tile_slots, tile_type_made, tile_type_size, tiles_show_type,
 };
-use super::page_pictures::take_page_pictures;
+use super::page_pictures::{TakenPictures, link_page_pictures, take_page_pictures};
 use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
@@ -641,7 +641,8 @@ pub(super) fn build_weighing(
         mut hidden_unread,
         mut left_out_kinds,
         mut unread,
-        unread_elsewhere,
+        mut unread_elsewhere,
+        unread_links,
         type_fills,
         slot_names,
         slot_frames,
@@ -708,6 +709,7 @@ pub(super) fn build_weighing(
     let mut line_outlines = LineStrokes::new();
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
     let mut lone: Vec<Vec<Arc<Node>>> = vec![];
+    let mut pictures_taken = TakenPictures::default();
     let mut frame = None;
     if let Some(visible) = visible {
         let art_box = match page {
@@ -805,8 +807,11 @@ pub(super) fn build_weighing(
             drop_guides_off_boards(&mut doc);
         }
         let non_printing = page.includes_non_printing();
-        frame =
-            Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, art_pages, more, non_printing, says_hidden, lines: line_strokes });
+        let drawn =
+            Frame { page: visible, page_rect, rect, whole, pages: page_moves, art_pages, more, non_printing, says_hidden, lines: line_strokes };
+        let unread_art = (&mut unread, &mut unread_elsewhere);
+        *page_inks |= link_page_pictures(&mut doc, &drawn, &mut pictures_taken, &unread_links, unread_art, &placed_elsewhere, &mut warnings);
+        frame = Some(drawn);
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
@@ -1013,7 +1018,7 @@ pub(super) fn build_weighing(
     match frame {
         Some(frame) => {
             let documents = placed_pages.iter().map(|p| p.id).chain(placed_eps.iter().map(|p| p.id)).collect();
-            take_page_pictures(&mut doc, &frame, &mut placed_elsewhere, &documents, &mut notes);
+            take_page_pictures(&mut doc, &frame, &mut pictures_taken, &mut placed_elsewhere, &documents, &mut notes);
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             restyled.extend(instance_boxes(&doc, &restyled_instances, frame.non_printing));
             view.restyled(&restyled, frame.rect);
@@ -1120,6 +1125,11 @@ pub(super) fn build_weighing(
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
         // paragraph style.
         let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
+        let shown = made.iter().filter_map(|(story, _, id)| {
+            let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
+            Some((*id, read.shown_text(*story, t)?))
+        });
+        let text_shown = shown.collect();
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
             Some((*id, read.own_scale(*story, *frame)?, &**t))
@@ -1149,6 +1159,7 @@ pub(super) fn build_weighing(
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
         tidy_scaled_styles(&mut doc, unlinked, &kept);
+        doc.text_shown = text_shown;
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank

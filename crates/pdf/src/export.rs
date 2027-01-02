@@ -55,6 +55,7 @@ pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
+pub(crate) use links::{MAX_PDF_STRING_BYTES, opens, uri_bytes};
 #[cfg(test)]
 pub(crate) use links::{TOO_MANY_LINKS, TOO_MANY_TAGGED_LINKS};
 #[cfg(test)]

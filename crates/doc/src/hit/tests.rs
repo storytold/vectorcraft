@@ -8250,6 +8250,30 @@ thread_local! {
     pub(super) static MARQUEE_REGION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Lines after a `ClosePath` without a `MoveTo` are an open subpath from the start of the closed one.
+#[test]
+fn lines_after_a_closed_subpath_are_closed_too() {
+    let lines = |path: &mut BezPath, points: [(f64, f64); 2]| points.into_iter().for_each(|p| path.line_to(p));
+    let mut open = BezPath::new();
+    open.move_to((0.0, 0.0));
+    open.close_path();
+    lines(&mut open, [(0.0, 60.0), (60.0, 60.0)]);
+    let mut closed = open.clone();
+    closed.close_path();
+    // The lines are the last thing in the path, and then another subpath follows.
+    for after in [false, true] {
+        if after {
+            for path in [&mut open, &mut closed] {
+                path.move_to((70.0, 0.0));
+                lines(path, [(80.0, 0.0), (80.0, 10.0)]);
+            }
+            closed.close_path();
+        }
+        assert_eq!(close_open_subpaths(&open).elements(), closed.elements());
+        assert!(matches!(close_open_subpaths(&closed), Cow::Borrowed(_)), "a closed path is not copied");
+    }
+}
+
 /// Compare the index with a full scan at each point and along each line.
 fn compare_probe_region(path: &BezPath, rule: FillRule, points: &[Point], lines: &[Line]) {
     let reach =

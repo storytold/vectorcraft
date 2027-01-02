@@ -476,12 +476,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
         let plugin = if super::shows_current(app, win) { plugin_marks(app) } else { Vec::new() };
         let marks = Marks { plugin, ..Marks::default() };
-        ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
+        ArtMarks::new(tl!("Art marks"), view, &marks).show_at(ui, ui.max_rect());
         return;
     }
     let marks = marks_in(app, &view, win);
     let rect = ui.max_rect();
-    ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
+    ArtMarks::new(tl!("Art marks"), view, &marks).show_at(ui, rect);
     describe_guides(ui, &view, &marks.metric_guides, super::canvas_id(win));
     for (boxes, share) in [(&marks.tile_boxes, 1.0), (&marks.tile_boxes_dim, UNPRINTED_SHARE)] {
         if !boxes.is_empty() {
@@ -489,7 +489,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         }
     }
     if let (false, Some(color)) = (marks.slices.is_empty(), marks.slice_color) {
-        SliceOverlay::new("Slices", &marks.slices)
+        SliceOverlay::new(tl!("Slices"), &marks.slices)
             .color(color)
             .also_selected(&marks.slice_selected)
             .numbers(marks.slice_numbers)
@@ -500,7 +500,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     if !marks.hidden.is_empty() {
         // No frame is drawn, so no port takes the paper colour.
         let paper = DataColor::new(Color32::TRANSPARENT);
-        TextFrameMarks::new("Hidden characters", view, &[], DataColor::new(HIDDEN_BLUE), paper).hidden_characters(&marks.hidden).show_at(ui, rect);
+        TextFrameMarks::new(tl!("Hidden characters"), view, &[], DataColor::new(HIDDEN_BLUE), paper)
+            .hidden_characters(&marks.hidden)
+            .show_at(ui, rect);
     }
 }
 

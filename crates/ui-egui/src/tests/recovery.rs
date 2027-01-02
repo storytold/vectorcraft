@@ -84,6 +84,41 @@ fn a_recovery_folder_that_cannot_be_listed_is_reported_in_english() {
     assert_eq!(app.ui.status, "Could not check for recovered documents. Check the Data Recovery folder in Preferences.");
 }
 
+/// A save whose folder does not answer keeps the recovery copy of the document. The details of that copy name the
+/// version that the save wrote, also when the file was streamed.
+#[cfg(unix)]
+#[test]
+fn a_copy_kept_for_a_streamed_save_names_the_saved_version() {
+    use vectorcraft_engine::cmd::fileio;
+
+    let typed = Services { save_stream: Some(Arc::new(fileio::write_save_file_with)), ..Services::default() };
+    let untyped = Services {
+        stream_shared: Some(Arc::new(|path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+            fileio::write_file_with(path, fill).map_err(|e| e.to_string())
+        })),
+        ..Services::default()
+    };
+    for (writer, services) in [("typed", typed), ("untyped", untyped)] {
+        let files = vectorcraft_testkit::TempDir::new("copy-kept-for-a-save");
+        let path = files.join("doc.vectorcraft");
+        let store = Arc::new(MemoryStore::default());
+        let mut app = app_with(&store, services);
+        app.adopt_context(&crate::testing::ui_context());
+        app.run("file.recovery.save", json!({})).unwrap();
+        let _folder = vectorcraft_format::HeldFolder::new(&files).unwrap();
+        app.run("file.saveAs", json!({"path": path})).unwrap();
+        background::wait_all(&mut app);
+        assert!(!app.session.doc().unwrap().has_unsaved_work(), "{writer}: {}", app.ui.status);
+        drop(app);
+        let entries = store.list().unwrap();
+        let details = entries.iter().find(|name| name.ends_with(".json")).expect("the copy was kept");
+        let details: serde_json::Value = serde_json::from_slice(&store.read(details).unwrap()).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let version = json!([{"path": path, "size": saved.len(), "sha256": crate::session_fonts::digest(&saved)}]);
+        assert_eq!(details["saved_files"], version, "{writer}");
+    }
+}
+
 /// A 40×30 PNG of one color.
 fn png(rgb: [u8; 3]) -> Vec<u8> {
     let mut out = vec![];

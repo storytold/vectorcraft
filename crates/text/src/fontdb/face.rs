@@ -537,6 +537,10 @@ impl FontFace {
     pub fn covers(&self, c: char) -> bool {
         self.character_map().is_some_and(|m| m.map(c).is_some())
     }
+    /// Does the face map every character that `font` maps?
+    pub(super) fn covers_font(&self, font: &skrifa::FontRef<'_>) -> bool {
+        self.character_map().is_some_and(|own| CharacterMap::new(font).mappings().all(|(c, _)| own.map(c).is_some()))
+    }
     /// Units per em.
     pub fn units_per_em(&self) -> f64 {
         self.upem

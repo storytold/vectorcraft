@@ -23,7 +23,7 @@ fn the_inline_editor_shows_the_values_that_the_effect_draws_with() {
         let e = Effect { id: id.into(), params, visible: true };
         let values = editor_params(&e);
         let rows = editor_rows(&app, &e, &values);
-        crate::dialogs::form::json_of(&rows, &fields_of(&rows, &values))[row].clone()
+        crate::dialogs::form::json_of(&rows, &fields_of_params(id, &rows, &values))[row].clone()
     };
     let radii = [json!({"radius": "8 pt"}), json!({"radius": 8.0})].map(|params| shown("blur.gaussian", params, "radius"));
     assert_eq!(radii, [json!(8), json!(8)]);
@@ -289,6 +289,161 @@ fn the_effect_editor_sets_what_its_dialog_rows_change() {
     // Another effect lists its values over its defaults, as before.
     let e = Effect { id: "distort.twist".into(), params: json!({"angle": 270}), visible: true };
     assert_eq!(editor_params(&e).get("angle"), Some(&json!(270)));
+}
+
+/// The panel with the app's dialogs over it, for a test that answers the Color Picker.
+fn with_dialogs(app: VectorcraftApp) -> Panel {
+    let mut panel = Panel::showing(app, |app, ui| {
+        show(app, ui);
+        crate::tests::picks::dialogs(app, ui);
+    });
+    panel.room(egui::vec2(1000.0, 1600.0));
+    panel
+}
+
+/// Presses the color well `name` of an effect's editor. Returns the Color Picker that opens and the color it opens on.
+fn press_color(panel: &mut Panel, name: &str) -> (craft::ui::dialog::DialogId, String) {
+    panel.click_role(name, craft::ui::contract::Role::COLOR_WELL);
+    panel.frame();
+    let app = panel.app();
+    let open = app.color_dialogs.pickers.last().unwrap_or_else(|| panic!("{name} opened no Color Picker"));
+    (open.id, open.start.to_hex())
+}
+
+/// Presses OK in `picker` on the color `hex`.
+fn answer_color(panel: &mut Panel, picker: craft::ui::dialog::DialogId, hex: &str) {
+    let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+    dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+    panel.frame();
+    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
+    panel.frame();
+    panel.frame();
+    assert!(panel.app().picker_ids().is_empty(), "OK closes the picker");
+}
+
+/// The color swatch in an effect's editor opens the Color Picker on the color that the row shows. OK on that color
+/// changes nothing, and OK on another gives the effect that color in one undo step. A glow stores numbers of the working
+/// RGB space, which are not the numbers on screen where that space is wider than sRGB. A 3D effect stores the numbers on
+/// screen of its light.
+#[test]
+fn a_color_swatch_in_an_effect_s_editor_opens_the_color_picker() {
+    use vectorcraft_color::{cms, value::color_value};
+
+    if !crate::testing::in_own_process("panels::appearance::tests::a_color_swatch_in_an_effect_s_editor_opens_the_color_picker") {
+        return;
+    }
+    for space in [cms::SRGB, cms::DISPLAY_P3] {
+        for (effect, key, name) in [("stylize.outerGlow", "color", "Color"), ("threeD.rotate", "lightColor", "Light Color")] {
+            let light = key == "lightColor";
+            let on_screen = |stored: &Value| if light { stored.as_str().unwrap().to_owned() } else { color_value(stored).unwrap().to_hex() };
+            let mut app = app_with_a_selected_rectangle();
+            app.run("edit.assignProfile", json!({"rgb": space})).unwrap();
+            app.run("effect.apply", json!({"effect": effect, "item": null, "params": {key: "#2a7b9d"}})).unwrap();
+            app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+            let mut panel = with_dialogs(app);
+            let stored = |panel: &Panel| {
+                let app = panel.app();
+                (node(&app).appearance.effects[0].params[key].clone(), undo_steps(&app))
+            };
+            let (before, undo) = stored(&panel);
+
+            let (picker, opened) = press_color(&mut panel, name);
+            assert_eq!(opened, on_screen(&before), "{effect} in {space}");
+            assert_eq!(opened == "#2a7b9d", light || space == cms::SRGB, "{effect} in {space}");
+            answer_color(&mut panel, picker, &opened);
+            assert_eq!(stored(&panel), (before, undo), "{effect} in {space}: OK on the color it has");
+
+            let (picker, _) = press_color(&mut panel, name);
+            answer_color(&mut panel, picker, "#336699");
+            let (after, steps) = stored(&panel);
+            assert_eq!((on_screen(&after).as_str(), steps), ("#336699", undo + 1), "{effect} in {space}");
+        }
+    }
+}
+
+/// OK in the Color Picker of an effect's swatch without an edit changes nothing, also when the document gets another RGB
+/// profile meanwhile, in which the effect has another color on screen.
+#[test]
+fn an_unedited_color_picker_keeps_an_effect_s_color_under_a_new_rgb_profile() {
+    use vectorcraft_color::cms;
+
+    if !crate::testing::in_own_process("panels::appearance::tests::an_unedited_color_picker_keeps_an_effect_s_color_under_a_new_rgb_profile") {
+        return;
+    }
+    let mut app = app_with_a_selected_rectangle();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("effect.apply", json!({"effect": "stylize.outerGlow", "item": null, "params": {"color": "#2a7b9d"}})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = with_dialogs(app);
+    let stored = |panel: &Panel| {
+        let app = panel.app();
+        (node(&app).appearance.effects[0].params["color"].clone(), undo_steps(&app))
+    };
+    let (picker, opened) = press_color(&mut panel, "Color");
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    let (color, undo) = stored(&panel);
+    answer_color(&mut panel, picker, &opened);
+    assert_eq!(stored(&panel), (color, undo), "OK on the color it opened with");
+
+    let (picker, now) = press_color(&mut panel, "Color");
+    assert_ne!(now, opened, "the same numbers are another color in the new space");
+    answer_color(&mut panel, picker, &opened);
+    assert_eq!(stored(&panel), (json!(opened), undo + 1), "the same color, picked in the new space");
+}
+
+/// OK in the Color Picker of an effect's swatch edits that effect, of the object or of a fill, and not one that took its
+/// place. `ui.dialog.confirm` says why and keeps the picker open. The OK button closes it with the reason in the status
+/// bar and no undo step. Both give the reason in English, whatever language the interface has.
+#[test]
+fn the_color_picker_of_an_effect_refuses_effects_that_changed() {
+    use crate::i18n::{Lang, in_language};
+
+    for (item, rows) in [(None, vec![RowKey::Effect(0)]), (Some(0), vec![RowKey::Item(0), RowKey::ItemEffect(0, 0)])] {
+        let mut app = app_with_a_selected_rectangle();
+        for (effect, color) in [("stylize.outerGlow", "#ff8040"), ("stylize.innerGlow", "#2a7b9d")] {
+            app.run("effect.apply", json!({"effect": effect, "item": item, "params": {"color": color}})).unwrap();
+        }
+        app.ui.appearance_panel.open.extend(rows);
+        let mut panel = with_dialogs(app);
+        let (picker, opened) = press_color(&mut panel, "Color");
+        assert_eq!(opened, "#ff8040", "{item:?}");
+
+        panel.app().run("effect.remove", json!({"index": 0, "item": item})).unwrap();
+        let undo = undo_steps(&panel.app());
+        let dialogs = panel.app().dialogs().unwrap();
+        let params = json!({"dialog": picker.value().to_string()});
+        let refused = || dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&panel.app(), host, &params));
+        let reason = refused().expect_err("the effect is gone");
+        assert_eq!(in_language(Lang::PSEUDO, refused), Err(reason.clone()), "{item:?}");
+        assert_eq!(panel.app().picker_ids(), [picker], "{item:?}");
+        in_language(Lang::PSEUDO, || answer_color(&mut panel, picker, "#336699"));
+        let app = panel.app();
+        assert_eq!((app.ui.status.as_str(), undo_steps(&app)), (reason.as_str(), undo), "{item:?}");
+        let left = node(&app).appearance.effects_at(item).unwrap()[0].params["color"].clone();
+        assert_eq!(left, "#2a7b9d", "{item:?}");
+    }
+}
+
+/// A color picked for an effect that several objects share is the color of that effect in each object, wherever it is in
+/// that object's list, in one undo step. Their other effects stay as they are.
+#[test]
+fn a_color_picked_for_a_shared_effect_changes_it_in_each_object() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id.0;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [b], "effect": "stylize.innerGlow", "item": null, "params": {"color": "#ff8040"}})).unwrap();
+    app.run("effect.apply", json!({"ids": [a, b], "effect": "stylize.outerGlow", "item": null, "params": {"color": "#2a7b9d"}})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = with_dialogs(app);
+    let undo = undo_steps(&panel.app());
+    let (picker, _) = press_color(&mut panel, "Color");
+    answer_color(&mut panel, picker, "#336699");
+    let app = panel.app();
+    let colors: Vec<Vec<Value>> = effects_of_selection(&app).iter().map(|fx| fx.iter().map(|e| e.params["color"].clone()).collect()).collect();
+    assert_eq!(colors, [vec![json!("#336699")], vec![json!("#ff8040"), json!("#336699")]]);
+    assert_eq!(undo_steps(&app), undo + 1, "one undo step");
 }
 
 /// A plug-in's choice is a dropdown of the plug-in's own values, also when the parameter is
@@ -1261,7 +1416,7 @@ fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
         let values = editor_params(&e);
         let rows = editor_rows(&app, &e, &values);
         assert!(!rows.is_empty(), "{}: no rows", e.id);
-        let shown = fields_of(&rows, &values);
+        let shown = fields_of_params(&e.id, &rows, &values);
         let mut filled = shown.clone();
         craft::ui::patterns::form_dialogs::open_fields(&rows, &mut filled);
         assert_eq!(editor_edit(&e.id, &rows, &shown, &filled, None), (serde_json::Map::new(), None), "{}", e.id);

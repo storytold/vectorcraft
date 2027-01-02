@@ -48,7 +48,9 @@ pub use para_style::{
 };
 pub use runs::PATH_LEAD_MAX;
 pub(crate) use runs::reverse_from_end;
-pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
+pub use runs::{
+    INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, ShownText, TextKind, TextRun, TextStyleDef, TypeAntiAlias,
+};
 pub use source_lines::SourceLines;
 pub use source_spacing::{OpticalSpacing, SourceSpacing};
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};

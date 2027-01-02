@@ -1,5 +1,5 @@
 use super::super::{brush, plates};
-use super::art::{SymbolPdfs, element_name, sane};
+use super::art::{SymbolPdfs, element_name, links_by_object, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::{Dictionaries, OwnBrushes, StyleBrushes, StyleParts, appearance_from_art_style, part_of_art_style, same_fitted_place};
@@ -2090,7 +2090,7 @@ impl<'a> Reader<'a> {
             // It had no object to go to, and what it doesn't read matters to none.
         } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
             return self.leave_out_mask_owner(mask, owner_shows);
-        } else if self.leave_out_unread && self.after_unread_object {
+        } else if self.leave_out_unread && self.after_unread_object && !self.after_object {
             // It goes with its owner, which isn't read.
             return Ok(());
         } else if let Some(art) = &mask.art {
@@ -2176,7 +2176,7 @@ impl<'a> Reader<'a> {
         if mask.art.is_none() {
             kinds.push("opacity masks without readable art".into());
         }
-        if self.after_unread_object {
+        if self.after_unread_object && !self.after_object {
             self.record_unread_mask(kinds, owner_shows);
             return Ok(());
         }
@@ -2193,6 +2193,10 @@ impl<'a> Reader<'a> {
             return Err(super::super::unread_error(kinds.iter()));
         }
 
+        // What the owner is in, when that is a copy, lacks it once the frame closes.
+        if owner_shows && self.reads_copies(self.hidden_ids.contains(&owner.id)) {
+            self.missing.objects += 1;
+        }
         // Keep the owner in its frame until it closes so trailing state still refers to it.
         self.unread_mask_owners.insert(owner.id, kinds.clone());
         self.skip_if(owner_shows);
@@ -2204,7 +2208,7 @@ impl<'a> Reader<'a> {
     /// Record the unread art of a mask that was left out.
     fn record_unread_mask(&mut self, kinds: Vec<String>, owner_shows: bool) {
         for kind in kinds {
-            if !owner_shows || !self.shown() {
+            if !owner_shows || !self.containers_show() {
                 self.hidden_unread.insert(kind);
             } else if !self.defer_to_mask(&kind) && !self.mark_unread(kind.clone()) {
                 if let Some(op) = kind.strip_prefix('`').and_then(|op| op.strip_suffix('`')) {
@@ -3448,6 +3452,7 @@ impl<'a> Reader<'a> {
             unread: if left_out_kinds.is_some() { vec![] } else { self.unread.into_marks() },
             left_out_kinds,
             unread_elsewhere: self.unread_elsewhere,
+            unread_links: links_by_object(self.unread_links, &self.unlinked),
             type_fills: self.type_fills,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,

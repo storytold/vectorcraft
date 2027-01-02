@@ -124,6 +124,12 @@ pub fn ink_amount(v: f32) -> f32 {
 /// process plate, as PDF and EPS export write it; one linked to the Registration swatch prints its
 /// tint on every plate. A tint that is not a finite number prints no ink.
 pub fn inks(doc: &Document, c: &Cms, color: &Color, link: Link, intent: Intent) -> Inks {
+    inks_with(doc, link, || c.to_cmyk(color, intent))
+}
+
+/// [`inks`] of a color whose own process inks `separate` gives. It runs only for a color that prints them,
+/// and not for one that prints in the ink of its link.
+pub fn inks_with(doc: &Document, link: Link, separate: impl FnOnce() -> [f32; 4]) -> Inks {
     if let Some((REGISTRATION, tint)) = link {
         return Inks { cmyk: [ink_amount(tint); 4], spot: None, registration: true };
     }
@@ -137,7 +143,7 @@ pub fn inks(doc: &Document, c: &Cms, color: &Color, link: Link, intent: Intent) 
         }
         return Inks { cmyk, spot: Some((name.to_string(), tint)), registration: false };
     }
-    Inks { cmyk: c.to_cmyk(color, intent), spot: None, registration: false }
+    Inks { cmyk: separate(), spot: None, registration: false }
 }
 
 /// Process plates a colour prints together with its spot tint (C, M, Y, K, 0..1): a gradient
@@ -150,7 +156,13 @@ pub type StopPlates = Option<[f32; 4]>;
 /// over that plate's amount, in print separations and in the gradients PDF and EPS export write in
 /// several inks. A plate amount that is not a finite number prints no ink.
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
-    let mut ink = inks(doc, c, color, link, intent);
+    stop_inks_with(doc, link, plates, || c.to_cmyk(color, intent))
+}
+
+/// [`stop_inks`] of a color whose own process inks `separate` gives. It runs only for a color that prints
+/// them, as in [`inks_with`].
+pub fn stop_inks_with(doc: &Document, link: Link, plates: StopPlates, separate: impl FnOnce() -> [f32; 4]) -> Inks {
+    let mut ink = inks_with(doc, link, separate);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {
         ink.cmyk = plates_with(name, *tint, p);
     }
@@ -753,6 +765,30 @@ mod tests {
         assert_eq!(ink(Some(("Gold", -1.0))).on_plate("Gold"), 0.0);
         assert_eq!(ink(Some((REGISTRATION, 2.0))).cmyk, [1.0; 4]);
         assert_eq!(ink(Some((REGISTRATION, -1.0))).cmyk, [0.0; 4]);
+    }
+
+    /// The process inks of a color are asked for only when it prints them.
+    #[test]
+    fn a_color_in_the_ink_of_its_link_is_not_separated() {
+        let d = gold_doc();
+        let own = [0.1, 0.2, 0.3, 0.4];
+        let printed = |link: Link, plates: StopPlates| {
+            let mut asked = 0;
+            let separate = || {
+                asked += 1;
+                own
+            };
+            (stop_inks_with(&d, link, plates, separate), asked)
+        };
+        let process = Inks { cmyk: own, spot: None, registration: false };
+        let registration = Inks { cmyk: [0.5; 4], spot: None, registration: true };
+        for plates in [None, Some([0.25, 0.0, 0.4, 0.0])] {
+            assert_eq!(printed(None, plates), (process.clone(), 1), "{plates:?}");
+            assert_eq!(printed(Some(("Teal", 0.5)), plates), (process.clone(), 1), "a process swatch, {plates:?}");
+            let spot = Inks { cmyk: plates.unwrap_or_default(), spot: Some(("Gold".into(), 0.5)), registration: false };
+            assert_eq!(printed(Some(("Gold", 0.5)), plates), (spot, 0), "{plates:?}");
+            assert_eq!(printed(Some((REGISTRATION, 0.5)), plates), (registration.clone(), 0), "{plates:?}");
+        }
     }
 
     #[test]

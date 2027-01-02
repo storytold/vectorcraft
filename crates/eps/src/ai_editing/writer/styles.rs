@@ -3369,6 +3369,7 @@ impl Writer<'_> {
     /// opacity masks' art). So is type of its own in a symbol's art, in an instance written as its art
     /// and in an envelope's contents, and a brushed path of a placed file's art ([`Self::placed_brushed`]).
     /// `graph`: `n` is a graph written with its records. False, for the caller to write it without one.
+    #[inline(never)]
     pub(super) fn placed_with_style(&mut self, n: &Node, graph: bool) -> bool {
         if self.clip.is_none() && self.placed_brushed(n) {
             return true;

@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
 use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
+use vectorcraft_engine::{CHANGED_ON_DISK, READ_ONLY_LOCATION};
 use vectorcraft_eps::{UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS};
 
 pub use craft::i18n::Lang;
@@ -718,7 +719,8 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `the default printer`. A part that starts with `{` is translated only when it is a whole message
 /// with an exact entry. A part that starts with `[` is translated when it has an exact entry, such as
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
-/// such as an effect's refusal ``[0] `id`: {why}``.
+/// such as an effect's refusal ``[0] `id`: {why}``. The code that starts an error for a client that reads
+/// it ([`READ_ONLY_LOCATION`], [`CHANGED_ON_DISK`]) is left out.
 pub fn message(lang: Lang, s: &str) -> String {
     message_in(i18n(), lang, s)
 }
@@ -729,6 +731,7 @@ fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
 
 /// [`message_in`] without the look for a job's failure ([`job_failure`]).
 fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
+    let s = [READ_ONLY_LOCATION, CHANGED_ON_DISK].into_iter().find_map(|code| s.strip_prefix(code)?.strip_prefix(": ")).unwrap_or(s);
     if let Some(shown) = script_file_message(lang, s) {
         return shown;
     }

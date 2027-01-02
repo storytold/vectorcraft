@@ -569,6 +569,84 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     assert_eq!(doc(&h), before);
 }
 
+/// The swatch of the custom shading color shows the color that the solid is shaded with, and OK shades the solid with
+/// the color picked for it, to the nearest of the 256 steps a channel that the setting's `#rrggbb` has. Both hold where
+/// the working space is wider than sRGB. There, the color picker's OK keeps a color outside sRGB that it did not change,
+/// also when the document got another RGB profile while the picker was open. On every page `ui.dialog.set` takes
+/// `#rrggbb` text of the working space, a display color and `null` for the default, and refuses other numbers.
+#[test]
+fn the_custom_shading_color_swatch_takes_the_picked_color() {
+    use craft::ui::dialog::StackDialog as _;
+    use vectorcraft_color::{Color, cms};
+
+    use super::super::{row_color, three_d};
+
+    if !crate::testing::in_own_process("dialogs::revolve::tests::the_custom_shading_color_swatch_takes_the_picked_color") {
+        return;
+    }
+    let shaded = |space: &str, color: &str| {
+        let mut app = app_with(SQUARE);
+        app.run("edit.assignProfile", json!({"rgb": space})).unwrap();
+        let params = json!({"surface": "plastic", "shadingColor": "custom", "shadingCustom": color});
+        app.run("effect.apply", json!({"effect": CLASSIC_EXTRUDE, "item": null, "params": params})).unwrap();
+        let mut h = opened(app, json!({"effect": CLASSIC_EXTRUDE, "index": 0, "item": null}));
+        h.set("__page", json!("lighting"));
+        h
+    };
+    for space in [cms::SRGB, cms::DISPLAY_P3] {
+        let mut h = shaded(space, "#2a7b9d");
+        let shading = Color::from_hex("#2a7b9d").unwrap();
+        assert_eq!(shading.to_hex() == "#2a7b9d", space == cms::SRGB, "{space}");
+        assert_eq!(color_well(&h), Some(shading.to_hex()), "{space}");
+
+        let picker = press_light_color(&mut h);
+        answer_light_color(&mut h, picker, "#336699");
+        h.ok();
+        let shading = stored(&h, CLASSIC_EXTRUDE)["shadingCustom"].clone();
+        let [r, g, b, _] = Color::from_hex(shading.as_str().unwrap()).unwrap().to_rgba8(1.0);
+        let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+        assert!(apart <= 2, "{space}: {shading} shades the solid with {r}, {g}, {b}");
+    }
+    let mut h = shaded(cms::DISPLAY_P3, "#00ff00");
+    let shown = color_well(&h).expect("the swatch shows a color");
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, &shown);
+    h.ok();
+    assert_eq!(stored(&h, CLASSIC_EXTRUDE)["shadingCustom"], "#00ff00");
+
+    let mut h = shaded(cms::DISPLAY_P3, "#2a7b9d");
+    h.set("preview", json!(false));
+    let picker = press_light_color(&mut h);
+    h.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    let (dialogs, ctx) = (h.app().dialogs().unwrap(), h.fixture.ctx().clone());
+    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)));
+    h.settle();
+    assert_eq!(h.json("shadingCustom"), "#2a7b9d");
+    assert_eq!(color_well(&h).as_deref(), Some("#2a7b9d"));
+    h.ok();
+    assert_eq!(stored(&h, CLASSIC_EXTRUDE)["shadingCustom"], "#2a7b9d");
+
+    let mut h = shaded(cms::DISPLAY_P3, "#2a7b9d");
+    let expected = row_color::stored_text([0.2, 0.4, 0.6]);
+    for page in ["lighting", "object"] {
+        h.set("__page", json!(page));
+        h.set("shadingCustom", Value::Null);
+        let reset = h.json("shadingCustom");
+        assert!(reset.is_null() || reset == "#000000", "{page}: {reset}");
+        h.set("shadingCustom", json!("#3366AA"));
+        assert_eq!(h.json("shadingCustom"), "#3366AA", "{page}");
+        h.set("shadingCustom", json!([0.2, 0.4, 0.6]));
+        assert_eq!(h.json("shadingCustom"), expected, "{page}");
+        let ctx = h.fixture.ctx().clone();
+        let set = three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "shadingCustom", json!([0, 1, 2])));
+        let error = set.unwrap().unwrap_err();
+        assert!(error.contains("shadingCustom") && error.contains("from 0 to 1"), "{page}: {error}");
+        assert_eq!(h.json("shadingCustom"), expected, "{page}");
+    }
+    h.ok();
+    assert_eq!(stored(&h, CLASSIC_EXTRUDE)["shadingCustom"], expected);
+}
+
 /// Resets the light setting `name` with Delete on its focused slider. A dialog's stacked slider rows have no reset dot;
 /// the 3D and Materials panel's rows do.
 fn reset_slider(h: &mut ThreeD, name: &str) {

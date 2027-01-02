@@ -418,10 +418,15 @@ impl<L: LibraryFile> Libraries<L> {
                 None if untitled && device_file_name(e.lib.name()) => None,
                 None => Some(e.lib.name().to_string()),
             };
+            // A case variant of the file that is listed (`com¹-.gpl` for `COM¹-.gpl`) is not the file
+            // itself on a case-sensitive file system, so an unreadable file at the exact name is still held.
             let file_key = file.to_lowercase();
-            let on_disk = library_files(&dir, L::EXTS).iter().any(|p| file_name(p).to_lowercase() == file_key);
+            let on_disk_names = library_files(&dir, L::EXTS);
+            let on_disk = on_disk_names.iter().any(|p| file_name(p).to_lowercase() == file_key);
             let listed = self.extra.iter().any(|e| e.info.category == "user" && e.info.id.to_lowercase() == id);
-            let unread = on_disk && !listed && (device(name) || device_file_name(stem(&file)));
+            let on_disk_exact = on_disk_names.iter().any(|p| file_name(p) == file);
+            let listed_exact = self.extra.iter().any(|e| e.info.category == "user" && e.path.as_deref().is_some_and(|p| file_name(p) == file));
+            let unread = (device(name) || device_file_name(stem(&file))) && ((on_disk && !listed) || (on_disk_exact && !listed_exact));
             let held = unread
                 || self.extra.iter().any(|e| {
                     e.info.id.to_lowercase() == id

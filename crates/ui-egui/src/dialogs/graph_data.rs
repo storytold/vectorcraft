@@ -488,7 +488,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     for action in actions {
         match action {
             Action::Import => {
-                let request = PickRequest::open("document").filter("Text", &["txt", "tsv", "csv"]);
+                let request = PickRequest::open("document").filter(file_asks::filter_name(crate::i18n::current(), "Text"), &["txt", "tsv", "csv"]);
                 let owner = import_owner.clone();
                 let current = import_owner.clone();
                 file_asks::ask_while(

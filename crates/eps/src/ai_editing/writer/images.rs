@@ -1081,7 +1081,8 @@ impl Writer<'_> {
     /// Return false if the whole copy exceeds the image data limit. [`Self::image_data_fits`] counts
     /// one missing image object and the additional bytes. The caller discards the window and
     /// counts its bytes and clipping objects with [`Self::discard_image_window`].
-    pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
+    #[inline(never)]
+    pub(super) fn write_whole(&mut self, w: &Windowed) -> bool {
         let window = self.payloads.size(w.payload);
         let samples = &w.samples.0;
         if !self.image_data_fits(samples.raster_bytes(samples.width, samples.height).saturating_sub(window)) {

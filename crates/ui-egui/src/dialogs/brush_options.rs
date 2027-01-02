@@ -419,7 +419,7 @@ pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -
     let st = app.session.active().ok_or("no document open")?;
     let patterns = pattern_snapshot(&st.doc);
     let title: String = ty.chars().take(1).flat_map(char::to_uppercase).chain(ty.chars().skip(1)).collect();
-    let name = vectorcraft_brush::unique_name(&vectorcraft_brush::library(&st.doc), &format!("New {title} Brush"));
+    let name = vectorcraft_brush::unique_name(&st.doc, &vectorcraft_brush::library(&st.doc), &format!("New {title} Brush"));
     let mut def = json!({ "name": name, "type": ty });
     let art_key = match ty {
         "scatter" | "art" => Some("art"),

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_testkit::ai;
 use vectorcraft_testkit::invariants::json_approx_eq;
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane, attached_roots, attachment};
 
 use crate::*;
@@ -384,4 +385,38 @@ fn a_file_that_opens_from_its_page_has_the_grid_of_its_layers() {
             assert!(json_approx_eq(&got, &want, 1e-9), "{name} {params}: {got}, not {want}");
         }
     }
+}
+
+/// A file of several pages that opens from them has its grid only when the trim box is at one place in all of
+/// them: the grid is the whole document's.
+#[test]
+fn a_file_that_opens_from_several_pages_has_a_grid_when_their_trim_boxes_are_at_one_place() {
+    let board = |x: u32| {
+        let right = x + 200;
+        format!(
+            "%_/Dictionary :\n%_{x} 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n\
+             %_{right} 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n"
+        )
+    };
+    let start = "%_/Document :\n%_/Dictionary :\n";
+    let boards = format!("{start}%_/Array :\n{}{}%_; (ArtboardArray) ,\n", board(0), board(300));
+    let data = ai::perspective_file(&ai::two_point_grid(), "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n").replacen(start, &boards, 1);
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let private = format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2));
+    // A page whose art box is as large as its trim box and `by` points to the right of it.
+    let page = |by: f64, entries: &str| PdfPage {
+        trim: Some([30.0, 30.0, 230.0, 130.0]),
+        art: Some([30.0 + by, 30.0, 230.0 + by, 130.0]),
+        entries: entries.into(),
+        ..PdfPage::new(260.0, 160.0, "1 0 0 rg 60 70 5 5 re f")
+    };
+    let origin = |second: f64| {
+        let file = pdf_with(&[page(10.0, &private), page(second, "")], &[&stream], None);
+        let (s, r) = opened_file("pages.ai", &file, json!({"cropTo": "art"}));
+        assert!(r["warnings"].to_string().contains("layers weren't read"), "{r}");
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+        grid(&s).map(|g| Point::new(g.origin[0], g.origin[1]))
+    };
+    near_point(origin(10.0), (90.0, 80.0), "the grid's origin, moved as the art");
+    assert_eq!(origin(-10.0), None, "the grid would be 20 points off the art of the second page");
 }

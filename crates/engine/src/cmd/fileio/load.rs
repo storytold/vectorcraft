@@ -417,16 +417,18 @@ fn through_editing_data(
 }
 
 /// `layers`, the editor's copy of the art of a `.ai`, with what the import of its PDF part `pdf` tells of the
-/// pages: their units, where the first one's trim box came in (`trim`) and which of them drew each object.
+/// pages: their units, where the first one's trim box came in (`trim`), whether it is at another place in one
+/// of the others (`apart`) and which of them drew each object.
 fn beside_pages(
     layers: vectorcraft_eps::AiLayers,
     pdf: Option<&vectorcraft_pdf::Opened>,
-    trim: Option<craft_geom::Affine>,
+    (trim, apart): (Option<craft_geom::Affine>, bool),
     art_pages: vectorcraft_pdf::ArtPages,
 ) -> vectorcraft_eps::AiLayers {
     layers
         .with_page_units(pdf.map_or_else(Vec::new, |o| o.user_units(None)))
         .with_pdf_trim(trim, pdf.map(vectorcraft_pdf::Opened::unrotated_trim_sizes))
+        .with_trims_apart(apart)
         .with_art_pages(art_pages)
 }
 
@@ -455,9 +457,12 @@ fn pdf_part_again(
     }
     let layers = editing_copy(opened, opts).map(|copy| {
         let layers = vectorcraft_eps::AiLayers::decoded(copy).with_page_widths(widths());
-        beside_pages(layers, Some(opened), imported.graphic_style_trim_transform, imported.art_pages)
+        beside_pages(layers, Some(opened), (imported.graphic_style_trim_transform, imported.trims_apart), imported.art_pages)
     });
-    vectorcraft_eps::ai_pdf_part_again(layers, imported.document, warnings, imported.user_unit, opts.legacy_names).map_err(|_| EngineError::Cancelled)
+    let (mut doc, mut warnings) = vectorcraft_eps::ai_pdf_part_again(layers, imported.document, warnings, imported.user_unit, opts.legacy_names)
+        .map_err(|_| EngineError::Cancelled)?;
+    imported.links.add_to(&mut doc, &mut warnings);
+    Ok((doc, warnings))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
@@ -2405,7 +2410,8 @@ fn loaded(
                         // pages that draw nothing at all: there is no page art to check the layers
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
-                        // decoded draws nothing either): its notes are at most the page's own.
+                        // decoded draws nothing either): its notes are at most the page's own. A link is no
+                        // art, and the warning for those left out is in `r.links`.
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -2418,7 +2424,7 @@ fn loaded(
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read, mismatch) = match alone {
+                        let (mut doc, mut warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true, false)
@@ -2434,7 +2440,7 @@ fn loaded(
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
-                                        beside_pages(layers, opened.as_ref().ok(), r.graphic_style_trim_transform, r.art_pages)
+                                        beside_pages(layers, opened.as_ref().ok(), (r.graphic_style_trim_transform, r.trims_apart), r.art_pages)
                                             .with_bounding_source(r.bounding_source)
                                             .with_srgb_but(r.srgb_but, r.apart)
                                     });
@@ -2443,6 +2449,11 @@ fn loaded(
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
+                        // The objects of the editor's copy have their own links as URLs, also those that
+                        // take type or art from the pages. Links left out of the pages are no loss to them.
+                        if !read {
+                            r.links.add_to(&mut doc, &mut warnings);
+                        }
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
@@ -4419,7 +4430,10 @@ fn finish_type(
         fit_leading(&mut loaded.doc, line_heights);
     }
     redraw_dimensions(&mut loaded.doc);
-    let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    let mut notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    // In the fonts the document opens with, and the frames as it ends up with them.
+    notes.extend(crate::cmd::typecmd::hidden_text_warning(&loaded.doc, loaded.doc.layers.iter().map(|l| &**l), true));
+    loaded.doc.text_shown.clear();
     add_type_notes(&mut loaded.warnings, notes);
     Ok(fonts)
 }

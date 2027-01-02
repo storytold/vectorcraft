@@ -1600,6 +1600,37 @@ pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixm
     image_pixmap(img)
 }
 
+/// The decoding state of this thread that [`crate::carry`] carries to another thread of the same
+/// operation: the failures, and the images refused for room or for their inks.
+#[derive(Clone)]
+pub(crate) struct DecodeState {
+    failures: u64,
+    no_room: BTreeMap<Arc<str>, u64>,
+    missing: BTreeMap<u64, u64>,
+    inks_refused: u64,
+    inks_unread: u64,
+}
+
+/// This thread's [`DecodeState`].
+pub(crate) fn decode_state() -> DecodeState {
+    DecodeState {
+        failures: DECODE_FAILURES.get(),
+        no_room: NO_ROOM.with_borrow(|no_room| (**no_room).clone()),
+        missing: MISSING.with_borrow(|missing| (**missing).clone()),
+        inks_refused: INKS_REFUSED.get(),
+        inks_unread: INKS_UNREAD.get(),
+    }
+}
+
+/// Puts `state` on this thread.
+pub(crate) fn set_decode_state(state: &DecodeState) {
+    DECODE_FAILURES.set(state.failures);
+    NO_ROOM.replace(Rc::new(state.no_room.clone()));
+    MISSING.replace(Rc::new(state.missing.clone()));
+    INKS_REFUSED.set(state.inks_refused);
+    INKS_UNREAD.set(state.inks_unread);
+}
+
 /// Count `n` images that couldn't be decoded on this thread ([`decode_failures`]).
 /// [`decode_pixmap_or_why`] and [`decode_pixmap_fit`] count each failure, the renderer counts an image
 /// whose pixels the document doesn't hold, and a raster kept in a cache counts the failures it was

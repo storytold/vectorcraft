@@ -347,7 +347,8 @@ impl Exporter<'_> {
             self.row_parts(&shape, parts);
         }
         self.row_parts(n, parts);
-        parts.several |= !t.ruby.is_empty();
+        // Color glyphs and inline graphics can have a blend mode of their own, as characters that darken have.
+        parts.several |= !t.ruby.is_empty() || t.runs.iter().any(|r| r.style.outlines_darken);
         for r in &t.runs {
             if run_paints(r) {
                 self.character_parts(&r.style, r.style.underline || r.style.strikethrough, parts);
