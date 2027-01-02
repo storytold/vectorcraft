@@ -313,22 +313,23 @@ impl PerspectiveGrid {
 
     /// After merging `patch` over `old`: a new viewing angle, viewing distance or type moves the
     /// vanishing points around the old station point (unless the patch places them), and
-    /// `distance` reads the station's. A patch that keeps all of these keeps their numbers, which
-    /// could differ in the last digit when calculated again.
+    /// `distance` reads the station's. An angle or a distance that is kept leaves the numbers as they
+    /// are: calculated again, they could differ in the last digit.
     pub(super) fn reconcile(&mut self, old: &Self, patch: &Value) {
-        let viewer = |g: &Self| (g.kind, g.angle, g.distance, g.vp_left, g.vp_right);
-        if viewer(self) == viewer(old) {
-            return;
-        }
         let has = |k: &str| patch.get(k).is_some();
-        let camera = self.angle != old.angle || self.distance != old.distance && self.kind != 1;
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+        let st = old.station();
+        let turned = has("angle") && (self.angle.is_none() || self.angle != old.angle);
+        let camera = turned || has("distance") && self.kind != 1 && !same(self.distance, st.distance);
         if !(has("vpLeft") || has("vpRight")) && (camera || self.kind != old.kind) {
-            let st = old.station();
             let st = Station { distance: if has("distance") { self.distance } else { st.distance }, ..st };
             self.set_station(st, self.viewing_angle());
         }
         if self.kind != 1 && self.angle.is_some() && self.vp_right > self.vp_left {
-            self.distance = self.station().distance;
+            let distance = self.station().distance;
+            if !same(self.distance, distance) {
+                self.distance = distance;
+            }
         }
     }
 
@@ -461,6 +462,18 @@ mod tests {
             assert_eq!(g.merged(&viewer).unwrap(), g);
             assert_eq!(g.merged(&json!({"angle": g.angle, "distance": g.distance})).unwrap(), g);
         }
+    }
+
+    /// A stored distance that is not the one from the vanishing points is replaced at the next change. Asked for, it
+    /// moves the vanishing points.
+    #[test]
+    fn a_stored_distance_that_is_out_of_date_is_replaced_or_applied() {
+        let g = PerspectiveGrid::normal(2, AB);
+        let old = PerspectiveGrid { distance: 0.75 * g.distance, ..g.clone() };
+        let locked = old.merged(&json!({"locked": true})).unwrap();
+        assert!((locked.distance - g.distance).abs() < 1e-9 && locked.vp_left == g.vp_left, "{locked:?}");
+        let asked = old.merged(&json!({"distance": old.distance})).unwrap();
+        assert!((asked.station().distance - old.distance).abs() < 1e-9 && asked.vp_left > g.vp_left, "{asked:?}");
     }
 
     #[test]
