@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps, also the one before text that does not fit, become forced line breaks (U+2028), which keep their paragraphs as they are, the hyphens of hyphenated words become text, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps, also the one before text that does not fit, become forced line breaks (U+2028), which keep their paragraphs as they are, the hyphens of hyphenated words become text, a frame of threaded text leaves its thread with the text it holds, with its indents, bullets and numbers, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -1372,8 +1372,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let TextKind::Area { frame } = &t.kind else { continue };
             let fb = frame.bounds().unwrap_or_default();
-            // Point type is in no thread: its first paragraph starts in it.
-            t.set_first_para_continues(false);
+            // Point type is in no thread: it leaves the one it is in with the look its text has there.
+            super::threads::part_from_thread(t);
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             // The lines are in line space; the frame's bounds are taken there too.
             let fb = lay.line_xf.inverse().transform_rect_bbox(fb);

@@ -1248,6 +1248,25 @@ fn single_line_composer_is_greedy() {
     }
 }
 
+/// Area type keeps the characters that a word joiner holds together on one line, with every composer.
+#[test]
+fn a_word_joiner_keeps_its_word_on_one_line_of_area_type() {
+    for composer in [Composer::SingleLine, Composer::EveryLine, Composer::StandardSingleLine, Composer::StandardEveryLine] {
+        let lines = |text: &str| {
+            let mut t = area(text, style(30.0), Rect::new(0.0, 0.0, 160.0, 200.0), Justify::Left);
+            t.para.composer = composer;
+            line_texts(&t, &layout(db(), &t))
+        };
+        assert_eq!(lines("is well-known"), ["is well-", "known"], "{composer:?}");
+        assert_eq!(lines("see one/other"), ["see one/", "other"], "{composer:?}");
+        for joiner in ['\u{2060}', '\u{FEFF}'] {
+            let (known, other) = (format!("well-{joiner}known"), format!("one{joiner}/{joiner}other"));
+            assert_eq!(lines(&format!("is {known}")), ["is", known.as_str()], "{composer:?} {joiner:?}");
+            assert_eq!(lines(&format!("see {other}")), ["see", other.as_str()], "{composer:?} {joiner:?}");
+        }
+    }
+}
+
 #[test]
 fn hyphenation_rules() {
     assert_eq!(hyphen::hyphenate_word("typography"), "typo-gra-phy");

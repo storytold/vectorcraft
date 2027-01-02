@@ -46,6 +46,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             word_end: false,
             keeps_word: false,
             keeps_next: false,
+            joins_next: false,
             lead: 0.0,
             proportional: false,
             vpal: None,
@@ -2159,6 +2160,128 @@ fn bunri_kinshi_progresses_with_an_overlong_pair_and_no_break() {
     let text = "あ〳〵い」";
     assert_eq!(line(text, &pairs(text, false), 0, 46.5, Kinsoku::Hard, PushInFirst), 5);
     assert_eq!(line(text, &pairs(text, true), 0, 46.5, Kinsoku::Hard, PushInFirst), 3);
+}
+
+/// [`full_width`] with the ends that a word joiner or a no-break character keeps lines off marked.
+fn joined(text: &str) -> Vec<SGlyph> {
+    let mut glyphs = full_width(text);
+    mark_joined_ends(text, 0, &mut glyphs);
+    glyphs
+}
+
+/// The word joiner and the byte order mark, which has the same line breaking class.
+const JOINERS: [char; 2] = ['\u{2060}', '\u{FEFF}'];
+
+/// Where the every-line composer may end a line of `text` with Kinsoku Shori None.
+fn joined_candidates(text: &str) -> Vec<usize> {
+    candidates(text, &joined(text), None, Kinsoku::None).iter().map(|b| b.end).collect()
+}
+
+/// A word joiner keeps a line from ending before it and after it (UAX #14, LB11), also with spaces
+/// before it. A line still ends after a space behind it, and before it after a forced line break
+/// (LB4) or a zero width space and the spaces behind that (LB8).
+#[test]
+fn no_line_ends_next_to_a_word_joiner() {
+    let none = Vec::<usize>::new();
+    for joiner in JOINERS {
+        for c in ['-', '/', '\u{2010}', '\u{2013}', '\u{2014}', '\u{AD}', '一', ' ', '\t'] {
+            assert_eq!(joined_candidates(&format!("a{c}b")), [2], "{c:?} alone");
+            assert_eq!(joined_candidates(&format!("a{c}{joiner}b")), none, "{joiner:?} after {c:?}");
+            assert_eq!(joined_candidates(&format!("a{joiner}{c}b")), [3], "{joiner:?} before {c:?}");
+        }
+        assert_eq!(joined_candidates(&format!("one{joiner}/{joiner}other")), none, "{joiner:?} on both sides");
+        assert_eq!(joined_candidates(&format!("a-{joiner} b")), [4], "{joiner:?} before a space");
+        assert_eq!(joined_candidates(&format!("a-  {joiner}b")), none, "{joiner:?} after spaces");
+        assert_eq!(joined_candidates(&format!("a\u{2028}{joiner}b")), [2], "{joiner:?} after a forced line break");
+        assert_eq!(joined_candidates(&format!("a\u{200B}{joiner}b")), [2], "{joiner:?} after a zero width space");
+        assert_eq!(joined_candidates(&format!("a\u{200B} {joiner}b")), [3], "{joiner:?} after a zero width space and a space");
+    }
+}
+
+/// A no-break space, a narrow no-break space and a non-breaking hyphen keep a line from ending before
+/// them (UAX #14, LB12a), except after a space or a hyphen.
+#[test]
+fn a_line_ends_before_a_no_break_character_only_after_a_space_or_a_hyphen() {
+    for c in ['\u{A0}', '\u{202F}', '\u{2011}'] {
+        for before in ['/', '\u{2013}', '\u{2014}', '一'] {
+            assert_eq!(joined_candidates(&format!("a{before}{c}b")), Vec::<usize>::new(), "{c:?} after {before:?}");
+        }
+        for before in ['-', '\u{2010}', '\u{AD}', ' '] {
+            assert_eq!(joined_candidates(&format!("a{before}{c}b")), [2], "{c:?} after {before:?}");
+        }
+        assert!(!joined(&format!("a-\u{0301}{c}b"))[2].joins_next, "{c:?} after a hyphen and combining mark");
+        assert!(joined(&format!("a/\u{0301}{c}b"))[2].joins_next, "{c:?} after a slash and combining mark");
+    }
+}
+
+/// Both composers take the characters that a word joiner or a no-break character holds together to
+/// the next line, and measure them as one word. Such a word that is longer than its line breaks where
+/// the line is full.
+#[test]
+fn both_composers_keep_joined_characters_on_one_line() {
+    let end = |text: &str, width: f64| {
+        let (glyphs, push_out) = (joined(text), KinsokuShoriType::PushOutOnly);
+        break_line(text, &glyphs, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::None, push_out, false, false, &[], None)
+    };
+    let word = |text: &str| breaking::word_width(&joined(text), 0, &[], Kinsoku::None, Burasagari::None);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
+    assert_eq!((end("xx a-b", 55.0), end("xx a/b", 55.0)), ((5, false), (5, false)), "nothing joined: the line is filled");
+    assert_eq!((word("a-b c"), word("a/b c")), (20.0, 20.0));
+    for held in ["a-\u{2060}b", "a-\u{FEFF}b", "a/\u{A0}b", "a/\u{202F}b", "a/\u{2011}b"] {
+        let text = format!("xx {held}");
+        assert_eq!(end(&text, 55.0), (3, false), "{held:?}: the single-line composer");
+        let (glyphs, cands) = (joined(&text), candidates(&text, &joined(&text), None, Kinsoku::None));
+        let lines = compose(&glyphs, &|_| 55.0, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params);
+        assert_eq!(lines, Some(vec![(3, false), (7, false)]), "{held:?}: the every-line composer");
+        assert_eq!(word(&format!("{held} c")), 40.0, "{held:?}: its width");
+        assert_eq!(end(held, 35.0), (3, false), "{held:?}: longer than the line");
+    }
+}
+
+/// The letters after a word joiner are a word of their own for hyphenation, in both composers.
+#[test]
+fn a_word_after_a_word_joiner_is_hyphenated() {
+    let opts = HyphenationOptions::default();
+    let english = |text: &str| {
+        let mut glyphs = joined(text);
+        for glyph in &mut glyphs {
+            glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+        }
+        glyphs
+    };
+    let ends = |text: &str| -> Vec<(usize, bool)> {
+        candidates(text, &english(text), Some(&opts), Kinsoku::None).iter().map(|b| (b.end, b.hyphen > 0.0)).collect()
+    };
+    let end = |text: &str, width: f64| {
+        let (glyphs, hyphenate, push_out) = (english(text), Some((&opts, 0.0)), KinsokuShoriType::PushOutOnly);
+        break_line(text, &glyphs, 0, width, &[], 36.0, 0.0, hyphenate, Burasagari::None, Kinsoku::None, push_out, false, false, &[], None)
+    };
+    assert_eq!((ends("xx-happen"), end("xx-happen", 70.0)), (vec![(3, false), (6, true)], (6, true)), "hap-pen");
+    for (hyphen, joiner) in ['-', '\u{AD}'].into_iter().flat_map(|hyphen| JOINERS.map(|joiner| (hyphen, joiner))) {
+        let text = format!("xx{hyphen}{joiner}happen");
+        assert_eq!((ends(&text), end(&text, 80.0)), (vec![(7, true)], (7, true)), "{joiner:?} after {hyphen:?}");
+    }
+}
+
+/// Burasagari hangs no mark that a word joiner follows, and no Kinsoku Shori Type pushes one in: the
+/// line would end before the joiner.
+#[test]
+fn a_mark_before_a_word_joiner_neither_hangs_nor_is_pushed_in() {
+    use KinsokuShoriType::{PushInFirst, PushOutFirst, PushOutOnly};
+    let end = |text: &str, width: f64, burasagari: Burasagari, kinsoku: Kinsoku, ty: KinsokuShoriType| {
+        break_line(text, &joined(text), 0, width, &[], 36.0, 0.0, None, burasagari, kinsoku, ty, false, false, &[], None).0
+    };
+    let full = "一二三四五六七八九十一二三四五」";
+    assert_eq!(end(&format!("{full}六"), 150.0, Burasagari::None, Kinsoku::Hard, PushInFirst), 16, "」 alone is pushed in");
+    for joiner in JOINERS {
+        for burasagari in [Burasagari::Standard, Burasagari::Forced] {
+            assert_eq!(end("一、二", 10.0, burasagari, Kinsoku::None, PushOutOnly), 2, "{burasagari:?}: 、 alone hangs");
+            assert_eq!(end(&format!("一、{joiner}二"), 10.0, burasagari, Kinsoku::None, PushOutOnly), 1, "{burasagari:?} {joiner:?}");
+        }
+        for ty in [PushInFirst, PushOutFirst, PushOutOnly] {
+            assert_eq!(end(&format!("{full}{joiner}六"), 150.0, Burasagari::None, Kinsoku::Hard, ty), 14, "{ty:?} {joiner:?}");
+        }
+    }
 }
 
 /// A custom Kinsoku Shori set (Type › Kinsoku Shori Settings…) with these categories.

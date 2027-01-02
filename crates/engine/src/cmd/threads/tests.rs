@@ -718,8 +718,9 @@ fn first_line(s: &Session, id: u64) -> (bool, f64, usize) {
 
 /// A paragraph's first-line indent and bullet belong to its first line, in the frame it starts
 /// in: the frame it continues into starts at its left indent, without the bullet. Re-flowing,
-/// saving and opening keep it. In a frame that is no longer threaded and in a copy of a frame,
-/// the first paragraph has its first-line indent and bullet.
+/// saving and opening keep it, and so does a frame that Remove Threading or point type takes out of
+/// its thread. In a copy of a frame and in a frame that gets the whole story, the first paragraph
+/// has its first-line indent and bullet.
 #[test]
 fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_indent_or_bullet() {
     let (mut s, a, b) = setup();
@@ -794,10 +795,10 @@ fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_in
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
     assert_eq!((threads(&s), first_line(&s, b)), (vec![vec![a, b]], (true, 0.0, 0)));
-    // Remove Threading: each frame keeps its text, and its first paragraph starts in it.
+    // Remove Threading: each frame keeps its text, and its first line stays at the left indent.
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     s.execute("text.thread.remove", &json!({})).unwrap();
-    assert_eq!(first_line(&s, b), (false, 24.0, 0));
+    assert_eq!(first_line(&s, b), (false, 0.0, 0));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(first_line(&s, b), (true, 0.0, 0));
     // Released, the frame is empty and starts the next text typed into it as a paragraph.
@@ -814,8 +815,8 @@ fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_in
     assert!(threads(&s).is_empty() && text(&s, a).is_empty());
     assert_eq!(first_line(&s, b), (false, 24.0, 0));
     s.execute("edit.undo", &json!({})).unwrap();
-    // Converted to point type, it is in no thread, and its first line starts at the indent where
-    // the frame's left edge was.
+    // Converted to point type, it is in no thread, and its first line starts where the frame's left
+    // edge was.
     let left = frame_box(&s, b).x0;
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     s.execute("type.convertToPointType", &json!({})).unwrap();
@@ -825,7 +826,7 @@ fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_in
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let g = lay.glyphs.iter().find(|g| g.len > 0).unwrap();
         let x = (t.xf * g.origin).x - left;
-        assert!((x - 24.0).abs() < 1e-6, "{x}");
+        assert!(x.abs() < 1e-6, "{x}");
     }
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(first_line(&s, b), (true, 0.0, 0));
@@ -902,12 +903,12 @@ fn a_thread_copied_without_its_wrap_object_is_centered_as_it_flows_alone() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
 }
 
-/// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
-/// in no thread starts its paragraph with the first-line indent; a frame after one that ends
-/// inside the paragraph still continues it. The frames that stay hold each character they held
-/// once, and keep their text when no mark changes. Undo marks the frames again.
+/// When Create Outlines takes frames out of a thread, each frame that stays keeps the text it holds
+/// and its first line where it is. One that now starts its thread or is in no thread starts a
+/// paragraph without a first-line indent; a frame after one that ends inside the paragraph still
+/// continues it. Undo marks the frames again.
 #[test]
-fn a_frame_that_starts_its_thread_after_outlining_has_its_first_line_indent() {
+fn a_frame_keeps_its_text_and_its_first_line_after_outlining_other_frames() {
     for (out, want) in [
         (&[0][..], [None, Some(false), Some(true)]),
         (&[0, 2], [None, Some(false), None]),
@@ -923,21 +924,427 @@ fn a_frame_that_starts_its_thread_after_outlining_has_its_first_line_indent() {
         let ids: Vec<u64> = out.iter().map(|k| frames[*k]).collect();
         s.execute("select.set", &json!({"ids": ids})).unwrap();
         s.execute("type.createOutlines", &json!({})).unwrap();
-        let stay: Vec<usize> = (0..3).filter(|k| want[*k].is_some()).collect();
-        for k in &stay {
-            let on = want[*k] == Some(true);
-            let indent = if on { 0.0 } else { 24.0 };
-            assert_eq!(first_line(&s, frames[*k]), (on, indent, 0), "{out:?}: frame {k}");
-        }
-        let held: String = stay.iter().map(|k| shown[*k].as_str()).collect();
-        assert_eq!(stay.iter().map(|k| text(&s, frames[*k])).collect::<String>(), held, "{out:?}: each character once");
-        if stay.iter().all(|k| want[*k] == Some(before[*k].0)) {
-            for k in &stay {
-                assert_eq!(text(&s, frames[*k]), shown[*k], "{out:?}: frame {k} keeps its text");
-            }
-        }
+        let now = [0, 1, 2].map(|k| want[k].map(|_| (first_line(&s, frames[k]), text(&s, frames[k]))));
+        let kept = [(0, 24.0), (1, 0.0), (2, 0.0)].map(|(k, x)| want[k].map(|continues| ((continues, x, 0), shown[k].clone())));
+        assert_eq!(now, kept, "{out:?}: the first line and the text of each frame that stays");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(frames.map(|id| first_line(&s, id)), before, "{out:?}: undo");
+    }
+}
+
+/// A line of type as it is drawn.
+#[derive(Debug, PartialEq)]
+struct DrawnLine {
+    /// Its characters without the white space at its end.
+    text: String,
+    /// Where its first character starts across the page.
+    x: Option<f64>,
+    /// Its list marker and where that starts across the page.
+    marker: Option<(String, f64)>,
+}
+
+/// The lines of type object `id`, area or point type.
+fn drawn_lines(s: &Session, id: u64) -> Vec<DrawnLine> {
+    let t = type_object(s, id);
+    let (text, lay) = (t.plain_text(), vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t));
+    let across = |g: &vectorcraft_text::PositionedGlyph| ((t.xf * g.origin).x * 1e3).round() / 1e3;
+    let line = |(k, l): (usize, &vectorcraft_text::LineInfo)| {
+        let first = lay.glyphs.iter().filter(|g| g.line == k && g.len > 0).min_by_key(|g| g.byte);
+        let marker = lay.markers.iter().map(|m| (m, &lay.glyphs[m.glyphs.start])).find(|(_, g)| g.line == k);
+        DrawnLine {
+            text: text[l.start..l.end].trim_end().to_string(),
+            x: first.map(across),
+            marker: marker.map(|(m, g)| (m.text.clone(), across(g))),
+        }
+    };
+    lay.lines.iter().enumerate().map(line).collect()
+}
+
+/// The params `changes` of `document.patch` with the base it names: the document as it is now.
+fn based(s: &mut Session, mut changes: Value) -> Value {
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    for key in ["uid", "revision", "identity"] {
+        changes[key] = base[key].clone();
+    }
+    changes
+}
+
+/// The markers of numbered paragraphs that count from `from` to `to`.
+fn counted(from: u32, to: u32) -> Vec<String> {
+    (from..=to).map(|n| format!("{n}.")).collect()
+}
+
+/// When a frame leaves its thread, every line of the frames that are still type stays where it is across
+/// the page, with its text and its list number: a line that goes on from another frame gets no number and
+/// no first-line indent, and the numbers after it count on. One undo threads the frames again.
+#[test]
+fn the_lines_of_a_thread_stay_as_they_are_when_a_frame_leaves_it() {
+    // Each paragraph is five lines of four words. The first frame has room for four lines, the second for two.
+    let paragraph = ["word"; 20].join(" ");
+    let story = [paragraph.as_str(); 4].join("\n");
+    for (mut look, justify, numbers) in [
+        (json!({"list": "number"}), "left", ["1.", "2.", "3. 4."]),
+        (json!({"list": "number", "listLevel": 2}), "left", ["1.", "2.", "3. 1."]),
+        (json!({"list": "number", "direction": "rightToLeft"}), "right", ["1.", "2.", "3. 4."]),
+        (json!({"leftIndent": 18, "firstLineIndent": 12}), "left", ["", "", ""]),
+    ] {
+        let (mut s, frames) = three_frames(&story, 280.0);
+        let [a, b, c] = frames;
+        look["ids"] = json!(frames);
+        s.execute("text.setFormat", &look).unwrap();
+        s.execute("text.setStyle", &json!({"ids": frames, "justify": justify})).unwrap();
+        if look["listLevel"] == 2 {
+            // The last paragraph is at the first level, which has a count of its own.
+            let end = text(&s, c).len();
+            s.execute("text.setFormat", &json!({"ids": [c], "start": end, "end": end, "listLevel": 1})).unwrap();
+        }
+        assert_eq!(frames.map(|id| marker_texts(&s, id).join(" ")), numbers, "{look}");
+        assert_eq!(frames.map(|id| marked(&s.doc().unwrap().doc, NodeId(id))), [false, true, true], "{look}");
+        let lines = frames.map(|id| drawn_lines(&s, id));
+        assert_eq!(lines.each_ref().map(Vec::len), [4, 2, 14], "{look}");
+
+        // The selected frame, the command, its params and the threads left.
+        for (frame, command, params, left) in [
+            (b, "text.thread.remove", json!({}), vec![]),
+            (a, "type.convertToPointType", json!({}), vec![[b, c]]),
+            (b, "type.convertToPointType", json!({}), vec![[a, c]]),
+            (c, "type.convertToPointType", json!({}), vec![[a, b]]),
+            (a, "type.createOutlines", json!({}), vec![[b, c]]),
+            (b, "type.createOutlines", json!({}), vec![[a, c]]),
+            (a, "text.thread.setNeighbor", json!({"id": a, "side": "next", "neighbor": null}), vec![[b, c]]),
+            (c, "text.thread.setNeighbor", json!({"id": c, "side": "previous", "neighbor": null}), vec![[a, b]]),
+            (b, "document.patch", json!({"threads": [[b, c]]}), vec![[b, c]]),
+            (b, "document.patch", json!({"threads": [[b]]}), vec![[a, c]]),
+        ] {
+            let case = format!("{command} {params} on frame {frame} of {look}");
+            s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+            let params = if command == "document.patch" { based(&mut s, params) } else { params };
+            s.execute(command, &params).unwrap();
+            assert_eq!(threads(&s), left, "{case}");
+            for (id, before) in frames.iter().zip(&lines) {
+                let outlined = command == "type.createOutlines" && *id == frame;
+                let is_type = matches!(s.doc().unwrap().doc.node(NodeId(*id)).map(|n| &n.kind), Some(NodeKind::Text(_)));
+                assert_eq!(is_type, !outlined, "{case}: frame {id}");
+                if is_type {
+                    assert_eq!(&drawn_lines(&s, *id), before, "{case}: frame {id}");
+                }
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(threads(&s), [frames], "{case}: undo");
+            assert_eq!(frames.map(|id| drawn_lines(&s, id)), lines, "{case}: undo");
+        }
+    }
+}
+
+/// A frame that starts with a whole paragraph keeps the attributes of its paragraphs, the list and the
+/// first-line indent included, when Remove Threading takes it out of its thread. The number that its first
+/// paragraph shows there is the start number of that paragraph from then on.
+#[test]
+fn a_frame_that_starts_a_paragraph_keeps_its_attributes_without_its_thread() {
+    let (mut s, frames) = three_frames(&"Short line.\n".repeat(12), 200.0);
+    s.execute("text.setFormat", &json!({"ids": frames, "list": "number", "firstLineIndent": 24})).unwrap();
+    // A frame's paragraphs without their start numbers, and its lines.
+    let look = |s: &Session, id: u64| {
+        let mut paras = type_object(s, id).paragraph_styles();
+        for para in &mut paras {
+            para.list = para.list.map(|list| list.starting_at(None));
+        }
+        (paras, drawn_lines(s, id))
+    };
+    let starts = |s: &Session, id: u64| type_object(s, id).paragraph_styles().iter().filter_map(|para| para.list?.start).collect::<Vec<_>>();
+    assert_eq!(frames.map(|id| marker_texts(&s, id)), [counted(1, 4), counted(5, 6), counted(7, 12)]);
+    let before = frames.map(|id| look(&s, id));
+    s.execute("select.set", &json!({"ids": [frames[1]]})).unwrap();
+    s.execute("text.thread.remove", &json!({})).unwrap();
+    assert!(threads(&s).is_empty());
+    assert_eq!(frames.map(|id| look(&s, id)), before);
+    assert_eq!(frames.map(|id| starts(&s, id)), [vec![], vec![5], vec![7]]);
+}
+
+/// Frames threaded in another order are a new story, whose numbers count from 1. The frame left out of it
+/// keeps its numbers.
+#[test]
+fn frames_threaded_in_another_order_count_from_1() {
+    let (mut s, [a, b, c]) = three_frames(&"Item\n".repeat(12), 200.0);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number"})).unwrap();
+    assert_eq!([a, b, c].map(|id| marker_texts(&s, id)), [counted(1, 4), counted(5, 6), counted(7, 12)]);
+    let patch = based(&mut s, json!({"threads": [[c, b]]}));
+    s.execute("document.patch", &patch).unwrap();
+    assert_eq!(threads(&s), [[c, b]]);
+    assert_eq!([a, b, c].map(|id| marker_texts(&s, id)), [counted(1, 4), vec![], counted(1, 8)]);
+}
+
+/// The node of type object `id` after `change`, for the `replace` list of `document.patch`.
+fn changed_type(s: &Session, id: u64, change: fn(&mut TextObject)) -> Value {
+    let mut node = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("{id} is not type") };
+    change(t);
+    serde_json::to_value(&node).unwrap()
+}
+
+/// The empty paragraph that a frame ends with is the one that the next frame starts. When a patch indents it and
+/// takes the next frame out of the thread, or makes point type of that frame, the last frame keeps its
+/// paragraphs as they are.
+#[test]
+fn a_patch_that_indents_an_empty_last_paragraph_keeps_the_frame_after_the_one_it_takes_out() {
+    for (taken_out, as_point_type, shared) in [(false, false, 30.0), (true, false, 0.0), (false, true, 0.0)] {
+        let case = format!("taken out {taken_out}, point type {as_point_type}");
+        let (mut s, frames) = three_frames(&"Item\n".repeat(12), 200.0);
+        let [a, b, c] = frames;
+        let mut replace = vec![changed_type(&s, a, |t| {
+            let end = t.paragraph_count();
+            t.edit_paras(Some(end - 1..end), |para| para.left_indent = 30.0);
+        })];
+        if as_point_type {
+            replace.push(changed_type(&s, b, |t| t.kind = TextKind::Point));
+        }
+        let lists = if taken_out { vec![[b]] } else { vec![] };
+        let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+        s.execute("document.patch", &patch).unwrap();
+        let left = if taken_out || as_point_type { vec![a, c] } else { vec![a, b, c] };
+        assert_eq!(threads(&s), [left], "{case}");
+        let indents = frames.map(|id| type_object(&s, id).paragraph_styles().iter().map(|para| para.left_indent).collect::<Vec<_>>());
+        assert_eq!(indents, [vec![0.0, 0.0, 0.0, 0.0, shared], vec![shared, 0.0, 0.0], vec![0.0; 7]], "{case}");
+    }
+}
+
+/// The numbers of a frame count on from the text that a patch gives the frame before it, when the same patch
+/// lists the thread again, takes the last frame out of it, or makes point type of that frame.
+#[test]
+fn numbers_count_on_from_a_frame_that_the_same_patch_edits() {
+    for (listed, last) in [(Some(3), counted(7, 13)), (Some(2), counted(7, 12)), (None, counted(7, 12))] {
+        let (mut s, frames) = three_frames(&"Item\n".repeat(12), 200.0);
+        let [a, _, c] = frames;
+        s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+        let mut replace = vec![changed_type(&s, a, |t| t.runs[0].text.push_str("Item\n"))];
+        if listed.is_none() {
+            replace.push(changed_type(&s, c, |t| t.kind = TextKind::Point));
+        }
+        let lists: Vec<&[u64]> = listed.iter().map(|n| &frames[..*n]).collect();
+        let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+        s.execute("document.patch", &patch).unwrap();
+        assert_eq!(threads(&s), [&frames[..listed.unwrap_or(2)]], "{listed:?}");
+        assert_eq!(frames.map(|id| marker_texts(&s, id)), [counted(1, 4), counted(5, 6), last], "{listed:?}");
+    }
+}
+
+/// `story` threaded through area type frames side by side, 150 points wide and as high as `heights`. A frame with no
+/// room for a line stays empty.
+fn threaded_through(story: &str, heights: &[u32]) -> (Session, Vec<u64>) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 300})).unwrap();
+    let mut ids: Vec<u64> = vec![];
+    for (i, height) in heights.iter().enumerate() {
+        let (x, text) = (10 + 190 * i, if i == 0 { story } else { "" });
+        let area = json!({"x": x, "y": 10, "text": text, "area": {"width": 150, "height": height}});
+        let id = new_id(s.execute("text.create", &area).unwrap());
+        if let Some(from) = ids.last() {
+            s.execute("text.thread.add", &json!({"from": from, "to": id})).unwrap();
+        }
+        ids.push(id);
+    }
+    assert_eq!(threads(&s), [ids.clone()]);
+    (s, ids)
+}
+
+/// A paragraph that two frames hold takes the attributes that a patch gives it in one of them. When that takes it out
+/// of its list, and the same patch takes a later frame without numbers out of the thread or makes point type of it, the
+/// frames before that one count as the story now does, and the frame after it keeps the numbers it shows.
+#[test]
+fn a_frame_after_a_cut_keeps_its_numbers_when_the_patch_takes_a_shared_paragraph_out_of_its_list() {
+    fn leave_list(para: &mut ParaStyle) {
+        para.left_indent = para.laid_out_left_indent();
+        para.list = None;
+    }
+    let first: fn(&mut TextObject) = |t| t.edit_paras(Some(0..1), leave_list);
+    let last: fn(&mut TextObject) = |t| {
+        let end = t.paragraph_count();
+        t.edit_paras(Some(end - 1..end), leave_list);
+    };
+    let words = |count: usize| vec!["word"; count].join(" ");
+    // Four words fill a line of a list, and 20 points of height hold a line.
+    let of_four = [words(20), words(12), "Third\nFourth".into()].join("\n");
+    for (story, heights, restyled, change, before, after) in [
+        // The second frame ends the first paragraph, and the third one ends the second paragraph.
+        (
+            of_four.clone(),
+            vec![60, 40, 40, 100],
+            1,
+            first,
+            vec![counted(1, 1), counted(2, 2), vec![], counted(3, 4)],
+            vec![vec![], counted(1, 1), vec![], counted(3, 4)],
+        ),
+        // The first frame ends with a break, and the third one ends the third paragraph.
+        (
+            [words(16), format!("Second\n{}", words(12)), "Fourth\nFifth".into()].join("\n"),
+            vec![60, 40, 40, 100],
+            0,
+            last,
+            vec![counted(1, 1), counted(2, 3), vec![], counted(4, 5)],
+            vec![counted(1, 1), counted(1, 1), vec![], counted(4, 5)],
+        ),
+        // The second frame has no room for a line, and the third one ends the first paragraph.
+        (
+            of_four,
+            vec![60, 5, 40, 40, 100],
+            1,
+            first,
+            vec![counted(1, 1), vec![], counted(2, 2), vec![], counted(3, 4)],
+            vec![vec![], vec![], counted(1, 1), vec![], counted(3, 4)],
+        ),
+    ] {
+        for as_point_type in [false, true] {
+            let case = format!("heights {heights:?}, frame {restyled}, point type {as_point_type}");
+            let (mut s, frames) = threaded_through(&story, &heights);
+            s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+            let markers = |s: &Session| frames.iter().map(|id| marker_texts(s, *id)).collect::<Vec<_>>();
+            assert_eq!(markers(&s), before, "{case}");
+            let mut staying = frames.clone();
+            let cut = staying.remove(frames.len() - 2);
+            let mut replace = vec![changed_type(&s, frames[restyled], change)];
+            if as_point_type {
+                replace.push(changed_type(&s, cut, |t| t.kind = TextKind::Point));
+            }
+            let lists = if as_point_type { vec![] } else { vec![[cut]] };
+            let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+            s.execute("document.patch", &patch).unwrap();
+            assert_eq!(threads(&s), [staying], "{case}");
+            assert_eq!(markers(&s), after, "{case}");
+        }
+    }
+}
+
+/// A frame that starts its own paragraph keeps it when the frame between it and an open paragraph leaves.
+#[test]
+fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves() {
+    for (words, forced, continues) in [(20, false, false), (20, true, false), (24, false, true)] {
+        // The first paragraph takes one line. The second takes five or six lines of four words each.
+        let mut second = vec!["word"; words].join(" ");
+        if forced {
+            second.replace_range(59..60, "\u{2028}");
+        }
+        let story = format!("First\n{second}\nThird\nFourth");
+        let (mut s, frames @ [a, b, c]) = three_frames(&story, 200.0);
+        s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+        if !continues {
+            s.execute("text.setFormat", &json!({"ids": [c], "start": 0, "end": 0, "leftIndent": 7, "firstLineIndent": 3})).unwrap();
+        }
+        let before = frames.map(|id| text(&s, id));
+        let markers = frames.map(|id| marker_texts(&s, id));
+        let lines = frames.map(|id| drawn_lines(&s, id));
+        assert_eq!(lines.each_ref().map(Vec::len), [4, 2, if continues { 3 } else { 2 }]);
+        assert!(!before[0].ends_with('\n'));
+        assert_eq!(before[0].ends_with('\u{2028}'), forced);
+        assert_eq!(before[1].ends_with('\n'), !continues);
+        assert!(type_object(&s, b).first_para_continues);
+        assert_eq!(type_object(&s, c).first_para_continues, continues);
+        assert_eq!(markers, [counted(1, 2), vec![], counted(3, 4)]);
+        let styles = |s: &Session| {
+            let mut paras = type_object(s, c).paragraph_styles();
+            for p in &mut paras {
+                p.list = p.list.map(|list| list.starting_at(None));
+            }
+            paras
+        };
+        let c_styles = styles(&s);
+        let a_text = if continues { before[0].clone() } else { format!("{}\n", before[0]) };
+
+        for command in ["type.convertToPointType", "type.createOutlines", "document.patch"] {
+            s.execute("select.set", &json!({"ids": [b]})).unwrap();
+            let params = if command == "document.patch" { based(&mut s, json!({"threads": [[b]]})) } else { json!({}) };
+            s.execute(command, &params).unwrap();
+            let case = format!("{command}, forced {forced}, continues {continues}");
+            assert_eq!(threads(&s), [[a, c]], "{case}");
+            assert_eq!(text(&s, a), a_text, "{case}");
+            assert_eq!(drawn_lines(&s, a), lines[0], "{case}");
+            if !continues {
+                assert_eq!(text(&s, c), before[2], "{case}");
+                assert_eq!(marker_texts(&s, c), markers[2], "{case}");
+                assert_eq!(drawn_lines(&s, c), lines[2], "{case}");
+                assert_eq!(styles(&s), c_styles, "{case}");
+                assert!(!type_object(&s, c).first_para_continues, "{case}");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(threads(&s), [frames], "{case}, undo");
+            assert_eq!(frames.map(|id| text(&s, id)), before, "{case}, undo");
+            assert_eq!(frames.map(|id| marker_texts(&s, id)), markers, "{case}, undo");
+        }
+    }
+}
+
+/// Continued paragraphs join across a removed frame only if their paragraph attributes match.
+#[test]
+fn continued_paragraphs_join_only_with_matching_attributes_when_the_middle_frame_leaves() {
+    let second = ["word"; 16].join(" ");
+    let third = ["word"; 8].join(" ");
+    let story = format!("First\n{second}\n{third}\nFourth");
+    for left_indent in [0, 30] {
+        let (mut s, frames @ [a, b, c]) = three_frames(&story, 200.0);
+        s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+        if left_indent != 0 {
+            let start = text(&s, b).find('\n').unwrap() + 1;
+            s.execute("text.setFormat", &json!({"ids": [b], "start": start, "end": start + 1, "leftIndent": left_indent})).unwrap();
+        }
+        let before = frames.map(|id| text(&s, id));
+        let markers = frames.map(|id| marker_texts(&s, id));
+        let lines = frames.map(|id| drawn_lines(&s, id));
+        assert_eq!(lines.each_ref().map(Vec::len), [4, 2, 2]);
+        assert_eq!(frames.map(|id| type_object(&s, id).first_para_continues), [false, true, true]);
+        assert!(!before[0].ends_with('\n'));
+        assert!(before[1].contains('\n') && !before[1].ends_with('\n'));
+        let a_paras = type_object(&s, a).paragraph_styles();
+        let expected_indent = if left_indent == 0 { a_paras.last().unwrap().left_indent } else { f64::from(left_indent) };
+        assert_eq!(type_object(&s, c).paragraph_styles()[0].left_indent, expected_indent);
+        assert_eq!(markers, [counted(1, 2), counted(3, 3), counted(4, 4)]);
+        let a_text = if left_indent == 0 { before[0].clone() } else { format!("{}\n", before[0]) };
+
+        for command in ["type.convertToPointType", "type.createOutlines", "document.patch"] {
+            let case = format!("{command}, left indent {left_indent}");
+            s.execute("select.set", &json!({"ids": [b]})).unwrap();
+            let params = if command == "document.patch" { based(&mut s, json!({"threads": [[b]]})) } else { json!({}) };
+            s.execute(command, &params).unwrap();
+            assert_eq!(threads(&s), [[a, c]], "{case}");
+            assert_eq!(text(&s, a), a_text, "{case}");
+            assert_eq!(drawn_lines(&s, c), lines[2], "{case}");
+            assert_eq!(marker_texts(&s, c), markers[2], "{case}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(threads(&s), [frames], "{case}: undo");
+            assert_eq!(frames.map(|id| text(&s, id)), before, "{case}: undo");
+            assert_eq!(frames.map(|id| marker_texts(&s, id)), markers, "{case}: undo");
+        }
+    }
+}
+
+/// The largest number that a paragraph can be given is 999,999,999. One that shows a larger number in its thread
+/// gets that one when its frame leaves the thread, and the paragraph after it counts on.
+#[test]
+fn a_number_past_the_largest_start_number_becomes_the_largest_one() {
+    let (mut s, [a, b, c]) = three_frames(&"Item\n".repeat(12), 200.0);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a], "start": 0, "end": 0, "startNumber": 999_999_996})).unwrap();
+    assert_eq!(marker_texts(&s, b), ["1000000000.", "1000000001."]);
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("text.thread.remove", &json!({})).unwrap();
+    assert_eq!(marker_texts(&s, b), ["999999999.", "1000000000."]);
+}
+
+/// The indents of a right-to-left list paragraph are mirrored in horizontal type only. There they change places in
+/// the part of such a paragraph that Remove Threading leaves without the list.
+#[test]
+fn the_indents_of_a_right_to_left_list_paragraph_change_places_in_horizontal_type_only() {
+    for (vertical, indents) in [(false, (0.0, 18.0)), (true, (18.0, 0.0))] {
+        let (mut s, frames) = three_frames(&["word"; 80].join(" "), 200.0);
+        let b = frames[1];
+        s.execute("select.set", &json!({"ids": frames})).unwrap();
+        if vertical {
+            s.execute("type.orientation.vertical", &json!({})).unwrap();
+        }
+        s.execute("text.setFormat", &json!({"ids": frames, "list": "number", "direction": "rightToLeft"})).unwrap();
+        assert!(marked(&s.doc().unwrap().doc, NodeId(b)) && !text(&s, b).is_empty(), "vertical {vertical}: the paragraph goes on");
+        s.execute("text.thread.remove", &json!({})).unwrap();
+        let para = type_object(&s, b).para_at(0);
+        assert_eq!((para.left_indent, para.right_indent), indents, "vertical {vertical}");
+        assert_eq!((para.first_line_indent, para.list), (0.0, None), "vertical {vertical}");
     }
 }
 
