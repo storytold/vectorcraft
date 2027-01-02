@@ -20,7 +20,7 @@ use vectorcraft_tools::Overlay;
 use vectorcraft_tools::addons::parallel_offset as tool;
 use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, offset_subpath_copies};
 
-use super::{row, run};
+use super::{place, row, run};
 use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::panels::empty_state;
@@ -55,38 +55,35 @@ fn corner_radio_group(ui: &mut Ui, current: &str) -> Option<&'static str> {
     let radius = tokens.shape.radius.control;
     let gap = tokens.space.gap.tight;
     let mut picked = None;
-    ui.push_id("parallel-offset-joins", |ui| {
-        Text::new(tl!("Corners:")).show(ui);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for &(key, label, icon) in &CORNER_ENTRIES {
-                let selected = current == key;
-                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(CORNER_BUTTON_PT), egui::Sense::click());
-                let label_text = tl!(label);
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label_text));
-                let fill = if selected {
-                    rgba(tokens.color.accent.soft)
-                } else if resp.hovered() {
-                    rgba(tokens.color.state.hover)
-                } else {
-                    rgba(tokens.color.surface.control)
-                };
-                let (stroke_w, stroke_c) = if resp.has_focus() {
-                    (tokens.stroke.focus, rgba(tokens.color.line.focus))
-                } else if selected {
-                    (tokens.stroke.medium, rgba(tokens.color.accent.border))
-                } else {
-                    (tokens.stroke.thin, rgba(tokens.color.line.control_edge))
-                };
-                let painter = ui.painter();
-                painter.rect(rect, radius, fill, egui::Stroke::new(stroke_w, stroke_c), egui::StrokeKind::Inside);
-                let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(CORNER_ICON_PT));
-                paint_icon(painter, &env.tokens, env.direction, icon_rect, &IconSpec::svg(IconId::new(icon)));
-                if resp.on_hover_text(label_text).clicked() && !selected {
-                    picked = Some(key);
-                }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for &(key, label, icon) in &CORNER_ENTRIES {
+            let selected = current == key;
+            let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(CORNER_BUTTON_PT), egui::Sense::click());
+            let label_text = tl!(label);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label_text));
+            let fill = if selected {
+                rgba(tokens.color.accent.soft)
+            } else if resp.hovered() {
+                rgba(tokens.color.state.hover)
+            } else {
+                rgba(tokens.color.surface.control)
+            };
+            let (stroke_w, stroke_c) = if resp.has_focus() {
+                (tokens.stroke.focus, rgba(tokens.color.line.focus))
+            } else if selected {
+                (tokens.stroke.medium, rgba(tokens.color.accent.border))
+            } else {
+                (tokens.stroke.thin, rgba(tokens.color.line.control_edge))
+            };
+            let painter = ui.painter();
+            painter.rect(rect, radius, fill, egui::Stroke::new(stroke_w, stroke_c), egui::StrokeKind::Inside);
+            let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(CORNER_ICON_PT));
+            paint_icon(painter, &env.tokens, env.direction, icon_rect, &IconSpec::svg(IconId::new(icon)));
+            if resp.on_hover_text(label_text).clicked() && !selected {
+                picked = Some(key);
             }
-        });
+        }
     });
     picked
 }
@@ -313,7 +310,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         updates.insert("count".into(), json!(c));
     }
 
-    if let Some(joins) = corner_radio_group(ui, opts.joins.as_str()) {
+    if let Some(joins) = place(ui, "Corners", "parallel-offset-joins", |ui| corner_radio_group(ui, opts.joins.as_str())) {
         updates.insert("joins".into(), json!(joins));
     }
 
