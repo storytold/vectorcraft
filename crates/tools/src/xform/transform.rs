@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
+use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox, SegmentRef};
 
 use super::target_overlays;
 use crate::bbox::{axis_snap_point, rotate_for_drag_axis, rotate_for_drag_ticked};
@@ -288,6 +288,16 @@ struct Axis {
     revision: (u64, u64),
 }
 
+/// The selection (objects, anchors, segments and guides) whose bounding box stays shown after a
+/// `B`-toggle Rotate drag commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShownBox {
+    objects: Vec<NodeId>,
+    anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    segments: BTreeMap<NodeId, BTreeSet<SegmentRef>>,
+    guides: Vec<NodeId>,
+}
+
 pub struct TransformTool {
     kind: TransformKind,
     /// Custom reference point and the selection it was set for.
@@ -321,6 +331,8 @@ pub struct TransformTool {
     /// With anchors selected with Direct Selection, the levels of the whole objects, which an Alt
     /// drag copies and turns.
     copy_level: Option<LevelSnap>,
+    /// Selected objects and anchors whose bounding box stays shown after a `B`-toggle Rotate drag commits.
+    shown_box: Option<ShownBox>,
 }
 
 /// The options a dragged reference point's targets are gathered with
@@ -469,6 +481,7 @@ impl TransformTool {
             point_snap: None,
             level: None,
             copy_level: None,
+            shown_box: None,
         }
     }
 
@@ -901,6 +914,25 @@ impl TransformTool {
         actions
     }
 
+    /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors, segments and guides).
+    fn shown_box_matches(&self, cx: &ToolContext) -> bool {
+        self.shown_box.as_ref().is_some_and(|shown| {
+            shown.objects == cx.selection.objects
+                && shown.anchors == cx.selection.anchors
+                && shown.segments == cx.selection.segments
+                && shown.guides == cx.selection.guides
+                && cx.selection.symbol_part.is_none()
+                && cx.selection.objects.iter().any(|&id| cx.doc.node(id).is_some_and(|n| !n.is_layer()))
+        })
+    }
+
+    /// Forgets the kept post-release bounding box once the selection differs from it.
+    fn drop_stale_shown_box(&mut self, cx: &ToolContext) {
+        if self.shown_box.is_some() && !self.shown_box_matches(cx) {
+            self.shown_box = None;
+        }
+    }
+
     /// Commits the drag when the button goes up, at `ev.pos`.
     fn pointer_up(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
@@ -943,8 +975,19 @@ impl TransformTool {
             actions
         } else if d.began && d.box_only {
             // Alt makes no copy of a bounding box, and a box that did not turn records no undo step.
-            if d.turned.abs() > NO_TURN { vec![preview_box(cx, d.turned), Action::Commit] } else { vec![Action::Cancel] }
+            if d.turned.abs() > NO_TURN {
+                self.shown_box = Some(ShownBox {
+                    objects: cx.selection.objects.clone(),
+                    anchors: cx.selection.anchors.clone(),
+                    segments: cx.selection.segments.clone(),
+                    guides: cx.selection.guides.clone(),
+                });
+                vec![preview_box(cx, d.turned), Action::Commit]
+            } else {
+                vec![Action::Cancel]
+            }
         } else if d.began {
+            self.shown_box = None;
             // The Alt and backquote states at release decide whether the result is a copy
             // or moves only pattern tiles, and with anchors selected, whether Shear acts
             // along the box or the page and which levels pull Rotate's turn. A backquote
@@ -1072,6 +1115,10 @@ impl Tool for TransformTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // A transforming Alt drag temporarily selects its preview copy; wait until it ends or cancels.
+        if !self.drag.is_some_and(|d| d.transforming()) {
+            self.drop_stale_shown_box(cx);
+        }
         let p = ev.pos;
         match ev.kind {
             PointerKind::Down => {
@@ -1274,11 +1321,18 @@ impl Tool for TransformTool {
             Some(d) => Some(d.origin()),
             None => self.reference_point(cx),
         };
-        // A drag that turns only the bounding box shows the turned box in place of the reference point.
+        // A drag that turns only the bounding box shows the turned box in place of the reference point;
+        // once it commits, keep drawing the live bounding box until the selection changes, a normal
+        // artwork drag commits, or the tool deactivates.
         if let Some(d) = self.drag.filter(|d| d.transforming() && d.box_only) {
             o.extend(turned_box(cx, d.turned).map(box_overlays).unwrap_or_default());
-        } else if let Some(r) = reference {
-            o.extend(target_overlays(r, cx.tol(8.0)));
+        } else {
+            if let Some(r) = reference {
+                o.extend(target_overlays(r, cx.tol(8.0)));
+            }
+            if !self.drag.is_some_and(|d| d.transforming()) && self.shown_box_matches(cx) {
+                o.extend(cx.show_bbox.then(|| crate::select::selection_box(cx)).flatten().map(box_overlays).unwrap_or_default());
+            }
         }
         o.extend(self.hover.iter().cloned());
         // Show the ring while the last drag event let the angle ticks pull the turn: Smart Guides
@@ -1356,8 +1410,18 @@ impl Tool for TransformTool {
         if point || value.is_null() { Ok(()) } else { Err("`origin` must be [x, y] with finite numbers, or null".into()) }
     }
 
+    fn holds_shown_box(&self) -> bool {
+        self.shown_box.is_some()
+    }
+
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.drop_stale_shown_box(cx);
+        vec![]
+    }
+
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drop_axis();
+        self.shown_box = None;
         if self.end_drag().is_some_and(|d| d.transforming()) { vec![Action::Cancel] } else { vec![] }
     }
 }
@@ -4187,5 +4251,176 @@ mod tests {
         assert!((expected.angle - turned).abs() < 1e-6, "the box of the art was square to the page");
         assert_eq!(first, craft_geom::PathEl::MoveTo(expected.corners()[0]));
         assert_eq!(shown.iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 8, "a handle at each corner and side");
+    }
+
+    /// After releasing a `B`-toggle Rotate drag that turned the box, the Rotate tool keeps showing
+    /// the selection's live bounding box (`select::shown_box`) from `cx.doc` — respecting
+    /// `cx.show_bbox` and ignoring any earlier `interaction_doc` — until the selection changes
+    /// (forgetting the stored IDs so re-selecting does not bring it back) or the tool deactivates.
+    #[test]
+    fn a_box_only_drag_keeps_showing_the_turned_box_after_release() {
+        let (mut d, id) = doc_with_rect();
+        let before = d.clone();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let turned = {
+            let cx = cx(&d, &s, &p);
+            t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+            let turned = box_turn(&t.key(&cx, B, Mods::default()));
+            let up = t.pointer(&cx, &ev(PointerKind::Up, 200.0, 200.0));
+            assert!(matches!(up.last(), Some(Action::Commit)), "{up:?}");
+            turned
+        };
+        d.node_mut(id).unwrap().bbox_angle = craft_geom::normalize_deg(turned);
+
+        let after_cx = cx(&d, &s, &p);
+        let shown = t.overlays(&after_cx);
+        let outline = shown
+            .iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the turned bounding box stays visible after release");
+        let expected = crate::select::shown_box(&after_cx).unwrap();
+        assert!((expected.angle - craft_geom::normalize_deg(turned)).abs() < 1e-6);
+        assert_eq!(outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
+        assert_eq!(shown.iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 8);
+
+        // An earlier interaction_doc (e.g. during a Rotate dialog preview) must not override cx.doc.
+        let mut preview_cx = cx(&d, &s, &p);
+        preview_cx.interaction_doc = Some(&before);
+        let preview_outline = t
+            .overlays(&preview_cx)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the box still shows while interaction_doc is set");
+        assert_eq!(preview_outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
+
+        // Respect View > Hide Bounding Box / Hide Edges (cx.show_bbox == false).
+        let mut hidden_cx = cx(&d, &s, &p);
+        hidden_cx.show_bbox = false;
+        assert!(t.overlays(&hidden_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "show_bbox=false hides the box");
+
+        // Changing selection forgets the stored IDs so re-selecting the same object does not bring the box back.
+        let empty = Selection::default();
+        let other_cx = cx(&d, &empty, &p);
+        t.after_command(&other_cx);
+        assert!(t.overlays(&other_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "clearing selection hides the box");
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "re-selecting the object after a selection change does not bring the box back"
+        );
+
+        // Selecting an anchor of the same path counts as a selection change too.
+        let mut anchor_sel = Selection::default();
+        anchor_sel.add(id);
+        anchor_sel.anchors.insert(id, [(0, 0)].into());
+        let anchor_cx = cx(&d, &anchor_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting an anchor hides the box");
+        t.after_command(&anchor_cx);
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "re-selecting the whole path after an anchor selection does not bring the box back"
+        );
+
+        // Selecting a segment between the same anchors counts as a selection change too.
+        let mut seg_sel = anchor_sel.clone();
+        seg_sel.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let mut two_anchors = seg_sel.clone();
+        seg_sel.segments.insert(id, [(0, 0)].into());
+        two_anchors.segments.clear();
+        let two_anchor_cx = cx(&d, &two_anchors, &p);
+        let seg_cx = cx(&d, &seg_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: two_anchors.anchors.clone(), segments: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&seg_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting a segment hides the box");
+        t.after_command(&seg_cx);
+        assert!(
+            t.overlays(&two_anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "returning to the same anchors after a segment selection does not bring the box back"
+        );
+
+        // Adding or removing a selected guide counts as a selection change too.
+        let mut guide_sel = Selection::default();
+        guide_sel.add(id);
+        guide_sel.guides.push(NodeId(99));
+        let guide_cx = cx(&d, &guide_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&guide_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting a guide hides the box");
+        t.after_command(&guide_cx);
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "removing the guide from the selection does not bring the box back"
+        );
+
+        // Adding a descendant of a selected group counts as a selection change even when box_ids stays the same.
+        let mut gd = vectorcraft_doc::Document::new(500.0, 500.0);
+        let child_id = gd.alloc_id();
+        let group_id = gd.alloc_id();
+        let child = Node::path(child_id, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let group = Node::group(group_id, vec![child.into()]);
+        gd.insert(Some(gd.layers[0].id), 0, group).unwrap();
+        let mut only_group = Selection::default();
+        only_group.add(group_id);
+        let mut with_child = only_group.clone();
+        with_child.add(child_id);
+        let group_cx = cx(&gd, &only_group, &p);
+        let with_child_cx = cx(&gd, &with_child, &p);
+        assert_eq!(box_ids(&group_cx), vec![group_id]);
+        assert_eq!(box_ids(&with_child_cx), vec![group_id]);
+        t.shown_box = Some(ShownBox { objects: vec![group_id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&with_child_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "adding a descendant hides the box");
+        t.after_command(&with_child_cx);
+        assert!(
+            t.overlays(&group_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "removing the descendant does not bring the box back"
+        );
+
+        // Deactivate also clears it.
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
+        t.deactivate(&after_cx);
+        assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
+    }
+
+    /// A `B`-toggle Rotate drag performed while an anchor is selected keeps drawing the bounding
+    /// box after release (`select::selection_box`, since `select::shown_box` hides it for anchors).
+    #[test]
+    fn a_box_only_drag_with_an_anchor_selected_keeps_showing_the_box_after_release() {
+        let (mut d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0)].into());
+        let p = paint();
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let turned = {
+            let cx = cx(&d, &s, &p);
+            t.pointer(&cx, &ev(PointerKind::Down, 250.0, 150.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+            let turned = box_turn(&t.key(&cx, B, Mods::default()));
+            let up = t.pointer(&cx, &ev(PointerKind::Up, 200.0, 200.0));
+            assert!(matches!(up.last(), Some(Action::Commit)), "{up:?}");
+            turned
+        };
+        d.node_mut(id).unwrap().bbox_angle = craft_geom::normalize_deg(turned);
+
+        let after_cx = cx(&d, &s, &p);
+        assert!(crate::select::shown_box(&after_cx).is_none());
+        let expected = crate::select::selection_box(&after_cx).unwrap();
+        let shown = t.overlays(&after_cx);
+        let outline = shown
+            .iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the turned bounding box stays visible after release with an anchor selected");
+        assert_eq!(outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
     }
 }
