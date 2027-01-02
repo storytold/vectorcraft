@@ -29028,13 +29028,19 @@ mean square distance of its sampled outline points from their center), is at mos
 tolerance: an outline simplified, a curve split in two, or contours in another order, start or direction. The tolerance
 and this measure are VectorCraft's own. When glyphs of several fonts match, exactly or nearly, each shape is set in
 the font, of those it matches, that the most selected shapes match, and among fonts that as many shapes match, in the
-one whose glyphs fit those shapes closest in all, even when another font has a glyph closer to that one shape. A shape
+one whose glyphs fit those shapes closest in all, even when another font has a glyph closer to that one shape. A bar, a
+dot or another shape of one contour that fills at least 90% of its convex hull does not count among those shapes when it
+matches nearly. A shape
 that has no match in the font most shapes match is set in the first of its own fonts in that order, so one selection
-can become type in several fonts. A near-matched glyph may
-differ from its line by the tolerance in size, turn and place; an exact glyph keeps the exact limits unless the line's first glyph, whose size and turn the line takes, is
-a near match. The line also splits before a near-matched glyph, or a glyph of a line whose first glyph is one, that
-the type would draw further from its shape than the tolerance by the same measure (its own leftover distance together
-with the change of size and turn) or with its center further away than its origin may be. Each entry of `fonts` in the result has a `score`, from 1 when every glyph of the line is exact down to 0
+can become type in several fonts. A near-matched shape that continues the line before it is set in the font of that
+line, as described below. A near-matched glyph may differ from its line by the tolerance in size, turn and place; an exact
+glyph keeps the exact limits unless the line's first glyph is a near match. A line takes its size, turn and baseline from
+its first glyph when that is an exact match, and otherwise from the mean over its glyphs, each weighted by the square of
+its outline spread, so a bullet or a period at its start has little effect. Combining marks do not count. The line
+also splits before a near-matched glyph, or a glyph of a line whose first glyph is one, that the type would draw further
+from its shape than the tolerance by the same measure (its own leftover distance together with the change of size and
+turn) or with its center further away than its origin may be. Each entry of `fonts` in the
+result has a `score`, from 1 when every glyph of the line is exact down to 0
 at a leftover distance of 0.05. A compound path that holds several
 glyphs, such as a word made into one compound path, is split into groups of contours (a contour with the contours
 inside it) in path order, and runs of up to three groups are matched, the longest first among those after which the
@@ -29056,13 +29062,80 @@ shortest runs is checked, then the other complete splits in order, up to 32 spli
 for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split this way, but can be read as united letters (below). A compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
-proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
+proportion (the outline's spread over its length, its area over the square of its length, and the share of the length
+that each contour has); glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
 outline and are fitted once. Each near-match lookup for a shape has a work budget of 50 million point comparisons. All
 near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
 per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
 element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
 out glyphs it has yet to rank or compare when a budget runs out. The 256 outlines and the 50 million comparisons only
 bound how many of the closest glyphs one lookup tries, so reaching either does not set `truncated`.
+
+A near-matched shape after a line becomes the glyph of the line's font that continues the line and has the smallest sum
+of the squares of these distances:
+
+- its leftover distance;
+- its differences from the line in size (as a share of the line's size), in turn (in radians) and in height over the
+  baseline (as a share of the type size);
+- a quarter of the tolerance for a character of Basic Latin that is no letter or digit, and half of it for a character
+  outside Basic Latin. A letter of another script does not have this distance when a shape matches characters of that
+  script alone.
+
+A glyph continues the line when it meets two conditions. Drawn at the size and turn of the line, it stays within the
+tolerance of the shape, with its own leftover distance and the change of size and turn taken together. It also starts
+at most 1% of the type size plus the tolerance above or below the baseline, and at most 5% of the size. A combining mark
+may start up to 5% of the size away from the baseline at any tolerance. A glyph whose weight is larger than that of all
+glyphs before it together, such as the letter after a bullet, is held against the line that it makes with them, and the
+line as it was has to lie within the same limits of it.
+
+When no glyph of that font continues the line, the shape starts a line of its own. A letter of one contour that does so
+next to the line becomes type too when its size and its turn are each within the tolerance of the line, although both
+together are not, and the shape next to it on that line becomes type. To choose the glyph that starts a line, the tolerance times one minus the
+cosine of the glyph's turn takes the place of the differences from the line. A bar, a dot or another shape of one
+contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one. Of these
+glyphs, a character without the last of the distances above comes first, then a glyph of the font most shapes match, and
+then the one with the smallest sum. The glyph that lies closest to a shape decides whether the shape is one of these.
+
+The next shape can change the glyphs that a line begins with. While a line holds one shape, or up to 16 bars and dots
+alone, Retype reads them again together with the next shape, in the first of these fonts that they make a line in: the
+line's font, then up to four other fonts that the next shape matches, in the order of how many shapes match them. Of the
+fonts that do not come first in that order, it tries only those in which each of these shapes has one to 15 matches. Of
+the glyphs that follow one another on the line, each starting after the one before it, the shapes become those with the
+smallest sum of squares, so the bar before the V of IVORY becomes an I in the font of the V.
+
+A letter among these shapes limits the fonts they are read in, the line's own included. The letter is the next shape or,
+when that is a bar or a dot, the one before it. Of the fonts that the letter matches, the one that most shapes match is
+always allowed, and so is a font that as many shapes match as that one. Another font is allowed only when the letter's
+leftover distance in it is smaller by more than 7.5% of the tolerance.
+
+Bars and dots one below the other can fit a line that runs downward, as two bars fit two turned hyphens. When the first
+of them started the line as an upright glyph, such a line stays only if a letter continues it. Otherwise, and when the
+line holds more than 16 shapes, each shape continues the upright line before it or starts a line of its own. The first
+of them can then become type next to the line before it, as the letter of one contour above does. An I in the
+row above the word IVORY is therefore a separate line, and two I's that are turned by a quarter and have no other letter
+beside them become two dashes. When shapes are read again, the center of a bar or a dot has to lie more than 5% of the
+type size farther along the line than that of a bar or a dot before it, so two dots one above the other do not start one
+upright line.
+
+A nearly round glyph, such as an o or a period, that fits a shape in another turn is fitted upright too. Both turns are
+kept when the upright one leaves at most one and a half times the distance and stays within the tolerance. These rules
+are VectorCraft's own.
+
+When a line of near matches is complete, Retype can set it again in another font: one that more than half of its letters
+match and lie closer to in all than to the line's font, and that the matches of another of its letters leave out. That
+font is searched for the glyphs it lacks, as described below. The line changes only when every shape on it fits that font
+and type draws as much of the line there.
+
+Many fonts draw letters of Latin, Greek and Cyrillic alike, such as a, c, e, o, p and x in Latin and Cyrillic. Such a
+letter takes the script of the other letters of its word, or else of its line, when those that only one of the three
+scripts has are all of one script. Within a word, the letters between two signs or digits are looked at first, so both
+sides of a slash can have a script of their own. One Greek letter alone does not decide it, so ΔT keeps its Latin T. A rare letter
+counts as the common one drawn like it: a shape that fits both a small capital B (U+0299) and the Cyrillic ve shows a
+Cyrillic word. A micro sign becomes a mu in a Greek word. These rules hold for exact matches too. When several
+characters fit a shape equally well and none of the rules above prefers one of them, Retype takes the one with the
+lowest code point, and a Han character before the radical or the compatibility ideograph that is drawn like it. A bar
+that fits an exclamation mark and a lowercase L of one font equally well therefore starts a line as the L, because the
+rule for bars and dots prefers a letter to a sign.
 
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
 budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
@@ -29071,26 +29144,37 @@ outlines are compared again with what they leave. Before further fonts are searc
 compared once more. That pass has a budget of its own, as large as what the index has left, and an outline it matches keeps
 its glyphs and is not looked for in further fonts. When an index runs out of its budget and a shape stays unmatched, the reply sets `truncated`. Reaching the budget of one lookup does not set it.
 
-The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
-preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
-outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
+The 256 outlines can all belong to other fonts, and the matches of a shape hold at most 16 glyphs of each font. When the
+near matches of a whole shape hold no glyph of the preceding line's font, or 16 of them, Retype searches the main indexes
+for up to 256 of the closest outlines in that font per index, and adds up to 64 glyphs per index that fit. The shape
+joins when one of its glyphs in that font fits the line. An exact match, a split
 shape, an intervening unmatched shape or another paint, group or image than the line's prevents this lookup. When the
 index with that font runs out of comparisons and no glyph found joins, the shape starts a line of its own and the
 reply sets `truncated`. A shape that no glyph of that font fits does not set it while comparisons are left. A shape
-does not set it either when that font has no indexed glyph close to it in proportion, when it reaches more than one and
+does not set it either when it has one to 15 matches in that font, when that font has no indexed glyph close to it in
+proportion, when it reaches more than one and
 a half times the size above the baseline or one below it, or when it lies before the last glyph of the line.
 
+The same lookup finds the glyphs of the shapes that are read again in another font. When comparisons run out for one of
+those shapes and the next shape does not join for that reason, the reply sets `truncated` only if the shapes can lie on
+one line, using the size, turn and baseline of a glyph that the next shape matches in that font and the same height
+limits of one and a half times the size above the baseline and one below. A bar or a dot at the start of a line is
+looked up in the font most shapes match when its matches hold no glyph of that font, or 16 of them. When comparisons run
+out there and no glyph of that font starts the line, it becomes a glyph of another font, or stays unmatched when its
+other matches are all combining marks, and the reply sets `truncated`. While the lines are put together, a shape is
+looked up in each font at most once. The glyphs found there are used again when the shape starts a line or is read again.
+
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
-highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
-it compares the whole shape with the glyphs of up to 256 outlines closest to it. It skips shapes that cannot
+highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. Near-matched bars
+and dots rank the fonts when no other shape has a match. In each font,
+it compares the whole shape with the glyphs of up to 256 outlines closest to it and keeps up to 16 that fit. It skips shapes that cannot
 be looked up for near matches, including those with more than 8 contours. Retype builds a separate index for these
 fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
 and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
 reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
 The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
-million, counted the same way. Outlines and image letters share it as they share the budget of a main index. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
-highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
-above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
+million, counted the same way. Outlines and image letters share it as they share the budget of a main index. A recovered
+shape continues or starts a line as any other near-matched shape does.
 
 To retry a skipped shape, first undo the call if it made text. Then run Retype with a positive tolerance on smaller
 parts of the original selection that together cover it, with each shape in one part only and each skipped shape in the
@@ -29229,8 +29313,8 @@ its width widened by its height on each side, and at most half its height above 
 matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
 exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
 finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
-which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
-letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+which it is, by the rules for near-matched shapes above. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph in the first turn it fits, an upright one before others (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
 letters no loaded font matches are then looked for in the installed fonts that are not loaded yet (see Retype installed
 fonts). Families named in `fonts` can be loaded on demand and used for image letters.
@@ -30914,7 +30998,12 @@ Otherwise the tracked type is kept, and only gaps wider than the tracking alone 
 tracking tighter than a space gives each space a negative advance). Glyphs tracked tighter than a quarter em stay on
 one line as long as each one starts after the one before it. Negative tracking is set only on a line that is opaque,
 uses the Normal blend mode, has a solid fill or none and has no stroke; other tightly spaced lines split into one object
-per glyph. A line splits where its type stops drawing the outlines in place, and the glyphs after the split take the
+per glyph. Some fonts draw two signs alike and set them in different places, as Inter does with the hyphen (U+2010) and
+the hyphen-minus. Where type stops drawing a line in place, Retype tries the other signs that the shape there or the one
+before it fits, and keeps one that puts the glyph after it in place too. Up to 16 such signs in a row change together. Only
+a line of three or more glyphs tries other signs, since the one gap of a two-glyph line can also be letter spacing or a
+kerned pair: such a line splits where its type stops drawing it in place. A whole-number tracking that draws the line as
+well comes first. A line splits where its type still stops drawing the outlines in place, and the glyphs after the split take the
 tracking their own gaps give. These rules are VectorCraft's own. Each entry of the result's `fonts` list has
 `tracking`.
 
@@ -30922,8 +31011,9 @@ No retyped line starts with a combining mark (Unicode general category Mn, Mc or
 and the first 16 glyphs it matches include another character's glyph, it starts the line as that character. When they
 are all marks, the shape stays an outline and is listed in `unmatched`, and the glyph after it starts the line. The
 same holds for a mark at the start of a part that a split leaves: it becomes that other character on a line of its
-own, or stays an outline. A mark that follows another glyph on its line is retyped with
-that glyph. This rule is VectorCraft's own.
+own, or stays an outline. A bar or a dot that would start a line and nearly matches marks alone is first looked up in
+the font most shapes match, and it starts the line as another character of that font when it fits one. A mark that
+follows another glyph on its line is retyped with that glyph. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{}}}
