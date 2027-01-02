@@ -281,6 +281,31 @@ fn a_click_on_a_tab_of_a_flyout_leaves_the_keyboard_alone() {
     assert!(rotate_focused(&h), "the field keeps the keyboard: {:?}", h.focused_node());
 }
 
+/// A click on a tab of an open flyout gives the keyboard to no control of the panel that it shows: when nothing had the
+/// keyboard, or a control of the panel that goes, nothing has it after the click. The flyout stays open, also with
+/// Auto-Collapse Iconic Panels.
+#[test]
+fn a_click_on_a_tab_of_a_flyout_focuses_nothing_in_it() {
+    for (auto_collapse, in_flyout) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("auto-collapse {auto_collapse}, a control of the flyout focused {in_flyout}");
+        let mut h = with_selection();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        if in_flyout {
+            open_flyout(&mut h, "appearance");
+        } else {
+            h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+            h.frames(2);
+        }
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("appearance"), "{case}: the flyout is open");
+        assert_eq!(focus::has_any(&h.ctx), in_flyout, "{case}: before the click, {:?}", h.focused_node());
+        h.click(h.tab("graphicStyles").expect("the Graphic Styles tab is drawn").center());
+        h.frames(2);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "{case}: the click shows the panel of the tab");
+        assert!(!focus::has_any(&h.ctx), "{case}: after the click, {:?}", h.focused_node());
+    }
+}
+
 /// The dock compares the flyout with the panel once it has drawn both, and asks for the frames that this takes: for a
 /// flyout that opened or got wider just before the command, a closed panel that comes back to its column and a panel that
 /// Tab hides. A flyout that a later command asks for stays open.

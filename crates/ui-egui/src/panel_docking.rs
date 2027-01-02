@@ -35,7 +35,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
 use craft::ui::runtime::env::{BodyMode, Env, PaneEdge, RevealEdge, ShellCx};
-use craft::ui::runtime::focus;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::{ChromeState, chrome_state};
@@ -87,6 +87,8 @@ pub(crate) struct Runtime {
     raising: Option<(u64, String)>,
     /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
     release_keys: bool,
+    /// Where the keyboard was when the user last picked a tab of the open flyout ([`give_keys_back`]).
+    tab_keys: Option<TabKeys>,
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
     /// change to the layout applies ([`reveal_now`]).
     reveal: Option<String>,
@@ -148,6 +150,15 @@ pub(crate) struct Runtime {
     /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has been drawn and has grown
     /// where its content needs more.
     float_growth: Option<FloatGrowth>,
+}
+
+/// The keyboard as the user picked a tab of the open flyout.
+#[derive(Clone, Copy)]
+struct TabKeys {
+    /// The number of the frame of the pick.
+    frame: u64,
+    /// The stop outside the flyout that had the focus; `None` when a control of the flyout or nothing had it.
+    keys: Option<FocusTarget>,
 }
 
 /// A docked panel that a command showed beside an open flyout.
@@ -1500,10 +1511,68 @@ fn note_drawing(runtime: &mut Runtime, pass: u64, revision: Revision, columns: &
     runtime.changed_in != Some(pass)
 }
 
+/// The overlay layer of the open flyout and where the last pass drew it; `None` when it drew none.
+fn shown_flyout(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(egui::Id, egui::Rect)> {
+    let popups = craft::ui::runtime::overlay::open_popups(ctx);
+    popups.iter().find(|(layer, _, _)| app.dock_rt.panel_layers.contains(layer)).map(|(layer, _, rect)| (*layer, *rect))
+}
+
 /// Where the last pass drew the open flyout; `None` when it drew none.
 fn open_flyout_rect(app: &VectorcraftApp, ctx: &egui::Context) -> Option<egui::Rect> {
-    let popups = craft::ui::runtime::overlay::open_popups(ctx);
-    popups.iter().find(|(layer, _, _)| app.dock_rt.panel_layers.contains(layer)).map(|(_, _, rect)| *rect)
+    shown_flyout(app, ctx).map(|(_, rect)| rect)
+}
+
+/// Decides who has the keyboard after the user opened a flyout or picked another panel for it in this pass. A click on an
+/// icon gives the keys back to the canvas or the type being edited, as a focused icon would take Space and the arrows. A
+/// tab of the open flyout leaves the focus where it is: [`give_keys_back`] takes it from the flyout of the picked panel.
+fn settle_keys_of_pick(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let last_button = |event: &egui::Event| match event {
+        egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+        _ => None,
+    };
+    let Some((at, pressed)) = ctx.input(|i| i.events.iter().rev().find_map(last_button)) else { return };
+    if flyout_on_top(app, ctx, at) {
+        // A control of the flyout goes with the panel that it is in. Released here, the focus doesn't go to the icon that
+        // opened the flyout.
+        let in_flyout = shown_flyout(app, ctx).is_some_and(|(layer, _)| focus::focus_in_scope(ctx, layer) == Some(true));
+        if in_flyout {
+            focus::release_keyboard(ctx);
+        }
+        let stop = focus::focused_rec(ctx).filter(|_| !in_flyout).map(|rec| rec.stop);
+        let keys = stop.map(|stop| stop.part.map_or(FocusTarget::Id(stop.id), |part| FocusTarget::Part(stop.id, part)));
+        app.dock_rt.tab_keys = Some(TabKeys { frame: ctx.cumulative_frame_nr(), keys });
+    } else if !pressed {
+        // A press of this pass focuses the icon only as the pass ends. A press after the click moves the focus itself.
+        app.dock_rt.release_keys = ctx.input(|i| i.pointer.any_pressed());
+        if app.dock_rt.release_keys {
+            ctx.request_repaint();
+        } else {
+            focus::release_keyboard(ctx);
+        }
+    }
+}
+
+/// Gives the keyboard back to the stop that had it when the user picked a tab of the open flyout ([`TabKeys`]), or to none
+/// when none had it. The picked panel shows in a layer of its own, which focuses its first control as it opens, in the
+/// pass after the pick. A list that kept the focus would read the letters of the tool shortcuts. In a pass with a press,
+/// the press decides where the focus goes. Call it in the pass that moved the focus: with Auto-Collapse Iconic Panels, a
+/// flyout that the focus leaves in a later pass closes.
+fn give_keys_back(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(TabKeys { frame, keys }) = app.dock_rt.tab_keys else { return };
+    if ctx.cumulative_frame_nr() > frame + 1 {
+        app.dock_rt.tab_keys = None;
+        return;
+    }
+    let in_panel = |layer: &egui::Id| focus::focus_in_scope(ctx, *layer) == Some(true);
+    if !focus::focus_came_with_open(ctx) || !app.dock_rt.panel_layers.iter().any(in_panel) {
+        return;
+    }
+    match keys.filter(|_| !ctx.input(|i| i.pointer.any_pressed())) {
+        Some(stop) => {
+            focus::request(ctx, stop);
+        }
+        None => focus::release_keyboard(ctx),
+    }
 }
 
 /// Whether the open flyout is on top at `at`: it reaches the point, and the egui layer there is the one that its middle
@@ -2920,28 +2989,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         refloat_at_remembered(app, before.layout(), &output.actions, output.float_space.as_ref(), dragging, os_windows);
     }
     drop(before);
+    give_keys_back(app, &ctx);
     // A command of this pass that opened or closed a flyout wins over the area's own change, and so does one that shows the
     // hidden panels again: the flyout it names opens in the next pass, also when this pass closed it.
     if app.ui.open_panel == flyout_before && !app.dock_rt.queued_in_pass {
-        // A click on an icon gives the keys back to the canvas or the type being edited. A focused icon would take
-        // Space and the arrows. A tab in the flyout keeps the focus its click gave it.
-        let last_button = |event: &egui::Event| match event {
-            egui::Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
-            _ => None,
-        };
-        // A press after the click moves the focus itself.
-        if flyout.is_some()
-            && flyout != flyout_before
-            && let Some((at, false)) = ctx.input(|i| i.events.iter().rev().find_map(last_button))
-            && !flyout_on_top(app, &ctx, at)
-        {
-            // A press of this pass focuses the icon only as the pass ends.
-            app.dock_rt.release_keys = ctx.input(|i| i.pointer.any_pressed());
-            if app.dock_rt.release_keys {
-                ctx.request_repaint();
-            } else {
-                focus::release_keyboard(&ctx);
-            }
+        if flyout.is_some() && flyout != flyout_before {
+            settle_keys_of_pick(app, &ctx);
         }
         app.ui.open_panel = flyout;
     }
