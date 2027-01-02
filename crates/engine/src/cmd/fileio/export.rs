@@ -1174,6 +1174,10 @@ fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, al
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
 /// empty region list checks the whole document.
+///
+/// Scope: it flattens with [`crate::cmd::rasterfx::flatten_raster_effects`] on the thread that calls it, so it is
+/// called only from a job already on a deep thread where its document needs one (the print job of `compose`, which
+/// refuses the job where no such thread can be started).
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
     band_fallback_over(doc, regions, regions, HiddenArtwork::Omitted, None, crate::cmd::rasterfx::flatten_raster_effects)
 }

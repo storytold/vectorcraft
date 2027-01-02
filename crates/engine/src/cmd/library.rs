@@ -1040,6 +1040,11 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 thread_local! {
     /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many of the next library reads on this thread fail, as a read that fails for a moment does ([`library_bytes`]).
+    pub(crate) static FAILING_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many of the next [`parses`] checks on this thread pass before they refuse, when set: free memory that
+    /// goes away between two checks of one classification.
+    pub(crate) static PARSES_PASSES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// How many times a library's text was built.
     pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// What another window does before the next turn on this thread: that of a save, which then looks at the file it
@@ -1064,6 +1069,11 @@ fn fits(len: u64) -> bool {
 /// Can the library's file `text`, now in memory, be parsed? One that [`fits`] only with a look at the
 /// free memory also needs room for its values: a long list of small ones takes many times its text.
 fn parses(text: &[u8]) -> bool {
+    #[cfg(test)]
+    if let Some(left) = PARSES_PASSES.get() {
+        PARSES_PASSES.set(Some(left.saturating_sub(1)));
+        return left > 0;
+    }
     text.len() as u64 <= max_file() || (!cfg!(target_family = "wasm") && need_memory(values_memory(text)).is_ok())
 }
 
@@ -1208,6 +1218,14 @@ fn read_library(path: &str) -> Option<Library> {
 /// The bytes of library file `path`; `None` when it can't be read. The file is the app's own: automation roots
 /// don't apply to it ([`crate::file_access`]).
 fn library_bytes(path: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if FAILING_READS.with(|left| {
+        let failing = left.get() > 0;
+        left.set(left.get().saturating_sub(1));
+        failing
+    }) {
+        return None;
+    }
     crate::file_access::unconfined(|| {
         let (len, _) = super::fileio::file_stamp(path)?;
         if !fits(len) {
@@ -1218,15 +1236,36 @@ fn library_bytes(path: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// The library in `bytes`, those of file `path`, made safe ([`Library::sanitize`]); `None` when they hold none.
-fn parse_library(path: &str, bytes: &[u8]) -> Option<Library> {
+/// What parsing a library file's bytes found, with the memory allowance checked once: a file refused for want of
+/// memory may still hold a valid library, so it is never taken for one that holds none.
+pub(super) enum ParsedLibrary {
+    Library(Box<Library>),
+    Invalid,
+    MemoryRefused,
+}
+
+/// [`parse_library`], keeping why there is no library: [`ParsedLibrary::MemoryRefused`] when the one allowance
+/// check refuses, [`ParsedLibrary::Invalid`] when the bytes hold no library.
+pub(super) fn parse_library_typed(path: &str, bytes: &[u8]) -> ParsedLibrary {
     if !parses(bytes) {
         log::warn!("Skipping library `{path}`: {}", library_read_refusal());
-        return None;
+        return ParsedLibrary::MemoryRefused;
     }
-    let mut lib = serde_json::from_slice::<Library>(bytes).ok()?;
-    lib.sanitize();
-    Some(lib)
+    match serde_json::from_slice::<Library>(bytes) {
+        Ok(mut lib) => {
+            lib.sanitize();
+            ParsedLibrary::Library(Box::new(lib))
+        }
+        Err(_) => ParsedLibrary::Invalid,
+    }
+}
+
+/// The library in `bytes`, those of file `path`, made safe ([`Library::sanitize`]); `None` when they hold none.
+fn parse_library(path: &str, bytes: &[u8]) -> Option<Library> {
+    match parse_library_typed(path, bytes) {
+        ParsedLibrary::Library(lib) => Some(*lib),
+        ParsedLibrary::Invalid | ParsedLibrary::MemoryRefused => None,
+    }
 }
 
 /// The library files in folder `dir`, without folders and devices that have a library's extension. Of a
@@ -1693,10 +1732,20 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
     // No other window saves the library between the look at its file and the deletion.
     let _turn = s.libraries.turn(&id)?;
-    // What another window put in the library since is not deleted unseen. A file that can't be read is deleted too.
-    if let Ok(Some(changes)) = read_changes(s, &id) {
-        let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
-        return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
+    // What another window put in the library since is not deleted unseen. A file that can't be read at either look is
+    // kept, though the first look may have failed only for a moment: it may hold a library that is still valid. A file
+    // that is read and is not a library is deleted, as it always was when asked; so is a damaged file this window wrote
+    // itself, which `read_changes` takes as written.
+    match read_changes(s, &id) {
+        Ok(None) => {}
+        Ok(Some(changes)) => {
+            let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
+            return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
+        }
+        Err(e) if !s.libraries.readable_non_library(&id) => {
+            return Err(EngineError::Other(format!("{e}: the library was not deleted, so its file stays")));
+        }
+        Err(_) => {}
     }
     let warnings = s.libraries.delete(&id)?;
     end_edits(s, &id, None);
