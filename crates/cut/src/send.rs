@@ -17,8 +17,8 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use craft_plotter::Program;
 use craft_plotter::gpgl::silhouette::{self, Status};
@@ -36,9 +36,8 @@ pub const STALLED_WRITES: u32 = 50;
 /// The calls of [`Port::finish`] without an answer after which [`Control::waits_long`] says so. With
 /// [`PORT_WAIT`] this is 10 seconds.
 pub const LONG_WAIT_POLLS: u32 = 100;
-/// The writes that took nothing and the calls of [`Port::finish`] without an answer, both after
-/// [`Control::leave`], after which the connection is closed. With [`PORT_WAIT`] this is 10 minutes.
-pub const LEFT_POLLS: u32 = 6000;
+/// The time from the first [`Control::leave`] after which the connection is closed.
+pub const LEFT_WAIT: Duration = Duration::from_secs(600);
 /// The status queries sent while waiting for a machine to report ready, before giving up.
 pub const READY_POLLS: u32 = 600;
 /// The wait between status queries that the machine answered without being ready.
@@ -47,7 +46,6 @@ pub const POLL_PAUSE: Duration = Duration::from_millis(200);
 const CANCELED: u8 = 1;
 const PROGRAM_WRITE_ATTEMPTED: u8 = 2;
 const STOPPED_WAITING: u8 = 4;
-const LEFT: u8 = 8;
 
 /// A byte pipe to a cutter: a USB device, a serial port, a network socket or a file.
 pub trait Port {
@@ -187,8 +185,8 @@ pub struct Control {
     total: AtomicUsize,
     /// The writes in a row that took nothing, or the calls of [`Port::finish`] without an answer.
     idle: AtomicU32,
-    /// The same, all together, since [`Control::leave`].
-    left: AtomicU32,
+    /// When the send stops waiting for the cutter, set by the first [`Control::leave`].
+    deadline: OnceLock<Instant>,
     /// The [`JobEnd`], by its place.
     end: AtomicU8,
     /// The network address the send is connected to.
@@ -208,23 +206,21 @@ impl Control {
         self.flags.fetch_or(CANCELED | STOPPED_WAITING, Ordering::SeqCst);
     }
 
-    /// Cancels the send when nobody watches it any more: it then waits for the cutter for
-    /// [`LEFT_POLLS`] at most.
+    /// Cancels the send when nobody watches it any more: its connection closes [`LEFT_WAIT`] after the
+    /// first call at the latest, also while the cutter still takes data. A later call does not extend that.
     pub fn leave(&self) {
-        self.flags.fetch_or(CANCELED | LEFT, Ordering::SeqCst);
+        self.deadline.get_or_init(|| Instant::now() + LEFT_WAIT);
+        self.cancel();
     }
 
-    /// Counts a write or a [`Port::finish`] that brought nothing, `idle` of them in a row.
+    /// Notes that `idle` writes or calls of [`Port::finish`] in a row brought nothing.
     fn waited(&self, idle: u32) {
         self.idle.store(idle, Ordering::SeqCst);
-        if idle > 0 && self.flags.load(Ordering::SeqCst) & LEFT != 0 {
-            self.left.fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     /// Whether the send waits for the cutter no longer.
     fn gives_up(&self) -> bool {
-        self.flags.load(Ordering::SeqCst) & STOPPED_WAITING != 0 || self.left.load(Ordering::SeqCst) >= LEFT_POLLS
+        self.flags.load(Ordering::SeqCst) & STOPPED_WAITING != 0 || self.deadline.get().is_some_and(|deadline| Instant::now() >= *deadline)
     }
 
     /// Whether the cutter has left [`Port::finish`] without an answer for [`LONG_WAIT_POLLS`] calls.

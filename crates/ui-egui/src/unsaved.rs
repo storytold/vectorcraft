@@ -15,7 +15,8 @@
 //! writing ends with (whether to replace files) is answered before the close goes on. A control
 //! client's close waits for the files before it replies. Quit also waits for a font that is being
 //! installed or removed ([`background::look_up_to_the_end`]), and for the end of a job that Cut was
-//! sending ([`cut::close_to_quit`]).
+//! sending. Cut goes on sending while Quit asks about documents, and its job is canceled once no
+//! question is left ([`cut::close_to_quit`]).
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
@@ -293,7 +294,8 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
 /// close before it still waits, that one is not written yet: the client's close is given up and the
 /// reply is `{pending: "replaceFiles"}`.
 fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value> {
-    if subject == (Then::Quit, None) {
+    // A Quit that still has to ask can be canceled, so a job that Cut sends goes on until no question is left.
+    if subject == (Then::Quit, None) && !any_dirty(app) {
         cut::close_to_quit(app);
     }
     let mut asked = None;
@@ -393,6 +395,7 @@ fn subject(app: &VectorcraftApp) -> Option<Subject> {
 /// dismisses their prompt. It runs once per frame, also while the window is hidden.
 pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.session.script_running() {
+        pump_unseen(app, ctx);
         return;
     }
     app.close_waits.finished = false;
@@ -414,7 +417,7 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     // Nothing else draws a frame once the job that Cut was sending has ended.
-    if cut::left_running(app) && (app.close_waits.unseen || app.close_waits.all == Some(Then::Quit)) {
+    if cut::left_running(app) && app.close_waits.all == Some(Then::Quit) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     // Once only a font or a job of Cut is left, the prompt opens again to say so.
@@ -429,13 +432,37 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
         }
     }
-    if app.close_waits.unseen && !writing(app, (Then::Quit, None)) {
-        quit_unseen(app);
-    }
+    pump_unseen(app, ctx);
     if go_on(app) {
         ctx.request_repaint();
     }
     show_prompt(app, ctx);
+}
+
+/// Goes on with the close of a window that can't show a question ([`close_unseen`]) once nothing it waits for is
+/// left. A running script does not hold it, as it does not hold such a close that has nothing to wait for.
+fn pump_unseen(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if !app.close_waits.unseen {
+        return;
+    }
+    if !writing(app, (Then::Quit, None)) {
+        quit_unseen(app);
+    } else if cut::left_running(app) {
+        // Nothing else draws a frame once the job that Cut was sending has ended.
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Whether a Quit goes on with only Cut open over the documents: Cut goes on sending its job until the Quit
+/// has no question left, and the Quit then closes it ([`put_off`]).
+fn quits_under_cut(app: &VectorcraftApp) -> bool {
+    let asked = [app.closing.as_ref().map(|closing| closing.then), app.close_waits.all];
+    asked.iter().flatten().any(|then| then.scope() == CloseScope::Quit) && app.only_cut_open()
+}
+
+/// Whether a question or popup is open that a close waits for.
+fn asks(app: &VectorcraftApp) -> bool {
+    app.asking_dialog_open() && !quits_under_cut(app)
 }
 
 /// Whether a question, a menu, a file dialog or a drag keeps a document from closing under it. A
@@ -445,7 +472,7 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
 fn interrupted(app: &VectorcraftApp) -> bool {
     let dragging = app.canvas.grab.is_some() || app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     let queued = || app.dialogs().is_some_and(|d| d.with(|h| !h.is_empty() && h.open_dialogs().is_empty()));
-    dragging || app.file_dialog_open() || app.asking_dialog_open() || !app.saves.replace_unanswered.is_empty() || queued()
+    dragging || app.file_dialog_open() || asks(app) || !app.saves.replace_unanswered.is_empty() || queued()
 }
 
 /// Starts one close that no longer waits → whether there was one. It waits while it would be
@@ -485,7 +512,7 @@ fn go_on(app: &mut VectorcraftApp) -> bool {
 fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(about) = subject(app).filter(|s| waits_for(app, *s)) else { return };
     let waiting = &app.close_waits;
-    if waiting.prompt.is_some() || waiting.hidden == Some(about) || app.asking_dialog_open() || app.file_dialog_open() {
+    if waiting.prompt.is_some() || waiting.hidden == Some(about) || asks(app) || app.file_dialog_open() {
         return;
     }
     let Some(started) = waiting_since(app, about) else { return };
@@ -694,6 +721,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         return ask(app, i, then, by);
     }
     if then == Then::QuitNow {
+        cut::close_to_quit(app);
         background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
@@ -900,7 +928,7 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     finish_tool_edit(app);
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
     let unsaved = doc.filter(|d| has_unsaved_changes(app, d));
-    let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
+    let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty())) && !quits_under_cut(app);
     if unsaved.is_some() && (asking || io::save::checking(app, uid)) {
         return;
     }

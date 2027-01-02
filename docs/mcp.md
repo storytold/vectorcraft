@@ -26806,10 +26806,11 @@ write: until it does, another send to the same `file`, by any path that leads to
 Over `usb`, `serial` and `network` a send has no time limit while the connection is up: a plotter takes data only as
 fast as it cuts, and none while it is paused. When it has taken nothing for about 5 seconds, the dialog says that it
 may be paused or busy with a long cut, and the send goes on once it takes data again. When the system reports that the
-connection is broken, the send ends with the reason. A `network` send asks the system for a 16 KB send buffer, so the
+connection is broken, the send ends with the reason. The wait for a Silhouette machine to report ready has a limit, also
+while it looks for registration marks: after 600 reads of its status without that report, the send fails. A `network` send asks the system for a 16 KB send buffer, so the
 progress follows the plotter closely. After the last byte it ends its side of the connection, then reads and drops what
-the plotter sends, 1 MB at most, until the plotter closes its side. This wait has no time limit. Stop Waiting ends it,
-and what the plotter has not taken by then can be lost. The result then says that the plotter has not confirmed that it
+the plotter sends until the plotter closes its side. This wait has no time limit. Stop Waiting ends it, and so does a
+plotter that sends 1 MB without closing its side. The connection is then closed, and what the plotter has not taken by then can be lost. The result then says that the plotter has not confirmed that it
 took all the bytes, as it does when the plotter closed its side before the end of the job. Write Panel Settings over
 `network` reports in the same way when the cutter has not confirmed the settings.
 `address` takes a name, an IPv4 address of four numbers, or an IPv6 address, which stands in brackets when a port
@@ -26825,13 +26826,16 @@ status query and each read of a reply, and sends no more of the job after the fi
 part of the job has gone out, it then sends the rest of the command that was begun and the commands that lift the head,
 so the blade lifts once the plotter has cut what it received. While the plotter takes this end, or the end of a whole
 job, the button is Stop Waiting: it closes the connection, and the dialog then says that the blade may still be down.
-Write Panel Settings finishes the settings it has begun, and has a Stop Waiting button too. The dialog shows the address, serial port or chosen USB cutter the job goes to, and reports the bytes sent (for a `file`, the bytes written to it) or why the send
+Write Panel Settings finishes the settings it has begun, and has a Stop Waiting button too. It also ends by itself when
+the plotter takes nothing for about 30 seconds: the dialog then says that the plotter may have received part of the
+settings, or, when none went out, that it takes no data. The dialog shows the address, serial port or chosen USB cutter the job goes to, and reports the bytes sent (for a `file`, the bytes written to it) or why the send
 stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
 job goes out, Export Cut File (OK) is refused and the dialog stays open, and opening Cut again leaves the dialog and
 its send as they are. Closing the dialog cancels the send in the same way, and waits for the plotter for 10 minutes at
 most. The status line gives the bytes sent when the dialog closed, and how the send ended once it has. When Cut is
-opened again before that, it names the earlier job and has a Stop Waiting button for it. Quit cancels a send too, and
-waits until it has ended; Quit Without Waiting does not. Send is a button only, and only the person at the keyboard starts a
+opened again before that, it names the earlier job and has a Stop Waiting button for it. Quit cancels a send too, once
+the questions about unsaved changes are answered, and waits until it has ended; Quit Without Waiting does not wait. A Quit
+that is canceled at such a question leaves the send as it is. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
 dry-run and export a cut job but not run a machine. When a control or MCP request changes the machine or the connection
 in the open dialog, the dialog says so and names the destination until the person changes one of them.

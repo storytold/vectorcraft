@@ -474,8 +474,19 @@ fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), Stri
     Ok(())
 }
 
-/// Closes Cut when it sends a job or asks a panel, so that Quit waits only for the end of what was
-/// begun ([`left_running`]). A job whose bytes have all been taken is not canceled.
+/// Whether Cut is the only dialog open on the dialog host. A script's palettes are left out.
+pub(crate) fn alone_on_host(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| {
+        d.with(|h| {
+            let open = h.open_dialogs();
+            let mut asking = open.iter().filter(|open| open.key.as_deref() != Some(crate::script_palettes::KIND));
+            asking.next().is_some_and(|first| first.id == dialog_id(KIND)) && asking.next().is_none()
+        })
+    })
+}
+
+/// Closes Cut when it sends a job or asks a panel, so that a Quit with no question left waits only for the
+/// end of what was begun ([`left_running`]). A job whose bytes have all been taken is not canceled.
 pub(crate) fn close_to_quit(app: &mut VectorcraftApp) {
     if let Some(open) = app.cut_dialog.take_if(|open| open.sending.is_some() || open.panel.is_some()) {
         if let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone()) {
@@ -1126,6 +1137,8 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pressed = fields;
     require_canceled_worker_finished(app)?;
     // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
@@ -1148,6 +1161,8 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         }
     }
     let fields = &fields;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (earlier, statuses) = (unseen_panel_result(app, pressed), app.ui.status_sets);
     let mut p = params(catalog, fields);
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     let ext = machine.file_extension.as_deref().or_else(|| catalog.language(&machine, fields).map(|l| l.extension.as_str())).unwrap_or("plt");
@@ -1197,7 +1212,26 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         })?;
     }
     remember(app, catalog, fields);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(earlier) = earlier {
+        // The export's own status, such as the encoding's warnings, stays beside it.
+        let status = if app.ui.status_sets == statuses { earlier } else { format!("{earlier} {}", app.ui.status) };
+        app.status(status);
+    }
     Ok(())
+}
+
+/// How an earlier panel write ended, when its result came after OK was pressed on `pressed`: the dialog
+/// closes before it could show it.
+#[cfg(not(target_arch = "wasm32"))]
+fn unseen_panel_result(app: &VectorcraftApp, pressed: &DialogFields) -> Option<String> {
+    let live = fields_of(app)?;
+    match live.get(EARLIER_PANEL) {
+        Some(FieldValue::Json(state)) if state["ok"].is_boolean() && pressed.get(EARLIER_PANEL) != live.get(EARLIER_PANEL) => {
+            Some(panel_result_text(state))
+        }
+        _ => None,
+    }
 }
 
 /// The reply of a cut file written to `path`: the encoding's warnings, which the preview did not

@@ -503,6 +503,36 @@ fn a_port_that_takes_nothing_for_a_while_and_then_goes_on_loses_no_byte() {
     assert_eq!(port.writes(), [INIT, STATUS, marked(None).to_stream().as_slice()]);
 }
 
+/// Leaves `control` as a [`Control::leave`] [`LEFT_WAIT`] ago would have, and once more now.
+fn left_long_ago(control: &Control) {
+    control.deadline.set(Instant::now()).expect("not left before");
+    control.leave();
+}
+
+#[test]
+fn a_send_that_was_left_ends_at_its_deadline_while_the_port_takes_data() {
+    // The port takes one byte at a time, and the deadline passes while the end of the canceled job goes out.
+    let control = std::sync::Arc::new(Control::default());
+    let asking = Mock::asking(&control, &[(When::Taken(20), Control::cancel), (When::Taken(21), left_long_ago)]);
+    let mut port = Mock { takes: Some(1), ..asking };
+    let sent = send(|| Ok(&mut port), Language::Hpgl, &hpgl(400), &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.wrote().len(), 21, "no write after the deadline");
+    assert_eq!((control.end(), control.stalled()), (JobEnd::Missing, false));
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn the_first_leave_sets_the_deadline() {
+    let control = Control::default();
+    assert!(!control.gives_up());
+    control.leave();
+    let deadline = *control.deadline.get().unwrap();
+    assert!(control.canceled() && !control.gives_up(), "the cutter still has time");
+    control.leave();
+    assert_eq!(control.deadline.get(), Some(&deadline), "a later call does not extend it");
+}
+
 #[test]
 fn a_cancel_ends_a_send_whose_port_takes_nothing() {
     for (language, write) in [(Language::Hpgl, 1), (Language::Hpgl, STALLED_WRITES as usize), (Language::Silhouette(Generation::Cameo4), 2)] {
@@ -517,8 +547,7 @@ fn a_cancel_ends_a_send_whose_port_takes_nothing() {
         assert_eq!((control.end(), control.program_write_attempted()), (JobEnd::NotNeeded, false), "{language:?} {write}: nothing went out");
     }
     // Once a part of the job was taken, the send goes on offering its end, until nobody waits for it.
-    // The limit after leaving counts from the write it was asked in.
-    for (ask, writes) in [(Control::stop_waiting as Ask, 70), (Control::leave as Ask, 69 + LEFT_POLLS as usize)] {
+    for (ask, writes) in [(Control::stop_waiting as Ask, 70), (left_long_ago as Ask, 70)] {
         let control = std::sync::Arc::new(Control::default());
         let asking = Mock::asking(&control, &[(When::Taken(5), Control::cancel), (When::Idle(70), ask)]);
         let mut port = Mock { takes: Some(1), pauses_after: Some(5), ..asking };
@@ -633,7 +662,7 @@ fn a_send_reports_whether_the_cutter_confirmed_the_job() {
     // A cancel after the last byte does not end the wait, which could cut off the end of the job.
     // Stop Waiting does, and so does the limit once nobody watches the send.
     let long = LONG_WAIT_POLLS as usize;
-    for (ask, polls) in [(Control::stop_waiting as Ask, long), (Control::leave as Ask, long - 1 + LEFT_POLLS as usize)] {
+    for (ask, polls) in [(Control::stop_waiting as Ask, long), (left_long_ago as Ask, long)] {
         let control = std::sync::Arc::new(Control::default());
         let asking = Mock::asking(&control, &[(When::Polled(1), Control::cancel), (When::Polled(long), ask)]);
         let mut port = Mock { unanswered: usize::MAX, ..asking };

@@ -1,9 +1,11 @@
 //! Tests for File › Cut…: opened from the menu, driven through the dialog host by field key.
 
-use craft::ui::dialog::DialogHost;
+use craft::quit::CloseAnswer;
+use craft::ui::dialog::{DialogHost, HostedUnsavedChangesDialog};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::testing::background::Gate;
 
 include!("../../tests/support/dialogs/cut/tests.rs");
 
@@ -939,9 +941,168 @@ fn an_open_failure_that_arrives_after_cut_closes_is_reported() {
     assert!(app.ui.status.contains("could not open the connection: the plotter did not answer"), "{}", app.ui.status);
 }
 
+/// Cut opened over a saved document with a square, and the gate that holds the files written next.
+fn opened_over_saved() -> (VectorcraftApp, Gate) {
+    let (mut app, _) = crate::testing::background::app(Gate::default());
+    app.services.write_shared = Some(Arc::new(|_: &str, _: &[u8]| Ok(())));
+    app.now_override = Some(0.0);
+    frame(&mut app);
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.run("file.save", json!({"path": "/docs/cut.vectorcraft"})).unwrap();
+    crate::background::wait_all(&mut app);
+    frame(&mut app);
+    assert!(!crate::unsaved::any_dirty(&app), "the document is saved: {}", app.ui.status);
+    let held = Gate::default();
+    let gate = held.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        gate.wait();
+        Ok(())
+    }));
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    (app, held)
+}
+
+/// Changes the document under the open dialog.
+fn edit(app: &mut VectorcraftApp) {
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 36, "height": 36})).unwrap();
+    frame(app);
+    assert!(crate::unsaved::any_dirty(app));
+}
+
+/// Whether the send of the open dialog was canceled; `None` when Cut has no send of its own.
+fn open_send_canceled(app: &VectorcraftApp) -> Option<bool> {
+    Some(app.cut_dialog.as_ref()?.sending.as_ref()?.control.canceled())
+}
+
+#[test]
+fn a_quit_cancels_the_send_only_once_no_question_is_left() {
+    for choice in [CloseAnswer::Cancel, CloseAnswer::DontSave, CloseAnswer::Save] {
+        let (mut app, held) = opened_over_saved();
+        edit(&mut app);
+        let release = held_send(&mut app);
+        assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": crate::unsaved::KIND}));
+        frame(&mut app);
+        assert_eq!(open_send_canceled(&app), Some(false), "{choice:?}: the question is open");
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        with(&app, |h| {
+            h.get_mut::<HostedUnsavedChangesDialog>().expect("the question").set_answer(choice);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+        });
+        frame(&mut app);
+        frame(&mut app);
+        if choice == CloseAnswer::Cancel {
+            assert_eq!(open_send_canceled(&app), Some(false));
+            assert!(is_open(&app) && app.closing.is_none() && !app.close_waits.any(), "the app stays as it was");
+            drop(release);
+            wait_for_send(&mut app);
+            frame(&mut app);
+            assert_eq!(reply(&app, SENT)["ok"], true, "the whole job went out");
+            continue;
+        }
+        if choice == CloseAnswer::Save {
+            assert_eq!(open_send_canceled(&app), Some(false), "the file is still being written");
+            held.open();
+            crate::background::wait_all(&mut app);
+            frame(&mut app);
+            frame(&mut app);
+        }
+        assert!(app.cut_dialog.is_none(), "{choice:?}: Cut closes: {}", app.ui.status);
+        assert!(app.left_cut_send.as_ref().expect("the quit waits for the plotter").control.canceled(), "{choice:?}");
+        assert!(!app.quits(), "{choice:?}");
+        drop(release);
+        wait_for_left(&app);
+        frame(&mut app);
+        assert!(app.quits(), "{choice:?}: {}", app.ui.status);
+    }
+}
+
+#[test]
+fn quit_without_waiting_for_a_file_cancels_the_send() {
+    use craft::ui::dialog::PromptChoice;
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
+
+    let (mut app, held) = opened_over_saved();
+    app.session.recovery.set_store(Arc::new(MemoryStore::default()));
+    edit(&mut app);
+    let release = held_send(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/again.vectorcraft"})).unwrap()["background"], true);
+    assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": "saving"}));
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    frame(&mut app);
+    assert_eq!(open_send_canceled(&app), Some(false), "a question can still follow the save");
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| {
+        h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt shows over Cut").0.set_choice(PromptChoice::Alternate);
+        assert!(h.confirm::<crate::unsaved::WaitPrompt>(&ctx));
+    });
+    frame(&mut app);
+    assert!(app.close_waits.quit_now(), "{}", app.ui.status);
+    assert!(app.left_cut_send.as_ref().expect("Cut closed").control.canceled());
+    held.open();
+    drop(release);
+    wait_for_left(&app);
+}
+
+#[test]
+fn a_window_that_cannot_ask_closes_after_the_send_while_a_script_runs() {
+    let (mut app, _held) = opened_over_saved();
+    let release = held_send(&mut app);
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "during-cut.js"})).unwrap();
+    app.close_without_questions();
+    let ctx = app.ui_ctx.clone().unwrap();
+    // Only the waiting closes are pumped: a whole frame would also run the script to its end.
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    assert!(app.close_waits.unseen() && !app.close_waits.quit_now(), "the plotter takes the end of the job");
+    drop(release);
+    wait_for_left(&app);
+    assert!(app.session.script_running());
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    assert!(app.close_waits.quit_now(), "the script does not hold the close");
+    assert!(app.session.script_abandon());
+}
+
+#[test]
+fn a_panel_result_that_export_closes_cut_over_reaches_the_status_line() {
+    const RESULT: &str = "192.0.2.7: The settings were sent. The plotter has not confirmed them.";
+    // Media of 1,000 mm gives the export a warning of its own.
+    for (shown_before, media) in [(false, None), (false, Some(1000.0)), (true, None)] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-export-panel-result");
+        let file = dir.join("job.plt");
+        if let Some(length) = media {
+            set(&mut app, "mediaLength", json!(length));
+        }
+        set(&mut app, PATH, json!(file.to_string_lossy()));
+        let (tell, done) = mpsc::channel();
+        let target = ("gcc-jaguar-v-61".to_string(), vectorcraft_cut::device::Connection::Network { address: "192.0.2.7".into() });
+        let job = PanelJob { action: PANEL_WRITE, target, control: Arc::default(), done, thread: None };
+        let earlier = EarlierPanel { job, to: "192.0.2.7".into() };
+        set_field(&app, EARLIER_PANEL, Some(earlier.running_state()));
+        app.left_cut_panel = Some(earlier);
+        frame(&mut app);
+        assert_eq!(reply(&app, EARLIER_PANEL)["running"], PANEL_WRITE);
+
+        tell.send(Ok(PanelDone::Wrote(vectorcraft_cut::send::Receipt::Unconfirmed))).unwrap();
+        if shown_before {
+            frame(&mut app);
+            assert_eq!(reply(&app, EARLIER_PANEL)["confirmed"], false);
+        }
+        confirm(&mut app);
+        assert!(!is_open(&app) && file.exists());
+        let status = &app.ui.status;
+        assert_eq!(status.contains(RESULT), !shown_before, "{status}");
+        assert_eq!(status.contains("older HP-GL devices"), media.is_some(), "{status}");
+    }
+}
+
 #[test]
 fn quit_cancels_the_send_and_waits_for_its_end() {
-    let mut app = opened();
+    let (mut app, _held) = opened_over_saved();
     let release = held_send(&mut app);
     assert!(crate::unsaved::quit_waits(&mut app));
     assert!(app.cut_dialog.is_none(), "Cut closes, so that the quit can go on");
