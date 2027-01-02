@@ -7592,6 +7592,31 @@ mod candidate_tests {
         }
     }
 
+    /// All the steps of a change of units look at a shared mask once, and the objects still share it. A stroke in
+    /// the mask that gets too wide has the largest width a document takes, and the distance of an object from its
+    /// perspective plane is scaled.
+    #[test]
+    fn all_steps_of_a_change_of_units_look_at_a_shared_mask_once() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+        use vectorcraft_doc::{Appearance, MAX_COORD, PerspectiveAttachment};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), MAX_COORD / 2.0);
+        let mut square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        square.extras_mut().perspective = Some(Box::new(PerspectiveAttachment::new("left", 3.0)));
+        for row in rows(&mut doc, &square) {
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(row.art)];
+            scale_read_document(&mut page, 10.0, false, false, &HashSet::new(), &mut vec![]);
+            let widths = read_each(&page.layers[0], |n| n.appearance.stroke().map(|s| s.width));
+            assert_eq!(widths, vec![MAX_COORD; row.copies], "{}", row.name);
+            let depths = read_each(&page.layers[0], |n| n.extras().perspective.as_ref().map(|at| at.depth));
+            assert_eq!(depths, vec![30.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&page.layers[0]), row.shared, "{}", row.name);
+        }
+    }
+
     /// A change of units scales the art of a mask for the objects that it is not linked to, and leaves it to
     /// the transform of the object for the others, also where objects of both sorts share the mask.
     #[test]

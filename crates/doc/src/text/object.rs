@@ -1112,10 +1112,10 @@ impl crate::Node {
     /// art included) within the ranges a document takes
     /// ([`crate::Appearance::keep_strokes_in_range`]): the objects' own and those of type paths. An
     /// importer calls it after it scales the art. A character's stroke is at the size of its type,
-    /// whose transform scales it. It recurses through the art, as [`Self::keep_values_in_range`]
-    /// does.
+    /// whose transform scales it. Objects that share an opacity mask go on sharing it. It recurses
+    /// through the art, as [`Self::keep_values_in_range`] does.
     pub fn keep_strokes_in_range(&mut self) {
-        crate::placed_document::each_mut(self, &mut |n| {
+        crate::placed_document::each_mut_with(self, &mut crate::ChangedMasks::default(), &mut |n| {
             n.appearance.keep_strokes_in_range();
             if let crate::NodeKind::Text(t) = &mut n.kind
                 && let Some(paint) = t.type_path_paint.as_deref_mut()

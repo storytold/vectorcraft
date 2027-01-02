@@ -476,11 +476,17 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
 /// alone takes more.
 const V1_OBJECT: u64 = 256;
 
+/// Bytes of memory for an anchor in that form, less than any anchor takes: it has four JSON maps, one for itself
+/// and one for each of its points.
+const V1_ANCHOR: u64 = 512;
+
 /// The version 1 form of `d`. It is made in memory, with the art of an opacity mask for each object that has the
-/// mask, so a document whose objects do not fit in the free memory is the error [`FormatError::TooMuchArt`].
+/// mask, so a document whose objects and anchors do not fit in the free memory is the error
+/// [`FormatError::TooMuchArt`].
 fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
-    let (objects, _) = d.native_read_size();
-    if free_memory().is_some_and(|free| (objects as u64).saturating_mul(V1_OBJECT) > free) {
+    let (objects, anchors) = d.native_read_size();
+    let needed = (objects as u64).saturating_mul(V1_OBJECT).saturating_add((anchors as u64).saturating_mul(V1_ANCHOR));
+    if free_memory().is_some_and(|free| needed > free) {
         return Err(FormatError::TooMuchArt);
     }
     let mut v = serde_json::to_value(d).map_err(encode_err)?;
@@ -2913,20 +2919,23 @@ mod tests {
         assert!(load_file_within(&bytes, objects - 1, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_err());
     }
 
-    /// A version 1 save makes the whole document in memory, so it refuses one whose objects, those of shared
-    /// masks counted for each object that has the mask, do not fit in the free memory. Other versions are written
-    /// without that, and where the free memory isn't known every version is saved.
+    /// A version 1 save makes the whole document in memory, so it refuses one whose objects and anchors, those of
+    /// shared masks counted for each object that has the mask, do not fit in the free memory. Other versions are
+    /// written without that, and where the free memory isn't known every version is saved.
     #[test]
     fn a_version_1_save_needs_free_memory_for_the_art_of_shared_masks() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::shared_mask_art::nested;
         use vectorcraft_doc::source::with_free;
-        use vectorcraft_doc::{Node, NodeId};
+        use vectorcraft_doc::{Appearance, Node, NodeId};
 
         let mut doc = Document::new(100.0, 100.0);
-        let art = nested(&mut doc, Node::group(NodeId(900), vec![]), 3);
+        let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
+        let art = nested(&mut doc, square, 3);
         doc.insert(doc.default_layer(), 0, art).unwrap();
-        let (objects, _) = doc.native_read_size();
-        let enough = objects as u64 * V1_OBJECT;
+        let (objects, anchors) = doc.native_read_size();
+        assert_eq!(anchors, 4 * 8, "the square counts for each of the 8 ways to it");
+        let enough = objects as u64 * V1_OBJECT + anchors as u64 * V1_ANCHOR;
         for (version, free, saved) in [(1, Some(enough), true), (1, Some(enough - 1), false), (1, None, true), (2, Some(0), true)] {
             let options = SaveOptions { version, ..SaveOptions::default() };
             let mut bytes = vec![];

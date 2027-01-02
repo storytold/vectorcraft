@@ -643,7 +643,11 @@ impl<'a> Held<'a> {
             self.charged = self.charged.saturating_add(charged);
             self.other = self.other.saturating_add(other);
             self.typed = self.typed.saturating_add(typed);
-            return;
+            if !self.done() {
+                return;
+            }
+            // A limit is passed in this art. Counting its objects stops at the one that passes it.
+            [self.charged, self.other, self.typed] = before;
         }
         self.node(art);
         let [charged, other, typed] = before;
@@ -1388,6 +1392,34 @@ mod tests {
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// A count that passes a limit in the art of a shared mask stops at the same object as in art that is not
+    /// shared. The mask has a mesh, whose points are not charged, and then a square, whose anchors are.
+    #[test]
+    fn counting_stops_in_the_art_of_a_shared_mask_where_a_limit_is_passed() {
+        use vectorcraft_doc::live::{GradientMesh, MeshPoint};
+        use vectorcraft_doc::shared_mask_art::{LEVELS, nested, pair};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
+        let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+        let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
+        let held = Node::group(doc.alloc_id(), vec![Arc::new(mesh), Arc::new(square)]);
+        let own = pair(&mut doc, [Arc::new(held.clone()), Arc::new(held.clone())]);
+        let shared = nested(&mut doc, held.clone(), 1);
+        let deep = nested(&mut doc, held, LEVELS);
+        // The most anchors that are charged and the most in all, and how many of both are counted.
+        for (most, all, want) in [(7, 11, (4, 12)), (7, 12, (8, 16)), (7, 15, (8, 16)), (3, 15, (4, 8)), (8, 16, (8, 16)), (7, 16, (8, 16))] {
+            for (name, art) in [("own masks", &own), ("a shared mask", &shared)] {
+                let mut count = Held::new(most, all);
+                count.node(art);
+                assert_eq!((count.written(), count.made()), want, "{name}, at most {most} and {all}");
+            }
+        }
+        let mut count = Held::new(usize::MAX, 1001);
+        count.node(&deep);
+        assert_eq!((count.written(), count.made()), (500, 1004), "shared masks in one another");
+    }
 
     /// Names in opacity masks count for each object that has the mask. A short name in place of a long one leaves
     /// the mask shared.
