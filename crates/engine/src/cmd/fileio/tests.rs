@@ -1990,7 +1990,8 @@ fn thumbnail_colors(doc: &vectorcraft_doc::Document, points: [(f64, f64); 2]) ->
 }
 
 /// The thumbnail of a PDF page leaves out a layer that does not print in a placed file, also in the art of a symbol, a
-/// pattern tile and an opacity mask of that file, as the page does. It shows the layer when the page has it.
+/// pattern tile and an opacity mask of that file, as the page does. A fill of the layer around it leaves that layer out
+/// too. The thumbnail shows the layer when the page has it.
 #[test]
 fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_a_placed_file() {
     use craft_geom::{Affine, Rect};
@@ -2013,6 +2014,8 @@ fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_a_placed_file()
     for (i, (place, file, points, want)) in [
         ("a layer", plain(dressed_layer("fill", Sublayer::Template).0), squares, ["green", "blue"]),
         ("a symbol", plain(dressed_instance("fill", Sublayer::Template).0), squares, ["green", "blue"]),
+        ("a layer with a red fill", dressed_layer("fill", Sublayer::Template).0, squares, ["another color", "another color"]),
+        ("a symbol with a red fill", dressed_instance("fill", Sublayer::Template).0, squares, ["another color", "another color"]),
         ("a pattern tile", patterned_doc(Sublayer::Template), [(42.0, 42.0), (50.0, 50.0)], ["green", "blue"]),
         ("an opacity mask", masked, squares, ["another color", "another color"]),
     ]
