@@ -1461,6 +1461,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
+    path.map_or(Ok(()), super::fileio::refuse_folder_path)?;
     let name = st.title_file_stem();
     let stem = match path {
         Some(p) => super::fileio::file_stem(p),
@@ -1496,6 +1497,9 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
     }
+    // The images of slices are written beside the path.
+    #[cfg(not(target_arch = "wasm32"))]
+    super::fileio::refuse_folder(path)?;
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
         *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes, f.format)).collect(), reply });

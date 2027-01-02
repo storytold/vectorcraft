@@ -1774,9 +1774,9 @@ pub fn waits_for_fonts(s: &Session, st: &DocState) -> bool {
 /// Why a complex document with unsaved changes gets no copy.
 const COMPLEX_SKIP: &str = "complex document (Data Recovery is off for complex documents)";
 
-/// A file name part from a title: letters, digits, `-`, `_` and spaces (others as `-`).
+/// A file name part from a title: letters with their marks, digits, `-`, `_` and spaces (others as `-`).
 fn safe_stem(title: &str) -> String {
-    let stem: String = fileio::file_stem(title).chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '-' }).collect();
+    let stem = fileio::name_characters(&fileio::file_stem(title), "-_ ", "-");
     let stem = stem.trim().chars().take(60).collect::<String>();
     if stem.is_empty() { "Untitled".into() } else { stem }
 }

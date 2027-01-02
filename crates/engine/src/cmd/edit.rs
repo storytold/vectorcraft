@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::depth::DepthLimit;
 use vectorcraft_doc::{Document, IdMap, IdSet, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
@@ -2713,19 +2714,22 @@ fn limit_pasted(
         }
         let held = std::mem::take(d.children_mut(Some(parent))?);
         let shown = held.iter().any(|c| all.contains(&c.id) && c.visible);
-        let (mut children, mut left, mut changed) = (Vec::with_capacity(held.len()), vec![], false);
+        let (mut children, mut left, mut passed) = (Vec::with_capacity(held.len()), vec![], None);
         // Only the pasted objects are limited: the edit refuses a paste that would draw others too deep.
         for run in held.chunk_by(|a, b| all.contains(&a.id) == all.contains(&b.id)) {
             let mut run = run.to_vec();
             if run.first().is_some_and(|c| all.contains(&c.id)) {
-                changed |= d.limit_art_noting(&mut run, depth, notes);
+                let limit = d.limit_art_noting(&mut run, depth, notes);
+                if passed != Some(DepthLimit::Drawn) {
+                    passed = limit.or(passed);
+                }
                 left.extend(run.iter().cloned());
             }
             children.extend(run);
         }
-        if changed {
+        if let Some(passed) = passed {
             if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n, painted)) {
-                return Err(EngineError::Other(crate::TOO_DEEP.into()));
+                return Err(EngineError::Other(crate::sanity::too_deep(passed).into()));
             }
             let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
             ids.retain(|id| !pasted.contains(id));

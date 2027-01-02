@@ -105,6 +105,20 @@ use unpack::Limits;
 #[cfg(windows)]
 pub use windows_replace::put as replace_keeping_permissions;
 
+/// A path names a folder if it ends in a separator (`drawing.svg/`) or its last name is `.` or `..`.
+/// On Windows, an initial drive letter and colon are skipped, so `C:`, `C:.`, and
+/// `C:..` name folders. `Path::file_name` ignores a separator and a `.` at the end, so a write to such a
+/// path would make a file with the folder's name. Nothing on the disk is looked at.
+pub fn names_folder(path: &std::path::Path) -> bool {
+    let is_separator = |byte: &u8| *byte == b'/' || (cfg!(windows) && *byte == b'\\');
+    let path = match path.as_os_str().as_encoded_bytes() {
+        [drive, b':', rest @ ..] if cfg!(windows) && drive.is_ascii_alphabetic() => rest,
+        path => path,
+    };
+    let last = path.rsplit(is_separator).next().unwrap_or_default();
+    matches!(last, b"" | b"." | b"..")
+}
+
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is
 /// refused with [`FormatError::TooNew`].

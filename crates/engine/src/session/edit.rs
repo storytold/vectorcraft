@@ -7,8 +7,8 @@ use crate::cmd::globaledit::{MeshEffect, Propagation};
 use crate::swatch_state::Delivery;
 
 use super::{
-    Arc, Document, DrawMode, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd,
-    deselect_hidden, doc_sane, objects_in_range,
+    Arc, Document, DrawMode, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, Value, cmd, deselect_hidden,
+    doc_sane, objects_in_range, too_deep,
 };
 use crate::doc_state::{DocState, EditStep, kept_from, objects_only};
 use crate::interaction::TextPlace;
@@ -625,9 +625,9 @@ pub(crate) fn settle(
     doc.recheck_template_sources()?;
     // A later edit that commits a changed copy of this document is not checked for these Repeaters.
     Arc::make_mut(doc).clear_checked_templates();
-    if doc.too_deep(Some(before)) {
+    if let Some(limit) = doc.depth_limit_passed(Some(before)) {
         // Deeper trees overflow the stack of what walks them.
-        return Err(EngineError::Other(TOO_DEEP.into()));
+        return Err(EngineError::Other(too_deep(limit).into()));
     }
     cmd::patterncmds::check_edited_tile(before, doc)?;
     spread.created_meshes = select_created_meshes(before, doc, selection, mesh_effect);

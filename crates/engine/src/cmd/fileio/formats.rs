@@ -1495,8 +1495,10 @@ pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::r
     }
 }
 
-/// [`writable_format`] for command `cmd`.
+/// [`writable_format`] for the command `cmd`. A path written as the path of a folder is an error before its
+/// extension is looked at.
 pub(super) fn writable(cmd: &str, format_param: Option<&str>, path: Option<&str>) -> Result<&'static Format> {
+    path.map_or(Ok(()), super::refuse_folder_path)?;
     writable_format(format_param, path).map_err(|e| bad(cmd, e))
 }
 

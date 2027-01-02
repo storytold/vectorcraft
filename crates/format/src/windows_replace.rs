@@ -6,18 +6,20 @@
 //! replaces the file in more than one step. [`keep_permissions`] calls it on a second name (a hard
 //! link) of the old file, which stays whole under its own name. The temporary file then has what
 //! `ReplaceFileW` gave it, and one rename puts it in place. Where the volume or the file takes no
-//! hard link, [`put`] calls `ReplaceFileW` on the file itself, with a backup name.
+//! hard link, or one could not be removed again, [`put`] calls `ReplaceFileW` on the file itself, with a
+//! backup name.
 
 use std::fs::{File, FileTimes, OpenOptions};
 use std::io;
-use std::os::windows::fs::FileTimesExt as _;
+use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use winsafe::co;
 
 use crate::atomic::{
-    OverwriteError, RecoveryError, create_private, held_by_other, keep_whole, rename_no_replace, sync_file, temp_path, verbatim_if_long,
+    OverwriteError, RecoveryError, UNFINISHED_MARK, at_free_temp_path, at_marked_temp_path, create_private, held_by_other, keep_whole, name_in_use,
+    rename_no_replace, sync_file, temp_path, verbatim_if_long,
 };
 
 /// How often [`replace_file`] tries a file that another program holds open. A virus scanner opens a
@@ -34,12 +36,52 @@ pub(crate) fn writable(target: &Path) -> io::Result<()> {
     }
 }
 
+/// The right to delete a file, `DELETE`
+/// (<https://learn.microsoft.com/en-us/windows/win32/secauthz/standard-access-rights>).
+const DELETE: u32 = 0x0001_0000;
+
+/// The error of a file whose names can't be removed: its access control list and that of its folder both
+/// deny it. A file that isn't there, or that another program holds open, is `Ok`.
+fn removable(target: &Path) -> io::Result<()> {
+    match OpenOptions::new().access_mode(DELETE).open(target) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// This returns `PermissionDenied` if the folder does not allow creating or deleting a new file beside `target`.
+/// When no temporary name is free, this returns `AlreadyExists` so the caller uses the system's temporary folder.
+/// The write itself handles other errors. The test file is removed when it is closed or the process ends,
+/// even if its access control list denies deleting it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+pub(crate) fn new_files_removable(target: &Path) -> io::Result<()> {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).access_mode(GENERIC_WRITE | DELETE).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    let asked = at_free_temp_path(target, name_in_use, |tried| {
+        // A folder at the name gives the same error as a folder that takes no new file.
+        let open = match options.open(tried) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && name_in_use(tried) => return Err(io::ErrorKind::AlreadyExists.into()),
+            result => result?,
+        };
+        // The system grants the right to the one that creates the file, so it is asked for again.
+        let asked = removable(tried);
+        drop(open);
+        asked
+    });
+    match asked {
+        Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Give the closed file `tmp` the access control list, attributes, creation time and named streams of
 /// `target`, which stays as it is. Nothing to keep when `target` isn't there. An error when `target`
 /// denies writing or any of them can't be kept. `tmp` then still has its content, or the error names
 /// the file that has it.
 pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
-    take_over(target, tmp).map_err(Stopped::into_error)
+    take_over(target, tmp, false).map_err(Stopped::into_error)
 }
 
 /// Why [`take_over`] stopped.
@@ -64,8 +106,38 @@ impl Stopped {
     }
 }
 
-/// [`keep_permissions`], with the place of the content apart from the error.
-fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
+/// A second name of `target` beside it. For a replacement that is still `empty` it has an unfinished mark,
+/// because everything that gets the name then can be removed: `target` itself stays whole. One that has
+/// content is at this name only for a moment, so the name has no mark then.
+fn second_name(target: &Path, empty: bool) -> io::Result<PathBuf> {
+    let link = |other: &Path| std::fs::hard_link(target, other);
+    if empty {
+        at_marked_temp_path(target, name_in_use, create_private, |file| std::fs::remove_file(file), link).map(|(other, _)| other)
+    } else {
+        at_free_temp_path(target, name_in_use, link).map(|(other, ())| other)
+    }
+}
+
+/// Removes the unfinished mark of `file` once no file has that name. Best effort.
+fn unmark_gone(file: &Path) {
+    if !name_in_use(file) {
+        let _ = std::fs::remove_file(file.with_extension(UNFINISHED_MARK));
+    }
+}
+
+/// Removes the second name `other` ([`second_name`]) after a replacement that failed, and its mark. The system
+/// can have moved it to a name with `~RF` in it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew>). The mark then
+/// stays, for the cleanup of a later process. Best effort.
+fn remove_second_name(other: &Path) {
+    if std::fs::remove_file(other).is_ok() {
+        unmark_gone(other);
+    }
+}
+
+/// [`keep_permissions`], with the place of the content apart from the error. `empty` says that nothing is
+/// written to `tmp` yet.
+fn take_over(target: &Path, tmp: &Path, empty: bool) -> Result<(), Stopped> {
     if let Err(e) = std::fs::symlink_metadata(target) {
         return if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) };
     }
@@ -78,14 +150,25 @@ fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
         keep_creation_time(target, tmp)?;
         return Ok(set_attributes(tmp)?);
     }
+    // A second name has the access control list of the file, so it would stay where the file's own name can't
+    // be removed.
+    removable(target)?;
     let written = std::fs::metadata(tmp).and_then(|m| m.modified());
-    let other = temp_path(target)?;
-    std::fs::hard_link(target, &other)?;
-    if let Err(error) = replace_file(&other, tmp, None, &|| Ok(())) {
-        let _ = std::fs::remove_file(&other);
-        return Err(error.into());
-    }
-    move_back(&other, tmp)?;
+    let other = second_name(target, empty)?;
+    let moved = match replace_file(&other, tmp, None, &|| Ok(())) {
+        Ok(()) => {
+            let moved = move_back(&other, tmp);
+            if empty {
+                unmark_gone(&other);
+            }
+            moved
+        }
+        Err(error) => {
+            remove_second_name(&other);
+            Err(error.into())
+        }
+    };
+    moved?;
     if let Ok(written) = written {
         // A named stream that `ReplaceFileW` copies gives the file a later time, and the app knows the
         // version it saved by its time. Best effort: another program can hold the file for a moment.
@@ -113,11 +196,11 @@ fn move_back(other: &Path, tmp: &Path) -> Result<(), Stopped> {
 
 /// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps except the
 /// named streams, which [`put`] gives it, so that a private document is not readable beside `target` while
-/// it is written. A file that can't have them
-/// is a plain new file, with the permissions its folder gives it until [`put`].
+/// it is written. A file that can't have them is a plain new file, with the permissions its folder gives it
+/// until [`put`].
 pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
-    match take_over(target, tmp) {
+    match take_over(target, tmp, true) {
         Ok(()) => {
             // `ReplaceFileW` copies a named stream only where the replacement has none of that name, so the
             // save would keep these as they are now, and not as the document has them when it is replaced.
@@ -127,7 +210,8 @@ pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
         }
         // Nothing is written yet, so the file left there is empty.
         Err(Stopped { only_at: Some(empty), .. }) => {
-            let _ = std::fs::remove_file(empty);
+            let _ = std::fs::remove_file(&empty);
+            unmark_gone(&empty);
         }
         Err(_) => {}
     }
@@ -168,7 +252,7 @@ pub(crate) fn put_checked(tmp: &Path, target: &Path, check: &dyn Fn() -> io::Res
         // `target` can deny writing since `tmp` was written. The refusal of `check` has the reason.
         return check().and(Err(denied));
     }
-    match take_over(target, tmp) {
+    match take_over(target, tmp, false) {
         Ok(()) => check().and_then(|()| std::fs::rename(tmp, target)),
         Err(stopped) if stopped.only_at.is_some() => Err(stopped.into_error()),
         Err(_) => put_with_backup(tmp, target, check),
@@ -258,6 +342,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::atomic::{leave_files, leave_next_files};
     use crate::{write_atomic, write_atomic_checked, write_atomic_with};
 
     const HIDDEN: u32 = 0x2;
@@ -430,6 +515,136 @@ mod tests {
         })
         .unwrap();
         assert_eq!(staged, Some(own));
+    }
+
+    /// A folder at a temporary name is skipped and stays in place.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_folder_at_a_temporary_name_is_skipped() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-temp-folder");
+        let path = dir.join("doc.vectorcraft");
+        let left = leave_files(&path, "tmp");
+        let folder = &left[0];
+        std::fs::remove_file(folder).unwrap();
+        std::fs::create_dir(folder).unwrap();
+        assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Ok(()));
+        assert!(folder.is_dir(), "the folder stays");
+    }
+
+    /// The check reports when every temporary name it tried was taken.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn no_temporary_name_is_free() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-no-temp-name");
+        let path = dir.join("doc.vectorcraft");
+        leave_next_files(&path, "old", 100);
+        assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
+    }
+
+    /// The temporary file has that list, and the document is replaced with it, also when an ended process left
+    /// files at the next temporary names. Those files stay.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_private_document_is_private_past_files_left_at_the_temporary_names() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-names-left");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        make_private(&path);
+        let (own, left) = (access(&path), leave_files(&path, "tmp"));
+        let mut staged = vec![];
+        write_atomic_with(&path, |f| {
+            let files = names(&dir).into_iter().filter(|name| name.ends_with(".tmp")).map(|name| dir.join(name));
+            staged.extend(files.filter(|file| !left.contains(file)).map(|file| access(&file)));
+            f.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(staged, std::slice::from_ref(&own), "one temporary file, beside the document");
+        assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
+        assert_eq!(names(&dir).len(), 1 + left.len(), "only the files of the ended process stay");
+    }
+
+    /// A document that can't be deleted, by its own access control list and by that of its folder, is saved
+    /// without a second name of it, which could not be removed.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_save_leaves_no_second_name_of_a_document_that_denies_deleting() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-denies-deleting");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        icacls(&path, &["/deny", &format!("{}:(DE)", me())]);
+        icacls(&dir, &["/deny", &format!("{}:(DC)", me())]);
+        let saved = ["first", "second"].map(|content| write_atomic(&path, content.as_bytes()));
+        let (content, left, own) = (std::fs::read_to_string(&path).unwrap(), names(&dir), access(&path));
+        icacls(&dir, &["/remove:d", &me()]);
+        icacls(&path, &["/remove:d", &me()]);
+        saved.into_iter().for_each(Result::unwrap);
+        assert_eq!((content.as_str(), left), ("second", vec!["doc.vectorcraft".to_string()]));
+        assert!(own.contains("(DENY)"), "the document keeps its list: {own}");
+    }
+
+    /// A folder whose files can be read and written and not deleted keeps no file of a save, neither when a
+    /// document is saved again nor when it is new.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_save_leaves_no_file_in_a_folder_that_denies_deleting() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-folder-denies-deleting");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        icacls(&dir, &["/deny", &format!("{}:(OI)(CI)(DE,DC)", me())]);
+        let asked = new_files_removable(&path).map_err(|e| e.kind());
+        let saved = ["first", "second"].map(|content| write_atomic(&path, content.as_bytes()));
+        let made = crate::write_new_with(&dir.join("new.svg"), |f| f.write_all(b"made"));
+        let mut left = names(&dir);
+        icacls(&dir, &["/remove:d", &me()]);
+        left.sort();
+        assert_eq!(asked, Err(io::ErrorKind::PermissionDenied));
+        saved.into_iter().chain([made]).for_each(Result::unwrap);
+        assert_eq!(left, ["doc.vectorcraft", "new.svg"]);
+        assert_eq!([&path, &dir.join("new.svg")].map(|file| std::fs::read(file).unwrap()), [b"second".to_vec(), b"made".to_vec()]);
+        assert_eq!(new_files_removable(&path).map_err(|e| e.kind()), Ok(()), "once the folder allows it");
+        assert_eq!(names(&dir).len(), 2, "the file that is tried does not stay");
+    }
+
+    /// The error of a copy that failed names the incomplete new file where the folder denies deleting it, and
+    /// is the error of the copy alone where the file was removed.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn an_incomplete_new_file_that_can_not_be_deleted_is_named() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-incomplete-file");
+        let (missing, path) = (dir.join("missing.tmp"), dir.join("new.svg"));
+        let copy = || crate::atomic::copy_to_new(&missing, &path, crate::atomic::create_held(&path).unwrap()).unwrap_err().to_string();
+        let removed = copy();
+        assert_eq!(names(&dir), [""; 0]);
+        icacls(&dir, &["/deny", &format!("{}:(OI)(CI)(DE,DC)", me())]);
+        let (left, stays) = (copy(), names(&dir));
+        icacls(&dir, &["/remove:d", &me()]);
+        assert_eq!(stays, ["new.svg"]);
+        assert_eq!(left, format!("{removed} (an incomplete file may be left at {})", path.display()));
+    }
+
+    /// The second name of a document has an unfinished mark while its replacement is empty, and none when the
+    /// replacement has content. Both go when the replacement fails.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_second_name_is_marked_only_for_an_empty_replacement() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-second-name");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        for empty in [true, false] {
+            let other = second_name(&path, empty).unwrap();
+            let mark = other.with_extension(UNFINISHED_MARK);
+            assert_eq!((std::fs::read(&other).unwrap(), std::fs::read(&mark).ok()), (b"old".to_vec(), empty.then(|| b"unfinished".to_vec())));
+            std::fs::remove_file(&other).unwrap();
+            unmark_gone(&other);
+            assert!(take_over(&path, &dir.join("missing.tmp"), empty).is_err());
+            assert_eq!(names(&dir), ["doc.vectorcraft"], "{empty}");
+        }
+        // A second name that the system moved keeps its mark.
+        let other = second_name(&path, true).unwrap();
+        let moved = other.with_extension("tmp~RF1a2b.TMP");
+        std::fs::rename(&other, &moved).unwrap();
+        remove_second_name(&other);
+        assert_eq!([&moved, &other.with_extension(UNFINISHED_MARK)].map(|file| file.exists()), [true, true]);
     }
 
     /// A file whose access control list denies writing is not replaced, and keeps its list.

@@ -23,7 +23,7 @@ use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
 use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
-use super::export_names::{check_reply, check_zip};
+use super::export_names::{check_reply, check_zip, name_characters};
 use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
@@ -165,10 +165,11 @@ pub fn preset_rows(id: &str) -> Option<Vec<Value>> {
     }
 }
 
-/// A name safe as one file or folder name: letters, digits, `-`, `_` and `.` kept, anything else
-/// `-` (`None` when nothing but dots is left: `.` and `..` name other folders).
+/// A name safe as one file or folder name: letters with their marks, digits, `-`, `_` and `.` kept
+/// ([`name_characters`]), anything else `-` (`None` when nothing but dots is left: `.` and `..` name
+/// other folders).
 fn safe_name(s: &str) -> Option<String> {
-    let n: String = s.trim().chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect();
+    let n = name_characters(s.trim(), "-_.", "-");
     (!n.trim_matches('.').is_empty()).then_some(n)
 }
 
@@ -191,9 +192,9 @@ pub(crate) fn safe_file_name(s: &str) -> String {
     name_without_device(&file_part(s))
 }
 
-/// The most bytes [`written_stem`] keeps: file systems hold 255 in a name, with the extension and
-/// what a command adds to the stem (a date, a number).
-const MAX_WRITTEN_STEM: usize = 200;
+/// The most bytes [`written_stem`] and [`super::short_name`] keep: file systems hold 255 in a name, with the
+/// extension and what a command adds to the stem (a date, a number).
+pub(super) const MAX_WRITTEN_STEM: usize = 200;
 
 /// The name without an extension that a document's title `stem` gives a file written without asking
 /// for a name: its first [`MAX_WRITTEN_STEM`] bytes through [`safe_file_name`], or `Untitled` when
@@ -1113,13 +1114,18 @@ pub(crate) fn check_settings(s: &Session, p: &Value) -> Result<()> {
     rows_of(s, p, ScreenParams::of(p)?.preset.as_deref()).map(|_| ())
 }
 
-/// `name` the way a case-insensitive file system compares names: lower-cased, then each character
+/// The key by which two file names are compared: `name` decomposed, lower-cased, then each character
 /// upper-cased where its upper case is one character. Names with the same lower case give the
-/// same key, and so do `ΟΣ`, `ος` and `οσ` (`ΟΣ`); `ᾈ` and `ᾀ` give `ᾀ`, and `ß` stays `ß`.
+/// same key, and so do `ΟΣ`, `ος` and `οσ` (`ΟΣ`), `ᾈ` and `ᾀ`, and `é` and `e` with a combining accent,
+/// which a file system such as APFS takes for one name; `ß` stays `ß`.
 /// Dotless `ı` stays `ı`, as NTFS and Unicode case folding outside Turkic languages keep it apart
 /// from `i` and `I`.
 pub(crate) fn fold(name: &str) -> String {
-    name.to_lowercase()
+    use unicode_normalization::UnicodeNormalization as _;
+    // Decomposed before the case is folded: a composed letter can lack an upper case that its base letter has.
+    let decomposed: String = name.nfd().collect();
+    decomposed
+        .to_lowercase()
         .chars()
         .map(|c| {
             if c == 'ı' {

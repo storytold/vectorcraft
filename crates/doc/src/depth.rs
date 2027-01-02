@@ -39,6 +39,15 @@ pub const MAX_SYMBOL_NODES: u64 = 16_000_000;
 /// Symbols a few objects deep nest in one another dozens deep within it.
 pub const MAX_DRAWN_DEPTH: usize = 4 * MAX_DEPTH;
 
+/// A limit on how deep objects may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthLimit {
+    /// [`MAX_DEPTH`], for objects held by groups, layers and other objects.
+    Nested,
+    /// [`MAX_DRAWN_DEPTH`], for what symbols and patterns draw.
+    Drawn,
+}
+
 /// The template of [`merged_note`]: `{depth}` is [`MAX_DEPTH`].
 pub(crate) const MERGED_NOTE: &str = "objects nested more than {depth} deep were merged into the group around them";
 
@@ -671,12 +680,18 @@ impl Document {
         nested_deeper(&self.layers, 1)
     }
 
-    /// Is anything nested deeper than [`MAX_DEPTH`], or drawn deeper than [`MAX_DRAWN_DEPTH`]
-    /// (a symbol or pattern that uses itself is), in the art of the layers, symbols, patterns,
-    /// graph designs or the original of the pattern being edited? With `before` (this document
-    /// before an edit, itself within the caps), only what the edit changed is looked at, and every
-    /// use of symbols and patterns when one of them changed.
+    /// Is anything nested or drawn too deep ([`Self::depth_limit_passed`])?
     pub fn too_deep(&self, before: Option<&Document>) -> bool {
+        self.depth_limit_passed(before).is_some()
+    }
+
+    /// The limit that something passes, nested deeper than [`MAX_DEPTH`] or drawn deeper than
+    /// [`MAX_DRAWN_DEPTH`] (a symbol or pattern that uses itself is), in the art of the layers,
+    /// symbols, patterns, graph designs or the original of the pattern being edited. It is
+    /// [`DepthLimit::Nested`] when both are passed. With `before` (this document before an edit,
+    /// itself within the caps), only what the edit changed is looked at, and every use of symbols
+    /// and patterns when one of them changed.
+    pub fn depth_limit_passed(&self, before: Option<&Document>) -> Option<DepthLimit> {
         fn symbol(d: &Document, i: usize) -> Option<&[Arc<Node>]> {
             d.symbols.get(i).map(|s| std::slice::from_ref(&s.art))
         }
@@ -700,14 +715,15 @@ impl Document {
         if (0..self.symbols.len()).any(|i| symbol(self, i).is_some_and(|art| deeper(art, before.and_then(|b| symbol(b, i)), 1, &nested)))
             || (0..self.patterns.len()).any(|i| pattern(self, i).is_some_and(|art| deeper(art, before.and_then(|b| pattern(b, i)), 1, &nested)))
         {
-            return true;
+            return Some(DepthLimit::Nested);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
-            return unnamed(before, &nested);
+            return unnamed(before, &nested).then_some(DepthLimit::Nested);
         }
+        let passed = || if unnamed(before, &nested) { DepthLimit::Nested } else { DepthLimit::Drawn };
         let heights = heights(&self.symbols, &self.patterns);
         if heights.values().any(Option::is_none) {
-            return true;
+            return Some(passed());
         }
         // Symbols and patterns draw as deep as before when none changed; else every use of them
         // is looked at again.
@@ -719,7 +735,7 @@ impl Document {
                 && b.patterns.iter().zip(&self.patterns).all(|(x, y)| x.name == y.name && same(&x.art, &y.art))
         });
         let over = |n: &Node, d: usize| uses(n).any(|u| undrawable(&heights, u, d));
-        unnamed(before, &over)
+        unnamed(before, &over).then(passed)
     }
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
@@ -800,15 +816,16 @@ impl Document {
 
     /// Brings `nodes` within the caps for a place in this document's layers where each is `depth`
     /// deep (at most [`MAX_DEPTH`]), as [`Self::limit_depth`] does to what the layers hold. The
-    /// notes of what it did go to `warnings`, each once. Returns whether anything changed.
-    pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> bool {
+    /// notes of what it did go to `warnings`, each once. Returns the limit that the art passed, or
+    /// `None` when nothing changed. It is [`DepthLimit::Drawn`] when something was left out.
+    pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> Option<DepthLimit> {
         let merged = limit(nodes, depth, false, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
         let left_out = !(self.symbols.is_empty() && self.patterns.is_empty()) && {
             let heights = heights(&self.symbols, &self.patterns);
             strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
         };
         note_once(merged, left_out, warnings);
-        merged || left_out
+        if left_out { Some(DepthLimit::Drawn) } else { merged.then_some(DepthLimit::Nested) }
     }
 }
 
@@ -1560,19 +1577,53 @@ mod tests {
             d.symbols.push(crate::Symbol { dynamic: false, name: format!("s{i}"), art });
         }
         let mut warnings = vec![];
-        for (depth, kept) in [(1, 1), (2, 0), (3, 0)] {
+        for (depth, passed) in [(1, None), (2, Some(DepthLimit::Drawn)), (3, Some(DepthLimit::Drawn))] {
             let mut art = vec![instance(6, "s0")];
-            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), kept == 0, "{depth}");
-            assert_eq!(art.len(), kept, "{depth}");
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), passed, "{depth}");
+            assert_eq!(art.is_empty(), passed.is_some(), "{depth}");
         }
         assert_eq!(warnings, [symbols_note()], "each note once");
         // Groups around a path, which is MAX_DEPTH deep in the first place and merged in the next.
-        for (depth, merged) in [(3, false), (4, true)] {
+        for (depth, passed) in [(3, None), (4, Some(DepthLimit::Nested))] {
             let mut art = vec![nested(MAX_DEPTH - 3)];
-            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), merged, "{depth}");
+            assert_eq!(d.limit_art_noting(&mut art, depth, &mut warnings), passed, "{depth}");
             assert!(!nested_deeper(&art, depth), "{depth}");
         }
         assert_eq!(warnings, [symbols_note(), merged_note()]);
+    }
+
+    #[test]
+    fn the_limit_that_a_document_passes_is_given() {
+        // s0 draws as deep as anything may, so its instance fits nowhere in a layer.
+        let drawn = || symbols(MAX_DRAWN_DEPTH / 4, 3, "none");
+        let fits = || {
+            let mut d = drawn();
+            d.layers = Document::new(100.0, 100.0).layers;
+            d
+        };
+        let both = || {
+            let mut d = drawn();
+            d.layers.extend(doc(nested(MAX_DEPTH)).layers);
+            d
+        };
+        let symbol = || {
+            let mut d = Document::new(100.0, 100.0);
+            d.symbols.push(crate::Symbol { dynamic: false, name: "s0".into(), art: nested(MAX_DEPTH) });
+            d
+        };
+        let (nested_limit, drawn_limit) = (Some(DepthLimit::Nested), Some(DepthLimit::Drawn));
+        for (what, d, limit) in [
+            ("as deep as allowed", fits(), None),
+            ("objects in groups", doc(nested(MAX_DEPTH)), nested_limit),
+            ("a symbol's own objects", symbol(), nested_limit),
+            ("an instance of a symbol", drawn(), drawn_limit),
+            ("a symbol in itself", symbols(1, 0, "s0"), drawn_limit),
+            ("symbols past the limit by themselves", symbols(MAX_DRAWN_DEPTH, 3, "none"), drawn_limit),
+            ("objects in groups, and an instance", both(), nested_limit),
+        ] {
+            assert_eq!(d.depth_limit_passed(None), limit, "{what}");
+            assert_eq!(d.depth_limit_passed(Some(&fits())), limit, "{what}, after an edit");
+        }
     }
 
     /// An import can bring its document within the caps again after it adds objects.

@@ -1447,10 +1447,10 @@ fn make_plan(s: &Session, p: &Value) -> Result<MakePlan> {
 /// Whether Make Repeater (`object.repeater.make`) can make a Repeater from the selection when the call gives no options,
 /// else the reason it refuses. The settings are the defaults, or the ones [`crate::Prefs::repeater_last_settings`]
 /// supplies ([`crate::cmd::repeater_start_key`]). It runs the command's checks (`make_plan`), then wraps the selection
-/// and writes back any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]).
-/// These edits run on a copy of the document. Only the command itself checks that the result stays within the canvas range,
-/// and that a Template Repeater around the objects keeps a source once live art has been made again
-/// ([`Document::recheck_template_sources`]).
+/// and writes back any symbol or opacity mask being edited before checking the nesting limits ([`crate::TOO_DEEP`]
+/// and [`crate::DRAWN_TOO_DEEP`]). These edits run on a copy of the document. Only the command itself checks that the
+/// result stays within the canvas range, and that a Template Repeater around the objects keeps a source once live art
+/// has been made again ([`Document::recheck_template_sources`]).
 pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let plan = make_plan(s, &json!({})).map_err(|err| match err {
         crate::EngineError::BadParams { msg, .. } => msg,
@@ -1466,8 +1466,8 @@ pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     if staged.mask_edit.is_some() {
         super::maskedit::sync(&mut staged);
     }
-    if staged.too_deep(Some(&st.doc)) {
-        return Err(crate::TOO_DEEP.into());
+    if let Some(limit) = staged.depth_limit_passed(Some(&st.doc)) {
+        return Err(crate::sanity::too_deep(limit).into());
     }
     Ok(())
 }

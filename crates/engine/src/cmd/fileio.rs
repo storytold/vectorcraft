@@ -245,14 +245,13 @@ pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, exp
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
+pub use access::NAMES_A_FOLDER;
 pub(crate) use access::check_svg_source_images;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
-#[cfg(not(target_arch = "wasm32"))]
-pub use access::write_new_file_with;
 pub(crate) use access::{
-    READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, read_limit, set_read_limit, with_read_limit,
+    READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, read_limit, refuse_folder_path, set_read_limit, with_read_limit,
     with_readable_settings_folder,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -261,6 +260,8 @@ pub use access::{
     check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, naming_copies_left,
     past_importer_limit, read_document_stream, read_document_stream_for, refuse_read_only, write_file_with, write_save_file, write_save_file_with,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use access::{refuse_folder, write_new_file_with};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
@@ -296,7 +297,8 @@ pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_kept_or_return, write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, name_characters, replaces_reply, short_name, unique_file_names_keeping_dots,
+    write_kept_or_return, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};

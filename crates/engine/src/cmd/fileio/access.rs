@@ -1006,7 +1006,7 @@ pub(crate) fn write_export_file(
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        may_write(path)?;
+        refuse_folder(path)?;
         match write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1237,9 +1237,33 @@ pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::W
     written
 }
 
-/// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only. The atomic writers put a
-/// new file at the path, which the folder allows for a read-only file too. The writers of saves and exports
-/// ask this themselves: a caller that writes several files asks it about all of them before the first one.
+/// Why a save or an export to the path of a folder is refused. The path comes before it.
+pub const NAMES_A_FOLDER: &str = "this is a folder: give the path of a file";
+
+/// An error when `path` is written as the path of a folder, such as `out/` ([`vectorcraft_format::names_folder`]).
+/// Nothing on the disk is looked at. An empty path is left to the caller.
+pub(crate) fn refuse_folder_path(path: &str) -> Result<()> {
+    if !path.is_empty() && vectorcraft_format::names_folder(std::path::Path::new(path)) {
+        return Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}")));
+    }
+    Ok(())
+}
+
+/// An error when `path` is written as the path of a folder or a folder is there: for a writer that names its
+/// files after `path`, and for one outside the engine's commands. [`refuse_read_only`] asks the same about the
+/// file of a path that is written itself. A path that may not be written is not looked at: the caller asks
+/// about each file that it writes. Nothing is written here, so a script does not report the path as written.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn refuse_folder(path: &str) -> Result<()> {
+    refuse_folder_path(path)?;
+    let allowed = crate::file_access::check_write_unrecorded(path).is_ok();
+    if allowed && std::path::Path::new(path).is_dir() { Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}"))) } else { Ok(()) }
+}
+
+/// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only, and an error when `path` is the path
+/// of a folder. The atomic writers put a new file at the path, which the folder allows for a read-only file
+/// too. The writers of saves and exports ask this themselves: a caller that writes several files asks it about
+/// all of them before the first one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refuse_read_only(path: &str) -> Result<()> {
     refuse_read_only_at(path, path)
@@ -1261,17 +1285,23 @@ fn refuse_read_only_at(path: &str, now: &str) -> Result<()> {
 /// [`refuse_read_only_at`] for a caller that has checked the access to `now`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn refuse_read_only_file(path: &str, now: &std::path::Path) -> Result<()> {
-    if now.metadata().is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+    refuse_folder_path(path)?;
+    let metadata = now.metadata();
+    if metadata.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+        return Err(EngineError::Other(format!("{path}: {NAMES_A_FOLDER}")));
+    }
+    if metadata.is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
         return Err(save_write_error(path, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
     }
     Ok(())
 }
 
 /// The check of a writer that replaces the file of `path`, which is at `now`: [`refuse_read_only_at`], except for
-/// a name noted as free. One taken since it was picked keeps its own refusal ([`write_checked`]).
+/// a name noted as free, where only a path written as a folder's is refused. A name taken since it was picked keeps
+/// its own refusal ([`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn check_writable(path: &str, now: &str) -> Result<()> {
-    if super::expects_new(path) { Ok(()) } else { refuse_read_only_at(path, now) }
+    if super::expects_new(path) { refuse_folder_path(path) } else { refuse_read_only_at(path, now) }
 }
 
 /// Writes a save's file, unless a read-only file is at `path`. Records the metadata of the file put
@@ -1384,6 +1414,9 @@ pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> 
 fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let name = path;
     let path = std::path::Path::new(path);
+    if vectorcraft_format::names_folder(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, NAMES_A_FOLDER));
+    }
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
         vectorcraft_format::write_new_with(path, fill)
@@ -1864,6 +1897,22 @@ mod tests {
         write_file(checked.to_str().unwrap(), b"after").unwrap();
         assert_eq!(*seen.borrow(), [same, new]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An export of slices or artboards names its files after the path, and a file at the path itself stays as it is.
+    #[test]
+    fn a_path_that_is_only_checked_for_a_folder_is_not_reported_as_written() {
+        use crate::file_access::{finish_recording_writes, start_recording_writes};
+
+        let dir = vectorcraft_testkit::TempDir::new("access-folder-check");
+        let (base, slice) = (dir.join("site.png"), dir.join("site_01.png"));
+        std::fs::write(&base, b"old").unwrap();
+        let (base, slice) = (base.to_str().unwrap(), slice.to_str().unwrap());
+        start_recording_writes();
+        let checked = refuse_folder(base).and_then(|()| write_file(slice, b"new"));
+        let written = finish_recording_writes(true);
+        checked.unwrap();
+        assert_eq!(written, [slice]);
     }
 
     /// A write that fails while it overwrites the file makes a batch forget the contents noted for the

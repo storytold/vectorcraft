@@ -128,8 +128,8 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         let mut trial = Document::clone(&st.doc);
         let mut sel = Selection::default();
         begin(&mut trial, &mut sel, &name, xf, instance)?;
-        if trial.too_deep(Some(&st.doc)) {
-            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        if let Some(limit) = trial.depth_limit_passed(Some(&st.doc)) {
+            return Err(EngineError::Other(crate::sanity::too_deep(limit).into()));
         }
         if !crate::sanity::doc_sane(&trial, &sel) {
             return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));

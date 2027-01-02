@@ -173,6 +173,30 @@ fn thumbnail_refuses_bad_arguments() {
     }
 }
 
+/// `thumbnail`, `convert` and the export of `run` refuse an OUT written as a folder and one that is a folder. The
+/// error names OUT, and nothing is written.
+#[test]
+fn out_is_not_the_path_of_a_folder() {
+    let dir = tmp();
+    let doc = document(dir.path(), "drawing.vectorcraft", 100, 100);
+    let there = dir.path().join("there");
+    std::fs::create_dir(&there).unwrap();
+    let (d, there) = (doc.to_str().unwrap(), there.to_str().unwrap());
+    let missing = format!("{}/", dir.path().join("missing").to_str().unwrap());
+    for out in [missing.as_str(), &format!("{there}/"), there] {
+        for args in [vec!["thumbnail", d, out], vec!["convert", d, out], vec!["run", "--cmd", "file.new", "--export", out]] {
+            let run = cli(&args);
+            let err = String::from_utf8_lossy(&run.stderr).into_owned();
+            assert!(!run.status.success(), "{args:?}");
+            assert!(err.contains(&format!("{out}: {}", vectorcraft_engine::cmd::fileio::NAMES_A_FOLDER)), "{args:?}: {err}");
+            let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["drawing.vectorcraft", "there"], "{args:?}");
+            assert_eq!(std::fs::read_dir(there).unwrap().count(), 0, "{args:?}");
+        }
+    }
+}
+
 /// Runs `thumbnail` in `dir` with OUT another name of the drawing `input`, which has to stay as it is.
 fn refuses_to_replace(dir: &Path, input: &str, output: &str) {
     let saved = std::fs::read(dir.join(input)).unwrap();

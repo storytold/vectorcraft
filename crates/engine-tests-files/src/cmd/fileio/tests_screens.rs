@@ -849,6 +849,22 @@ fn names_that_differ_only_in_greek_sigmas_are_numbered() {
     assert_eq!(names(&r), ["İ.svg", "i\u{307}-2.svg"]);
 }
 
+/// The combining marks of an artboard's name stay in the names of its file and its folder, and the other
+/// spelling of an accented letter is numbered, because a file system can take both for one name.
+#[test]
+fn a_file_name_keeps_the_combining_marks_of_the_artboards_name() {
+    let mut s = session(5);
+    for (index, name) in ["हिन्दी", "தமிழ்", "ไทยที่นี่", "\u{e9}t\u{e9}", "e\u{301}te\u{301}"].into_iter().enumerate()
+    {
+        s.execute("artboard.setProps", &json!({"index": index, "name": name})).unwrap();
+    }
+    let stems = ["हिन्दी", "தமிழ்", "ไทยที่นี่", "\u{e9}t\u{e9}", "e\u{301}te\u{301}-2"];
+    let r = export(&mut s, json!({"formats": [{"format": "svg"}]}));
+    assert_eq!(names(&r), stems.map(|stem| format!("{stem}.svg")));
+    let r = export(&mut s, json!({"folders": "item", "formats": [{"format": "svg"}]}));
+    assert_eq!(names(&r), stems.map(|stem| format!("{stem}/{stem}.svg")));
+}
+
 /// Dotless `ı` and dotted `İ` are letters of their own, as on NTFS and in Unicode case folding
 /// outside Turkic languages: names and folders spelled with them keep their own files, while `i`
 /// and `I` still match.

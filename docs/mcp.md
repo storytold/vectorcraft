@@ -3918,6 +3918,11 @@ its own, so a closed path stays closed and a shape smaller than one step keeps i
 file and saving it again does not bring back the dropped digits. The embedded preview and the PDF that `pdfCompatible: true` adds show the rounded paths. Without `precision` a save writes the coordinates exactly, and Save does not remember it. A `.ai` file ignores
 `precision`. A save first writes and flushes a temporary file, then renames it over the destination or copies the complete
 content into the destination. The copy path keeps a flushed copy of any existing content before overwriting it.
+In a folder that takes no new file, and on Windows in one where a new file can't be deleted again, the temporary file is
+in the system's temporary folder and its content is copied into the destination, so the save leaves no other file in the folder.
+When a process that ended in a save left files at the names of these files, the save takes the next free name, and the files stay.
+After 100 taken names the save writes its temporary file in the system's temporary folder and copies the content to the destination.
+It fails when that folder has no free name either.
 A failure during that copy reports the locations of the new content and any saved original.
 Only the images the document uses are written, and document keys written by a newer version are kept.
 On Unix, a save flushes the destination directory after writing or replacing the file. If that flush fails,
@@ -12316,7 +12321,8 @@ already walks Image Trace. Short agent entry points:
   from the one before there. A step without a folder writes no files: its entry in the `results` of that source file or
   data set holds them as `dataBase64`. When two source files have the same name without the extension
   (`a.svg` and `sub/a.svg`, `a.svg` and `a.ai`, or `a.svg` and `a..svg`), the folder destination and the overrides
-  add `-2`, `-3`… to the name for each later file (compared without case), as for data sets. They also add it when a
+  add `-2`, `-3`… to the name for each later file (compared without case, and with a composed and a
+  decomposed accent taken for one), as for data sets. They also add it when a
   later file's folder or file would have the name of a file or folder an earlier one wrote: with the folder
   destination, `a.svg` is saved as `a.svg`, so the Export for Screens folder of `a.svg.svg` is `a.svg-2`. When
   `destinationFolder` holds source files, only a file's own output takes its name, and no export folder takes the
@@ -20645,7 +20651,7 @@ destination and overridden Save/Export paths use the chosen stem with the output
 steps and the Folder destination's final output reserve the unnumbered name for their extensions, regardless of step
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
-names without case. It skips names reserved for saves
+names without case, with a composed and a decomposed accent taken for one. It skips names reserved for saves
 or the Folder destination and names that redirected steps or the Folder destination wrote earlier in the batch, including per-artboard files,
 linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
 URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
@@ -20666,7 +20672,7 @@ up front when choosing stems for later sources and data sets, and moves a later 
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
 `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters in the data set's name as `-`, and adds the next free `-2`,
-`-3` suffix to a stem already used in the batch (compared without case). An output already in a destination folder
+`-3` suffix to a stem already used in the batch (compared in the same way). An output already in a destination folder
 gets the next free suffix only when the batch may write that folder before it starts. A save in VectorCraft,
 template, AI or AIT format counts artboard file names when the document has any artboard; a per-artboard export
 counts them when the document has several artboards.
@@ -23123,9 +23129,9 @@ whose shown art lies on it; a hidden object on it is still placed and stays hidd
 they can't be read, as with a PNG cut short by a download or a sync still running, it fails with "the image's pixels
 can't be read" and places nothing; `clipboard.importImage` fails the same way. A JPEG cut short is placed when its
 pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the image store the renderers share, so the first render
-that draws the image does not decode the file again. `document.open` can open a PNG, JPEG or GIF file that ends early,
+that draws the image does not decode the file again. `document.open` can open a PNG, JPEG, GIF or WebP file that ends early,
 or a PSD file that ends in its merged image, when it can read the header and the samples it needs. A warning says that
-part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
+part of the picture may be missing. A GIF or an animated WebP file cut after its first frame opens without this warning. So does a PSD file
 opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
 it than the decode allowance (see `note` of `links.list`).
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
@@ -25563,8 +25569,15 @@ sub-folders) replaces the rows, and `settings: {png: {…}, jpg: {…}, svg: {�
 format its options. On every platform, `/`, `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters from a
 prefix, a suffix, a name pattern or an item's name become `-` in file and folder names, a folder name ends without
 periods or spaces, and a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `COM¹` to `COM³`, `LPT1` to `LPT9`, `LPT¹` to `LPT³`) that
-is the whole name or comes before its first period gets a `-` after it (`CON-.png`). When a row's file would take a
-name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix, or
+is the whole name or comes before its first period gets a `-` after it (`CON-.png`). In the name of an artboard or
+another item, other characters that are no letter, digit, `-`, `_` or `.` become `-` too. A combining mark (an accent,
+a vowel sign or a virama) after a letter or a digit stays, and so does a zero-width joiner or non-joiner between two
+letters, so `हिन्दी` gives `हिन्दी.png`. The files of an export per artboard, of web slices, of libraries and of
+packaged fonts that are named after their family and style keep these marks and joiners in the same way. Each of these names
+ends after 200 bytes in UTF-8, which leaves room for a number and the extension. A slice without a name of its own keeps the whole
+name of the page and its number. In a package, two files whose names
+differ only in case, or in a composed and a decomposed accent, get different names (`Été.ttf` and `Été 2.ttf`). When a row's file would take a
+name another row's file already has, compared without case and with a composed and a decomposed accent as the same (two PNG rows with different backgrounds and no suffix, or
 with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
 the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows write
 one file when they have the same format, suffix, options, and size and use the same file name and folder. A scale from
@@ -27282,7 +27295,8 @@ Inflate's puffed front and back: there the normals are smoothed, and an app that
 puff without facets ([three-d.md](three-d.md#3d-meshes)). Every corner also has texture coordinates from 0 to 1
 (`vt`, `TEXCOORD_0`, `primvars:st`), laid out for each kind of face as three-d.md describes. A mesh whose lists do not
 match, or that holds a value that is not a number, stops the export with "The 3D object's mesh is incomplete or holds a
-value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on.
+value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on,
+also when their names differ only in case or in a composed and a decomposed accent.
 A solid painted with a gradient or a pattern gets a PNG texture of that paint as it lies on the art before the 3D
 effect, flat and unlit. Every face shows the point of the art it is made from: a wall or bevel the point in front of it,
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's
@@ -36643,6 +36657,11 @@ An automation-root denial, an encoding failure, an error retaining recovery copi
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves and exports may already have written other output files.
+
+A save, a copy or an export to a path that ends in a slash, `.` or `..`, or that is a folder, is refused with
+`<path>: this is a folder: give the path of a file` and writes nothing. This also holds where the files have an artboard's
+or a slice's name after the path's. `file.saveAsTemplate` adds the extension of a template to a name without one first, so
+`brochure` can be saved beside a folder `brochure`.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also

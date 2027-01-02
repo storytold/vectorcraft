@@ -441,7 +441,7 @@ impl<L: LibraryFile> Libraries<L> {
                 file = match own.and_then(|e| e.info.id.strip_prefix("user/")) {
                     Some(own) => own.to_string(),
                     None => {
-                        let mut taken: HashSet<String> = library_files(&dir, L::EXTS).iter().map(|p| file_name(p).to_lowercase()).collect();
+                        let mut taken: HashSet<String> = library_files(&dir, L::EXTS).iter().map(|p| fileio::fold(&file_name(p))).collect();
                         free_name(&file, &mut taken)
                     }
                 };
@@ -582,7 +582,7 @@ impl<L: LibraryFile> Libraries<L> {
         let (user_id, written) = match self.user_file(&file, Source::Borrowed(&bytes))?.map(|e| e.info.id.clone()) {
             Some(same) => (same, None),
             None => {
-                let mut taken: HashSet<String> = library_files(&dir, L::EXTS).iter().map(|p| file_name(p).to_lowercase()).collect();
+                let mut taken: HashSet<String> = library_files(&dir, L::EXTS).iter().map(|p| fileio::fold(&file_name(p))).collect();
                 let file = free_name(&file, &mut taken);
                 let path = std::path::Path::new(&dir).join(&file).to_string_lossy().to_string();
                 // The app's own folder, under a name made safe: no root applies.

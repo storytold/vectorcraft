@@ -51,13 +51,13 @@ pub fn holds_art(n: &Node, painted: bool) -> bool {
 /// as it is, and the edit refuses it. Returns whether anything changed.
 pub fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<bool> {
     let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(false) };
-    let changed = d.limit_art_noting(children, depth + 1, warnings);
+    let Some(passed) = d.limit_art_noting(children, depth + 1, warnings) else { return Ok(false) };
     // Placing only empty groups, or the frame that clips the art, is no use, also where a group
     // around them paints its members.
-    if changed && !holds_art(group, false) {
-        return Err(EngineError::Other(crate::art::TOO_DEEP.into()));
+    if !holds_art(group, false) {
+        return Err(EngineError::Other(crate::art::too_deep(passed).into()));
     }
-    Ok(changed)
+    Ok(true)
 }
 
 /// Copies of `nodes`, art of `src`, with ids of `d`, and the `threads` of `src` among the copies. Each

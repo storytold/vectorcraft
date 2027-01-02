@@ -210,9 +210,13 @@ fn export_3d_numbers_files_that_would_share_a_name_and_cleans_path_characters() 
     let a = extruded(&mut s, 10.0, "Box");
     let b = extruded(&mut s, 100.0, "box");
     let c = extruded(&mut s, 200.0, "../a:b");
-    run(&mut s, "assets.add3D", json!({"ids": [a, b, c]}));
+    // One name with a composed accent, and the same name with a decomposed one.
+    let d = extruded(&mut s, 300.0, "\u{e9}");
+    let e = extruded(&mut s, 400.0, "e\u{301}");
+    run(&mut s, "assets.add3D", json!({"ids": [a, b, c, d, e]}));
     let out = files(&run(&mut s, "assets.export3D", json!({})));
-    assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Box.usda", "box-2.usda", "..-a-b.usda"]);
+    let names = ["Box.usda", "box-2.usda", "..-a-b.usda", "\u{e9}.usda", "e\u{301}-2.usda"];
+    assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names);
 }
 
 #[test]

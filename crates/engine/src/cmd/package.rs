@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use crate::EngineError;
 
 use super::fileio::{
-    ReplaceCheck, check_replaceable, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+    ReplaceCheck, check_replaceable, create_dir, document_path, fold, name_characters, replaced, replaces_reply, share_file, short_name, shown_link,
+    shown_path, write_file,
 };
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
@@ -41,14 +42,15 @@ pub fn specs() -> Vec<CommandSpec> {
 /// copied as it is keeps the buffer it was read into.
 type Entry = (String, Arc<Vec<u8>>);
 
-/// `name`, else the first free `stem 2.ext`, `stem 3.ext`… (compared without case, as most
-/// desktop file systems do); the name is taken.
+/// `name`, else the first free `stem 2.ext`, `stem 3.ext`…; the name is taken. `taken` holds the
+/// keys of [`fold`], so names that differ only in case, or in whether an accented letter is one
+/// character or two, are one name.
 pub(crate) fn free_name(name: &str, taken: &mut HashSet<String>) -> String {
     let p = Path::new(name);
     let stem = p.file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned());
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let out = unique_name(&stem, |s| taken.contains(&format!("{s}{ext}").to_lowercase())) + &ext;
-    taken.insert(out.to_lowercase());
+    let out = unique_name(&stem, |s| taken.contains(&fold(&format!("{s}{ext}")))) + &ext;
+    taken.insert(fold(&out));
     out
 }
 
@@ -63,12 +65,13 @@ fn font_ext(bytes: &[u8]) -> &'static str {
 
 /// The name a font's file gets in the package's `Fonts` folder: the name of the file at `path`,
 /// with the extension the font's `data` calls for ([`font_ext`]) when that name has no font
-/// extension; without a file, `family-style` with that extension.
+/// extension; without a file, `family-style` with that extension, without the characters that
+/// [`name_characters`] does not keep and cut as [`short_name`] cuts it.
 fn packaged_name(path: Option<&Path>, family: &str, style: &str, data: &[u8]) -> String {
     match path.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()) {
         Some(name) if vectorcraft_text::is_font_file(Path::new(&name)) => name,
         Some(name) => format!("{name}.{}", font_ext(data)),
-        None => format!("{family}-{style}.{}", font_ext(data)).replace(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)), ""),
+        None => format!("{}.{}", short_name(&name_characters(&format!("{family}-{style}"), "-_.", "")), font_ext(data)),
     }
 }
 
@@ -375,7 +378,7 @@ struct Collector<'a> {
 impl<'a> Collector<'a> {
     fn new(opts: &'a Options, root: Option<PathBuf>, doc_name: &str) -> Self {
         let mut taken = HashSet::new();
-        taken.insert(doc_name.to_lowercase());
+        taken.insert(fold(doc_name));
         Self {
             opts,
             root,
@@ -1042,6 +1045,18 @@ mod tests {
         assert_eq!(name(Some("/fonts/Kept.TTF"), otf), "Kept.TTF");
         assert_eq!(name(Some("/fonts/Kept.otc"), ttc), "Kept.otc");
         assert_eq!(name(None, ttf), "SomeFamily-Bold.ttf");
+        // The marks of a family's letters stay.
+        assert_eq!(packaged_name(None, "हिन्दी / e\u{301}te", "Bold", otf), "हिन्दीe\u{301}te-Bold.otf");
+        assert_eq!(packaged_name(None, &"a".repeat(300), "Bold", otf), format!("{}.otf", "a".repeat(200)));
+    }
+
+    /// A file system can take names that differ only in case, or in how an accent is written, for one
+    /// name, so the second of them gets a number.
+    #[test]
+    fn two_spellings_of_one_name_are_two_files() {
+        let mut taken = HashSet::new();
+        let given = ["Été.ttf", "E\u{301}te\u{301}.ttf", "ÉTÉ.TTF", "Ete.ttf"].map(|name| free_name(name, &mut taken));
+        assert_eq!(given, ["Été.ttf", "E\u{301}te\u{301} 2.ttf", "ÉTÉ 3.TTF", "Ete.ttf"]);
     }
 
     /// The pages of a file are those placed by the links that lead to it, not those placed by other

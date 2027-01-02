@@ -1244,34 +1244,38 @@ mod tests {
         }
     }
 
-    /// Source file names that differ only in case (`a.svg` and `sub/A.svg`) get Export for Screens
-    /// folders of their own: names are compared without case, so the second folder is numbered,
-    /// since Windows and macOS would make `a` and `A` one folder.
+    /// Source file names that differ only in case (`1/a.svg` and `2/A.svg`), or only in a composed and a
+    /// decomposed accent, get Export for Screens folders of their own: the second folder is numbered,
+    /// since Windows and macOS would make `a` and `A` one folder, and macOS the two accents.
     #[test]
-    fn batch_override_export_numbers_folders_that_differ_only_in_case() {
-        let src = tmp("screens-case-src");
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        write_svg(&src, "a.svg", "#f00");
-        write_svg(&src.join("sub"), "A.svg", "#0f0");
-        let dest = tmp("screens-case-out");
-        let mut s = Session::new();
-        let r = s
-            .execute(
-                "action.batch",
-                &json!({
-                    "folder": src.to_string_lossy(),
-                    "includeSubdirs": true,
-                    "destinationFolder": dest.to_string_lossy(),
-                    "commands": [{"command": "document.exportForScreens", "params": {"formats": [{"format": "svg"}]}}]
-                }),
-            )
-            .unwrap();
-        assert_eq!(r["failed"], 0, "{r}");
-        assert_eq!(file_names(&dest), ["A-2", "a"], "{r}");
-        for (folder, fill) in [("a", "#ff0000"), ("A-2", "#00ff00")] {
-            assert_eq!(file_names(&dest.join(folder)), ["Artboard-1.svg"], "{r}");
-            let svg = std::fs::read_to_string(dest.join(folder).join("Artboard-1.svg")).unwrap();
-            assert!(svg.contains(fill), "{folder}: {svg}");
+    fn batch_override_export_numbers_folders_that_differ_only_in_case_or_a_composed_accent() {
+        for (i, (first, second)) in [("a", "A"), ("\u{e9}", "e\u{301}")].into_iter().enumerate() {
+            let src = tmp(&format!("screens-case-src-{i}"));
+            for (sub, name, fill) in [("1", first, "#f00"), ("2", second, "#0f0")] {
+                std::fs::create_dir_all(src.join(sub)).unwrap();
+                write_svg(&src.join(sub), &format!("{name}.svg"), fill);
+            }
+            let dest = tmp(&format!("screens-case-out-{i}"));
+            let mut s = Session::new();
+            let r = s
+                .execute(
+                    "action.batch",
+                    &json!({
+                        "folder": src.to_string_lossy(),
+                        "includeSubdirs": true,
+                        "destinationFolder": dest.to_string_lossy(),
+                        "commands": [{"command": "document.exportForScreens", "params": {"formats": [{"format": "svg"}]}}]
+                    }),
+                )
+                .unwrap();
+            assert_eq!(r["failed"], 0, "{r}");
+            let numbered = format!("{second}-2");
+            assert_eq!(file_names(&dest), [numbered.as_str(), first], "{r}");
+            for (folder, fill) in [(first, "#ff0000"), (numbered.as_str(), "#00ff00")] {
+                assert_eq!(file_names(&dest.join(folder)), ["Artboard-1.svg"], "{r}");
+                let svg = std::fs::read_to_string(dest.join(folder).join("Artboard-1.svg")).unwrap();
+                assert!(svg.contains(fill), "{folder}: {svg}");
+            }
         }
     }
 
@@ -2457,6 +2461,17 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a-b.vectorcraft")).unwrap(), b"keep");
         assert_eq!(file_names(&dest), ["a-b-2.vectorcraft", "a-b-3.vectorcraft", "a-b.vectorcraft"]);
+    }
+
+    /// Two data set names that differ only in a composed and a decomposed accent are one file name on
+    /// some file systems, so the second one is numbered.
+    #[test]
+    fn batch_numbers_data_set_names_that_differ_only_in_a_composed_accent() {
+        let dest = tmp("choice-accent");
+        let mut s = with_data_sets(&["\u{e9}", "e\u{301}"]);
+        let r = named_batch(&mut s, &dest, Some("dataSetName"));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["e\u{301}-2.vectorcraft", "\u{e9}.vectorcraft"], "{r}");
     }
 
     #[test]

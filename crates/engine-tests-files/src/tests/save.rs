@@ -40,6 +40,83 @@ fn objects(s: &Session) -> usize {
     s.doc().unwrap().doc.node_count()
 }
 
+/// A save and an export refuse a path written as a folder, such as `out/`, whether or not the folder is there, and
+/// the path of a folder that is there. The error names the path, and no file is written in the folder or beside it.
+/// A template with a name that has no extension is saved beside a folder of that name.
+#[test]
+fn a_save_and_an_export_refuse_the_path_of_a_folder() {
+    let d = vectorcraft_testkit::TempDir::new("folder-as-file");
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap();
+    rect(&mut s);
+    std::fs::create_dir(d.join("there.svg")).unwrap();
+    let there = path(&d, "there.svg");
+    let separator = std::path::MAIN_SEPARATOR;
+    let written = [
+        format!("{there}/"),
+        format!("{there}{separator}"),
+        path(&d, "missing/"),
+        path(&d, "missing.svg/"),
+        path(&d, "missing.unknown/"),
+        path(&d, "missing/."),
+    ];
+    let commands = [
+        ("document.save", json!({})),
+        ("file.saveAs", json!({"format": "vectorcraft"})),
+        ("file.saveCopy", json!({"format": "svg"})),
+        ("document.export", json!({})),
+        ("document.export", json!({"format": "svg", "artboard": 0})),
+        ("document.export", json!({"format": "pdf"})),
+        ("document.exportForWeb", json!({"format": "png"})),
+        ("file.saveAsTemplate", json!({})),
+        // Each file has an artboard's name after the path's.
+        ("document.export", json!({"format": "png", "useArtboards": true, "range": "1-2"})),
+    ];
+    for (command, options) in &commands {
+        for target in written.iter().chain([&there]) {
+            let mut params = options.clone();
+            params["path"] = json!(target);
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert_eq!(error, format!("{target}: {}", crate::cmd::fileio::NAMES_A_FOLDER), "{command} {params}");
+            let names: Vec<_> = std::fs::read_dir(&*d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["there.svg"], "{command} {params}");
+            assert_eq!(std::fs::read_dir(&there).unwrap().count(), 0, "{command} {params}");
+        }
+    }
+    assert!(s.doc().unwrap().path.is_none() && s.doc().unwrap().is_dirty(), "the document has no file yet");
+    // A file whose name has a dot at the front is no folder.
+    s.execute("file.saveCopy", &json!({"path": path(&d, ".svg"), "format": "svg"})).unwrap();
+    assert!(d.join(".svg").is_file());
+    std::fs::create_dir(d.join("plain")).unwrap();
+    s.execute("file.saveAsTemplate", &json!({"path": path(&d, "plain")})).unwrap();
+    assert!(d.join("plain.vctemplate").is_file());
+}
+
+/// A confined export can write each artboard beside a base path that links outside the write root.
+#[cfg(unix)]
+#[test]
+fn a_confined_artboard_export_writes_beside_a_link_to_an_outside_file() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = vectorcraft_testkit::TempDir::new("artboard-export-link");
+    let inside = d.join("in");
+    let outside = d.join("outside.png");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::write(&outside, b"old").unwrap();
+    let target = path(&inside, "export.png");
+    std::os::unix::fs::symlink(&outside, &target).unwrap();
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut s);
+    let p = json!({"path": target, "format": "png", "useArtboards": true, "range": "1-2"});
+    confine(roots.as_ref(), || s.execute("document.export", &p)).unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(&inside).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["export-Artboard-1.png", "export-Artboard-2.png", "export.png"]);
+    assert_eq!(std::fs::read(outside).unwrap(), b"old");
+}
+
 /// Save As and Save to the file of another open document are refused, however the path is spelled and whether or not that
 /// document has unsaved changes: the file and both documents stay as they were. Its own file, a new name and the file of a
 /// document closed since are saved to, and a copy still goes over the other document's file.

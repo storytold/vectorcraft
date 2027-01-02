@@ -1,6 +1,7 @@
 pub(crate) use vectorcraft_engine_art::limits::rect_in_range;
 use vectorcraft_engine_art::limits::rect_within;
-pub use vectorcraft_flatten::art::TOO_DEEP;
+pub(crate) use vectorcraft_flatten::art::too_deep;
+pub use vectorcraft_flatten::art::{DRAWN_TOO_DEEP, TOO_DEEP};
 
 use super::{Document, NodeId, NodeKind, Selection, cmd};
 
