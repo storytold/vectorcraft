@@ -462,6 +462,46 @@ fn the_faces_of_an_inflate_are_counted_as_its_material_shows_them() {
     }
 }
 
+/// Wireframe mode draws the edges of the lit faces, whatever the material, so the limit on the faces of an object counts
+/// those under an unlit material too. A limit that the unlit faces fit in and the lit ones do not refuses both.
+#[test]
+fn the_edges_of_an_inflate_are_counted_as_wireframe_mode_draws_them() {
+    let doc = document();
+    let with = |grouped: bool, filled: bool, unlit: bool, mode: &str| {
+        let mut n = object(INFLATE, grouped, None, 1.0, &json!({"material": {"unlit": unlit}, "lightColor": "#ff0000"}));
+        n.appearance.effects[0].params["render"] = json!({"mode": mode});
+        let hide_fills = |look: &mut Appearance| look.items.retain(|item| filled || matches!(item, AppearanceItem::Stroke(_)));
+        match n.children_mut() {
+            Some(squares) => squares.iter_mut().for_each(|square| hide_fills(&mut Arc::make_mut(square).appearance)),
+            None => hide_fills(&mut n.appearance),
+        }
+        n
+    };
+    let found_at = |limit: usize, n: &Node| {
+        let _limit = super::tests::FaceLimit::set(limit);
+        accepted_and_drawn(&doc, n, None)
+    };
+    for (grouped, filled) in [(false, true), (true, true), (false, false)] {
+        // The fewest faces that the limit has to allow for the lit edges, and the same for the unlit shaded faces.
+        let [edges, unlit_faces] = [(false, "wireframe"), (true, "shaded")].map(|(unlit, mode)| {
+            let n = with(grouped, filled, unlit, mode);
+            let (mut refused, mut fits) = (0, MAX_OBJECT_FACES);
+            while fits - refused > 1 {
+                let middle = refused.midpoint(fits);
+                *(if found_at(middle, &n).1 { &mut fits } else { &mut refused }) = middle;
+            }
+            fits
+        });
+        assert!(unlit_faces < edges, "grouped {grouped}, filled {filled}: {unlit_faces} faces without light, {edges} with it");
+        for (limit, want) in [(unlit_faces, false), (edges - 1, false), (edges, true)] {
+            for unlit in [false, true] {
+                let found = found_at(limit, &with(grouped, filled, unlit, "wireframe"));
+                assert_eq!(found, (want, want), "grouped {grouped}, filled {filled}, unlit {unlit}, at most {limit} faces");
+            }
+        }
+    }
+}
+
 /// A command builds the surface of a Revolve once to check it, as it is drawn, also under an unlit material. Shading
 /// makes two faces where a surface without it has one, so a polygon with 700 sides is within the limit on faces only
 /// under the unlit material.

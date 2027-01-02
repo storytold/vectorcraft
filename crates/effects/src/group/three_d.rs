@@ -611,11 +611,12 @@ pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) 
 pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
     use vectorcraft_doc::symbol_overrides::{apply, opacity_switches, root_opacity};
 
-    // The objects that `overrides` paint, by path, and whether each paint draws.
-    let paint_switches = |overrides: &[SymbolOverride]| -> Vec<(Vec<u32>, [Option<bool>; 2])> {
+    // The objects that `overrides` paint, by path, and for each paint whether it is `Paint::None` and whether it
+    // draws. A clear gradient draws nothing, but a group that has it does not show the faces of its members.
+    let paint_switches = |overrides: &[SymbolOverride]| {
         let painted = overrides.iter().filter(|o| o.tint.is_none() && (o.fill.is_some() || o.stroke.is_some()));
-        let draws = |p: &Option<Paint>| p.as_ref().map(vectorcraft_doc::coverage::draws_color);
-        painted.map(|o| (o.path.clone(), [draws(&o.fill), draws(&o.stroke)])).collect()
+        let switch = |p: &Option<Paint>| p.as_ref().map(|p| (p.is_none(), vectorcraft_doc::coverage::draws_color(p)));
+        painted.map(|o| (o.path.clone(), [switch(&o.fill), switch(&o.stroke)])).collect::<Vec<_>>()
     };
     let mut symbols = HashSet::new();
     // Does `n` itself draw such faces? If not, what it holds goes into `left`.
