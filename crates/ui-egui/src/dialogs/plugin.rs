@@ -66,6 +66,7 @@ use super::plugin_files::FileRows;
 use super::preview::LivePreview;
 use super::row_color::ColorForm;
 use crate::VectorcraftApp;
+use crate::io::own_file::PickedOwn;
 use crate::menus::{Sep, c, cp, placeholder, sub};
 
 /// The key of the hosted dialog of plug-in filters.
@@ -499,6 +500,8 @@ pub(crate) enum Opened {
         plugin: String,
         export: Value,
         export_as_scope: Option<super::export_as::Scope>,
+        /// What the answer of the save panel before this dialog allows the export to replace.
+        picked: PickedOwn,
         /// The drawing the dialog opened on and its revert count then: Export writes that drawing.
         document: Option<(u64, u64)>,
         params: Arc<[Param]>,
@@ -1241,11 +1244,9 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     match open_hosted(app, EXPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
         Ok((id, params, presets)) => {
-            app.plugin_dialog = Some(PluginDialog {
-                id,
-                kind: Opened::Export { plugin: plugin.id().to_string(), export, export_as_scope: app.export_as_scope, document, params },
-                presets,
-            })
+            let (plugin, export_as_scope, picked) = (plugin.id().to_string(), app.export_as_scope, PickedOwn::of(app));
+            let kind = Opened::Export { plugin, export, export_as_scope, picked, document, params };
+            app.plugin_dialog = Some(PluginDialog { id, kind, presets })
         }
         Err(e) => app.status(e),
     }
@@ -1507,8 +1508,8 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let values = still_taken(&plugin, serial, saved, values);
             generate_with(app, plugin, edit, values)
         }
-        Opened::Export { export, export_as_scope, document, .. } => {
-            super::export_as::scoped(app, export_as_scope, |app| export_with(app, export, document, values))
+        Opened::Export { export, export_as_scope, picked, document, .. } => {
+            super::export_as::scoped(app, export_as_scope, |app| picked.run(app, |app| export_with(app, export, document, values)))
         }
         Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
         Opened::Tool { plugin, serial, tool, .. } => {

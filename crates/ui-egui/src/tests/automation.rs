@@ -1962,13 +1962,22 @@ fn an_export_of_several_artboards_checks_the_files_it_writes() {
 }
 
 /// A file of an automated export that is the document's own and that another program changed: the export writes no file while
-/// nobody can be asked. The person's OK of the question replaces the file, but not a version written after the OK.
+/// nobody can be asked. The person's OK of the question replaces the file, but not a version written after the OK: before the
+/// export goes on with it, which then writes no file, or while the export writes the file before it.
 #[test]
 fn an_approved_file_of_an_export_is_replaced_and_a_later_version_is_kept() {
     const OTHER: &str = "another program's version";
     const LATER: &str = "a later version of the other program";
 
-    for (asks, later) in [(false, false), (true, false), (true, true)] {
+    /// When the other program writes the later version.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Later {
+        Never,
+        BeforeTheExport,
+        DuringTheExport,
+    }
+
+    for (asks, later) in [(false, Later::Never), (true, Later::Never), (true, Later::BeforeTheExport), (true, Later::DuringTheExport)] {
         let (mut app, tx, base) = confined("own-approved");
         let [first, own] = two_artboards(&mut app, &base);
         app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
@@ -1978,7 +1987,7 @@ fn an_approved_file_of_an_export_is_replaced_and_a_later_version_is_kept() {
         if asks {
             app.services.exists = Some(std::sync::Arc::new(|p: &str| Path::new(p).exists()));
         }
-        if later {
+        if later == Later::DuringTheExport {
             let (first, own) = (first.clone(), own.clone());
             app.services.write = Some(Box::new(move |p, b| {
                 vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
@@ -1991,10 +2000,16 @@ fn an_approved_file_of_an_export_is_replaced_and_a_later_version_is_kept() {
         assert!(!first.exists(), "no part of the export is written: {reply}");
         if asks {
             assert_eq!(reply["result"]["pending"], crate::dialogs::confirm::REPLACE_FILES, "{reply}");
-            person_confirms(&mut app, &[]);
-            assert!(first.exists(), "{}", app.ui.status);
+            let (question, ctx) = (open_dialogs(&app).pop().expect("the question is open").id, app.ui_ctx.clone().unwrap());
+            assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, question)), "{later:?}: the question takes the OK");
+            if later == Later::BeforeTheExport {
+                std::fs::write(&own, LATER).unwrap();
+            }
+            crate::dialogs::host::pump(&mut app, &ctx);
+            later_frames(&mut app);
+            assert_eq!(first.exists(), later != Later::BeforeTheExport, "{later:?}: {}", app.ui.status);
             let there = std::fs::read_to_string(&own).unwrap();
-            assert_eq!((there == LATER, there == OTHER), (later, false), "{there}");
+            assert_eq!((there == LATER, there == OTHER), (later != Later::Never, false), "{later:?}: {there}");
         } else {
             assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
         }

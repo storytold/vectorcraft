@@ -798,6 +798,31 @@ impl VectorcraftApp {
         }
     }
 
+    /// Takes the answers that the native file panels gave in this frame, with the versions of the files they name, and
+    /// goes on with the saves among them. The host calls it once the panels are shown: a program that writes such a
+    /// file before the next [`Self::tick`] then does not get its version replaced. A panic is handled as in `tick`.
+    ///
+    /// The frame is drawn by then. When a panel answered, a save went on or the status changed, this asks for the next
+    /// frame, which goes on with the other answers and shows what became of the save.
+    pub fn take_file_answers(&mut self, ctx: &egui::Context) {
+        let confined = self.automation_scope(ctx);
+        // A panic that comes back in each frame gives the same text again, which asks for no more frames.
+        let shown = self.ui.status.clone();
+        let mut changed = false;
+        let taken = file_access::confine(confined.as_ref(), || {
+            vectorcraft_engine::guard::catch_panic_unlogged(|| {
+                changed |= file_asks::take_answers(self);
+                changed |= io::save::pump(self, ctx);
+            })
+        });
+        if let Err(msg) = taken {
+            self.caught_panic(&msg);
+        }
+        if changed || self.ui.status != shown {
+            ctx.request_repaint();
+        }
+    }
+
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
         self.drop_formats_after_direct_editor_copy(ctx);

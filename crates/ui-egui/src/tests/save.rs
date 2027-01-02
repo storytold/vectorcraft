@@ -897,6 +897,42 @@ fn a_comparison_asks_for_a_frame_once_it_answers() {
     assert!(woke, "the answer asks for a frame");
 }
 
+/// A save panel's answer that the app takes after the frame is drawn asks for the next frame, which shows the error of a
+/// write that failed or panicked, and goes on with an export. A panel that is still open asks for no frame.
+#[test]
+fn a_panels_answer_taken_after_the_frame_asks_for_the_next_one() {
+    let full: fn(&str, &[u8]) -> Result<(), String> = |_, _| Err("disk full".to_string());
+    let panics: fn(&str, &[u8]) -> Result<(), String> = |_, _| panic!("the writer stopped");
+    let (save, export) = (json!({"options": {}}), json!({"decimals": 2}));
+    // The last column is what the status shows after the answer.
+    let rows = [
+        ("file.saveAs", &save, Some("/docs/poster.svg"), full, "disk full"),
+        ("file.saveAs", &save, Some("/docs/poster.svg"), panics, "the writer stopped"),
+        ("file.saveAs", &save, None, full, "Before"),
+        ("file.export.svg", &export, Some("/docs/poster.svg"), full, "Before"),
+    ];
+    for (id, params, answer, writer, status) in rows {
+        let mut app = app();
+        app.services.write = Some(Box::new(writer));
+        let picker = scripted(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        rect(&mut app);
+        let reply = app.run(id, params.clone());
+        assert_eq!(picker.requests().len(), 1, "{id} asks for a file: {reply:?}");
+        app.status("Before");
+        let (open, answered) = (settled(), settled());
+        app.take_file_answers(&open);
+        match answer {
+            Some(path) => picker.answer_saved(path, None),
+            None => picker.cancel(),
+        }
+        crate::testing::expect_caught_panics(|| app.take_file_answers(&answered));
+        let asked = (open.has_requested_repaint(), answered.has_requested_repaint());
+        assert_eq!(asked, (false, true), "{id}, {answer:?}: {}", app.ui.status);
+        assert!(app.ui.status.contains(status), "{id}, {answer:?}: {}", app.ui.status);
+    }
+}
+
 /// A comparison that answers while a dialog previews a change in the save's own document waits for
 /// the preview to end, so the file never holds a change the dialog's Cancel takes back.
 #[test]

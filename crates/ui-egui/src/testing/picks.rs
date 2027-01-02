@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 // PLAN: assumed ui-egui depends on craft-host, craft-ui-panels and craft-ui (hub-w1/hub-w2 add them).
 use craft::host::{Host, PickRequest, Picked, ScriptedFiles};
-use craft::ui::dialog::{DialogId, HeldOk, OpenDialog, PromptKind, StandardPrompt};
+use craft::ui::dialog::{DialogId, HeldOk, OpenDialog, PromptKind};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use crate::dialogs::confirm::REPLACE_FILES;
+use crate::dialogs::confirm::{REPLACE_FILES, ReplacePrompt};
 use crate::{Services, VectorcraftApp, file_asks};
 
 /// The drawing [`scripted`]'s reader finds at every path.
@@ -169,7 +169,7 @@ fn replace_question(app: &VectorcraftApp) -> Option<(DialogId, Option<String>)> 
             if d.key.as_deref() == Some(REPLACE_FILES) {
                 return Some((d.id, None));
             }
-            match h.get_by_id::<StandardPrompt>(d.id)?.kind() {
+            match h.get_by_id::<ReplacePrompt>(d.id)?.prompt().kind() {
                 PromptKind::ReplaceFile { name, .. } => Some((d.id, Some(name.clone()))),
                 _ => None,
             }
