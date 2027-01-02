@@ -18,7 +18,7 @@ use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::select::{handle_cursor, matrix_json, scaled_box_size, screen_handle, selection_box};
+use crate::select::{corner_travel, handle_cursor, matrix_json, past_mark, scaled_box_size, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +78,9 @@ struct Drag {
     /// The selection's bounding box at the press, turned with the selection.
     bx: OrientedBox,
     start: Point,
+    /// How far the pressed handle, or the corner a rotation was pressed by, lies from where the press found it
+    /// ([`Tool::press_shown`]): the drag keeps that offset.
+    offset: Vec2,
     began: bool,
     /// Whether strokes or effects put the visual box (Use Preview Bounds) off the geometric one
     /// along x and y; true where it was not measured, with no size marked at the press.
@@ -283,7 +286,7 @@ impl FreeTransformTool {
             }
             Op::Scale(h) => {
                 // Scaled in the box's own frame, then turned back onto the page.
-                let mut a = scale_for_drag(bx.rect, h, bx.to_local(p), shift, m.alt);
+                let mut a = scale_for_drag(bx.rect, h, bx.to_local(p + d.offset), shift, m.alt);
                 if let Some(t) = &self.targets {
                     // Margins that don't scale with the box leave it off the marked size: they can only
                     // in proportion, and only those that scale. A size of 0 is not snapped to.
@@ -303,15 +306,22 @@ impl FreeTransformTool {
             }
             Op::Rotate => {
                 let level = self.level.as_ref();
-                let (a, deg) = rotate_for_drag_ticked(bx.center(), d.start, p, shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
+                let (from, to) = (d.start + d.offset, p + d.offset);
+                let step = cx.shift_turn(shift);
+                let (a, deg) = rotate_for_drag_ticked(bx.center(), from, to, step, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, bx.center(), d.start, p);
+                self.guides = rotation_ticks(cx, bx.center(), from, to, cx.rotation_tick_step);
                 self.guides.extend(level.map(|l| l.overlays(cx, bx.center(), deg)).unwrap_or_default());
                 a
             }
         };
-        self.quad = Some(bx.corners().map(|c| xf * c));
-        Action::Preview("object.transform".into(), transform_on_canvas(cx, json!({ "matrix": matrix_json(xf), "copy": false })))
+        self.quad = Some(if cx.square_box { rect_corners(xf.transform_rect_bbox(bx.rect)) } else { bx.corners().map(|c| xf * c) });
+        let mut preview = json!({ "matrix": matrix_json(xf), "copy": false });
+        if matches!(d.op, Op::Shear(_)) {
+            // The committed shear keeps the boxes' angles (a shear slants the axes).
+            preview["keepBoxAngle"] = json!(true);
+        }
+        Action::Preview("object.transform".into(), transform_on_canvas(cx, preview))
     }
 }
 
@@ -322,6 +332,31 @@ impl Tool for FreeTransformTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some_and(|d| d.began)
+    }
+
+    fn draws_deferred_square_box(&self) -> bool {
+        self.busy()
+    }
+
+    /// The press takes the box as `shown`; its drag works on the box there is `now`.
+    fn press_shown(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let out = self.pointer(shown, ev);
+        if let Some(d) = &mut self.drag
+            && let Some(new) = selection_box(now)
+        {
+            if let Some(h) = d.op.handle() {
+                d.offset = new.to_doc() * h.pos(new.rect) - d.bx.to_doc() * h.pos(d.bx.rect);
+                self.targets = Some(PointSnap::scaling_selection(now).by_matrix());
+                d.margins = margins(now, &new);
+                d.in_proportion = in_proportion(now, &new, d.margins);
+            }
+            if matches!(d.op, Op::Rotate) {
+                d.offset = corner_travel(&d.bx, &new, ev.pos);
+                self.level = LevelSnap::begin(now, false);
+            }
+            d.bx = new;
+        }
+        out
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -335,7 +370,7 @@ impl Tool for FreeTransformTool {
                     self.level = if matches!(op, Op::Rotate) { LevelSnap::begin(cx, false) } else { None };
                     let margins = if op.handle().is_some() { margins(cx, &bx) } else { [true; 2] };
                     let in_proportion = if op.handle().is_some() { in_proportion(cx, &bx, margins) } else { [false; 2] };
-                    self.drag = Some(Drag { op, bx, start: p, began: false, margins, in_proportion });
+                    self.drag = Some(Drag { op, bx, start: p, offset: Vec2::ZERO, began: false, margins, in_proportion });
                 }
                 vec![]
             }
@@ -391,9 +426,13 @@ impl Tool for FreeTransformTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        let quad = match self.quad {
-            Some(q) => q,
-            None => match selection_box(cx) {
+        // Use the measured preview bounds when the box stays square to the page.
+        let applied = cx.interaction_doc.is_some_and(|began| !std::ptr::eq(began, cx.doc));
+        let previewed = cx.square_box && applied && !self.drag.is_some_and(|d| matches!(d.op, Op::Corners(..)));
+        let quad = match (cx.deferred_box, self.quad) {
+            (Some(bx), _) => bx.corners(),
+            (None, Some(q)) if !previewed => q,
+            _ => match selection_box(cx) {
                 Some(bx) => bx.corners(),
                 None => return o,
             },
@@ -408,7 +447,7 @@ impl Tool for FreeTransformTool {
         }
         o.extend(self.guides.iter().cloned());
         if let Some((p, t)) = &self.measure {
-            o.push(Overlay::Measure { p: *p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: t.clone() });
+            o.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         o
     }
@@ -466,7 +505,7 @@ impl Tool for FreeTransformTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use vectorcraft_doc::Selection;
+    use vectorcraft_doc::{Appearance, Node, Selection};
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)
@@ -491,8 +530,35 @@ mod tests {
         assert!(matches!(&a[1], Action::Preview(_, v) if v["matrix"][4] == 10.0 && v["matrix"][5] == 20.0));
     }
 
-    /// #12272: with Smart Guides › Angle Ticks While Rotating on, a Free Transform rotation shows the
-    /// angle ticks around the box's center and a turn near one takes its angle; off, it does neither.
+    /// Transform Each leaves Free Transform's box around the whole selection.
+    #[test]
+    fn free_transform_keeps_the_selection_wide_box_in_key_object_mode() {
+        let (mut d, key) = doc_with_rect();
+        let second = d.alloc_id();
+        d.insert(
+            Some(d.layers[0].id),
+            1,
+            Node::path(second, craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()),
+        )
+        .unwrap();
+        let mut selection = Selection::default();
+        selection.set([key, second]);
+        selection.key = Some(key);
+        let p = paint();
+        let c =
+            ToolContext { transform_key_object_each: true, smart_guides: false, snap_to_point: false, snap_to_grid: false, ..cx(&d, &selection, &p) };
+
+        assert_eq!(selection_box(&c).unwrap().center(), Point::new(250.0, 250.0));
+        let mut tool = FreeTransformTool::default();
+        assert!(tool.pointer(&c, &ev(PointerKind::Down, 400.0, 400.0)).is_empty());
+        let drag = tool.pointer(&c, &ev(PointerKind::Drag, 500.0, 500.0));
+        assert!(
+            matches!(drag.as_slice(), [Action::Begin(label), Action::Preview(command, params)] if label == "Scale" && command == "object.transform" && (params["matrix"][0].as_f64().unwrap() - 4.0 / 3.0).abs() < 1e-9),
+            "{drag:?}"
+        );
+    }
+
+    /// Free Transform shows and snaps to angle ticks at the configured step when angle ticks are on.
     #[test]
     fn a_rotation_snaps_to_angle_ticks_with_the_preference_on() {
         let (d, id) = doc_with_rect();
@@ -500,19 +566,40 @@ mod tests {
         s.add(id);
         let p = paint();
         let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
-        let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
-        for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
-            let cx = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+        let to = center + Vec2::from_angle(72.4_f64.to_radians()) * (press - center).hypot();
+        for (ticks_on, step, want, ticks) in [(true, 5.0, 25.0, 72), (true, 30.0, 30.0, 12), (false, 5.0, 27.4, 0)] {
+            let cx = ToolContext { rotation_angle_ticks: ticks_on, rotation_tick_step: step, ..cx(&d, &s, &p) };
             let mut t = FreeTransformTool::default();
             t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
             let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
             assert_eq!(a[0], Action::Begin("Rotate".into()));
             let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
             let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}, {step}: {m:?}");
             let shown =
                 t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
-            assert_eq!(shown, ticks, "{ticks_on}");
+            assert_eq!(shown, ticks, "{ticks_on}, {step}");
+        }
+    }
+
+    /// #973: a Free Transform rotation with Shift held or Constrain on goes in the steps of Smart
+    /// Guides › Shift Step While Rotating.
+    #[test]
+    fn a_shift_rotation_goes_in_the_steps_of_the_preference() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
+        for (step, shift, want) in [(45.0, true, 45.0), (10.0, true, 30.0), (10.0, false, 30.0)] {
+            let cx = ToolContext { rotation_shift_step: step, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool { constrain: !shift, ..Default::default() };
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift, ..Default::default() }));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{step}, Shift {shift}: {m:?}");
         }
     }
 
@@ -742,6 +829,78 @@ mod tests {
         let want = Affine::translate((bx.rect.x0, 0.0)) * Affine::scale_non_uniform(2.0, 1.0) * Affine::translate((-bx.rect.x0, 0.0));
         for (got, want) in local.as_coeffs().iter().zip(want.as_coeffs()) {
             assert!((got - want).abs() < 1e-9, "{local:?}");
+        }
+    }
+
+    /// [`ToolContext::square_box`] measures the box of a turned object square to the page, and the
+    /// session's memo of the turned box is not used for it.
+    #[test]
+    fn a_box_kept_square_has_its_handles_on_the_page_bounds() {
+        let (mut d, id) = doc_with_rect();
+        let c = Vec2::new(150.0, 150.0);
+        d.node_mut(id).unwrap().transform(Affine::translate(c) * Affine::rotate(-30f64.to_radians()) * Affine::translate(-c), false);
+        let mut s = Selection::default();
+        s.add(id);
+        let (p, memo) = (paint(), crate::select::PreviewMemo::default());
+        let turned = ToolContext { preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+        assert!((selection_box(&turned).unwrap().angle - 30.0).abs() < 1e-9);
+        let square = ToolContext { square_box: true, ..turned };
+        let bx = selection_box(&square).unwrap();
+        // A 100 × 100 square turned 30° is 136.6 wide and high on the page.
+        let half = 50.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+        assert!(bx.angle == 0.0 && (bx.rect.width() - 2.0 * half).abs() < 1e-6 && (bx.rect.height() - 2.0 * half).abs() < 1e-6, "{bx:?}");
+        let t = FreeTransformTool::default();
+        let shown: Vec<Point> = t.overlays(&square).iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
+        for corner in bx.corners() {
+            assert!(shown.iter().any(|q| q.distance(corner) < 1e-9), "{corner:?} not in {shown:?}");
+        }
+        assert_eq!(t.cursor(&square, Point::new(150.0, 150.0 - half), Mods::default()), Cursor::ResizeV, "the top handle, upright");
+        // Its size is one on the page; an upright object's box is the same on both, and names no basis.
+        let size = |cx: &ToolContext| crate::select::box_size_params(cx, Rect::new(0.0, 0.0, 10.0, 10.0), 0).get("basis").cloned();
+        assert_eq!((size(&square), size(&turned)), (Some(json!("page")), None));
+        let (upright, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        assert_eq!(size(&ToolContext { square_box: true, ..cx(&upright, &s, &p) }), None);
+    }
+
+    /// A rotate or shear drag of a box kept square draws the previewed object's bounds on the page, not the box of
+    /// the press turned or slanted with it.
+    #[test]
+    fn a_box_kept_square_stays_square_during_a_drag() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cmd = Mods { cmd: true, ..Default::default() };
+        for (label, from, to, mods) in [("Rotate", (208.0, 92.0), (215.0, 130.0), Mods::default()), ("Shear", (150.0, 100.0), (170.0, 100.0), cmd)] {
+            for square_box in [false, true] {
+                let mut t = FreeTransformTool::default();
+                let began = ToolContext { square_box, ..cx(&d, &s, &p) };
+                t.pointer(&began, &ev(PointerKind::Down, from.0, from.1).with_mods(mods));
+                let a = t.pointer(&began, &ev(PointerKind::Drag, to.0, to.1).with_mods(mods));
+                assert_eq!(a[0], Action::Begin(label.into()));
+                let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+                let c: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                let mut shown = d.clone();
+                shown.node_mut(id).unwrap().transform(Affine::new([c[0], c[1], c[2], c[3], c[4], c[5]]), false);
+                let now = ToolContext { square_box, interaction_doc: Some(&d), ..cx(&shown, &s, &p) };
+                let corners = crate::select::selection_bounds(&now).unwrap();
+                let on_page = [(corners.x0, corners.y0), (corners.x1, corners.y0), (corners.x1, corners.y1), (corners.x0, corners.y1)];
+                let anchors: Vec<Point> =
+                    t.overlays(&now).iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
+                let square = on_page.iter().all(|c| anchors.iter().any(|a| a.distance(Point::from(*c)) < 1e-9));
+                assert_eq!(square, square_box, "{label}: {anchors:?}");
+                // A deferred preview supplies its measured box while the document stays at the press.
+                let deferred_box = if square_box { selection_box(&now) } else { None };
+                let deferred = ToolContext { interaction_doc: Some(&d), deferred_box, ..began };
+                let held: Vec<Point> =
+                    t.overlays(&deferred).iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
+                assert!(
+                    held.len() == anchors.len() && held.iter().zip(&anchors).all(|(a, b)| a.distance(*b) < 1e-9),
+                    "{label}: {held:?}, {anchors:?}"
+                );
+            }
         }
     }
 

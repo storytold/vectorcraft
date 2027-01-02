@@ -25,9 +25,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
     // right-click moves in that overlap area only (`object.intertwine.arrange`), in place of the
     // Arrange submenu, which moves objects in the whole group.
     let intertwine = app.ui.context_intertwine.filter(|(uid, ..)| *uid == st.uid && app.session.tool_id() == "intertwine");
-    if let Some((_, group, at, member)) = intertwine {
-        let item =
-            |label, order| cp(label, "object.intertwine.arrange", json!({"id": group.0, "at": [at.x, at.y], "order": order, "member": member.0}));
+    if let Some((_, target)) = intertwine {
+        let (id, at, member) = (target.group.0, [target.at.x, target.at.y], target.member.0);
+        let item = |label, order| cp(label, "object.intertwine.arrange", json!({"id": id, "at": at, "order": order, "member": member}));
         v.extend([
             item("Bring to Front", "front"),
             item("Bring Forward", "forward"),
@@ -139,6 +139,10 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
                 vec![c("Auto Spell Check", "edit.autoSpellCheck"), c("Check Spelling…", crate::dialogs::check_spelling::COMMAND)],
             ));
         }
+        // Type alone goes into the current library as a text item, as Add Content › Text in the Libraries panel adds it.
+        if roots.iter().all(|n| matches!(n.kind, NodeKind::Text(_))) {
+            v.push(cp("Add to Library", "library.add", json!({"kind": "text"})));
+        }
         // One image or unexpanded Image Trace object; left out otherwise, as the menu leaves out
         // every command that can't run.
         v.push(c("Concept to Vector…", crate::panels::concept_vector::OPEN));
@@ -153,6 +157,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             ),
             Sep,
             c("Export Selection…", "file.exportSelection"),
+            c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
         ]);
         // The commands plug-in manifests list here (`menu.context`), each run on the selection.
         let ids: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
@@ -250,7 +255,8 @@ fn artboard_items(app: &VectorcraftApp) -> Vec<Node> {
         v.push(c("Select All Artboards", "artboard.selectAll"));
     }
     // `artboard.setProps` with `locked` for each artboard it changes; an entry with none is left out.
-    let others: Vec<usize> = (0..n).filter(|i| !sel.contains(i)).collect();
+    // Picked artboards are sorted and deduplicated, including the single-artboard fallback.
+    let others: Vec<usize> = (0..n).filter(|i| sel.binary_search(i).is_err()).collect();
     let entry = |label, idx: Vec<usize>, locked: bool| {
         let list: Vec<Value> = idx.iter().filter(|i| is_locked(i) != locked).map(|i| json!({ "index": i, "locked": locked })).collect();
         (!list.is_empty()).then(|| cp(label, "artboard.setProps", json!({ "artboards": list })))

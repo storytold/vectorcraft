@@ -345,6 +345,9 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
         }
         let new = result_id(&r, key).ok_or_else(|| HostError::Error(format!("{id} gave no object")))?;
         let remap = |i: NodeId| if i == item.id { new } else { i };
+        if item.id != new && before.contains(item.id) {
+            before.direction_handles = false;
+        }
         before.objects = before.objects.into_iter().map(remap).collect();
         let mut seen = HashSet::new();
         before.objects.retain(|i| seen.insert(*i));
@@ -680,7 +683,8 @@ fn options_of(h: &Host, a: &[Data]) -> Result<(Item, Map<String, Value>, TraceVi
     read_group(h, item, |_, g| {
         let trace = g.extras().trace.as_deref();
         let params = trace.and_then(|t| t.get("params")).and_then(Value::as_object).cloned();
-        let params = params.ok_or_else(|| HostError::Error("the tracing has no recorded options".into()))?;
+        let mut params = params.ok_or_else(|| HostError::Error("the tracing has no recorded options".into()))?;
+        params.remove(crate::cmd::REMOVED_TRACE_SETTING);
         let preset = trace.and_then(|t| t.get("preset")).and_then(Value::as_str).unwrap_or_default().to_string();
         Ok((item, params, g.trace_view(), preset))
     })

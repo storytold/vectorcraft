@@ -385,7 +385,9 @@ fn nurbs_splines_stay_within_a_hundredth() {
     let doc = open(&entities(&e), &points()).document;
     let [circle] = &leaves(&doc)[..] else { panic!() };
     let h = height(&doc);
-    let worst = path_points(circle).iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
+    let outline = path_points(circle);
+    assert!(!outline.is_empty(), "the circle has no points");
+    let worst = outline.iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
     assert!(worst < 0.01, "NURBS error {worst}");
     // A spline given by fit points alone passes through them.
     let e = [(0, "SPLINE"), (71, "3"), (74, "3"), (11, "0"), (21, "0"), (11, "50"), (21, "40"), (11, "100"), (21, "0")];
@@ -910,18 +912,40 @@ fn user_defined_double_hatches_draw_level_and_vertical_lines() {
     }
 }
 
-#[test]
-fn pattern_hatches_share_the_drawings_budget() {
+/// A drawing of `count` pattern hatches of 10 pieces each.
+fn pattern_hatches(count: usize) -> Vec<u8> {
     // Keep the fixture's square alone so every fallback is one closed path.
     let mut hatch = pattern_hatch("CONTINUOUS", &[]);
     let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
     let end = hatch.iter().position(|p| p.0 == 75).unwrap();
     hatch.drain(hole..end);
     *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    entities(&hatch.repeat(count))
+}
+
+/// Pattern hatches past what one chunk of a drawing may draw need free memory. Without it the drawing opens
+/// as one of a single chunk does, the rest of the hatches as their boundaries.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn pattern_hatches_past_one_chunk_need_free_memory() {
+    let bytes = pattern_hatches(super::hatch::MAX_TOTAL_PIECES / 10 + 5);
+    let read = |chunk_bytes, free| {
+        let room = Room { chunk_bytes, ..Room::default() };
+        let read = || import_impl(Source::Borrowed(&bytes), &points(), &Xrefs::none(), false, room);
+        let read = vectorcraft_doc::source::with_free(Some(free), None, read).unwrap().0;
+        (serde_json::to_value(&read.document).unwrap(), read.warnings)
+    };
+    let one = read(64 << 20, 0);
+    assert_eq!(one.1.len(), 1, "{:?}", one.1);
+    assert_eq!(read(1 << 10, 0), one);
+    assert_eq!(read(1 << 10, 1 << 40).1, Vec::<String>::new());
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
     let limit = super::hatch::MAX_TOTAL_PIECES;
     let count = limit / 10 + 5;
-    let e = hatch.repeat(count);
-    let r = open(&entities(&e), &points());
+    let r = open(&pattern_hatches(count), &points());
     assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
     assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
     let art = r.document.layers[0].children().unwrap();
@@ -1191,7 +1215,7 @@ fn text_and_multiline_text() {
     let t = text_of(single);
     assert_eq!(t.plain_text(), "Room ⌀20");
     let st = t.first_style();
-    assert!((st.size - 10.0).abs() < 1e-9, "a 7-unit cap height is 10 pt type: {}", st.size);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "a 7-unit cap height is type with capitals 7 pt high: {}", st.size);
     assert_eq!(st.font_family, "DejaVuSans");
     // Turned a quarter counter-clockwise, its baseline starting at the insertion point.
     let origin = t.xf * Point::ZERO;
@@ -1207,6 +1231,70 @@ fn text_and_multiline_text() {
     assert!(o.distance(Point::new(100.0, h - 100.0 + 3.5)) < 1e-9, "{o:?}");
     let leading = m.first_style().leading.unwrap();
     assert!((leading - 3.5 * 5.0 / 3.0).abs() < 1e-9, "{leading}");
+}
+
+/// Text is set at the size at which the capitals of its font are as high as the drawing says,
+/// measured on the outline of a capital of the default font.
+#[test]
+fn text_is_set_with_capitals_as_high_as_the_drawing_says() {
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap")];
+    let doc = open(&entities(&e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, vectorcraft_doc::CharStyle::default().font_family);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() < 0.07, "{capitals} at {} pt", st.size);
+}
+
+#[test]
+fn multiline_text_wider_than_its_column_is_reported() {
+    // Two words 3.5 high are over 10 wide: in a column as wide (41), in one of two columns (75, 48),
+    // and in a block.
+    let columns: &[(i32, &str)] = &[(75, "1"), (76, "2"), (48, "10"), (49, "5")];
+    let none: &[(i32, &str)] = &[];
+    for (width, columns, over) in [("10", none, true), ("500", none, false), ("0", none, false), ("500", columns, true)] {
+        let mut e = vec![(0, "MTEXT"), (10, "100"), (20, "100"), (40, "3.5"), (41, width), (1, "First words")];
+        e.extend(columns);
+        let insert = [(0, "INSERT"), (2, "Note"), (10, "0"), (20, "0")];
+        let mut block = vec![(0, "BLOCK"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+        block.extend(&e);
+        block.push((0, "ENDBLK"));
+        for r in [open(&entities(&e), &points()), open(&drawing(&[], &[], &block, &insert), &points())] {
+            assert_eq!(r.warnings.iter().any(|w| w.contains("its own line breaks")), over, "{width}, {columns:?}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn a_caret_line_feed_keeps_mtext_paragraphs_separate() {
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (1, "First^JSecond^J^JFourth")];
+    let r = open(&entities(&e), &points());
+    let nodes = leaves(&r.document);
+    let [node] = &nodes[..] else { panic!("expected a single text object") };
+    let NodeKind::Text(t) = &node.kind else { panic!("not text: {:?}", node.kind) };
+    assert_eq!(t.plain_text(), "First\nSecond\n\nFourth");
+}
+
+#[test]
+fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
+    // At about 5 pt (capitals 3.5 high), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // back by half, the stop would be at 18 units and leave room for the b.
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+}
+
+#[test]
+fn multiline_text_past_the_measuring_limit_is_reported() {
+    // Texts of 1,000 bytes that fit their column: the fifth goes past the 4 KB that tests allow.
+    let words = "word ".repeat(200);
+    let one = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "1"), (41, "100000"), (1, words.as_str())];
+    for (texts, over) in [(4, false), (5, true)] {
+        let r = open(&entities(&one.repeat(texts)), &points());
+        assert_eq!(leaves(&r.document).len(), texts);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("only 1 MB in all")), over, "{:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+    }
 }
 
 /// Where the first line's baseline starts and ends, in document coordinates.
@@ -1307,7 +1395,7 @@ fn fit_and_aligned_text_without_a_second_point_keep_their_size() {
         for (n, y) in leaves(&doc).iter().zip([10.0, 30.0]) {
             let t = text_of(n);
             let st = t.first_style();
-            assert!((st.size - 10.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+            assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
             assert!((t.xf * Point::ZERO).distance(Point::new(10.0, top - y)) < 1e-9);
         }
     }
@@ -1337,9 +1425,9 @@ fn fit_and_aligned_text_scale_within_limits() {
     let doc = open(&entities(&e), &points()).document;
     let [fit, aligned] = &leaves(&doc)[..] else { panic!() };
     let st = text_of(fit).first_style();
-    assert!((st.size - 10.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
     let st = text_of(aligned).first_style();
-    assert!((st.size - 0.1).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 0.07).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
 }
 
 #[test]
@@ -1367,7 +1455,8 @@ fn fit_attributes_span_their_two_points() {
     let tag = leaves(&doc).into_iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
     let (a, b) = baseline_ends(text_of(&tag));
     assert!((a.x - 10.0).abs() < 1e-3 && (b.x - 90.0).abs() < 1e-3, "{a:?} to {b:?}");
-    assert_eq!(text_of(&tag).first_style().size, 10.0);
+    let st = text_of(&tag).first_style();
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "capitals 7 units high: {}", st.size);
 }
 
 /// A block "Door" (base point 5, 5) holding `block_art`, and `inserts`.
@@ -1583,6 +1672,37 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
     let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
     assert_eq!(symbol_of(ten), symbol_of(ten_again));
     assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
+/// A polyline's width and a linetype's dashes, scaled by `$LTSCALE`, come in within the range a
+/// document takes.
+#[test]
+fn polyline_widths_and_dashes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    for (ltscale, width, dash, want) in [("2", "3", [20.0, 10.0], 3.0), ("1000000", "9000000", [max, max], max)] {
+        let e = [
+            (0, "LINE"),
+            (6, "DASHED"),
+            (10, "0"),
+            (20, "0"),
+            (11, "100"),
+            (21, "0"),
+            (0, "LWPOLYLINE"),
+            (90, "2"),
+            (70, "0"),
+            (43, width),
+            (10, "0"),
+            (20, "10"),
+            (10, "100"),
+            (20, "10"),
+        ];
+        let doc = open(&drawing(&[(9, "$LTSCALE"), (40, ltscale)], &tables, &[], &e), &points()).document;
+        let art = leaves(&doc);
+        let [line, wide] = &art[..] else { panic!("{art:?}") };
+        assert_eq!(dash_and_weight(line).0, dash);
+        assert_eq!(dash_and_weight(wide), (vec![], want));
+    }
 }
 
 #[test]
@@ -2867,6 +2987,98 @@ fn layers_keep_their_state_colour_lineweight_and_linetype() {
     assert_eq!(merged.layers[0].children().unwrap().len(), 4);
 }
 
+/// A LAYER table: each layer's name, flags (1 frozen, 4 locked), colour (negative: off) and
+/// whether it plots.
+fn layer_table(layers: &[(&'static str, &'static str, &'static str, bool)]) -> Vec<(i32, &'static str)> {
+    let mut t = vec![(0, "TABLE"), (2, "LAYER")];
+    for &(name, flags, color, plot) in layers {
+        t.extend([(0, "LAYER"), (2, name), (70, flags), (62, color), (290, if plot { "1" } else { "0" })]);
+    }
+    t.push((0, "ENDTAB"));
+    t
+}
+
+/// A line from the origin to (`x`, `y`) on `layer`.
+fn line_on(layer: &'static str, x: &'static str, y: &'static str) -> [(i32, &'static str); 6] {
+    [(0, "LINE"), (8, layer), (10, "0"), (20, "0"), (11, x), (21, y)]
+}
+
+fn merged() -> ImportOptions {
+    ImportOptions { merge_layers: true, ..points() }
+}
+
+/// Whether layer `l` prints.
+fn prints(l: &Node) -> bool {
+    matches!(l.kind, NodeKind::Layer { printable: true, .. })
+}
+
+/// Part of the warning that art on layers that do not plot is merged with art that does.
+const PLOT_LOST: &str = "loses that setting";
+
+#[test]
+fn merged_layers_keep_hidden_and_locked_art_hidden_and_locked() {
+    let tables = layer_table(&[("Off", "0", "-3", true), ("Frozen", "1", "2", true), ("Locked", "4", "1", true)]);
+    let blocks = [(0, "BLOCK"), (2, "Mark"), (10, "0"), (20, "0"), (0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "5"), (21, "5"), (0, "ENDBLK")];
+    let mut e = [line_on("Off", "300", "200"), line_on("frozen", "20", "0"), line_on("Locked", "30", "0"), line_on("Unlisted", "40", "10")].concat();
+    e.extend([(0, "INSERT"), (8, "Off"), (2, "Mark"), (10, "0"), (20, "0")]);
+    let bytes = drawing(&[], &tables, &blocks, &e);
+    let r = open(&bytes, &merged());
+    let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
+    assert!(layer.visible && !layer.locked && prints(layer), "the merged layer itself is shown, unlocked and prints");
+    let states: Vec<(bool, bool)> = layer.children().unwrap().iter().map(|n| (n.visible, n.locked)).collect();
+    // In drawing order: off, frozen, locked, a layer the table doesn't list, and an insert on Off.
+    assert_eq!(states, [(false, false), (false, false), (true, true), (true, false), (false, false)]);
+    assert!(!r.warnings.iter().any(|w| w.contains(PLOT_LOST)), "{:?}", r.warnings);
+    // The artboard takes in hidden art, merged or not.
+    let apart = open(&bytes, &points()).document;
+    assert_eq!(r.document.artboards[0].rect, apart.artboards[0].rect);
+}
+
+#[test]
+fn a_merged_layer_prints_when_some_of_its_art_does() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("OffNotes", "0", "-2", false), ("OffPlots", "0", "-1", true)]);
+    let import = |layers: &[&'static str]| {
+        let e: Vec<(i32, &str)> = layers.iter().flat_map(|&l| line_on(l, "50", "20")).collect();
+        let r = open(&drawing(&[], &tables, &[], &e), &merged());
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    assert_eq!(import(&["Notes", "OffNotes"]), (false, false), "none of the art plots");
+    assert_eq!(import(&["Plots", "Notes"]), (true, true), "art that does not plot loses that");
+    assert_eq!(import(&["Plots", "OffNotes"]), (true, false), "the art that does not plot is hidden");
+    assert_eq!(import(&["OffPlots", "Notes"]), (true, true), "hidden art on a layer that plots counts too");
+}
+
+#[test]
+fn merged_block_art_takes_the_states_of_its_inserts_layer() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("Off", "0", "-3", true)]);
+    let mut blocks = vec![];
+    for (name, layer) in [("Note", "Notes"), ("Part", "Plots"), ("*U1", "Plots")] {
+        blocks.extend([(0, "BLOCK"), (2, name), (10, "0"), (20, "0")]);
+        blocks.extend(line_on(layer, "50", "20"));
+        if name == "*U1" {
+            blocks.extend(line_on("Off", "90", "20"));
+        }
+        blocks.push((0, "ENDBLK"));
+    }
+    // Blocks inserted at the origin, each on a layer.
+    let import = |inserts: &[(&'static str, &'static str)]| {
+        let e: Vec<(i32, &str)> = inserts.iter().flat_map(|&(block, layer)| [(0, "INSERT"), (8, layer), (2, block), (10, "0"), (20, "0")]).collect();
+        open(&drawing(&[], &tables, &blocks, &e), &merged())
+    };
+    let printing = |inserts: &[(&'static str, &'static str)]| {
+        let r = import(inserts);
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    // The layer of the insert decides the printing and the warning, not that of the block's art.
+    assert_eq!(printing(&[("Note", "Plots")]), (true, false), "the insert plots");
+    assert_eq!(printing(&[("Part", "Notes")]), (false, false), "the insert does not plot");
+    assert_eq!(printing(&[("Part", "Notes"), ("Note", "Plots")]), (true, true), "one insert plots");
+    // Art on a hidden layer inside a block is left out: only the line 50 wide is there, shown.
+    let r = import(&[("*U1", "Plots")]);
+    let art: Vec<(bool, f64)> = leaves(&r.document).iter().map(|n| (n.visible, bounds(n).width().round())).collect();
+    assert_eq!(art, [(true, 50.0)]);
+}
+
 #[test]
 fn entity_colours_lineweights_and_transparency() {
     let e = [
@@ -3001,6 +3213,321 @@ fn drawings_the_export_writes_read_back() {
     }
 }
 
+/// Red fills: a rectangle with a blue stroke, a circle, a turned ellipse, a freeform, a shape with a
+/// round corner, a circle of 0.4 pt, and a square with a hole and a subpath without an area.
+pub(super) fn filled_shapes() -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut turned = shapes::ellipse(Rect::new(-20.0, -8.0, 20.0, 8.0)).to_bezpath();
+    turned.apply_affine(Affine::new([0.8, 0.6, -0.6, 0.8, 90.0, 25.0]));
+    let svg = |d: &str| kurbo::BezPath::from_svg(d).unwrap();
+    let fills = [
+        shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 40.0)).to_bezpath(),
+        shapes::ellipse(Rect::new(40.0, 10.0, 60.0, 30.0)).to_bezpath(),
+        turned,
+        svg("M20 60 C40 40 60 90 80 60 C90 45 50 30 20 60 Z"),
+        svg("M100 60 L120 60 C131.0457 60 140 68.9543 140 80 L100 80 Z"),
+        shapes::ellipse(Rect::new(150.0, 40.0, 150.4, 40.4)).to_bezpath(),
+        svg("M150 60 L170 60 L170 80 L150 80 Z M155 65 L160 65 Z M156 70 L164 70 L164 76 L156 76 Z"),
+    ];
+    for (i, bp) in fills.iter().enumerate() {
+        let stroke = if i == 0 { Paint::solid(Color::rgb8(0, 0, 255)) } else { Paint::None };
+        let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), stroke, 2.0);
+        let mut n = Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(bp), look);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = FillRule::EvenOdd;
+        doc.insert(Some(layer), i, n).unwrap();
+    }
+    doc
+}
+
+/// How many paths `doc` has, how many of them have a stroke, and how many have curves.
+pub(super) fn paths_strokes_and_curves(doc: &Document) -> [usize; 3] {
+    let all = leaves(doc);
+    let stroked = all.iter().filter(|n| n.appearance.stroke().is_some_and(|s| !s.paint.is_none())).count();
+    let is_curved = |n: &&Node| n.path_data().unwrap().to_bezpath().segments().any(|s| matches!(s, kurbo::PathSeg::Cubic(_)));
+    [all.len(), stroked, all.iter().filter(is_curved).count()]
+}
+
+/// Each fill the export writes, an outline and a hatch, reads back as one path with the curves of the
+/// outline, however often the drawing is saved.
+#[test]
+fn saving_again_adds_no_outlines_to_fills() {
+    let o = ImportOptions { center: true, ..points() };
+    for version in [crate::DxfVersion::R13, crate::DxfVersion::R2000, crate::DxfVersion::R2018] {
+        let mut doc = filled_shapes();
+        for save in 1..=3 {
+            let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+            doc = open(&crate::export(&doc, &opts).unwrap().bytes, &o).document;
+            // The rectangle's stroke and the subpath without an area are paths of their own, and the last
+            // fill has two subpaths.
+            assert_eq!(paths_strokes_and_curves(&doc), [10, 2, 5], "{version:?}, save {save}");
+        }
+    }
+}
+
+/// The fills of a drawing at 1:10 in millimeters, and those in a block, read back as one path too.
+#[test]
+fn fills_in_scaled_drawings_and_blocks_read_back_without_outlines() {
+    let mut doc = filled_shapes();
+    let opts = crate::DxfOptions { unit: Unit::Millimeters, scale: 10.0, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+    let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(10.0), ..ImportOptions::default() };
+    assert_eq!(paths_strokes_and_curves(&open(&crate::export(&doc, &opts).unwrap().bytes, &o).document), [10, 2, 5]);
+
+    let art = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut group = Node::group(vectorcraft_doc::NodeId(1000), std::mem::take(art));
+    group.name = Some("Part".into());
+    art.push(Arc::new(group));
+    let opts = crate::DxfOptions { group_blocks: true, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+    let back = open(&crate::export(&doc, &opts).unwrap().bytes, &points()).document;
+    let [part] = &back.symbols[..] else { panic!("one block") };
+    let mut drawn = Document::new(200.0, 100.0);
+    Arc::make_mut(&mut drawn.layers[0]).children_mut().unwrap().push(part.art.clone());
+    assert_eq!(paths_strokes_and_curves(&drawn), [10, 2, 5]);
+}
+
+/// An open segment in a fill, which the export writes as a line between the outlines and the hatch,
+/// stays a line after the fill.
+#[test]
+fn a_line_between_a_fills_outlines_and_its_hatch_stays_a_line() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let fill = kurbo::BezPath::from_svg("M10 10 L60 10 L60 60 L10 60 Z M20 20 L40 20 M80 10 L90 10 L90 20 L80 20 Z").unwrap();
+    let red = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0);
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&fill), red)).unwrap();
+    let NodeKind::Path { rule, .. } = &mut Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]).kind else {
+        panic!("a path")
+    };
+    *rule = FillRule::EvenOdd;
+    let o = ImportOptions { center: true, ..points() };
+    for save in 1..=2 {
+        let opts = crate::DxfOptions { unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        doc = open(&crate::export(&doc, &opts).unwrap().bytes, &o).document;
+        let art = doc.layers[0].children().unwrap();
+        let [fill, line] = &art[..] else { panic!("save {save}: {} objects", art.len()) };
+        assert!(matches!(&fill.kind, NodeKind::Compound { children, .. } if children.len() == 2), "save {save}: {:?}", fill.kind);
+        assert_eq!(fill_rgb(fill), [255, 0, 0, 255], "save {save}");
+        assert_eq!(stroke_rgb(line), [255, 0, 0, 255], "save {save}");
+    }
+}
+
+/// Outlines stay separate when their geometry or appearance differs from the export's fill outlines,
+/// when the layer has a custom lineweight or linetype, or when the hatch uses association, source
+/// handles, a different island style or edge loops.
+#[test]
+fn a_line_around_a_hatch_that_is_not_its_fills_outline_stays() {
+    let mut table = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Heavy"), (62, "7"), (370, "100"), (0, "ENDTAB")];
+    let square = |layer: &'static str, color: &'static str, weight: &'static str, right: &'static str| {
+        let mut e = vec![(0, "LWPOLYLINE"), (8, layer), (62, color), (370, weight), (90, "4"), (70, "1")];
+        e.extend([(10, "0"), (20, "0"), (10, right), (20, "0"), (10, right), (20, "100"), (10, "0"), (20, "100")]);
+        e
+    };
+    let hatch = |layer: &'static str, associative: &'static str| {
+        let mut e = vec![(0, "HATCH"), (8, layer), (62, "1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, associative)];
+        e.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+        e.extend([(10, "0"), (20, "0"), (10, "100"), (20, "0"), (10, "100"), (20, "100"), (10, "0"), (20, "100")]);
+        e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+        e
+    };
+    // The square's hatch with its last corner, (0, 100), cut off.
+    let mut cut = hatch("0", "0");
+    let corners = cut.iter().position(|p| *p == (93, "4")).unwrap();
+    cut[corners] = (93, "5");
+    cut.splice(corners + 7..corners + 9, [(10, "2"), (20, "100"), (10, "0"), (20, "98")]);
+    // A block's art on layer 0 takes the lineweight of the layer that its insert is on.
+    let mut block = vec![(0, "BLOCK"), (2, "B"), (10, "0"), (20, "0")];
+    block.extend(square("0", "1", "-1", "100"));
+    block.extend(hatch("0", "0"));
+    block.push((0, "ENDBLK"));
+    for (tables, layer, paths) in [(&table[..], "Heavy", 2), (&table[..0], "0", 1)] {
+        let doc = open(&drawing(&[], tables, &block, &[(0, "INSERT"), (8, layer), (2, "B"), (10, "0"), (20, "0")]), &points()).document;
+        let [symbol] = &doc.symbols[..] else { panic!("one block") };
+        let mut found = 0;
+        symbol.art.walk(&mut |n| found += usize::from(n.children().is_none()));
+        assert_eq!(found, paths, "a block on layer {layer}");
+    }
+    table.splice(table.len() - 1.., [(0, "LAYER"), (2, "Dashed"), (62, "7"), (370, "-3"), (6, "DASHED"), (0, "ENDTAB")]);
+
+    let mut source = square("0", "1", "-1", "100");
+    source.insert(1, (5, "AB"));
+    let mut sourced = hatch("0", "0");
+    let sources = sourced.iter().position(|p| *p == (97, "0")).unwrap();
+    sourced.splice(sources..=sources, [(97, "1"), (330, "AB")]);
+
+    let mut outer = hatch("0", "0");
+    let style = outer.iter().position(|p| *p == (75, "0")).unwrap();
+    outer[style] = (75, "1");
+
+    let mut edged = hatch("0", "0");
+    let start = edged.iter().position(|p| *p == (92, "3")).unwrap();
+    let end = edged.iter().position(|p| *p == (97, "0")).unwrap();
+    let mut edges = vec![(92, "1"), (93, "4")];
+    for (x, y, end_x, end_y) in [("0", "0", "100", "0"), ("100", "0", "100", "100"), ("100", "100", "0", "100"), ("0", "100", "0", "0")] {
+        edges.extend([(72, "1"), (10, x), (20, y), (11, end_x), (21, end_y)]);
+    }
+    edged.splice(start..end, edges);
+
+    let cases = [
+        ("an area with a corner cut off", square("0", "1", "-1", "100"), cut, 2),
+        ("the outline of a fill", square("0", "1", "-1", "100"), hatch("0", "0"), 1),
+        ("another color", square("0", "3", "-1", "100"), hatch("0", "0"), 2),
+        ("a lineweight of its own", square("0", "1", "50", "100"), hatch("0", "0"), 2),
+        ("its layer's lineweight", square("Heavy", "1", "-1", "100"), hatch("Heavy", "0"), 2),
+        ("another area", square("0", "1", "-1", "101"), hatch("0", "0"), 2),
+        ("an associative hatch", square("0", "1", "-1", "100"), hatch("0", "1"), 2),
+        ("a hatch with a source handle", source, sourced, 2),
+        ("an outer-style hatch", square("0", "1", "-1", "100"), outer, 2),
+        ("a hatch with line edges", square("0", "1", "-1", "100"), edged, 2),
+        ("its layer's dashed linetype", square("Dashed", "1", "-1", "100"), hatch("Dashed", "0"), 2),
+    ];
+    for (what, line, area, paths) in cases {
+        let doc = open(&drawing(&[], &table, &[], &[line, area].concat()), &points()).document;
+        let art = leaves(&doc);
+        assert_eq!(art.len(), paths, "{what}");
+        let filled = art.iter().filter(|n| n.path_data().is_some() && n.appearance.fill().is_some_and(|f| !f.paint.is_none())).count();
+        assert_eq!(filled, 1, "{what}");
+    }
+}
+
+/// A circle and its inscribed octagonal hatch stay separate with or without a drawing unit.
+#[test]
+fn a_circle_around_an_inscribed_octagonal_hatch_stays() {
+    let circle = [(0, "CIRCLE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (40, "50")];
+    let mut hatch = vec![(0, "HATCH"), (8, "0"), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0")];
+    hatch.extend([(2, "SOLID"), (70, "1"), (71, "0"), (91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "8")]);
+    for (x, y) in [
+        ("100", "50"),
+        ("85.355339", "85.355339"),
+        ("50", "100"),
+        ("14.644661", "85.355339"),
+        ("0", "50"),
+        ("14.644661", "14.644661"),
+        ("50", "0"),
+        ("85.355339", "14.644661"),
+    ] {
+        hatch.extend([(10, x), (20, y)]);
+    }
+    hatch.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+    let art = [&circle[..], &hatch].concat();
+    let mm = [(9, "$INSUNITS"), (70, "4")];
+    for (what, header) in [("unitless", &[][..]), ("millimeters", &mm[..])] {
+        let doc = open(&drawing(header, &[], &[], &art), &ImportOptions::default()).document;
+        assert_eq!(leaves(&doc).len(), 2, "{what}");
+    }
+}
+
+/// The hatch of a regular polygon in a circle or an ellipse stays apart from it in a unitless drawing,
+/// wherever its first corner is.
+#[test]
+fn a_regular_polygon_hatch_in_a_circle_or_an_ellipse_stays() {
+    let tau = std::f64::consts::TAU;
+    let circle = [(0, "CIRCLE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (40, "50")];
+    let mut ellipse = vec![(0, "ELLIPSE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (11, "50"), (21, "0")];
+    ellipse.extend([(40, "0.5"), (41, "0"), (42, "6.283185307179586")]);
+    for (what, outline, ratio) in [("a circle", &circle[..], 1.0), ("an ellipse", &ellipse[..], 0.5)] {
+        for (sides, first) in [(16, 0.0), (16, 0.1), (20, 0.0), (24, 0.05), (32, 0.0)] {
+            let corners: Vec<[String; 2]> = (0..sides)
+                .map(|i| tau * f64::from(i) / f64::from(sides) + first)
+                .map(|at| [format!("{:.6}", 50.0 + 50.0 * at.cos()), format!("{:.6}", 50.0 + 50.0 * ratio * at.sin())])
+                .collect();
+            let count = sides.to_string();
+            let mut art = outline.to_vec();
+            art.extend([(0, "HATCH"), (8, "0"), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0")]);
+            art.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, count.as_str())]);
+            art.extend(corners.iter().flat_map(|[x, y]| [(10, x.as_str()), (20, y.as_str())]));
+            art.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+            let doc = open(&entities(&art), &ImportOptions::default()).document;
+            assert_eq!(leaves(&doc).len(), 2, "{sides} sides from {first} in {what}");
+        }
+    }
+}
+
+/// Circles and ellipses of a unitless drawing at another scale than the import's read back as one path
+/// each, those of the app's own shapes and those that were imported before.
+#[test]
+fn circles_in_a_unitless_drawing_at_another_scale_read_back_without_outlines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let sizes = [(2.0, 2.0), (4.0, 4.0), (6.0, 6.0), (10.0, 10.0), (20.0, 20.0), (4.0, 3.0), (20.0, 8.0)];
+    for (i, (rx, ry)) in sizes.into_iter().enumerate() {
+        let (x, y) = (25.0 + 45.0 * (i % 4) as f64, if i < 4 { 25.0 } else { 70.0 });
+        let shape = shapes::ellipse(Rect::new(x - rx, y - ry, x + rx, y + ry));
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), i, Node::path(id, shape, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0))).unwrap();
+    }
+    let at_scale = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(50.0), ..ImportOptions::default() };
+    for save in 1..=3 {
+        let opts = crate::DxfOptions { unit: Unit::Millimeters, scale: 50.0, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let out = crate::export(&doc, &opts).unwrap().bytes;
+        assert_eq!(paths_strokes_and_curves(&open(&out, &points()).document), [7, 0, 7], "save {save}");
+        // The next save is of the circles as they were read, at the size they had.
+        doc = open(&out, &at_scale).document;
+        assert_eq!(paths_strokes_and_curves(&doc), [7, 0, 7], "save {save} at its scale");
+    }
+}
+
+/// A layer with the weight of the drawing's `$LWDEFAULT` has the default lineweight, and art on layer 0
+/// in a block joins only when every layer does.
+#[test]
+fn a_layer_at_the_drawings_own_default_lineweight_has_plain_lines() {
+    let art = |layer: &'static str| {
+        let square = [(10, "0"), (20, "0"), (10, "100"), (20, "0"), (10, "100"), (20, "100"), (10, "0"), (20, "100")];
+        let mut e = vec![(0, "LWPOLYLINE"), (8, layer), (62, "1"), (370, "-1"), (90, "4"), (70, "1")];
+        e.extend(square);
+        e.extend([(0, "HATCH"), (8, layer), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0")]);
+        e.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+        e.extend(square);
+        e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+        e
+    };
+    let table = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Walls"), (62, "7"), (6, "CONTINUOUS"), (370, "50"), (0, "ENDTAB")];
+    let mut block = vec![(0, "BLOCK"), (2, "B"), (10, "0"), (20, "0")];
+    block.extend(art("0"));
+    block.push((0, "ENDBLK"));
+    let insert = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0")];
+    for (default, paths) in [("50", 1), ("25", 2)] {
+        let header = [(9, "$LWDEFAULT"), (370, default)];
+        let doc = open(&drawing(&header, &table, &[], &art("Walls")), &points()).document;
+        assert_eq!(leaves(&doc).len(), paths, "a layer of 50 with a default of {default}");
+        // The insert is on layer 0, which has plain lines, and `Walls` still counts.
+        let doc = open(&drawing(&header, &table, &block, &insert), &points()).document;
+        let [symbol] = &doc.symbols[..] else { panic!("one block") };
+        let mut found = 0;
+        symbol.art.walk(&mut |n| found += usize::from(n.children().is_none()));
+        assert_eq!(found, paths, "a block with a default of {default}");
+    }
+}
+
+/// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
+/// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
+#[test]
+fn a_binary_export_reads_back_as_the_ascii_one() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Größe".into());
+    let id = doc.alloc_id();
+    let rect = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 70.0));
+    let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0);
+    doc.insert(Some(layer), 0, Node::path(id, rect, look)).unwrap();
+    for version in [crate::DxfVersion::R12, crate::DxfVersion::R13, crate::DxfVersion::R2004, crate::DxfVersion::R2018] {
+        let ascii = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let binary = crate::DxfOptions { binary: true, ..ascii.clone() };
+        let (ascii, binary) = (crate::export(&doc, &ascii).unwrap(), crate::export(&doc, &binary).unwrap());
+        assert!(ascii.bytes.starts_with(b"  0"), "{version:?}: ASCII by default");
+        assert!(binary.bytes.starts_with(BINARY_SENTINEL), "{version:?}");
+        assert_eq!(craft_dxf::parse(&binary.bytes).unwrap(), craft_dxf::parse(&ascii.bytes).unwrap(), "{version:?}");
+        assert_eq!(binary.warnings, ascii.warnings, "{version:?}");
+        let (want, got) = (open(&ascii.bytes, &points()), open(&binary.bytes, &points()));
+        let art = |r: &Imported| leaves(&r.document).iter().map(bounds).collect::<Vec<_>>();
+        assert!(!art(&want).is_empty(), "{version:?}");
+        assert_eq!(art(&got), art(&want), "{version:?}");
+        let layers = |r: &Imported| r.document.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(layers(&got), layers(&want), "{version:?}");
+        assert_eq!(got.warnings, want.warnings, "{version:?}");
+    }
+}
+
 #[test]
 fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     let mut doc = Document::new(200.0, 100.0);
@@ -3026,6 +3553,52 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
         assert_eq!(points.len(), 17, "{version:?}: one segment");
         let ends = [shift * points[0], shift * points[16]];
         assert!(ends[0].distance(Point::new(20.0, 30.0)) < 1e-6 && ends[1].distance(Point::new(120.0, 70.0)) < 1e-6, "{version:?}: {ends:?}");
+    }
+}
+
+/// Text in a font that is missing is set at the size its height is 0.7 of: the font that stands
+/// in for it, whose capitals are not 0.7 of its size high, is not measured, so the size does not
+/// depend on which font that is.
+#[test]
+fn text_in_a_missing_font_is_set_at_the_size_its_height_is_seven_tenths_of() {
+    let font = format!("{}.ttf", crate::tests::MISSING_FAMILY);
+    let tables = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, font.as_str()), (0, "ENDTAB")];
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap"), (7, "Notes")];
+    let doc = open(&drawing(&[], &tables, &[], &e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, crate::tests::MISSING_FAMILY);
+    assert!((st.size * 0.7 - 7.0).abs() < 1e-9, "{}", st.size);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() > 0.07, "the stand-in's capitals: {capitals} at {} pt", st.size);
+}
+
+/// Type comes back from a drawing the export wrote at the size it had: both measure the capitals
+/// of the font it is set in, and both take 0.7 for a font that gives no cap height and for one
+/// that is missing.
+#[test]
+fn type_keeps_its_size_through_export_and_import() {
+    use vectorcraft_text::test_fonts::{HEIGHTLESS_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
+    let default = vectorcraft_doc::CharStyle::default().font_family;
+    for family in [default.as_str(), HEIGHTLESS_FAMILY, crate::tests::MISSING_FAMILY] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 20.0, font_family: family.into(), ..Default::default() };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Plan A", style))))).unwrap();
+        let opts = crate::DxfOptions {
+            preserve: crate::Preserve::Editability,
+            unit: Unit::Points,
+            region: doc.artboards[0].rect,
+            ..crate::DxfOptions::default()
+        };
+        let out = crate::export(&doc, &opts).unwrap();
+        let back = leaves(&open(&out.bytes, &points()).document);
+        let [text] = &back[..] else { panic!("{family}: {back:?}") };
+        let st = text_of(text).first_style();
+        assert_eq!(st.font_family, family);
+        assert!((st.size - 20.0).abs() < 1e-6, "{family}: {}", st.size);
     }
 }
 

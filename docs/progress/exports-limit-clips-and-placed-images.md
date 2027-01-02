@@ -1,0 +1,1 @@
+When the copies in a clip group do not fit in the limit of 4,000,000 generated objects, the written clipping region leaves the copies out. The images that Transform effects place of rasterized objects have a limit of the same size together; an object past it is exported as one image that holds its copies. Expand Appearance counts these placed images toward its object limit.

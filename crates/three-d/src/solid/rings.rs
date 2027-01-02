@@ -1,4 +1,7 @@
 use super::{FillRule, MAX_SOLID_FACES, ParamCurve, PathData, Point, Rect};
+use crate::work::{POINT, charge, charge_union, spend_geometry_work};
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveArea};
+use craft_geom::{Affine, SubPath};
 
 /// Outline points Extrude & Bevel and Inflate sample at most, and contours they take at most.
 pub(super) const MAX_SOLID_POINTS: usize = 65536;
@@ -24,6 +27,27 @@ const TOO_COMPLEX_SHAPE: &str = "The shape is too complex for a 3D effect";
 /// The error a solid past its limits returns, and a 3D effect whose solids together pass
 /// [`crate::MAX_OBJECT_FACES`].
 pub const TOO_COMPLEX_SURFACE: &str = "The 3D surface is too complex; simplify the shape";
+
+fn segment_points(sp: &SubPath) -> impl Iterator<Item = Point> + '_ {
+    (0..sp.segment_count()).flat_map(move |i| {
+        let c = sp.segment(i);
+        [c.p0, c.p1, c.p2, c.p3]
+    })
+}
+
+/// An error when `path`'s subpaths of two anchors or more take more than `limit` segments together,
+/// or hold a point that is not finite or lies past 100 million points, as [`sample`] refuses them.
+pub(super) fn check_outline(path: &PathData, limit: usize) -> Result<(), String> {
+    let drawn = || path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
+    if drawn().map(|sp| sp.segment_count()).fold(0, usize::saturating_add) > limit {
+        return Err(TOO_COMPLEX_SHAPE.into());
+    }
+    let valid = |p: Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 1e8 && p.y.abs() <= 1e8;
+    if !drawn().flat_map(segment_points).all(valid) {
+        return Err("The shape contains invalid coordinates".into());
+    }
+    Ok(())
+}
 
 /// How many straight pieces follow `c` within `tolerance` (Wang's bound on a cubic's distance from
 /// its chords), 1 to [`CURVE_PIECES`].
@@ -55,7 +79,8 @@ pub(super) fn curve_pieces(path: &PathData, size: f64, per_edge: usize, fixed: u
         if sp.anchors.len() < 2 {
             continue;
         }
-        if sp.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|q| !q.x.is_finite() || !q.y.is_finite())) {
+        charge(sp.anchors.len().saturating_mul(POINT))?;
+        if !segment_points(sp).all(Point::is_finite) {
             return Err("The shape contains invalid coordinates".into());
         }
         let count = if sp.closed { sp.anchors.len() } else { sp.anchors.len() - 1 };
@@ -127,10 +152,9 @@ pub(super) fn meets(sampled: &[Vec<Point>], closed: &PathData) -> bool {
 }
 
 /// `path` as the boolean should take it: each open subpath closed by a straight line, as [`sample`]
-/// and the renderer's fill close it (the boolean would close it along the end anchors' handles).
-/// Borrowed when nothing needs changing: every subpath closed, a single anchor (which the boolean
-/// skips), or open with no handle on the closing side of either end anchor (which the boolean
-/// already closes straight).
+/// and the renderer's fill close it. Borrowed when nothing needs changing: every subpath closed, a
+/// single anchor (which the boolean skips), or open with no handle on the closing side of either end
+/// anchor.
 pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData> {
     // The closing segment (last anchor to first) as the boolean will draw it once closed; the
     // length test comes first, so a subpath of fewer than two anchors never reaches the index.
@@ -138,17 +162,7 @@ pub(super) fn closed_straight(path: &PathData) -> std::borrow::Cow<'_, PathData>
     if path.subpaths.iter().all(straight) {
         return std::borrow::Cow::Borrowed(path);
     }
-    let mut path = path.clone();
-    for sp in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-        if let Some(last) = sp.anchors.last_mut() {
-            last.h_out = last.p;
-        }
-        if let Some(first) = sp.anchors.first_mut() {
-            first.h_in = first.p;
-        }
-        sp.closed = true;
-    }
-    std::borrow::Cow::Owned(path)
+    std::borrow::Cow::Owned(PathData::new(path.subpaths.iter().map(craft_geom::SubPath::closed_for_fill).collect()))
 }
 
 /// The boolean's rings turned so the filled side is on each one's left. Its holes already run
@@ -184,7 +198,9 @@ const MAX_EDGE_PAIRS: usize = 1 << 22;
 /// Do any two edges of `rings` meet, within `touch` (at that distance or closer): a contour crossing, touching or running
 /// along another, or itself? Neighbouring edges of a ring share a corner and meet only where one
 /// folds back along the other. Edges are swept in order of their left ends, so only pairs whose
-/// bounds overlap across x are compared.
+/// bounds overlap across x are compared. Each edge's pairs are counted before they are compared
+/// ([`crate::geometry_work`]); when they are more than may be counted the answer is yes, and the
+/// boolean, counted too, is refused.
 pub(super) fn edges_meet(rings: &[Vec<Point>], touch: f64) -> bool {
     struct Edge {
         ring: usize,
@@ -212,6 +228,10 @@ pub(super) fn edges_meet(rings: &[Vec<Point>], touch: f64) -> bool {
     let len = |ring: usize| rings.get(ring).map_or(0, Vec::len);
     let mut pairs = 0usize;
     for (i, e) in edges.iter().enumerate() {
+        let near = edges.partition_point(|f| f.x0 <= e.x1 + touch).saturating_sub(i + 1);
+        if !spend_geometry_work(near.min(MAX_EDGE_PAIRS)) {
+            return true;
+        }
         for f in edges.iter().skip(i + 1) {
             if f.x0 > e.x1 + touch {
                 break;
@@ -251,20 +271,56 @@ fn segments_meet(a: Point, b: Point, c: Point, d: Point, touch: f64) -> bool {
 }
 
 /// Where one edge of a sampled ring lies on the curve it follows: the piece of `curve` from `t0`
-/// to `t1` (`t1` below `t0` on a ring that runs against its curve).
+/// to `t1` (`t1` below `t0` on a ring that runs against its curve). `upright` on an upright
+/// [`Ring`], whose curves stay in place at every inset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Span {
     pub(super) curve: craft_geom::CubicBez,
     pub(super) t0: f64,
     pub(super) t1: f64,
+    pub(super) upright: bool,
 }
 
 /// A sampled ring with, for each edge (point `i` to point `i + 1`, the last back to the first),
-/// the piece of curve it follows, or `None` for a straight edge.
+/// the piece of curve it follows, or `None` for a straight edge. An `upright` ring is not beveled:
+/// its walls run straight through the solid.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Ring {
     pub(super) points: Vec<Point>,
     pub(super) spans: Vec<Option<Span>>,
+    pub(super) upright: bool,
+}
+
+impl Ring {
+    /// Keep the ring in place at every inset.
+    pub(super) fn stand(&mut self) {
+        self.upright = true;
+        self.spans.iter_mut().flatten().for_each(|s| s.upright = true);
+    }
+
+    /// The ring's points at inset `w` ([`inset`]), or as they are on an upright ring.
+    pub(super) fn at_inset(&self, w: f64) -> Vec<Point> {
+        inset(&self.points, if self.upright { 0.0 } else { w })
+    }
+
+    /// Checks whether the ring is a hole narrower than `width`.
+    /// Its width is twice its area divided by perimeter, measured along the original curves.
+    pub(super) fn is_hole_under(&self, width: f64) -> bool {
+        let Some(&origin) = self.points.first() else { return false };
+        if craft_geom::polygon_area(&self.points) >= 0.0 {
+            return false;
+        }
+        let local = Affine::translate(-origin.to_vec2());
+        let next = self.points.iter().cycle().skip(1);
+        let (area, length) = self.points.iter().zip(next).zip(&self.spans).fold((0.0, 0.0), |(area, length), ((&a, &b), span)| match span {
+            Some(s) => {
+                let piece = (local * s.curve).subsegment(s.t0..s.t1);
+                (area + piece.signed_area(), length + piece.arclen(1e-4))
+            }
+            None => (area + (a - origin).cross(b - origin) / 2.0, length + a.distance(b)),
+        });
+        2.0 * area.abs() < width * length
+    }
 }
 
 /// A ring that [`orient`] and [`wound`] can turn around.
@@ -309,6 +365,7 @@ pub(super) fn solid_rings_traced(path: &PathData, rule: FillRule, size: f64, lim
     if !meets(&points, &closed) {
         return orient(sampled, rule);
     }
+    charge_union(&closed)?;
     match craft_pathops::try_unite_all_with(&[(&closed, rule)], DEBRIS) {
         Ok(merged) => sample_traced(&merged, size, limit, most).map(wound),
         Err(_) => orient(sampled, rule),
@@ -357,9 +414,10 @@ fn sample_traced(path: &PathData, size: f64, limit: usize, most: u32) -> Result<
             if count > limit {
                 return Err(TOO_COMPLEX_SHAPE.into());
             }
+            charge((samples as usize).saturating_mul(POINT))?;
             for k in 1..=samples {
                 let (t0, t1) = (f64::from(k - 1) / f64::from(samples), f64::from(k) / f64::from(samples));
-                ring.push((curve.eval(t1), (!line).then_some(Span { curve, t0, t1 })));
+                ring.push((curve.eval(t1), (!line).then_some(Span { curve, t0, t1, upright: false })));
             }
         }
         if ring.iter().any(|(p, _)| !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 1e8 || p.y.abs() > 1e8) {
@@ -381,7 +439,7 @@ fn sample_traced(path: &PathData, size: f64, limit: usize, most: u32) -> Result<
         if points.len() >= 3 && !flat(&points) {
             let n = points.len();
             let spans = (0..n).map(|i| ring.get((i + 1) % n).and_then(|(_, s)| *s)).collect();
-            out.push(Ring { points, spans });
+            out.push(Ring { points, spans, upright: false });
         }
     }
     Ok(out)
@@ -399,6 +457,7 @@ fn orient<R: Turnable>(mut out: Vec<R>, rule: FillRule) -> Result<Vec<R>, String
     let mut within = |out: &[R], bounds: &[Rect], i: usize| -> Result<Vec<usize>, String> {
         let p = out.get(i).and_then(|r| r.points().first()).copied().unwrap_or_default();
         let mut held_by = vec![];
+        charge(out.len())?;
         for (j, (o, b)) in out.iter().zip(bounds).enumerate() {
             work = work.saturating_add(1);
             if j == i || !(b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1) {
@@ -411,6 +470,7 @@ fn orient<R: Turnable>(mut out: Vec<R>, rule: FillRule) -> Result<Vec<R>, String
             if work > MAX_CONTAINMENT_EDGES {
                 return Err(too_complex());
             }
+            charge(o.points().len())?;
             if contains(o.points(), p) {
                 held_by.push(j);
             }
@@ -556,10 +616,10 @@ pub(super) fn inset(ring: &[Point], w: f64) -> Vec<Point> {
 /// before the corner, keep one point.
 pub(super) fn square_corners(ring: &Ring, side: f64) -> Ring {
     let n = ring.points.len();
-    if side == 0.0 || n < 3 || ring.spans.len() != n {
+    if side == 0.0 || n < 3 || ring.spans.len() != n || ring.upright {
         return ring.clone();
     }
-    let mut out = Ring { points: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
+    let mut out = Ring { points: Vec::with_capacity(n), spans: Vec::with_capacity(n), upright: false };
     for (i, (&p, span)) in ring.points.iter().zip(&ring.spans).enumerate() {
         let prev = ring.points[(i + n - 1) % n];
         let next = ring.points[(i + 1) % n];

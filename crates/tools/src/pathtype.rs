@@ -1,5 +1,6 @@
 //! Type on a path's brackets: selected type on a path shows a start, a centre and an end bracket
-//! with the Selection and Direct Selection tools. Dragging the start or end bracket sets where the
+//! with the Selection and Direct Selection tools, and so does text fitted to a path
+//! ([`crate::fit_text`]) when the group that holds both is selected. Dragging the start or end bracket sets where the
 //! type begins or ends along its path; dragging the centre bracket slides the type along the path
 //! (its brackets with it) and, dragged across the path, flips the type to the other side
 //! (Cmd/Ctrl held: it only slides). Each drag is one undo step of `type.pathOptions`. The tools
@@ -83,7 +84,7 @@ pub struct Brackets {
 impl Brackets {
     /// The brackets of the selected type on a path the tools can edit (outside perspective).
     pub fn of(cx: &ToolContext) -> Vec<Self> {
-        cx.selection.objects.iter().filter_map(|id| Self::of_node(cx, *id)).collect()
+        shown(cx).filter_map(|id| Self::of_node(cx, id)).collect()
     }
 
     fn of_node(cx: &ToolContext, id: NodeId) -> Option<Self> {
@@ -225,11 +226,23 @@ impl Fit {
     }
 }
 
-/// Whether the selection holds more than [`MAX_POINTS`] / [`POINTS_EACH`] type on a path objects,
-/// in perspective or not (counting stops there).
+/// The type on a path whose brackets show: what is selected, and in each selected group the text
+/// fitted to a path of that group.
+fn shown<'a>(cx: &ToolContext<'a>) -> impl Iterator<Item = NodeId> + 'a {
+    let (doc, selection) = (cx.doc, cx.selection);
+    let selected = selection.objects.iter().filter_map(|id| doc.node(*id));
+    let fitted = move |n: &&std::sync::Arc<vectorcraft_doc::Node>| vectorcraft_doc::fitted_text::fitted(n).is_some() && !selection.contains(n.id);
+    selected.flat_map(move |n| {
+        let own = matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. }));
+        let children = if let NodeKind::Group { children, .. } = &n.kind { children.as_slice() } else { &[] };
+        own.then_some(n.id).into_iter().chain(children.iter().filter(fitted).map(|n| n.id))
+    })
+}
+
+/// Whether the selection shows the brackets of more than [`MAX_POINTS`] / [`POINTS_EACH`] type on
+/// a path objects, in perspective or not (counting stops there).
 fn too_many(cx: &ToolContext) -> bool {
-    let on_path = |id: &&NodeId| cx.doc.node(**id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
-    cx.selection.objects.iter().filter(on_path).nth(MAX_POINTS / POINTS_EACH).is_some()
+    shown(cx).nth(MAX_POINTS / POINTS_EACH).is_some()
 }
 
 /// The selected type on a path's bracket nearest `p` within [`HIT_PX`], and how far it is.
@@ -304,6 +317,8 @@ pub struct BracketDrag {
     brackets: Brackets,
     which: Bracket,
     start: Point,
+    /// How far the bracket stands from where the press found it ([`Self::on_resized`]): the drag keeps that offset.
+    offset: Vec2,
     /// Where the press was along the path (a fraction of its length).
     grab: f64,
     began: bool,
@@ -334,7 +349,17 @@ impl BracketDrag {
         }
         let (brackets, which, _) = bracket_at(cx, ev.pos)?;
         let grab = brackets.fraction_at(ev.pos)?;
-        Some(Self { brackets, which, start: ev.pos, grab, began: false, fit: None, angle: None })
+        Some(Self { brackets, which, start: ev.pos, offset: Vec2::ZERO, grab, began: false, fit: None, angle: None })
+    }
+
+    /// The drag of the same bracket on the path as it is `now`, for a press that also resized it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_resized(self, now: &ToolContext) -> Self {
+        let Some(brackets) = Brackets::of_node(now, self.brackets.id) else { return self };
+        let stands = |b: &Brackets| b.frame(b.at(self.which)).0;
+        let offset = stands(&brackets) - stands(&self.brackets);
+        let grab = brackets.fraction_at(self.start + offset).unwrap_or(self.grab);
+        Self { brackets, offset, grab, ..self }
     }
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point, cmd: bool) -> Vec<Action> {
@@ -346,6 +371,7 @@ impl BracketDrag {
             self.began = true;
             out.push(Action::Begin("Move Type on a Path".into()));
         }
+        let p = p + self.offset;
         let Some(u) = self.brackets.fraction_at(p) else { return out };
         let placed = self.snapped(cx, p, u);
         out.push(Action::Preview("type.pathOptions".into(), self.params(cx, p, u, placed, cmd)));
@@ -426,7 +452,7 @@ impl BracketDrag {
         // outside the ellipse fitted to it.
         let mut out = fit.oval.ticks_outside(cx, |deg| fit.tick(deg).map_or_else(|| fit.oval.point_at(deg), |t| t.2));
         if let Some((angle, at)) = self.angle.filter(|_| cx.measurement_labels) {
-            out.push(Overlay::Measure { p: at, text: format!("{angle:.1}°") });
+            out.push(Overlay::Measure { p: at - self.offset, text: format!("{angle:.1}°") });
         }
         out
     }
@@ -440,12 +466,12 @@ impl BracketDrag {
         let mut m = Map::new();
         m.insert("ids".into(), json!([b.id.0]));
         match self.which {
-            // Open paths keep the start before the end.
+            // Open paths keep the start before the end. A bracket stays on the path, from 0 to 1.
             Bracket::Start => {
-                m.insert("start".into(), json!(if closed { u } else { u.min(e) }));
+                m.insert("start".into(), json!(if closed { u } else { u.min(e) }.clamp(0.0, 1.0)));
             }
             Bracket::End => {
-                m.insert("end".into(), json!(if closed { u } else { u.max(s) }));
+                m.insert("end".into(), json!(if closed { u } else { u.max(s) }.clamp(0.0, 1.0)));
             }
             Bracket::Centre => {
                 let mut d = u - self.grab;

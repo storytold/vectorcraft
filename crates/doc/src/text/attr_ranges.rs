@@ -60,7 +60,8 @@ impl CharStyle {
     /// Checks the Warichu Settings Lines and Line Breaking Options that `attrs`, a style's JSON,
     /// gives: whole numbers within their ranges. A style reads any number as a near count, so a
     /// command checks its JSON with this first. The first one that isn't is the error; a value that
-    /// is not a number is left to the reader.
+    /// is not a number is left to the reader. A null miter limit is an error too: the reader takes
+    /// it as the largest one.
     pub fn check_whole_numbers(attrs: &serde_json::Map<String, serde_json::Value>) -> Result<(), AttrRangeError> {
         let chars = super::WARICHU_BREAK_CHARS;
         for (key, range) in [("warichuLines", super::WARICHU_LINES), ("warichuCharsBefore", chars.clone()), ("warichuCharsAfter", chars)] {
@@ -69,12 +70,15 @@ impl CharStyle {
                 return Err(not_whole(key, &range));
             }
         }
+        if attrs.get("stroke_miter_limit").is_some_and(serde_json::Value::is_null) {
+            within("stroke_miter_limit", f64::INFINITY, *CHAR_MITER_LIMIT.start(), *CHAR_MITER_LIMIT.end())?;
+        }
         Ok(())
     }
 
     /// Checks each numeric attribute `check` names, by its JSON key, against the range the
     /// character style commands keep it to: size, leading, scales, tracking, kerning, baseline
-    /// shift, rotation, the character stroke's weight, miter limit and dashes, Small Caps, Insert
+    /// shift, rotation, paint opacity, the character stroke's weight, miter limit and dashes, Small Caps, Insert
     /// Aki, Tsume, diacritic positions, the Tate-chu-yoko offsets, the Warichu settings and the
     /// variable font axes. The first attribute out of its range is the error.
     pub fn check_ranges(&self, check: impl Fn(&str) -> bool) -> Result<(), AttrRangeError> {
@@ -134,6 +138,11 @@ impl CharStyle {
         {
             if check(key) {
                 within(key, value, lo, hi)?;
+            }
+        }
+        for (key, opacity) in [("fill_opacity", self.fill_opacity), ("stroke_opacity", self.stroke_opacity)] {
+            if check(key) {
+                within(key, f64::from(opacity), 0.0, 1.0)?;
             }
         }
         if check("stroke_width") {

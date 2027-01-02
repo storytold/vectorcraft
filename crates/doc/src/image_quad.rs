@@ -174,7 +174,7 @@ fn parallelogram(im: &ImageObject, q: &[Point; 4]) -> Option<Affine> {
 }
 
 /// The homography taking the unit square's corners (0,0), (1,0), (1,1), (0,1) to `q`.
-fn square_to(q: &[Point; 4]) -> Homography {
+pub(crate) fn square_to(q: &[Point; 4]) -> Homography {
     let [p0, p1, p2, p3] = *q;
     let (sx, sy) = (p0.x - p1.x + p2.x - p3.x, p0.y - p1.y + p2.y - p3.y);
     let (dx1, dx2, dy1, dy2) = (p1.x - p2.x, p3.x - p2.x, p1.y - p2.y, p3.y - p2.y);
@@ -323,8 +323,9 @@ pub fn distorted_art(n: &Node) -> Option<Node> {
 /// Distorted image `n` as the art that draws it: a clip group, clipped by its corners, around the
 /// raster mesh warp ([`crate::live::mesh_warp_image`]) of its pixels through its projective map,
 /// with [`cells`] cells along each side for `density` and each piece reaching `density.overlap`
-/// past its triangle. The art has `n`'s id but not its name and transparency (which the caller
-/// keeps on the object around the art). `None` when `n` is not a distorted image.
+/// past its triangle. The art has `n`'s id but not its name, transparency, attributes, slice options,
+/// text wrap options and mode in a compound shape (which the caller keeps on the object around the
+/// art). `None` when `n` is not a distorted image.
 pub fn distorted_art_at(n: &Node, density: Density) -> Option<Node> {
     distorted_art_budgeted(n, density, None)
 }
@@ -349,10 +350,15 @@ pub(crate) fn distorted_art_budgeted(n: &Node, density: Density, reserve: Option
     plain.isolate = false;
     plain.knockout = Default::default();
     plain.knockout_shape = false;
+    // The art is a group in a group, and each would have its own copy of these.
     if let Some(e) = plain.extras_if_any() {
         e.mask = None;
+        e.attrs = None;
+        e.slice = None;
+        e.wrap = None;
+        e.shape_mode = Default::default();
     }
-    let mut art = crate::live::warp_image_pieces(&plain, im, &|p| p, k, (n.extras().pixelated, false), Some(density.overlap), reserve);
+    let mut art = crate::live::warp_image_pieces(&plain, im, &|p| p, (k, None), (n.extras().pixelated, false), Some(density.overlap), reserve);
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
@@ -416,8 +422,9 @@ mod tests {
         assert!(distorted_art(&n).is_none());
         assert_eq!(n.image_corners(), Some(rect_corners(Rect::new(0.0, 0.0, 100.0, 100.0))));
         // Reading the file drops it, so a later transform can't make it a distortion.
-        let mut back: Node = serde_json::from_value(serde_json::to_value(&n).unwrap()).unwrap();
+        let (mut back, lost) = crate::lost::counting(|| serde_json::from_value::<Node>(serde_json::to_value(&n).unwrap()).unwrap());
         assert!(back.extras().image_quad.is_none());
+        assert_eq!(lost.distortions, 1);
         back.transform(Affine::scale_non_uniform(1e6, 1.0), false);
         assert!(!back.is_distorted_image());
     }
@@ -523,11 +530,22 @@ mod tests {
             v["image_quad"] = quad.clone();
             // File text, so the fields after the corners are read from the same stream.
             let text = serde_json::to_string(&v).unwrap();
-            let read: Node = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{quad}: {e}"));
+            let (read, lost) = crate::lost::counting(|| serde_json::from_str::<Node>(&text).unwrap_or_else(|e| panic!("{quad}: {e}")));
+            assert_eq!(lost.distortions, 1, "{quad}");
             assert!(read.extras().image_quad.is_none(), "{quad}");
             assert!(!read.is_distorted_image(), "{quad}");
             assert_eq!(read, plain, "{quad}");
             assert_eq!(read.geometric_bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)), "{quad}");
+        }
+        // A null is an image without a distortion, and corners on another object are no image's.
+        let mut v = serde_json::to_value(&n).unwrap();
+        v["image_quad"] = serde_json::Value::Null;
+        let mut group = serde_json::to_value(Node::group(NodeId(2), vec![])).unwrap();
+        group["image_quad"] = serde_json::json!("corners");
+        for v in [v, group] {
+            let (read, lost) = crate::lost::counting(|| serde_json::from_value::<Node>(v).unwrap());
+            assert!(read.extras().image_quad.is_none());
+            assert_eq!(lost, crate::lost::Lost::default(), "{:?}", read.id);
         }
         // A point with a repeated coordinate.
         let mut v = serde_json::to_value(&n).unwrap();
@@ -685,6 +703,64 @@ mod tests {
         });
         assert_eq!(distorted, 0);
         assert!(pieces > 1, "{pieces}");
+    }
+
+    /// A distorted image with a link, slice options, text wrap options and a mode in a compound shape
+    /// has each of them once where its art takes its place, on the object around the art. The art made
+    /// of the image alone has none: they stay with whoever draws it.
+    #[test]
+    fn the_art_of_a_distorted_image_has_its_link_and_options_once() {
+        let mut n = image(100, 100);
+        n.set_image_corners(pts([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)])).unwrap();
+        n.edit_attrs(|a| a.url = "https://example.com/".into());
+        let slice = crate::SliceOptions { name: "photo".into(), ..Default::default() };
+        n.extras_mut().slice = Some(Box::new(slice));
+        n.extras_mut().wrap = Some(crate::TextWrap { offset: 9.0, invert: true });
+        n.extras_mut().shape_mode = crate::ShapeMode::Subtract;
+        // How many objects of `art` have the link, the slice options, the wrap options and the mode.
+        let holders = |art: &Node| {
+            let mut found = [0; 4];
+            art.walk(&mut |c| {
+                let e = c.extras();
+                found[0] += usize::from(e.attrs.is_some() && e.attrs == n.extras().attrs);
+                found[1] += usize::from(e.slice.is_some() && e.slice == n.extras().slice);
+                found[2] += usize::from(e.wrap.is_some() && e.wrap == n.extras().wrap);
+                found[3] += usize::from(e.shape_mode == crate::ShapeMode::Subtract);
+            });
+            found
+        };
+        assert_eq!(holders(&n), [1; 4], "the image itself");
+        assert_eq!(holders(&distorted_art(&n).unwrap()), [0; 4], "the art of the image alone");
+        let group = Node::new(NodeId(2), NodeKind::Group { children: vec![std::sync::Arc::new(n.clone())], clip: false });
+        let out = crate::live::expand_deep(&group, None);
+        assert_eq!(holders(&out), [1; 4], "the art in a group");
+        let Some([made]) = out.children().map(Vec::as_slice) else { panic!("one object takes the image's place") };
+        assert!(!made.is_distorted_image());
+        assert_eq!(made.extras().attrs, n.extras().attrs, "the link is on the object that takes the image's place");
+    }
+
+    /// With [`crate::live::Hooks::keep_distorted_images`], a distorted image in a group stays an image,
+    /// and one that the group clips by is expanded, as it supplies the region.
+    #[test]
+    fn deep_expansion_can_keep_distorted_images_except_as_clipping_paths() {
+        let mut n = image(100, 100);
+        n.set_image_corners(pts([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)])).unwrap();
+        let below = Node::path(
+            NodeId(4),
+            PathData::single(SubPath::polyline(&pts([(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)]), true)),
+            Appearance::default(),
+        );
+        let hooks = crate::live::Hooks { keep_distorted_images: true, ..Default::default() };
+        let mut clipping = n.clone();
+        clipping.set_clipping_path(true);
+        for (image, clip) in [(n, false), (clipping, true)] {
+            let children = vec![std::sync::Arc::new(image), std::sync::Arc::new(below.clone())];
+            let group = Node::new(NodeId(2), NodeKind::Group { children, clip });
+            let out = crate::live::expand_deep_hooks(&group, hooks);
+            let mut kept = 0;
+            out.walk(&mut |c| kept += usize::from(c.is_distorted_image()));
+            assert_eq!(kept, usize::from(!clip), "clips: {clip}");
+        }
     }
 
     /// A distorted image with an effect of its own stays an image with its appearance when the

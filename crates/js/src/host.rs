@@ -24,6 +24,9 @@ pub enum Data {
     Bool(bool),
     Number(f64),
     String(String),
+    /// A string with a surrogate that is not half of a pair, as UTF-16 code units. Only a string that
+    /// passes between script engines ([`crate::EngineLinks`]) is given this way.
+    Units(Vec<u16>),
     Array(Vec<Data>),
     /// An object's own enumerable properties, in the order the object lists them.
     Object(Vec<(String, Data)>),
@@ -48,7 +51,7 @@ impl Default for DataLimits {
 }
 
 /// How a host function fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostError {
     /// Thrown to the script as an `Error`; the script can catch it.
     Error(String),
@@ -58,6 +61,13 @@ pub enum HostError {
     Range(String),
     /// Thrown to the script as a `SyntaxError`.
     Syntax(String),
+    /// Thrown to the script as this value.
+    Thrown(Data),
+    /// `error`, whose text is a script's own ([`crate::RunError::authored`]).
+    Authored(Box<HostError>),
+    /// Ends the run with this limit, which a run the function carried on reached. The script cannot
+    /// catch it.
+    Limit(LimitKind),
     /// Ends the run with [`LimitKind::Host`] and this message. The script cannot catch it.
     Abort(String),
     /// Pauses the run at this call: [`crate::Realm::advance`] returns [`crate::Progress::Paused`],
@@ -109,6 +119,13 @@ pub(crate) enum ArgRead {
     DataWithin(DataLimits),
     /// Each as [`Data`], with the result given frozen, as [`HostItem::Value`] gives its value.
     Frozen,
+    /// Each as [`Data`], an object or a Symbol refused, for the function another script `engine`
+    /// exports as `name`. The function is given the run's fuel and gives back what it left
+    /// ([`crate::engines::CallMeter`]).
+    Exported {
+        engine: Rc<str>,
+        name: Rc<str>,
+    },
     /// Each as the string `String(value)` gives.
     Text,
     /// One by one as the list says; those past its end are not read.
@@ -278,6 +295,19 @@ impl Interp {
         }
     }
 
+    /// `v` for a function of another script engine, which takes any number and no object.
+    fn read_primitive(&mut self, v: &Value, r: &mut Reading) -> JsResult<Data> {
+        match v {
+            Value::Object(_) => Err(self.data_error(r, ErrorType::Type, "is an object, and objects cannot pass between script engines")),
+            Value::Number(n) => Ok(Data::Number(*n)),
+            Value::String(s) => {
+                self.charge_reading(r, s.len().saturating_mul(3).saturating_add(2))?;
+                Ok(crate::engines::primitive(v).unwrap_or(Data::Undefined))
+            }
+            v => self.read_data(v, r),
+        }
+    }
+
     fn read_object(&mut self, id: ObjId, r: &mut Reading) -> JsResult<Data> {
         self.use_fuel()?;
         if r.ancestors.contains(&id) {
@@ -411,6 +441,12 @@ impl Interp {
                 self.heap.bytes = self.heap.bytes.saturating_add(bytes);
                 Value::str(&s)
             }
+            Data::Units(units) => {
+                let bytes = string_bytes(units.len());
+                self.reserve_heap(bytes)?;
+                self.heap.bytes = self.heap.bytes.saturating_add(bytes);
+                Value::String(crate::value::Str::from_units(units))
+            }
             Data::Array(items) => {
                 self.write_container(items.into_iter().enumerate().map(|(i, d)| (Slot::Index(i), d)).collect(), true, depth, frozen)?
             }
@@ -478,10 +514,19 @@ impl Interp {
         };
         // Only the script's own code, in a run that can pause, can wait for a result, and a host
         // class's constructor called with `new` cannot.
-        let can_wait = self.in_slice && self.reentry == 0 && !self.constructing;
+        let can_wait = self.own_code() && !self.constructing;
         self.can_wait.set(can_wait);
+        let metered = matches!(how, ArgRead::Exported { .. });
+        if metered {
+            self.meter.fuel.set(self.fuel);
+            self.meter.parsed.set(self.source_units);
+            self.meter.depth.set(self.reentry.saturating_add(1));
+        }
         let result = f(data);
         self.can_wait.set(false);
+        if metered {
+            self.settle_meter(&result)?;
+        }
         if result.is_ok()
             && let Some(id) = this.as_object()
         {
@@ -737,6 +782,7 @@ impl Interp {
                 | ArgRead::Hosted
                 | ArgRead::HostedFileGet
                 | ArgRead::HostedFileSet => self.read_data(a, &mut reading),
+                ArgRead::Exported { .. } => self.read_primitive(a, &mut reading),
                 ArgRead::Text => self.read_text(a, &mut reading),
                 ArgRead::Each(list) => match list.get(i) {
                     Some(Arg::TextOrUndefined) if matches!(a, Value::Undefined) => Ok(Data::Undefined),
@@ -795,6 +841,15 @@ impl Interp {
             HostError::Type(message) => self.throw_host(ErrorType::Type, &message),
             HostError::Range(message) => self.throw_host(ErrorType::Range, &message),
             HostError::Syntax(message) => self.throw_host(ErrorType::Syntax, &message),
+            HostError::Thrown(d) => Ok(Abrupt::Throw(self.write_data(d, 0, false)?)),
+            HostError::Authored(error) => {
+                let abrupt = self.host_error(*error)?;
+                if let Abrupt::Throw(Value::Object(o)) = &abrupt {
+                    self.object_mut(*o)?.class = Class::Error(None);
+                }
+                Ok(abrupt)
+            }
+            HostError::Limit(kind) => Ok(Abrupt::Limit(kind)),
             HostError::Marked { error, mark } => {
                 let abrupt = self.host_error(*error)?;
                 self.thrown_mark = Some(mark);
@@ -898,9 +953,14 @@ impl Interp {
         self.define(global, key(name), Prop::Data { value: Value::Object(o), flags: crate::heap::HIDDEN })
     }
 
-    fn host_function(&mut self, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
+    pub(crate) fn host_function(&mut self, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
+        self.host_function_named(f, name.into(), read)
+    }
+
+    /// [`Interp::host_function`] with a `name` that `read` or `f` may share.
+    pub(crate) fn host_function_named(&mut self, f: HostFunction, name: Rc<str>, read: ArgRead) -> ObjId {
         let proto = self.intrinsics.function_proto;
-        self.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read }), Some(proto)))
+        self.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name, read }), Some(proto)))
     }
 }
 

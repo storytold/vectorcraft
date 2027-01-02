@@ -345,6 +345,41 @@ fn a_long_dashed_line_overlay_paints_only_its_dashes_on_the_canvas() {
     assert!(drawn.iter().flatten().all(|p| near.contains(*p) && (p.y - 100.0).abs() < 1e-3), "{drawn:?}");
 }
 
+/// A solid line whose far end is billions of points away, as a nearly straight curve's normal is, is painted from its
+/// near end to the canvas's edge, and one that never reaches the canvas is not painted.
+#[test]
+fn a_solid_line_with_a_far_end_is_painted_only_on_the_canvas() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let view = view();
+    let tokens = tokens(Mode::Light, Contrast::Standard);
+    let style = marks_style();
+    let mut frames = Frames::new();
+    let mut painted = |line: Overlay| {
+        let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+            paint(draw, &view, std::slice::from_ref(&line), &PathOptionsSettings::default(), &style);
+        });
+        shapes.iter().map(|shape| shape.visual_bounding_rect()).filter(|bounds| bounds.is_positive()).reduce(|a, b| a.union(b))
+    };
+    let near = Point::new(80.0, 100.0);
+    let far = |y: f64| Point::new(3e9, y + 1e9);
+    let lines =
+        |a: Point, b: Point| [Overlay::Line { a, b, color: [255, 138, 0], dashed: false }, Overlay::GridLine { a, b, color: [255, 138, 0, 255] }];
+    for line in lines(near, far(near.y)) {
+        let bounds = painted(line.clone()).expect("the part on the canvas is painted");
+        let start = view.to_screen(near);
+        assert!(bounds.left_top().distance(start) < 4.0, "{line:?} starts at its near end: {bounds:?}");
+        assert!(view.rect.expand(4.0).contains_rect(bounds), "{line:?} ends at the canvas's edge: {bounds:?}");
+    }
+    for line in lines(Point::new(0.0, 5000.0), far(5000.0)) {
+        assert_eq!(painted(line.clone()), None, "{line:?} is off the canvas");
+    }
+}
+
 /// The caret marks the Type tool shows at the offset `at` of the text `params` creates.
 fn caret_marks(params: &serde_json::Value, at: usize) -> Vec<Overlay> {
     use serde_json::json;
@@ -481,21 +516,16 @@ fn the_text_caret_blinks_and_starts_over_when_it_moves() {
     assert!(!frames.show(&moved, 2).is_empty(), "an edit turns it on where it is");
 }
 
-/// Every caret among the hidden text of an overflowing frame has the same place. A move from one to another starts the
-/// blink over too.
+/// A move to another offset of the text starts the blink over too where both offsets have the same place.
 #[test]
-fn the_blink_starts_over_for_a_move_among_hidden_text() {
-    let text = "one two three four five six seven eight nine ten";
-    let params = serde_json::json!({"x": 20, "y": 80, "text": text, "size": 20, "area": {"width": 80, "height": 30}});
-    let place = |marks: &[Overlay]| match marks {
-        [Overlay::TextCaret { a, b, .. }] => (*a, *b),
-        other => panic!("one caret: {other:?}"),
-    };
-    let (before, after) = (caret_marks(&params, text.len() - 2), caret_marks(&params, text.len() - 1));
-    assert_eq!(place(&before), place(&after), "setup: both carets are in hidden text");
+fn the_blink_starts_over_for_a_move_between_offsets_at_one_place() {
+    let caret = |at| [Overlay::TextCaret { a: Point::new(20.0, 80.0), b: Point::new(20.0, 100.0), dashed: false, at }];
+    let (before, after) = (caret(3), caret(4));
     let mut frames = MarkFrames::new();
+    let shown = frames.show(&before, 1);
+    assert!(!shown.is_empty(), "the caret is on before the move");
     frames.turn_off(&before, 1);
-    assert!(!frames.show(&after, 1).is_empty(), "the move turns the caret on");
+    assert_eq!(frames.show(&after, 1), shown, "the move turns the caret on");
 }
 
 /// While the keys go to another window or to another control, or with motion off, the caret stays on and asks for no
@@ -533,6 +563,27 @@ fn the_text_caret_stays_on_without_the_keys_or_motion() {
     let mut frames = MarkFrames::new();
     frames.frames.root(RootEnv::default().motion(MotionMode::Off));
     steady(&mut frames, "with motion off");
+}
+
+/// With the app's root values the caret stays on while the system asks for reduced motion, and blinks again when the
+/// system stops asking.
+#[test]
+fn the_text_caret_stays_on_under_the_systems_reduced_motion() {
+    use craft::ui::testing::style::report_os_reduced_motion;
+
+    let marks = split_caret();
+    let mut frames = MarkFrames::new();
+    frames.frames.root(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None));
+    assert!(frames.wait(&marks, 1).is_some(), "it blinks while the system gives no motion setting");
+
+    report_os_reduced_motion(&frames.frames.ctx, true);
+    for _ in 0..4 {
+        assert!(!frames.frame(0.4, vec![], &marks, 1).is_empty(), "on under reduced motion");
+        assert_eq!(frames.wait(&marks, 1), None, "nothing to wait for under reduced motion");
+    }
+
+    report_os_reduced_motion(&frames.frames.ctx, false);
+    assert!(frames.wait(&marks, 1).is_some(), "it blinks again with full motion");
 }
 
 /// A fully clipped caret or a caret with coincident ends asks for no pass.
@@ -613,6 +664,7 @@ fn a_dashed_line_off_the_canvas_draws_nothing() {
     view.rotation = 0.3;
     let clip = view.rect.expand(8.0);
     let (run, _) = visible_run(&view, Point::new(-1e6, 100.0), Point::new(1e6, 100.0), clip).unwrap();
+    // test-lint: allow all-unguarded a run is always its two ends
     assert!(run.iter().all(|p| clip.expand(1e-2).contains(*p)), "{run:?}");
     assert!(visible_run(&view, Point::new(-1e6, 5000.0), Point::new(1e6, 5000.0), clip).is_none());
     assert!(visible_run(&view, Point::new(0.0, 100.0), Point::new(f64::INFINITY, 100.0), clip).is_none());

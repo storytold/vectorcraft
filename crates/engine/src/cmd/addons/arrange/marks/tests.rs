@@ -4,7 +4,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Node, NodeId};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::COMMAND;
 use crate::Session;
@@ -288,6 +288,27 @@ fn marks_go_outside_a_clipping_sublayer_but_stay_in_a_clipping_top_layer() {
     assert_eq!(stack.iter().position(|id| *id == mark), stack.iter().position(|id| *id == art).map(|i| i + 1), "{stack:?}");
 }
 
+/// The visual mark on a repeat or a symbol instance of a brushed line ends with the brush art.
+#[test]
+fn visual_bounds_of_a_repeat_and_an_instance_end_with_their_brush_art() {
+    for (command, params) in [("object.repeat.grid", json!({"rows": 1, "cols": 1})), ("symbol.new", json!({"name": "Nib"}))] {
+        let mut s = session();
+        let line = NodeId(s.execute("shape.line", &json!({"x1": 50, "y1": 50, "x2": 150, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[line]);
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+        let made = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(matches!(node(&s, made).kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. }), "{command}");
+        select(&mut s, &[made]);
+        let r = s.execute(COMMAND, &json!({"style": "rectangle", "bounds": "visual"})).unwrap();
+        let mark = marks_bounds(&s, ids_of(&r)[0]);
+        // The 3 pt nib paints 1.5 pt around the line.
+        let off = [mark.x0 - 48.5, mark.y0 - 48.5, mark.x1 - 151.5, mark.y1 - 51.5];
+        assert!(off.iter().fold(0.0_f64, |most, d| most.max(d.abs())) < 0.1, "{command}: the mark is on the brush art: {mark:?}");
+    }
+}
+
 #[test]
 fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
     for nested in [false, true] {
@@ -390,6 +411,34 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     assert!(refused.contains("outside the isolated art"), "{refused}");
     assert_eq!(steps(&s), n, "no undo step");
     assert!(*s.doc().unwrap().doc == *before);
+}
+
+/// A Pathfinder effect draws nothing on a blend, so the visual bounds of the blend stay the same with
+/// one after another effect: its keys and steps with their shadows, not what they have in common.
+#[test]
+fn visual_marks_of_a_blend_take_no_pathfinder_effect_into_account() {
+    for id in ["pathfinder.intersect", "pathfinder.subtract"] {
+        let mut s = session();
+        let a = rect(&mut s, 50.0, 50.0, 40.0, 40.0);
+        let b = rect(&mut s, 70.0, 50.0, 40.0, 40.0);
+        select(&mut s, &[a, b]);
+        s.execute("object.blend.make", &json!({})).unwrap();
+        let blend = s.doc().unwrap().selection.objects[0];
+        let mut marked = |effect: &str, params: Value| {
+            select(&mut s, &[blend]);
+            s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+            let r = s.execute(COMMAND, &json!({"style": "rectangle", "bounds": "visual"})).unwrap();
+            let bounds = marks_bounds(&s, ids_of(&r)[0]);
+            s.execute("edit.undo", &json!({})).unwrap();
+            bounds
+        };
+        let plain = marked("stylize.dropShadow", json!({"x": 12, "y": 8, "blur": 0}));
+        let with = marked(id, json!({}));
+        assert!(plain.x0 <= 50.0 && plain.x1 >= 110.0, "{id}: both keys are marked: {plain:?}");
+        assert!(near(with, (plain.x0, plain.y0, plain.x1, plain.y1)), "{id}: {with:?}, without it {plain:?}");
+        let effects: Vec<String> = node(&s, blend).appearance.effects.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(effects, ["stylize.dropShadow", id], "the blend has both effects");
+    }
 }
 
 #[test]
