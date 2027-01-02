@@ -9826,7 +9826,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 	Colorize	Тонировать
 	Colors	Цвета
 	Colors:	Цвета:
-	Column Graph Tool	Инструмент «Гистограмма»
+	Column Graph Tool	Инструмент «Столбчатая диаграмма»
 	Columns	Столбцы
 	Columns:	Столбцы:
 	Column…	Столбец…
@@ -11397,7 +11397,7 @@ file-filter	Templates	Шаблоны
 	Gridline every:	Линия сетки каждые:
 	Grids In Back	Сетки на заднем плане
 	Group	Сгруппировать
-	Group Selection Tool	Инструмент «Выделение группы»
+	Group Selection Tool	Инструмент «Групповое выделение»
 	Guides	Направляющие
 	Guides & Grid	Направляющие и сетка
 	H Spacing:	Интервал по горизонтали:
@@ -13817,7 +13817,7 @@ digits	Malayalam	Малаялам
 	Square	Квадрат
 	Squeeze…	Сжатие…
 	Stacked Bar Graph Tool	Инструмент «Линейчатая диаграмма с накоплением»
-	Stacked Column Graph Tool	Инструмент «Гистограмма с накоплением»
+	Stacked Column Graph Tool	Инструмент «Столбчатая диаграмма с накоплением»
 	Stair Step	Ступенчатый
 	Standard Ligatures	Стандартные лигатуры
 	Standard Vertical Roman Alignment	Стандартное вертикальное римское выравнивание
@@ -14697,23 +14697,23 @@ axis	Both	Оба
 	Some scripts were not listed	Некоторые сценарии не показаны
 	The Scripts folder cannot be read	Не удалось прочитать папку Scripts
 	Loading scripts…	Загрузка сценариев…
-	The Scripts folder is still being read	Папка Scripts ещё читается
+	The Scripts folder is still being read	Чтение содержимого папки Scripts ещё не завершено
 @msg	the script's run is no longer available	выполнение скрипта больше недоступно
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	неудавшаяся команда изменила шаги отмены, которые не удалось восстановить, поэтому скрипт остановлен
 @msg	a recovery copy could not be written, so the script was not run	не удалось записать копию для восстановления, поэтому скрипт не выполнен
 @msg	Script file access denied	Доступ к файлу скрипта запрещен
-@msg	Script file exceeds 8 MiB	Файл скрипта больше 8 МиБ
+@msg	Script file exceeds 8 MiB	Размер файла скрипта превышает 8 МиБ
 @msg	Script file is not open	Файл скрипта не открыт
 @msg	Script file cannot be decoded	Не удается декодировать файл скрипта
 @msg	Script file is not a regular file	Файл скрипта не является обычным файлом
 @msg	Script file does not exist	Файл скрипта не существует
 @msg	Script file could not be read	Не удалось прочитать файл скрипта
 @msg	Script folder has more than 2,048 entries	В папке скрипта больше 2048 элементов
-@msg	Script file open mode must be r, w, e or a	Режим открытия файла скрипта должен быть r, w, e или a
+@msg	Script file open mode must be r, w, e or a	Допустимые режимы открытия файла скрипта: r, w, e или a
 @msg	Script files cannot be opened in another application	Файлы скрипта нельзя открыть в другом приложении
-@msg	Script file access is unavailable on the web	Доступ к файлам скрипта в веб-версии недоступен
+@msg	Script file access is unavailable on the web	Веб-версия не поддерживает доступ к файлам скрипта
 @msg	Script has 256 files open	У скрипта открыто 256 файлов
-@msg	Script file path exceeds 32,767 characters	Путь к файлу скрипта длиннее 32 767 символов
+@msg	Script file path exceeds 32,767 characters	Длина пути к файлу скрипта превышает 32 767 символов
 @msg	Script folder mask takes too many steps to match	Сопоставление маски папки скрипта требует слишком много шагов
 @msg	the script opened more file data than one run may open (32 MiB)	скрипт открыл больше данных файлов, чем может открыть один запуск (32 МиБ)
 @msg	File.seek: takes a position and a mode	File.seek: принимает позицию и режим
@@ -14848,20 +14848,20 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`path` must name a .js, .mjs or .jsx file	`path` должен указывать на файл .js, .mjs или .jsx
 @msg	give exactly one of `path` and `source`	укажите ровно одно из: `path` и `source`
 @msg	Running a script	Выполняется скрипт
-@msg	Copied the script report	Отчёт о сценарии скопирован
+@msg	Copied the script report	Отчёт о выполнении скрипта скопирован
 @msg	Script file access denied: {path}	Доступ скрипта к файлам запрещён: {path}
 @msg	Script file access to the app's own folders is not allowed	Скрипту не разрешён доступ к собственным папкам приложения
-@msg	Script file cannot encode the text	Файл скрипта не может закодировать текст
+@msg	Script file cannot encode the text	Не удалось закодировать текст для записи в файл скрипта
 @msg	Script file could not be written	Не удалось записать файл скрипта
-@msg	Script file dialogs need a person to answer them	Для ответа на файловые диалоги скрипта нужен человек
+@msg	Script file dialogs need a person to answer them	Диалоговые окна скрипта для работы с файлами требуют участия пользователя
 @msg	Script file is not open for writing	Файл скрипта не открыт для записи
 @msg	Script file name is already in use	Имя файла скрипта уже используется
-@msg	Script file name must be a name without a folder	Имя файла скрипта должно быть именем без папки
-@msg	Script file permission can be kept only for a script run from a file	Разрешение на файлы можно сохранить только для скрипта, запущенного из файла
-@msg	Script file permission could not be saved	Не удалось сохранить разрешение скрипта на файлы
+@msg	Script file name must be a name without a folder	Имя файла скрипта не должно содержать путь к папке
+@msg	Script file permission can be kept only for a script run from a file	Разрешение на доступ к файлам можно сохранить только для скрипта, запущенного из файла
+@msg	Script file permission could not be saved	Не удалось сохранить разрешение скрипта на доступ к файлам
 @msg	Script folder is not empty	Папка скрипта не пуста
 @msg	Script files cannot make aliases	Файлы скрипта не могут создавать псевдонимы
-@msg	Script file hidden setting cannot be changed	Нельзя изменить параметр скрытости файла скрипта
+@msg	Script file hidden setting cannot be changed	Невозможно изменить атрибут «Скрытый» для файла скрипта
 @msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: файловый диалог нельзя открыть внутри обратного вызова встроенной функции, геттера, преобразования или файла, который выполняет $.evalFile; вызовите его из собственного кода скрипта
 @msg	the script wrote more file data than one run may write (32 MiB)	скрипт записал больше данных файлов, чем может записать один запуск (32 MiB)
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` для файлового диалога скрипта должен быть одним из: once, always, deny, stop
@@ -15782,7 +15782,7 @@ variable-list-end	{0}, {1}	{0} и {1}
 	A file dialog is open: choose there first	Открыто окно выбора файла: сначала сделайте выбор в нём
 	The document was closed while its file dialog was open	Документ был закрыт, пока было открыто его окно выбора файла
 	The dialog was closed before its file dialog answered	Диалоговое окно было закрыто до того, как ответило его окно выбора файла
-	Shaper	Shaper
+	Shaper	Формообразование
 	Expand Shaper Group	Разобрать группу Shaper
 	Release Shaper Group	Освободить группу Shaper
 	Remove from Shaper Group	Удалить из группы Shaper
