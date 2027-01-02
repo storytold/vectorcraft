@@ -75,10 +75,10 @@ struct Visit {
 }
 
 /// A file that the code at `at` loads.
-struct Load {
-    file: String,
+pub(super) struct Load {
+    pub(super) file: String,
     in_own_folder: bool,
-    at: usize,
+    pub(super) at: usize,
 }
 
 impl Modules {
@@ -238,7 +238,7 @@ fn loads(visit: &Visit, src: &str) -> Vec<(Load, Parent)> {
         let on = named.iter().copied().filter(|lint| turned_on(&m, lint, load.at)).collect();
         (load, Parent { file: visit.file.clone(), off, on })
     };
-    declared(visit, src, &m).into_iter().chain(included(visit, src, &m)).map(with_parent).collect()
+    declared(visit, src, &m).into_iter().chain(included(&visit.file, &visit.package, src, &m)).map(with_parent).collect()
 }
 
 /// Whether `src` can have a `mod name;` or an `include!`. Most files have neither.
@@ -289,9 +289,9 @@ fn declared(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
     found
 }
 
-/// The files that the `include!`s load.
-fn included(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
-    let dir = visit.file.rsplit_once('/').map_or("", |(dir, _)| dir);
+/// The files that the `include!`s in the file `path` of the package in the folder `package` load.
+pub(super) fn included(path: &str, package: &str, src: &str, m: &[u8]) -> Vec<Load> {
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let mut found = vec![];
     for at in words(m, b"include", 0, m.len()) {
         let bang = skip_ws(m, at + "include".len());
@@ -303,7 +303,7 @@ fn included(visit: &Visit, src: &str, m: &[u8]) -> Vec<Load> {
         let texts = texts(src, m, open, close);
         // `concat!(env!("CARGO_MANIFEST_DIR"), "/src/shared.rs")`
         let (base, rest) = match texts.split_first() {
-            Some((first, rest)) if first == "CARGO_MANIFEST_DIR" => (visit.package.as_str(), rest),
+            Some((first, rest)) if first == "CARGO_MANIFEST_DIR" => (package, rest),
             _ => (dir, texts.as_slice()),
         };
         found.push(Load { file: join_path(base, &rest.concat()), in_own_folder: true, at });

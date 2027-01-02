@@ -491,22 +491,27 @@ mod tests {
         found.lost.iter().map(|lost| lost.text.as_str()).collect()
     }
 
-    /// A string in a comment, in a test or in a module that only test builds load is not shown.
+    /// A string in a comment, in a test, in a module that only test builds load or in a file that only tests include is not
+    /// shown.
     #[test]
     fn a_row_needs_its_text_in_code_that_ships() {
         let sources = [
-            (APP, "mod panel;\n#[cfg(test)]\nmod fixture;\n"),
+            (APP, "mod panel;\n#[cfg(test)]\nmod fixture;\n#[cfg(test)]\n#[path = r\"data/names.rs\"]\nmod names;\n"),
             ("crates/app/src/fixture.rs", "pub const NAME: &str = \"Fixture\";\n"),
+            ("crates/app/src/data/names.rs", "pub const NAME: &str = \"Named\";\n"),
             (
                 "crates/app/src/panel.rs",
-                "// \"Comment\"\nconst TITLE: &str = \"Layers\";\n#[cfg(test)]\nmod checks {\n    const TITLE: &str = \"Tested\";\n}\n",
+                "// \"Comment\"\nconst TITLE: &str = \"Layers\";\ninclude!(\"both.rs\");\n#[cfg(test)]\nmod checks {\n    \
+                 const TITLE: &str = \"Tested\";\n    include!(\"included.rs\");\n    include!(\"both.rs\");\n}\n",
             ),
+            ("crates/app/src/included.rs", "const NAME: &str = \"Included\";\n"),
+            ("crates/app/src/both.rs", "const KIND: &str = \"Shared\";\n"),
             ("crates/app/tests/panel.rs", "const TITLE: &str = \"Integration\";\n"),
         ];
-        let rows = rows(&["Comment", "Fixture", "Integration", "Layers", "Tested"]);
+        let rows = rows(&["Comment", "Fixture", "Included", "Integration", "Layers", "Named", "Shared", "Tested"]);
         let found = found_in(&sources, &[("de", &rows)], &[], "", None);
-        assert_eq!(texts(&found), ["Comment", "Fixture", "Integration", "Tested"]);
-        assert_eq!((found.rows, found.languages), (5, 1));
+        assert_eq!(texts(&found), ["Comment", "Fixture", "Included", "Integration", "Named", "Tested"]);
+        assert_eq!((found.rows, found.languages), (8, 1));
     }
 
     #[test]

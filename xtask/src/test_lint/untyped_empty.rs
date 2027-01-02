@@ -1,9 +1,20 @@
 //! The `untyped-empty` rule: an assertion that compares a list with an empty one whose items have no type.
 //!
 //! In `assert_eq!(lines, [])` the compiler takes the type of the items of `[]` from the types that an item of `lines`
-//! compares with, and it has to find exactly one. A `usize` compares with a `usize` and, where `serde_json` is in the
-//! build, with its `Value`. A text, a path and a list compare with several types of the standard library. The build of
-//! the tests then fails with "type annotations needed".
+//! compares with, and it has to find exactly one. When the item has more than one `PartialEq` impl, the build of the tests
+//! fails with "type annotations needed". These items have several:
+//!
+//! - A reference. `&A` has an impl for `&B` and one for `&mut B`, and so has `&mut A`. This holds for every `A`, so the
+//!   items of `["a", "b"].iter()` and a `&char` are ambiguous in each build.
+//! - A text, a path, a list and an address of the standard library. `String` has impls for `String`, `str`, `&str` and
+//!   `Cow<str>`, `Vec<T>` has them for other lists, and `IpAddr` has them for `IpAddr`, `Ipv4Addr` and `Ipv6Addr`.
+//! - A number and a `bool` where `serde_json` is in the build. `serde_json` adds an impl for its `Value`. Its `Value` has impls
+//!   for these types and for texts.
+//! - A `Cow<B>` whose `B` is one of these. Every `Cow<B>` has an impl for the `Cow<C>` of each `C` that `B` compares with, and
+//!   `Cow<str>`, `Cow<[T]>`, `Cow<Path>`, `Cow<OsStr>` and `Cow<CStr>` have more. A `Cow<char>` compares with a `Cow<char>`
+//!   alone.
+//!
+//! A `char`, a tuple and an `Option` have a single impl, for their own type.
 //!
 //! The rule reads the type of the other list in the same file: from the type of a function, a closure, a parameter or a
 //! `let`, through `clone`, `to_vec`, `unwrap` and `expect`, and through a chain of iterator methods that ends with
@@ -13,7 +24,9 @@
 //! When a change of a `Cargo.toml` brings `serde_json` into the tests of a crate, the files of the crate that the change does
 //! not touch are read too, for the comparisons that are ambiguous only with `serde_json`.
 //!
-//! <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types that a `Value` compares with.
+//! <https://doc.rust-lang.org/std/cmp/trait.PartialEq.html> and <https://doc.rust-lang.org/std/borrow/enum.Cow.html> list
+//! the impls of the standard library, and <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types
+//! that a `Value` compares with.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -34,10 +47,12 @@ use super::{
 /// How many expressions a type is followed through.
 const STEPS: usize = 16;
 
-/// The types that compare with several types of the standard library. A slice and an array do too.
-const TEXTS_AND_LISTS: [&str; 7] = ["Cow", "OsString", "PathBuf", "String", "Vec", "VecDeque", "str"];
+/// The types with a name that have several `PartialEq` impls in the standard library. `CStr`, `OsStr` and `str` are behind a
+/// `Cow`. A reference, a slice and an array have several too.
+const WITH_SEVERAL: [&str; 12] =
+    ["CStr", "CString", "IpAddr", "Ipv4Addr", "Ipv6Addr", "OsStr", "OsString", "PathBuf", "String", "Vec", "VecDeque", "str"];
 
-/// The types that compare with themselves and with a `Value` of `serde_json`.
+/// The types that have a `PartialEq` impl for themselves and, from `serde_json`, one for its `Value`.
 const WITH_JSON: [&str; 13] = ["bool", "f32", "f64", "i16", "i32", "i64", "i8", "isize", "u16", "u32", "u64", "u8", "usize"];
 
 pub(super) fn hits(file: &File, manifests: &Manifests) -> Vec<Hit> {
@@ -106,11 +121,18 @@ fn is_untyped(m: &[u8], span: Span) -> bool {
 
 /// Whether an item of the type `item` compares with more than one type. `json` tells whether `serde_json` is in the build.
 fn is_open(m: &[u8], item: &str, json: bool) -> bool {
-    let item = referred(item);
-    let path = item.split('<').next().unwrap_or_default();
+    if item.starts_with(['&', '[']) {
+        return true;
+    }
+    let (path, arguments) = item.split_once('<').unwrap_or((item, ""));
     let name = path.rsplit("::").next().unwrap_or_default();
-    let is_value = || path == "serde_json::Value" || path == "Value" && imports_at(m).any(|(_, import)| import == "serde_json::Value");
-    item.starts_with('[') || TEXTS_AND_LISTS.contains(&name) || json && (WITH_JSON.contains(&name) || is_value())
+    // A path can be written out, or an import gives the name. A type of the app can have the name too.
+    let is_type = |ty: &str| path == ty || path == name && ty.rsplit("::").next() == Some(name) && imports_at(m).any(|(_, import)| import == ty);
+    if name == "Cow" {
+        // A lifetime can be before the type.
+        return types(arguments.strip_suffix('>').unwrap_or_default()).last().is_some_and(|borrowed| is_open(m, borrowed, json));
+    }
+    WITH_SEVERAL.contains(&name) || is_type("std::path::Path") || json && (WITH_JSON.contains(&name) || is_type("serde_json::Value"))
 }
 
 /// Reads the type of an expression where the file writes it. A `_` stands for a part that it does not write.
@@ -155,15 +177,16 @@ impl Reader<'_> {
         let m = &self.file.m;
         let (at, name, before) = method(m, value(m, span))?;
         match name {
-            b"into_iter" | b"iter" | b"iter_mut" => item_of(&self.ty(before, steps)?).map(str::to_owned),
+            b"into_iter" => item_of(&self.ty(before, steps)?).map(str::to_owned),
+            b"iter" => item_of(&self.ty(before, steps)?).map(|item| format!("&{item}")),
+            b"iter_mut" => item_of(&self.ty(before, steps)?).map(|item| format!("&mut {item}")),
+            b"cloned" | b"copied" => self.item(before, steps).map(|item| pointee(&item).to_owned()),
             b"enumerate" => Some(format!("(usize,{})", self.item(before, steps).unwrap_or_else(|| "_".to_owned()))),
             b"map" => {
                 let closure = *arguments(m, at).first()?;
                 mapped(m, closure, &self.item(before, steps)?)
             }
-            b"chain" | b"cloned" | b"copied" | b"filter" | b"inspect" | b"rev" | b"skip" | b"skip_while" | b"take" | b"take_while" => {
-                self.item(before, steps)
-            }
+            b"chain" | b"filter" | b"inspect" | b"rev" | b"skip" | b"skip_while" | b"take" | b"take_while" => self.item(before, steps),
             _ => None,
         }
     }
@@ -244,7 +267,7 @@ fn method(m: &[u8], span: Span) -> Option<(usize, &[u8], Span)> {
 }
 
 /// The type that the closure in `span` makes of an item of the type `ty`: the item or a field of a tuple in it, also with a
-/// number added to it (`line + 1`).
+/// number added to it (`line + 1`), or with a `&` or a `*` in front.
 fn mapped(m: &[u8], span: Span, ty: &str) -> Option<String> {
     let body = closure_body(m, span)?;
     let pipe = (span.0..body).find(|&at| m[at] == b'|')?;
@@ -258,22 +281,40 @@ fn mapped(m: &[u8], span: Span, ty: &str) -> Option<String> {
     if fields.next() != Some("") {
         return None;
     }
-    fields.try_fold(ty, |ty, field| tuple(&ty).get(field.parse::<usize>().ok()?).map(|&part| part.to_owned()))
+    let ty = fields.try_fold(ty, |ty, field| tuple(&ty).get(field.parse::<usize>().ok()?).map(|&part| part.to_owned()))?;
+    if rest.contains('+') {
+        // The sum of a number and a reference to one is a number.
+        return Some(referred(&ty).to_owned());
+    }
+    let signs = m[body..from].iter().rev().take_while(|&&c| !matches!(c, b';' | b'}'));
+    Some(signs.fold(ty, |ty, sign| match sign {
+        b'&' => format!("&{ty}"),
+        b'*' => pointee(&ty).to_owned(),
+        _ => ty,
+    }))
 }
 
-/// The type of `name` in the pattern in `span`, which takes a value of the type `ty`.
+/// The type of `name` in the pattern in `span`, which takes a value of the type `ty`. A `&` in the pattern takes one off the
+/// type. A part of a tuple behind a reference is a reference, unless its own pattern starts with a `&`, a `ref` or a
+/// `mut`.
 fn bound(m: &[u8], span: Span, name: &str, ty: &str) -> Option<String> {
     let (from, to) = unborrowed(m, span);
+    let borrows = m[span.0..from].iter().filter(|&&c| c == b'&').count();
+    let ty = (0..borrows).fold(ty, |ty, _| pointee(ty));
     let to = annotation_start(m, from, to);
     let pattern = norm_words(&m[from..to]);
-    if pattern.trim_start_matches("ref ").trim_start_matches("mut ") == name {
-        return Some(ty.to_owned());
+    let by_reference = pattern.strip_prefix("ref ");
+    if by_reference.unwrap_or(&pattern).trim_start_matches("mut ") == name {
+        return Some(if by_reference.is_some() { format!("&{ty}") } else { ty.to_owned() });
     }
     let parts = tuple_elements(m, from, to);
     let index = parts.iter().position(|&(from, to)| !words(m, name.as_bytes(), from, to).is_empty())?;
     let has_rest = parts[..index].iter().any(|&(from, to)| m[from..to].trim_ascii() == b"..");
     let inner = tuple(ty).get(index).copied().filter(|_| !has_rest)?;
-    bound(m, parts[index], name, inner)
+    let (from, to) = parts[index];
+    let part = m[from..to].trim_ascii_start();
+    let has_own_mode = [&b"&"[..], b"ref ", b"mut "].iter().any(|mode| part.starts_with(mode));
+    if ty.starts_with('&') && !has_own_mode { bound(m, (from, to), name, &format!("&{inner}")) } else { bound(m, (from, to), name, inner) }
 }
 
 /// The types in the list `list`, which commas separate.
@@ -303,13 +344,19 @@ fn item_of(ty: &str) -> Option<&str> {
     }
 }
 
-/// The type without the `&`, the lifetime and the `mut` in front of it.
+/// The type without every `&`, lifetime and `mut` in front of it.
 fn referred(mut ty: &str) -> &str {
-    while let Some(inner) = ty.strip_prefix('&') {
-        let inner = inner.strip_prefix('\'').map_or(inner, |lifetime| lifetime.trim_start_matches(ident_char)).trim_start();
-        ty = inner.strip_prefix("mut").filter(|after| !after.starts_with(ident_char)).map_or(inner, str::trim_start);
+    while ty.starts_with('&') {
+        ty = pointee(ty);
     }
     ty
+}
+
+/// The type without the first `&` in front of it and the lifetime and the `mut` of that `&`.
+fn pointee(ty: &str) -> &str {
+    let Some(inner) = ty.strip_prefix('&') else { return ty };
+    let inner = inner.strip_prefix('\'').map_or(inner, |lifetime| lifetime.trim_start_matches(ident_char)).trim_start();
+    inner.strip_prefix("mut").filter(|after| !after.starts_with(ident_char)).map_or(inner, str::trim_start)
 }
 
 #[cfg(test)]
@@ -380,20 +427,53 @@ where
             "&'static str",
             "std::path::PathBuf",
             "&OsString",
-            "Cow<'static, str>",
+            "CString",
+            "IpAddr",
+            "std::net::Ipv4Addr",
+            "Ipv6Addr",
             "Vec<char>",
             "VecDeque<Row>",
             "[char; 4]",
             "&'static mut [char]",
+            "&char",
+            "&'static mut char",
+            "&Row",
+            "&f64",
+            "&'static serde_json::Value",
+            "Cow<'static, str>",
+            "std::borrow::Cow<str>",
+            "Cow<'static, [Row]>",
+            "Cow<'static, OsStr>",
+            "Cow<'static, CStr>",
+            "Cow<'static, std::path::Path>",
+            "Cow<'static, String>",
+            "Cow<'static, Cow<'static, str>>",
         ] {
             assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (1, 1), "{item}");
         }
-        for item in ["usize", "i8", "&f64", "bool", "Value", "&'static serde_json::Value"] {
+        for item in ["usize", "i8", "bool", "Value", "serde_json::Value", "Cow<'static, usize>", "Cow<'static, Value>"] {
             assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (1, 0), "{item}");
         }
-        for item in ["char", "u128", "()", "(usize, String)", "Option<usize>", "Row", "Strings", "row::Value", "fn() -> Vec<usize>"] {
+        for item in [
+            "char",
+            "u128",
+            "()",
+            "(usize, String)",
+            "(&'static str, &'static char)",
+            "Option<usize>",
+            "Option<&'static str>",
+            "Row",
+            "Strings",
+            "row::Value",
+            "fn() -> Vec<usize>",
+            "Cow<'static, char>",
+            "Cow<'static, Row>",
+            "Cow<'static, Path>",
+        ] {
             assert_eq!((holds(item, "serde_json"), holds(item, "serde")), (0, 0), "{item}");
         }
+        let borrowed = "use std::path::{Path, PathBuf};\nfn t(paths: &[Cow<'_, Path>]) {\n    assert_eq!(paths, []);\n}\n";
+        assert_eq!(reported(borrowed, &with("serde")).len(), 1, "the `Path` of the standard library");
         // Another type can have the name `Value` too.
         for (import, count) in [
             ("use serde_json::Value;", 1),
@@ -405,6 +485,44 @@ where
             let src = format!("{import}\nfn t(values: &[Value]) {{\n    assert_eq!(values, []);\n}}\n");
             assert_eq!(reported(&src, &with("serde_json")).len(), count, "{import}");
         }
+    }
+
+    /// A reference compares with `&B` and with `&mut B`, and a `char` compares with a `char` alone.
+    #[test]
+    fn a_chain_of_methods_tells_whether_the_items_are_references() {
+        let chars = "fn t(all: &[char], pairs: &[(char, &char)]) {\n    assert_eq!(LIST.collect::<Vec<_>>(), []);\n}\n";
+        for (list, item) in [
+            ("all.iter()", Some("&char")),
+            ("all.iter_mut()", Some("&mut char")),
+            ("all.iter().rev().filter(|c| c.is_ascii())", Some("&char")),
+            ("all.iter().map(|c| c)", Some("&char")),
+            ("all.iter().enumerate().map(|(_, c)| c)", Some("&char")),
+            ("pairs.iter().map(|(first, _)| first)", Some("&char")),
+            ("pairs.iter().map(|(ref first, _)| first)", Some("&char")),
+            ("pairs.iter().map(|pair| &pair.0)", Some("&char")),
+            ("pairs.iter().map(|pair| pair.1)", Some("&char")),
+            ("pairs.iter().map(|&(_, second)| second)", Some("&char")),
+            ("pairs.iter().cloned().map(|(_, second)| second)", Some("&char")),
+            ("all.to_vec().into_iter()", None),
+            ("all.iter().cloned()", None),
+            ("all.iter().copied().rev()", None),
+            ("all.iter().map(|c| *c)", None),
+            ("all.iter().map(|&c| c)", None),
+            ("all.iter().map(|c| { check(&all); *c })", None),
+            ("all.iter().enumerate().map(|(_, &c)| c)", None),
+            ("pairs.iter().map(|(first, _)| *first)", None),
+            ("pairs.iter().map(|(mut first, _)| first)", None),
+            ("pairs.iter().map(|&(first, _)| first)", None),
+            ("pairs.iter().map(|(_, &second)| second)", None),
+            ("pairs.iter().map(|pair| pair.0)", None),
+            ("pairs.iter().map(|pair| *pair.1)", None),
+        ] {
+            let notes: Vec<String> = reported(&chars.replace("LIST", list), &with("serde")).into_iter().map(|hit| hit.note).collect();
+            let note = item.map(|item| format!("the other list holds `{item}`, and nothing says what the empty list holds"));
+            assert_eq!(notes, note.into_iter().collect::<Vec<_>>(), "{list}");
+        }
+        let sums = "fn t(all: &[usize]) {\n    assert_eq!(all.iter().map(|n| n + 1).collect::<Vec<_>>(), []);\n}\n";
+        assert_eq!((reported(sums, &with("serde_json")).len(), reported(sums, &with("serde")).len()), (1, 0), "a sum is a number");
     }
 
     #[test]

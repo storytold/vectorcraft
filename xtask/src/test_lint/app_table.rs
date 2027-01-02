@@ -6,9 +6,9 @@
 //! stack of 2 MB, so a long table ends the run with a stack overflow.
 //!
 //! The rule reads the test code in the crates of the interface and of the apps, including modules that only test builds
-//! load. A row holds an app when a function or a closure with a name gives it one, also inside a tuple, an array, a
-//! struct or a variant, and when it takes one from a local. The declarations of the functions and of the types decide
-//! this, in every file of these crates.
+//! load and files that only test code includes. A row holds an app when a function or a closure with a name gives it one,
+//! also inside a tuple, an array, a struct or a variant, and when it takes one from a local. The declarations of the
+//! functions and of the types decide this, in every file of these crates.
 //!
 //! A name has the meaning that the innermost block around it gives it, by a declaration or an import. The code that an
 //! `include!` takes counts as written at its place. When the file has a `use super::*`, a name that it does not give a
@@ -33,13 +33,14 @@ use super::flow::{Callable, Source, Span, binding, callables, closure_body, dest
 use super::moved_code::{Hunks, Moves};
 use super::name_scopes::binders;
 use super::reach::param_spans;
-use super::removed_message::{kept_to_tests_in, loaded_by_path};
+use super::removed_message::kept_to_tests_in;
 use super::shared_process::{type_head, use_tree};
 use super::thread_spawn::parameter_list;
 use super::types::{declared, fields};
 use super::{
     File, Hit, Rule, allows, block_tail, changed_files, changed_in, in_regions, included_files, inline_module_name, is_allowed, is_ident, line_diff,
-    mask, matching, module_parent, name_at, norm, parallel, read_all, read_small, skip_ws, split_args, statement_end, texts_at, untracked, words,
+    mask, matching, module_parent, name_at, norm, parallel, path_overrides, read_all, read_small, skip_ws, split_args, statement_end, texts_at,
+    untracked, words,
 };
 
 /// The crates that make whole apps: the ones of the interface, and the apps.
@@ -309,7 +310,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        let loaded = loaded_by_path(files.iter().map(|file| (file.path, file.src)));
+        let loaded = path_overrides(files.iter().map(|file| (file.path, file.src)));
         for (file, code) in files.iter().enumerate() {
             if index.outer[file].is_empty() && code.sees_above() {
                 let parents: Vec<usize> = match loaded.get(code.path) {
@@ -678,6 +679,7 @@ impl Panel {
         let below = format!("{above}{LIST}");
         let number_below = format!("{above}{number}");
         let with_path = format!("#[path = \"tests_fill.rs\"]\nmod tests;\n{app}");
+        let with_raw_path = with_path.replace("\"tests_fill.rs\"", "r#\"tests_fill.rs\"#");
         let include = "include!(\"../shared.rs\");\n";
         for (case, src, others, tables) in [
             ("no file declares it", below.clone(), vec![], 0),
@@ -692,6 +694,12 @@ impl Panel {
             ("an included file in a module", format!("{number}mod rows {{\n    {include}{LIST}}}\n"), vec![(shared, app)], 1),
             ("a table in an included file", format!("include!(\"../tests/support/rows.rs\");\n{app}"), vec![(rows, LIST), (LIB, number)], 1),
             ("a file that a `#[path]` loads", String::new(), vec![(tests_fill, below.as_str()), (of_fill, with_path.as_str()), (PANELS, number)], 1),
+            (
+                "a `#[path]` with a raw string",
+                String::new(),
+                vec![(tests_fill, below.as_str()), (of_fill, with_raw_path.as_str()), (PANELS, number)],
+                1,
+            ),
             ("files without a way to them agree", LIST.to_owned(), vec![(PANELS, app), (FILL, app)], 1),
             ("files without a way to them differ", LIST.to_owned(), vec![(PANELS, app), (FILL, number)], 0),
         ] {
@@ -785,6 +793,45 @@ impl Panel {
         let src = "fn app() -> VectorcraftApp { make() }\nfn fixture() {\n    check([app(), app(), app()]);\n}\n";
         assert_eq!(places(&found(&[(LIB, "#[cfg(test)]\nmod fixture;\n"), (fixture, src)])), [(fixture, 3)]);
         assert!(found(&[(LIB, "mod fixture;\n"), (fixture, src)]).is_empty());
+        let helper = "crates/ui-egui/src/fixtures/helper.rs";
+        for path in ["\"fixtures/helper.rs\"", "r\"fixtures/helper.rs\"", "r#\"fixtures/helper.rs\"#"] {
+            let lib = format!("#[cfg(test)]\n#[path = {path}]\nmod fixture;\n");
+            assert_eq!(places(&found(&[(LIB, &lib), (helper, src)])), [(helper, 3)], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_table_in_a_file_that_only_test_code_includes_is_reported() {
+        let (shared, more) = ("crates/ui-egui/src/shared.rs", "crates/ui-egui/src/more.rs");
+        let src = "fn app() -> VectorcraftApp { make() }\nfn shared() {\n    check([app(), app(), app()]);\n}\n";
+        let include = "include!(\"shared.rs\");\n";
+        let in_tests = format!("#[cfg(test)]\nmod checks {{\n    {include}}}\n");
+        let from_manifest = in_tests.replace("\"shared.rs\"", "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/shared.rs\")");
+        for (case, lib, others, reported) in [
+            ("a test module", in_tests.clone(), vec![], true),
+            ("a test", format!("#[test]\nfn t() {{\n    {include}}}\n"), vec![], true),
+            ("an `include!` that only test builds have", format!("#[cfg(test)]\n{include}"), vec![], true),
+            ("a path that starts at the package", from_manifest, vec![], true),
+            ("code that ships", include.to_owned(), vec![], false),
+            ("a module that ships", format!("mod checks {{\n    {include}}}\n"), vec![], false),
+            ("a test module and code that ships", format!("{in_tests}{include}"), vec![], false),
+            ("a test module, and a `mod` that ships", format!("{in_tests}mod shared;\n"), vec![], false),
+            ("a test module, and a `mod` of test builds", format!("{in_tests}#[cfg(test)]\nmod shared;\n"), vec![], true),
+            ("a file of tests", String::new(), vec![(TESTS, "include!(\"../shared.rs\");\n")], true),
+            ("a file of tests and code that ships", include.to_owned(), vec![(TESTS, "include!(\"../shared.rs\");\n")], false),
+            ("a file that test code includes", in_tests.replace("shared", "more"), vec![(more, include)], true),
+            ("a file that code which ships includes", "include!(\"more.rs\");\n".to_owned(), vec![(more, include)], false),
+            ("a module that only test builds load", "#[cfg(test)]\nmod more;\n".to_owned(), vec![(more, include)], true),
+            (
+                "a file that includes itself",
+                in_tests.replace("shared", "more"),
+                vec![(more, "include!(\"more.rs\");\ninclude!(\"shared.rs\");\n")],
+                false,
+            ),
+        ] {
+            let hits = found(&[&[(LIB, lib.as_str()), (shared, src)][..], &others[..]].concat());
+            assert_eq!(places(&hits), if reported { vec![(shared, 3)] } else { vec![] }, "{case}");
+        }
     }
 
     #[test]

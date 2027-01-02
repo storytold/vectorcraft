@@ -29,10 +29,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::loaded::included;
 use super::{
-    File, Hit, Overrides, Rule, allows, cached_read, changed_files, discover_path_overrides, enclosing_open, git, git_search, in_regions, is_allowed,
-    is_ident, is_scanned, is_test_file, literals_in, loops, mask, matching, module_cfgs, parallel, path_overrides, read_small, skip_ws, split_args,
-    texts_at, unescape, with_root_routes,
+    File, Hit, Overrides, Rule, Via, allows, cached_read, changed_files, crate_of, discover_path_overrides, enclosing_open, git, git_search,
+    in_regions, is_allowed, is_ident, is_scanned, is_test_file, literals_in, loops, mask, matching, module_cfgs, module_gate, module_parent,
+    parallel, path_overrides, read_small, skip_ws, split_args, texts_at, unescape, with_root_routes,
 };
 
 /// The fewest words of a message. The code can put a shorter one together from single words.
@@ -41,6 +42,8 @@ const WORDS: usize = 4;
 const LONGEST: usize = 200;
 /// How many messages one `git grep` looks for.
 const GREPPED: usize = 50;
+/// How many `include!`s a file is followed through.
+const INCLUDES: usize = 16;
 
 /// The messages that the change removed, each with a file that had it.
 type Removed = BTreeMap<String, String>;
@@ -113,19 +116,58 @@ fn kept_to_tests(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overri
     module_cfgs(paths, read, overrides).into_iter().filter(|(_, preds)| is_kept(preds)).map(|(path, _)| path).collect()
 }
 
-/// Those of `paths` that a `cfg` on a `mod` declaration above them keeps to test builds. `sources` has the path and
-/// the text of each file.
+/// Those of `paths` that only test builds read: a `cfg` on a `mod` declaration above them keeps them to test builds, and
+/// every `include!` of them is in test code. `sources` has the path and the text of each file.
 pub(super) fn kept_to_tests_in(paths: &[String], sources: &[(String, String)]) -> HashSet<String> {
     let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
-    let read = |path: &str| by_path.get(path).map(|src| (*src).to_owned());
-    let overrides = loaded_by_path(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())));
-    kept_to_tests(paths, &read, &overrides)
+    let read = cached_read(|path| by_path.get(path).map(|src| (*src).to_owned()));
+    let overrides = path_overrides(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())));
+    let ways = Ways { read: &read, overrides: &overrides, includes: includes(sources) };
+    paths.iter().filter(|path| ways.are_of_tests(path, INCLUDES)).cloned().collect()
 }
 
-/// The files that a `#[path]` loads, as [`path_overrides`] gives them. `sources` has the path and the text of each file.
-pub(super) fn loaded_by_path<'a>(sources: impl Iterator<Item = (&'a str, &'a str)>) -> Overrides {
-    // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
-    path_overrides(sources.filter(|(_, src)| src.contains("path = \"")))
+/// The `include!`s of each file that one takes: the file with the `include!`, and whether it is in test code there.
+type Includes = HashMap<String, BTreeSet<(String, bool)>>;
+
+fn includes(sources: &[(String, String)]) -> Includes {
+    let with_include: Vec<&(String, String)> = sources.iter().filter(|(_, src)| src.contains("include")).collect();
+    let found = parallel::map(&with_include, |(path, src)| {
+        let loads = included(path, &crate_of(path), src, &mask(src));
+        if loads.is_empty() {
+            return vec![];
+        }
+        // The code without its tests has a space in place of an `include!` in test code.
+        let shipped = if is_test_file(path) { None } else { Some(loops::without_tests(&File::new(path, src))) };
+        let is_tested = |at: usize| shipped.as_ref().is_none_or(|m| m[at] == b' ');
+        loads.into_iter().map(|load| (load.file, (path.clone(), is_tested(load.at)))).collect::<Vec<_>>()
+    });
+    let mut includes = Includes::new();
+    for (file, place) in found.into_iter().flatten() {
+        includes.entry(file).or_default().insert(place);
+    }
+    includes
+}
+
+/// The ways in which a crate takes a file: a `mod`, with the `#[path]`s in `overrides`, and an `include!`.
+struct Ways<'a> {
+    read: &'a dyn Fn(&str) -> Option<String>,
+    overrides: &'a Overrides,
+    includes: Includes,
+}
+
+impl Ways<'_> {
+    /// Whether only test builds read the file `path`. A file with an `include!` of it is followed in turn, through `steps`
+    /// files.
+    fn are_of_tests(&self, path: &str, steps: usize) -> bool {
+        let gates = module_gate(path, self.read, self.overrides, 0, Via::Any);
+        let is_gated = gates.preds.iter().any(|pred| loops::test_only(pred));
+        let Some(places) = self.includes.get(path) else { return is_gated };
+        // The first file of a target has no `mod`, and the target reads it.
+        if steps == 0 || module_parent(path).is_none() {
+            return false;
+        }
+        (is_gated || gates.sources.is_empty()) && places.iter().all(|(file, is_tested)| *is_tested || self.are_of_tests(file, steps - 1))
+    }
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.
