@@ -457,13 +457,11 @@ fn mask_items(info: &TransparencyInfo, can_make: bool) -> [(&'static str, &'stat
 }
 
 /// The values of the selected objects or, while a mask is edited (the selection then is its art), of the masked
-/// object, whether the object controls apply, and whether Make is possible outside mask editing. Make's check decides
-/// that when an object is selected.
+/// object, whether the object controls apply, and whether Make is possible outside mask editing, which its check decides.
 fn menu_context(app: &VectorcraftApp) -> (TransparencyInfo, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
     let info = app.session.transparency_info();
-    let may_make = !editing && (info.unmasked || info.has_mask);
-    let can_make = may_make && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    let can_make = !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
     (info, object_controls(app, editing), can_make)
 }
 
@@ -593,8 +591,11 @@ mod tests {
             let make = crate::menus::WHY_OFF_ASKED.take().iter().filter(|a| *a == "transparency.makeOpacityMask").count();
             (make, states.get(&CommandRef::new("transparency.makeOpacityMask")).is_some_and(CommandState::is_enabled))
         };
-        run_cmd(&mut app, "select.set", json!({"ids": []}));
-        assert_eq!(asked(&app), (0, false), "nothing selected: Make is dimmed without its check");
+        run_cmd(&mut app, "select.none", json!({}));
+        assert_eq!(asked(&app), (1, false), "nothing selected");
+        let layer = app.session.active().unwrap().doc.layers[0].id.0;
+        run_cmd(&mut app, "select.set", json!({"ids": [layer]}));
+        assert_eq!(asked(&app), (1, false), "a selected layer that is not the target");
         run_cmd(&mut app, "select.set", json!({"ids": [masked]}));
         assert_eq!(asked(&app), (1, false), "a masked object: Make is dimmed by its check");
         run_cmd(&mut app, "select.set", json!({"ids": [plain]}));

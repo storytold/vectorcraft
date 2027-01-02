@@ -221,14 +221,22 @@ fn can_make(s: &Session) -> std::result::Result<(), String> {
     if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
 }
 
+/// Why [`make`] refuses a selection without an object to mask.
+const NO_ART: &str = "select the art and, on top of it, the mask object";
+
 /// Why [`make`] refuses a single object below the mask object, or a single target, that has a mask.
 const HAS_MASK: &str = "the object already has an opacity mask";
 
-/// Make Opacity Mask for the selection: an error when it masks a single object that has a mask already, which is the only
-/// one selected or the lower one of two. More objects below the topmost one go into a group, which has no mask.
+/// Make Opacity Mask for the selection: an error when no object is selected (a layer counts only as the target), and when
+/// it masks a single object that has a mask already, which is the only one selected or the lower one of two. More objects
+/// below the topmost one go into a group, which has no mask.
 pub(super) fn can_make_for_selection(s: &Session) -> std::result::Result<(), String> {
     let Ok(roots) = super::appearance::subject_roots(s) else { return Ok(()) };
-    let ([single] | [single, _]) = roots[..] else { return Ok(()) };
+    let single = match roots[..] {
+        [] => return Err(NO_ART.into()),
+        [single] | [single, _] => single,
+        _ => return Ok(()),
+    };
     let masked = s.active().and_then(|st| st.doc.node(single)).is_some_and(|n| n.extras().mask.is_some());
     if masked { Err(HAS_MASK.into()) } else { Ok(()) }
 }
@@ -310,12 +318,12 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let top_art = super::edit::outermost(d, d.paint_order(art_of(top)));
         if top_art.is_empty() {
-            return Err(bad(C, "select the art and, on top of it, the mask object"));
+            return Err(bad(C, NO_ART));
         }
         ids.pop();
         ids.extend(top_art);
     }
-    let Some((&top, below)) = ids.split_last() else { return Err(bad(C, "select the art and, on top of it, the mask object")) };
+    let Some((&top, below)) = ids.split_last() else { return Err(bad(C, NO_ART)) };
     // One target gets an empty mask and enters mask editing, which isolation mode and pattern
     // editing mode do not allow.
     if below.is_empty()
