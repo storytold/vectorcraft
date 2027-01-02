@@ -271,10 +271,7 @@ pub(crate) fn outline_shows_direction(s: &StrokeLayer) -> bool {
 /// `None` with neither.
 pub(crate) fn joins_area<'a>(later: impl IntoIterator<Item = &'a Effect>, stroke: Option<&StrokeLayer>) -> Option<bool> {
     let along = stroke.is_some_and(outline_shows_direction);
-    later.into_iter().find_map(|e| {
-        let outlines = along && crate::reshape::outlines_stroke(std::slice::from_ref(e));
-        if outlines { Some(false) } else { crate::offset::offsets([e]).then_some(true) }
-    })
+    later.into_iter().find_map(|e| if along && crate::reshape::makes_outline(e) { Some(false) } else { crate::offset::offsets([e]).then_some(true) })
 }
 
 /// Does something take the copies that a Transform effect with context `ctx` puts on one path as one area,
@@ -296,7 +293,7 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
     let one_sided = |s: &StrokeLayer| s.align != vectorcraft_doc::StrokeAlign::Center;
     if let Some(item) = ctx.item {
         return match appearance.items.get(item) {
-            Some(AppearanceItem::Fill(f)) => !(crate::reshape::outlines_stroke(&f.effects) && ctx.stroke.is_some_and(shows_direction)),
+            Some(AppearanceItem::Fill(f)) => !(f.effects.iter().any(crate::reshape::makes_outline) && ctx.stroke.is_some_and(shows_direction)),
             Some(AppearanceItem::Stroke(s)) => one_sided(s) && !shows_direction(s),
             None => false,
         };

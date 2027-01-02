@@ -29,7 +29,7 @@ const SAME_POINT: f64 = 1e-6;
 /// it only where it crosses itself, so one place between each two crossings tells for both sides of that
 /// stretch. Open subpaths are closed by a line. A part as thin as the error of path operations can be missed,
 /// and so can any part of a path with more than [`MAX_CROSSED`] segments, whose crossings are not looked for. The
-/// answer is no for a path that takes more than [`MAX_WORK`].
+/// answer for a path that takes more than [`MAX_WORK`] is whether its subpaths wind unlike ([`wind_unlike`]).
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
     let closed = PathData::new(path.subpaths.iter().map(SubPath::closed_for_fill).filter(|sp| sp.segment_count() > 0).collect());
     let outlines: Vec<Outline> = closed.subpaths.iter().map(Outline::of).collect();
@@ -40,7 +40,7 @@ pub(crate) fn winds_both_ways(path: &PathData) -> bool {
     for (sp, cuts) in closed.subpaths.iter().zip(&mut cuts) {
         for (place, normal) in places(sp, cuts) {
             for side in [place + normal * aside, place - normal * aside] {
-                let Some(turns) = winding_at(&outlines, side, &mut left) else { return false };
+                let Some(turns) = winding_at(&outlines, side, &mut left) else { return wind_unlike(&outlines) };
                 with |= turns > 0;
                 against |= turns < 0;
             }
@@ -66,6 +66,17 @@ impl Outline {
         sp.to_bezpath_into(&mut path);
         Self { bounds: path.bounding_box(), work: path.elements().len().saturating_mul(ELEMENT_WORK), path }
     }
+}
+
+/// Do some of `outlines` have a clockwise area and others a counterclockwise one? A hole and the shape around it
+/// do too.
+fn wind_unlike(outlines: &[Outline]) -> bool {
+    let (mut with, mut against) = (false, false);
+    for area in outlines.iter().map(|o| o.path.area()) {
+        with |= area > 0.0;
+        against |= area < 0.0;
+    }
+    with && against
 }
 
 /// How many times `outlines` turn around `p`, those that wind one way minus those that wind the other way.
@@ -151,6 +162,7 @@ pub(crate) fn turn_every_other(path: &mut PathData, each: usize) {
 mod tests {
     use super::*;
     use crate::tests::svg_path as path;
+    use craft_geom::shapes;
 
     /// A square twice and a hole in it three times.
     const HOLES: &str = "M0 0h40v40h-40zM0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10zM5 5v10h10v-10z";
@@ -232,6 +244,20 @@ mod tests {
             assert!(path.subpaths[0].segment_count() > MAX_CROSSED);
             assert_eq!(winds_both_ways(&path), both, "{corners:?}");
         }
+    }
+
+    /// Looking at a place of each of these squares takes more than the limit of work. The last square decides.
+    #[test]
+    fn many_separate_squares_tell_whether_one_winds_the_other_way() {
+        let square = |k: u32| {
+            let (x, y) = (f64::from(k % 100) * 10.0, f64::from(k / 100) * 10.0);
+            shapes::rectangle(Rect::new(x, y, x + 5.0, y + 5.0)).subpaths
+        };
+        let mut squares = PathData::new((0..5001).flat_map(square).collect());
+        assert!(2 * squares.subpaths.len().pow(2) > MAX_WORK);
+        assert!(!winds_both_ways(&squares), "all wind one way");
+        squares.subpaths.last_mut().unwrap().reverse();
+        assert!(winds_both_ways(&squares), "the last one winds the other way");
     }
 
     #[test]

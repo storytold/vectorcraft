@@ -2163,7 +2163,7 @@ struct LaterOffset {
 impl LaterOffset {
     /// These effects with `effects`, which run before them.
     fn after(self, effects: &[Effect]) -> Self {
-        let first = effects.iter().find(|e| crate::reshape::outlines_stroke(std::slice::from_ref(*e)) || crate::offset::offsets([*e]));
+        let first = effects.iter().find(|e| crate::reshape::makes_outline(e) || crate::offset::offsets([*e]));
         Self { offsets: self.offsets || crate::offset::offsets(effects), outlined: first.map_or(self.outlined, |e| e.id == "path.outlineStroke") }
     }
 }

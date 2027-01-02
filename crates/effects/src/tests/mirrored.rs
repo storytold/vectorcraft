@@ -119,7 +119,8 @@ fn a_mirrored_copy_keeps_its_direction_where_it_shows() {
 
 /// Outline Stroke draws the dashes along each copy when it runs before an Offset Path, so a mirrored copy keeps its
 /// direction. An Offset Path that runs first takes the copies as one area. Both effects can follow the Transform
-/// effect in its list, be on the stroke, or be on a group around the path.
+/// effect in its list, be on the stroke, or be on a group around the path. An Outline Stroke with a width of 0 makes
+/// no outline, so the Offset Path after it decides.
 #[test]
 fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored_copies() {
     let n = painted(SQUARE, vec![stroke(|s| s.dash = Some(Dash { pattern: vec![3.0], ..Dash::default() }))]);
@@ -132,7 +133,12 @@ fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored
         let ctx = if on_item { ctx.item(&n.appearance.items[0]) } else { ctx };
         apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx)
     };
-    for (what, later, turned) in [("Outline Stroke first", [outline.clone(), grow.clone()], false), ("Offset Path first", [grow, outline], true)] {
+    let no_outline = fx("path.outlineStroke", json!({"width": 0}));
+    for (what, later, turned) in [
+        ("Outline Stroke first", [outline.clone(), grow.clone()], false),
+        ("Outline Stroke without a width first", [no_outline, grow.clone()], true),
+        ("Offset Path first", [grow, outline], true),
+    ] {
         let mut mirrored = square.transformed(map);
         if turned {
             mirrored.subpaths.iter_mut().for_each(SubPath::reverse);
@@ -153,11 +159,13 @@ fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored
 }
 
 /// An Offset Path after the Transform effect, in the list or on a group around the path, takes the copies as one
-/// area, so they stay on one path. One before the Transform effect leaves each copy an object of its own.
+/// area, so they stay on one path. One before the Transform effect leaves each copy an object of its own, and so does
+/// a later effect that changes nothing.
 #[test]
 fn copies_that_a_later_offset_path_takes_stay_on_one_path() {
     let (copy, grow) = (fx("distort.transform", json!({"moveV": 12, "copies": 2})), fx("path.offsetPath", json!({"offset": 2})));
     let aside = fx("distort.transform", json!({"moveH": 100, "copies": 1}));
+    let idle = [fx("path.offsetPath", json!({"offset": 0})), fx("distort.tweak", json!({"h": 0, "v": 0}))];
     for (what, d, item) in [
         ("a figure eight", EIGHT, fill()),
         ("a stroke inside the path", SQUARE, inside(|_| {})),
@@ -170,6 +178,9 @@ fn copies_that_a_later_offset_path_takes_stay_on_one_path() {
         };
         assert!(has_transform_art(&with(&[&copy])), "{what}: nothing takes the copies");
         assert!(has_transform_art(&with(&[&grow, &copy])), "{what}: an Offset Path before the copies");
+        for idle in &idle {
+            assert!(has_transform_art(&with(&[&copy, idle])), "{what}: {} that changes nothing", idle.id);
+        }
         assert!(!has_transform_art(&with(&[&copy, &grow])), "{what}: an Offset Path after the copies");
         let art = paths(&expand_outlined(None, &with(&[&copy, &grow, &aside]), None).unwrap());
         assert_eq!(art.len(), 2, "{what}: the offset copies and the copy of them");

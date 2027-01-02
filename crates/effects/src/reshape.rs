@@ -76,20 +76,25 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
     has_transform_copies(n)
         && (opened_before_copies(effects, n)
             || leaf_geometry(n)
-                .is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects), last_copies_join(effects))))
+                .is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects), offsets_last_copies(effects))))
 }
 
-/// Does something after the last visible Transform effect in `effects` that makes copies take the copies on a
-/// path together: a later effect there ([`crate::geometry::joins_copies`]), or an Offset Path on a group around it?
-fn last_copies_join(effects: &[Effect]) -> bool {
+/// The effects after the last visible Transform effect in `effects` that makes copies. None without such an effect.
+fn after_last_copies(effects: &[Effect]) -> &[Effect] {
     let last = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e)));
-    last.is_some_and(|last| later_joins_copies(effects.iter().skip(last + 1)))
+    last.and_then(|last| effects.get(last + 1..)).unwrap_or_default()
 }
 
-/// Do the effects `later` than a Transform effect, or an Offset Path on a group around the path, take the
-/// copies on the path together?
-fn later_joins_copies<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
-    crate::raster::LaterGroups::offsets() || crate::geometry::joins_copies(later)
+/// Does an Offset Path take the copies of the last visible Transform effect in `effects` that makes copies as one
+/// area ([`offsets_copies`])?
+fn offsets_last_copies(effects: &[Effect]) -> bool {
+    offsets_copies(after_last_copies(effects))
+}
+
+/// Does an Offset Path among the effects `later` than a Transform effect, or on a group around the path, take the
+/// copies on the path as one area?
+fn offsets_copies<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
+    crate::raster::LaterGroups::offsets() || crate::offset::offsets(later)
 }
 
 /// Does a visible Transform effect in `effects` that makes copies have an explicit `stackOrder`? Then each
@@ -114,10 +119,11 @@ fn splits_brushes(effects: &[Effect]) -> bool {
 /// ([`crate::winding::winds_both_ways`]). A stroke inside or outside a closed path keeps to one side
 /// of all that the path fills, so one path of every copy has it at twice its weight, or not at all,
 /// where copies overlap. These two do not split a fill or stroke that reshapes all copies together
-/// ([`reshapes_copies`]), nor one whose copies a later effect takes together (`joined`,
-/// [`later_joins_copies`]). Arrowheads go on the start and the end of a whole path, so one path of
-/// every copy has them on its first and last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
-/// on a copying Transform), so existing documents without `stackOrder` keep painting as one path.
+/// ([`reshapes_copies`]), nor one whose copies a later Offset Path takes as one area (`joined`,
+/// [`offsets_copies`]). Arrowheads go on the start and the end of a whole path, so one path of
+/// every copy has them on its first and last copy only. Brushed strokes split only when
+/// `split_brushes` is set (an explicit `stackOrder` on a copying Transform), so existing documents
+/// without `stackOrder` keep painting as one path.
 fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_brushes: bool, joined: bool) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::draws(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
@@ -172,7 +178,7 @@ pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
             || leaf_geometry(leaf).is_some_and(|(path, rule)| {
                 !path.is_empty()
                     && (opened_before_copies(effects, leaf)
-                        || needs_separate_copies(leaf, &path, rule, splits_brushes(effects), last_copies_join(effects)))
+                        || needs_separate_copies(leaf, &path, rule, splits_brushes(effects), offsets_last_copies(effects)))
             }))
 }
 
@@ -203,7 +209,7 @@ fn takes_copies_together(n: &Node) -> bool {
 /// compound path, an object of its own? The copies stay on one path when something after them takes them
 /// together.
 pub fn expands_to_copies(n: &Node) -> bool {
-    has_transform_copies(n) && !takes_copies_together(n) && !last_copies_join(&n.appearance.effects)
+    has_transform_copies(n) && !takes_copies_together(n) && !crate::geometry::joins_copies(after_last_copies(&n.appearance.effects))
 }
 
 /// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
@@ -7079,6 +7085,11 @@ fn separate_type_clip_with<E>(
     separate_clip_with(n, charge, visit)
 }
 
+/// Is `e` a visible Outline Stroke effect that can make an outline? One with a width of 0 leaves the path as it is.
+pub(crate) fn makes_outline(e: &Effect) -> bool {
+    e.visible && e.id == "path.outlineStroke" && crate::util::number(&e.params, "width").is_none_or(|width| width > 0.0)
+}
+
 /// Is a visible Outline Stroke effect among `effects`?
 pub(crate) fn outlines_stroke(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
@@ -12236,7 +12247,7 @@ struct Step<'a> {
 impl Step<'_> {
     /// Does an Offset Path come after this effect, in the list or on a group around it?
     fn offset_later(&self) -> bool {
-        crate::raster::LaterGroups::offsets() || crate::offset::offsets(self.later.iter().copied())
+        offsets_copies(self.later.iter().copied())
     }
 
     /// [`GeomContext::joined`] of this effect on a path with `stroke`.
@@ -12644,7 +12655,7 @@ impl Step<'_> {
                 // its own placement.
                 let rows = self.rows && copies > 0 && leaf.appearance.items.iter().any(follows_row_raster);
                 let split_brushes = crate::distort::has_stack_order(&e.params);
-                let joined = later_joins_copies(self.later.iter().copied());
+                let joined = self.offset_later();
                 let separate = copies > 0 && (self.apart || rows || needs_separate_copies(leaf, &path, rule, split_brushes, joined));
                 // The copies of a path replace it by a group of them, the path included. A compound
                 // path left as it is has members, not copies.
