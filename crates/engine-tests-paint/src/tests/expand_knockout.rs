@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Knockout, Node, NodeKind};
+use vectorcraft_engine_test_support::pages::{made, run};
 use vectorcraft_render::Rendered;
 
 use crate::*;
@@ -17,14 +18,6 @@ fn session() -> Session {
     })
     .unwrap();
     s
-}
-
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-}
-
-fn made(s: &mut Session, id: &str, p: Value) -> NodeId {
-    NodeId(run(s, id, p)["id"].as_u64().unwrap())
 }
 
 fn node(s: &Session, id: NodeId) -> Node {

@@ -13,7 +13,10 @@
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
 //! each place when its characters are in solid colors and the copies do not overlap ([`moved_type`]
-//! and [`container_keeping_type`] list the other conditions). The renderer still draws its outlines.
+//! and [`container_keeping_type`] list the other conditions). The characters of type whose own fills or
+//! strokes have geometry effects stay type too, between the paths that those effects make
+//! ([`type_beside_reshaped_rows`]). The renderer still draws its outlines. [`type_outlined_by_effects`]
+//! counts the type that becomes paths.
 //!
 //! Object → Expand Appearance goes further ([`expand_leaf`]): every fill and stroke becomes an
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
@@ -25,6 +28,7 @@ pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
+mod outlined_type;
 pub use brush_art::{BrushArtBaker, UNMEASURED_REACH, draws_live_brush_art};
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
@@ -35,6 +39,7 @@ pub use left_clips::{
     drawn_clip, layers_with_open_clips, measured_layers_without_clip_copies, measured_without_clip_copies, open_copied_clips,
     sized_clip_copies_pass_limit,
 };
+pub use outlined_type::type_outlined_by_effects;
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -58,7 +63,7 @@ use crate::group::{has_own_paint, makes_piece, paints, paints_when_shown};
 use crate::member_images::{placing_images, without_places};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, move_clip_appearance,
-    outline_nested_text_in, paint_type_clip, reshape_leaves_carrying,
+    outline_nested_text_in, paint_type_clip, reshape_leaves_carrying, type_beside_reshaped_rows,
 };
 use crate::stroke::TooComplex;
 use crate::{
@@ -229,6 +234,12 @@ thread_local! {
     static KEYS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Inside [`outlining_type_beside_rows`]: type with geometry effects on its own fills or strokes
+    /// becomes outlines as a whole.
+    static OUTLINE_TYPE_BESIDE_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Inside [`bake_type_beside_rows`]: type with geometry effects on its own fills or strokes keeps none of
+    /// them, and all are paths.
+    static TYPE_ROWS_ARE_PATHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
     /// Repeaters and the blends ([`bake_blend_steps`]) it bakes and the envelopes and Repeats it expands
     /// ([`bake_live_contents`]), with the live objects in their copies and steps and in nested bakes, may
@@ -4001,11 +4012,20 @@ fn bake_separate_type_path(d: &mut Document, n: &Node, faces: bool) -> Option<No
     Some(baked)
 }
 
-/// `n` as type moved to each place of its Transform effects ([`moved_type_group`]), or reshaped through its
+/// `n` as type moved to each place of its Transform effects ([`moved_type_group`]), as type beside paths for
+/// its own fills and strokes with geometry effects ([`type_beside_reshaped_rows`]), or reshaped through its
 /// outlines ([`bake_through_outlines`]).
 #[inline(never)]
 fn bake_outlined(d: &mut Document, n: &Node, place: Place, recolors: bool) -> Option<Node> {
     if let Some(m) = bake_made(d, n, |d| moved_type_group(d, n)) {
+        return Some(m);
+    }
+    // A clipping path takes the region of the letters, and color adjustments recolor the outlines.
+    if !recolors
+        && !baking_clipping_path()
+        && !OUTLINE_TYPE_BESIDE_ROWS.get()
+        && let Some(m) = bake_made(d, n, |_| type_beside_reshaped_rows(n, TYPE_ROWS_ARE_PATHS.get()))
+    {
         return Some(m);
     }
     let baked = bake_through_outlines(d, n, place, recolors);
@@ -5410,6 +5430,26 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 /// would pass [`MAX_TYPE_COPIES`] or [`MAX_TYPE_COPY_BYTES`]; and when the copies overlap: what one
 /// copy paints (its character strokes included) reaches into another's box.
 fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
+    let offsets = type_offsets(n, moves)?;
+    let held = vectorcraft_doc::live::own_anchors(n);
+    let mut taken = vectorcraft_doc::live::EffectCopies::default();
+    Some(
+        offsets
+            .into_iter()
+            .enumerate()
+            .take_while(|(copies, _)| *copies == 0 || taken.take(held))
+            .map(|(_, o)| {
+                let mut c = n.clone();
+                c.transform(Affine::translate(o), false);
+                c
+            })
+            .collect(),
+    )
+}
+
+/// How far each of the places that [`moved_type`] moves `n` to is from where `n` is, before the room for
+/// copies is counted. `None` where it makes none.
+fn type_offsets(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<craft_geom::Vec2>> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let flat = |p: &Paint| matches!(p, Paint::None | Paint::Solid { .. });
     let [a, b, c, d, _, _] = t.xf.as_coeffs();
@@ -5442,23 +5482,7 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
         return None;
     }
     let strokes = t.runs.iter().map(|r| r.style.appearance().outset()).fold(0.0, f64::max);
-    if !apart(&offsets, ink.inflate(strokes, strokes)) {
-        return None;
-    }
-    let held = vectorcraft_doc::live::own_anchors(n);
-    let mut taken = vectorcraft_doc::live::EffectCopies::default();
-    Some(
-        offsets
-            .into_iter()
-            .enumerate()
-            .take_while(|(copies, _)| *copies == 0 || taken.take(held))
-            .map(|(_, o)| {
-                let mut c = n.clone();
-                c.transform(Affine::translate(o), false);
-                c
-            })
-            .collect(),
-    )
+    apart(&offsets, ink.inflate(strokes, strokes)).then_some(offsets)
 }
 
 /// Do the copies of box `b` moved by each of `offsets` stay clear of each other? Copies may touch.
@@ -5494,6 +5518,32 @@ pub(crate) fn apart(offsets: &[Vec2], b: Rect) -> bool {
     true
 }
 
+/// `n` shown, without its transparency, opacity mask, attributes and effects, which the group of its moved
+/// type has ([`moved_type_group`]).
+fn without_object_look(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.visible = true;
+    plain.opacity = 1.0;
+    plain.blend = Default::default();
+    plain.isolate = false;
+    plain.knockout_shape = false;
+    plain.extras_mut().mask = None;
+    crate::reshape::drop_attributes(&mut plain);
+    plain.appearance.effects.clear();
+    plain
+}
+
+/// Does [`moved_type_group`] keep type `n` as type? No copies of the type are made to tell.
+fn only_moves_type(d: &Document, n: &Node) -> bool {
+    if n.combines_letters() {
+        return false;
+    }
+    let carried = crate::reshape::copied_raster_at(n);
+    !carried.is_some_and(|t| crate::marks::raster_before(n, t))
+        && transform_moves(&geometry_effects(n)).is_some_and(|moves| type_offsets(&without_object_look(n), &moves).is_some())
+        && carried.is_none_or(|t| crate::marks::marks_apart(d, n, t, || reshape(Some(d), n, None)).is_some())
+}
+
 /// Type `n` whose own geometry effects only move it ([`transform_moves`]) as a group of the moved
 /// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask,
 /// attributes and remaining (raster) effects, and the type in it has none of them. The crop marks that
@@ -5510,16 +5560,7 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
         Some(t) => crate::marks::marks_apart(d, n, t, || reshape(Some(d), n, None))?,
         None => vec![],
     };
-    let mut plain = n.clone();
-    plain.visible = true;
-    plain.opacity = 1.0;
-    plain.blend = Default::default();
-    plain.isolate = false;
-    plain.knockout_shape = false;
-    plain.extras_mut().mask = None;
-    crate::reshape::drop_attributes(&mut plain);
-    plain.appearance.effects.clear();
-    let copies = moved_type(&plain, &moves)?;
+    let copies = moved_type(&without_object_look(n), &moves)?;
     let mut g = Node::group(n.id, copies.into_iter().map(Arc::new).chain(marks).collect());
     g.name = n.name.clone();
     g.visible = n.visible;
@@ -5553,6 +5594,17 @@ pub(crate) fn may_keep_moved_type(n: &Node) -> bool {
     }
     let plain = without_type_adjustments(n, &mut |_| None);
     transform_moves(&geometry_effects(n)).is_some_and(|moves| may_keep_type(plain.as_ref().unwrap_or(n), &moves))
+}
+
+/// Do carried raster effects or marks in a clipping container rule out live type in its copies?
+fn container_copies_reshape_type(n: &Node, t: usize) -> bool {
+    n.clips() || crate::marks::raster_before(n, t)
+}
+
+/// The marks above the copies of group or layer `n` that carry the effects before the one at `t`
+/// ([`crate::marks::marks_apart`]). `None` when the copies can't be drawn without them.
+fn container_marks_apart(d: &Document, n: &Node, t: usize) -> Option<Vec<Arc<Node>>> {
+    crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))
 }
 
 /// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
@@ -5639,14 +5691,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     let fx = geometry_effects(n);
     let moves = transform_moves(&fx)?;
+    let carried = crate::reshape::copied_container_raster_at(n);
     // Checked before the 3D art of the members is made: without type that stays type that art would be
     // dropped, and `evaluate_container` would make it again.
-    if !holds_type(n) || !may_keep_type(n, &moves) {
+    if carried.is_some_and(|t| container_copies_reshape_type(n, t)) || !holds_type(n) || !may_keep_type(n, &moves) {
         return None;
     }
-    let marks = match crate::reshape::copied_container_raster_at(n) {
-        Some(_) if n.clips() => return None,
-        Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
+    let marks = match carried {
+        Some(t) => container_marks_apart(d, n, t)?,
         None => vec![],
     };
     let moved = |n: &Node| {
@@ -6499,6 +6551,14 @@ pub fn keeps_spot_blends_in_scope() -> bool {
     KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
 }
 
+/// Runs `f` with each [`bake_document`] and [`bake_art`] in it making outlines of the whole of type that has
+/// geometry effects on its own fills or strokes, for a writer that keeps such type with its effects and needs
+/// its drawn look only where it can't.
+pub fn outlining_type_beside_rows<T>(f: impl FnOnce() -> T) -> T {
+    let _outline = Flag::set(&OUTLINE_TYPE_BESIDE_ROWS, true);
+    f()
+}
+
 /// The scopes of a thread that an operation carries to another thread that does part of its work
 /// ([`crate::carry`]): the ones its callers set around it, such as [`keeping_spot_blends`], and the limit
 /// that a test lowers.
@@ -6508,6 +6568,8 @@ pub(crate) struct Scopes {
     keep_failed_outlines: bool,
     keys_alone: bool,
     keep_spot_blends: bool,
+    outline_type_beside_rows: bool,
+    type_rows_are_paths: bool,
     keep_inline_graphics: bool,
     #[cfg(test)]
     made_limit: usize,
@@ -6520,6 +6582,8 @@ pub(crate) fn scopes() -> Scopes {
         keep_failed_outlines: KEEP_FAILED_OUTLINES.get(),
         keys_alone: KEYS_ALONE.get(),
         keep_spot_blends: KEEP_SPOT_BLENDS.get(),
+        outline_type_beside_rows: OUTLINE_TYPE_BESIDE_ROWS.get(),
+        type_rows_are_paths: TYPE_ROWS_ARE_PATHS.get(),
         keep_inline_graphics: graphics::keeps_inline_graphics(),
         #[cfg(test)]
         made_limit: made::lower_limit(),
@@ -6532,9 +6596,23 @@ pub(crate) fn set_scopes(scopes: Scopes) {
     KEEP_FAILED_OUTLINES.set(scopes.keep_failed_outlines);
     KEYS_ALONE.set(scopes.keys_alone);
     KEEP_SPOT_BLENDS.set(scopes.keep_spot_blends);
+    OUTLINE_TYPE_BESIDE_ROWS.set(scopes.outline_type_beside_rows);
+    TYPE_ROWS_ARE_PATHS.set(scopes.type_rows_are_paths);
     graphics::set_keeps_inline_graphics(scopes.keep_inline_graphics);
     #[cfg(test)]
     made::set_lower_limit(scopes.made_limit);
+}
+
+/// Type `n` with geometry effects on its own fills or strokes as a group in which the characters stay type
+/// beside paths for all of its fills and strokes ([`type_beside_reshaped_rows`]), for a format whose type has
+/// no fills and strokes but those of its characters. `None` for any other object and for type whose
+/// characters become paths, which includes type with color adjustments.
+pub fn bake_type_beside_rows(doc: &mut Document, n: &Node) -> Option<Node> {
+    if !crate::reshape::keeps_type_beside_rows(n) || has_adjustment(n) {
+        return None;
+    }
+    let _paths = Flag::set(&TYPE_ROWS_ARE_PATHS, true);
+    bake_art(doc, n)
 }
 
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a

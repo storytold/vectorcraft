@@ -489,7 +489,8 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (su
 /// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
 /// `sources` collects original object IDs by fresh ID in the expanded symbol art, including
-/// the instance IDs its roots stand for. `None` collects nothing.
+/// the instance IDs its roots stand for. `None`, for a file that holds type as outlines, collects nothing.
+/// Otherwise the characters of type whose own fills or strokes have geometry effects stay type.
 pub(super) fn expand_appearances_with_sources(
     d: &mut Document,
     hidden: HiddenObjects,
@@ -514,6 +515,7 @@ pub(super) fn expand_appearances_with_sources(
     }
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut raster = super::super::effectcmd::RasterBudget::new();
+    raster.keeps_type = sources.is_some();
     expand_around_templates(d, &layers, hidden, &brushes, &mut raster);
     if let Some(held) = &held {
         let mut templates = HashSet::new();

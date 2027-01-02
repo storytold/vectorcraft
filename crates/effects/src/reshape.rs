@@ -8,7 +8,8 @@
 //! effect bends its pixels with the frame ([`cut_warped_images`]). Raster effects (shadows, glows, blur,
 //! feather) stay on the result for the renderer and exporters. Type without
 //! inline graphics whose own fills or strokes have geometry effects is outlined too: each of those
-//! effects reshapes the whole outline that its fill or stroke paints. An image's own fills and
+//! effects reshapes the whole outline that its fill or stroke paints. An export writes only those
+//! fills and strokes as paths and keeps the characters as type ([`type_beside_reshaped_rows`]). An image's own fills and
 //! strokes paint only the shape that a Convert to Shape or Outline Object effect on them gives
 //! them ([`image_rows`]): Outline Object follows the outline of the image's opaque area
 //! ([`opaque_area`]).
@@ -4437,10 +4438,76 @@ fn outlined_run<E>(
     Ok((piece, stroke))
 }
 
-fn type_row_split(appearance: &Appearance) -> (usize, usize) {
+/// Where the fills and strokes of type with `appearance` that stay on the type begin and end: how many of
+/// those below the characters become paths, and the index of the first of those above them that does. A
+/// drawn fill or stroke that `apart` picks becomes a path, and so do the ones further from the characters.
+fn type_row_split(appearance: &Appearance, apart: impl Fn(&AppearanceItem) -> bool) -> (usize, usize) {
     let (below, above) = appearance.split_contents();
-    let raster = |i: &AppearanceItem| crate::draws(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id));
-    (below.iter().rposition(raster).map_or(0, |i| i + 1), above.iter().position(raster).unwrap_or(above.len()))
+    let apart = |i: &AppearanceItem| crate::draws(i) && apart(i);
+    (below.iter().rposition(apart).map_or(0, |i| i + 1), above.iter().position(apart).unwrap_or(above.len()))
+}
+
+/// Does `item` have a visible raster effect?
+fn has_raster(item: &AppearanceItem) -> bool {
+    item.effects().iter().any(|e| e.visible && crate::is_raster(&e.id))
+}
+
+/// Does an export write the characters of `n` as type beside paths for its own fills and strokes with
+/// geometry effects ([`type_beside_reshaped_rows`])? Only for type with such a fill or stroke
+/// ([`has_item_geometry`]) whose characters nothing reshapes: type with geometry, Pathfinder or 3D effects
+/// of its own, and type in perspective, is written as its outlines.
+pub(crate) fn keeps_type_beside_rows(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_))
+        && has_item_geometry(n)
+        && geometry_effects(n).is_empty()
+        && !n.combines_letters()
+        && n.projection().is_none()
+        && !crate::has_solid(n)
+        && !crate::has_revolve(n)
+}
+
+/// Type `n` as a group, under its transparency and object effects, of its characters, which stay type, and
+/// its own fills and strokes with geometry effects, which are paths of the whole outline of the type with
+/// those effects still on them. They have their places below and above the characters. A fill or stroke
+/// further from the characters than one of them is on the same path, and the others stay on the type. Where
+/// an effect of one reads the others ([`reads_sibling_rows`]), all those on its side of the characters are
+/// on the path. The painted frame or path of the type is an object of its own at the bottom.
+/// With `all_rows`, every fill and stroke of the type's own is on a path.
+/// The pieces have the id of `n`. `None` for any object that [`keeps_type_beside_rows`] refuses.
+pub(crate) fn type_beside_reshaped_rows(n: &Node, all_rows: bool) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if !keeps_type_beside_rows(n) {
+        return None;
+    }
+    let (below, above) = n.appearance.split_contents();
+    let (mut from, mut to) = type_row_split(&n.appearance, |i| crate::has_geometry(i.effects()));
+    if all_rows || (from > 0 && reads_sibling_rows(below)) {
+        from = below.len();
+    }
+    if all_rows || (to < above.len() && reads_sibling_rows(above)) {
+        to = 0;
+    }
+    let layout = vectorcraft_text::laid_out(t);
+    let reserve = |_: usize| Ok::<_, Infallible>(());
+    let outlines = LetterOutlines::new(n, t, (vectorcraft_text::FontDb::global(), &layout), true, &reserve).ok()?;
+    let place = (t.xf.transform_rect_bbox(layout.bounds), t.xf);
+    let (lower, upper) = (&below[..from], &above[to..]);
+    // The fills and strokes of a side share a path where they do in the outlines of the whole type.
+    let hides_rows = n.extras().hidden_text_strokes || !n.extras().hidden_text_paints.is_empty();
+    let one_path = hides_rows || crate::outlines_as_one_path(n) || !outlines.take_row_copies([lower, upper]);
+    let paths = |rows: &[AppearanceItem]| outlines.paint_rows(n.id, rows, place, one_path, &reserve).ok();
+    let (under, over) = (paths(lower)?, paths(upper)?);
+    let mut text = n.type_piece();
+    text.appearance.items = below[from..].iter().chain(&above[..to]).cloned().collect();
+    text.appearance.set_contents_at(below.len() - from);
+    let frame = if has_painted_type_frame(n) { n.type_path_shape() } else { None };
+    if frame.is_some()
+        && let NodeKind::Text(t) = &mut text.kind
+    {
+        t.type_path_paint = None;
+    }
+    let pieces = frame.map(Arc::new).into_iter().chain(under).chain([Arc::new(text)]).chain(over).collect();
+    Some(n.group_of_type_pieces(pieces))
 }
 
 /// Whether the outlines that the rows `under` and `over` of type `t` copy fit, as `fits` finds for the
@@ -4469,7 +4536,7 @@ fn type_row_outlines_fit(
 pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
     let NodeKind::Text(t) = &n.kind else { return true };
     let (below, above) = n.appearance.split_contents();
-    let (from, to) = type_row_split(&n.appearance);
+    let (from, to) = type_row_split(&n.appearance, has_raster);
     if from == 0 && to == above.len() {
         return true;
     }
@@ -4492,7 +4559,7 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
     }
     let painted = with_painted_row_effects(n);
     let (below, above) = painted.appearance.split_contents();
-    let (from, to) = type_row_split(&painted.appearance);
+    let (from, to) = type_row_split(&painted.appearance, has_raster);
     if from == 0 && to == above.len() {
         return None;
     }

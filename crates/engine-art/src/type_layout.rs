@@ -22,7 +22,7 @@ pub mod testing {
 pub fn drawn_runs(d: &Document, t: &TextObject) -> BTreeSet<usize> {
     let db = vectorcraft_text::FontDb::global();
     let resolved = d.inline_resolved(t);
-    let lay = vectorcraft_text::layout(db, &resolved);
+    let lay = vectorcraft_text::laid_out(&resolved);
     let mut painted: BTreeSet<usize> = lay.glyphs.iter().chain(&lay.ruby).filter(|g| !g.outline.elements().is_empty()).map(|g| g.run).collect();
     painted.extend(vectorcraft_text::decorations(&lay, db, &resolved).into_iter().map(|(run, _)| run));
     painted

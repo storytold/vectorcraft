@@ -947,6 +947,30 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     written.then_some(warning)
 }
 
+/// The warning that effects or perspective turn type into outlines. Measure the vector art kept
+/// beside raster images separately over `regions`. An empty list includes the whole document.
+/// `hidden` selects the hidden art the file holds, and `draws_image` tells which objects are images in it.
+pub(super) fn outlined_type_warning(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    draws_image: &dyn Fn(&Node) -> bool,
+) -> Option<String> {
+    use vectorcraft_render::effects::type_outlined_by_effects;
+
+    let _hidden = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
+    let doc = crate::cmd::rasterfx::retained_vector_art(doc, draws_image);
+    // Most documents have none, and finding the art over the regions measures it.
+    if type_outlined_by_effects(&doc) == 0 {
+        return None;
+    }
+    match type_outlined_by_effects(&shown_art(&doc, regions, hidden)) {
+        0 => None,
+        1 => Some("1 type object is exported as outlines, because effects or perspective reshape its characters".into()),
+        count => Some(format!("{count} type objects are exported as outlines, because effects or perspective reshape their characters")),
+    }
+}
+
 /// Whether the artwork of `doc` that reaches any of `regions`, with only the symbols and patterns that
 /// artwork uses, holds a source of omitted blend steps in `lost`
 /// ([`vectorcraft_render::effects::blends_left_out_since`]). A Repeat or an envelope can be the source

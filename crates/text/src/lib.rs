@@ -403,6 +403,11 @@ impl PositionedGlyph {
         art.transform(to_doc * self.xf, true);
         Some(art)
     }
+    /// Does the glyph have colour art ([`Self::colour`]) that draws something? False for art that is empty,
+    /// transparent or clipped away, and for a colour bitmap.
+    pub fn draws_colour_art(&self) -> bool {
+        self.colour.as_ref().is_some_and(|art| ColourContent::Art(art.clone()).draws())
+    }
 }
 
 /// One line of laid-out text.
