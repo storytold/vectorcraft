@@ -2333,7 +2333,7 @@ impl OutputImageCache {
 #[cfg(test)]
 thread_local! {
     /// How many times this thread took the pixels of a linked image from its file for output.
-    pub(crate) static OUTPUT_IMAGE_READS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static OUTPUT_IMAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_output_image(
