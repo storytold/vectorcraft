@@ -2348,3 +2348,98 @@ fn select_all_keeps_the_whole_story_selected_when_type_flows_again() {
     assert_eq!((o["start"].as_u64(), o["end"].as_u64()), (Some(0), Some(all)), "the whole story stays selected: {o}");
     assert_eq!(o["story"], json!([a, b, c]), "{o}");
 }
+
+/// Takes the host's font indexes (storytold/craft-contrib RFC-0034) away when a test ends, also when a
+/// check fails: they are the process's. The faces that arrived stay in `FontDb::global()`, so each test
+/// sets its type in families no other test names.
+struct HostIndexes;
+
+impl Drop for HostIndexes {
+    fn drop(&mut self) {
+        let _ = FontDb::global().set_host_indexes(vec![]);
+    }
+}
+
+/// Give the host's index listing `families`, and lay type out again as the app does once a host's
+/// fonts change (`VectorcraftApp::note_document_fonts_changed`).
+fn give_host_index(s: &mut Session, families: &[&str]) -> HostIndexes {
+    let given = HostIndexes;
+    FontDb::global().set_host_indexes(vec![("page".into(), host_index(families))]).unwrap();
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+    given
+}
+
+/// The file a host's index lists for `family`: the bundled Inter under that name, whose glyphs are
+/// wider than the fallback font's.
+fn host_face(family: &str) -> Vec<u8> {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    named_copy(true, (family, "Regular", "Version 1.000", &postscript)).expect("the test font builds")
+}
+
+/// A host's font index in craft-font-index format listing each of `families` with its
+/// [`host_face`].
+fn host_index(families: &[&str]) -> Vec<u8> {
+    let families: Vec<String> = families
+        .iter()
+        .map(|family| {
+            let bytes = host_face(family);
+            let (size, sha256) = (bytes.len(), craft_font_store::sha256_hex(&bytes));
+            format!(
+                r#"{{"family": "{family}", "license": "OFL", "files": [
+                    {{"path": "{family}/Regular.ttf", "size": {size}, "sha256": "{sha256}", "style": "normal", "weight": 400}}]}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"schema": 1, "version": "1.0", "source": "test-host", "commit": "0000000000000000000000000000000000000000",
+            "source_info": {{"id": "test-host", "name": "A test's fonts", "file_urls": ["https://fonts.test/{{path}}"]}},
+            "families": [{}]}}"#,
+        families.join(", ")
+    )
+    .into_bytes()
+}
+
+/// The faces type has asked of the host's indexes since the host last took them, sorted by family
+/// and style.
+fn faces_asked() -> Vec<vectorcraft_text::FaceRequest> {
+    let mut asked = FontDb::global().take_face_requests(usize::MAX);
+    asked.sort_by(|a, b| (&a.family, &a.style).cmp(&(&b.family, &b.style)));
+    asked
+}
+
+/// RFC-0034 sections 2 and 4: type in a document opened before its host gave an index asks for the
+/// faces the index lists. Of a batch with one face added and one refused, the first redraws its type and
+/// the second leaves its type in the fallback font. None of it is an edit: no undo step, and a
+/// saved document stays saved.
+#[test]
+fn a_host_s_faces_lay_out_a_document_opened_before_them_without_editing_it() {
+    let _serial = serial();
+    const ADDED: &str = "Host Added Sans";
+    const REFUSED: &str = "Host Refused Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let (added, refused) = (point_type(&mut s, 40.0, ADDED), point_type(&mut s, 80.0, REFUSED));
+    let fallback = (width(&text(&s, added)), width(&text(&s, refused)));
+    s.doc_mut().unwrap().mark_saved();
+    s.execute("select.set", &json!({"ids": [added]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let history = |s: &Session| s.doc().map(|d| (d.history.undo.len(), d.history.redo.len())).unwrap();
+    let steps = history(&s);
+
+    let _given = give_host_index(&mut s, &[ADDED, REFUSED]);
+    let asked = faces_asked();
+    assert_eq!(asked.iter().map(|r| (r.family.as_str(), r.style.as_str())).collect::<Vec<_>>(), [(ADDED, "Regular"), (REFUSED, "Regular")]);
+    let db = FontDb::global();
+    assert!(matches!(db.settle(&asked[0], Ok(host_face(ADDED))), vectorcraft_text::Settled::Added(1..)));
+    assert!(matches!(db.settle(&asked[1], Ok(host_face("Host Other Sans"))), vectorcraft_text::Settled::Refused(_)));
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+
+    assert!(measured_now(&text(&s, added)) && width(&text(&s, added)) > fallback.0, "in the face that arrived");
+    assert_eq!(width(&text(&s, refused)), fallback.1, "still in the fallback font");
+    assert!(faces_asked().is_empty(), "neither is asked for again");
+    assert!(!s.doc().unwrap().is_dirty(), "still saved");
+    assert_eq!(history(&s), steps, "no undo step");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(measured_now(&text(&s, added)) && width(&text(&s, added)) > fallback.0, "Redo brings back type in that face");
+}

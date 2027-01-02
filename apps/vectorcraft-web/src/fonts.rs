@@ -248,6 +248,15 @@ async fn fetch_host(url: &str, integrity: &str, total_ms: i32, budget: usize) ->
     (result, file.received())
 }
 
+/// What is missing of `file`, which a font index of the hosting page puts at `url`, on any origin, in
+/// at most `total_ms`. The request says nothing of the page: no referrer, and `fetch` sends cookies to
+/// the page's own origin alone (storytold/craft-contrib RFC-0034 section 2.4).
+pub(crate) async fn fetch_listed(url: &str, file: &mut Download, total_ms: i32) -> Result<Vec<u8>, String> {
+    let mut connection = Browser::new(url, web_sys::RequestRedirect::Follow)?;
+    connection.referrer = web_sys::ReferrerPolicy::NoReferrer;
+    font_download::fetch(file, &mut connection, Limits::within(total_ms)).await
+}
+
 fn host_url(url: &str) -> Result<String, String> {
     let location = web_sys::window().ok_or("no window")?.location();
     let resolved = web_sys::Url::new_with_base(url, &location.href().map_err(js)?).map_err(js)?;
@@ -263,6 +272,7 @@ struct Browser {
     window: web_sys::Window,
     url: String,
     redirect: web_sys::RequestRedirect,
+    referrer: web_sys::ReferrerPolicy,
     /// The request made last.
     abort: Option<web_sys::AbortController>,
     body: Option<web_sys::ReadableStreamDefaultReader>,
@@ -272,7 +282,8 @@ struct Browser {
 impl Browser {
     fn new(url: &str, redirect: web_sys::RequestRedirect) -> Result<Self, String> {
         let window = web_sys::window().ok_or("no window")?;
-        Ok(Self { window, url: url.into(), redirect, abort: None, body: None, chunk: None })
+        let referrer = web_sys::ReferrerPolicy::None;
+        Ok(Self { window, url: url.into(), redirect, referrer, abort: None, body: None, chunk: None })
     }
 
     /// End the request made last, if it has not ended.
@@ -314,6 +325,7 @@ impl Connection for Browser {
         init.set_method("GET");
         init.set_signal(Some(&abort.signal()));
         init.set_redirect(self.redirect);
+        init.set_referrer_policy(self.referrer);
         if let Some(range) = range {
             let headers = js_sys::Object::new();
             js_sys::Reflect::set(&headers, &JsValue::from_str("Range"), &JsValue::from_str(range)).map_err(js)?;
@@ -355,5 +367,5 @@ impl Connection for Browser {
 }
 
 fn js(e: JsValue) -> String {
-    format!("{e:?}")
+    e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message()))
 }

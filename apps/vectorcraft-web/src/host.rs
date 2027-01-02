@@ -16,6 +16,9 @@
 //!   `vectorcraft:failed` before it is copied, and so is one the app hasn't the memory to copy or
 //!   whose bytes it couldn't read (`craft_web_host`'s `FileData::bytes`). An `ArrayBuffer` the
 //!   page had already transferred away isn't heard at all.
+//! - `vectorcraft:fonts` (from the host) gives the font indexes of the fonts the page supplies, its
+//!   whole set in place of the last ([`crate::host_fonts`]). A set refused changes nothing and is
+//!   answered with `vectorcraft:failed`, its `error` starting `fonts:`.
 //! - `vectorcraft:save` (to the host) carries every file VectorCraft would otherwise download
 //!   (Save, Save As, exports), each under its own name; a save is done once it is posted. The
 //!   shell's downloads and the file service's page saves (`BrowserFiles::page_saves`) both send it
@@ -65,10 +68,11 @@ mod bridge {
     use std::rc::Rc;
 
     use craft_web_host::Mode;
-    use craft_web_host::web::{BytesRefused, FileData, Host, Message};
+    use craft_web_host::web::{BytesRefused, FileData, FontIndexView, Host, Message};
     use vectorcraft_ui_egui::VectorcraftApp;
 
     use super::{MAX_OPEN_BYTES, Refusal, refused_text};
+    use crate::host_fonts::HostFonts;
     use crate::web::Inbox;
 
     /// The page hosting VectorCraft, kept across graphics restarts.
@@ -80,6 +84,8 @@ mod bridge {
         inbox: Inbox,
         /// The current runner's context, woken when a file arrives (a restart makes a new one).
         ctx: Rc<RefCell<Option<egui::Context>>>,
+        /// The fonts the host supplies.
+        fonts: HostFonts,
     }
 
     impl Bridge {
@@ -87,7 +93,8 @@ mod bridge {
         /// VectorCraft isn't hosted ([`Host::connect`]). Connecting also routes the file service's
         /// saves to the page (`craft_web_host::files::page_save`).
         pub(crate) fn connect(canvas: &web_sys::HtmlCanvasElement, inbox: Inbox) -> Option<Self> {
-            let bridge = Self { host: Rc::new(RefCell::new(Host::connect(super::APP, canvas)?)), inbox, ctx: Rc::default() };
+            let bridge =
+                Self { host: Rc::new(RefCell::new(Host::connect(super::APP, canvas)?)), inbox, ctx: Rc::default(), fonts: HostFonts::default() };
             bridge.listen();
             Some(bridge)
         }
@@ -103,10 +110,16 @@ mod bridge {
                 Message::AttachPdf { name, .. } => {
                     bridge.refuse(&format!("vectorcraft:attach-pdf {name}: VectorCraft opens a PDF with vectorcraft:open; it attaches no pages"))
                 }
-                // `host` (what the host supports) changes nothing. VectorCraft takes no host fonts,
-                // and the contract lets such an app ignore `fonts`. It hands nothing off and
+                Message::Fonts { indexes } => {
+                    let list = indexes.and_then(|views| views.iter().map(FontIndexView::copy).collect::<Result<Vec<_>, _>>());
+                    match list {
+                        Ok(list) => bridge.fonts.give(list, bridge.wake()),
+                        Err(problem) => bridge.refuse(&problem.to_string()),
+                    }
+                }
+                // `host` (what the host supports) changes nothing. VectorCraft hands nothing off and
                 // sends no save ids, so no `saved` or `handoff-done` answers anything.
-                Message::Host { .. } | Message::Fonts { .. } | Message::Saved { .. } | Message::HandoffDone { .. } => {}
+                Message::Host { .. } | Message::Saved { .. } | Message::HandoffDone { .. } => {}
             });
         }
 
@@ -173,6 +186,29 @@ mod bridge {
         pub(crate) fn post_failed(&self, error: &str) {
             if let Err(e) = self.host().post_failed(error, None) {
                 log::error!("vectorcraft-web: couldn't tell the host about {error}: {e}");
+            }
+        }
+
+        /// Before the app's frame: the font set the host gave since, and the faces fetched since,
+        /// are handed to the app, which lays its type out again.
+        pub(crate) fn take_fonts(&self, app: &mut VectorcraftApp) {
+            for why in self.fonts.take(app) {
+                self.refuse(&format!("fonts: {why}"));
+            }
+        }
+
+        /// After type was laid out: fetches the faces it asked for.
+        pub(crate) fn fetch_fonts(&self) {
+            self.fonts.fetch_requested(self.wake());
+        }
+
+        /// Asks whichever runner draws by then for a frame.
+        fn wake(&self) -> impl Fn() + Clone + 'static {
+            let ctx = self.ctx.clone();
+            move || {
+                if let Some(ctx) = &*ctx.borrow() {
+                    ctx.request_repaint();
+                }
             }
         }
 

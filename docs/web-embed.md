@@ -56,6 +56,7 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
 |---|---|---|---|
 | `vectorcraft:ready` | app → host | `version`, `appVersion`, `file: false` | the app runs: send a file now |
 | `vectorcraft:open` | host → app | `name`, `bytes` | open this file |
+| `vectorcraft:fonts` | host → app | `indexes` | the fonts the page supplies: its whole set of font indexes |
 | `vectorcraft:save` | app → host | `name`, `bytes`, `saveAs: false` | a file the app would download: store it |
 | `vectorcraft:dirty` | app → host | `dirty` | whether any open document has unsaved changes |
 | `vectorcraft:failed` | app → host | `error` | the app couldn't start or gave up on its graphics, or a message from the host was refused |
@@ -109,8 +110,9 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   stay and `ready` isn't sent again (in page mode `dirty` is, as above). If it can't start again,
   it sends `failed`, whose `error` says whether the unsaved changes are kept in the browser for a
   reload to get back.
-- **The rest of the contract.** `host`, `fonts`, `saved` and `handoff-done` change nothing
-  (session fonts use the page API below), and an
+- **Fonts.** `vectorcraft:fonts` lets a page offer a font library without sending every file. See
+  [Supply fonts on demand](#supply-fonts-on-demand).
+- **The rest of the contract.** `host`, `saved` and `handoff-done` change nothing, and an
   `attach-pdf` is answered with `failed` (open a PDF with `vectorcraft:open`); one missing a
   field the contract requires (`bytes`, a whole `page` from 1, three `insertion` numbers, a
   positive `width` and `height`), or carrying a `file` (even beside `bytes`), isn't heard.
@@ -157,6 +159,42 @@ the app skips new fonts that would exceed the 256 MiB session budget. The status
 line shows how many files were skipped and names the first one with the reason.
 The app does not install these fonts into the
 operating system.
+
+## Supply fonts on demand
+
+A page can list its fonts and let the app fetch only the ones a document uses
+([RFC-0034](https://github.com/storytold/craft-contrib/blob/main/rfcs/0034-host-fonts.md)). After
+each `vectorcraft:ready`, send every index the page has:
+
+```js
+editor.contentWindow.postMessage(
+  { type: "vectorcraft:fonts", indexes: [{ url: "https://example.com/fonts/index.json", sha256: "…" }] },
+  location.origin,
+);
+```
+
+- **Indexes.** 1 to 16, each `{bytes}` or `{url, sha256}` with an https URL, in
+  [craft-font-index](https://github.com/storytold/craft-font-index) format, JSON or gzipped JSON,
+  and at most 32 MiB, both as sent and once unzipped. Each message replaces the set before it. It is
+  taken whole or not at all: a set with an index that can't be fetched or read changes nothing, and
+  is answered with `vectorcraft:failed`, whose `error` starts `fonts:`. The last set that can be
+  used stands, even if an earlier one arrives after it: that one is dropped unread, with no message.
+  A family is left out, with no message, when its `license` isn't one of the open licenses
+  craft-font-index names, and so is a font collection (`.ttc`, `.otc`).
+- **Faces.** When type in an open document uses a listed family in a style the index lists, the app
+  fetches that one file from the URLs the index gives, in order, until one works. It fetches four at
+  once, and refuses a file over 64 MiB. Until a face arrives, its type shows in another font. When it
+  arrives the type is laid out again; the document isn't marked as changed.
+- **Checks.** A file must match the index's size and SHA-256 and hold the family, style and
+  PostScript name the index gives. A file that fails isn't used. The status line names the font, and
+  sending the set again tries it again.
+- **Requests.** Index and font requests send no referrer, and cookies only to the page's own origin.
+  Another origin has to allow the request with CORS. When a font or index download is interrupted
+  after at least 64 KiB arrived, the app asks for the rest. Another origin has to expose
+  `Content-Range` for that; otherwise the download starts again, once. If less arrived, that URL has
+  failed.
+
+Commands, scripts, plug-ins and agents can't add an index.
 
 ## An example host
 
