@@ -25,7 +25,7 @@ use crate::{CanvasKind, Document, Knockout, Node, NodeKind, PatternDef, ShapeMod
 ///
 /// A native file writes three levels of JSON for each level of objects, and its reader stops at
 /// 128 levels: 32 leaves the deepest object 29 of them for its own data, so every document that
-/// can be made can be saved and opened again.
+/// can be made can be saved to a native file and opened again.
 pub const MAX_DEPTH: usize = 32;
 
 /// Most objects the symbol instances drawn in one frame or written in one export may hold
@@ -122,55 +122,123 @@ pub fn draws_past_max_depth(doc: &Document) -> bool {
     false
 }
 
-/// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
-/// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
-/// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
-/// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
-/// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
+/// Work that needs a deep stack could not get one: no thread with room for it could be started
+/// ([`try_with_deep_stack`]). The work did not run. The web has no threads, so it never gets this: its
+/// work runs on the caller's stack, as it always has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoDeepStack;
+
+impl std::fmt::Display for NoDeepStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this document is nested too deeply to export here: the export needs a thread with more stack room, and none could be started. Ungroup its deepest objects, then try again",
+        )
+    }
+}
+
+impl std::error::Error for NoDeepStack {}
+
+/// Run `f` where recursion has room, as [`try_with_deep_stack`] does. Where no such thread can be started
+/// (the web has none, and a thread that can't be created is left out), `f` runs here as it always has, so
+/// this is for work that is fine on any stack. Work that can't be, such as an export of a document that
+/// draws past [`MAX_DEPTH`], uses [`try_with_deep_stack`], which refuses it instead.
+pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
+    let f = with_room(f);
+    on_deep_thread(&f).unwrap_or_else(f)
+}
+
+/// [`with_deep_stack`] for work that can't run on the stack of the thread that asks: where no thread with room
+/// for it can be started, the work is refused ([`NoDeepStack`]) and does not run. The web has no threads, so there
+/// the work runs on the caller's stack and is not refused. Whether that stack has room for a document of
+/// [`MAX_DEPTH`] is not verified on the web: the 16 MB thread and the refusal are native only.
+pub fn try_with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> Result<T, NoDeepStack> {
+    let f = with_room(f);
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(f())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_deep_thread(&f).ok_or(NoDeepStack)
+    }
+}
+
+/// `f`, with the memory a test leaves for images on this thread left on the thread that runs it too.
+#[cfg(any(test, feature = "image-room"))]
+fn with_room<T>(f: impl Fn() -> T + Sync) -> impl Fn() -> T + Sync {
+    let room = crate::cmyk::image_room();
+    move || crate::cmyk::with_image_room(room, &f)
+}
+
+/// `f` as it is, where no test leaves memory for images.
+#[cfg(not(any(test, feature = "image-room")))]
+fn with_room<T>(f: impl Fn() -> T + Sync) -> impl Fn() -> T + Sync {
+    f
+}
+
+// Tests: the next starts of a deep thread on this thread fail, as they do where the system has no room for one.
+#[cfg(any(test, feature = "deep-thread-fails"))]
+thread_local! {
+    static DEEP_THREAD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next starts of a deep thread on this thread fail while `on` is set, as they do where the system has no
+/// room for a thread: [`try_with_deep_stack`] then refuses its work and [`with_deep_stack`] runs it here. For other
+/// crates' tests (dev-dependencies only).
+#[cfg(any(test, feature = "deep-thread-fails"))]
+pub fn fail_deep_threads(on: bool) {
+    DEEP_THREAD_FAILS.set(on);
+}
+
+/// Run `f` on a thread of its own with a 16 MB stack (the main thread has 1 MB on Windows): `None` when
+/// that thread can't be started, and always on the web, which has no threads. The cancel token in effect
+/// here is in effect on that thread too, and the progress `f` reports there reaches the sink in effect
+/// here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
 /// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
 /// ([`crate::placed_document::capture_scope`]). The outlining, counting, output and read state of this
 /// crate in effect here is too (what `f` counts or notes there is counted or noted here when it ends; the
 /// prepared reads and the kept reads come back the same way). State of the crates above this one is carried
-/// by the callers that own it.
-pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
-    // The memory a test leaves for images on this thread is left on that one too.
-    #[cfg(any(test, feature = "image-room"))]
-    let room = crate::cmyk::image_room();
-    #[cfg(any(test, feature = "image-room"))]
-    let f = move || crate::cmyk::with_image_room(room, &f);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use crate::source_icc::Handed;
-        let carried = crate::cancel::carried();
-        let colors = Handed::over();
-        let scoped = crate::placed_document::capture_scope();
-        let inherited = Carried::here();
-        let threaded = std::thread::scope(|s| {
-            let (relay, handover) = crate::cancel::relay();
-            let f = &f;
-            let run = move || {
-                let mut done = None;
-                scoped(&mut || {
-                    inherited.set();
-                    done = Some((f(), Carried::here()));
-                });
-                done
-            };
-            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
-            let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
-            // Returns once the thread has ended.
-            handover.pass_on();
-            let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            Handed::take_back(inks);
-            done
-        });
-        if let Some((done, ended)) = threaded {
-            ended.set();
-            return done;
-        }
+/// by the callers that own it. A panic in `f` goes on to the caller.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_deep_thread<T: Send>(f: &(impl Fn() -> T + Sync)) -> Option<T> {
+    #[cfg(any(test, feature = "deep-thread-fails"))]
+    if DEEP_THREAD_FAILS.get() {
+        return None;
     }
-    f()
+    use crate::source_icc::Handed;
+    let carried = crate::cancel::carried();
+    let colors = Handed::over();
+    let scoped = crate::placed_document::capture_scope();
+    let inherited = Carried::here();
+    let threaded = std::thread::scope(|s| {
+        let (relay, handover) = crate::cancel::relay();
+        let run = move || {
+            let mut done = None;
+            scoped(&mut || {
+                inherited.set();
+                done = Some((f(), Carried::here()));
+            });
+            done
+        };
+        let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
+        let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
+        // Returns once the thread has ended.
+        handover.pass_on();
+        let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Handed::take_back(inks);
+        done
+    });
+    threaded.map(|(done, ended)| {
+        ended.set();
+        done
+    })
+}
+
+/// The web has no threads, so no deep thread is ever started: [`try_with_deep_stack`] runs its work on the caller's stack.
+#[cfg(target_arch = "wasm32")]
+fn on_deep_thread<T: Send>(_: &(impl Fn() -> T + Sync)) -> Option<T> {
+    None
 }
 
 /// Is anything in `now` (each `depth` deep) deeper than [`MAX_DEPTH`], or `over` (given its
@@ -864,6 +932,37 @@ mod tests {
         let _reads = d.use_prepared_placed_reads();
         assert!(crate::placed_document::prepared_placed_reads_in_scope());
         assert!(with_deep_stack(crate::placed_document::prepared_placed_reads_in_scope));
+    }
+
+    /// Where no deep thread can be started, [`try_with_deep_stack`] refuses the work and does not run it, and
+    /// [`with_deep_stack`] runs it here as it always did.
+    #[test]
+    fn work_that_needs_a_deep_stack_is_refused_where_none_can_be_started() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = AtomicUsize::new(0);
+        let work = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            7
+        };
+        assert_eq!(try_with_deep_stack(work), Ok(7));
+        DEEP_THREAD_FAILS.set(true);
+        let refused = try_with_deep_stack(work);
+        let shallow = with_deep_stack(work);
+        DEEP_THREAD_FAILS.set(false);
+        assert_eq!(refused, Err(NoDeepStack));
+        assert_eq!(shallow, 7);
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "the refused work did not run, the shallow work ran once");
+    }
+
+    /// Work that is nested in a deep thread gets a deep thread of its own, and what it counts comes back to the
+    /// scope that asked for it, as the counts of a deep stack do.
+    #[test]
+    fn nested_deep_work_counts_toward_the_scope_that_asked() {
+        let ((), lost) = crate::lost::counting(|| {
+            let got = try_with_deep_stack(|| try_with_deep_stack(|| crate::lost::count(|l| l.mockups += 1)));
+            assert_eq!(got, Ok(Ok(())));
+        });
+        assert_eq!(lost.mockups, 1);
     }
 
     /// Only a document that draws past [`MAX_DEPTH`] is deep, so that the exports of the others stay where

@@ -244,16 +244,17 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     let d = &*d.without_edit_modes();
     let names = |d: &vectorcraft_doc::Document| crate::cmd::links::svg_names_hidden_image(d, base, link, hidden, tiny);
     // The SVG draws the objects with effects it has no filters for as images of them, as the
-    // encoder and the clipboard prepare them.
-    let drawing_names = || {
+    // encoder and the clipboard prepare them. Its flattening of a deep document runs on a deep thread, or is refused.
+    let drawing_names = || -> std::result::Result<bool, crate::EngineError> {
         use super::export::HiddenArtwork;
         let written = if hidden { HiddenArtwork::Included } else { HiddenArtwork::Omitted };
         let _written = crate::cmd::rasterfx::WrittenHidden::enter(written);
-        let (flat, ..) = crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny);
+        let (flat, ..) = crate::cmd::rasterfx::on_deep_stack_refusing(d, || crate::cmd::rasterfx::flatten_pixel_effects_for(d, !tiny))
+            .map_err(crate::EngineError::Other)?;
         let d = flat.as_ref().unwrap_or(d);
-        names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f)))
+        Ok(names(d) && super::svg::drawn(d, p).is_none_or(|files| files.iter().any(|f| names(f))))
     };
-    if preserve && crate::cmd::links::names_hidden_file(d, base) || names(d) && drawing_names() {
+    if preserve && crate::cmd::links::names_hidden_file(d, base) || names(d) && drawing_names()? {
         return Err(bad(cmd, IMAGE_OUTSIDE));
     }
     Ok(())

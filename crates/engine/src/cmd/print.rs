@@ -919,7 +919,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         s.print_hand_off = Some(Some(PrintTask::new(s.doc()?, request)));
         return Ok(json!({}));
     }
-    let ComposedPrint { bytes, reply } = compose(request)?;
+    let ComposedPrint { bytes, reply } = compose(request, None)?;
     match bytes {
         Some(bytes) => {
             let written = if reply["format"] == "postscript" { "ps" } else { "pdf" };
@@ -998,8 +998,7 @@ impl PrintTask {
         let Self { request, cms, profiles, trim_inner_lobes, document_fonts: _document_fonts } = self;
         let source = request.source.clone();
         let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
-        let run = || RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose(request)));
-        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(run));
+        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(|| compose(request, Some((profiles, cms)))));
         let mut composed = composed?;
         add_stroke_notes(&mut composed.reply, notes);
         Ok(composed)
@@ -1121,8 +1120,24 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
     vectorcraft_pdf::preview(&bare, set).map(|pv| Some(pv.pages)).map_err(|e| pdf_error(PRINT, e))
 }
 
-/// Prepare the document of `request` and make its PDF or PostScript job.
-fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+/// Prepare the document of `request` and make its PDF or PostScript job. `lookups`: the retained profiles of a
+/// prepared job and the colors it was made with, which are put on the thread that composes it (a deep thread, where
+/// the document needs one), since those settings are per thread.
+fn compose(request: PrintRequest, lookups: Option<(Vec<RetainedProfile>, std::sync::Arc<Cms>)>) -> Result<ComposedPrint> {
+    // The whole job runs on a deep thread where its document needs one, and is refused before anything is made where none
+    // can be started: the flattening of the job, and of the plates and previews it makes, never falls back to the caller's stack.
+    let source = std::sync::Arc::clone(&request.source);
+    let job = std::sync::Mutex::new(Some((request, lookups)));
+    let run = || match job.lock().ok().and_then(|mut slot| slot.take()) {
+        Some((request, Some((profiles, cms)))) => RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose_here(request))),
+        Some((request, None)) => compose_here(request),
+        None => Err(EngineError::Other("the print job was already taken".into())),
+    };
+    crate::cmd::rasterfx::on_deep_stack_refusing(&source, run).map_err(EngineError::Other)?
+}
+
+/// [`compose`] on the thread that runs it.
+fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {

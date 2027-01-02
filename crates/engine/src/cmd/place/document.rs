@@ -17,10 +17,11 @@
 //! the preview with a warning when it can't be ([`full_documents`]).
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
@@ -1939,13 +1940,13 @@ fn load_equal_file<'a>(
     key: &str,
     places: &EqualPlaces<'a>,
     at: (LinkBase<'_>, OutputSearch),
-    remaining: Option<&Cell<usize>>,
+    remaining: Option<&AtomicUsize>,
     art: super::super::links::OutputArt<'_>,
     staged: &mut PrimaryPlacements,
 ) -> Option<(&'a PlacedDocument, LoadedPlacedFile)> {
     let preview = d.images.get(key).filter(|blob| blob.is_proxy())?;
     let own = equal_files(places, key).next().filter(|p| p.key == key)?;
-    let budget = Cell::new(MAX_PLACED_READS);
+    let budget = AtomicUsize::new(MAX_PLACED_READS);
     let allowance = Some(remaining.unwrap_or(&budget));
     let mut exhausted = false;
     let mut others = equal_files(places, key).filter(|p| p.key != key);
@@ -1979,7 +1980,7 @@ fn recover_placed(
     sources: &Document,
     base: LinkBase<'_>,
     (warnings, files): (&mut Vec<String>, &mut ProfileNotes),
-    (remaining, pass): (Option<&Cell<usize>>, PlacementPass<'_>),
+    (remaining, pass): (Option<&AtomicUsize>, PlacementPass<'_>),
     art: super::super::links::OutputArt<'_>,
 ) {
     use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
@@ -2192,7 +2193,7 @@ fn load_placed_file(
     p: &PlacedDocument,
     preview: &ImageBlob,
     (base, search): (LinkBase<'_>, OutputSearch),
-    remaining: Option<&Cell<usize>>,
+    remaining: Option<&AtomicUsize>,
     art: super::super::links::OutputArt<'_>,
     exhausted: &mut bool,
 ) -> Option<LoadedPlacedFile> {
@@ -2200,7 +2201,7 @@ fn load_placed_file(
         *exhausted = true;
         return None;
     };
-    let budget = Cell::new(vectorcraft_doc::placed_document::MAX_PLACED_READS);
+    let budget = AtomicUsize::new(vectorcraft_doc::placed_document::MAX_PLACED_READS);
     let remaining = remaining.unwrap_or(&budget);
     let (link, bytes) = if preview.is_proxy() {
         let (path, bytes) = verified_placed_file(p, preview, base, search, remaining, exhausted)?;
@@ -2244,7 +2245,7 @@ fn load_placed_file(
         }
     }
     let blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: preview.proxy.clone(), file_font: Default::default() };
-    let (others, remaining) = (vec![], remaining.get());
+    let (others, remaining) = (vec![], remaining.load(Ordering::Relaxed));
     Some(LoadedPlacedFile::Document(Box::new(LoadedPlacedDocument { link, others, blob, art: opened, remaining, primaries: None })))
 }
 
@@ -2254,7 +2255,7 @@ fn stage_primary_placements(
     doc: &Document,
     sources: &Document,
     link: &LinkInfo,
-    remaining: &Cell<usize>,
+    remaining: &AtomicUsize,
     art: super::super::links::OutputArt<'_>,
 ) -> PrimaryPlacements {
     let mut staged = PrimaryPlacements::default();
@@ -2275,34 +2276,35 @@ fn stage_primary_placements(
 
 fn finish_placed_file<'c>(
     file: LoadedPlacedDocument,
-    copies: impl Iterator<Item = &'c PlacedDocument>,
+    copies: impl Iterator<Item = &'c PlacedDocument> + Send,
     base: LinkBase<'_>,
     (warnings, files): (&mut Vec<String>, &mut ProfileNotes),
-    remaining: Option<&Cell<usize>>,
+    remaining: Option<&AtomicUsize>,
     art: super::super::links::OutputArt<'_>,
 ) -> Option<RecoveredFile> {
     use super::super::links::{OutputImageCache, output_linked_images_with_cache};
 
     let _drawing = Drawing::enter()?;
     let LoadedPlacedDocument { link, others, blob, art: opened, remaining: saved_remaining, primaries } = file;
-    let budget = Cell::new(saved_remaining);
+    let budget = AtomicUsize::new(saved_remaining);
     let remaining = remaining.unwrap_or(&budget);
     let mut source = opened.doc;
     let mut sources = source.clone();
     sources.layers = opened.source_layers;
     let primaries = primaries.unwrap_or_else(|| stage_primary_placements(&source, &sources, &link, remaining, art));
     let prepared = {
-        let limited = Cell::new(false);
+        let limited = AtomicBool::new(false);
         let known = others.iter().chain([&link.path]).cloned().collect();
         let candidates = verified_copy_paths(copies, known, &blob.bytes, base, remaining, &limited);
-        let copies = RefCell::new((others, candidates.fuse()));
+        let copies = Mutex::new((others, candidates.fuse()));
         let alternate = |index| {
-            let (paths, candidates) = &mut *copies.borrow_mut();
+            let mut held = copies.lock().unwrap_or_else(PoisonError::into_inner);
+            let (paths, candidates) = &mut *held;
             if index == paths.len() {
                 if let Some(path) = candidates.next() {
                     paths.push(path);
-                } else if base.alternate.is_some_and(|parent| parent.limited.get()) {
-                    limited.set(true);
+                } else if base.alternate.is_some_and(|parent| parent.limited.load(Ordering::Relaxed)) {
+                    limited.store(true, Ordering::Relaxed);
                 }
             }
             paths.get(index).cloned()
@@ -2334,26 +2336,26 @@ fn finish_placed_file<'c>(
 /// copy's saved relative path and its original absolute path can identify the same source bytes.
 /// The paths in `tried` are not given.
 fn verified_copy_paths<'a, 'c: 'a>(
-    copies: impl Iterator<Item = &'c PlacedDocument> + 'a,
+    copies: impl Iterator<Item = &'c PlacedDocument> + Send + 'a,
     mut tried: HashSet<String>,
     bytes: &'a [u8],
     base: LinkBase<'a>,
-    remaining: &'a Cell<usize>,
-    limited: &'a Cell<bool>,
+    remaining: &'a AtomicUsize,
+    limited: &'a AtomicBool,
 ) -> impl Iterator<Item = String> + 'a {
     use super::super::links::{places, watch_output_file, watch_output_hash};
     use vectorcraft_doc::placed_document::note_path_hash_for_output;
 
-    let hash = std::cell::OnceCell::new();
+    let hash = OnceLock::new();
     copies
         .flat_map(move |p| places(&p.link, base))
         .filter(move |candidate| tried.insert(candidate.clone()))
         .map_while(move |candidate| {
-            let Some(next) = remaining.get().checked_sub(1) else {
-                limited.set(true);
+            let Some(next) = remaining.load(Ordering::Relaxed).checked_sub(1) else {
+                limited.store(true, Ordering::Relaxed);
                 return None;
             };
-            remaining.set(next);
+            remaining.store(next, Ordering::Relaxed);
             watch_output_file(&candidate);
             let shared = || hash.get_or_init(|| hash_bytes(bytes));
             if other_file_for_output(&candidate, |size, read| size == bytes.len() as u64 && read == shared()) {
@@ -2381,7 +2383,7 @@ fn verified_placed_file(
     preview: &ImageBlob,
     base: LinkBase<'_>,
     search: OutputSearch,
-    remaining: &Cell<usize>,
+    remaining: &AtomicUsize,
     exhausted: &mut bool,
 ) -> Option<(String, Vec<u8>)> {
     use super::super::links::{follow_from, matches_image_key, unread_preview_key, watch_output_hash};
@@ -2391,11 +2393,11 @@ fn verified_placed_file(
         unread_preview_key(&p.link, &preview.bytes).is_some_and(|key| matches_image_key(&p.key, &key_for(&key, p.page(), p.bounding, p.page_box)));
     let mut seen = HashSet::new();
     for path in search.places(&p.link, base).filter(|path| seen.insert(path.clone())) {
-        let Some(next) = remaining.get().checked_sub(1) else {
+        let Some(next) = remaining.load(Ordering::Relaxed).checked_sub(1) else {
             *exhausted = true;
             return None;
         };
-        remaining.set(next);
+        remaining.store(next, Ordering::Relaxed);
         super::super::links::watch_output_file(&path);
         // A file replaced on disk is not the one of any other page placed from it either.
         if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
@@ -2412,7 +2414,7 @@ fn verified_placed_file(
             return Some((path, bytes));
         }
     }
-    *exhausted = search != OutputSearch::Primary && base.alternate.is_some_and(|alternate| alternate.limited.get());
+    *exhausted = search != OutputSearch::Primary && base.alternate.is_some_and(|alternate| alternate.limited.load(Ordering::Relaxed));
     None
 }
 
@@ -2637,9 +2639,9 @@ fn needs_reinsert(d: &Document, parent: Option<NodeId>, index: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
@@ -2887,7 +2889,7 @@ mod tests {
         // How many copies have the bytes `wanted`, and how often the copy was read.
         let search = |wanted: &[u8]| {
             LINKED_TRIES.take();
-            let (remaining, limited) = (Cell::new(100), Cell::new(false));
+            let (remaining, limited) = (AtomicUsize::new(100), AtomicBool::new(false));
             let copies = std::iter::once(&copy);
             let found = verified_copy_paths(copies, HashSet::new(), wanted, LinkBase::file(None), &remaining, &limited).count();
             (found, LINKED_TRIES.take().iter().filter(|tried| std::path::Path::new(tried).is_file()).count())
