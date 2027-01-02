@@ -90,11 +90,13 @@ fn serving_pattern<'w>(
     sizes: &ImageSizes,
 ) -> Option<&'w WrittenPattern> {
     let serving = || written.iter().filter(|w| w.nesting.serves(nest) && w.art.serves(at) && w.in_mask.is_none_or(|m| m == in_mask));
-    // Past the limit, a definition for another tile size can serve in the same mask context.
+    // Past the limit, a definition for another tile size can serve in the same mask context. One that lacks
+    // nested art comes after all others.
     let best = serving().max_by(|a, b| {
         let fine = |w: &WrittenPattern| w.fine_for.min(stretch);
+        let whole = a.art.is_whole(at).cmp(&b.art.is_whole(at));
         let served = a.sampled.serves(sizes).cmp(&b.sampled.serves(sizes));
-        fine(a).total_cmp(&fine(b)).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
+        whole.then(fine(a).total_cmp(&fine(b))).then(served).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))
     });
     best.filter(|w| (w.fine_for >= stretch && w.sampled.serves(sizes)) || nest >= MAX_TILE_DEPTH || serving().count() >= MAX_IMAGE_SIZES)
 }
@@ -2820,6 +2822,31 @@ mod period_room_tests {
         assert_eq!(serves(&[written(Some(false), f64::INFINITY)]), [true, false]);
         assert_eq!(serves(&[written(Some(true), 2.0)]), [false, true]);
         assert_eq!(serves(&[written(None, 1.0)]), [false, false]);
+    }
+
+    /// When the file takes no more definitions, art uses a tile that lacks nested art only where no other
+    /// one is written.
+    #[test]
+    fn a_pattern_def_without_its_nested_art_is_used_last() {
+        let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+        let written = |id: &str, cut_at: Option<(u32, u32)>| WrittenPattern {
+            id: id.into(),
+            nesting: PatternNesting { at: 0, levels: 1 },
+            art: ArtNesting { cut_at, ..Default::default() },
+            fine_for: f64::INFINITY,
+            sampled: crate::export::SampledFor { canvas: None, page: None },
+            in_mask: None,
+        };
+        let used = |ids: &[(&str, Option<(u32, u32)>)], any_art: bool| {
+            let defs: Vec<_> = ids.iter().map(|(id, cut_at)| written(id, *cut_at)).collect();
+            let at = ArtPosition { any_art, ..Default::default() };
+            serving_pattern(&defs, 0, at, false, 2.0, &sizes).map(|w| w.id.clone())
+        };
+        let (cut, whole) = (("cut", Some((9, 0))), ("whole", None));
+        assert_eq!(used(&[cut, whole], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[whole, cut], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[cut], true).as_deref(), Some("cut"));
+        assert_eq!(used(&[cut], false), None);
     }
 }
 

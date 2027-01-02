@@ -623,6 +623,7 @@ fn a_knockout_group_that_stays_in_masks_blends_with_its_shadow_as_on_the_canvas(
         ("shadow", false, [0; 3]),
         ("shadow", true, [0; 3]),
         ("shadow of the group around it", false, [0; 3]),
+        ("shadow of the clipping group around it", false, [0; 3]),
         ("mask", false, over_backdrop),
         ("mask", true, [0, 200, 200]),
     ] {
@@ -640,6 +641,12 @@ fn a_knockout_group_that_stays_in_masks_blends_with_its_shadow_as_on_the_canvas(
         } else {
             if case != "shadow" {
                 group = Node::group(d.alloc_id(), vec![group.into()]);
+            }
+            if case == "shadow of the clipping group around it" {
+                let area = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+                let clip = Node::path(d.alloc_id(), area, Appearance::basic(Paint::None, Paint::None, 0.0));
+                group.children_mut().unwrap().insert(0, clip.into());
+                group.set_clips(true);
             }
             let params = serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 100});
             group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });

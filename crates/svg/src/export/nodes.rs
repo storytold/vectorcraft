@@ -78,24 +78,24 @@ struct WrittenSymbol {
 pub(super) struct ArtNesting {
     /// Where the definition lacks art that was nested too deep ([`Writer::art_cut`]): how many symbols and
     /// inline graphics it was written in.
-    cut_at: Option<(u32, u32)>,
+    pub(super) cut_at: Option<(u32, u32)>,
     /// How many instances are in one another there, also through the definitions it shares, counted from
     /// the object that uses the definition, which can be one itself. 0 where the definition has no instance.
-    symbols: u32,
+    pub(super) symbols: u32,
     /// How many levels of inline graphics are in the definition, counted in the same way.
-    inlines: u32,
+    pub(super) inlines: u32,
 }
 
 /// Where a `<symbol>` or `<pattern>` definition is used.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ArtPosition {
     /// The symbols and inline graphics around it.
-    symbols: u32,
-    inlines: u32,
+    pub(super) symbols: u32,
+    pub(super) inlines: u32,
     /// How many symbols may be around an instance ([`Writer::max_symbol_nest`]).
-    most_symbols: u32,
+    pub(super) most_symbols: u32,
     /// Whether a definition that lacks art is used here too, as the file takes no more definitions.
-    any_art: bool,
+    pub(super) any_art: bool,
 }
 
 impl ArtNesting {
@@ -105,10 +105,15 @@ impl ArtNesting {
         symbols_fit && (self.inlines == 0 || at.inlines + self.inlines <= MAX_INLINE_NEST)
     }
 
-    /// Whether the definition is used `at` a position: it fits there, and another one written there would
-    /// not hold more art.
+    /// Whether another definition written `at` a position would not hold more art.
+    pub(super) fn is_whole(&self, at: ArtPosition) -> bool {
+        self.cut_at.is_none_or(|(s, i)| at.symbols >= s && at.inlines >= i)
+    }
+
+    /// Whether the definition can be used `at` a position: it fits there, and is whole there or the file
+    /// takes no more definitions.
     pub(super) fn serves(&self, at: ArtPosition) -> bool {
-        self.fits(at) && (at.any_art || self.cut_at.is_none_or(|(s, i)| at.symbols >= s && at.inlines >= i))
+        self.fits(at) && (at.any_art || self.is_whole(at))
     }
 
     /// Whether the file takes no more definitions and each of those in `written` nests too deep `at` a
@@ -4409,9 +4414,10 @@ impl Writer<'_> {
                 let (element, hidden_fill) = self.clip_fill(n, fill.as_deref(), &rest, &mut shared);
                 let start = self.body.trim_end().len().saturating_sub(1);
                 self.wrapped = member_over_nothing(n, isolated, &self.clip_regions);
+                self.blends_on_import = self.wrapped && on_import && !n.knocks_out(self.knockout);
                 self.group_children(n, &rest, None, element);
                 self.insert_after_tag(start, &hidden_fill);
-                self.wrapped = false;
+                (self.wrapped, self.blends_on_import) = (false, false);
                 // The wrapper carries the isolation of the knockout group: mark that it is export's.
                 if let Some(at) = wrapper
                     && self.body.get(start..).is_some_and(|art| art.starts_with(&KnockoutMark::Group { isolate: false }.attr()))
@@ -4718,7 +4724,7 @@ impl Writer<'_> {
         let serves = |w: &WrittenSymbol| in_context(w) && w.art.serves(at);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
+        if let Some(written) = written_symbol(defs, variant, &sizes, text_left, at, serves) {
             self.canvas_space.images.count(&written.sampled);
             let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
@@ -4946,20 +4952,24 @@ impl Writer<'_> {
 /// of the regular definitions or those for live filters (`variant`), else one of the others that no
 /// filter changes. `serves` tells which of them fit where the instance is. Once there are
 /// [`MAX_IMAGE_SIZES`] of these, or there is no room for more text (`text_left`), the definition with
-/// the best sampling for the requested size stands in.
+/// the best sampling for the requested size stands in. One that lacks nested art an instance `at` its
+/// position can have comes after all others.
 fn written_symbol<'w>(
     defs: &'w [Vec<WrittenSymbol>; 2],
     variant: usize,
     sizes: &ImageSizes,
     text_left: bool,
+    at: ArtPosition,
     serves: impl Fn(&WrittenSymbol) -> bool,
 ) -> Option<&'w WrittenSymbol> {
     let fitting = || defs[variant].iter().chain(defs[1 - variant].iter().filter(|w| !w.filter_dependent)).filter(|w| serves(w));
-    let own = fitting().find(|w| w.sampled.serves(sizes));
-    own.or_else(|| {
+    let sampled = || fitting().filter(|w| w.sampled.serves(sizes));
+    let stand_in = || {
         let full = !text_left || fitting().count() >= MAX_IMAGE_SIZES;
-        full.then(|| fitting().max_by(|a, b| a.sampled.fallback_cmp(&b.sampled, sizes)))?
-    })
+        let rank = |w: &WrittenSymbol| (w.art.is_whole(at), w.sampled.serves(sizes));
+        full.then(|| fitting().max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.sampled.fallback_cmp(&b.sampled, sizes))))?
+    };
+    sampled().find(|w| w.art.is_whole(at)).or_else(stand_in).or_else(|| sampled().next())
 }
 
 /// How many times its own size along x and along y `a` draws a symbol at. 1 stands for a length that is
@@ -5824,6 +5834,36 @@ mod symbol_copy_tests {
         SYMBOL_TEXT_LIMIT.set(whole);
         let warned = out.warnings.iter().any(|w| w == SYMBOL_TEXT);
         (out, warned)
+    }
+
+    /// When the file takes no more definitions, an instance uses one that lacks nested art only where no
+    /// other one is written.
+    #[test]
+    fn a_symbol_definition_without_its_nested_art_is_used_last() {
+        let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+        let written = |id: &str, cut_at: Option<(u32, u32)>| WrittenSymbol {
+            id: id.into(),
+            filter_dependent: false,
+            nodes: 0,
+            nesting: PatternNesting { at: 0, levels: 0 },
+            in_link: false,
+            links: None,
+            sampled: crate::export::SampledFor { canvas: None, page: None },
+            in_mask: None,
+            copies: 0,
+            masks: vec![],
+            art: ArtNesting { cut_at, ..Default::default() },
+        };
+        let used = |ids: &[(&str, Option<(u32, u32)>)], any_art: bool| {
+            let defs: [Vec<WrittenSymbol>; 2] = [ids.iter().map(|(id, cut_at)| written(id, *cut_at)).collect(), vec![]];
+            let at = ArtPosition { any_art, ..Default::default() };
+            written_symbol(&defs, 0, &sizes, false, at, |w| w.art.serves(at)).map(|w| w.id.clone())
+        };
+        let (cut, whole) = (("cut", Some((MAX_SYMBOL_NEST, 0))), ("whole", None));
+        assert_eq!(used(&[cut, whole], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[whole, cut], true).as_deref(), Some("whole"));
+        assert_eq!(used(&[cut], true).as_deref(), Some("cut"));
+        assert_eq!(used(&[cut], false), None);
     }
 
     /// At the text limit, an instance in too many others for its symbol's definition is left out.
