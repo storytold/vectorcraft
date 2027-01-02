@@ -118,6 +118,17 @@ impl Session {
         }
     }
 
+    /// Stops watching the effects at `slots`, which a step that Undo took back had put there. Canceling the open
+    /// undo group of their document watches them again only when the step was the group's own (`group_step`):
+    /// it leaves an older step undone.
+    pub(crate) fn undo_effect_watches(&mut self, slots: &[EffectSlot], group_step: bool) {
+        self.end_effect_watches(slots);
+        let uid = slots.first().filter(|_| !group_step).map(|slot| slot.0);
+        if let Some(g) = self.docs.iter_mut().find(|st| Some(st.uid) == uid).and_then(|st| st.undo_group.as_mut()) {
+            g.effect_watches.extend(slots.iter().map(|slot| (*slot, None)));
+        }
+    }
+
     /// Keeps `before`, the watch that `slot` had until now, for a cancel of the open undo group of its document.
     /// The first one kept in a group is the one from before the group.
     fn keep_for_cancel(&mut self, slot: EffectSlot, before: Option<EffectWatch>) {

@@ -235,7 +235,8 @@ impl Session {
             isolation_changes: st.isolation_changes,
             transform_again,
             new_type,
-            effect_watches: HashMap::new(),
+            // A cancel also takes back what the step replaced before the group opened.
+            effect_watches: newest.replaced_effects.iter().map(|slot| (*slot, None)).collect(),
         });
         true
     }

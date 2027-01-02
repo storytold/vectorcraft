@@ -630,8 +630,8 @@ pub struct UndoGroup {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The character settings for new type when the group began, which a cancel puts back.
     pub(crate) new_type: NewTypeStart,
-    /// The watches from before the group at the places where one began or ended in it (`None`: the effect there
-    /// was not watched), which a cancel puts back.
+    /// The watches that a cancel puts back, at the places where one began or ended in the group. `None` leaves the
+    /// effect there unwatched: it was not watched before the group, or Undo of an older step put it there.
     pub(crate) effect_watches: std::collections::HashMap<crate::EffectSlot, Option<crate::EffectWatch>>,
 }
 

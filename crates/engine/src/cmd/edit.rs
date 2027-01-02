@@ -1072,7 +1072,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
-    s.end_effect_watches(&e.replaced_effects);
+    s.undo_effect_watches(&e.replaced_effects, group_step);
     s.script_style_trail.relinked = true;
     Ok(json!({ "undone": label, "name": name }))
 }
