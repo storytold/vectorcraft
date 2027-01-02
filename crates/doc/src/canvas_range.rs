@@ -141,6 +141,17 @@ fn reach(n: &Node, far: &impl Fn(&Node) -> bool) -> Option<Picked> {
     (!inner.is_empty()).then_some(Picked(inner))
 }
 
+/// The box around the visible objects in `nodes` that have finite bounds. What clips its objects is measured whole.
+fn shown_extent(nodes: &[Arc<Node>]) -> Option<Rect> {
+    nodes.iter().filter(|n| n.visible && !n.is_guide()).fold(None, |extent, n| {
+        let bounds = match clipping(n) {
+            Some(false) => shown_extent(n.children().map(Vec::as_slice).unwrap_or_default()),
+            _ => n.geometric_bounds().filter(|r| rect_in_range(*r, f64::MAX)),
+        };
+        craft_geom::union_opt(extent, bounds)
+    })
+}
+
 /// Does `n`, whose objects beyond the canvas are `found`, clip by a path that reaches beyond it?
 /// Then the path and the objects it clips go together, so no other object becomes the clipping
 /// path.
@@ -359,7 +370,8 @@ impl Document {
             return self.bring_within_a_canvas();
         }
         let art = self.finite_extent();
-        let frame = if placement.framed { self.artboards.first().map(|a| a.rect).or(art) } else { art };
+        let board = self.artboards.first().map(|a| a.rect).filter(|_| placement.framed);
+        let frame = board.or_else(|| shown_extent(&self.layers)).or(art);
         let fits = frame.is_none_or(|frame| {
             if !rect_in_range(frame, f64::MAX) {
                 return false;
@@ -538,6 +550,17 @@ mod tests {
                 assert_eq!(d.artboards[0].rect, board, "{what}");
             }
         }
+    }
+
+    /// The visible art alone sets the scale, which puts the hidden object past the limit.
+    #[test]
+    fn hidden_far_art_is_removed_from_a_document_to_place() {
+        let mut hidden = rect(11, 3e9);
+        Arc::make_mut(&mut hidden).visible = false;
+        let mut d = doc(vec![rect(10, 0.0), hidden]);
+        let notes = d.bring_within_a_canvas_to_place(ArtPlacement { framed: false, into: Some(Size::new(100.0, 100.0)), limit: MAX_COORD });
+        assert_eq!(notes, BeyondCanvas { objects: 1, canvas: CanvasKind::Infinite, ..Default::default() }.notes());
+        assert_eq!(ids(&d).len(), 2, "the layer and the visible object");
     }
 
     #[test]

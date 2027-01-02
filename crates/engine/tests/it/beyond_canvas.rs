@@ -195,13 +195,40 @@ fn a_placed_file_keeps_far_art_that_fits_where_it_goes() {
     }
 }
 
+/// Replace gives the new art the scale of the placed document it replaces, here 1%.
+#[test]
+fn art_too_large_for_the_canvas_replaces_a_document_placed_small() {
+    let dir = vectorcraft_testkit::TempDir::new("replaced-small");
+    let path = dir.join("small.pdf");
+    std::fs::write(&path, crate::lossy_overwrite::pdf_drawing("10 10 80 80 re f")).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("file.place", &json!({"path": path, "link": true, "rect": [0, 0, 1, 1]})).unwrap();
+    let large = drawing(100.0, r#"<rect x="3000000000" y="3000000000" width="10240000" height="10240000"/>"#);
+    let data = vectorcraft_format::base64_encode(large.as_bytes());
+    let reply = s.execute("file.place", &json!({"name": "large.svg", "dataBase64": data, "replace": true})).unwrap();
+    assert_eq!((objects(&s), canvas_notes(&reply)), (1, vec![]));
+    let bounds = s.doc().unwrap().doc.art_bounds().unwrap();
+    assert!((bounds.width() - 102_400.0).abs() < 1.0, "{bounds:?}");
+}
+
+/// A group of hidden art can still be edited, so it is pasted when another object is removed.
+#[test]
+fn hidden_art_is_pasted_without_the_art_beyond_the_canvas() {
+    let hidden = r#"<g id="kept"><rect id="hidden" display="none" x="5" y="5" width="10" height="10"/></g>"#;
+    let svg = drawing(100.0, &format!(r#"{hidden}<rect x="3000000000" width="1024" height="10"/>"#));
+    let reply = Session::new().execute("clipboard.importSvg", &json!({"svg": svg, "center": [0, 0]})).unwrap();
+    assert_eq!(canvas_notes(&reply), removed(1));
+    assert_eq!(reply["count"], json!(1));
+}
+
 #[test]
 fn a_file_with_all_its_art_beyond_the_canvas_tells_why_nothing_is_pasted() {
     let svg = drawing(100.0, r#"<rect x="3000000000" width="1024" height="10"/>"#);
     let pdf = vectorcraft_format::base64_encode(crate::lossy_overwrite::pdf_drawing("3000000000 10 1024 20 re f").as_bytes());
     for (command, params) in [("clipboard.importSvg", json!({"svg": svg})), ("clipboard.importPdf", json!({"dataBase64": pdf}))] {
         let error = Session::new().execute(command, &params).unwrap_err().to_string();
-        assert!(removed(1).iter().any(|note| error.contains(note)), "{command}: {error}");
+        assert!(error.contains(&removed(1).concat()), "{command}: {error}");
     }
 }
 

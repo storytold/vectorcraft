@@ -1381,7 +1381,13 @@ fn empty_import(clip: &Clipboard, warnings: &[String]) -> bool {
         || (warnings.iter().any(|note| {
             vectorcraft_doc::BeyondCanvas::is_removal(note)
                 && note.split_ascii_whitespace().nth(1).is_some_and(|kind| matches!(kind, "object" | "objects"))
-        }) && clip.nodes.iter().all(|node| node.adds_no_selection_bounds(false)))
+        }) && clip.nodes.iter().all(|node| !node.shows_art() && only_clips(node)))
+}
+
+/// Whether `node` is a group that holds nothing besides clipping paths.
+fn only_clips(node: &Node) -> bool {
+    let path = node.clipping_path_index();
+    node.children().is_some_and(|members| members.iter().enumerate().all(|(i, member)| Some(i) == path || only_clips(member)))
 }
 
 /// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted

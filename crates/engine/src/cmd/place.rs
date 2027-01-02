@@ -2122,6 +2122,13 @@ fn replace_xf(d: &Document, old: &Node, natural: Rect, image_xf: bool, new_image
     Affine::translate(c - natural.center())
 }
 
+/// The most that [`replace_xf`] scales a distance along an axis when art replaces `old`.
+fn replaced_scale(d: &Document, old: &Node) -> f64 {
+    let [a, b, c, e, _, _] = replace_xf(d, old, Rect::ZERO, true, false).as_coeffs();
+    let scale = (a.abs() + c.abs()).max(b.abs() + e.abs());
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
 /// The object [`replace_xf`] measures when Replace swaps `old`: an image alone in a clip group (as
 /// a PSD or PSB file's clipping path places it, [`fileio::file_clipped`]) when the new art is a
 /// raster or DCS image (`new_image`), except a DCS file's plates; else `old` itself.
@@ -2219,6 +2226,9 @@ pub struct PlaceJob {
     target: Option<Rect>,
     /// The destination coordinate limit when the file is read.
     limit: f64,
+    /// That limit in the coordinates of the file: with Replace, divided by the scale of the object
+    /// replaced ([`replaced_scale`]).
+    art_limit: f64,
     /// Color Settings' policies for the image it embeds in the document, with the document's color
     /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
@@ -2322,7 +2332,7 @@ impl PlaceJob {
     /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, PsdPlaceInfo, Option<fileio::InkColors>)> {
         let given = self.file.as_ref().map(KeptFile::given);
-        let read = || load_sliced(&self.params, PLACE, self.target, true, given, self.limit, Some(&self.xrefs));
+        let read = || load_sliced(&self.params, PLACE, self.target, true, given, self.art_limit, Some(&self.xrefs));
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (mut loaded, psd) = read?;
         if let Some(link) = &mut loaded.link {
@@ -2803,6 +2813,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
+    let art_limit = replaced.as_ref().map_or(limit, |old| limit / replaced_scale(&st.doc, old));
     let policies = fileio::ImagePolicies::of(&st.doc);
     Ok(PlaceJob {
         doc: st.uid,
@@ -2813,6 +2824,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         parent_state: parent.map(|parent| ParentState::new(st, parent)),
         target: board_at(&st.doc, at),
         limit,
+        art_limit,
         policies,
         file: None,
         reads_path: false,
