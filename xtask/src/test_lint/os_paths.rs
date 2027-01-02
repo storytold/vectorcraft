@@ -3,8 +3,9 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::flow::{Callable, callables, closure_around, runs, value_runs};
 use super::loops::loops;
 use super::shared_process::{Scope, scope_at, type_head};
 use super::short_limit::arms;
@@ -166,7 +167,7 @@ struct Value {
     /// Such a list without items so far.
     empty: bool,
     /// What is known about each item of a tuple or a list that the code writes out, in their order. There are none
-    /// when no item is a text of a path or of a reply, and when the places of the items are not known.
+    /// when no item is or has a text of a path or of a reply, and when the places of the items are not known.
     items: Vec<Value>,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
@@ -323,6 +324,8 @@ struct Source<'a> {
     excluded: Vec<(usize, usize)>,
     branches: Vec<Branch>,
     constants: OnceCell<Constants>,
+    /// The functions and the named closures of the file.
+    callables: OnceCell<Vec<Callable>>,
 }
 
 struct Constants {
@@ -377,6 +380,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             excluded,
             branches,
             constants: OnceCell::new(),
+            callables: OnceCell::new(),
         };
         let runs_on_windows = |at: usize| {
             let off = |p: &str| cfg_value_in_build(p, &target, test_build) == Some(false);
@@ -616,41 +620,81 @@ impl Source<'_> {
     fn local(&self, name: &[u8], at: usize, locals: &[Local]) -> Value {
         let Some(own) = locals.iter().rposition(|l| l.name.as_bytes() == name && l.holds_at(at)) else { return Value::default() };
         let l = &locals[own];
-        if !l.value.known() {
-            return Value::default();
-        }
-        let body = &self.m[l.body.0..=l.body.1];
-        let active = |offset| self.active(l.body.0 + offset);
-        let shadowed = let_binding_for(body, name, at - l.body.0, &active)
-            .max(inner_binding(body, &l.name, at - l.body.0))
-            .is_some_and(|inner| l.body.0 + inner > l.from);
-        if shadowed {
+        if !l.value.known() || self.is_shadowed(l, at) {
             return Value::default();
         }
         let mut value = value_at(locals, own, at);
-        if !value.items.is_empty() && self.changes_items(name, l.from, at) {
-            value.items.clear();
+        if !value.items.is_empty() {
+            let changes = self.item_changes(l, at);
+            if !changes.is_empty() {
+                value.items.clear();
+                value.comes_from(changes);
+            }
         }
         value
     }
 
-    /// Whether the code in `from..to` can put other items in the places of the list `name`: with a method that is not
-    /// known to only read it, as `reverse` or `get_mut`, with `name[0] = text;`, or through a `&mut name`.
-    fn changes_items(&self, name: &[u8], from: usize, to: usize) -> bool {
-        let m = &self.m;
+    /// Whether the name of `local` is that of another local at `at`, which got its value after this one did.
+    fn is_shadowed(&self, local: &Local, at: usize) -> bool {
+        let start = local.body.0;
+        let body = &self.m[start..=local.body.1];
+        let active = |offset| self.active(start + offset);
+        let inner = let_binding_for(body, local.name.as_bytes(), at - start, &active).max(inner_binding(body, &local.name, at - start));
+        inner.is_some_and(|inner| start + inner > local.from)
+    }
+
+    /// The code before `until` that can put other items in the places of the list in `local`, with what it depends on
+    /// to run: a method that is not known to only read the list, as `reverse` or `get_mut`, `name[0] = text;`, or a
+    /// `&mut name`.
+    fn item_changes(&self, local: &Local, until: usize) -> Vec<(usize, usize)> {
+        let (m, name) = (&self.m, local.name.as_bytes());
         let only_reads = |method: &[u8]| [SAME_ITEMS, LISTED, ONE_ITEM, KEPT, PER_ITEM, LOOKS].iter().any(|known| known.contains(&method));
-        words(m, name, from, to).into_iter().any(|at| {
+        let is_change = |&at: &usize| {
             let next = skip_ws(m, at + name.len());
             let is_changed = match m.get(next) {
                 Some(b'.') => {
                     let (start, end) = name_at(m, skip_ws(m, next + 1));
                     !only_reads(&m[start..end])
                 }
-                Some(b'[') => skip_ws(m, statement_start(m, from, at)) == at,
+                Some(b'[') => skip_ws(m, statement_start(m, local.from, at)) == at,
                 _ => false,
             };
             is_changed || m[..at].trim_ascii_end().ends_with(b"&mut")
-        })
+        };
+        // Not a field of the name, nor a local of a function in the body.
+        let is_own = |&at: &usize| {
+            let head = m[..at].trim_ascii_end();
+            let is_field = head.ends_with(b".") && !head.ends_with(b"..");
+            !is_field && self.function(at).is_some_and(|(_, open, _)| open == local.body.0) && !self.is_shadowed(local, at)
+        };
+        let changes = words(m, name, local.from, until).into_iter().filter(is_change).filter(is_own);
+        changes.flat_map(|at| self.runs_until(at, until, local.decl, &mut BTreeSet::new())).collect()
+    }
+
+    /// The code at `at` and the conditions around it when it can run before `until`, and for code in a closure also
+    /// what runs the closure. There is none when nothing runs it before, or only in another branch than that of
+    /// `until`. `decl` is where the local is declared that the code changes, and `seen` has the code looked at.
+    fn runs_until(&self, at: usize, until: usize, decl: usize, seen: &mut BTreeSet<usize>) -> Vec<(usize, usize)> {
+        let m = &self.m;
+        if !self.active(at) || !seen.insert(at) || in_regions(&self.other_branches(at, decl), until) {
+            return vec![];
+        }
+        let all = self.callables.get_or_init(|| callables(m));
+        let mut found = vec![];
+        match closure_around(m, all, at).filter(|(span, _)| !(span.0 <= until && until <= span.1)) {
+            None if until <= at => return vec![],
+            None => {}
+            Some((span, own)) => {
+                let calls = own.map_or_else(|| value_runs(self.file, all, span, 0), |own| runs(self.file, all, own));
+                found.extend(calls.into_iter().flat_map(|call| self.runs_until(call, until, decl, seen)));
+                if found.is_empty() {
+                    return vec![];
+                }
+            }
+        }
+        found.push((at, at + m[at..return_operand_end(m, at)].trim_ascii_end().len()));
+        found.extend(self.branch_gates(at));
+        found
     }
 
     /// The string literals in the code of `from..to` that this Windows build can run: where each starts, and its text.
@@ -751,7 +795,8 @@ impl Source<'_> {
         let has = |is: &dyn Fn(&Value) -> bool| values.iter().any(is);
         let mixed = list && has(&|value| value.shared) && has(&Value::is_not_shared);
         let partly = has(&|value| value.partly) || mixed && (has(&|value| value.text && !value.shared) || !self.in_json(open));
-        let items = if has(&|value| value.shared || value.is_not_shared()) { values.clone() } else { vec![] };
+        // An item can be a tuple that has such a text among its own items.
+        let items = if has(&|value| value.shared || value.is_not_shared() || !value.items.is_empty()) { values.clone() } else { vec![] };
         let (texts, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|value| value.text || value.shared);
         let all = texts.into_iter().reduce(Value::either).or_else(|| others.into_iter().filter(|_| list).reduce(Value::either));
         let all = all.unwrap_or_default();
@@ -1817,7 +1862,7 @@ fn element_names(pattern: &[u8]) -> Vec<(String, Option<usize>)> {
 }
 
 /// The bodies of the closures in `m` from `from`.
-fn closure_bodies(m: &[u8], from: usize) -> Vec<(usize, usize)> {
+pub(super) fn closure_bodies(m: &[u8], from: usize) -> Vec<(usize, usize)> {
     closure_spans(m, from).into_iter().map(|(_, body, close)| (body, close)).collect()
 }
 
@@ -1915,7 +1960,7 @@ fn operand_boundary(m: &[u8], from: usize, backward: bool) -> usize {
 }
 
 /// The exclusive end of a return operand, including balanced block expressions.
-fn return_operand_end(m: &[u8], mut at: usize) -> usize {
+pub(super) fn return_operand_end(m: &[u8], mut at: usize) -> usize {
     while let Some(&c) = m.get(at) {
         match c {
             b';' | b',' | b')' | b']' | b'}' => return at,
@@ -2016,6 +2061,13 @@ mod tests {
     /// [`hits_in`] for a test with `body` from line 3.
     fn in_test(body: &str) -> Vec<(usize, &'static str)> {
         hits_in("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"))
+    }
+
+    /// The lines from 3 to 11 whose change counts as a change of the `path-text` hit in a test with `body` from line 3.
+    fn counted(body: &str) -> Vec<usize> {
+        let hits = lint_file("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"), &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        (3..12).filter(|&line| touches(hit, Some(&[line].into()))).collect()
     }
 
     #[test]
@@ -2284,11 +2336,6 @@ mod tests {
     /// The literal that gives a path its names counts as a part of the hit, and so does each `push` that can.
     #[test]
     fn a_hit_depends_on_the_names_that_a_path_is_joined_with() {
-        let counted = |body: &str| {
-            let hits = lint_file("crates/x/src/tests.rs", &format!("#[test]\nfn t() {{\n    {body}\n}}\n"), &Ctx::default());
-            let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
-            (3..12).filter(|&line| touches(hit, Some(&[line].into()))).collect::<Vec<usize>>()
-        };
         let compared = "assert_eq!(shown, p.to_string_lossy());";
         let pushed = format!("let suffix = \"sub/a.png\";\n    keep();\n    let mut p = PathBuf::from(&root);\n    p.push(suffix);\n    {compared}");
         assert_eq!(counted(&pushed), [3, 5, 6, 7]);
@@ -2545,14 +2592,55 @@ use nested::STEM;
             ("actual[1] = portable_path(&s);", vec![(5, "path-text")]),
             ("turn(&mut actual);", vec![(5, "path-text")]),
             ("let first = actual.get_mut(0).unwrap(); *first = s.display().to_string();", vec![(5, "path-text")]),
+            ("let mut turn = || actual.reverse(); turn();", vec![(5, "path-text")]),
+            ("run(|| actual.reverse());", vec![(5, "path-text")]),
             ("keep(&actual);", vec![]),
             ("keep(actual.len());", vec![]),
+            // Code that does not run on Windows or at all, and another value of the name.
+            ("if cfg!(unix) { actual.reverse(); }", vec![]),
+            ("let _turn = || actual.reverse();", vec![]),
+            ("let turn = || actual.reverse(); drop(turn);", vec![]),
+            ("{ let mut actual = names(); actual.reverse(); }", vec![]),
+            ("fn turn(actual: &mut [String]) { actual.reverse(); }", vec![]),
+            ("reply.actual.reverse();", vec![]),
         ] {
             let changed = format!("let mut actual = {same};\n    {change}\n    assert_eq!(actual, {other});");
             assert_eq!(in_test(&changed), hits, "{change}");
         }
         let turned = format!("let actual: Vec<_> = {same}.into_iter().rev().collect();\n    assert_eq!(actual, {other});");
         assert_eq!(in_test(&turned), hit);
+        let beside = format!("let mut actual = {same};\n    if web {{ actual.reverse(); }} else {{ assert_eq!(actual, {other}); }}");
+        assert_eq!(in_test(&beside), [], "the change is in the other branch");
+    }
+
+    /// The code that changes the places of the items counts as a part of the hit, and so does what runs it.
+    #[test]
+    fn a_hit_depends_on_the_change_of_a_list() {
+        for (change, lines) in [
+            ("keep();\n    actual.reverse();\n    keep();", vec![3, 5, 7]),
+            ("let mut turn = || actual.reverse();\n    keep();\n    turn();", vec![3, 4, 6, 7]),
+            ("if web {\n        actual.reverse();\n    }", vec![3, 4, 5, 7]),
+            ("keep();\n    if cfg!(unix) { actual.reverse(); }\n    actual.swap(0, 1);", vec![3, 6, 7]),
+        ] {
+            let list = "let mut actual = [portable_path(&p), q.to_string_lossy().into_owned()];";
+            let compared = "assert_eq!(actual, [portable_path(&r), s.to_string_lossy().into_owned()]);";
+            assert_eq!(counted(&format!("{list}\n    {change}\n    {compared}")), lines, "{change}");
+        }
+    }
+
+    /// A tuple in a tuple or a list is compared item by item, also when a local has the outer one.
+    #[test]
+    fn path_text_compares_the_items_of_a_tuple_in_a_local() {
+        let reply = "reply[\"path\"].as_str().unwrap().to_owned()";
+        for (list, want, hits) in [
+            (format!("(({reply}, 3), 4)"), "((portable_path(&p), 3), 4)", vec![(4, "path-text")]),
+            (format!("(({reply}, 3), 4)"), "((name, 3), size(&portable_path(&p)))", vec![]),
+            (format!("(4, (3, ({reply}, 2)))"), "(4, (3, (portable_path(&p), 2)))", vec![(4, "path-text")]),
+            (format!("vec![({reply}, 3)]"), "[(portable_path(&p), 3)]", vec![(4, "path-text")]),
+            (format!("[({reply}, portable_path(&q))]"), "[(name, portable_path(&p))]", vec![]),
+        ] {
+            assert_eq!(in_test(&format!("let actual = {list};\n    assert_eq!(actual, {want});")), hits, "{list}, {want}");
+        }
     }
 
     /// A side that is from `portable_path` in one case only is not the same on every system.

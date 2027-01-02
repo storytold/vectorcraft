@@ -2,8 +2,8 @@
 
 use super::flow::Span;
 use super::{
-    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, is_ident, is_test_file, let_binding, let_pattern_end, loop_open, matching, norm,
-    norm_words, pattern_names, skip_ws, statement_end, words,
+    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, integer_literal, is_ident, is_test_file, let_binding, let_pattern_end, loop_open,
+    matching, norm, norm_words, pattern_names, skip_ws, statement_end, words,
 };
 
 /// A `for`, `while` or `loop`.
@@ -74,16 +74,36 @@ impl Loop {
         self.counted.then(|| list_start(m, self.start + "for".len())).flatten()
     }
 
-    /// Whether the code says how often the loop runs: a `for` over an array or a range written out,
-    /// or over a constant.
-    pub(super) fn is_fixed(&self, m: &[u8]) -> bool {
-        let Some(over) = self.over(m) else { return false };
-        let over = norm_words(&m[over..self.open]);
+    /// What a `for` goes over, without the methods of [`SAME_LENGTH`] and the parentheses around it.
+    fn list(&self, m: &[u8]) -> Option<String> {
+        let over = norm_words(&m[self.over(m)?..self.open]);
         let mut over = over.trim_start_matches('&');
         while let Some(list) = SAME_LENGTH.iter().find_map(|method| over.strip_suffix(method)) {
             over = list;
         }
-        let over = over.strip_prefix('(').and_then(|o| o.strip_suffix(')')).unwrap_or(over);
+        Some(over.strip_prefix('(').and_then(|o| o.strip_suffix(')')).unwrap_or(over).to_owned())
+    }
+
+    /// Whether the code shows that the loop has a pass: a `loop`, or a `for` over an array written out with at least
+    /// one item.
+    pub(super) fn has_pass(&self, m: &[u8]) -> bool {
+        let Some(list) = self.list(m) else { return is_word(m, self.start, b"loop") };
+        if !list.starts_with('[') || matching(list.as_bytes(), 0) != Some(list.len() - 1) {
+            return false;
+        }
+        let items = list[1..list.len() - 1].trim();
+        // `[item; 3]` has the number of its items after the `;`.
+        match items.get(statement_end(items.as_bytes(), 0) + 1..) {
+            Some(count) => integer_literal(count.trim()).is_some_and(|count| count > 0),
+            None => !items.is_empty(),
+        }
+    }
+
+    /// Whether the code says how often the loop runs: a `for` over an array or a range written out,
+    /// or over a constant.
+    pub(super) fn is_fixed(&self, m: &[u8]) -> bool {
+        let Some(over) = self.list(m) else { return false };
+        let over = over.as_str();
         // `[a, b]`, but not `[a].into_iter().chain(items)`.
         if over.starts_with('[') {
             return matching(over.as_bytes(), 0) == Some(over.len() - 1);
@@ -284,6 +304,30 @@ mod tests {
         ] {
             let (one, m) = only(src);
             assert!(!one.is_fixed(m), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_loop_over_an_array_with_an_item_has_a_pass() {
+        for (src, has_pass) in [
+            ("for x in [a] {}", true),
+            ("for x in &[a, b] {}", true),
+            ("for (i, x) in [a, b].iter().enumerate() {}", true),
+            ("for x in [a; 3] {}", true),
+            ("for x in [[0; 0]; 2usize] {}", true),
+            ("for x in [[0; 0], [0; 0]] {}", true),
+            ("loop {}", true),
+            ("for x in [] {}", false),
+            ("for x in [a; 0] {}", false),
+            ("for x in [a; 0_usize] {}", false),
+            // The number of items is not known here.
+            ("for x in [a; COUNT] {}", false),
+            ("for x in [a, b].iter().filter(is_new) {}", false),
+            ("for x in items {}", false),
+            ("while more() {}", false),
+        ] {
+            let (one, m) = only(src);
+            assert_eq!(one.has_pass(m), has_pass, "{src}");
         }
     }
 
