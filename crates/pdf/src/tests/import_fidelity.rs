@@ -2120,6 +2120,24 @@ fn a_transfer_function_read_only_at_its_ends_is_noted() {
     assert!(noted(crate::import_transfer::MAX_READS));
 }
 
+/// A luminosity mask used in an alpha mask and again in a luminosity mask has its transfer function read
+/// once, so the last function that is read in full serves both.
+#[test]
+fn a_transfer_function_in_an_alpha_mask_is_not_read_again_outside_it() {
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
+    let group = stream(form, "0.5 g 0 0 50 50 re f");
+    let arch = stream("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 1 exch sub mul 4 mul }");
+    let inner = format!("/GS0 << /SMask << /Type /Mask /S /Luminosity /TR {} 0 R /G {g} 0 R >> >>", g + 1);
+    let masked = stream(&format!("{form} /Resources << /ExtGState << {inner} >> >>"), "/GS0 gs 0.5 g 0 0 100 100 re f");
+    let state = |name: &str, kind: &str| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {} 0 R >> >>", g + 2);
+    let resources = format!("/ExtGState << {inner} {} {} >>", state("GS1", "Alpha"), state("GS2", "Luminosity"));
+    let set: String = (1..crate::import_transfer::MAX_READS).map(|i| format!("q 1 0 0 1 {i} 0 cm /GS0 gs 0 0 1 1 re f Q ")).collect();
+    let fill = "1 0 0 rg 0 0 100 100 re f";
+    let content = format!("{set} q /GS1 gs {fill} Q /GS2 gs {fill}");
+    assert!(!notes_transfer(&open_with(&one_page(&content, &resources, &[&group, &arch, &masked]), |_| {})));
+}
+
 // ---------- gray images ----------
 
 /// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.

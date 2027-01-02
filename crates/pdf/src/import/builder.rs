@@ -3865,8 +3865,9 @@ impl<'p> Builder<'p> {
         // The colors of an alpha mask count nowhere.
         let uncounted = self.in_alpha_mask && !alpha;
         let id = m.cache_key();
-        let mut known = [false, uncounted].into_iter().filter_map(|uncounted| self.masks.get(&(id, uncounted)));
-        if let Some((s, size)) = known.find(|(_, size)| size.fits(&self.art_size)) {
+        let read = [false, uncounted].map(|uncounted| self.masks.get(&(id, uncounted)));
+        let known = read.into_iter().flatten().find(|(_, size)| size.fits(&self.art_size));
+        if let Some((s, size)) = known {
             self.art_size.add(size, Affine::IDENTITY);
             return s.clone();
         }
@@ -4038,7 +4039,8 @@ impl<'p> Builder<'p> {
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let size = self.art_size.of_cell(t.matrix);
         let readings = [false, self.in_alpha_mask].map(|uncounted| self.pattern_keys.get(&(id, stroke, white, uncounted)));
-        if let Some((made, nearest)) = readings.into_iter().flatten().find_map(|r| r.known(&size, lifts, t.is_coloured())) {
+        let known = readings.into_iter().flatten().find_map(|r| r.known(&size, lifts, t.is_coloured()));
+        if let Some((made, nearest)) = known {
             self.art_size.add(&made.size, t.matrix);
             let paint = (Paint::Pattern { pattern: made.name.clone(), xf }, made.art.object_blend());
             self.warn_nearest_size(nearest);
