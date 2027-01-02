@@ -26,7 +26,8 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
 /// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
-/// document waiting for its profile question ([`open_document`]), else null. A shared file is held
+/// document waiting for its profile question ([`open_document`]), [`install_module`]'s reply for a
+/// plug-in, `material.import`'s result for a material, else null. A shared file is held
 /// without a copy unless its buffer has much spare room at the end ([`FileBytes::to_shared`]).
 pub fn open_bytes<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, file.into(), path, &Value::Null)
@@ -45,7 +46,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
             Some(path) if js => json!({ "path": path }),
             _ => json!({"dataBase64": vectorcraft_format::base64_encode(bytes), "name": path.as_deref().unwrap_or(name)}),
         };
-        return install_module(app, module).map(|_| Value::Null);
+        return open_plugin(app, module, path.as_deref());
     }
     if opens == Some(OpensAs::ShortcutSet) {
         return dialogs::shortcut_import::open(app, name, bytes).map(|_| Value::Null);
@@ -201,6 +202,22 @@ fn open_material(app: &mut VectorcraftApp, params: Value, path: Option<&str>) ->
     Ok(result)
 }
 
+/// Installs the plug-in that `module` names ([`install_module`]) → its reply: `plugin.install`'s
+/// result, or `{pending}` while a question is open. The file it was opened from, `path`, goes on the
+/// recent files once the plug-in is installed: at once, or with the OK of the question.
+fn open_plugin(app: &mut VectorcraftApp, module: Value, path: Option<&str>) -> Result<Value, String> {
+    let reply = install_module(app, module)?;
+    let Some(path) = path else { return Ok(reply) };
+    if reply.get("pending").is_none() {
+        note_recent(app, path);
+    } else if reply["pending"] == dialogs::plugin::INSTALL_KIND
+        && let Some(asked) = app.pending_plugin_install.as_mut()
+    {
+        asked.opened_from = Some(path.to_string());
+    }
+    Ok(reply)
+}
+
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
 /// ([`dialogs::profile_mismatch::open_or_ask_then`]): the document then opens, and goes on the recent
@@ -269,12 +286,13 @@ fn open_document_read(
 }
 
 /// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
-/// itself? Only for a file that opens as no document ([`opens_as`]), except materials which record
-/// their own successful imports. A document opened from a path
+/// itself? Only for a file that opens as no document ([`opens_as`]), except materials, which record
+/// their own successful imports, and plug-ins, which are recorded once they are installed
+/// ([`open_plugin`]). A document opened from a path
 /// is put there as it opens ([`open_document`]): at once, once its profile question is answered,
 /// or once its import options are confirmed, and not when they are canceled.
 pub(crate) fn caller_notes_recent(name: &str) -> bool {
-    opens_as(name).is_some_and(|opens| opens != OpensAs::Material)
+    opens_as(name).is_some_and(|opens| !matches!(opens, OpensAs::Material | OpensAs::Plugin))
 }
 
 /// A document just opened (`r`: `document.open`'s result): the views follow, the status bar says
@@ -725,7 +743,15 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
         permissions: asked.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         heavy,
     };
-    let pending = dialogs::plugin::PendingInstall { message, detail: paragraphs.join("\n\n"), params: install, approval, origin, question: None };
+    let pending = dialogs::plugin::PendingInstall {
+        message,
+        detail: paragraphs.join("\n\n"),
+        params: install,
+        approval,
+        origin,
+        question: None,
+        opened_from: None,
+    };
     Ok(dialogs::plugin::ask_install(app, pending))
 }
 
@@ -1221,7 +1247,7 @@ fn probe(app: &VectorcraftApp, path: &str, takes: impl FnOnce(&OpenFile) -> Resu
     Ok(if takes(&file)? { Some(file) } else { None })
 }
 
-/// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
+/// Open the file at `path` → what [`open_bytes`] replies for it.
 pub fn open_path(app: &mut VectorcraftApp, path: &str) -> Result<Value, String> {
     open_file(app, path, false)
 }
@@ -1311,9 +1337,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A JavaScript plug-in's manifest is read by `plugin.install {path}`, with the script it names.
     if opens_as(path) == Some(OpensAs::Plugin) && vectorcraft_plugins::registry::is_js_package(std::path::Path::new(path)) {
-        install_module(app, json!({ "path": path }))?;
-        note_recent(app, path);
-        return Ok(Value::Null);
+        return open_plugin(app, json!({ "path": path }), Some(path));
     }
     // Material files may name textures beside them. The material importer reads them within its own limits.
     if opens_as(path) == Some(OpensAs::Material) && fileio::extension(path) != "zip" {

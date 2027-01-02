@@ -149,6 +149,109 @@ fn installing_a_plugin_that_lists_permissions_asks_first() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// File › Open of a plug-in file replies as the install does: `{pending}` while it asks, then
+/// `plugin.install`'s result when nothing has to be asked. The file, opened or dropped, goes on the
+/// recent files once the plug-in is installed: not while the question is open, and not after Cancel.
+#[test]
+fn a_plugin_file_opens_with_the_installs_reply_and_is_recent_once_installed() {
+    let dir = vectorcraft_testkit::TempDir::new("open-plugin-file");
+    let asks = json!({"pending": dialogs::plugin::INSTALL_KIND});
+    let rows = [
+        ("opened.wasm", "test.ui.opened.wasm", false),
+        ("opened.vcplugin", "test.ui.opened.js", false),
+        ("dropped.wasm", "test.ui.dropped.wasm", true),
+        ("dropped.vcplugin", "test.ui.dropped.js", true),
+    ];
+    std::fs::write(dir.join("run.js"), "function run(input) { return input; }").unwrap();
+    for (file, id, dropped) in rows {
+        let bytes = if file.ends_with(".wasm") {
+            asking(id, "Opened", r#"["doc.read"]"#)
+        } else {
+            let manifest = json!({"id": id, "name": "Opened", "kind": "filter", "runtime": "js", "script": "run.js", "permissions": ["doc.read"]});
+            manifest.to_string().into_bytes()
+        };
+        let path = dir.join(file).to_string_lossy().into_owned();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut app = app();
+        // A drop hands over the bytes when the app has no reader for the path.
+        app.services.read = (!dropped).then(|| -> crate::ReadFn { Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())) });
+        let mut h = window(app);
+        let open = |h: &mut Window| {
+            if dropped {
+                let given = (file.to_string(), Some(path.clone()), bytes.clone());
+                crate::place::drop_files(h.state_mut(), vec![(crate::place::DropTarget::Open, given)]);
+                return None;
+            }
+            Some(h.state_mut().run("file.open", json!({"path": path})).unwrap())
+        };
+        let recent = |h: &Window| h.state().ui.recent_files.clone();
+        assert_eq!(recent(&h), [""; 0], "{file}");
+
+        let reply = open(&mut h);
+        assert!(reply.is_none_or(|r| r == asks), "{file}: the question is the reply");
+        assert!(waiting(h.state(), id), "{file}: {}", h.state().ui.status);
+        assert_eq!(recent(&h), [""; 0], "{file}: not while it asks");
+        step(&mut h);
+        answer(&mut h, false);
+        assert_eq!(recent(&h), [""; 0], "{file}: not after Cancel");
+
+        open(&mut h);
+        approve(&mut h);
+        assert!(vectorcraft_plugins::registry::get(id).is_some(), "{file}: {}", h.state().ui.status);
+        assert_eq!(recent(&h), [path.as_str()], "{file}: installed by OK");
+
+        // The same module again is installed without a question.
+        h.state_mut().ui.recent_files.clear();
+        let reply = open(&mut h);
+        assert!(!prompt_open(h.state()), "{file}");
+        assert!(reply.is_none_or(|r| r["id"] == id && r.get("pending").is_none()), "{file}: the installed plug-in is the reply");
+        assert_eq!(recent(&h), [path.as_str()], "{file}: installed at once");
+        h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
+/// Install Plug-in… asked while File › Open's question about the same file is open takes its place,
+/// and its OK puts no file on the recent files.
+#[test]
+fn install_plugin_in_place_of_an_opened_files_question_notes_no_recent_file() {
+    let dir = vectorcraft_testkit::TempDir::new("open-plugin-replaced");
+    let id = "test.ui.opened.replaced";
+    let path = dir.join("replaced.wasm").to_string_lossy().into_owned();
+    std::fs::write(&path, asking(id, "Replaced", r#"["doc.read"]"#)).unwrap();
+    let mut app = app();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let mut h = window(app);
+    h.state_mut().run("file.open", json!({"path": path})).unwrap();
+    assert_eq!(h.state().pending_plugin_install.as_ref().unwrap().opened_from.as_ref(), Some(&path));
+    h.state_mut().run("ui.installPlugin", json!({"path": path})).unwrap();
+    approve(&mut h);
+    assert!(vectorcraft_plugins::registry::get(id).is_some(), "{}", h.state().ui.status);
+    assert_eq!(h.state().ui.recent_files, [""; 0]);
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// A plug-in file that changed while File › Open's question about it was open is refused by OK, and
+/// does not go on the recent files.
+#[test]
+fn an_opened_plugin_file_that_changed_while_it_asked_is_no_recent_file() {
+    let dir = vectorcraft_testkit::TempDir::new("open-plugin-changed");
+    let id = "test.ui.opened.changed";
+    let path = dir.join("changed.vcplugin").to_string_lossy().into_owned();
+    let manifest = json!({"id": id, "name": "Changed", "kind": "filter", "runtime": "js", "script": "run.js", "permissions": ["doc.read"]});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    std::fs::write(dir.join("run.js"), "function run(input) { return input; }").unwrap();
+    let mut app = app();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    let mut h = window(app);
+    h.state_mut().run("file.open", json!({"path": path})).unwrap();
+    assert!(waiting(h.state(), id), "{}", h.state().ui.status);
+    std::fs::write(dir.join("run.js"), "function run(input) { return { objects: [] }; }").unwrap();
+    approve(&mut h);
+    assert!(h.state().ui.status.contains("nothing was installed"), "{}", h.state().ui.status);
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
+    assert_eq!(h.state().ui.recent_files, [""; 0]);
+}
+
 /// The wait starts over for each question: one that takes the place of the question shown just
 /// before a click lands, which the click doesn't approve, and the same question asked again.
 #[test]

@@ -1553,6 +1553,9 @@ pub(crate) struct PendingInstall {
     pub origin: InstallOrigin,
     /// The question shown for it, once [`ask_install`] opened it: only its answer counts.
     pub question: Option<DialogId>,
+    /// The file that File › Open or a drop opened it from, which goes on the recent files once it is
+    /// installed. `None` for Install Plug-in… and for a file without a path.
+    pub opened_from: Option<String>,
 }
 
 /// How long, in seconds, the approval's question stays on screen in the focused window, on every
@@ -1686,7 +1689,12 @@ fn approve(app: &mut VectorcraftApp) {
     let r = app.run("plugin.install", pending.params);
     app.session.clear_plugin_install_approval();
     match r {
-        Ok(r) => crate::io::report_installed(app, &r),
+        Ok(r) => {
+            if let Some(path) = pending.opened_from {
+                crate::io::note_recent(app, &path);
+            }
+            crate::io::report_installed(app, &r);
+        }
         Err(e) => app.status(e),
     }
 }

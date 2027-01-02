@@ -927,7 +927,8 @@ capability model proposed for PhotoCraft plug-ins
   below 2, or `files.read` with an `api` below 8 is refused when the module is installed, and the error names it.
 - **Installing asks first.** Install Plug-in… and File › Open show the plug-in's name, id, version, the SHA-256 of
   the file and each permission in plain words, and install it once the user clicks OK, if the file still has the
-  SHA-256 shown; Cancel installs nothing. The names shown have control and bidirectional characters escaped (`\u{202E}`)
+  SHA-256 shown; Cancel installs nothing. A plug-in file opened with File › Open goes on Open Recent once it is
+  installed. The names shown have control and bidirectional characters escaped (`\u{202E}`)
   and are cut to 64 characters. Only a person can press its OK: `ui.dialog.confirm`, MCP's `answer_dialog` and injected
   input (`ui.key`, `ui.click`) are refused and the dialog stays open. Enter confirms it only when OK has the keyboard
   focus. `ui.dialog.set` can't change what it installs. OK stays disabled until the question has been on screen in the

@@ -2525,11 +2525,13 @@ fn a_plugin_automation_opened_by_path_asks_a_question_no_one_approves() {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_control(rx));
     let r = request(&mut app, &tx, "app.open", json!({"path": s(wasm.clone())}));
-    assert!(r.get("error").is_none(), "{r}");
+    let asks = json!({"pending": crate::dialogs::plugin::INSTALL_KIND, "approval": crate::dialogs::plugin::PERSON_MUST_START_INSTALL});
+    assert_eq!(r["result"], asks, "the reply says that nothing is installed yet: {r}");
     assert!(super::plugins::waiting(&app, id));
     assert_eq!(install_origin(&app), Some(InstallOrigin::Automation));
     assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], false);
     assert_eq!(request(&mut app, &tx, "ui.dialog.cancel", json!({}))["ok"], true);
+    assert_eq!(app.ui.recent_files, [""; 0], "a file that was not installed is not a recent file");
     crate::io::open_path(&mut app, &s(wasm.clone())).unwrap();
     assert!(super::plugins::waiting(&app, id));
     assert_eq!(install_origin(&app), Some(InstallOrigin::Person), "the person's open");
