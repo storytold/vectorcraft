@@ -19,7 +19,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, holds_area, paint_bounds, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, has_halftone, holds_area, paint_bounds, split, without_white_strokes,
 };
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback, without_lobe_fallback};
@@ -231,8 +231,15 @@ const MOST_BRUSH_PIECES: usize = 10 * crate::effects::MAX_LOOKED_AT;
 
 /// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the
 /// outline Clip to Art clips the dots to. With `retry_unclipped`, a missing outline lets the
-/// separation run again using the rules for unclipped dots.
-fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: bool) -> (Unstroked, Option<(BezPath, FillRule)>) {
+/// separation run again using the rules for unclipped dots. A node without a halftone of its own is read
+/// with the facets of its Vector Bevel, or of its members' ([`vectorcraft_effects::vector_bevel::beveled_object`]),
+/// which can go past its outline.
+fn separated(doc: &Document, mut nodes: Vec<Node>, ht: &Halftone, retry_unclipped: bool) -> (Unstroked, Option<(BezPath, FillRule)>) {
+    for n in nodes.iter_mut().filter(|n| !has_halftone(n)) {
+        if let Some(facets) = vectorcraft_effects::vector_bevel::beveled_object(doc, n) {
+            *n = facets;
+        }
+    }
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
     let (brushes, brush_effects) = (BrushLookup::default(), crate::effects::BrushArtBaker::default());
     // The brush pieces that every measurement of the separation may make together.
