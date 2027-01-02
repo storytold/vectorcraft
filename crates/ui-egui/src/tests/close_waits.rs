@@ -327,12 +327,52 @@ fn a_save_does_not_wait_for_the_recovery_folder() {
     assert!(!store.on_interface.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-/// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
-/// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
+/// While the removal of a copy waits, the window asks for a frame at the heartbeat, which tries failed work again, also
+/// with Data Recovery off. With nothing left to do it asks for none.
+#[test]
+fn a_removal_that_waits_keeps_the_heartbeat_with_data_recovery_off() {
+    let (file, removal) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let store = Arc::new(HeldRemoval {
+        memory: MemoryStore::default(),
+        gate: removal.clone(),
+        interface: std::thread::current().id(),
+        on_interface: false.into(),
+    });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    app.session.prefs.autosave_recovery = false;
+    app.run("file.save", json!({"path": A})).unwrap();
+    release(&mut app, &file);
+    assert_eq!((copies(&store.memory), app.background.looking_up()), (1, true), "the folder has not answered");
+    let beat = vectorcraft_engine::cmd::recovery::HEARTBEAT_EVERY;
+    assert_eq!(crate::recovery::frame(&mut app, 1.0), Some(beat - 1.0));
+    removal.open();
+    background::wait_lookups(&mut app);
+    assert_eq!(copies(&store.memory), 0);
+    assert_eq!(crate::recovery::frame(&mut app, 2.0), None);
+}
+
+/// The copies made when the app closes without a question, or an installer asks it to close, hold the SVG Source draft, also
+/// of a document without other changes that is not in front. A draft that is not valid leaves the copy of the document's
+/// other changes.
 #[test]
 fn copies_made_without_a_question_hold_the_svg_source_draft() {
-    for (session, valid, edited) in [(true, true, true), (true, true, false), (true, false, true), (false, true, false)] {
-        let case = format!("the end of the session: {session}, valid: {valid}, edited: {edited}");
+    for (how, valid, edited) in [
+        ("the session ends", true, true),
+        ("the session ends", true, false),
+        ("the session ends", false, true),
+        ("the graphics are lost", true, false),
+        ("an installer asks", true, true),
+        ("an installer asks", true, false),
+        ("an installer asks", false, true),
+    ] {
+        let case = format!("{how}, valid: {valid}, edited: {edited}");
         let gate = Gate::default();
         let mut app = app(gate.clone()).0;
         let store = recovery(&mut app);
@@ -347,17 +387,42 @@ fn copies_made_without_a_question_hold_the_svg_source_draft() {
             if valid { source.replace("L50 10", "L70 10") } else { source.replace("</svg>", "") }
         });
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        if session {
-            app.session_ends(true);
-        } else {
-            app.close_without_questions();
+        let front = app.session.active().unwrap().uid;
+        match how {
+            "the session ends" => app.session_ends(true),
+            "an installer asks" => app.session_ends(false),
+            _ => app.close_without_questions(),
         }
         let names = store.list().unwrap();
         let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
         let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
         assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
-        assert!(app.quits(), "{case}");
+        assert_eq!(app.quits(), how != "an installer asks", "{case}");
+        assert_eq!(app.session.active().unwrap().uid, front, "{case}: the document in front stays there");
     }
+}
+
+/// An edit in progress goes on when an installer asks the app to close, and the draft of another document then stays in
+/// its editor.
+#[test]
+fn an_installers_request_leaves_an_edit_in_progress() {
+    let mut app = app(Gate::default()).0;
+    recovery(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    let drafted = app.session.active().unwrap().uid;
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.begin_interaction("Move").unwrap();
+    app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 12, 5], "copy": false})).unwrap();
+    app.session_ends(false);
+    assert!(app.session.in_interaction(), "the edit ended");
+    assert!(app.ui.svg_source_editor.dirty_for(drafted), "the draft was applied");
+    app.session.cancel_interaction().unwrap();
+    app.session_ends(false);
+    assert!(!app.ui.svg_source_editor.dirty_for(drafted), "the draft was not applied");
 }
 
 /// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the

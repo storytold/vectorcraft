@@ -77,7 +77,7 @@ mod apart;
 mod kept;
 #[cfg(not(target_arch = "wasm32"))]
 mod ownership;
-pub use apart::{CopyWork, CopyWorkDone, copy_work};
+pub use apart::{CopyWork, CopyWorkDone, copy_work, copy_work_is_left};
 pub(crate) use kept::{FileVersion, UnflushedFile, saved};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use ownership::BEFORE_RECEIPT;
@@ -1428,7 +1428,7 @@ static WRITES: Mutex<BTreeMap<String, &'static Mutex<()>>> = Mutex::new(BTreeMap
 /// What the writers of `store` take turns with. An app has few stores, and each one's stays for as long as it runs.
 fn writes(store: &dyn RecoveryStore) -> &'static Mutex<()> {
     let mut stores = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
-    *stores.entry(store.location()).or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    stores.entry(store.location()).or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
 /// The turn to write in `store` ([`WRITES`]), once it is free.

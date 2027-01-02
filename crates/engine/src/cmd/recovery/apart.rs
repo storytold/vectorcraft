@@ -204,6 +204,12 @@ pub fn copy_work(s: &mut Session) -> Vec<CopyWork> {
     take(s, false)
 }
 
+/// Whether any of this work is left, also what another thread does now and what waits to be tried again
+/// ([`super::heartbeat`]).
+pub fn copy_work_is_left(s: &Session) -> bool {
+    s.recovery.apart.on() && (!s.recovery.apart.going.is_empty() || kept::unnamed(s).next().is_some())
+}
+
 /// [`copy_work`], with `all` also what was tried before and what another thread has not finished. Both threads can
 /// then remove the same copy.
 fn take(s: &mut Session, all: bool) -> Vec<CopyWork> {

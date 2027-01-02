@@ -71,7 +71,7 @@ const NAMED: usize = 8;
 /// Each frame: the startup question once no other dialog or popup is open (a panel in an icon column's flyout does not
 /// count, [`VectorcraftApp::dialog_has_keys`]), the timer, the heartbeat and the work on copies that are not needed any
 /// more (`now`: app time in seconds) → in how many seconds they want the next frame (none while Data Recovery is off and
-/// no such work was started).
+/// no such work is left).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     // A modal already open at launch (the Safe Mode choice) is answered first.
     if !app.recovery.checked && !app.dialog_has_keys() {
@@ -106,8 +106,13 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         return Some(CLEANED_UP_LOOK);
     }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
-    let next = app.recovery.last.map(|t| t + interval - now)?;
-    Some(next.min(app.recovery.beat + recovery::HEARTBEAT_EVERY - now).max(1.0))
+    let round = app.recovery.last.map(|t| t + interval - now);
+    // Work that failed is tried again at the heartbeat.
+    if round.is_none() && !recovery::copy_work_is_left(&app.session) {
+        return None;
+    }
+    let beat = app.recovery.beat + recovery::HEARTBEAT_EVERY - now;
+    Some(round.map_or(beat, |round| round.min(beat)).max(1.0))
 }
 
 /// In how many seconds the next frame looks whether the work that [`clean_up`] started is done.

@@ -287,7 +287,9 @@ fn held_by_running_app(folder: &Path) -> bool {
         return false;
     }
     let Ok(file) = std::fs::File::open(folder.join(AREA_LOCK)) else { return false };
-    match file.try_lock() {
+    // A shared lock can't be had while the app holds its own. An exclusive one needs a file that is open for writing on a
+    // Linux network drive.
+    match file.try_lock_shared() {
         Ok(()) => {
             // Also when a child process that is just starting still has a copy of the file's handle.
             let _ = file.unlock();
@@ -1112,6 +1114,9 @@ mod tests {
         std::fs::write(previous.join("Scripts").join(INSTANCE_FILE), b"previous").unwrap();
         let held = std::fs::File::open(running.join(AREA_LOCK)).unwrap();
         held.try_lock().unwrap();
+        // Another start that looks at the same time is no running app.
+        let looks = std::fs::File::open(crashed.join(AREA_LOCK)).unwrap();
+        looks.try_lock_shared().unwrap();
         // Another program's lock says nothing about Data Recovery.
         std::fs::write(previous.join("Scripts").join(AREA_LOCK), b"").unwrap();
         let other = std::fs::File::open(previous.join("Scripts").join(AREA_LOCK)).unwrap();
@@ -1132,6 +1137,7 @@ mod tests {
         portable_dir_in(&exe, Some(&previous)).unwrap();
         assert_eq!(there(&apps_own), [false; 4]);
         assert_eq!(std::fs::read(data.join("late.json")).unwrap(), b"previous");
+        looks.unlock().unwrap();
         held.unlock().unwrap();
     }
 

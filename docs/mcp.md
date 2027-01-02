@@ -26042,7 +26042,10 @@ or a shutdown), the app writes copies of the changes made since the last ones, w
 closes without asking, and the next start offers them; without unsaved changes it leaves none. On Linux and the BSDs it
 does the same for the signals `SIGTERM`, `SIGHUP` and `SIGINT`, unless it was started with the signal ignored (`nohup`),
 and on Linux also when its display server goes away. A second `SIGTERM`, or a `SIGINT` after any of them, ends the app at once. When an
-installer asks the app to close on Windows, the app writes them too and asks as usual when its window is closed. On macOS and Linux, when the folder of a saved file
+installer asks the app to close on Windows, the app writes them too, with a valid SVG Source draft applied to its document as a
+save does unless an edit is in progress, and asks as usual when its window is closed. When the recovery folder does not answer, for
+example because a copy is still being written there after about two seconds, the app can end without these copies, and the next
+start offers the last periodic ones. On macOS and Linux, when the folder of a saved file
 does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
 flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when

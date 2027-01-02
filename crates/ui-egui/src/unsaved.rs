@@ -608,8 +608,9 @@ fn keep_changes(app: &mut VectorcraftApp, one_limit: bool, wait: impl FnOnce(&mu
 }
 
 /// Applies the SVG Source drafts, which a recovery copy does not hold, as a save does → whether there were any. A draft
-/// that is not valid can't be kept.
+/// that is not valid can't be kept. The document in front stays there.
 fn apply_drafts(app: &mut VectorcraftApp) -> bool {
+    let front = app.session.active().map(|d| d.uid);
     let drafts: Vec<u64> = app.session.documents().iter().map(|d| d.uid).filter(|uid| app.ui.svg_source_editor.dirty_for(*uid)).collect();
     for uid in &drafts {
         let Some(i) = position(app, *uid) else { continue };
@@ -620,11 +621,15 @@ fn apply_drafts(app: &mut VectorcraftApp) -> bool {
             Err(e) => log::warn!("an SVG Source draft was left out of the recovery copies: {e}"),
         }
     }
+    if let Some(i) = front.and_then(|uid| position(app, uid)) {
+        app.session.set_active(i);
+    }
     !drafts.is_empty()
 }
 
 /// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
-/// ones, until the window is closed.
+/// ones, until the window is closed. Its documents then have their SVG Source drafts, as after a save, unless a drag or a
+/// dialog's preview is in progress, which applying a draft can end.
 pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
     if closes {
         #[cfg(not(target_arch = "wasm32"))]
@@ -635,7 +640,11 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
         app.close_waits.quit_now = true;
         app.status("quit");
     } else if any_dirty(app) {
-        copy_changes(app, &mut copy_wait());
+        let mut left = copy_wait();
+        copy_changes(app, &mut left);
+        if !app.session.in_interaction() && apply_drafts(app) {
+            copy_changes(app, &mut left);
+        }
     }
 }
 
