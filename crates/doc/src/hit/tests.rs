@@ -5106,13 +5106,14 @@ fn the_reach_of_type_that_is_not_laid_out_holds_its_inline_graphics() {
     let tall = Some(Rect::new(0.0, 0.0, 10.0, 20.0));
     let wide = Some(Rect::new(0.0, 0.0, 40.0, 10.0));
     for (what, scale, shift, bounds, reach) in [
-        ("a graphic as tall as the type", 1.0, 0.0, tall, 55.0),
-        ("a tall graphic", 10.0, 0.0, tall, 190.0),
-        ("a raised graphic", 1.0, 300.0, tall, 355.0),
-        ("a lowered graphic", 1.0, -300.0, tall, 355.0),
-        ("a wide graphic", 5.0, 0.0, wide, 290.0),
-        ("a graphic without bounds", 5.0, 0.0, None, 140.0),
-        ("a graphic past the largest scale", 1000.0, 0.0, None, 2040.0),
+        ("a graphic as tall as the type", 1.0, 0.0, tall, 60.0),
+        ("a tall graphic", 10.0, 0.0, tall, 240.0),
+        ("a raised graphic", 1.0, 300.0, tall, 360.0),
+        ("a lowered graphic", 1.0, -300.0, tall, 360.0),
+        // Its whole width of 400 stands to one side of an upright path with Stair Step.
+        ("a wide graphic", 5.0, 0.0, wide, 490.0),
+        ("a graphic without bounds", 5.0, 0.0, None, 190.0),
+        ("a graphic past the largest scale", 1000.0, 0.0, None, 3040.0),
     ] {
         let mut t = plain.clone();
         let art = crate::InlineArt { scale, baseline_shift: shift, bounds, ..crate::InlineArt::new("Art") };

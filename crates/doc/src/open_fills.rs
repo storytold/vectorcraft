@@ -1862,7 +1862,7 @@ mod tests {
     }
 
     /// A Grid Repeat that is flipped lays its copies out to the right again, past the flipped box of the
-    /// Grid. An image in such a copy shows, and one past a Grid that only moves does not.
+    /// Grid. An image in such a copy shows, and none shows past those copies or past a Grid that only moves.
     #[test]
     fn an_image_shows_in_the_copies_that_a_flipped_repeat_lays_out_again() {
         // Copies at 0..2, 22..24 and 44..46.
@@ -1885,8 +1885,10 @@ mod tests {
         let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", row)]);
         for (what, art, x, shows) in [
             ("a flipped copy", mirror.clone(), 241.0, true),
+            ("past a flipped copy", mirror.clone(), 280.0, false),
             ("past a copy that moves", moving, 241.0, false),
             ("a flipped instance", instance(42, "Row", flip), 241.0, true),
+            ("past a flipped instance", instance(42, "Row", flip), 280.0, false),
             ("past an instance that moves", instance(42, "Row", Affine::translate((100.0, 0.0))), 241.0, false),
         ] {
             assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");

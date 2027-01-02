@@ -631,7 +631,7 @@ impl TextObject {
     }
     /// How far, in document space, the letters of type on a path that is not laid out yet can stand from
     /// the path: twice the largest character size with its baseline shift, and all that their strokes
-    /// and fills can paint ([`Self::char_paint_reach`]). An inline graphic adds half its height and width and
+    /// and fills can paint ([`Self::char_paint_reach`]). An inline graphic adds half its height, its width and
     /// its own shift to that of its run; one without [`crate::InlineArt::bounds`] counts as a square. 0 for
     /// other type, for type that [`Self::letters_box`] measures, and without letters.
     pub(crate) fn unmeasured_letters_reach(&self) -> f64 {
@@ -644,7 +644,8 @@ impl TextObject {
                 let height = art.safe_scale() * r.style.size.abs();
                 let sized = art.bounds.filter(|b| b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite());
                 let width = sized.map_or(height, |b| b.width() * (height / b.height()));
-                (height + width) / 2.0 + art.safe_shift().abs()
+                // Stair Step puts the left edge on the path, and the other effects put the middle there.
+                height / 2.0 + width + art.safe_shift().abs()
             })
         };
         let letters = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.baseline_shift.abs();
