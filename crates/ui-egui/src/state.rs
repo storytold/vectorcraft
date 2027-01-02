@@ -716,6 +716,11 @@ pub struct UiState {
     /// The selection of each open library panel, by panel id: its items and folders. Not saved.
     #[serde(skip)]
     pub(crate) library_selection: HashMap<String, Selection<crate::panels::library_panel::LibraryKey>>,
+    /// For each kind of library, the renames and deletions that the panels and workspaces here follow already
+    /// ([`crate::panels::library_panel::manage::follow`]). `None` after something from outside the session was
+    /// added here, which can name libraries by former ids. Not saved.
+    #[serde(skip)]
+    pub(crate) library_changes_followed: Option<[u64; 4]>,
     /// The Libraries panel lists its items (on) instead of showing icons (off).
     #[serde(skip)]
     pub libraries_list_view: bool,
@@ -1942,6 +1947,7 @@ impl Default for UiState {
             brushes_view: Default::default(),
             brush_options: None,
             library_selection: HashMap::new(),
+            library_changes_followed: Some([0; 4]),
             libraries_list_view: false,
             libraries_thumbnails: Default::default(),
             library_groups_closed: HashSet::new(),

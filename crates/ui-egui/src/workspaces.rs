@@ -737,6 +737,8 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         *set = next;
         ui.workspace_saves.mark(&id);
         ui.workspaces.records.insert(id, file.record);
+        // The file can name libraries by the ids they had before a rename in this session.
+        ui.library_changes_followed = None;
         return Ok(name);
     }
     Err("No available workspace name".into())
@@ -1181,7 +1183,9 @@ mod tests {
         switch(&mut editor, "Essentials").unwrap();
         let live_layout = editor.ui.dock_workspace.clone();
         let bytes = serde_json::to_vec(&file).unwrap();
+        editor.ui.library_changes_followed = Some([1; 4]);
         assert_eq!(import_workspace_bytes(&mut editor.ui, &bytes).unwrap(), "Studio 2");
+        assert_eq!(editor.ui.library_changes_followed, None, "its library panels follow the renames so far");
         assert_eq!(current_name(&editor.ui), "Essentials");
         assert_eq!(editor.ui.dock_workspace, live_layout);
         let imported = find(&editor.ui, "Studio 2").unwrap();

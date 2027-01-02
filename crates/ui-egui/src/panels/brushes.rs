@@ -1102,6 +1102,11 @@ impl LibraryKind for BrushLibraries {
     const OPEN: &'static str = "window.brushLibrary";
     const LIST: &'static str = "brush.libraries";
     const LOAD: &'static str = "brush.loadLibrary";
+    const COPY: &'static str = "brush.copyLibraryToUser";
+    const RENAME: &'static str = "brush.renameLibrary";
+    const DELETE: &'static str = "brush.deleteLibrary";
+    const MANAGE: &'static str = "window.brushLibrary.manage";
+    const MANAGE_TITLE: &'static str = "Manage Brush Libraries";
     const MENU: &'static str = "Brush Libraries Menu";
     const ADD: &'static str = "Add to Brushes";
     /// Stroke previews need room to show the brush.
@@ -1136,6 +1141,9 @@ impl LibraryKind for BrushLibraries {
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibBrush>> {
         lib.iter().enumerate().map(|(index, b)| Row { name: b.name(), item: Some((b, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn user(app: &VectorcraftApp) -> &dyn vectorcraft_engine::cmd::swatchlib::UserLibraries {
+        &app.session.brush_libraries
     }
     fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
         index.in_flat(items)
@@ -1253,6 +1261,7 @@ pub(crate) fn window_menu() -> Vec<crate::menus::Node> {
         Sep,
         c("Other Library…", "window.brushLibrary.other"),
         c("Save Brushes…", "ui.saveBrushLibrary"),
+        c("Manage Libraries…", BrushLibraries::MANAGE),
     ]);
     items
 }

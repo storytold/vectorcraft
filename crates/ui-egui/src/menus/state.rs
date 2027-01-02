@@ -661,6 +661,9 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty())
         }
         "ui.saveSwatchLibrary" => app.session.active().is_some(),
+        "window.swatchLibrary.manage" | "window.graphicStyleLibrary.manage" | "window.symbolLibrary.manage" | "window.brushLibrary.manage" => {
+            crate::panels::library_panel::manage::enabled(app, id).unwrap_or_default()
+        }
         id if id.starts_with(crate::panels::swatches::USER_SLOT) => crate::panels::swatches::user_library(app, id).is_some(),
         "ui.flattenTransparencyDialog" => document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.saveGraphicStyleLibrary" => app.session.active().is_some(),

@@ -24,7 +24,7 @@ use std::rc::Rc;
 use craft::behavior::{IconId, Selection, SelectionModel};
 use craft::host::{PickKind, PickRequest};
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, Props as _, SelectMode, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::patterns::presets::{
@@ -40,12 +40,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::style_libs::STYLES_EXT;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::cmd::swatchlib::{self, LibraryInfo};
+use vectorcraft_engine::cmd::swatchlib::{self, LibraryInfo, UserLibraries};
 
 use super::swatches::View;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::state::UiState;
+
+pub(crate) mod manage;
 
 /// What every library panel's id starts with.
 pub const PREFIX: &str = "library:";
@@ -134,6 +136,16 @@ pub(crate) trait LibraryKind {
     const LIST: &'static str;
     /// The engine command loading a library by path or by file name and contents (`{library}`).
     const LOAD: &'static str;
+    /// The engine command copying a loaded library into the user library folder (`{library}`).
+    const COPY: &'static str;
+    /// The engine command renaming a User Defined library (`{library, name}`).
+    const RENAME: &'static str;
+    /// The engine command deleting a User Defined library (`{library}`).
+    const DELETE: &'static str;
+    /// The UI command that opens the Manage Libraries dialog ([`manage`]), and the dialog's key.
+    const MANAGE: &'static str;
+    /// That dialog's title ("Manage Swatch Libraries").
+    const MANAGE_TITLE: &'static str;
     /// The libraries menu's tooltip ("Swatch Libraries Menu").
     const MENU: &'static str;
     /// What adding the selection is called ("Add to Swatches").
@@ -161,6 +173,8 @@ pub(crate) trait LibraryKind {
     fn find(app: &VectorcraftApp, key: &str) -> Found;
     /// The file library `id` was read from, if any.
     fn path(app: &VectorcraftApp, id: &str) -> Option<String>;
+    /// The User Defined libraries of the kind.
+    fn user(app: &VectorcraftApp) -> &dyn UserLibraries;
     /// Whether `a` and `b` are the same contents, not only equal ones: the panel reuses the browser rows it built for
     /// `a` while [`get`](Self::get) returns `b`.
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool;
@@ -208,8 +222,15 @@ pub(crate) type Found = Option<(String, String, usize)>;
 #[derive(Clone, Copy)]
 pub(crate) struct Kind {
     pub kind: &'static str,
+    open: &'static str,
     list: &'static str,
     load: &'static str,
+    copy: &'static str,
+    rename: &'static str,
+    delete: &'static str,
+    manage: &'static str,
+    manage_title: &'static str,
+    user: fn(&VectorcraftApp) -> &dyn UserLibraries,
     view: View,
     name: fn(&VectorcraftApp, &str) -> Option<String>,
     find: fn(&VectorcraftApp, &str) -> Found,
@@ -222,8 +243,15 @@ pub(crate) struct Kind {
 fn kind_of<K: LibraryKind>() -> Kind {
     Kind {
         kind: K::KIND,
+        open: K::OPEN,
         list: K::LIST,
         load: K::LOAD,
+        copy: K::COPY,
+        rename: K::RENAME,
+        delete: K::DELETE,
+        manage: K::MANAGE,
+        manage_title: K::MANAGE_TITLE,
+        user: K::user,
         view: K::VIEW,
         name: |app, id| K::get(app, id).map(|(name, _)| name),
         find: K::find,
@@ -234,16 +262,19 @@ fn kind_of<K: LibraryKind>() -> Kind {
     }
 }
 
-/// The kind of library `kind` names.
-fn kind(kind: &str) -> Option<Kind> {
+/// Every kind of library.
+fn kinds() -> [Kind; 4] {
     [
         kind_of::<super::swatches::SwatchLibraries>(),
         kind_of::<super::graphic_styles::GraphicStyleLibraries>(),
         kind_of::<super::symbols::SymbolLibraries>(),
         kind_of::<super::brushes::BrushLibraries>(),
     ]
-    .into_iter()
-    .find(|k| k.kind == kind)
+}
+
+/// The kind of library `kind` names.
+fn kind(kind: &str) -> Option<Kind> {
+    kinds().into_iter().find(|k| k.kind == kind)
 }
 
 /// The document command each library's Add action runs.
@@ -354,10 +385,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     }
 }
 
-/// Per frame, before the panels are drawn: close the panels of libraries that are gone (a User
-/// Defined library whose file was deleted), except persistent ones, which show the library as
+/// Per frame, before the panels are drawn: the panels follow the libraries renamed and deleted in the
+/// app ([`manage::follow`]), and the panels of libraries that are gone otherwise (a User Defined
+/// library whose file is no longer there) close, except persistent ones, which show the library as
 /// missing ([`missing_file`]).
 pub fn tidy(app: &mut VectorcraftApp) {
+    manage::follow(app);
     for panel in open_panels(&app.ui) {
         if parse(&panel).is_some_and(|(k, id)| (k.name)(app, id).is_none() && missing_file(app, k, id).is_none()) {
             close(app, &panel);
@@ -935,7 +968,8 @@ enum MenuEntry {
 }
 
 /// The rows of library panel `panel`'s menu with their states: Add to …, the views, Show Find Field,
-/// Previous and Next Library (dimmed for a missing library), Persistent and Close Library.
+/// Previous and Next Library (dimmed for a missing library), Persistent, for a User Defined library
+/// Rename Library…, Delete Library… and Show in Folder, and Close Library.
 fn menu_entries(app: &VectorcraftApp, panel: &str) -> Vec<MenuEntry> {
     let Some((k, id)) = parse(panel) else { return vec![] };
     let s = settings(&app.ui, k.kind, id);
@@ -958,6 +992,15 @@ fn menu_entries(app: &VectorcraftApp, panel: &str) -> Vec<MenuEntry> {
         out.push(row("ui.libraryPanel", params, label, next.is_some(), None));
     }
     out.push(row("ui.libraryPanel", json!({ "persistent": !persistent }), "Persistent", true, Some(persistent)));
+    if manage::has_rows(app, k, id) {
+        out.extend([
+            MenuEntry::Separator,
+            row(manage::RENAME_COMMAND, json!({}), "Rename Library…", true, None),
+            row(manage::DELETE_COMMAND, json!({}), "Delete Library…", true, None),
+            row(manage::REVEAL_COMMAND, json!({}), "Show in Folder", crate::io::can_reveal(app), None),
+            MenuEntry::Separator,
+        ]);
+    }
     out.push(MenuEntry::Row {
         command: CommandRef::with_params("window.panel.close", json!({ "panel": panel })),
         label: "Close Library",
@@ -1033,7 +1076,8 @@ pub(crate) fn library_rows<K: LibraryKind>(app: &VectorcraftApp) -> Vec<PanelRow
 }
 
 /// The libraries menu (the footer's library button, the Swatches panel's): every library by submenu,
-/// the open ones checked, between `K`'s head and tail items. Shown in the body of a `Menu`.
+/// the open ones checked, between `K`'s head and tail items, then Manage Libraries…, dimmed where there
+/// is no user library folder. Shown in the body of a `Menu`.
 pub(crate) fn library_menu<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui) {
     K::menu_head(app, ui);
     let shown = open_panels(&app.ui);
@@ -1041,6 +1085,11 @@ pub(crate) fn library_menu<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui
         open::<K>(app, &id);
     }
     K::menu_tail(app, ui);
+    if MenuItem::new(tl!("Manage Libraries…")).enabled(K::user(app).folder().is_some()).show(ui).ran
+        && let Err(e) = app.run(K::MANAGE, json!({}))
+    {
+        app.status(e);
+    }
 }
 
 /// Menu rows for `libs`: the top-level ones, then a submenu per [`LibraryRef::submenu`], those

@@ -24,7 +24,8 @@ use super::graph::tile_fits_art;
 use super::menucmds::squash;
 use super::object::CopyCount;
 use super::swatchlib::{
-    FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
+    Commands, FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, has_folder, json_renamed, names_param, shown_id,
+    shown_library_id, stem,
 };
 use super::textwrap::AddedWrap;
 use super::tile_fit::{may_fit_here, same_options};
@@ -33,6 +34,17 @@ use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, h
 mod brushes;
 
 use brushes::{Brushes, tile_key};
+
+/// The commands for User Defined graphic style libraries.
+const USER: Commands<StyleLibrary> = Commands {
+    rename: "graphicStyle.renameLibrary",
+    delete: "graphicStyle.deleteLibrary",
+    list: "graphicStyle.libraries",
+    noun: "graphic style library",
+    of: |s| &mut s.style_libraries,
+    all: libraries,
+    find: library,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -81,7 +93,48 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             load
         ),
+        cmd!(
+            "graphicStyle.copyLibraryToUser",
+            "Copy Graphic Style Library to User Defined",
+            ["Window", "Graphic Style Libraries"],
+            None,
+            "{library: id or name of a loaded library (category \"loaded\", graphicStyle.loadLibrary)} copy it, unless its file changed since it was loaded, into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts → {library: the copy's id, name, copied: false when the folder already has the same file, path?}. A .vcstyles file is copied as it is; the styles of any other document are written to one, which is an error for a style whose pattern art such a file can't keep. No file is replaced. Not an undo step",
+            has_user_folder,
+            copy_to_user
+        ),
+        cmd!(
+            "graphicStyle.renameLibrary",
+            "Rename Graphic Style Library",
+            ["Window", "Graphic Style Libraries"],
+            None,
+            "{library: id or name of a User Defined library, name: its new name (1 to 256 characters, without white space around it; another graphic style library can't have it, compared without case)} rename a library in the user library folder → {library: its id now, name, renamed: false when it has that name already, path?}. The name inside its file changes and nothing else there; the file gets the name too, with `-` for characters a file name can't have, and never replaces another file. Open panels and settings follow. An error, with the libraries listed again, when the file was changed since it was listed. Not an undo step",
+            has_user_folder,
+            |s, p| USER.rename(s, p)
+        ),
+        cmd!(
+            "graphicStyle.deleteLibrary",
+            "Delete Graphic Style Library",
+            ["Window", "Graphic Style Libraries"],
+            None,
+            "{library: id or name of a User Defined library, sha256?: the hexadecimal SHA-256 of the only version of its file to delete} delete a library and its file from the user library folder → {library, name, deleted: false when the file was gone already}. This can't be undone, and runs without asking. Graphic styles already in documents stay. Built-in and loaded libraries can't be deleted. An error, with the libraries listed again, when the file was changed since it was listed",
+            has_user_folder,
+            |s, p| USER.delete(s, p)
+        ),
     ]
+}
+
+/// There is a user library folder for graphic style libraries (the desktop app sets one).
+fn has_user_folder(s: &Session) -> std::result::Result<(), String> {
+    has_folder(&s.style_libraries)
+}
+
+fn copy_to_user(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "graphicStyle.copyLibraryToUser";
+    USER.copy(s, p, C, STYLES_EXT, |lib| {
+        check_brushes(lib, C)?;
+        check_can_write(lib, C, "Open the document")?;
+        Ok(style_libs::write(lib).into_bytes())
+    })
 }
 
 impl LibraryFile for StyleLibrary {
@@ -91,6 +144,9 @@ impl LibraryFile for StyleLibrary {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn renamed(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+        json_renamed(bytes, name)
     }
 }
 
@@ -487,21 +543,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
             format!("graphic style `{}` uses brush `{brush}` with artwork the library cannot keep. Save the drawing to keep the brush.", style.name),
         ));
     }
-    // The library has the tile art, but its file bytes live elsewhere in the document.
-    if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
-        && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
-    {
-        return Err(bad(
-            C,
-            format!(
-                "Graphic style `{}` uses pattern tile `{}`, which contains an image or placed document. Save the drawing to keep the tile's artwork.",
-                style.name, tile.name
-            ),
-        ));
-    }
-    const RECOVERY: &str = "Save the drawing to keep the tile artwork.";
-    check_tile_brushes(&lib, C, RECOVERY)?;
-    check_library_tiles(&lib, C, RECOVERY)?;
+    check_can_write(&lib, C, "Save the drawing")?;
     let mut out = json!({ "count": lib.len() });
     let files = super::fileio::DataFiles::of(s, C);
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, &files)?;
@@ -513,6 +555,41 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The warning for a library [`style_libs::draws_differently_in_earlier_apps`] is true for.
 const EARLIER_APPS_DIFFER: &str = "a Pucker & Bloat amount is past 100%: VectorCraft 0.27 and earlier move the anchors of this library's styles half as far, and slope Scribble lines the other way";
+
+/// An error of command `cmd` when a style of `lib`, the styles of a document, draws with a brush that
+/// `lib` doesn't hold.
+fn check_brushes(lib: &StyleLibrary, cmd: &str) -> Result<()> {
+    let held: HashSet<&str> = lib.brushes.iter().filter_map(|b| b.get("name").and_then(Value::as_str)).collect();
+    for style in &lib.styles {
+        if let Some(brush) = style.brushes_with_tiles(&lib.patterns).into_iter().find(|brush| !held.contains(brush)) {
+            return Err(bad(
+                cmd,
+                format!("graphic style `{}` uses brush `{brush}`, which the library cannot keep. Open the document to keep the brush.", style.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An error of command `cmd` when a `.vcstyles` file can't keep all the pattern art of `lib`. `keep` is
+/// what the error says to do to keep that art ("Save the drawing").
+fn check_can_write(lib: &StyleLibrary, cmd: &str, keep: &str) -> Result<()> {
+    // The library has the tile art, but its file bytes live elsewhere in the document.
+    if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
+        && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "Graphic style `{}` uses pattern tile `{}`, which contains an image or placed document. {keep} to keep the tile's artwork.",
+                style.name, tile.name
+            ),
+        ));
+    }
+    let recovery = format!("{keep} to keep the tile artwork.");
+    check_tile_brushes(lib, cmd, &recovery)?;
+    check_library_tiles(lib, cmd, &recovery)
+}
 
 fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
     tile.art.iter().any(|root| {

@@ -207,7 +207,7 @@ fn ask_item_name(app: &mut VectorcraftApp, library: &str, kind: ItemKind, item: 
 
 /// The dialog titled `title` that asks for a name, filled with `name`. OK runs `command` with the
 /// name and the `fixed` params; a refusal keeps the dialog open with the reason under its row.
-fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, name: String, fixed: Value) {
+pub(crate) fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, name: String, fixed: Value) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let fields = DialogFields::from_pairs([("name", name.clone())]);
     let dialog = HostedParamDialog::command(&ctx, command, fields, move |fields| {

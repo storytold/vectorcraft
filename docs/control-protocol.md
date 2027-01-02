@@ -672,6 +672,11 @@ The User Defined libraries are `window.userBrushLibrary1`…`10` in Window → A
 `name`, `user`: save to the user library folder, `selectedOnly` with `names`); `ui.dialog.confirm` runs
 `brush.saveLibrary` (to a file it asks for a path and suggests `name` with `.vectorcraft`).
 
+User Defined libraries: `window.swatchLibrary.manage`, `window.brushLibrary.manage`, `window.symbolLibrary.manage` and
+`window.graphicStyleLibrary.manage` open the Manage Libraries dialog of their kind, whose dialog key is the command's id.
+Its Delete opens a confirmation, and `ui.dialog.confirm` on it runs the kind's delete command. `ui.libraryPanel.rename
+{panel}` opens a dialog with the field `name`, and `ui.libraryPanel.delete {panel}` opens the same confirmation.
+
 Tile Edge Color: Object → Pattern → Tile Edge Color… (`ui.tileEdgeColor`) opens the `tileEdgeColor` dialog (field
 `color`: `#rrggbb` or a preset name such as "Light Blue"); `ui.dialog.confirm` sets the preference
 `patternTileEdgeColor` (`prefs.set`), the colour pattern editing mode draws the tile edge and the swatch bounds in.

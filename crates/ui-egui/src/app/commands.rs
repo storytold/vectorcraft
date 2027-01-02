@@ -744,6 +744,8 @@ impl VectorcraftApp {
         }
         placing::settle_swatch_paste(self);
         dialogs::color_picker::follow_swatch_renames(self);
+        // Any command can rename or delete libraries: a batch, an action or a script runs others.
+        panels::library_panel::manage::follow(self);
         result
     }
 

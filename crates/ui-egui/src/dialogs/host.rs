@@ -226,6 +226,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::find_font::pump,
         crate::workspaces::pump,
         crate::custom_toolbars::pump,
+        crate::panels::library_panel::manage::pump,
         super::command::pump,
         // After every answer a file's questions wait for.
         crate::closed_docs::forget_canceled,

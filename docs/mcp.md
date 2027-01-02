@@ -14472,7 +14472,8 @@ The Undo Changes and Redo Changes buttons beside the Color Theme Picker (`ui.rec
 back and forward one color edit made in the open dialog; Undo Changes has nothing to undo after the dialog is opened
 again ([Recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/modify-colors/recolor-options-overview.html)).
 A step restores the rows, `colors`, `method`, the Preserve options, `limitTo`, `rule`, `globalAdjust`, `themePicks`
-and `weights`, and the art previews the result. Both commands return `{changed, canUndo, canRedo}` and are an error
+and `weights`, and the art previews the result. When the library of `limitTo` was renamed since, a step restores its new
+id, and when it was deleted, a step restores the rows without a limit. Both commands return `{changed, canUndo, canRedo}` and are an error
 when Recolor Artwork is not open. VectorCraft's own rules: the dialog's history is separate from the document's undo
 history, which changes when OK records the recolor as one undo step and when a color group is saved (below); Cancel
 discards the history with the edits. A change is one step once the pointer is released, so a drag on the wheel, a
@@ -14709,12 +14710,48 @@ design's art uses included, are drawn again with it.
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User
 Defined from then on; until the app quits, commands given its loaded id use the copy → `{library, name, count, path, copied}` (`copied: false`
-when the folder already held the same file). Without a user library folder the command is disabled.
+when the folder already held the same file). A name that several libraries have is an error, which lists their ids.
+Without a user library folder the command is disabled.
 These commands refuse a parameter of the wrong form with an error that names it: `library`, `apply`, `path`, `data`,
 `dataBase64`, `format` and `name` must be strings, `names` must be a list of names, and `focus`, `replace` and `user`
 must be true or false. `graphicStyle.saveLibrary` checks `path`, `name`, `names` and `user` the same way,
 `graphicStyle.addFromLibrary` checks `name`, `names`, `apply`, `add` and `ids` before it adds a style, and `graphicStyle.loadLibrary` checks `path`, `data`, `dataBase64` and `name`. A `null` for one of these parameters counts
 as a value left out.
+
+## Rename, delete and copy User Defined libraries
+
+The swatch, brush, symbol and graphic style libraries in the user library folder (category `user`) can be renamed and
+deleted, and a loaded library can be copied into the folder:
+
+| Libraries | Rename | Delete | Copy a loaded library |
+| --- | --- | --- | --- |
+| Swatch | `swatch.library.rename` | `swatch.library.delete` | `swatch.library.copyToUser` |
+| Brush | `brush.renameLibrary` | `brush.deleteLibrary` | `brush.copyLibraryToUser` |
+| Symbol | `symbol.renameLibrary` | `symbol.deleteLibrary` | `symbol.copyLibraryToUser` |
+| Graphic style | `graphicStyle.renameLibrary` | `graphicStyle.deleteLibrary` | `graphicStyle.copyLibraryToUser` |
+
+Rename takes `{library, name}` and returns `{library, name, renamed, path}`. The `name` has 1 to 256 characters without
+the spaces around it, and no other library of the kind may have it, compared without case. The file is named after the
+library, with `-` for the characters a file name can't have. A `.vcswatches`, `.vcstyles` or `.gpl` file holds the
+library's name, which changes in the file, and the rest of the file stays as it is. Any other library is named after its
+file, so the returned `name` is the one its file could take. A file name is cut to 240 bytes. No other file is replaced. `renamed` is `false` when the
+library has that name already. Until the app quits, the former id finds the renamed library, unless another library takes
+that id. From then on the id finds the other library, also for a rename or a deletion, so use the returned `library` id.
+
+Delete takes `{library, sha256?}`, deletes the library's file and returns `{library, name, deleted}`. It can't be undone.
+Swatches, brushes, symbols and styles that documents already use stay. `deleted` is `false` when the file was gone
+already, and the library then leaves the list. With `sha256`, the SHA-256 of the file in hexadecimal, a library whose
+file has other contents stays and the command answers an error. The Delete confirmation in the app sends it.
+
+Copy takes `{library}` and returns `{library, name, copied, path}`. A library file is copied as it is, and when it
+changed since it was loaded the command answers an error: load it again first. The styles of a document are refused when
+one of them uses a brush or pattern art that a `.vcstyles` file can't keep.
+
+`library` is an id or a name. When several libraries have the name, the error lists their ids. A built-in or loaded
+library can't be renamed or deleted. When another program changed the file since the library was listed, the command
+answers an error and reads the library again, and the next call goes through. A file that is read-only or can't be
+removed is an error, and its library stays listed. `path` is left out when the folder is outside the read roots. Without
+a user library folder the commands are disabled.
 
 ## Graphic style libraries
 
@@ -14910,6 +14947,17 @@ missing, it answers an error without asking for or loading a file, and the panel
 `window.swatchLibrary` and `window.graphicStyleLibrary` also take a missing library's id, so a closed missing
 panel opens again, and an open panel whose library is missing is brought forward with Persistent on or off;
 they answer its file's name without the extension and `count: 0`.
+
+`window.swatchLibrary.manage`, `window.graphicStyleLibrary.manage`, `window.symbolLibrary.manage` and
+`window.brushLibrary.manage` (Manage Libraries…) open the list of the User Defined libraries of their kind, with Open,
+Rename, Show in Folder, Import… and Delete. They are off where there is no user library folder.
+`ui.libraryPanel.rename {panel}`, `ui.libraryPanel.delete {panel}` and `ui.libraryPanel.reveal {panel}` are Rename
+Library…, Delete Library… and Show in Folder in the menu of a panel that shows a User Defined library. The first two open
+a dialog, and its OK runs the rename or delete command of the library's kind. For any other library they are an error.
+After a rename, the library's open panel, its settings, the saved workspaces and the limits of the Color Guide and of an
+open Recolor Artwork name the library by its new id. After a deletion, its panel closes, its settings are removed, also
+those of a persistent panel, and a limit to it is cleared. The renames and deletions of a `command.batch` are followed in
+their order when the batch ends, so each panel and limit stays with its library when another library takes its former id.
 
 ```json
 {"name":"invoke_menu","arguments":{"command":"window.swatchLibrary","params":{"library":"pastels"}}}

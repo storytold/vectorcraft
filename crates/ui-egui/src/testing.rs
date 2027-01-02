@@ -91,6 +91,15 @@ pub fn windowed(app: crate::VectorcraftApp) -> crate::VectorcraftApp {
     windowed_in(app, &window_context())
 }
 
+/// One frame of the window's dialogs and of their pump, as the shell runs them: the body of a test panel that shows the
+/// dialogs of `app` and nothing else.
+pub fn draw_dialogs(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.run(ui));
+    }
+    crate::dialogs::host::pump(app, ui.ctx());
+}
+
 /// The context of a window [`windowed`] shows an app in, with the access tree on. A test that makes a new app for each
 /// item can show each one in the same window with [`windowed_in`].
 pub fn window_context() -> egui::Context {

@@ -34,8 +34,15 @@ impl Default for Headless {
 
 /// Desktop UI commands that the app refuses for every control and MCP request, because each one
 /// opens another app (`refuse_automation` in `vectorcraft-ui-egui`). `--connect` does not run them.
-const KEYBOARD_ONLY: &[&str] =
-    &["attributes.openUrl", "file.export.svg.browser", "file.reveal", "file.saveForWeb.browser", "file.showPackage", "links.reveal"];
+const KEYBOARD_ONLY: &[&str] = &[
+    "attributes.openUrl",
+    "file.export.svg.browser",
+    "file.reveal",
+    "file.saveForWeb.browser",
+    "file.showPackage",
+    "links.reveal",
+    "ui.libraryPanel.reveal",
+];
 
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
