@@ -1744,7 +1744,7 @@ pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
         return links;
     }
     let stored = super::super::links::with_brush_art(part);
-    for keys in equal_places(&stored, &held).into_values() {
+    for keys in equal_places(&stored, &held, false).into_values() {
         let link = |p: &PlacedDocument| (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
         let list = Rc::new(keys.values().flatten().map(|p| link(p)).collect::<Vec<_>>());
         links.extend(keys.keys().filter(|key| held.contains(**key)).map(|key| ((*key).to_owned(), list.clone())));
@@ -1815,20 +1815,44 @@ enum PlacementPass<'a> {
 /// there once.
 type EqualPlaces<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a PlacedDocument>>>;
 
-/// The placed documents that `d` stores of files equal to those of `keys`.
-fn equal_places<'a>(d: &'a Document, keys: &BTreeSet<String>) -> EqualPlaces<'a> {
+/// Visits the original tile of a pattern being edited, including its opacity masks.
+fn visit_original_pattern<'a>(doc: &'a Document, visit: &mut impl FnMut(&'a Node)) {
+    if let Some(pattern) = doc.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()) {
+        for root in &pattern.art {
+            walk_with_masks(root, visit);
+        }
+    }
+}
+
+/// Visits the stored art included in the output. Editable output also includes the original pattern.
+fn visit_output_art(doc: &Document, art: super::super::links::OutputArt<'_>, outside: bool, mut visit: impl FnMut(&Node)) {
+    use super::super::links::{OutputArt, with_brush_art};
+
+    with_brush_art(doc).visit_stored_where(|n, mask, symbol_root| outside || art.includes(n, mask, symbol_root), |n, _| visit(n));
+    if matches!(art, OutputArt::Editable { .. }) {
+        visit_original_pattern(doc, &mut visit);
+    }
+}
+
+/// Finds the placed documents that `d` stores of files equal to those of `keys`. With `original`,
+/// the search includes the original tile of the pattern being edited.
+fn equal_places<'a>(d: &'a Document, keys: &BTreeSet<String>, original: bool) -> EqualPlaces<'a> {
     use super::super::links::without_copy_numbers;
 
     let files: HashSet<&str> = keys.iter().map(|key| without_copy_numbers(key)).collect();
     let mut places = EqualPlaces::new();
     let mut seen = HashSet::new();
-    d.visit_stored(|n, _| {
+    let mut add = |n: &'a Node| {
         let NodeKind::PlacedDocument(p) = &n.kind else { return };
         let file = without_copy_numbers(&p.key);
         if files.contains(file) && seen.insert((&p.key, &p.link.path, &p.link.relative, &p.link.hash)) {
             places.entry(file).or_default().entry(p.key.as_str()).or_default().push(p);
         }
-    });
+    };
+    d.visit_stored(|n, _| add(n));
+    if original {
+        visit_original_pattern(d, &mut add);
+    }
     places
 }
 
@@ -1890,28 +1914,26 @@ fn recover_placed(
     (remaining, pass): (Option<&Cell<usize>>, PlacementPass<'_>),
     art: super::super::links::OutputArt<'_>,
 ) {
-    use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
+    use super::super::links::{OutputArt, editing_brush_art, use_placed_sources, with_brush_art};
 
+    let original = matches!(art, OutputArt::Editable { .. });
     let in_files = art.in_placed_files();
     let mut previews = BTreeSet::new();
     let mut recoverable = BTreeSet::new();
     let mut without_file = BTreeSet::new();
-    with_brush_art(out).visit_stored_where(
-        |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-        |n, _| {
-            let NodeKind::PlacedDocument(p) = &n.kind else { return };
-            let Some(blob) = out.images.get(&p.key) else {
-                without_file.insert(p.key.clone());
-                return;
-            };
-            recoverable.insert(p.key.clone());
-            if blob.is_proxy() {
-                previews.insert(p.key.clone());
-            }
-        },
-    );
+    visit_output_art(out, art, false, |n| {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return };
+        let Some(blob) = out.images.get(&p.key) else {
+            without_file.insert(p.key.clone());
+            return;
+        };
+        recoverable.insert(p.key.clone());
+        if blob.is_proxy() {
+            previews.insert(p.key.clone());
+        }
+    });
     let sources_with_brushes = with_brush_art(sources);
-    let places = equal_places(&sources_with_brushes, &recoverable);
+    let places = equal_places(&sources_with_brushes, &recoverable, original);
     let mut recovered = BTreeMap::new();
     let search = match &pass {
         PlacementPass::All => OutputSearch::All,
@@ -1948,32 +1970,28 @@ fn recover_placed(
             if recoverable.is_empty() || (outside && std::ptr::eq(selected, sources)) {
                 break;
             }
-            with_brush_art(source).visit_stored_where(
-                |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-                |n, _| {
-                    let NodeKind::PlacedDocument(p) = &n.kind else { return };
-                    if !recoverable.contains(&p.key)
-                        || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
-                    {
-                        return;
+            visit_output_art(source, art, outside, |n| {
+                let NodeKind::PlacedDocument(p) = &n.kind else { return };
+                if !recoverable.contains(&p.key) || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
+                {
+                    return;
+                }
+                let Some(blob) = out.images.get(&p.key) else { return };
+                if !blob.is_proxy() && !staged.read_held.insert(p.key.clone()) {
+                    return;
+                }
+                let mut exhausted = false;
+                if let Some(file) = load_placed_file(p, blob, (base, search), remaining, in_files, &mut exhausted) {
+                    recoverable.remove(&p.key);
+                    if remaining.is_some() {
+                        staged.loaded.push(((**p).clone(), file));
+                    } else {
+                        apply(out, p, file);
                     }
-                    let Some(blob) = out.images.get(&p.key) else { return };
-                    if !blob.is_proxy() && !staged.read_held.insert(p.key.clone()) {
-                        return;
-                    }
-                    let mut exhausted = false;
-                    if let Some(file) = load_placed_file(p, blob, (base, search), remaining, in_files, &mut exhausted) {
-                        recoverable.remove(&p.key);
-                        if remaining.is_some() {
-                            staged.loaded.push(((**p).clone(), file));
-                        } else {
-                            apply(out, p, file);
-                        }
-                    } else if exhausted {
-                        staged.limited.insert(p.key.clone());
-                    }
-                },
-            );
+                } else if exhausted {
+                    staged.limited.insert(p.key.clone());
+                }
+            });
         }
         for key in std::mem::take(&mut recoverable) {
             if let Some((p, file)) = load_equal_file(out, &key, &places, (base, search), remaining, in_files, &mut staged) {
@@ -2656,6 +2674,20 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: PlacementOptions::default(),
         }
+    }
+
+    /// A placed document in the original tile of the pattern being edited takes the link that its file was found with.
+    #[test]
+    fn a_placement_in_the_original_tile_takes_the_recovered_link() {
+        let mut doc = Document::new(40.0, 20.0);
+        let placed = Node::new(NodeId(9), NodeKind::PlacedDocument(Box::new(placement("tile"))));
+        let original = Some(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(placed)]));
+        doc.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: doc.layers[0].id, original });
+        let found = LinkInfo::new("found/tile.vectorcraft");
+        super::super::super::links::use_placed_sources(&mut doc, &BTreeMap::from([("tile".to_string(), found.clone())]));
+        let mut links = vec![];
+        doc.visit_placed(|_, p| links.push(p.link.clone()));
+        assert_eq!(links, [found]);
     }
 
     /// The name and the bytes of a placed file, which are no document.

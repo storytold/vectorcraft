@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::pucker_bloat::FULL_AMOUNT_SINCE;
 use crate::style_libs::{StyleLibrary, builtin_style_library, fill, fx, stroke};
-use crate::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, Shared, halftone_radii, placed_document, twist};
+use crate::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, Shared, halftone_radii, twist};
 
 /// The first release (major, minor) whose painted styles have today's looks.
 const TODAY_SINCE: (u64, u64) = (0, 28);
@@ -169,9 +169,7 @@ impl Document {
         }
         let earlier = LazyCell::new(|| !twist::written_since(generator().as_deref(), TODAY_SINCE));
         let take = || *earlier;
-        placed_document::roots_mut(self).for_each(|n| update_tree(n, &take));
-        let edited = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
-        edited.flat_map(|p| &mut p.art).for_each(|n| update_tree(n, &take));
+        self.art_roots_mut().for_each(|n| update_tree(n, &take));
         update(self.graphic_styles.iter_mut().map(|g| &mut g.appearance), &take);
         if let Some(b) = self.unknown.get_mut(halftone_radii::BRUSHES) {
             update_brushes(b, &take);

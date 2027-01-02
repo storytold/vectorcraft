@@ -400,12 +400,14 @@ fn reopening_a_converted_file_replaced_as_it_was_read_reads_it_again() {
     }
 }
 
-/// A `.ai` replaced while Import PDF asks about its pages is read again when it is asked for again.
+/// A file replaced while Import PDF asks about its pages opens with the pages already read.
+/// Another Open after the dialog is answered reads the replacement.
 #[test]
 fn reopening_a_converted_file_replaced_while_its_options_were_asked_reads_it_again() {
     use crate::tests::picks::{answer_dialog, open_dialogs};
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
     let pages = pdf(&[PdfPage::new(300.0, 50.0, ""), PdfPage::new(400.0, 50.0, "")], None);
+    let replacement = pdf(&[PdfPage::new(600.0, 50.0, ""), PdfPage::new(700.0, 50.0, "")], None);
     for replaced in [false, true] {
         let (app, d, _) = saved_and_another(&format!("replaced-asked-{replaced}"));
         let mut app = crate::testing::windowed(app);
@@ -414,15 +416,24 @@ fn reopening_a_converted_file_replaced_while_its_options_were_asked_reads_it_aga
         app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
         let path = d.join("two.ai").to_string_lossy().to_string();
         write_dated(&path, &pages, 1);
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        app.services.read = Some(Box::new(move |path| {
+            count.set(count.get() + 1);
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
         crate::io::open_file(&mut app, &path, false).unwrap();
         crate::dialogs::host::pump(&mut app, &ctx);
         let options = open_dialogs(&app).pop().expect("Import PDF is asked").id;
         if replaced {
-            write_dated(&path, &pages, 2);
+            write_dated(&path, &replacement, 2);
         }
+        assert_eq!(crate::io::open_file(&mut app, &path, false).unwrap(), json!(null));
+        assert_eq!(reads.get(), 1);
         // All checks Import PDF Pages as Links, an import option; without it OK gives none.
         answer_dialog(&mut app, options, &[("linkPages", json!(false))], true);
         assert_eq!(app.session.documents().len(), 3);
+        assert_eq!(app.session.doc().unwrap().doc.artboards[0].rect.width(), 300.0);
         crate::io::open_file(&mut app, &path, false).unwrap();
         crate::dialogs::host::pump(&mut app, &ctx);
         assert_eq!(open_dialogs(&app).len(), usize::from(replaced), "asked again, replaced: {replaced}");

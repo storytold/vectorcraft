@@ -321,13 +321,19 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
 /// for its profile question or its import options, asked or queued, is being read too. One read as a
-/// template is not: it opens as another document.
-pub(crate) fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+/// template is not, and neither is one that opens as a document of its own
+/// ([`crate::closed_docs::opening_apart`]): it opens as another document.
+fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
+    read_goes_on(app, path, canonical, false)
+}
+
+/// [`being_read`], or with `apart` whether the file is being read to open as a document of its own.
+pub(crate) fn read_goes_on(app: &VectorcraftApp, path: &str, canonical: Option<&Path>, apart: bool) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
-    app.opening.pending.iter().any(|p| !p.template && same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
-        || dialogs::profile_mismatch::waits_for(app, same)
-        || dialogs::import_opens::waits_for(app, same)
+    app.opening.pending.iter().any(|p| !p.template && p.apart == apart && same(&p.path))
+        || !apart && app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
+        || dialogs::profile_mismatch::waits_for(app, apart, same)
+        || dialogs::import_opens::waits_for(app, apart, same)
 }
 
 /// Opens the document at `path`, or shows it when it is open, for a program that answers no
@@ -862,8 +868,13 @@ pub(crate) fn import_bytes(app: &mut VectorcraftApp, p: &Value, name: &str, byte
     opened
 }
 
-/// [`open_with_on`] for the file at `path`.
+/// [`open_with_on`] for the file at `path`. It opens as a document of its own ([`crate::closed_docs::opening_apart`]).
 fn import_from(app: &mut VectorcraftApp, p: &Value, path: &str, background: bool) -> Result<Value, String> {
+    crate::closed_docs::opening_apart(app, true, |app| import_apart(app, p, path, background))
+}
+
+/// [`import_from`], run as a request for a document of its own.
+fn import_apart(app: &mut VectorcraftApp, p: &Value, path: &str, background: bool) -> Result<Value, String> {
     let importer = p.get("importer").and_then(Value::as_str).ok_or("missing `importer` (see document.formats)")?;
     let plugin = vectorcraft_plugins::import::named(importer).map_err(|e| e.to_string())?;
     let importer = vectorcraft_plugins::export::format_id(plugin.id());
@@ -1282,9 +1293,22 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
-    if being_read(app, path, canonical.as_deref()) {
-        return Ok(Value::Null);
+    // A request with import options can open another document than the one being read.
+    if fileio::gives_import_options(p) {
+        return crate::closed_docs::opening_apart(app, true, |app| read_to_open(app, path, background, p));
     }
+    if !being_read(app, path, canonical.as_deref()) {
+        return read_to_open(app, path, background, p);
+    }
+    // A file that was replaced since it was read is read again.
+    let Some(outdated) = crate::opening::take_outdated(app, path, canonical.as_deref()) else { return Ok(Value::Null) };
+    let r = read_to_open(app, path, background, p);
+    outdated.end(app, path, &r);
+    r
+}
+
+/// Reads and opens the file at `path`, which no tab shows, for [`open_file_with`].
+fn read_to_open(app: &mut VectorcraftApp, path: &str, background: bool, p: &Value) -> Result<Value, String> {
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
     if dialogs::shortcut_import::is_kys(path) {
         dialogs::shortcut_import::command(app, &json!({ "path": path }))?;

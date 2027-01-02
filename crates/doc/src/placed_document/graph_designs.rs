@@ -101,11 +101,12 @@ fn resources(d: &Document, key: &str, read: &ReadDocument) -> [BTreeSet<String>;
 /// `d` does not have.
 fn lacking(d: &Document) -> BTreeSet<String> {
     let mounted = &d.placed_reads.mounted;
+    let original = d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref());
     let own = d
         .layers
         .iter()
         .chain(d.symbols.iter().filter(|s| !mounted.symbols.contains(&s.name)).map(|s| &s.art))
-        .chain(d.patterns.iter().filter(|p| !mounted.patterns.contains(&p.name)).flat_map(|p| &p.art))
+        .chain(d.patterns.iter().filter(|p| !mounted.patterns.contains(&p.name)).chain(original).flat_map(|p| &p.art))
         .chain(d.mounted_art.iter().map(|(n, _)| n));
     let mut names = BTreeSet::new();
     for art in own {
@@ -403,18 +404,27 @@ mod tests {
         }
     }
 
-    /// A graph of the document that names a design the document lacks does not take the placed file's.
+    /// A graph of the document that names a design the document lacks does not take the placed file's, in a
+    /// layer and in the original of a pattern that is being edited.
     #[test]
     fn designs_saved_for_older_versions_leave_names_the_document_lacks() {
-        let mut file = Document::new(40.0, 20.0);
-        file.graph_designs.push(design("Coin", square(Color::BLACK)));
-        let mut d = Document::new(200.0, 200.0);
-        let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, graph("Coin", "Coin")).unwrap();
-        give(&mut d, ["older-lacking"; 2], file, vec![graph("Coin", "Coin")]);
-        let d = older(d, vec![placed_node(10, "older-lacking")]);
-        assert_eq!(held(&d), ["Coin 2"]);
-        assert_eq!(designs(&d.layers[0]), ["Coin 2", "Coin 2", "Coin", "Coin"]);
+        for (key, in_original) in [("older-lacking", false), ("older-lacking-original", true)] {
+            let mut file = Document::new(40.0, 20.0);
+            file.graph_designs.push(design("Coin", square(Color::BLACK)));
+            let mut d = Document::new(200.0, 200.0);
+            let layer = d.layers[0].id;
+            if in_original {
+                let original = Some(PatternDef::new("Tile", vec![Arc::new(graph("Coin", "Coin"))]));
+                d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer, original });
+            } else {
+                d.insert(Some(layer), 0, graph("Coin", "Coin")).unwrap();
+            }
+            give(&mut d, [key; 2], file, vec![graph("Coin", "Coin")]);
+            let d = older(d, vec![placed_node(10, key)]);
+            assert_eq!(held(&d), ["Coin 2"], "{key}");
+            let roots = d.art_roots().map(|root| designs(root)).collect::<Vec<_>>();
+            assert_eq!(roots.concat(), ["Coin 2", "Coin 2", "Coin", "Coin"], "{key}");
+        }
     }
 
     /// A symbol and a pattern of the document whose names a placed file's would take, as a file saved

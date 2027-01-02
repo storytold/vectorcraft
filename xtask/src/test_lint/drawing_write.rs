@@ -46,7 +46,7 @@ type Checked<'a> = (&'a str, &'a str, usize, &'a str);
 
 /// The calls that are allowed. Lower a number when a call goes, and take a row off with its last call.
 const CHECKED: &[Checked<'_>] = &[
-    ("crates/engine/src/cmd/cutjob.rs", "export", 1, "`check_kept` looks at the path right before"),
+    ("crates/engine/src/cmd/cutjob.rs", "export_program", 1, "`check_kept` looks at the path right before"),
     ("crates/engine/src/cmd/fileio/action_batch.rs", "create", 1, "the log's path is compared with the open documents before"),
     ("crates/engine/src/cmd/fileio/action_batch.rs", "finish", 1, "`check_unchanged` finds that the log is still the file it made"),
     ("crates/engine/src/cmd/fileio/data_file.rs", "write", 1, "the writer of data files, which refuses the path before"),

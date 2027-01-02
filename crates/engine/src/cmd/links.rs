@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -3133,7 +3133,7 @@ struct Nested<'a> {
 
 impl Nested<'_> {
     /// Every root of `d`: the layers (whose own objects are left alone), then the art of symbols,
-    /// graph designs and patterns, then [`Document::mounted_art`].
+    /// graph designs and patterns, then [`Document::mounted_art`], then the original tile of the pattern being edited.
     fn run(self, d: &mut Document) {
         self.run_on(d, false);
     }
@@ -3151,7 +3151,8 @@ impl Nested<'_> {
         for root in d.symbols.iter_mut().map(|s| &mut s.art).chain(d.graph_designs.iter_mut().map(|g| &mut g.art)) {
             self.root(root);
         }
-        for root in d.patterns.iter_mut().flat_map(|p| &mut p.art).chain(d.mounted_art.iter_mut().map(|(n, _)| n)) {
+        let original = d.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art);
+        for root in d.patterns.iter_mut().flat_map(|p| &mut p.art).chain(d.mounted_art.iter_mut().map(|(n, _)| n)).chain(original) {
             self.root(root);
         }
         for _ in first..self.next {
@@ -4472,10 +4473,7 @@ pub(crate) fn names_hidden_file(d: &Document, base: LinkBase) -> bool {
     if d.variables.datasets.iter().any(|set| set.values.values().any(image_hidden)) {
         return true;
     }
-    let mut d = with_brush_art(d);
-    if let Some(original) = d.pattern_edit.as_ref().and_then(|e| e.original.clone()) {
-        d.to_mut().patterns.push(original);
-    }
+    let d = with_brush_art(d);
     let mut found = false;
     d.visit_images(|_, im| found |= im.link.as_ref().is_some_and(hidden));
     d.visit_placed(|_, p| found |= hidden(&p.link));
@@ -5368,15 +5366,34 @@ fn stored_link(link: &LinkInfo) -> (String, Option<String>) {
     (link.path.clone(), link.relative.clone())
 }
 
-/// Whether `link` resolves to `path` within the caller's read scope. On Windows the letter case of
-/// paths does not count ([`super::findfiles::same_path`]).
-fn leads_to(st: &crate::DocState, link: &LinkInfo, path: &str) -> bool {
-    let is_path = |place: String| super::findfiles::same_path(Path::new(&place), Path::new(path));
-    let base = LinkBase::of(st);
-    places(link, base).any(is_path) && as_caller(st, || located_path(link, base)).is_some_and(is_path)
+/// Indexes saved paths for exact stored names and for filesystem path comparisons.
+struct SavedPaths<'a> {
+    stored: HashSet<&'a str>,
+    paths: HashSet<&'a Path>,
+    keys: HashSet<Cow<'a, Path>>,
 }
 
-/// The placements that store a path or resolve there.
+impl<'a> SavedPaths<'a> {
+    fn new(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let stored: HashSet<_> = paths.into_iter().collect();
+        let paths: HashSet<_> = stored.iter().copied().map(Path::new).collect();
+        let keys = if cfg!(windows) { stored.iter().copied().map(Path::new).map(super::findfiles::path_key).collect() } else { HashSet::new() };
+        Self { stored, paths, keys }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.paths.contains(path) || (cfg!(windows) && self.keys.contains(super::findfiles::path_key(path).as_ref()))
+    }
+}
+
+/// Whether `link` resolves to one of `paths` within the caller's read scope.
+fn leads_to(st: &crate::DocState, link: &LinkInfo, paths: &SavedPaths<'_>) -> bool {
+    let is_one = |place: String| paths.contains(Path::new(&place));
+    let base = LinkBase::of(st);
+    places(link, base).any(is_one) && as_caller(st, || located_path(link, base)).is_some_and(is_one)
+}
+
+/// The placements that store one of some paths or resolve there.
 #[derive(Default)]
 struct PlacedTargets {
     /// Whether one of them resolves there from another stored path.
@@ -5385,12 +5402,12 @@ struct PlacedTargets {
     links: StoredLinks,
 }
 
-/// The placements that store `path` or resolve there, with those in the art of symbol variants.
-fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
+/// The placements that store one of `paths` or resolve there, with those in the art of symbol variants.
+fn placed_targets(st: &crate::DocState, paths: &SavedPaths<'_>) -> PlacedTargets {
     let mut found = PlacedTargets::default();
     with_brush_art(&st.doc).visit_placed(|node, placed| {
-        let stores = placed.link.path == path;
-        if stores || leads_to(st, &placed.link, path) {
+        let stores = paths.stored.contains(placed.link.path.as_str());
+        if stores || leads_to(st, &placed.link, paths) {
             found.found_elsewhere |= !stores;
             found.ids.push(node.id);
             found.links.insert(stored_link(&placed.link));
@@ -5399,22 +5416,23 @@ fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
     found
 }
 
-/// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
-/// documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of the
-/// stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
+/// Placed documents of the files at `paths`, which the save of document `saved` of `s` wrote, in the
+/// other open documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of
+/// the stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
 /// step per document. Placements of a missing artboard keep what they showed while the others update.
 /// If the document refuses the update, all its placements keep what they showed. Returns one warning
 /// per distinct reason per document. A missing file, or one outside the folders the caller, or else the
 /// document's opener, may read ([`caller_roots`]), gives no warning.
-pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<String> {
-    let path = absolute_path(path);
+pub(crate) fn refresh_placed(s: &mut Session, saved: u64, paths: &[String]) -> Vec<String> {
+    let paths: Vec<String> = paths.iter().map(|path| absolute_path(path)).collect();
+    let saved_paths = SavedPaths::new(paths.iter().map(String::as_str));
     let targets: Vec<_> = s
         .documents()
         .iter()
         .enumerate()
         .filter(|(_, st)| st.uid != saved)
         .filter_map(|(i, st)| {
-            let found = placed_targets(st, &path);
+            let found = placed_targets(st, &saved_paths);
             (!found.ids.is_empty()).then_some((i, found))
         })
         .collect();
@@ -5425,20 +5443,24 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<Str
     // Each document is updated as the active one, through its own profiles, without switching
     // tools.
     let back = s.active;
-    for (i, found) in targets {
+    for (i, mut found) in targets {
         let roots = caller_roots(&s.documents()[i]);
         s.active = Some(i);
         s.sync_front_profiles();
         let mut reasons = vec![];
         let refreshed = crate::file_access::confine(roots.as_ref(), || {
-            if crate::file_access::check_read(&path).is_err() {
+            let readable: HashSet<&str> = saved_paths.stored.iter().copied().filter(|path| crate::file_access::check_read(path).is_ok()).collect();
+            if readable.len() < saved_paths.stored.len() {
+                found = placed_targets(&s.documents()[i], &SavedPaths::new(readable.iter().copied()));
+            }
+            if found.ids.is_empty() {
                 return Ok(());
             }
             if found.found_elsewhere {
                 let matched = Some(Arc::new(found.links));
                 update_where(s, Some(found.ids), None, matched, None, &mut reasons)
             } else {
-                update_where(s, None, Some(&path), None, None, &mut reasons)
+                update_where(s, None, Some(&readable), None, None, &mut reasons)
             }
             .map(drop)
         });
@@ -5673,10 +5695,6 @@ pub(crate) fn with_hidden_paths_named<'a>(d: &'a Document, base: LinkBase) -> Co
     // places it names are inside the read roots.
     let relative_hidden = |r: &str| [base.relative, base.doc].into_iter().any(|from| !path_shown(r, from));
     let mut d = d.clone();
-    // The pattern being edited as it was before is checked as one more pattern, then put back.
-    let original = d.pattern_edit.as_mut().and_then(|e| e.original.take());
-    let edited = original.is_some();
-    d.patterns.extend(original);
     // The art of each stored brush is checked as more layers, then put back.
     let stored = d.unknown.get(vectorcraft_brush::DOC_KEY).map(|v| v.as_array().cloned().unwrap_or_default());
     let mut brushes: Vec<vectorcraft_brush::Brush> =
@@ -5695,9 +5713,6 @@ pub(crate) fn with_hidden_paths_named<'a>(d: &'a Document, base: LinkBase) -> Co
         },
     );
     let mut checked = d.layers.split_off(layers).into_iter();
-    if edited && let (Some(def), Some(e)) = (d.patterns.pop(), d.pattern_edit.as_mut()) {
-        e.original = Some(def);
-    }
     if stored.is_some() {
         // Each brush is written as it reads, so fields it does not read are left out too.
         let mut kept = vec![];
@@ -5791,15 +5806,15 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 }
 
 /// Update Links in the active document of `s` for objects `ids` (default: the linked files that
-/// changed or show their preview), or with `path`, for the placed documents of the file at `path`
-/// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
+/// changed or show their preview), or with `files`, for the placed documents of the files at those
+/// paths whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
 /// show the same content are read again too, of the placed documents there only those with a link in
 /// `matched` when it is given. The files that `ahead` holds are not read again. `unreadable` gets why
 /// each file that is there could not be read ([`Updated::Unreadable`]).
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
-    path: Option<&str>,
+    files: Option<&HashSet<&str>>,
     matched: Option<Arc<StoredLinks>>,
     ahead: Option<UpdateRead>,
     unreadable: &mut Vec<String>,
@@ -5809,11 +5824,11 @@ fn update_where(
     let mut warnings = vec![];
     let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
-    let asked = ids.is_some() || path.is_some();
+    let asked = ids.is_some() || files.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
     let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
     let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
-    let included = |g: &Group| path.is_none_or(|p| g.document.is_some() && g.link.path == p);
+    let included = |g: &Group| files.is_none_or(|files| g.document.is_some() && files.contains(g.link.path.as_str()));
     let places = match &mut ahead {
         Some(ahead) => ahead.take_places(),
         None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
@@ -8224,6 +8239,19 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
+
+    /// The saved-path index compares filesystem paths and retains their exact stored spellings.
+    #[test]
+    fn saved_paths_index_filesystem_paths_and_exact_link_names() {
+        let paths = SavedPaths::new(["/x/a.png", "/x/./a.png", r"\\?\C:\work\Σ.png", r"\\?\C:\work\report.ai."]);
+        assert_eq!(paths.stored.len(), 4);
+        assert_eq!(paths.paths.len(), 3);
+        assert!(paths.stored.contains("/x/./a.png"));
+        assert!(!paths.stored.contains("/x//a.png"));
+        assert!(paths.contains(Path::new("/x//a.png")));
+        assert_eq!(paths.contains(Path::new("c:/WORK/ς.PNG")), cfg!(windows));
+        assert!(!paths.contains(Path::new(r"C:\work\report.ai.")));
+    }
 
     /// A caller that may read no file sees a linked script by its file name, also where the path starts with a disk's
     /// name, and with no document open. A URL stays as it is.

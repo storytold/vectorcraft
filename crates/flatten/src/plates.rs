@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use vectorcraft_brush::stored_art::StoredArt;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo};
 
 /// `d` with the art of its stored brushes set on it ([`vectorcraft_brush::stored_art`]), so that
 /// the images and placed documents in that art are visited and found by their ids as stored art;
@@ -24,15 +24,7 @@ pub fn with_brush_art(d: &Document) -> Cow<'_, Document> {
 
 /// Visit image references that are live or can be restored by canceling pattern editing.
 pub fn visit_plate_images(d: &Document, mut visit: impl FnMut(&ImageObject)) {
-    let artwork = with_brush_art(d);
-    artwork.visit_images(|_, image| visit(image));
-    for art in d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()).flat_map(|pattern| &pattern.art) {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
-            if let NodeKind::Image(image) = &node.kind {
-                visit(image);
-            }
-        });
-    }
+    with_brush_art(d).visit_images(|_, image| visit(image));
 }
 
 pub fn mapped_plate_names(link: &LinkInfo) -> impl Iterator<Item = &str> {

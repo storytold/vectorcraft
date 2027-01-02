@@ -3754,6 +3754,13 @@ impl ReadFile {
         self.as_template
     }
 
+    /// The stamp ([`ReadFrom::stamp`]) of the file that the document stands for
+    /// ([`crate::DocState::source_file`]), which one read with import options does not. `None` when it
+    /// isn't known.
+    pub fn file_stamp(&self) -> Option<crate::SourceStamp> {
+        self.source_file.as_ref()?.stamp
+    }
+
     /// Does the document it opens as have the file it was read from as its own ([`crate::DocState::path`])?
     pub fn keeps_its_file(&self) -> bool {
         self.path.is_some() && !self.as_template && self.loaded.saves_back(&self.opts)
@@ -5083,18 +5090,21 @@ impl<'a> ResolvedFile<'a> {
 /// its path since for it.
 #[derive(Clone, Debug)]
 pub(super) struct WrittenFile {
+    /// The path it was written to.
+    pub(super) named: String,
     /// Its real path, or the path it was written to when that can't be found.
-    path: String,
+    pub(super) path: String,
     id: Option<(u64, u64)>,
 }
 
 impl WrittenFile {
     /// The file just written to `path`.
     pub(super) fn new(path: &str) -> Self {
+        let named = path.to_string();
         let real = real_file(path.as_ref());
         let id = real.as_deref().and_then(file_id);
         let path = real.as_deref().and_then(std::path::Path::to_str).unwrap_or(path).to_string();
-        Self { path, id }
+        Self { named, path, id }
     }
 
     /// Its path, unless another file is there now.

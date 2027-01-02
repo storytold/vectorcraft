@@ -660,6 +660,11 @@ fn dry_run(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    super::fileio::over_own_file_at(s, p, |s| export_program(s, p))
+}
+
+/// [`export`], where the writer compares the document's own file.
+fn export_program(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.export";
     let path = text_param(p, "path", C)?;
     if path.is_some_and(str::is_empty) {

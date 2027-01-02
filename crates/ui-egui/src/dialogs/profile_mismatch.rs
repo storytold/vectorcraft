@@ -29,6 +29,7 @@ use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
+use crate::opening::Outdated;
 use crate::panels::character::{TYPE_PASTE, type_paste_into};
 use crate::placing::Taken;
 
@@ -59,6 +60,10 @@ pub(crate) struct PendingOpen {
     read: OpenRead,
     /// Runs only after installation succeeds, including after a queued question or remaining read.
     then: Option<crate::opening::Then>,
+    /// It opens as a document of its own ([`crate::closed_docs::opening_apart`]).
+    apart: bool,
+    /// The reads of the file as it was before, which go on when this one doesn't open after its answer.
+    replaces: Outdated,
 }
 
 /// A paste or drop that waits for the answer to its Paste Profile Mismatch question.
@@ -104,7 +109,33 @@ pub(crate) fn open_or_ask_then(
     read: OpenRead,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
-    ask_or_open(app, Box::new(PendingOpen { file, path, scope: ScopeHandle::capture(), read, then }))
+    let apart = crate::closed_docs::is_apart(app);
+    ask_or_open(app, Box::new(PendingOpen { file, path, scope: ScopeHandle::capture(), read, then, apart, replaces: Outdated::default() }))
+}
+
+/// The open that gave `reply` takes the place of the reads `replaces`: when `reply` says that a question about the file
+/// waits, they wait with it. Otherwise they stop.
+pub(crate) fn hold_replaced(app: &mut VectorcraftApp, reply: &Value, replaces: Outdated) {
+    if reply["dialog"] != OPEN_KIND && reply["dialog"] != EDITING_DATA_KIND {
+        return;
+    }
+    let waiting = if reply["queued"] == true { app.queued_profile_opens.back_mut() } else { app.pending_profile_open.as_mut() };
+    if let Some(waiting) = waiting {
+        waiting.replaces = replaces;
+    }
+}
+
+/// Goes on with `pending`, which waited for a question, through `open`, as the request it comes from. The reads it
+/// replaces follow what comes of it ([`Outdated::follow`]).
+fn go_on(
+    app: &mut VectorcraftApp,
+    mut pending: Box<PendingOpen>,
+    open: impl FnOnce(&mut VectorcraftApp, Box<PendingOpen>) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let (replaces, next) = (std::mem::take(&mut pending.replaces), app.opening.pending.len());
+    let r = crate::closed_docs::opening_apart(app, pending.apart, |app| open(app, pending));
+    replaces.follow(app, &r, next);
+    r
 }
 
 /// [`open_or_ask_then`] for a file that has its scope already. While another dialog is open (a paste
@@ -189,16 +220,18 @@ pub(crate) fn ask_next(app: &mut VectorcraftApp) {
     while app.pending_profile_open.is_none() && !app.dialog_has_keys() {
         let Some(next) = app.queued_profile_opens.pop_front() else { return };
         let name = next.file.name();
-        if let Err(e) = ask_or_open(app, next) {
+        if let Err(e) = go_on(app, next, ask_or_open) {
             crate::io::report_open_error(app, &name, &e);
         }
     }
 }
 
 /// Whether a file read from a path that `same` matches waits for its profile question, the one the
-/// dialog asks or one queued behind it.
-pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
-    app.pending_profile_open.iter().chain(&app.queued_profile_opens).any(|p| p.path.as_deref().is_some_and(&same))
+/// dialog asks or one queued behind it. With `apart`, only files that open as
+/// documents of their own count, and without it only the others.
+pub(crate) fn waits_for(app: &VectorcraftApp, apart: bool, same: impl Fn(&str) -> bool) -> bool {
+    let waiting = app.pending_profile_open.iter().chain(&app.queued_profile_opens);
+    waiting.filter(|p| p.apart == apart).any(|p| p.path.as_deref().is_some_and(&same))
 }
 
 /// The `profileChoice` the dialog's answer gives.
@@ -236,7 +269,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     {
         let editable = result.fields.text("source") == Some("editable");
         let name = pending.file.name();
-        if let Err(e) = finish_source_choice(app, pending, editable) {
+        if let Err(e) = go_on(app, pending, |app, pending| finish_source_choice(app, pending, editable)) {
             crate::io::report_open_error(app, &name, &e);
         }
     }
@@ -265,11 +298,12 @@ fn finish_source_choice(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>,
 /// OK: open the waiting file as chosen.
 fn answer_open(app: &mut VectorcraftApp, answer: ProfileAnswer) {
     let Some(pending) = app.pending_profile_open.take() else { return };
-    match open_choice(answer) {
-        // A failed open is reported where it fails.
-        Ok(choice) => drop(finish_open(app, pending, choice)),
-        Err(e) => app.status(e),
+    let choice = open_choice(answer);
+    if let Err(e) = &choice {
+        app.status(e.clone());
     }
+    // A failed open is reported where it fails.
+    drop(go_on(app, pending, |app, pending| finish_open(app, pending, choice?)));
 }
 
 /// Open the waiting `pending` as `choice`, under the automation roots of the open and those of the

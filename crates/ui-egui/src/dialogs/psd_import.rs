@@ -209,9 +209,10 @@ fn ask(app: &mut VectorcraftApp, name: &str, path: Option<String>, question: Que
     let source = Source { name: name.to_string(), path, target, has_slices };
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, placing, &summary, &comps, comps_error, token)).held_ok();
+    let apart = crate::closed_docs::is_apart(app);
     open_held(app, dialog, move |app, result| {
         crate::place::check_import_options_drawing(app, drawing)?;
-        confirm(app, &source, result)
+        crate::closed_docs::opening_apart(app, apart, |app| confirm(app, &source, result))
     })
     .is_some()
 }

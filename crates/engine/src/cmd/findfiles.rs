@@ -13,5 +13,6 @@ mod rules;
 mod tests;
 mod walk;
 
+pub(super) use rules::path_key;
 pub use rules::{Rules, plain, real_path, same_path};
 pub use walk::{End, Limits, Progress, Search, Visitor, start, threads};

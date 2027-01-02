@@ -230,6 +230,8 @@ struct State {
     /// The path `file` was read from.
     read_path: Option<String>,
     open_in_background: bool,
+    /// It opens as a document of its own ([`crate::closed_docs::opening_apart`]).
+    apart: bool,
     file: Arc<DialogFile>,
     page_count: usize,
     /// The page shown (1-based).
@@ -1032,6 +1034,7 @@ fn ask(
         path,
         path_scope: None,
         open_in_background: place.is_none() && app.opening.queued_in_background,
+        apart: crate::closed_docs::is_apart(app),
         linkable: can_link_pages(app, name, held.source()),
         file: DialogFile::new(held, origin),
         page_count: pages,
@@ -1533,7 +1536,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     if let Some(held) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_ok)) {
         let mut s = held.clone();
-        let answer = held.ok_scope(app).run(|| judge(app, &mut s)).map_err(Label::from);
+        let judged = held.ok_scope(app).run(|| crate::closed_docs::opening_apart(app, held.apart, |app| judge(app, &mut s)));
+        let answer = judged.map_err(Label::from);
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
                 // Keep the unlocked state only when there are pages to show, even if opening or placing failed.
