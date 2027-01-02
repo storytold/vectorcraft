@@ -90,11 +90,13 @@ pub(crate) const MAX_PLACED_EXPANSIONS: u32 = 4096;
 #[derive(Clone, Default)]
 pub(crate) struct Expansions {
     admitted: u32,
-    visits: HashMap<u64, (u32, u32)>,
+    // Snapshots before repeated draws share this table until a placement is visited.
+    visits: Arc<HashMap<u64, (u32, u32)>>,
 }
 
 thread_local! {
     // Cold pattern tiles render synchronously on this thread, with their own Renderer.
+    static EXPANSION_VISITS: Cell<u64> = const { Cell::new(0) };
     static REFUSED_EXPANSIONS: Cell<u64> = const { Cell::new(0) };
     static FRAME_EXPANSIONS: std::cell::RefCell<Option<Expansions>> = const { std::cell::RefCell::new(None) };
 }
@@ -120,6 +122,18 @@ impl Drop for ExpansionFrame {
     }
 }
 
+/// The number of nested placement visits, including replays and refusals, on this drawing thread.
+/// A raster that visits nested placements cannot be replayed without recording their admission work.
+pub(crate) fn placement_expansion_visits() -> u64 {
+    EXPANSION_VISITS.get()
+}
+
+/// Whether a bitmap's job starts with the full placement allowance, including on a worker
+/// with no surrounding frame. A file that exhausts this cannot improve on the next retry.
+fn fresh_expansion_allowance() -> bool {
+    FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().is_none_or(|e| e.admitted == 0))
+}
+
 /// The nested placements refused by the frame allowance on this drawing thread.
 pub fn refused_placed_expansions() -> u64 {
     REFUSED_EXPANSIONS.get()
@@ -129,7 +143,51 @@ pub(crate) fn restore_refused_expansions(before: u64) {
     REFUSED_EXPANSIONS.set(before);
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_LIMIT: Cell<u32> = const { Cell::new(MAX_PLACED_EXPANSIONS) };
+}
+fn placement_limit() -> u32 {
+    #[cfg(test)]
+    {
+        PLACEMENT_LIMIT.get()
+    }
+    #[cfg(not(test))]
+    {
+        MAX_PLACED_EXPANSIONS
+    }
+}
+
 impl Expansions {
+    /// Replay just the content drawn after `before`, preserving both admitted work and visits
+    /// by earlier siblings. Repeated draws can admit new kinds of placements within the cap.
+    pub(crate) fn replay_from(&mut self, before: &Self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let current = frame.as_mut().unwrap_or(self);
+            if !Arc::ptr_eq(&current.visits, &before.visits) {
+                for (key, (_, seen)) in Arc::make_mut(&mut current.visits) {
+                    *seen = before.visits.get(key).map_or(0, |&(_, seen)| seen);
+                }
+            }
+        });
+    }
+
+    /// Retain visits belonging to either repeated draw, including placements drawn only by
+    /// the first. Later siblings must not reuse any of those admissions.
+    pub(crate) fn finish_repeat(&mut self, first: &Self) {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| frame.as_mut().unwrap_or(self).merge_seen(first));
+    }
+
+    /// For a saved snapshot of the latest draw (whose admissions already include earlier
+    /// draws), retain the visits consumed by `first` as well.
+    pub(crate) fn merge_seen(&mut self, first: &Self) {
+        if !Arc::ptr_eq(&self.visits, &first.visits) {
+            for (key, (_, seen)) in Arc::make_mut(&mut self.visits) {
+                *seen = (*seen).max(first.visits.get(key).map_or(0, |&(_, seen)| seen));
+            }
+        }
+    }
+
     /// Bands start with the same allowance; only the largest completed band spends it.
     pub(crate) fn snapshot(&self) -> Self {
         FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().unwrap_or(self).clone())
@@ -145,7 +203,7 @@ impl Expansions {
 
     pub(crate) fn replay(&mut self) {
         FRAME_EXPANSIONS.with_borrow_mut(|frame| {
-            for (_, seen) in frame.as_mut().unwrap_or(self).visits.values_mut() {
+            for (_, seen) in Arc::make_mut(&mut frame.as_mut().unwrap_or(self).visits).values_mut() {
                 *seen = 0;
             }
         });
@@ -156,18 +214,19 @@ impl Expansions {
     }
 
     fn charge(&mut self, key: u64) -> bool {
-        if let Some((allowed, seen)) = self.visits.get_mut(&key)
-            && *seen < *allowed
+        EXPANSION_VISITS.set(EXPANSION_VISITS.get().wrapping_add(1));
+        if self.visits.get(&key).is_some_and(|&(allowed, seen)| seen < allowed)
+            && let Some((_, seen)) = Arc::make_mut(&mut self.visits).get_mut(&key)
         {
             *seen += 1;
             return true;
         }
-        if self.admitted == MAX_PLACED_EXPANSIONS {
+        if self.admitted >= placement_limit() {
             REFUSED_EXPANSIONS.set(REFUSED_EXPANSIONS.get().wrapping_add(1));
             return false;
         }
         self.admitted += 1;
-        let (allowed, seen) = self.visits.entry(key).or_default();
+        let (allowed, seen) = Arc::make_mut(&mut self.visits).entry(key).or_default();
         *allowed += 1;
         *seen += 1;
         true
@@ -213,6 +272,26 @@ fn ink_replays_share_admissions_but_new_placements_still_spend_the_frame_limit()
     assert!(budget.admit(0));
     assert!(!budget.admit(0));
     assert!(!budget.admit(5000));
+}
+
+#[test]
+fn repeated_content_replays_only_its_visits_and_keeps_both_passes() {
+    let _frame = ExpansionFrame::begin();
+    let limit = PLACEMENT_LIMIT.replace(5);
+    let mut budget = Expansions::default();
+    assert!(budget.admit(1)); // earlier sibling
+    let before = budget.snapshot();
+    assert!(budget.admit(1));
+    assert!(budget.admit(2));
+    let first = budget.snapshot();
+    budget.replay_from(&before);
+    assert!(budget.admit(1));
+    assert!(budget.admit(3));
+    budget.finish_repeat(&first);
+    assert_eq!(budget.snapshot().admitted(), 4);
+    assert!(budget.admit(2)); // the first pass's different placement is not free
+    assert!(!budget.admit(1)); // the earlier sibling was not replayed
+    PLACEMENT_LIMIT.set(limit);
 }
 
 /// A bitmap's identity: the file shown (its key), the zoom step's bits, and how its images are
@@ -1553,10 +1632,15 @@ fn run(r: &mut Renderer, mut job: Job) {
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key(), stand_ins);
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
             let refused = refused_placed_expansions();
+            let fresh = fresh_expansion_allowance();
             let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            // A live frame's allowance may have run out before this inline make. Do not
-            // replace a valid bitmap (or mark a missing one permanently failed) with it.
+            // Do not replace a valid bitmap with one truncated by the enclosing frame.
+            // With a fresh allowance the file itself is too large: use exact drawing, which
+            // can show its saved previews, rather than repeatedly queueing an impossible bitmap.
             if refused_placed_expansions() != refused {
+                if fresh && lock(&UNKEPT).insert(job.key.clone()) {
+                    made(&job.key.0);
+                }
                 finish(&job.key);
                 break;
             }
@@ -1726,6 +1810,12 @@ pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, sco
 #[cfg(test)]
 pub(crate) fn bitmap_kept_for(key: &str) -> bool {
     lock(&BITMAPS).map.keys().any(|k| k.0 == key)
+}
+
+/// Whether the bitmap is intentionally left to exact drawing.
+#[cfg(test)]
+pub(crate) fn bitmap_unkept_for(key: &str) -> bool {
+    lock(&UNKEPT).iter().any(|k| k.0 == key)
 }
 
 /// Could a bitmap of file `key` not be made?

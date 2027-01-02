@@ -592,6 +592,7 @@ impl Renderer {
                 if keeps
                     && !vectorcraft_doc::cancel::is_cancelled()
                     && !band_work_fallback
+                    && entry.charge.reusable()
                     && !effects::render_allowance::refused()
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
@@ -723,18 +724,25 @@ impl Renderer {
         };
         let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
         let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
+        let placement_start = self.placed_expanded.snapshot();
+        let refused_placements = crate::placed_document::refused_placed_expansions();
         let work = self.start_raster_work(content);
         let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &shifted(&crop, dx, dy)));
         // The frame charges the silhouette and counts its warnings once, when it draws the moved
         // raster or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        self.placed_expanded.replay_from(&placement_start);
+        crate::placed_document::restore_refused_expansions(refused_placements);
         let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
         drop(off);
         let warnings = warnings.in_raster(raster_room);
-        if effects::render_allowance::refused() || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
+        if !charge.reusable()
+            || effects::render_allowance::refused()
+            || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels)
+        {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {

@@ -161,6 +161,7 @@ type BitmapWork = (u64, u64, u64, u64, u32, u64, RepeatCharge);
 /// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
 pub(crate) struct DrawWork {
     counters: BitmapWork,
+    placements: crate::placed_document::Expansions,
     made: MadeArt,
     band_pixels: BandPixels,
     band_shared: SharedCharges,
@@ -169,10 +170,13 @@ pub(crate) struct DrawWork {
 impl DrawWork {
     /// These charges, with each counter raised to that of `other`.
     pub(super) fn with_most_work(self, other: &Self) -> Self {
+        let mut placements = other.placements.clone();
+        placements.merge_seen(&self.placements);
         let ((a, b, c, d, e, g, charge), other, most_made) = (self.counters, other.counters, other.made);
         Self {
             counters: (a.max(other.0), b.max(other.1), c.max(other.2), d.max(other.3), e.max(other.4), g.max(other.5), charge.max(other.6)),
             made: self.made.max(most_made),
+            placements,
             ..self
         }
     }
@@ -669,6 +673,7 @@ impl Renderer {
         if !vectorcraft_doc::cancel::is_cancelled()
             && (x0.fract(), y0.fract()) == (0.0, 0.0)
             && !work_fallback
+            && charge.reusable()
             && !effects::render_allowance::refused()
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
@@ -831,6 +836,7 @@ impl Renderer {
         let repeat_charge = self.repeat_charge;
         let band_pixels = self.band_pixels.clone();
         let made = self.made_art();
+        let placement_start = self.placed_expanded.snapshot();
         let (cmy, cmy_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: cmy_ink, ..*frame }))
         });
@@ -847,11 +853,14 @@ impl Renderer {
         if !banded {
             self.stack_work = budgets.4;
         }
+        let cmy_placements = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&placement_start);
         let (k, k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| {
                 r.drawing_again(made, |r| r.render_apart(ctx, Default::default(), |r, ctx| paint(r, ctx, &Frame { ink: k_ink, ..*frame })))
             })
         });
+        self.placed_expanded.finish_repeat(&cmy_placements);
         self.repeat_charge = self.repeat_charge.max(cmy_repeat_charge);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.reset();
@@ -1070,18 +1079,25 @@ impl Renderer {
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
         let (before, warnings, raster_room) = (self.stats.contours(), crate::paint::DrawMark::now(), crate::images::RasterRoom::start());
+        let placement_start = self.placed_expanded.snapshot();
+        let refused_placements = crate::placed_document::refused_placed_expansions();
         let work = self.start_raster_work(content);
         let pm = self.render_apart(&mut off, Default::default(), |r, off| paint(r, off, &frame));
         // The frame charges the content and counts its warnings once:
         // when it draws the moved raster, or draws the content.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        self.placed_expanded.replay_from(&placement_start);
+        crate::placed_document::restore_refused_expansions(refused_placements);
         let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
         drop(off);
         let warnings = warnings.in_raster(raster_room);
-        if effects::render_allowance::refused() || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
+        if !charge.reusable()
+            || effects::render_allowance::refused()
+            || self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice())
+        {
             return;
         }
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1519,12 +1535,15 @@ impl Renderer {
         let made = self.made_art();
         let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
+        let placement_start = self.placed_expanded.snapshot();
         let live_opts = crate::RenderOptions { coverage_opacity: false, coverage_bands: false, ..opts.clone() };
         let (_, live_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, &live_opts));
         let live_work = self.bitmap_work();
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
+        let live_placements = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&placement_start);
         let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
             r.band_pixels.coverage_bands = opts.coverage_bands;
             if !band_pixels.in_coverage_pass() {
@@ -1532,6 +1551,7 @@ impl Renderer {
             }
             r.drawing_again(made, |r| draw(r, opts))
         });
+        self.placed_expanded.finish_repeat(&live_placements);
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn, repeat_symbols, repeat_charge) = self.bitmap_work();
         self.set_bitmap_work((
@@ -1553,12 +1573,19 @@ impl Renderer {
 
     /// Save the work charged so far, for draws of the same content that each start from it.
     pub(crate) fn draw_work(&self) -> DrawWork {
-        DrawWork { counters: self.bitmap_work(), made: self.made_art(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
+        DrawWork {
+            counters: self.bitmap_work(),
+            placements: self.placed_expanded.snapshot(),
+            made: self.made_art(),
+            band_pixels: self.band_pixels.clone(),
+            band_shared: self.band_shared.clone(),
+        }
     }
 
     /// Restore the work that [`Self::draw_work`] saved, the record of shared draws around it included.
     pub(crate) fn set_draw_work(&mut self, work: &DrawWork) {
         self.set_bitmap_work(work.counters);
+        self.placed_expanded.replay_from(&work.placements);
         self.set_made_art(work.made);
         self.band_pixels = work.band_pixels.clone();
         self.band_shared = work.band_shared.clone();
@@ -2527,4 +2554,32 @@ fn scale_pixels(pm: &mut vello_cpu::Pixmap, alphas: impl IntoIterator<Item = u8>
         let keep = |v: u8| ((v as u32 * a as u32 + 127) / 255) as u8;
         *p = vello_cpu::color::PremulRgba8 { r: keep(p.r), g: keep(p.g), b: keep(p.b), a: keep(p.a) };
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paired_ink_and_bitmap_draws_replay_only_their_placement_visits() {
+    use crate::placed_document::{ExpansionFrame, PLACEMENT_LIMIT};
+
+    super::tests::with_small_banded_rasterize(|f, _| {
+        let limit = PLACEMENT_LIMIT.replace(5);
+        for cover in [false, true] {
+            let _frame = ExpansionFrame::begin();
+            let mut r = Renderer::new();
+            assert!(r.placed_expanded.admit(1)); // an earlier sibling
+            let mut counts = Vec::new();
+            let mut draw = |r: &mut Renderer| {
+                counts.push((0..3).filter(|_| r.placed_expanded.admit(2)).count());
+            };
+            if cover {
+                r.bitmap_passes(f.opts, |r, _| draw(r));
+            } else {
+                let _ = r.ink_planes(&mut f.offscreen_context(12, 12), f, Ink::Cmy, &mut |r, _, _| draw(r));
+            }
+            assert_eq!(counts, [3, 3]);
+            assert!(r.placed_expanded.admit(1), "the earlier sibling's consumed visit was not replayed");
+            assert!(!r.placed_expanded.admit(2), "the repeated draw spends its admissions once, leaving no room for another");
+        }
+        PLACEMENT_LIMIT.set(limit);
+    });
 }

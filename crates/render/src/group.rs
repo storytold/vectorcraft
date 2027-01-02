@@ -277,10 +277,13 @@ impl Renderer {
         let before = self.draw_work();
         let art = Frame { neutral_editor_marks: true, ..*f };
         let probes = self.probe_marks(ctx, f, r, &before, draw);
+        let probe_placements = self.placed_expanded.snapshot();
         self.set_draw_work(&before);
         let isolated_art = c.isolated || !c.blends;
         if !isolated_art && probes.is_none() {
-            return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
+            self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
+            self.placed_expanded.finish_repeat(&probe_placements);
+            return;
         }
         // The coverages of the marks and the content hold a byte a pixel each and the art's two: one
         // pixmap in all.
@@ -323,6 +326,7 @@ impl Renderer {
             let isolated = !self.offscreen_fits(ctx, r, group_pixmaps(false, c.blend));
             self.group(ctx, &art, Composite { editor_marks: false, mask: alpha.map(|alpha| Mask::Alpha { alpha, raise }), isolated, ..c }, draw);
         }
+        self.placed_expanded.finish_repeat(&probe_placements);
         let Some(marks) = marks else { return };
         let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
         let mut painted = blank_pixmap(r.w, r.h);
@@ -353,11 +357,15 @@ impl Renderer {
         // Both drawings are charged alike, so the groups in them fit the budget alike.
         let cost = self.begin_offscreen(ctx, r, PROBE_PIXMAPS);
         let sub = frame_over(f, r);
+        let mut first_placements = self.placed_expanded.snapshot();
         let [dark, light] = [0, 255].map(|value| {
             // Both start with the same allowances as the art pass, so they draw the same objects.
             self.set_draw_work(before);
             self.twice_drawn += 1;
-            self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw)
+            let drawn = self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw);
+            self.placed_expanded.finish_repeat(&first_placements);
+            first_placements = self.placed_expanded.snapshot();
+            drawn
         });
         // The first drawing's pixels hold both coverages (marks in red, content in green) until the
         // other drawing is dropped, so no buffer is alive besides the two pixmaps charged.

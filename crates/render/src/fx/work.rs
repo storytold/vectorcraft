@@ -239,6 +239,9 @@ impl Content<'_> {
 #[derive(Clone)]
 pub(super) struct RasterCharge {
     work: RasterWork,
+    /// A nested placement's particular admission footprint depends on the frame. Do not retain
+    /// rasters that visit one: reusing them would skip those visits in a later band or ink pass.
+    nested_placements: bool,
     /// Source pixels planned for Rasterize bands, with every shared draw the raster holds.
     bands: BandPixels,
     /// The content's [`Kept`] images charged before and after the raster was made.
@@ -256,9 +259,14 @@ pub(super) struct WorkState {
 }
 
 impl RasterCharge {
+    pub(super) fn reusable(&self) -> bool {
+        !self.nested_placements
+    }
+
     /// Whether making the raster again in a frame at `state` charges and shows the same.
     pub(super) fn repeats_in(&self, state: &WorkState) -> bool {
-        self.work.repeats_at(&state.start)
+        self.reusable()
+            && self.work.repeats_at(&state.start)
             && self.work.repeats_made_at(&state.start, state.made_limit)
             && same_charges(&self.before, &state.charges)
             && state.bands.admits(&self.bands_in(&state.charges))
@@ -295,6 +303,7 @@ pub(super) type ShortShadow = (usize, (u64, u64, u64));
 /// around it asked.
 pub(super) struct Measure {
     start: WorkStart,
+    placements: u64,
     charges: KeptCharges,
     outer: WorkAsked,
     bands: BandRecord,
@@ -421,14 +430,26 @@ impl Renderer {
         if start.shared {
             self.repeat_charge = start.repeats.apart();
         }
-        Measure { start, charges: content.kept_charges(), outer, bands: self.start_band_record() }
+        Measure {
+            start,
+            placements: crate::placed_document::placement_expansion_visits(),
+            charges: content.kept_charges(),
+            outer,
+            bands: self.start_band_record(),
+        }
     }
 
     /// What making a raster of `content` charged since `measure`.
     pub(super) fn end_raster_work(&mut self, content: &Content, measure: Measure) -> RasterCharge {
         let bands = self.end_band_record(measure.bands);
         let work = self.end_work(measure.start, measure.outer);
-        RasterCharge { work, bands, before: measure.charges, after: content.kept_charges() }
+        RasterCharge {
+            work,
+            nested_placements: crate::placed_document::placement_expansion_visits() != measure.placements,
+            bands,
+            before: measure.charges,
+            after: content.kept_charges(),
+        }
     }
 
     /// What was charged since `start`. The content around it, which asked `outer` before, asked for

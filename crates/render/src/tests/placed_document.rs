@@ -5766,6 +5766,7 @@ fn an_inline_bitmap_with_refused_nested_placements_is_not_kept() {
         assert!(placed_document::refused_placed_expansions() > before, "the make reached a nested placement");
         assert!(!placed_document::bitmap_kept_for(key), "an incomplete bitmap cannot be kept");
         assert!(!placed_document::failed_for(key), "a later frame may retry");
+        assert!(!placed_document::bitmap_unkept_for(key), "the inherited allowance is only temporarily exhausted");
         assert!(!placed_document::pending_for(key));
     }
     placed_document::make_here(p, blob, 2.0, Box::new(|make| make()));
@@ -5826,4 +5827,50 @@ fn both_editor_visibility_passes_replay_the_nested_placement_allowance() {
     let _ = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
     assert!(placed_document::EXPANDED.with(|n| n.get()) >= 2049 * 3, "display and the visibility passes visit the nested art");
     assert_eq!(placed_document::refused_placed_expansions(), before, "each visibility pass has the same allowance");
+}
+
+#[test]
+fn a_bitmap_exhausting_a_fresh_placement_allowance_falls_back_to_exact_drawing() {
+    let _serial = serial();
+    settle();
+    let key = "placement-budget-fresh-1";
+    let d = doc_with(key, b"wide 4");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let generation = placed_document::generation();
+    placed_document::make_here(p, d.images[key].clone(), 2.0, Box::new(|make| make()));
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before);
+    assert!(placed_document::bitmap_unkept_for(key));
+    assert!(!placed_document::bitmap_kept_for(key));
+    assert!(!placed_document::failed_for(key));
+    assert!(!placed_document::pending_for(key));
+    assert!(placed_document::generation() > generation, "the display is notified of the exact-draw fallback");
+    let _ = render(&d, true);
+    assert_eq!(placed_document::scheduled(key), 0, "no further failing bitmap job is queued");
+}
+
+/// A transparent Bitmap inside a CMYK effect reads both of its own ink planes; neither
+/// consumes the other plane's nested-placement visits. The page's ink passes replay too.
+#[test]
+fn transparent_bitmap_ink_passes_replay_nested_placement_work() {
+    let _serial = serial();
+    let mut d = doc_with("placement-budget-bitmap-inks-1", b"wide 4");
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72}),
+        visible: true,
+    });
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(5);
+    let before = placed_document::refused_placed_expansions();
+    placed_document::EXPANDED.with(|n| n.set(0));
+    let mut r = Renderer::new();
+    r.threads = 0;
+    let _ = r.render_region_inks(&d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::EXPANDED.with(|n| n.get()) >= 8, "at least both ink draws visit the placements");
+    assert_eq!(placed_document::refused_placed_expansions(), before);
 }

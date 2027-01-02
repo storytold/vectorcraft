@@ -12903,3 +12903,115 @@ fn inner_glow_on_a_group_follows_letters_whose_image_a_transform_moves() {
     }
     assert!(apart > 0, "an image puts the letters on another baseline than the type has");
 }
+
+/// A complete child raster used to be kept between Rasterize bands while its placement
+/// admissions were reset. Its following sibling could then draw more placements in a warm band.
+#[test]
+fn placement_work_in_a_child_raster_is_not_skipped_in_the_next_band() {
+    use super::RasterFx;
+    use super::entries::Content;
+    use super::raster::{RASTERIZE_BUDGET, image_bands};
+    use crate::placed_document::{ExpansionFrame, PLACEMENT_LIMIT};
+    use vectorcraft_effects::{PixelSpace, pixel::Channels};
+
+    with_small_banded_rasterize(|f, effect| {
+        let _frame = ExpansionFrame::begin();
+        let limit = PLACEMENT_LIMIT.replace(8);
+        let budget = RASTERIZE_BUDGET.replace(72.0);
+        let rect = f.visible;
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let child = Content {
+            node: &node,
+            owner: None,
+            instance: None,
+            cache: Some(0),
+            reach: rect,
+            object: rect,
+            painted: &|| None,
+            outline: None,
+            letters: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+            blend: Default::default(),
+            part: Default::default(),
+        };
+        // A 36ppi child fits in a single raster even when its enclosing 72ppi image needs bands.
+        let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
+        let space = PixelSpace {
+            to_doc: Affine::IDENTITY,
+            px: 1.0,
+            center: rect.center(),
+            size: rect.size().to_vec2(),
+            painted: None,
+            channels: Channels::Rgb,
+            line: 1.0,
+            extent: 0.0,
+        };
+        let bands = image_bands(rect, 1.0, space.to_doc, (12, 12), 72.0).unwrap();
+        assert_eq!(bands.len(), 2);
+        let mut data = vec![0; 12 * 12 * 4];
+        let mut r = Renderer::new();
+        let mut child_draws = 0;
+        let mut sibling_counts = Vec::new();
+        let composed = r.rasterize_bands(f, &effect, rect, &bands, (&mut data, 12, &space), &mut |r, ctx, f| {
+            r.pixel_content(ctx, f, &child, &chain, &mut |r, _, _| {
+                child_draws += 1;
+                for _ in 0..6 {
+                    assert!(r.placed_expanded.admit(1));
+                }
+            });
+            sibling_counts.push((0..4).filter(|_| r.placed_expanded.admit(2)).count());
+        });
+        RASTERIZE_BUDGET.set(budget);
+        PLACEMENT_LIMIT.set(limit);
+        assert!(composed);
+        assert_eq!(child_draws, 2, "nested-placement rasters are drawn again rather than cached");
+        assert_eq!(sibling_counts, [2, 2], "both bands leave the following sibling the same allowance");
+        assert!(r.pixel_fx.is_empty(), "the child raster cannot be reused without its admission footprint");
+    });
+}
+
+#[test]
+fn repeated_effect_draw_keeps_placement_visits_from_both_draws() {
+    use super::entries::Content;
+    use crate::placed_document::{ExpansionFrame, PLACEMENT_LIMIT};
+
+    with_small_banded_rasterize(|f, _| {
+        let _frame = ExpansionFrame::begin();
+        let limit = PLACEMENT_LIMIT.replace(5);
+        let node = Node::group(f.doc.layers[0].id, vec![]);
+        let rect = f.visible;
+        let content = Content {
+            node: &node,
+            owner: None,
+            instance: None,
+            cache: None,
+            reach: rect,
+            object: rect,
+            painted: &|| None,
+            outline: None,
+            letters: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+            blend: Default::default(),
+            part: Default::default(),
+        };
+        let mut r = Renderer::new();
+        assert!(r.placed_expanded.admit(0));
+        let before = r.draw_work();
+        let made = r.made_art();
+        for _ in 0..2 {
+            assert!(r.placed_expanded.admit(1));
+        }
+        assert!(r.placed_expanded.admit(2));
+        let second_count = r.charge_with_last_draw(&content, f.opts, (made, &before), |r| (0..2).filter(|_| r.placed_expanded.admit(1)).count());
+        assert_eq!(second_count, 2);
+        assert!(r.placed_expanded.admit(0), "the earlier sibling's admission was not replayed");
+        assert!(!r.placed_expanded.admit(2), "the first draw's distinct visit remains consumed");
+        PLACEMENT_LIMIT.set(limit);
+    });
+}
