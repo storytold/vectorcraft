@@ -2881,17 +2881,21 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
     Ok((pieces, truncated, not_read))
 }
 
-/// What the limits left out, for the error when no shape converts: shapes or image parts when
-/// `truncated`, and the count of installed fonts `skipped`.
-fn limits_reached(truncated: bool, skipped: usize) -> String {
-    let mut text = String::new();
-    if truncated {
-        text.push_str("; processing limit reached, some shapes or image parts were omitted");
+/// The error when none of the `checked` shapes converts, with what the limits left out: shapes or image parts
+/// when `truncated`, and the count of installed fonts `skipped`.
+fn no_match(checked: usize, truncated: bool, skipped: usize) -> EngineError {
+    match (truncated, skipped) {
+        (false, 0) => EngineError::Other(format!("Retype: no selected shape matches a glyph of an available font ({checked} checked)")),
+        (true, 0) => EngineError::Other(format!(
+            "Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted"
+        )),
+        (false, _) => EngineError::Other(format!(
+            "Retype: no selected shape matches a glyph of an available font ({checked} checked); installed fonts not fully compared: {skipped}"
+        )),
+        (true, _) => EngineError::Other(format!(
+            "Retype: no selected shape matches a glyph of an available font ({checked} checked); processing limit reached, some shapes or image parts were omitted; installed fonts not fully compared: {skipped}"
+        )),
     }
-    if skipped > 0 {
-        text.push_str(&format!("; installed fonts not fully compared: {skipped}"));
-    }
-    text
 }
 
 #[cfg(test)]
@@ -3390,11 +3394,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let Retyped { lines, unmatched, letters_unmatched, not_read, truncated, installed } = retyped;
     if lines.is_empty() {
-        let limit = limits_reached(truncated, installed.skipped);
-        return Err(EngineError::Other(format!(
-            "Retype: no selected shape matches a glyph of an available font ({} checked){limit}",
-            unmatched.len() + letters_unmatched
-        )));
+        return Err(no_match(unmatched.len() + letters_unmatched, truncated, installed.skipped));
     }
     let made = s.edit("Retype", |d, sel| {
         // The layers as they were, for the Text Wrap check below.

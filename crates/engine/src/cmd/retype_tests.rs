@@ -8,6 +8,21 @@ mod both_inks;
 
 include!("../tests/support/cmd/retype/tests.rs");
 
+/// The error when no shape converts says which limits were reached, each only when it was.
+#[test]
+fn the_error_without_a_match_names_the_limits_reached() {
+    const NONE: &str = "Retype: no selected shape matches a glyph of an available font (3 checked)";
+    const CUT: &str = "; processing limit reached, some shapes or image parts were omitted";
+    for (truncated, skipped, said) in [
+        (false, 0, String::new()),
+        (true, 0, CUT.to_string()),
+        (false, 2, "; installed fonts not fully compared: 2".to_string()),
+        (true, 2, format!("{CUT}; installed fonts not fully compared: 2")),
+    ] {
+        assert_eq!(super::no_match(3, truncated, skipped).to_string(), format!("{NONE}{said}"));
+    }
+}
+
 #[test]
 fn a_long_tracked_line_is_checked_in_time() {
     // Even tracking is kept on the line; the layout check of a long line must not lay out the rest

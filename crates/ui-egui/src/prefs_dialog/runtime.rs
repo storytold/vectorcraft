@@ -46,22 +46,22 @@ pub(super) fn unread_preferences_log(unread: &[UnreadPreference]) -> String {
 }
 
 /// Describe the effect of an unreadable saved value on the preference it belongs to.
-fn unread_preference_warning(unread: &UnreadPreference) -> String {
+pub(super) fn unread_preference_warning(unread: &UnreadPreference) -> String {
     let key = unread.key.as_str();
+    let name_of = |key| spec(key).map_or(key, |s| s.label);
     if !unread.entries.is_empty() {
-        let name = spec(key).map_or(key, |s| s.label);
+        let name = name_of(key);
         let entries = unread.entries.join(", ");
         return format!("Some saved entries of {name} could not be read, so they are left out or have their defaults: {entries}");
     }
-    let (key, suffix) = match key {
-        "toolSettingsVersion" | "defaultsVersion" => (key, ""),
+    match key {
+        "toolSettingsVersion" | "defaultsVersion" => format!("The saved value of {name} could not be read", name = name_of(key)),
         record if CONFINED_FOLDERS.contains(&record) => {
-            (record.trim_end_matches("Confined"), ", so the folder is not read until it is cleared and set again")
+            let name = name_of(record.trim_end_matches("Confined"));
+            format!("The saved value of {name} could not be read, so the folder is not read until it is cleared and set again")
         }
-        _ => (key, ", so its default is used"),
-    };
-    let name = spec(key).map_or(key, |s| s.label);
-    format!("The saved value of {name} could not be read{suffix}")
+        _ => format!("The saved value of {name} could not be read, so its default is used", name = name_of(key)),
+    }
 }
 
 /// Restore engine prefs from `UiState` after the host loaded saved UI state, and hand its shortcut set to the key
