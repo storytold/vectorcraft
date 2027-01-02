@@ -1217,7 +1217,7 @@ fn import_cfgs(m: &[u8], from: usize) -> Vec<Span> {
 }
 
 /// Whether the `cfg(…)` with its bracket at `open` is an attribute itself: `#[cfg(…)]`.
-pub(super) fn is_attribute(m: &[u8], open: usize) -> bool {
+fn is_attribute(m: &[u8], open: usize) -> bool {
     let head = m[..open].trim_ascii_end().strip_suffix(b"cfg").and_then(|head| head.trim_ascii_end().strip_suffix(b"["));
     head.is_some_and(|head| head.trim_ascii_end().ends_with(b"#"))
 }

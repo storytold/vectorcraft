@@ -645,7 +645,11 @@ fn specs() -> Vec<CommandSpec> {
     #[cfg(test)]
     let late: Result<Vec<CommandSpec>, Error> = Ok(area!("text.late", "{lateName?}"));
     #[cfg(test)]
-    v.extend(late);
+    if late.is_ok() {
+        v.extend(late);
+    } else {
+        v.extend(area!("text.next", "{nextName?}"));
+    }
     v
 }
 #[cfg(test)]
@@ -660,15 +664,16 @@ mod checks {
         let lost = |text: &str, other: &str| -> Vec<String> {
             let lib = ("crates/engine/src/lib.rs", "#[macro_use]\nmod text;\nmod other;\n");
             let sources = [lib, ("crates/engine/src/text.rs", text), ("crates/engine/src/other.rs", other)];
-            let found = found_in(&sources, &[("de", &rows(&["Fixed Name", "Late Name", "Line Gap", "Old Name"]))], &[], "", None);
+            let rows = rows(&["Fixed Name", "Late Name", "Line Gap", "Next Name", "Old Name"]);
+            let found = found_in(&sources, &[("de", &rows)], &[], "", None);
             texts(&found).into_iter().map(str::to_owned).collect()
         };
-        assert_eq!(lost(text, ""), ["Fixed Name", "Late Name", "Old Name"]);
+        assert_eq!(lost(text, ""), ["Fixed Name", "Late Name", "Next Name", "Old Name"]);
         assert_eq!(lost(&text.replace("#[cfg(test)]\n", ""), ""), [""; 0], "all of the code ships");
         let other = "fn specs() -> Vec<CommandSpec> {\n    fixed!(run)\n}\n";
-        assert_eq!(lost(text, other), ["Late Name", "Old Name"], "another file uses the macro");
+        assert_eq!(lost(text, other), ["Late Name", "Next Name", "Old Name"], "another file uses the macro");
         let other = format!("// See `fixed!(run)`.\n#[cfg(test)]\nmod checks {{\n{other}}}\n");
-        assert_eq!(lost(text, &other), ["Fixed Name", "Late Name", "Old Name"], "a test of another file uses the macro");
+        assert_eq!(lost(text, &other), ["Fixed Name", "Late Name", "Next Name", "Old Name"], "a test of another file uses the macro");
     }
 
     #[test]

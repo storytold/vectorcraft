@@ -9,11 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::command_reads::is_attribute;
 use super::flow::{Span, arguments, callables, unborrowed};
-use super::moved_code::attribute_end;
+use super::loops::test_only;
 use super::{
-    Lines, calls_at, cfg_requires_test, contains, in_regions, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end,
+    Lines, calls_at, cfg_spans_of, contains, in_regions, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end,
     test_regions, tests_in, unescape, words,
 };
 
@@ -38,7 +37,9 @@ impl Code {
     pub(super) fn of_file(path: &str, src: &str) -> Code {
         let m = mask(src);
         let mut tests = test_regions(path, &m, &tests_in(&m));
-        tests.extend(words(&m, b"cfg", 0, m.len()).into_iter().filter_map(|at| test_part(&m, at)));
+        // Also a statement, which needs no block of its own.
+        let gated = cfg_spans_of(&m, src.as_bytes(), true).into_iter().filter(|cfg| test_only(&cfg.pred));
+        tests.extend(gated.map(|cfg| cfg.span));
         Code { path: path.to_owned(), used_at: None, src: src.to_owned(), m, tests, for_tests: vec![] }
     }
 
@@ -51,31 +52,6 @@ impl Code {
     pub(super) fn ships(&self, at: usize) -> bool {
         !self.is_test(at) && !in_regions(&self.for_tests, at)
     }
-}
-
-/// The item, the statement or the element of a list that the attribute `#[cfg(test)]` with its `cfg` at `at` is for, up to
-/// its `;`, its `,` or the end of its block. [`test_regions`] has only the ones with a block.
-fn test_part(m: &[u8], at: usize) -> Option<Span> {
-    let open = skip_ws(m, at + "cfg".len());
-    (m.get(open) == Some(&b'(') && is_attribute(m, open)).then_some(())?;
-    let close = matching(m, open).filter(|&close| cfg_requires_test(&m[open + 1..close]))?;
-    let mut end = skip_ws(m, skip_ws(m, close + 1) + 1);
-    while let Some(close) = attribute_end(m, end) {
-        end = skip_ws(m, close + 1);
-    }
-    // The type of a `let` can have commas.
-    if m.get(end..)?.strip_prefix(b"let").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
-        return Some((at, statement_end(m, end)));
-    }
-    while let Some(&c) = m.get(end) {
-        match c {
-            b'{' => return matching(m, end).map(|close| (at, close)),
-            b'(' | b'[' => end = matching(m, end)? + 1,
-            b';' | b',' | b')' | b']' | b'}' => return Some((at, end - 1)),
-            _ => end += 1,
-        }
-    }
-    None
 }
 
 pub(super) struct Spec {
@@ -158,7 +134,7 @@ pub(super) fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize,
         let elsewhere = |name: &str| {
             files.iter().filter(|(other, src)| other != path && src.contains(name)).any(|(other, src)| {
                 let other = Code::of_file(other, src);
-                calls_at(&other.m, 0, other.m.len()).iter().any(|&(at, call, _)| call.strip_suffix('!') == Some(name) && !other.is_test(at))
+                calls_at(&other.m, 0, other.m.len()).iter().any(|(at, call, _)| call.strip_suffix('!') == Some(name) && !other.is_test(*at))
             })
         };
         let (uses, for_tests) = if makers.is_empty() { (vec![], vec![]) } else { uses(&file, &makers, &elsewhere) };
