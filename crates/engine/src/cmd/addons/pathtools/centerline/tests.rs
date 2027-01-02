@@ -116,6 +116,63 @@ fn actual_sampling_budget_rejects_valid_tolerance_without_editing() {
     assert_eq!(s.doc().unwrap().history.undo.len(), before);
 }
 
+/// 260 bars of 0.8 by 40 points, 0.2 points apart, as one path.
+fn comb(s: &mut Session) -> u64 {
+    let d: String = (0..260).map(|x| format!("M{x},0 H{x}.8 V40 H{x} Z ")).collect();
+    s.execute("path.create", &json!({"d":d})).unwrap()["id"].as_u64().unwrap()
+}
+
+/// 1,025 square rings, one point thick, as one path.
+fn rings(s: &mut Session) -> u64 {
+    let ring = |i: usize| {
+        let (x, y) = (i % 40 * 10, i / 40 * 10);
+        format!("M{x},{y} h7 v7 h-7 Z M{},{} v5 h5 v-5 Z ", x + 1, y + 1)
+    };
+    let d: String = (0..1025).map(ring).collect();
+    s.execute("path.create", &json!({"d":d})).unwrap()["id"].as_u64().unwrap()
+}
+
+#[test]
+fn a_shape_past_a_skeleton_limit_is_refused_with_the_limit_and_settings_of_this_command() {
+    use vectorcraft_trace::TraceError;
+
+    type Draw = fn(&mut Session) -> u64;
+    let cases: [(Draw, f64, TraceError, &str); 2] = [
+        (comb, 0.4, TraceError::TooManyJunctions { max: 512 }, "more than 512 junctions and line ends"),
+        (rings, 2.0, TraceError::TooManyBranches { max: 1024 }, "more than 1024 branches"),
+    ];
+    for (draw, tolerance, expected, limit) in cases {
+        let mut s = session();
+        let source = draw(&mut s);
+        let before = s.doc().unwrap().doc.layers.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        for variable in [false, true] {
+            let params = json!({"ids":[source],"tolerance":tolerance,"variableWidth":variable});
+            let error = s.execute(COMMAND, &params).unwrap_err().to_string();
+            assert!(error.contains(&expected.to_string()) && error.contains(limit), "{error}");
+            assert!(error.contains("raise the tolerance"), "{error}");
+            for other in ["anchor", "Noise", "Paths", "Colors", "preset", "minimum branch length"] {
+                assert!(!error.contains(other), "{other}: {error}");
+            }
+            assert_eq!(s.doc().unwrap().doc.layers, before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        }
+    }
+}
+
+/// The advice of the error helps: at a tolerance that samples no gap between the bars, the comb is
+/// one bar.
+#[test]
+fn a_higher_tolerance_brings_a_finely_split_shape_under_the_junction_limit() {
+    let mut s = session();
+    let source = comb(&mut s);
+    assert!(s.execute(COMMAND, &json!({"ids":[source],"tolerance":0.4})).is_err());
+    let out = s.execute(COMMAND, &json!({"ids":[source],"tolerance":2})).unwrap();
+    assert_eq!(out["count"], 1);
+    let line = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap().path_data().unwrap().bounds().unwrap();
+    assert!(line.width() > 200.0 && line.height() < 3.0, "{line:?}");
+}
+
 #[test]
 fn compound_hole_survives_and_variable_closed_profile_is_refused_atomically() {
     let mut s = session();

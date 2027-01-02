@@ -264,6 +264,18 @@ pub fn follow_outline(
     lines.iter_mut().try_for_each(|line| outline::follow(&mut ink, line))
 }
 
+/// The most junctions and line ends the skeleton of a mask may have, counted together.
+const MAX_MASK_NODES: usize = 512;
+/// The most branches the skeleton of a mask may have.
+const MAX_MASK_BRANCHES: usize = 1024;
+/// The most anchors the fitted centerlines of a mask may have together.
+const MAX_MASK_ANCHORS: usize = 200_000;
+
+/// `count` anchors and `more`, refused past [`MAX_MASK_ANCHORS`].
+fn with_anchors(count: usize, more: usize) -> Result<usize, crate::TraceError> {
+    count.checked_add(more).filter(|&n| n <= MAX_MASK_ANCHORS).ok_or(crate::TraceError::TooManyCenterlineAnchors { max: MAX_MASK_ANCHORS })
+}
+
 fn extract(
     mask: &[bool],
     width: usize,
@@ -288,7 +300,7 @@ fn extract(
     if !mask.iter().any(|&on| on) {
         return Ok(vec![]);
     }
-    let complex = || crate::TraceError::TooComplex { max: 200_000 };
+    let complex = || crate::TraceError::CenterlineTooComplex;
     let mut grid = Grid::from_mask(mask, width, height).ok_or_else(complex)?;
     if grid.on.len() > n.saturating_mul(4).max(16) {
         return Err(complex());
@@ -307,17 +319,16 @@ fn extract(
     if grid.on.iter().enumerate().any(|(i, &on)| on && grid.degree(i) == 0) {
         return Err(crate::TraceError::Decode("a component is too small to have a centerline".into()));
     }
-    let graph = graph::build_watched(&grid, &distances, &mut cancelled);
+    let mut limits = graph::Limits::new(MAX_MASK_NODES, MAX_MASK_BRANCHES);
+    let graph = graph::build_watched(&grid, &distances, &mut limits, &mut cancelled);
     if cancelled() {
         return Err(crate::TraceError::Cancelled);
     }
-    let mut graph = graph.ok_or_else(complex)?;
-    if graph.nodes.len() > 512 {
-        return Err(crate::TraceError::TooComplex { max: 512 });
-    }
-    if graph.branches.len() > 1024 {
-        return Err(crate::TraceError::TooComplex { max: 1024 });
-    }
+    let mut graph = graph.ok_or_else(|| match limits.exceeded {
+        Some(graph::Exceeded::Nodes) => crate::TraceError::TooManyJunctions { max: MAX_MASK_NODES },
+        Some(graph::Exceeded::Branches) => crate::TraceError::TooManyBranches { max: MAX_MASK_BRANCHES },
+        None => complex(),
+    })?;
     let simplified = graph.simplify_watched(width.max(height) as f64, &mut cancelled);
     if cancelled() {
         return Err(crate::TraceError::Cancelled);
@@ -362,7 +373,7 @@ fn extract(
             source::fit(&mut ink, &mut geometry, branch.closed, width, &style)?
         };
         // A mixed branch that can split will duplicate just its seam anchor.
-        anchors = anchors.checked_add(line.path.anchor_count() + usize::from(line.seam.is_some())).filter(|&n| n <= 200_000).ok_or_else(complex)?;
+        anchors = with_anchors(anchors, line.path.anchor_count() + usize::from(line.seam.is_some()))?;
         result.push(line);
     }
     if cancelled() {

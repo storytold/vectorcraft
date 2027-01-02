@@ -13,7 +13,8 @@ step. Saved and exported preferences that hold the removed `showCenterlineComman
 settings.
 
 Each object is limited to 200,000 source anchors, 4,000,000 mask cells, 512 skeleton nodes, 1,024 skeleton branches
-and 200,000 fitted anchors. Cell-anchor tests across the command are limited to 200,000,000. Clipping boundaries
+and 200,000 fitted anchors. The error for too many junctions and line ends, branches or fitted anchors names that limit
+and says to raise the tolerance or to split the shape. Cell-anchor tests across the command are limited to 200,000,000. Clipping boundaries
 and components too small to produce a center path are refused, as is an edit where pruning removes every branch of
 one component. A contour without any interior sample is refused
 rather than silently dropped; lower tolerance for a finer sample. This does not guarantee preservation of every

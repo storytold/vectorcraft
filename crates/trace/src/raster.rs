@@ -18,6 +18,23 @@ pub enum TraceError {
     /// Flat Logo: finding the outline that each hole belongs to would take too long.
     #[error("this logo has too many holes in detailed outlines to trace: raise Noise, or use Color mode instead")]
     TooManyHoles,
+    /// Centerline of a shape: its skeleton has more nodes (junctions and line ends) than are fitted.
+    #[error(
+        "the centerline of this shape has more than {max} junctions and line ends: raise the tolerance to leave out small details, or split the shape into parts"
+    )]
+    TooManyJunctions { max: usize },
+    /// Centerline of a shape: its skeleton has more branches than are fitted.
+    #[error(
+        "the centerline of this shape has more than {max} branches: raise the tolerance to leave out small details, or split the shape into parts"
+    )]
+    TooManyBranches { max: usize },
+    /// Centerline of a shape: its fitted lines have more anchor points than are returned.
+    #[error("the centerline of this shape has more than {max} anchor points: raise the tolerance, or split the shape into parts")]
+    TooManyCenterlineAnchors { max: usize },
+    /// Centerline of a shape: the shape's mask or skeleton could not be processed, or a fitted line
+    /// has no valid path.
+    #[error("this shape is too detailed for a centerline: raise the tolerance, or split the shape into parts")]
+    CenterlineTooComplex,
     /// The caller of [`crate::trace_watched`] stopped the trace.
     #[error("the trace was cancelled")]
     Cancelled,

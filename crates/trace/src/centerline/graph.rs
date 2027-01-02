@@ -25,6 +25,26 @@ use super::Grid;
 const MAX_BRANCHES: usize = 200_000;
 const MAX_NODES: usize = 200_000;
 
+/// A limit that a skeleton went past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Exceeded {
+    Nodes,
+    Branches,
+}
+
+/// The most nodes and branches a graph may have, and which of the two stopped its construction.
+pub(super) struct Limits {
+    nodes: usize,
+    branches: usize,
+    pub exceeded: Option<Exceeded>,
+}
+
+impl Limits {
+    pub(super) fn new(nodes: usize, branches: usize) -> Self {
+        Self { nodes: nodes.min(MAX_NODES), branches: branches.min(MAX_BRANCHES), exceeded: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Node {
     /// Position (pixel centre of its deepest pixel, or a merged junction's middle).
@@ -98,15 +118,12 @@ pub(super) fn build(g: &Grid, dist: &[f32]) -> Option<Graph> {
     build_with_limits(g, dist, MAX_NODES, MAX_BRANCHES)
 }
 
-pub(super) fn build_watched(g: &Grid, dist: &[f32], cancelled: &mut impl FnMut() -> bool) -> Option<Graph> {
-    build_with_limits_watched(g, dist, MAX_NODES, MAX_BRANCHES, cancelled)
-}
-
 fn build_with_limits(g: &Grid, dist: &[f32], max_nodes: usize, max_branches: usize) -> Option<Graph> {
-    build_with_limits_watched(g, dist, max_nodes, max_branches, &mut || false)
+    build_watched(g, dist, &mut Limits::new(max_nodes, max_branches), &mut || false)
 }
 
-fn build_with_limits_watched(g: &Grid, dist: &[f32], max_nodes: usize, max_branches: usize, cancelled: &mut impl FnMut() -> bool) -> Option<Graph> {
+/// [`build`] within `limits`, which tell afterwards whether one of them was exceeded.
+pub(super) fn build_watched(g: &Grid, dist: &[f32], limits: &mut Limits, cancelled: &mut impl FnMut() -> bool) -> Option<Graph> {
     let n = super::crop_size(g.w, g.h)?;
     if g.on.len() != n
         || dist.len() != n
@@ -116,14 +133,14 @@ fn build_with_limits_watched(g: &Grid, dist: &[f32], max_nodes: usize, max_branc
         return None;
     }
     let degree: Vec<u8> = (0..n).map(|i| if g.on.get(i) == Some(&true) { g.degree(i) as u8 } else { 0 }).collect();
-    let (node_of, mut graph) = build_nodes(g, dist, &degree, max_nodes, cancelled)?;
+    let (node_of, mut graph) = build_nodes(g, dist, &degree, limits, cancelled)?;
     let mut visited = vec![false; n];
-    add_node_branches(g, dist, &node_of, &mut graph, &mut visited, max_branches, cancelled)?;
-    add_ring_branches(g, dist, &degree, &node_of, &mut graph, &mut visited, (max_branches, cancelled))?;
+    add_node_branches(g, dist, &node_of, &mut graph, &mut visited, limits, cancelled)?;
+    add_ring_branches(g, dist, &degree, &node_of, &mut graph, &mut visited, (limits, cancelled))?;
     Some(graph)
 }
 
-fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize, cancelled: &mut impl FnMut() -> bool) -> Option<(Vec<usize>, Graph)> {
+fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], limits: &mut Limits, cancelled: &mut impl FnMut() -> bool) -> Option<(Vec<usize>, Graph)> {
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
     let mut node_of = vec![usize::MAX; g.on.len()];
     let mut graph = Graph::default();
@@ -140,7 +157,8 @@ fn build_nodes(g: &Grid, dist: &[f32], degree: &[u8], max_nodes: usize, cancelle
         if pixel_degree == 0 {
             continue;
         }
-        if graph.nodes.len() >= max_nodes.min(MAX_NODES) {
+        if graph.nodes.len() >= limits.nodes {
+            limits.exceeded = Some(Exceeded::Nodes);
             return None;
         }
         let id = graph.nodes.len();
@@ -173,7 +191,7 @@ fn add_node_branches(
     node_of: &[usize],
     graph: &mut Graph,
     visited: &mut [bool],
-    max_branches: usize,
+    limits: &mut Limits,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Option<()> {
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
@@ -201,7 +219,7 @@ fn add_node_branches(
                             ends: [Some(node), Some(next_node)],
                             closed: false,
                         },
-                        max_branches,
+                        limits,
                     )?;
                 }
                 continue;
@@ -239,7 +257,7 @@ fn add_node_branches(
             if let Some(end) = end {
                 *points.last_mut()? = graph.nodes.get(end)?.pos;
             }
-            graph.push_branch(Branch { pts: points, d: distances, ends: [Some(node), end], closed: false }, max_branches)?;
+            graph.push_branch(Branch { pts: points, d: distances, ends: [Some(node), end], closed: false }, limits)?;
         }
     }
     Some(())
@@ -252,9 +270,9 @@ fn add_ring_branches(
     node_of: &[usize],
     graph: &mut Graph,
     visited: &mut [bool],
-    watched: (usize, &mut impl FnMut() -> bool),
+    watched: (&mut Limits, &mut impl FnMut() -> bool),
 ) -> Option<()> {
-    let (max_branches, cancelled) = watched;
+    let (limits, cancelled) = watched;
     let dval = |i: usize| f64::from(dist.get(i).copied().unwrap_or(0.0)).sqrt();
     let n = visited.len();
     for start in g.interior() {
@@ -286,15 +304,16 @@ fn add_ring_branches(
         }
         graph.push_branch(
             Branch { pts: pixels.iter().map(|&i| g.centre(i)).collect(), d: pixels.into_iter().map(dval).collect(), ends: [None, None], closed },
-            max_branches,
+            limits,
         )?;
     }
     Some(())
 }
 
 impl Graph {
-    fn push_branch(&mut self, branch: Branch, limit: usize) -> Option<()> {
-        if self.branches.len() >= limit.min(MAX_BRANCHES) {
+    fn push_branch(&mut self, branch: Branch, limits: &mut Limits) -> Option<()> {
+        if self.branches.len() >= limits.branches {
+            limits.exceeded = Some(Exceeded::Branches);
             return None;
         }
         self.branches.push(branch);
