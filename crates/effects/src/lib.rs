@@ -179,7 +179,7 @@ pub use piece_boxes::PieceBoxes;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
     SymbolLook, TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects,
-    place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
+    place_from_file, place_symbol_effects, placed_art_as_drawn, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
 pub use placement::{ShownGradients, fits_gradients_otherwise, keeps_fit, piece_look, pinned_gradient_item, pinned_shape_appearance};

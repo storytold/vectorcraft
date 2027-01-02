@@ -2791,7 +2791,8 @@ fn measured_cull_bounds_in(
             // Placed files can repeat nested placements as symbol definitions can.
             let Some(left) = work.remaining.get().checked_sub(1) else { return cull_bounds_in(symbols, n, after_reshape, brush, false, work) };
             work.remaining.set(left);
-            let source = p.art_in(n, Some(symbols.document()));
+            // The effects in the file's art reach as far as the placement scales them.
+            let source = effects::placed_art_as_drawn(symbols.document(), n, p);
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {

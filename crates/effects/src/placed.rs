@@ -180,6 +180,12 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
+/// The art of placed document `p`, which `n` shows in `doc`, with its effects live and as large as the canvas
+/// draws them under the placement ([`live_art`]). The effects of `n` are left out. Empty when the file isn't read.
+pub fn placed_art_as_drawn(doc: &Document, n: &Node, p: &PlacedDocument) -> Vec<Node> {
+    p.art_placed_by(n, Some(doc), &|file| live_art(Some(doc), file))
+}
+
 /// Places `n`, art read from a file, by `xf` as objects that a document keeps, with their effects as the
 /// canvas draws those of a placed document ([`live_art`]). `place` moves the art and scales the distances
 /// of its effects by the function it gets. `doc` has the resources that the art uses. `within` is the

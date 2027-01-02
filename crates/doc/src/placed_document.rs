@@ -163,6 +163,11 @@ impl PlacedDocument {
         self.art_in_budget(n, doc, None, None).into_iter().collect()
     }
 
+    /// [`Self::art_in`], where the art that `place` gives stands for the file's art as placed.
+    pub fn art_placed_by(&self, n: &Node, doc: Option<&Document>, place: FileArtHook) -> Vec<Node> {
+        self.art_in_budget(n, doc, None, Some(place)).into_iter().collect()
+    }
+
     /// Reserve the read artwork before copying and transforming it for live expansion. Art that
     /// `place` gives stands for the file's art as placed. Baked art counts for [`largest_baked_use`]
     /// even when the reservation fails.
