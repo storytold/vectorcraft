@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Symbol Library…",
             ["Window", "Symbols"],
             None,
-            "{path?, names?: [symbol names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's symbols, with their Symbol Options and the resources they use, as a symbol library: a .vectorcraft document holding only them → {path, count, library?: id when saved to the user folder}; without path or user → {dataBase64: the file's bytes, count}",
+            "{path?, names?: [symbol names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's symbols, with their Symbol Options and the resources they use, as a symbol library: a .vectorcraft document holding only them → {path, count, library?: id when saved to the user folder, warnings?: [what VectorCraft 0.27 and earlier can drop]}; without path or user → {dataBase64: the file's bytes, count, warnings?}",
             has_doc,
             save
         ),
@@ -1418,7 +1418,11 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({ "count": lib.len() });
     let doc = super::links::with_previews_apart(&lib.doc);
-    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    let (bytes, limited) =
+        super::fileio::save_attachment(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    if !limited.is_empty() {
+        out["warnings"] = json!(limited);
+    }
     let files = super::fileio::DataFiles::of(s, C);
     s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, &files)?;
     Ok(out)

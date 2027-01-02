@@ -374,6 +374,32 @@ fn fonts_left_out_of_the_package_are_named() {
     assert!(app.ui.status.contains(gone), "{}", app.ui.status);
 }
 
+/// The status bar says what earlier versions can drop from the packaged document, for a folder and for
+/// the web's download, and says nothing of it for a document without such settings.
+#[test]
+fn a_package_shows_the_warnings_of_its_document() {
+    use vectorcraft_engine::cmd::fileio::BLEND_STROKES;
+    for rings in [true, false] {
+        let dir = Folder::new(if rings { "warned" } else { "unwarned" });
+        let mut app = saved(&dir);
+        let mut square = |x: u32| app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let ids = [square(0), square(60)];
+        app.run("object.blend.make", json!({"ids": ids, "rings": rings})).unwrap();
+        app.run("ui.packageDialog", json!({})).unwrap();
+        let out = dir.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        set(&app, "folder", json!(out)).unwrap();
+        reply(&mut app).unwrap();
+        assert!(app.ui.status.starts_with("Packaged "), "{}", app.ui.status);
+        assert_eq!(app.ui.status.contains(BLEND_STROKES), rings, "{}", app.ui.status);
+        close_all(&app);
+        app.services.download = Some(Box::new(|_: &str, _: &[u8]| Ok(())));
+        app.run("ui.packageDialog", json!({})).unwrap();
+        reply(&mut app).unwrap();
+        assert_eq!(app.ui.status.contains(BLEND_STROKES), rings, "the web: {}", app.ui.status);
+    }
+}
+
 /// A package made while the interface is in another language keeps its status line in English,
 /// note included, so the status bar can show it in the language of the moment. The dialog shown
 /// at once is in the interface language.

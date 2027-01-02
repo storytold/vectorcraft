@@ -222,24 +222,78 @@ pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a 
 /// The warning of a file whose version can't hold a Mojikumi set of the document.
 const MOJIKUMI_LIMITED: &str = "the file's version can't hold the Mojikumi sets GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi: their type is saved with the closest set that version has, and its spacing changes";
 
-/// A warning for each kind of effect or paragraph setting that the version of a file can't hold, and
-/// one for what lies beyond the canvas.
+/// The warning of a file with type whose own fill or stroke opacity VectorCraft 0.27 does not know.
+pub const SEE_THROUGH_TYPE: &str = "VectorCraft 0.27 and earlier show type with a fill or stroke opacity below 100% as opaque when they open this file, and can drop the opacity when they save it";
+/// The warning of a file with Warichu whose Line Breaking Options VectorCraft 0.27 does not know.
+pub const WARICHU_BREAKS: &str =
+    "VectorCraft 0.27 and earlier ignore the Line Breaking Options of Warichu when they open this file, and can drop them when they save it";
+
+/// The warning of a file with a smooth gradient midpoint, which VectorCraft 0.27 does not know.
+pub const SMOOTH_MIDPOINTS: &str = "VectorCraft 0.27 and earlier mix gradients with Smooth midpoints in straight lines when they open this file, and can drop the setting when they save it";
+/// The warning of a file with a brush that follows the width profile of its stroke, which VectorCraft
+/// 0.27 does not know.
+pub const BRUSH_PROFILE: &str = "VectorCraft 0.27 and earlier draw brushes that follow the stroke's width profile at the brush's own size when they open this file, and can drop the setting when they save it";
+/// The warning of a file with an envelope that keeps the weight of its strokes, which VectorCraft 0.27
+/// does not know.
+pub const ENVELOPE_STROKES: &str = "VectorCraft 0.27 and earlier bend the strokes in envelopes that keep their stroke weight when they open this file, and can drop the setting when they save it";
+/// The warning of a file with a blend whose options for strokes VectorCraft 0.27 does not know.
+pub const BLEND_STROKES: &str = "VectorCraft 0.27 and earlier ignore Fill to Stroke as Rings and Blend Stroke Edges when they open this file, and can drop them from its blends when they save it";
+/// The warning of a file with a Repeater whose hex grid VectorCraft 0.27 does not know.
+pub const HEX_GRID: &str = "VectorCraft 0.27 and earlier can draw Repeaters with a hex grid differently when they open this file, and can drop the grid from them and from Repeater styles when they save it";
+/// The warning of a file with a mockup, which VectorCraft 0.27 does not know.
+pub const MOCKUP: &str =
+    "VectorCraft 0.27 and earlier open the mockups in this file as plain groups, and can drop the mockup settings when they save it";
+/// The warning of a file with a paragraph style whose character attributes VectorCraft 0.27 does not
+/// know.
+pub const PARAGRAPH_CHARACTERS: &str =
+    "VectorCraft 0.27 and earlier ignore the character attributes of paragraph styles when they open this file, and can drop them when they save it";
+
+/// The warning of a file with a character style that sets an attribute VectorCraft 0.27 does not know.
+pub const CHARACTER_STYLES: &str = "VectorCraft 0.27 and earlier can't apply the character styles in this file that set a fill or stroke opacity, the Line Breaking Options of Warichu or a PostScript font name";
+
+/// A warning for each kind of effect or paragraph setting that the version of a file can't hold, one
+/// for each kind of setting that earlier apps drop, and one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
-    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi } = limited;
-    let kinds =
-        [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED), (mojikumi, MOJIKUMI_LIMITED)];
+    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi, late_type, late_values } = limited;
+    let vectorcraft_doc::LateType { see_through, warichu_breaks } = late_type;
+    let vectorcraft_doc::LateValues {
+        smooth_midpoints,
+        brush_profile,
+        envelope_strokes,
+        blend_strokes,
+        hex_grid,
+        mockup,
+        paragraph_characters,
+        character_styles,
+    } = late_values;
+    let kinds = [
+        (beyond_canvas, BEYOND_CANVAS),
+        (pucker_bloat, PUCKER_BLOAT_LIMITED),
+        (halftone_radius, HALFTONE_LIMITED),
+        (mojikumi, MOJIKUMI_LIMITED),
+        (see_through, SEE_THROUGH_TYPE),
+        (warichu_breaks, WARICHU_BREAKS),
+        (smooth_midpoints, SMOOTH_MIDPOINTS),
+        (brush_profile, BRUSH_PROFILE),
+        (envelope_strokes, ENVELOPE_STROKES),
+        (blend_strokes, BLEND_STROKES),
+        (hex_grid, HEX_GRID),
+        (mockup, MOCKUP),
+        (paragraph_characters, PARAGRAPH_CHARACTERS),
+        (character_styles, CHARACTER_STYLES),
+    ];
     kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
 }
 
-/// `Ok` holds the native bytes and warns when reopening removes or resets content.
+/// `Ok` holds the native bytes and the warnings of [`limited_warnings`].
 /// `Err` means no native data could be serialized.
-pub(in crate::cmd) type SavedAttachment = std::result::Result<(Vec<u8>, Option<&'static str>), vectorcraft_format::FormatError>;
+pub(in crate::cmd) type SavedAttachment = std::result::Result<(Vec<u8>, Vec<&'static str>), vectorcraft_format::FormatError>;
 
-/// Serialize editing data and report what reopening it removes or resets.
+/// Serialize editing data and report what opening it changes, here or in earlier apps.
 pub(in crate::cmd) fn save_attachment(doc: &Document, options: &SaveOptions) -> SavedAttachment {
     let mut bytes = Vec::new();
     let limited = vectorcraft_format::save_to(doc, options, &mut bytes)?;
-    Ok((bytes, limited.beyond_canvas.then_some(BEYOND_CANVAS)))
+    Ok((bytes, limited_warnings(limited)))
 }
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
@@ -410,8 +464,8 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
     };
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::for_native_file(&native, so.include_linked);
-    let (bytes, warning) = save_attachment(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
-    warnings.extend(warning.map(str::to_owned));
+    let (bytes, limited) = save_attachment(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    warnings.extend(limited.into_iter().map(str::to_owned));
     Ok((bytes, warnings))
 }
 

@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::package::{Package, check_name};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_ui_dialogs::HostApp as _;
 
 use super::confirm::{ask, ask_in_document};
 use crate::background::{self, Waits, Writer};
@@ -476,7 +477,7 @@ fn saved(r: &Result<Value, String>) -> bool {
     r.as_ref().is_ok_and(|r| r.get("pending").is_none() && r.get("cancelled").and_then(Value::as_bool) != Some(true))
 }
 
-/// Report the package `r` (`file.package`'s reply): the status bar, the web's download, and the
+/// Report the package `r` (`file.package`'s reply): the status bar with its warnings, the web's download, and the
 /// offer to show the package folder. `later`: it was written in the background, after the dialog
 /// closed, and a dialog open now is another one, which stays (the status bar names the folder).
 fn packaged(app: &mut VectorcraftApp, r: Result<Value, String>, web: bool, later: bool) -> Result<Value, String> {
@@ -492,7 +493,7 @@ fn packaged(app: &mut VectorcraftApp, r: Result<Value, String>, web: bool, later
         // The web shows no dialog, so the status line names every font left out. The download runs the continuation at once.
         let status = package_status(n, None, &package_status_note(missing, &fonts));
         return io::write_named(app, None, &name, bytes, move |app, _path| {
-            app.status(status);
+            app.status_with_warnings(status, &r);
             Ok(r)
         });
     }
@@ -503,7 +504,7 @@ fn packaged(app: &mut VectorcraftApp, r: Result<Value, String>, web: bool, later
     // in an icon column's flyout is not a dialog, and the question asks over it.
     let asks = !later || !app.dialog_has_keys();
     let listed = if asks { status_fonts(&fonts) } else { fonts.clone() };
-    app.status(package_status(n, Some(&folder), &package_status_note(missing, &listed)));
+    app.status_with_warnings(package_status(n, Some(&folder), &package_status_note(missing, &listed)), &r);
     let shown_note = package_dialog_note(missing, &fonts);
     let detail = if shown_note.is_empty() {
         crate::i18n::fmt(
