@@ -5775,6 +5775,132 @@ fn a_placed_files_scatter_copies_and_random_reach_are_those_of_its_file() {
     let path = line(0.0, 0.0, 100.0, 0.0);
     assert!(near(reach(&path, &stroke(1.0)), 7.0, 1e-9));
     assert!(near(reach(&(longer * &path), &moved(longer)), 28.0, 1e-6));
+
+    // The copies of a scatter brush take the size of the placement, and the distances of its art's effects stay.
+    let mut turned = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.rotation = (-180.0, 180.0);
+    let copy = 5.0_f64.hypot(2.0);
+    let effect = 30.0_f64.hypot(30.0);
+    let with_effect = |art: &Node| art.visual_bounds().map(|b| b.inflate(30.0, 30.0));
+    // An effect that enlarges the art ten times grows with it.
+    let enlarged = |art: &Node| art.visual_bounds().map(|b| b.inflate(4.5 * b.width(), 4.5 * b.height()));
+    for (placed, scale) in [0.1, 1.0, 10.0].map(|scale| (Affine::scale(scale), scale)).into_iter().chain([(longer, 4.0)]) {
+        let reach = |art_box: fn(&Node) -> Option<Rect>| random_reach(&turned, &(placed * &path), &moved(placed), art_box).unwrap();
+        let (fixed, grown) = (reach(with_effect), reach(enlarged));
+        assert!(near(fixed, copy * scale + effect, 1e-6), "{scale}: {fixed}");
+        assert!(near(grown, 10.0 * copy * scale, 1e-6), "{scale}: {grown}");
+    }
+
+    // An effect that takes 0.5 pt off each side leaves nothing of the art at its own size in the smaller
+    // placement, and it leaves some of a copy three times as large.
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.size = (50.0, 300.0);
+    let smaller = |art: &Node| art.visual_bounds().map(|b| b.inflate(-0.5, -0.5)).filter(|b| b.width() > 0.0 && b.height() > 0.0);
+    let small = Affine::scale(0.1);
+    let got = random_reach(&turned, &(small * &path), &moved(small), smaller).unwrap();
+    assert!(near(got, 3.0 * copy * 0.1, 1e-6), "{got}");
+    let got = random_reach(&turned, &path, &stroke(1.0), with_effect).unwrap();
+    assert!(near(got, 3.0 * copy + effect, 1e-6), "{got}");
+
+    // An effect that reflects the art, 4 pt high, at its lower edge and moves it 100 pt up takes the smallest
+    // copy the farthest.
+    let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+    s.size = (100.0, 1000.0);
+    let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 - 100.0, b.x1, b.y1 + b.height() - 100.0));
+    let got = random_reach(&turned, &path, &stroke(1.0), reflected).unwrap();
+    assert!(near(got, 10.0 * copy + 96.0, 1e-6), "{got}");
+
+    // An effect that reflects the art at its lower edge and moves it up by the height that the largest even
+    // stretch gives the art leaves that one in place. It takes art of another height past its outlines: art that
+    // the placement stretches along the path only or turns, and a copy that the brush turns. A fixed rotation
+    // has no second value.
+    let quarter = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    let (upright, any) = (((0.0, 180.0), Variation::Fixed), ((-180.0, 180.0), Variation::Random));
+    for (placed, scale, (rotation, mode), past) in
+        [(Affine::IDENTITY, 1.0, upright, 0.0), (longer, 4.0, upright, 12.0), (quarter, 1.0, upright, 6.0), (Affine::IDENTITY, 1.0, any, 6.0)]
+    {
+        let BrushKind::Scatter(s) = &mut turned.kind else { panic!("scatter brush") };
+        (s.size, s.rotation) = ((100.0, 100.0), rotation);
+        s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, mode]);
+        let up = 4.0 * scale;
+        let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 - up, b.x1, b.y1 + b.height() - up));
+        let got = random_reach(&turned, &(placed * &path), &moved(placed), reflected).unwrap();
+        assert!(near(got, copy * scale + past, 1e-6), "{placed:?}, {rotation:?}: {got}");
+    }
+}
+
+/// A brush that turns every copy by the same angle has the reach of its effects at that angle. An effect that
+/// reflects the copy at its lower edge and moves it 20 pt down paints the farthest past the copy that is as
+/// high as its diagonal, which neither an upright copy nor one a quarter turn around is.
+#[test]
+fn random_reach_holds_the_effects_of_copies_at_the_angle_the_brush_turns_them_by() {
+    let reflected = |art: &Node| art.visual_bounds().map(|b| Rect::new(b.x0, b.y1 + 20.0, b.x1, b.y1 + b.height() + 20.0));
+    // The copies are 20 pt wide and 8 pt high before the turn.
+    let diagonal = 20.0_f64.hypot(8.0);
+    let steepest = 20.0_f64.atan2(8.0).to_degrees();
+    for (rotation, mode, height) in [
+        ((-steepest, 0.0), Variation::Fixed, diagonal),
+        ((steepest, 90.0), Variation::Fixed, diagonal),
+        ((-steepest, -steepest), Variation::Random, diagonal),
+        ((0.0, steepest), Variation::Fixed, 8.0),
+        ((90.0, 0.0), Variation::Fixed, 20.0),
+    ] {
+        let mut brush = scatter_brush(100.0);
+        let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+        (s.size, s.rotation) = ((200.0, 200.0), rotation);
+        s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, mode]);
+        let got = random_reach(&brush, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), reflected).unwrap();
+        assert!(near(got, diagonal / 2.0 + height + 20.0, 1e-6), "{rotation:?}, {mode:?}: {got}");
+    }
+
+    // A placed file turned by an eighth turn stands copies upright that its brush turns by another eighth.
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+    s.rotation = (-45.0, -45.0);
+    s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Fixed]);
+    let eighth = craft_geom::rotate_deg(45.0);
+    let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(eighth)), ..stroke(1.0) };
+    let got = random_reach(&brush, &(eighth * line(0.0, 0.0, 100.0, 0.0)), &placed, reflected).unwrap();
+    assert!(near(got, 5.0_f64.hypot(2.0) + 10.0 + 20.0, 1e-6), "{got}");
+
+    // The measured copy of art without symmetry has the box of the copies that the brush draws.
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut brush.kind else { panic!("scatter brush") };
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 4.0)].map(Point::from);
+    let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+    s.art = Node::path(NodeId(0), triangle, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    s.rotation = (30.0, 30.0);
+    s.modes = Some([Variation::Fixed, Variation::Random, Variation::Fixed, Variation::Fixed]);
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let measured = std::cell::RefCell::new(vec![]);
+    let record = |art: &Node| {
+        measured.borrow_mut().push(art.visual_bounds()?.size());
+        art.visual_bounds()
+    };
+    random_reach(&brush, &path, &stroke(1.0), record).unwrap();
+    let [measured] = measured.borrow()[..] else { panic!("one copy is measured") };
+    let drawn = bounds(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &path, &stroke(1.0))[..1]).size();
+    assert!(near(measured.width, drawn.width, 1e-6) && near(measured.height, drawn.height, 1e-6), "{measured:?}, drawn {drawn:?}");
+}
+
+/// A coordinate next to the middle between two steps of the random values takes the same step in the document
+/// and in a placed file, whose placement leaves the coordinate as it is.
+#[test]
+fn a_reflected_placement_keeps_the_random_values_of_a_path_on_its_axis() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, 40.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 20.0];
+    let half_step = 1.0 / 128.0_f64;
+    let flip = Affine::scale_non_uniform(1.0, -1.0);
+    let placed = StrokeLayer { brush_placement: Some("a file".into()), brush_space: Some(Box::new(flip)), ..stroke(1.0) };
+    for x in [half_step.next_down(), half_step, half_step.next_up()] {
+        let path = line(x, 0.0, 100.0, 0.0);
+        let height = |path: &BezPath, s: &StrokeLayer| bounds(&stroke_pieces(&doc, &nib, path, s)).height();
+        let (own, flipped) = (height(&path, &stroke(1.0)), height(&(flip * &path), &placed));
+        assert!(near(own, flipped, 1e-9), "{x}: {own} in the document, {flipped} placed");
+    }
 }
 
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
@@ -7247,6 +7373,25 @@ fn random_reach_holds_a_nib_that_a_width_profile_widens() {
     }
 }
 
+/// A nib has a least size of its own, which a width profile makes smaller still. The reach holds it.
+#[test]
+fn random_reach_holds_the_smallest_nib() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, Calligraphic::MIN_NIB_SIZE);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [90.0, 0.0, 0.0];
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    for side in [0.1, 1.0] {
+        let mut s = stroke(0.001);
+        s.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, side, side), (1.0, side, side)] });
+        s.brush_uses_width_profile = true;
+        let reach = random_reach(&nib, &path, &s, Node::visual_bounds).unwrap();
+        let b = bounds(&stroke_pieces(&doc, &nib, &path, &s));
+        let past = b.y1.max(-b.y0);
+        assert!(past > 0.0 && near(past / reach, 1.0, 1e-6), "sides of {side}: {past}, expected {reach}");
+    }
+}
+
 /// Wherever a path lies, and so whatever random values its stroke draws, the brush art stays within
 /// `random_reach` of the path. Brushes without random values have none.
 #[test]
@@ -7325,6 +7470,29 @@ fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
         // Room for one more piece.
         assert_eq!(draw(1_999_999), ([1, 0], true), "{}", brush.name);
         assert_eq!(with_placement_scale(8.0, || draw(1_999_999)), ([1, 0], true), "{}, enlarged", brush.name);
+    }
+}
+
+/// The contours of a path are all refined for an enlarged placement, or none is when the refined outline of
+/// the whole path does not fit.
+#[test]
+fn contours_drawn_one_by_one_are_refined_together() {
+    let doc = Document::new(300.0, 100.0);
+    let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
+    let mut whole = BezPath::new();
+    whole.extend(contours.iter().flatten());
+    for brush in [calli(0.0, 50.0, 12.0), Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) }] {
+        let draw = |made: usize, scale: f64| {
+            let mut values = ContourValues { anchors: made, ..Default::default() };
+            with_placement_scale(scale, || {
+                contours.each_ref().map(|contour| anchors(&contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values)))
+            })
+        };
+        let (stored, refined) = (draw(0, 1.0), draw(0, 8.0));
+        assert!(stored[0] < refined[0] && stored[1] < refined[1], "{}: {stored:?}, {refined:?}", brush.name);
+        let full = 2_000_000 - refined[0] - refined[1];
+        assert_eq!(draw(full, 8.0), refined, "{}: room for both", brush.name);
+        assert_eq!(draw(full + 1, 8.0), stored, "{}: room for the first alone", brush.name);
     }
 }
 

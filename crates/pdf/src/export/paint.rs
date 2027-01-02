@@ -2346,7 +2346,7 @@ impl Exporter<'_> {
                 match g.gradient.kind {
                     GradientKind::Linear => Some(linear_shading(&geom, stops, space)),
                     GradientKind::Radial => {
-                        let r = geom.length().max(1e-6) as f32;
+                        let r = geom.drawn_radius() as f32;
                         let t = geom.radial_squash();
                         let (cx, cy) = (geom.start.x as f32, geom.start.y as f32);
                         // An off-centre focal point: a two-point radial shading from it.
@@ -3536,7 +3536,7 @@ fn shading_reach(kind: GradientKind, geom: &vectorcraft_color::GradientGeom) -> 
         GradientKind::Linear => Some((Affine::IDENTITY, Rect::from_points(geom.start, geom.end))),
         GradientKind::Radial => {
             let t = geom.radial_squash();
-            let across = 2.0 * f64::from(geom.length().max(1e-6) as f32);
+            let across = 2.0 * f64::from(geom.drawn_radius() as f32);
             Some((t, Rect::from_center_size(geom.start, (across, across)).union_pt(t.inverse() * geom.focal_point())))
         }
         GradientKind::Conic => Some((geom.conic_frame(), Rect::new(-1.0, -1.0, 1.0, 1.0))),

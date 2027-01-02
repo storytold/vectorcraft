@@ -5461,6 +5461,38 @@ fn direct_selection_refreshes_the_anchor_highlight_after_a_pan_under_a_resting_p
     assert!(marked(&mut app), "the anchor under the resting pointer is marked once the view settles");
 }
 
+/// Show Edges marks the edge under a resting pointer that came there while the edges were hidden, also with the
+/// corner widgets off.
+#[test]
+fn shared_points_marks_the_edge_when_the_edges_are_shown_again() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let corners = json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 150}, {"x": 100, "y": 150}]);
+    app.run("path.create", json!({"anchors": corners, "closed": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("sharedPoints");
+    (app.ui.view.corner_widgets, app.ui.view.edges) = (false, false);
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let on_edge = Point::new(130.0, 100.0);
+    let at = app.canvas_view().unwrap().to_screen(on_edge);
+    let marked = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        let on_top = |b: craft_geom::Rect| b.height() < 1e-6 && (b.y0 - 100.0).abs() < 1e-6 && (b.width() - 100.0).abs() < 1e-6;
+        app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Path { path, .. } if on_top(path.bounding_box())))
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    assert!(!marked(&mut app), "the edges are hidden");
+    app.ui.view.edges = true;
+    // Empty frames advance the clock past HOVER_STILL_SECS while the pointer stays still.
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert!(marked(&mut app), "the edges are shown");
+}
+
 /// The ring on an anchor that a press takes in both views comes back under a resting pointer after Outline
 /// view or isolation changes.
 #[test]

@@ -248,12 +248,13 @@ fn css_comment(s: &str) -> String {
 /// off-center midpoint and the curve of a Perceptual or hue gradient are written as stops of their
 /// own, each with its color and opacity. A gradient that would need more than [`MAX_SPREAD_STOPS`]
 /// stops that way is written with its own stops. CSS mixes colors premultiplied by their opacity,
-/// so stops are added between two that differ in both, as many as the limit leaves room for.
+/// so stops are added between two that differ in both, as many as the limit leaves room for. An offset
+/// below one before it is moved up to that one, as CSS does, so the stops draw the same in reverse order.
 fn css_stops(g: &Gradient) -> (Vec<ExpandedStop>, bool) {
     let shown = g.without_links();
     let (unrolled, thinned) = shown.unrolled_thinned();
     let mut curve = unrolled.expanded();
-    let (expanded, own_only) = if curve.by_ref().nth(MAX_SPREAD_STOPS).is_none() {
+    let (mut expanded, own_only) = if curve.by_ref().nth(MAX_SPREAD_STOPS).is_none() {
         (unrolled.expanded_stops(), false)
     } else {
         let own: Vec<ExpandedStop> = unrolled.stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect();
@@ -261,6 +262,11 @@ fn css_stops(g: &Gradient) -> (Vec<ExpandedStop>, bool) {
         let more = own.len().checked_sub(MAX_SPREAD_STOPS + 1).is_none_or(|rest| curve.nth(rest).is_some());
         (own, more)
     };
+    let mut largest = f32::NEG_INFINITY;
+    for (offset, ..) in &mut expanded {
+        largest = largest.max(*offset);
+        *offset = largest;
+    }
     let mixed = premultiplied_stops(&expanded, MAX_SPREAD_STOPS);
     let limited = thinned || own_only || mixed.limited;
     (mixed.stops.into_owned(), limited)

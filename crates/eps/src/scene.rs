@@ -2943,7 +2943,7 @@ impl<'a> Scene<'a> {
                 self.diamond_quadrants(geom, area, space, stops, smooth);
             }
             GradientKind::Radial => {
-                let r = geom.length().max(1e-6);
+                let r = geom.drawn_radius();
                 let squash = geom.radial_squash();
                 let inv = squash.inverse();
                 let (f, c) = (inv * geom.focal_point(), geom.start);

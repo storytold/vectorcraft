@@ -27,6 +27,8 @@ pub(crate) enum ToolHover {
         hide_templates: bool,
         anchor_labels: bool,
         corner_widgets: bool,
+        /// View › Hide Edges is off.
+        edges: bool,
         outline: bool,
         /// The object isolation mode shows.
         isolation: Option<NodeId>,
@@ -44,6 +46,7 @@ impl ToolHover {
             hide_templates: view.hide_templates,
             anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
             corner_widgets: view.corner_widgets,
+            edges: view.edges,
             outline: view.outline,
             isolation: session.active().and_then(|st| st.isolation),
             trim: vectorcraft_effects::stroke::trim_key(),

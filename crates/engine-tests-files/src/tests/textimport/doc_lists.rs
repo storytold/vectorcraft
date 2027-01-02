@@ -459,6 +459,20 @@ fn doc_text_that_goes_back_to_a_style_with_a_font_level_change_has_the_warning()
     assert_eq!(warnings, [FONT_LEVELS]);
 }
 
+/// A list level's change of its marker's size by font levels has the warning both for a marker that the list
+/// draws and for one that is text, and not for the level of a paragraph without text.
+#[test]
+fn doc_markers_with_font_level_changes_have_a_warning() {
+    let up = prls(&[(0x2A44, &[1])]);
+    for (marker, chpx, text, warned) in
+        [("\0.", up.clone(), "a\r", 1), ("\0)", up.clone(), "a\r", 1), ("\0.", vec![], "a\r", 0), ("\0)", vec![], "a\r", 0), ("\0.", up, "\r", 0)]
+    {
+        let level = Lvl { chpx, ..Lvl::new(DECIMAL, marker, 720) };
+        let (_, warnings) = place(&mut session(), &document(text, &[item(1, 0)], &[vec![level]], &[(0, vec![])]));
+        assert_eq!(warnings.iter().filter(|w| *w == FONT_LEVELS).count(), warned, "{marker:?} before {text:?}: {warnings:?}");
+    }
+}
+
 /// `sprmCHpsInc`, `sprmCSizePos` and `sprmCHpsPosAdj` can change the size by font levels, which has a
 /// warning; a size given after them replaces what they did.
 #[test]
