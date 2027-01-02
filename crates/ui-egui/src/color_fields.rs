@@ -7,6 +7,8 @@
 //! A field stops being active when it is no longer shown, another document becomes active, or a press lands outside
 //! its active areas. Escape turns off an armed eyedropper first, then ends the field. Picking a color records no undo step.
 
+use std::sync::Arc;
+
 use craft::color_ui::ui::ScreenPickGesture;
 use craft::keymap::{Chord, Key};
 use craft::theme::Srgba;
@@ -23,7 +25,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
-use crate::panels::swatches::follow;
+use crate::panels::swatches::holds_grabbed;
 use crate::panels::{search_replace, srgba};
 
 /// How far a channel of a sampled color can be from the art's own color, from rounding to 8 bits and blending.
@@ -78,20 +80,25 @@ impl ColorPick {
         Some(linked.unwrap_or_else(|| Self::color(*color)))
     }
 
-    /// The solid color or None that `drag` carries. An unchanged row in the active document applies by name.
-    /// Other rows keep their Registration link and tint or use their captured color. Returns `None` for a drag
-    /// that color fields reject ([`takes_drag`]).
+    /// The solid color or None that `drag` carries. A row of the active document, or a paint that names one of its
+    /// swatches, applies by name while the swatch gives the color it gave when the drag began. Other rows and paints
+    /// keep their Registration link and tint or use their captured color. Returns `None` for a drag that color fields
+    /// reject ([`takes_drag`]).
     fn of_drag(app: &mut VectorcraftApp, drag: &PanelDrag) -> Option<Self> {
         let document = app.session.active().map(|st| (st.uid, st.reverts));
-        let PanelDrag::Paint { paint, rows, source, .. } = drag else { return None };
+        let PanelDrag::Paint { paint, rows, .. } = drag else { return None };
         if !takes_drag(drag, document) {
             return None;
         }
         let Some(color) = paint.color() else { return Some(Self::none()) };
         // Every document has Registration. A row of a tint of it has a name of its own.
         let named = match rows {
-            Some(rows) => rows.grabbed == REGISTRATION || follow(app, rows).contains(&rows.grabbed),
-            None => source.is_none() || *source == document,
+            Some(rows) => rows.grabbed == REGISTRATION || holds_grabbed(app, rows),
+            None => {
+                let now = Self::of_own_paint(app, drag);
+                let held = app.ui.color_fields.dragged.as_ref().filter(|held| *held.drag == *drag);
+                now.is_some() && held.is_none_or(|held| held.pick == now)
+            }
         };
         let linked = app.session.active().and_then(|st| match rows {
             Some(rows) if named => Self::swatch(st.uid, &st.doc, &rows.grabbed, None),
@@ -99,6 +106,15 @@ impl ColorPick {
             _ => None,
         });
         Some(linked.unwrap_or_else(|| Self::color(rows.as_ref().and_then(|rows| rows.held.shown).unwrap_or(color))))
+    }
+
+    /// What the solid paint of `drag`, which carries no rows, gives with the swatch it names as the active document has
+    /// it now. `None` when the paint comes from another document or from before File › Revert.
+    fn of_own_paint(app: &VectorcraftApp, drag: &PanelDrag) -> Option<Self> {
+        let PanelDrag::Paint { paint, rows: None, source, .. } = drag else { return None };
+        let st = app.session.active()?;
+        let own = source.is_none_or(|source| source == (st.uid, st.reverts));
+        own.then(|| Self::of_paint(st.uid, &st.doc, paint)).flatten()
     }
 
     /// The paint represented by this pick.
@@ -179,6 +195,16 @@ pub(crate) struct ColorFields {
     frame: u64,
     /// The window and its frame whose input was followed last.
     followed: Option<(ViewportId, u64)>,
+    /// The paint being dragged from a panel, as it was when the drag began.
+    dragged: Option<DraggedPaint>,
+}
+
+/// A paint that a panel's drag carries without rows of the Swatches panel, such as a Fill/Stroke proxy's.
+#[derive(Clone, Debug)]
+struct DraggedPaint {
+    drag: Arc<PanelDrag>,
+    /// What the paint gave when the drag began ([`ColorPick::of_own_paint`]).
+    pick: Option<ColorPick>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,13 +301,28 @@ pub(crate) fn note_area(app: &mut VectorcraftApp, ui: &Ui, of: AreaOf, rect: Rec
     fields.areas.push(Area { of, viewport, layer: ui.layer_id(), rect, frame });
 }
 
-/// Once a frame, before the UI shows: ends the active field when it is due ([the module](self)), and gives a finished
-/// screen pick to its field.
+/// Keeps what the paint being dragged gives in the first frame that begins with the drag, until the drag ends. An edit
+/// of the swatch it names comes later in that frame at the earliest.
+fn hold_dragged(app: &mut VectorcraftApp, ctx: &Context) {
+    let drag = craft::ui::runtime::drag::active::<PanelDrag>(ctx);
+    let known = match (&app.ui.color_fields.dragged, &drag) {
+        (Some(held), Some(drag)) => Arc::ptr_eq(&held.drag, drag),
+        _ => false,
+    };
+    if !known {
+        let dragged = drag.map(|drag| DraggedPaint { pick: ColorPick::of_own_paint(app, &drag), drag });
+        app.ui.color_fields.dragged = dragged;
+    }
+}
+
+/// Once a frame, before the UI shows: ends the active field when it is due ([the module](self)), gives a finished
+/// screen pick to its field and notes what a paint whose drag began gives.
 pub(crate) fn begin_frame(app: &mut VectorcraftApp, ctx: &Context) {
     if ctx.current_pass_index() != 0 {
         return;
     }
     app.ui.color_fields.frame += 1;
+    hold_dragged(app, ctx);
     settle_screen(app, ctx);
     let frame = app.ui.color_fields.frame;
     if current(app).is_none_or(|active| active.shown + 1 < frame) {
