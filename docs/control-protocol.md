@@ -1253,8 +1253,8 @@ Web builds and FreeBSD on 64-bit ARM can't write DWG: Export As doesn't list it 
 `ui.dxfOptionsDialog` with `format: "dwg"` answer an error that says to save as DXF. These options dialogs accept a
 `format` id or extension and treat null as omitted. `ui.dxfOptionsDialog` accepts DXF and DWG, `ui.epsOptionsDialog`
 accepts EPS, and `ui.hpglOptionsDialog` accepts HP-GL. Any other format returns an error before the dialog opens.
-With `exportSelection: true` the file holds the selection alone, as `file.exportAs` exports it. A value that is not true
-or false returns an error before the dialog opens.
+With `exportSelection: true` the file holds the selection alone, as `file.exportAs` exports it. A null counts as left
+out, and any other value that is not true or false returns an error before the dialog opens.
 
 DXF Import Options: opening a DXF drawing through the app (`app.open`, `file.open`, a drop) or placing one
 (`file.place` with a `.dxf` file and no `dxf` options, which answers `{"dialog": "dxfImport"}`) opens the `dxfImport`

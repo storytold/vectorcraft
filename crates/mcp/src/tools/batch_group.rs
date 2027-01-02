@@ -15,6 +15,9 @@ pub(super) struct BatchGroup {
     /// Whether the app began the group, as it said. It begins none while another group is open or a step is being made, and
     /// the batch's edits belong to that one then. `None` for an app that does not say.
     began: Option<bool>,
+    /// The number of the group or step that the edits belong to when the app began none. `None` for an app that gives no
+    /// number.
+    joined: Option<u64>,
 }
 
 impl BatchGroup {
@@ -22,7 +25,7 @@ impl BatchGroup {
     /// whether the app began the group, as a cancel does, the group is ended again.
     pub(super) fn begin(b: &mut dyn Backend, label: &Value) -> Result<Self, String> {
         let params = json!({"label": label});
-        let mut group = Self { owner: Some(new_owner()?), began: None };
+        let mut group = Self { owner: Some(new_owner()?), began: None, joined: None };
         let mut begun = group.run(b, BEGIN, params.clone());
         if begun.as_ref().is_err_and(|error| error.contains("unknown parameter `owner`")) {
             group.owner = None;
@@ -31,6 +34,7 @@ impl BatchGroup {
         match begun {
             Ok(reply) => {
                 group.began = reply["began"].as_bool();
+                group.joined = reply["joined"].as_u64();
                 Ok(group)
             }
             Err(error) if never_ran(&error) => Err(error),
@@ -40,22 +44,56 @@ impl BatchGroup {
         }
     }
 
-    /// Ends the group, if the app began one: the edits of the batch's `steps`, which gave `results`, stay as one undo step.
-    /// The error says that the group may still be open, or that the app ended it before the batch did, when no step ended an
-    /// undo group.
-    pub(super) fn end(&self, b: &mut dyn Backend, steps: &[Value], results: &[Value]) -> Result<(), String> {
+    /// Ends the group, if the app began one: the edits of the batch stay as one undo step. `by_a_step` says whether a step of
+    /// the batch ended the group ([`Self::ended_by`]). The error says that the group may still be open, or that the app
+    /// ended it before the batch did, when no step ended it. When the app began no group, the error says that the step that
+    /// the batch's edits joined is over.
+    pub(super) fn end(&self, b: &mut dyn Backend, by_a_step: bool) -> Result<(), String> {
         if self.began == Some(false) {
-            return Ok(());
+            return if by_a_step { Ok(()) } else { self.check_joined(b) };
         }
         let reply = self.run(b, END, json!({})).map_err(|error| self.left_open(&error))?;
-        let by_a_step = steps
-            .iter()
-            .zip(results)
-            .any(|(step, result)| result["ok"] == true && ended_undo_group(step["id"].as_str(), &step["params"], &result["result"]));
         if self.began == Some(true) && reply["ended"] == false && !by_a_step {
             return Err("the app ended the batch's undo step before the batch did. Edits made after that are not in it".into());
         }
         Ok(())
+    }
+
+    /// An error when the group or step that the edits of the batch joined is over, also when another one is open instead. The
+    /// app is asked about the number of that group or step, so the answer is the same whichever document is active by now.
+    /// An app that gave no number is asked for a new group: it begins one only when none is open, and that one ends again
+    /// without an edit.
+    fn check_joined(&self, b: &mut dyn Backend) -> Result<(), String> {
+        let unknown = |error: String| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}");
+        let open = if let Some(number) = self.joined {
+            let reply = b.call("engine.execute", json!({"command": BEGIN, "params": {"joined": number}})).map_err(unknown)?;
+            reply["open"] == true
+        } else {
+            let now = Self::begin(b, &Value::Null).map_err(unknown)?;
+            if now.began == Some(true) {
+                now.end(b, false)?;
+            }
+            now.began != Some(true)
+        };
+        if open {
+            return Ok(());
+        }
+        Err("the undo step that the batch's edits joined ended before the batch did. Edits made after that are not in it".into())
+    }
+
+    /// Whether the command `id` with `params`, which gave `result`, ended this group: an end that names no owner does, and one
+    /// that names another owner does not. When the app began no group, whether it ended the open one, whoever owns that.
+    /// For a `command.batch`, whether one of its steps did. `params` are the ones that the app got, with the values of earlier
+    /// steps in place of their references.
+    pub(super) fn ended_by(&self, id: Option<&str>, params: &Value, result: &Value) -> bool {
+        let own = || self.began == Some(false) || params["owner"].is_null() || params["owner"].as_str() == self.owner.as_deref();
+        match id {
+            Some(END) => result["ended"] != false && own(),
+            Some("command.batch") => params["commands"].as_array().zip(result["results"].as_array()).is_some_and(|(steps, results)| {
+                steps.iter().zip(results).any(|(step, result)| self.ended_by(step["command"].as_str(), &step["params"], result))
+            }),
+            _ => false,
+        }
     }
 
     /// Runs an undo group command with `params`, and with the group's owner when it has one.
@@ -69,22 +107,10 @@ impl BatchGroup {
     /// The error of a batch when `error` leaves open whether the app still holds the group: what becomes of later edits.
     fn left_open(&self, error: &str) -> String {
         let until = match self.owner {
-            Some(_) => "the app ends it, a minute after the last request",
+            Some(_) => "the app ends it, after a minute without a request or a running script",
             None => "edit.undoGroup.end runs",
         };
         format!("the batch's undo step may still be open: {error}. Later edits join it until {until}")
-    }
-}
-
-/// Whether the command `id` with `params`, which gave `result`, ended an undo group. For a `command.batch`, whether one of
-/// its steps did.
-fn ended_undo_group(id: Option<&str>, params: &Value, result: &Value) -> bool {
-    match id {
-        Some(END) => result["ended"] != false,
-        Some("command.batch") => params["commands"].as_array().zip(result["results"].as_array()).is_some_and(|(steps, results)| {
-            steps.iter().zip(results).any(|(step, result)| ended_undo_group(step["command"].as_str(), &step["params"], result))
-        }),
-        _ => false,
     }
 }
 

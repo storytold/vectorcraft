@@ -1050,6 +1050,36 @@ fn a_held_confirm_answers_when_its_dialog_closes_first() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// A confirm that waits for the app's answer keeps an undo group with an owner open. Once the control channel that would
+/// answer it has closed, the confirm is dropped without a pass of the window, and the group ends a minute later.
+#[test]
+fn a_held_confirm_of_a_closed_channel_does_not_keep_an_undo_group_open() {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    let ctx = crate::testing::ui_context();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    // The channel holds the request, and with it the sender of the answer.
+    let (mut req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    let target = (craft::ui::dialog::dialog_id("colorBalance"), 1);
+    app.held_confirms.push(super::HeldConfirm::hold(&mut req, target, None, super::Hiding::default()));
+    for now in [0.0, 100.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!((app.held_confirms.len(), app.session.undo_group_owner()), (1, Some("client")), "{now}: the confirm waits");
+    }
+    app.channel = None;
+    drop(req);
+    app.now_override = Some(159.0);
+    app.run_control(&ctx);
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+    assert_eq!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected), "nothing answers the confirm any more");
+    assert_eq!(app.session.undo_group_owner(), Some("client"), "59 seconds after the confirm last waited");
+    app.now_override = Some(160.0);
+    app.run_control(&ctx);
+    assert_eq!(app.session.undo_group_owner(), None);
+}
+
 /// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
 /// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
 #[test]

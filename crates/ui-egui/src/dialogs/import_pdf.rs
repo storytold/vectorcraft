@@ -1054,11 +1054,11 @@ fn ask(
             state.text_as = text_as_of(id);
             state.text_as_given = true;
         }
-        let taken: &[&str] = if given.is_some() { &["page", "crop", "password", "textAs"] } else { &["page", "crop", "password"] };
-        let mut rest = other_place_params(p, taken);
-        // Asked only for the password: a `page` and `crop` given are placed as given, for `file.place` to check.
+        let taken = ["page", "crop", "cropTo", "password", "textAs"];
+        let mut rest = other_place_params(p, if given.is_some() { &taken } else { &taken[..4] });
+        // Asked only for the password: a `page` and `crop` (or `cropTo`) given are placed as given, for `file.place` to check.
         if password_only {
-            for k in ["page", "crop"] {
+            for k in ["page", "crop", "cropTo"] {
                 if let Some(v) = p.get(k) {
                     rest[k] = v.clone();
                 }
@@ -1371,8 +1371,9 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     let r = if let Some(place) = &s.place {
         // A file on disk has a path.
         let mut p = with_file(place, s.path.as_deref(), &s.name, s.file.held.source().head());
-        // Asked only for the password: a `page` and `crop` given with the file stand.
-        let [page_given, crop_given] = ["page", "crop"].map(|k| s.password_only && p.get(k).is_some());
+        // Asked only for the password: a `page` and `crop` (or `cropTo`) given with the file stand.
+        let given = |keys: &[&str]| s.password_only && keys.iter().any(|key| p.get(*key).is_some());
+        let (page_given, crop_given) = (given(&["page"]), given(&["crop", "cropTo"]));
         if !page_given {
             p["page"] = json!(s.page());
         }

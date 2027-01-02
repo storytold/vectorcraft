@@ -63,7 +63,8 @@ fn ui_color_wheel_sets_and_reads_the_settings() {
     assert_eq!(app.run("ui.colorWheel", json!({})).unwrap(), settings("wheel", true));
     assert_eq!(app.run("ui.colorWheel", json!("junk")).unwrap_err(), "the params must be an object, not a string");
     assert_eq!(app.run("ui.colorWheel", json!(5)).unwrap_err(), "the params must be an object, not a number");
-    assert_eq!(app.run("ui.colorWheel", json!({"visoin": false})).unwrap_err(), "unknown parameter `visoin`; did you mean `vision`?");
+    let refused = app.run_as_request("ui.colorWheel", json!({"visoin": false})).unwrap_err();
+    assert_eq!(refused, "unknown parameter `visoin`; did you mean `vision`?");
     assert!(app.ui.color_wheel.vision);
     assert_eq!(app.run("ui.colorWheel", json!({"vision": null})).unwrap()["vision"], true);
     assert_eq!(app.run("ui.colorWheel", Value::Null).unwrap()["vision"], true);

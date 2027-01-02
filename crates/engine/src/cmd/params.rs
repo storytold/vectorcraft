@@ -868,7 +868,6 @@ pub const UNCHECKED: &[&str] = &[
     "file.info",
     "file.newFromTemplate",
     "file.newPresets.save",
-    "file.place",
     "file.place.info",
     "file.place.queue",
     "graph.design",

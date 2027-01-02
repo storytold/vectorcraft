@@ -1,6 +1,6 @@
 //! File (document-level) and Edit commands, plus document queries.
 
-use crate::interaction::ExplicitUndoGroup;
+use crate::interaction::{ExplicitUndoGroup, new_step_id};
 use crate::swatch_state::Delivery;
 pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string, owner?: string (a name the caller makes up for this group)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document (such as a number that the user drags), so that the edits belong to that group or step → {began} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner, and 60 seconds after they answered the last request; the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string, owner?: string (a name the caller makes up for this group), joined?: n (the number that an earlier begin gave, without label and owner: begins nothing, and `open` in the reply says whether that group or step is still open, whichever document is active)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document that the edits would join (such as a number that the user drags in the Transform panel, but not typing, a drag with a tool other than the Quick Pen or a dialog's preview), so that the edits belong to that group or step → {began, joined?: the number of that group or step, when the begin opens none; it stays the same until the group or step ends} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner after 10 seconds without a request, and once they were idle for 60 seconds (while a request runs or waits for its answer, keys or pointer moves that a request queued wait for the window, a script or a plug-in runs, or the user drags a value in a step of the group, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -742,10 +742,33 @@ fn dialog_preview_open(s: &Session) -> bool {
     s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
 }
 
+/// The number of the open step that the next edits in the active document belong to
+/// ([`crate::interaction::new_step_id`]), which stays the same until that step ends: the undo group that something else
+/// opened in the document, such as the one of a number that the user drags, else the group that `edit.undoGroup.begin`
+/// began, else the live preview of a panel. Typing is no such step, and neither is the interaction that a batch runs its
+/// steps in. An interaction that is set aside while the command runs ([`Session::outside_interaction`]) is none either,
+/// because edits are made outside it.
+fn open_step(s: &Session) -> Option<u64> {
+    let st = s.active();
+    let group = st.and_then(|st| st.undo_group.as_ref());
+    if let Some(begun) = s.explicit_undo_group.as_ref().filter(|_| group.is_none_or(|group| group.explicit)) {
+        return Some(begun.id);
+    }
+    let preview = || st?.interaction.as_ref().filter(|it| s.batch_stash.is_none() && it.label != "Typing").map(|it| it.id);
+    group.map(|group| group.id).or_else(preview)
+}
+
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
     if s.previewing {
         return Err(bad(C, "an undo group does not begin in a preview"));
+    }
+    if let Some(joined) = p.get("joined").filter(|v| !v.is_null()) {
+        let number = joined.as_u64().ok_or_else(|| bad(C, "`joined` must be the number that an earlier begin gave"))?;
+        if ["label", "owner"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(C, "`joined` goes without `label` and `owner`: it begins no group"));
+        }
+        return Ok(json!({ "began": false, "open": s.step_is_open(number) }));
     }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
@@ -753,13 +776,16 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
     let owner = undo_group_owner(p, C)?;
-    if owner.is_some() && (s.explicit_undo_group.is_some() || s.active().is_some_and(|st| st.undo_group.is_some())) {
-        return Ok(json!({ "began": false }));
+    if owner.is_some()
+        && let Some(joined) = open_step(s)
+    {
+        return Ok(json!({ "began": false, "joined": joined }));
     }
     let reply = if owner.is_some() { json!({ "began": true }) } else { Value::Null };
     // A begin that names no owner joins the group that is open, which stays its owner's to end.
     let owner = owner.or_else(|| s.undo_group_owner().map(str::to_owned));
-    s.explicit_undo_group = Some(ExplicitUndoGroup { label, owner });
+    let id = s.explicit_undo_group.as_ref().map_or_else(new_step_id, |open| open.id);
+    s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner });
     s.open_explicit_undo_group();
     Ok(reply)
 }
