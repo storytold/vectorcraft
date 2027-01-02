@@ -1162,9 +1162,13 @@ fn a_scatter_brush_measures_the_effects_of_its_copies_at_each_angle() {
     // A copy of 20 by 8 pt is the highest, as high as its diagonal, when it is turned by this angle.
     let steepest = 20.0_f64.atan2(8.0);
     let (angle, diagonal) = (-steepest.to_degrees(), 20.0_f64.hypot(8.0));
+    let reflected = effect("distort.transform", json!({"reflectY": true, "moveV": 20, "reference": 7}));
     let brushed = |fx: &Effect, rotation: (f64, f64), relative: bool, from: Point, to: Point| {
         let mut d = doc();
-        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::basic(black(), Paint::None, 0.0));
+        let mut art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::basic(black(), black(), 0.5));
+        // The effect on a hidden stroke paints nothing at any angle.
+        let hidden = art.appearance.stroke_mut().unwrap();
+        (hidden.visible, hidden.effects) = (false, vec![reflected.clone()]);
         let scatter = Scatter {
             art: with(art, std::slice::from_ref(fx)),
             size: (200.0, 200.0),
@@ -1180,7 +1184,6 @@ fn a_scatter_brush_measures_the_effects_of_its_copies_at_each_angle() {
         let line = path(&mut d, shapes::line(from, to), look);
         (d, line)
     };
-    let reflected = effect("distort.transform", json!({"reflectY": true, "moveV": 20, "reference": 7}));
     let (fallen, moved) = (shadow(0.0, 20.0), effect("distort.transform", json!({"moveV": 20})));
     let any = (-180.0, 180.0);
 

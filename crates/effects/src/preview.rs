@@ -993,7 +993,7 @@ fn has_proportional_raster(fx: &[vectorcraft_doc::Effect]) -> bool {
     raster_effects(fx).iter().any(|e| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_))))
 }
 
-/// Whether `n` has a visible effect, its own, on a fill or stroke of its own or on its type path, that can
+/// Whether `n` has a visible effect, its own, on a fill or stroke that it draws or on its type path, that can
 /// reach farther past the art at one angle of the art than at another: a geometry effect other than a
 /// Transform that only moves the art, a 3D effect, a Radial Blur or an SVG filter.
 fn has_angle_dependent_effect(n: &Node) -> bool {
@@ -1001,7 +1001,7 @@ fn has_angle_dependent_effect(n: &Node) -> bool {
     let by_angle =
         |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && (reshapes(e) || crate::is_three_d(&e.id))) || has_proportional_raster(fx);
     by_angle(&n.appearance.effects)
-        || n.appearance.items.iter().any(|i| by_angle(i.effects()))
+        || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && by_angle(i.effects()))
         || type_path_with_effects(n).is_some_and(|path| has_angle_dependent_effect(&path))
 }
 
