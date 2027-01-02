@@ -904,7 +904,8 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     rect.height()
 }
 
-/// The reason a tool's options give while the Home screen covers the document ([`not_under_home`]).
+/// The reason a tool's options ([`not_under_home`]) and the Links panel's Go To Link give while the Home screen covers the
+/// document.
 pub(crate) const UNDER_HOME: &str = "the Home screen covers the document";
 
 /// An error when the Home screen covers the document and holds command `id` back ([`crate::menus::hidden_by_home`]),
@@ -1157,20 +1158,10 @@ pub(crate) fn has_settings(tool: &str) -> bool {
 }
 
 /// `tool.settings {tool?}`: opens the settings of the tool that `params` names, or of the active tool when they name none
-/// ([`open_settings`]). Any other parameter is refused.
+/// ([`open_settings`]).
 pub(crate) fn run_settings(app: &mut VectorcraftApp, params: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
-    let named = match params {
-        Value::Null => None,
-        Value::Object(given) => {
-            if let Some(key) = given.keys().find(|key| *key != "tool") {
-                return Err(format!("unknown parameter `{key}`; the command takes: tool"));
-            }
-            given.get("tool")
-        }
-        got => return Err(format!("the params must be an object, not {got}")),
-    };
-    let tool = match named {
+    let tool = match params.get("tool") {
         None => app.session.tool_id().to_owned(),
         Some(Value::String(tool)) => tool.clone(),
         Some(_) => return Err("`tool` must be a string".into()),

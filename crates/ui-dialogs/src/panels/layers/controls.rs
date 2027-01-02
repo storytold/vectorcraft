@@ -17,9 +17,9 @@ use super::{Arc, Document, HashSet, Node, NodeId, NodeKind, Ui, Value, Vectorcra
 use crate::panel_drag::PanelDrag;
 
 /// The command of a Save Selection row that recalls one of the document's saved selections.
-const RECALL: &str = "ui.layers.recall";
+pub const RECALL: &str = "ui.layers.recall";
 /// The command of the menu's Show Opacity.
-const SHOW_OPACITY: &str = "ui.layers.showOpacity";
+pub const SHOW_OPACITY: &str = "ui.layers.showOpacity";
 
 // The footer's actions, in the order given to the bar.
 /// The footer's Delete Selection.
@@ -243,12 +243,6 @@ pub fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<
 /// `ui.layers.showOpacity {on?}`: shows the Opacity control under Search All with `on` true, hides
 /// it with false and switches it without `on`. Answers `{on}`.
 fn set_show_opacity(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    if !params.is_object() && !params.is_null() {
-        return Err("params must be an object or null".into());
-    }
-    if let Some(key) = params.as_object().and_then(|given| given.keys().find(|key| *key != "on")) {
-        return Err(format!("unknown parameter `{key}`; the command takes: on"));
-    }
     let on = match params.get("on") {
         None => !app.layers_panel().show_opacity,
         Some(on) => on.as_bool().ok_or("`on` must be true or false")?,
@@ -757,12 +751,17 @@ fn can_collect(st: &vectorcraft_engine::DocState, ids: &[u64]) -> bool {
 }
 
 /// `ui.layersExpand {ids?, open?}`: open (or close) rows of the active document's Layers panel;
-/// without `ids`, every row that holds others.
+/// without `ids`, every row that holds others. `ids` that are not a list of object ids are an error, and
+/// an id that the document does not have is left out.
 pub fn expand(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let st = app.session().active().ok_or("no document open")?;
-    let open = p.get("open").and_then(Value::as_bool).unwrap_or(true);
-    let ids: Vec<u64> = match p.get("ids").and_then(Value::as_array) {
-        Some(a) => a.iter().filter_map(Value::as_u64).filter(|i| st.doc.node(NodeId(*i)).is_some()).collect(),
+    let open = crate::menus::opt_bool(p, "open")?.unwrap_or(true);
+    let ids: Vec<u64> = match p.get("ids").filter(|ids| !ids.is_null()) {
+        Some(given) => {
+            let ids: Option<Vec<u64>> = given.as_array().and_then(|ids| ids.iter().map(Value::as_u64).collect());
+            let ids = ids.ok_or_else(|| format!("`ids` must be an array of object ids, not {given}"))?;
+            ids.into_iter().filter(|id| st.doc.node(NodeId(*id)).is_some()).collect()
+        }
         None => {
             let mut v = vec![];
             st.doc.walk(|n| {

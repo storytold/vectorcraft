@@ -652,22 +652,34 @@ pub(crate) fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
 }
 
 /// Select image `id` and scroll it into view; one outside the layer tree only says that it has no
-/// place on the canvas.
-pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
+/// place on the canvas. The error for an object that is no link is in the status bar too.
+pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) -> Result<(), String> {
     // The Home screen covers the document: the selection and the view it would change are not shown.
     if crate::menus::home_covers_document(app) {
-        return;
+        return Err(crate::toolbar::UNDER_HOME.to_string());
     }
-    let Ok(r) = app.run("links.goTo", json!({ "id": id })) else { return };
+    let r = app.run("links.goTo", json!({ "id": id }))?;
     if r["onCanvas"] == false {
         app.status("The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
-        return;
+        return Ok(());
     }
     let b: Vec<f64> = r["bounds"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
     if let (&[x0, y0, x1, y1], Some(v)) = (&b[..], app.view_mut()) {
         v.center = craft_geom::Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         v.fitted = true;
     }
+    Ok(())
+}
+
+/// Goes to link `id` or, if omitted, the first selected row. Returns an error under Home and does nothing when both
+/// the id and selection are absent.
+fn go_to_row(app: &mut VectorcraftApp, id: Option<u64>) -> Result<(), String> {
+    if crate::menus::home_covers_document(app) {
+        return Err(crate::toolbar::UNDER_HOME.to_string());
+    }
+    let cache = Arc::clone(&app.ui.links.cache);
+    let id = id.or_else(|| Facts::of(&cache.list, &selected_links(app)).all().first().copied());
+    id.map_or(Ok(()), |id| go_to(app, id))
 }
 
 /// Writes image `id` to a picked file and links it there on desktop. On the web, downloads a copy
@@ -1154,9 +1166,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
             crate::menus::invoke(app, "ui.findLinksInFolder", params);
         }
         Act::GoTo => {
-            if let Some(id) = target.or_else(|| f.all().first().copied()) {
-                go_to(app, id);
-            }
+            go_to_row(app, target).ok();
         }
         Act::Update => update(app, f.modified()),
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
@@ -1298,7 +1308,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.links.menu = uid.map(|document| (document, row));
     }
     if let Some(id) = activated {
-        go_to(app, id);
+        go_to(app, id).ok();
     }
     if let Some(text) = info_copy {
         app.clipboard_out = Some(text);
@@ -1658,18 +1668,26 @@ fn choose(p: &Value, key: &str, mut names: impl Iterator<Item = &'static str>) -
     names.find(|n| *n == given).ok_or_else(|| format!("`{key}` is not one of the options: {given:?}"))
 }
 
+/// The optional param `id` of `ui.links.goTo`: none when it is omitted or null. Any value that is no object id is an error.
+fn opt_id(p: &Value) -> Result<Option<u64>, String> {
+    match p.get("id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(id) => id.as_u64().map(Some).ok_or_else(|| format!("`id` must be an object id, not {id}")),
+    }
+}
+
 /// The panel's own commands (`ui.links.*`), for the panel menu's rows and automation; `None` for
 /// any other id.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let acted = |app: &mut VectorcraftApp, a: Act, target: Option<u64>| {
-        act(app, a, target);
+    let acted = |app: &mut VectorcraftApp, a: Act| {
+        act(app, a, None);
         Ok(())
     };
     let done = match id {
         "ui.links.relinkToFolder" if app.session.active().is_none() => Err(vectorcraft_engine::EngineError::NoDocument.to_string()),
-        "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder, None),
-        "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
-        "ui.links.update" => acted(app, Act::Update, None),
+        "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder),
+        "ui.links.goTo" => opt_id(p).and_then(|id| go_to_row(app, id)),
+        "ui.links.update" => acted(app, Act::Update),
         "ui.links.embed" => {
             let cache = Arc::clone(&app.ui.links.cache);
             let ids = Facts::of(&cache.list, &selected_links(app)).embeddable();

@@ -537,7 +537,8 @@ fn a_plugin_command_given_other_params_opens_no_dialog() {
 
 /// `ui.menu.invoke` on a plug-in command with parameters opens its dialog, as a click on its menu
 /// item does, and so does `ui.paramDialog` given no params: the manifest's rows at their defaults,
-/// and OK runs the command as one undo step. `engine.execute` runs it at once.
+/// and OK runs the command as one undo step. `ui.paramDialog` given `ids` alone opens it for those
+/// objects. `engine.execute` runs the command at once.
 #[test]
 fn control_requests_open_a_plugin_commands_dialog() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -564,6 +565,16 @@ fn control_requests_open_a_plugin_commands_dialog() {
         let st = h.state().session.doc().unwrap();
         assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Size"), "{method}");
     }
+    let target = red_rect(h.state_mut());
+    let r = control(
+        &mut h,
+        &tx,
+        "engine.execute",
+        json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {"ids": [target.0]}}}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(dialog_runs(h.state()), Some((size.clone(), Some(json!([target.0])))));
+    answer(&mut h, false);
     let undo = undos(&h);
     let r = control(&mut h, &tx, "engine.execute", json!({"command": size, "params": {}}));
     assert_eq!(r["ok"], true, "{r}");

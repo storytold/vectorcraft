@@ -163,7 +163,7 @@ fn the_command_removes_fonts_without_the_dialog() {
     let ctx = crate::testing::ui_context();
     app.adopt_context(&ctx);
     for params in [json!({"remove": "a.ttf"}), json!({"remove": null}), json!({"removed": "all"})] {
-        assert!(app.run(COMMAND, params.clone()).is_err(), "{params}");
+        assert!(app.run_as_request(COMMAND, params.clone()).is_err(), "{params}");
     }
     assert_eq!(store.names(), ids, "a refused call removes no font");
     let removing = "Removing fonts from this browser…";

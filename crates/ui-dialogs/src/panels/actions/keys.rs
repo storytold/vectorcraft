@@ -39,16 +39,16 @@ impl FunctionKey {
     }
 
     /// The function key that params `p` give: `key` (1 to 15, F1 to F15; 0 or null for none), `cmd`
-    /// and `shift`. `Ok(None)` for no key; an error for a `key` that is not one of them.
+    /// and `shift`. `Ok(None)` for no key; an error for a `key` that is not one of them, and for a
+    /// `cmd` or `shift` that is not true, false or null.
     pub fn from_params(p: &Value) -> Result<Option<Self>, String> {
+        let flag = |key: &str| crate::menus::opt_bool(p, key).map(|on| on.unwrap_or(false));
+        let (cmd, shift) = (flag("cmd")?, flag("shift")?);
         match p.get("key") {
             None | Some(Value::Null) => Ok(None),
             Some(v) => match v.as_u64() {
                 Some(0) => Ok(None),
-                Some(n) if n <= u64::from(FUNCTION_KEYS) => {
-                    let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
-                    Ok(Some(Self { key: n as u8, cmd: flag("cmd"), shift: flag("shift") }))
-                }
+                Some(n) if n <= u64::from(FUNCTION_KEYS) => Ok(Some(Self { key: n as u8, cmd, shift })),
                 _ => Err("no such function key".into()),
             },
         }

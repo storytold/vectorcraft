@@ -188,9 +188,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> 
     if !crate::io::is_web(app) {
         return Err(tl!("Added fonts are kept in the web app.").to_string());
     }
-    if let Some(key) = p.as_object().and_then(|params| params.keys().find(|key| *key != "remove")) {
-        return Err(format!("unknown parameter `{key}`; the command takes: remove"));
-    }
     match p.get("remove") {
         None => return open(app),
         Some(_) if app.services.kept_fonts.is_none() => return Err(tl!("No fonts are kept in this browser.").to_string()),

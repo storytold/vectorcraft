@@ -58,7 +58,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err(cause);
     }
     let g = PerspectiveGrid::current(&state.doc);
-    let plane = match p.get("plane").and_then(Value::as_str) {
+    let plane = match crate::menus::opt_text(p, "plane")? {
         Some(s) => Plane::parse(s).ok_or("plane must be left, right or ground")?,
         None => g.plane,
     };

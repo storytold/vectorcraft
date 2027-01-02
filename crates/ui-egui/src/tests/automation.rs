@@ -274,6 +274,7 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
         (execute("file.place", json!({"paths": [s(base.join("in/a.svg")), 5]})), "paths must be strings"),
         (execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": [5]})), "paths must be strings"),
         (execute("file.place", json!({"path": s(base.join("in/a.txt")), "name": 5})), "`name` must be a string"),
+        (execute("file.place", json!({"pth": s(base.join("in/a.svg"))})), "unknown parameter `pth`"),
         (("app.open", json!({"path": list})), text),
         (("app.save", json!({"path": list})), text),
         (("ui.render", json!({"path": list})), text),
@@ -294,6 +295,10 @@ fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
     }
     assert_eq!(app.session.documents().len(), 1);
     assert!(app.session.active().unwrap().is_dirty(), "nothing is saved over the document's own file");
+    // A null list beside a path is one left out.
+    let (method, params) = execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": null}));
+    let r = request(&mut app, &tx, method, params);
+    assert_eq!((&r["ok"], &r["result"]["format"]), (&json!(true), &json!("svg")), "{r}");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -2732,4 +2737,151 @@ fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
     assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (1, 0), "{:?}", h.state().ui.status);
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
     let _ = std::fs::remove_file(&file);
+}
+
+/// Runs `command` with `params` as a control request.
+fn execute(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, command: &str, params: Value) -> Value {
+    request(app, tx, "engine.execute", json!({"command": command, "params": params}))
+}
+
+/// A square whose left edge is at `x`, as `shape.rectangle` takes it.
+fn square(x: u32) -> Value {
+    json!({"x": x, "y": 10, "width": 20, "height": 20})
+}
+
+/// How many steps Undo can take back in the active document.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+/// The undo group that a control client began with an owner ends a minute after the last request, and its edits stay one
+/// undo step. A group that was begun without an owner stays open.
+#[test]
+fn an_undo_group_with_an_owner_ends_a_minute_after_the_last_request() {
+    for (begin, queued, steps) in
+        [(json!({"owner": "client"}), false, 2), (json!({"owner": "client"}), true, 2), (json!({"label": "Mine"}), false, 1)]
+    {
+        let (mut app, tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        let before = undo_steps(&app);
+        app.now_override = Some(0.0);
+        execute(&mut app, &tx, "edit.undoGroup.begin", begin.clone());
+        // Each request starts the minute again.
+        app.now_override = Some(50.0);
+        execute(&mut app, &tx, "shape.rectangle", square(10));
+        app.now_override = Some(109.0);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), begin["owner"].as_str(), "{begin}: 59 seconds after the last request");
+        app.now_override = Some(110.0);
+        if queued {
+            let r = execute(&mut app, &tx, "shape.rectangle", square(40));
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            app.run_control(&ctx);
+            app.run("shape.rectangle", square(40)).unwrap();
+        }
+        assert_eq!(app.session.undo_group_owner(), None, "{begin}");
+        app.run("edit.undoGroup.end", json!({})).unwrap();
+        assert_eq!(undo_steps(&app) - before, steps, "{begin}");
+    }
+}
+
+/// A control request that begins an undo group for another owner ends the group that an earlier owner left open once no
+/// request ran for ten seconds. Until then the earlier owner's batch may still run, and its group stays open. A begin that
+/// is refused, one that only asks about a step, and one for the owner of the open group leave it open too.
+#[test]
+fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
+    let (mut app, tx) = controlled();
+    let before = undo_steps(&app);
+    for (now, begin, began, owner) in [
+        (0.0, json!({"owner": "a"}), json!(true), "a"),
+        (9.0, json!({"owner": "b"}), json!(false), "a"),
+        (19.0, json!({"owner": "b", "label": ""}), Value::Null, "a"),
+        (29.0, json!({"owner": "a"}), json!(false), "a"),
+        (39.0, json!({"joined": 1}), json!(false), "a"),
+        (49.0, json!({"owner": "b"}), json!(true), "b"),
+    ] {
+        app.now_override = Some(now);
+        let r = execute(&mut app, &tx, "edit.undoGroup.begin", begin);
+        assert_eq!((&r["result"]["began"], app.session.undo_group_owner()), (&began, Some(owner)), "{now}: {r}");
+        let r = execute(&mut app, &tx, "shape.rectangle", square(10));
+        assert_eq!(r["ok"], true, "{now}: {r}");
+    }
+    let r = execute(&mut app, &tx, "edit.undoGroup.end", json!({"owner": "b"}));
+    assert_eq!(r["result"]["ended"], true, "{r}");
+    assert_eq!(undo_steps(&app), before + 2, "the squares of each group are an undo step");
+}
+
+/// While the user drags a value in the undo group of a control client, neither a minute without a request nor a request that
+/// ran past its deadline ends the group, so a cancel of the drag still takes its edits back. The group ends a minute later.
+#[test]
+fn an_undo_group_stays_open_while_a_value_is_dragged_in_it() {
+    for late in [false, true] {
+        let (mut app, _tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        app.now_override = Some(0.0);
+        app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+        app.run_control(&ctx);
+        let nodes = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node_count();
+        let before = nodes(&app);
+        // What a drag in a panel opens.
+        let scope = app.session.begin_undo_scope().unwrap();
+        app.run("shape.rectangle", square(10)).unwrap();
+        assert_eq!(nodes(&app), before + 1, "late: {late}");
+        app.now_override = Some(60.0);
+        if late {
+            let (req, _reply) = ControlRequest::new("engine.execute", json!({}));
+            let req = req.with_deadline();
+            let deadline = req.deadline.expect("the request has a deadline");
+            app.settle_control(req, Reply::Done(json!({"ok": true})), None, 0.0, deadline);
+        }
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "late: {late}");
+        app.session.end_undo_scope(scope, true);
+        assert_eq!(nodes(&app), before, "late: {late}: the canceled drag leaves no square");
+        app.now_override = Some(120.0);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), None, "late: {late}");
+    }
+}
+
+/// Keys and pointer moves that a control request queued and that no pass has taken yet keep the undo group of a control client
+/// open, because the edits that they make belong to it. The group ends a minute after the last one.
+#[test]
+fn an_undo_group_stays_open_while_queued_input_waits() {
+    let (mut app, _tx) = controlled();
+    let ctx = app.ui_ctx().clone().expect("the app's window");
+    app.now_override = Some(0.0);
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    app.run_control(&ctx);
+    let host = craft::ui::runtime::windows::WindowHost::of(&ctx);
+    host.inject_move(egui::ViewportId::ROOT, egui::pos2(20.0, 20.0), Default::default(), 0.0);
+    for now in [60.0, 150.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{now}: the move waits");
+    }
+    host.end_injection();
+    for (now, owner) in [(209.0, Some("client")), (210.0, None)] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), owner, "{now}: no input waits");
+    }
+}
+
+/// A request that runs past its deadline ends the undo group with an owner, because its client got an error in place of the
+/// reply. A request that ends in time leaves the group open.
+#[test]
+fn a_request_that_runs_past_its_deadline_ends_the_undo_group_with_an_owner() {
+    let (mut app, _tx) = controlled();
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    let second = std::time::Duration::from_secs(1);
+    for (late, owner) in [(false, Some("client")), (true, None)] {
+        let (req, _reply) = ControlRequest::new("engine.execute", json!({}));
+        let req = req.with_deadline();
+        let deadline = req.deadline.expect("the request has a deadline");
+        let now = if late { deadline + second } else { deadline - second };
+        app.settle_control(req, Reply::Done(json!({"ok": true})), None, 0.0, now);
+        assert_eq!(app.session.undo_group_owner(), owner, "late: {late}");
+    }
 }

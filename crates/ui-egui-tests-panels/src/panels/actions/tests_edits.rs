@@ -241,9 +241,9 @@ fn insert_stop_refuses_bad_params_and_changes_nothing() {
         (json!({"set": 0, "action": 0, "message": 5}), "message must be text"),
         (json!({"set": 0, "action": 0, "message": null}), "message must be text"),
         (json!({"set": 0, "action": 0, "allowContinue": "yes"}), "allowContinue must be true or false"),
-        (json!(5), "`params` must be an object"),
-        (json!([1]), "`params` must be an object"),
-        (json!("message"), "`params` must be an object"),
+        (json!(5), "the params must be an object, not a number"),
+        (json!([1]), "the params must be an object, not an array"),
+        (json!("message"), "the params must be an object, not a string"),
         (json!(null), "`params` must be an object"),
     ] {
         assert_eq!(app.run(INSERT_STOP, params.clone()).unwrap_err(), want, "{params}");
@@ -251,8 +251,13 @@ fn insert_stop_refuses_bad_params_and_changes_nothing() {
     }
     app.run(START_RECORDING, json!({})).unwrap();
     assert_eq!(app.run(INSERT_STOP, json!({"message": 5})).unwrap_err(), "message must be text");
-    for params in [json!(5), json!([1]), json!(true), json!(null)] {
-        assert_eq!(app.run(INSERT_STOP, params.clone()).unwrap_err(), "`params` must be an object", "{params}");
+    for (params, want) in [
+        (json!(5), "the params must be an object, not a number"),
+        (json!([1]), "the params must be an object, not an array"),
+        (json!(true), "the params must be an object, not true or false"),
+        (json!(null), "`params` must be an object"),
+    ] {
+        assert_eq!(app.run(INSERT_STOP, params.clone()).unwrap_err(), want, "{params}");
     }
     app.run(STOP_RECORDING, json!({})).unwrap();
     assert_eq!(app.ui.actions.actions().last().map(|a| a.steps.len()), Some(0), "the refused stop is not recorded");
@@ -436,7 +441,7 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
         (json!({"command": "object.group", "set": 0}), "no such action"),
         (json!({"command": "object.group", "set": 0, "action": 1}), "no such action"),
         (json!({"command": "object.group", "set": 1, "action": 0}), "no such action"),
-        (json!(5), "`params` must be an object"),
+        (json!(5), "the params must be an object, not a number"),
         (json!(null), "`params` must be an object"),
     ] {
         assert_eq!(app.run(INSERT_MENU_ITEM, params.clone()).unwrap_err(), want, "{params}");
@@ -650,7 +655,7 @@ fn insert_select_path_refuses_what_is_not_one_whole_path_and_changes_nothing() {
         (json!({"set": "0", "action": 0}), "no such action"),
         (json!({"set": 0, "action": 0, "step": 3}), "no such action step"),
         (json!({"set": 0, "action": 0, "step": null}), "no such action step"),
-        (json!(5), "`params` must be an object"),
+        (json!(5), "the params must be an object, not a number"),
         (json!(null), "`params` must be an object"),
     ] {
         refused(&mut app, params, want);
@@ -675,8 +680,8 @@ fn delete_step_refuses_bad_params_and_changes_nothing() {
     let (mut app, _) = app_with_three_moves();
     for (params, want) in [
         (json!({}), "no such action"),
-        (json!(5), "no such action"),
-        (json!([1]), "no such action"),
+        (json!(5), "the params must be an object, not a number"),
+        (json!([1]), "the params must be an object, not an array"),
         (json!({"set": 1, "action": 0, "step": 0}), "no such action"),
         (json!({"set": 0, "action": 1, "step": 0}), "no such action"),
         (json!({"set": "0", "action": 0, "step": 0}), "no such action"),
@@ -772,7 +777,7 @@ fn insert_select_object_refuses_bad_params_and_changes_nothing() {
         (place(json!({"note": "x", "action": 5})), "no such action"),
         (place(json!({"note": "x", "step": 9})), "no such action step"),
         (json!({"note": "x"}), "no such action"),
-        (json!(["note"]), "`params` must be an object"),
+        (json!(["note"]), "the params must be an object, not an array"),
     ] {
         assert_eq!(app.run(INSERT_SELECT_OBJECT, params.clone()).unwrap_err(), want, "{params}");
         assert_eq!(steps(&app, 0, 0).len(), 3, "{params}");

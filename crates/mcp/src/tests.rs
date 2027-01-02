@@ -6,6 +6,7 @@ use crate::{Backend, Headless, PROTOCOL_VERSION, Remote, Server, tool_definition
 
 mod agents;
 mod batchdraw;
+mod batchgroup;
 mod concurrency;
 mod conventions;
 mod distortkeys;
@@ -2070,12 +2071,37 @@ fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
         accept_sign_in(&mut reader, &stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+        let request: Value = serde_json::from_str(&line).unwrap();
+        // A call that stopped waiting would close the connection in this time, and the read would end without an error.
+        stream.set_read_timeout(Some(crate::agents::CANCEL_POLL * 5)).unwrap();
+        let waited_for = reader.read_line(&mut line).is_err();
+        if waited_for {
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": {"ended": true}})).unwrap();
+        }
+        (request["params"]["command"].clone(), waited_for)
     });
-    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    // This one also has longer to sign in than other calls, and it waits for the reply although it is canceled.
     remote.set_sign_in_timeout(std::time::Duration::ZERO);
-    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
-    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
+    let ended = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), (json!("edit.undoGroup.end"), true));
+    assert_eq!(ended, Ok(json!({"ended": true})));
+}
+
+/// A request whose `command` or `id` is not a string runs nothing. A null counts as left out.
+#[test]
+fn a_headless_request_refuses_a_command_of_another_type() {
+    let mut h = Headless::new();
+    for (params, refused) in [
+        (json!({"command": 5, "id": "file.new"}), "`command` must be a string"),
+        (json!({"command": "file.new", "id": []}), "`id` must be a string"),
+        (json!({"id": ["file.new"]}), "`id` must be a string"),
+        (json!({"command": null}), "missing `command`"),
+    ] {
+        assert_eq!(h.call("engine.execute", params.clone()), Err(refused.to_string()), "{params}");
+        assert!(h.call("document.inspect", json!({})).is_err(), "no document opens: {params}");
+    }
+    h.call("engine.execute", json!({"command": null, "id": "file.new"})).unwrap();
+    h.call("document.inspect", json!({})).unwrap();
 }
 
 #[test]
@@ -2194,6 +2220,23 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(300), Some(200)));
     h.call("ui.pointer", drag(Value::Null)).unwrap();
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
+}
+
+/// A headless render takes a scale from 0.01 to 16 pixels per point. The `screenshot` tool returns an error for any other
+/// scale.
+#[test]
+fn headless_renders_take_a_scale_from_a_hundredth_to_sixteen() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 100, "height": 100}})).unwrap();
+    for (scale, side) in [(0.01, 1), (16.0, 1600)] {
+        let r = h.call("ui.render", json!({"scale": scale})).unwrap();
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(side), Some(side)), "{scale}");
+    }
+    for scale in [json!(0), json!(0.009), json!(16.5), json!(-1)] {
+        let r = crate::call_tool(&mut h, "screenshot", &json!({ "scale": scale }));
+        let text = r.content[0]["text"].as_str().unwrap();
+        assert!(r.is_error && text.contains(&format!("`scale` must be a number from 0.01 to 16, not {scale}")), "{scale}: {text}");
+    }
 }
 
 /// A picture is not written over a read-only file, as an export is not.

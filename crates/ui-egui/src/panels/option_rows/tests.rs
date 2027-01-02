@@ -254,11 +254,11 @@ fn each_command_takes_on_and_is_listed_in_keyboard_shortcuts() {
         }
         for (params, error) in [
             (json!({"on": "no"}), "`on` must be true or false"),
-            (json!({"onn": false}), "unknown parameter `onn`; the command takes: on"),
+            (json!({"onn": false}), "unknown parameter `onn`; did you mean `on`?"),
             (json!({"on": false, "panel": "align"}), "unknown parameter `panel`; the command takes: on"),
-            (json!([false]), "the params must be an object, not [false]"),
+            (json!([false]), "the params must be an object, not an array"),
         ] {
-            assert_eq!(app.run(case.id, params.clone()), Err(error.into()), "{} {params}", case.id);
+            assert_eq!(app.run_as_request(case.id, params.clone()), Err(error.into()), "{} {params}", case.id);
             assert_eq!(crate::menus::flip_state(&app, case.id), Some(true), "{} {params}", case.id);
         }
         let entry = ed::entry(case.id).unwrap_or_else(|| panic!("{} is listed", case.id));

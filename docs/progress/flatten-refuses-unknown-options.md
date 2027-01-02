@@ -1,0 +1,1 @@
+Flatten Transparency, Flattener Preview and the command that saves a flattener preset return an error for an option that the flattener does not have, beside the other parameters and inside `options`, and change nothing. Steps of saved actions still play with the parameters they were recorded with.

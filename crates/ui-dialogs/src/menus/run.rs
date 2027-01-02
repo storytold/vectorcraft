@@ -29,3 +29,34 @@ pub fn opt_texts<'a>(p: &'a Value, key: &str) -> Result<Option<Vec<&'a str>>, St
     };
     texts.map(Some).ok_or_else(|| format!("`{key}` must be an array of strings"))
 }
+
+/// The number from 1 at the end of a numbered command's id, such as the `3` of `view.goto3`. Digits with a sign or a leading
+/// zero give none.
+pub fn slot_number(digits: &str) -> Option<usize> {
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slot_number;
+
+    #[test]
+    fn a_slot_number_has_no_sign_and_no_leading_zero() {
+        for (digits, number) in [
+            ("1", Some(1)),
+            ("30", Some(30)),
+            ("", None),
+            ("0", None),
+            ("01", None),
+            ("+1", None),
+            ("-1", None),
+            ("1x", None),
+            ("99999999999999999999", None),
+        ] {
+            assert_eq!(slot_number(digits), number, "{digits:?}");
+        }
+    }
+}
