@@ -946,20 +946,26 @@ mod tests {
         assert!(by(m, 3.5, 0.0), "{m:?}");
     }
 
-    /// The crop marks around an object slice move with it and are no targets of that move either.
+    /// The crop marks around an object slice move with it and are no targets of that move either. A group of other
+    /// paths, or of lines without the name of crop marks, is a target.
     #[test]
     fn a_moved_object_slice_does_not_snap_to_its_crop_marks() {
         let (mut d, id) = doc_with_rect();
         let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.3);
         let bounds = d.node(id).unwrap().geometric_bounds().unwrap();
-        // The slice's left side goes 3.5 pt right, 0.5 pt from the mark.
+        // The slice's left side goes 3.5 pt right, 0.5 pt from the left side of the mark.
         let mark = Rect::new(bounds.x0 + 4.0, bounds.y0 - 40.0, bounds.x0 + 14.0, bounds.y0 - 20.0);
-        let mark = Node::path(d.alloc_id(), shapes::rectangle(mark), look);
-        for named in [true, false] {
+        let line = shapes::line((mark.x0, mark.y0).into(), (mark.x0, mark.y1).into());
+        let boxed = shapes::rectangle(mark);
+        let mark_id = d.alloc_id();
+        for (what, path, named, moved) in
+            [("crop marks", &line, true, 3.5), ("lines without the name", &line, false, 4.0), ("a rectangle with the name", &boxed, true, 4.0)]
+        {
+            let mark = Node::path(mark_id, path.clone(), look.clone());
             let mut d = d.clone();
             let mut object = Node::clone(&d.remove(id).unwrap());
             object.extras_mut().slice = Some(Box::default());
-            let mut marks = Node::group(d.alloc_id(), vec![std::sync::Arc::new(mark.clone())]);
+            let mut marks = Node::group(d.alloc_id(), vec![std::sync::Arc::new(mark)]);
             marks.name = named.then(|| vectorcraft_doc::marks::TrimMarks::GROUP_NAME.into());
             let group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(object), std::sync::Arc::new(marks)]);
             let layer = d.layers[0].id;
@@ -971,7 +977,7 @@ mod tests {
             let mut t = SliceSelectionTool::default();
             t.pointer(&c, &ev(PointerKind::Down, 120.0, 130.0));
             let m = moved_by(&t.pointer(&c, &ev(PointerKind::Drag, 123.5, 130.0)));
-            assert!(by(m, if named { 3.5 } else { 4.0 }, 0.0), "crop marks: {named}: {m:?}");
+            assert!(by(m, moved, 0.0), "{what}: {m:?}");
         }
     }
 

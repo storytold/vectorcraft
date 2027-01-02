@@ -408,7 +408,8 @@ fn a_follower_locked_during_a_handle_drag_stays_at_its_original_position() {
 fn a_handle_drag_goes_on_after_all_its_followers_are_locked() {
     let (mut s, ids) = quarters();
     click(&mut s, (300.0, 300.0), NONE);
-    let followers = &ids[2..4];
+    // The shapes to the right and to the left share a curve with the edited path. The one below does not.
+    let followers = &ids[1..3];
     pointer(&mut s, PointerKind::Down, (360.0, 270.0), NONE);
     pointer(&mut s, PointerKind::Drag, (270.0, 240.0), NONE);
     for &follower in followers {

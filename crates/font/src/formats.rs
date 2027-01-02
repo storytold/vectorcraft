@@ -1351,7 +1351,7 @@ mod tests {
         let mut letters = sample();
         let glyph = letters[&'A'].clone();
         letters.glyphs = (0..8188).filter_map(|n| char::from_u32(0x3400 + 2 * n)).map(|ch| (ch, glyph.clone())).collect();
-        assert!(export(&letters, "Proof", "", "ttf").is_err());
+        assert_eq!(export(&letters, "Proof", "", "ttf").unwrap_err(), "Use fewer separate Unicode ranges for this font.");
     }
     #[test]
     fn commas_can_be_kerned_on_either_side() -> Result<(), String> {

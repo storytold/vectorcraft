@@ -1003,10 +1003,16 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     doc.node_mut(editable).unwrap().appearance.set_fill(fill);
     let graph = wrap_in_graph_design(doc, generated);
 
-    s.execute("select.set", &json!({"ids": [graph.0, editable.0]})).unwrap();
-    assert_eq!(s.proxy_source_id(false), Some((generated, None)));
-    s.select_tool("gradient", ViewInfo::default()).unwrap();
-    assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+    // What is selected, and the objects that the Fill proxy shows with the Selection tool and with the Gradient tool.
+    for (selected, selection, gradient) in
+        [(vec![graph.0, editable.0], Some(editable), Some(editable)), (vec![graph.0], Some(generated), None)]
+    {
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        for (tool, shown) in [("selection", selection), ("gradient", gradient)] {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            assert_eq!(s.proxy_source_id(false), shown.map(|id| (id, None)), "{selected:?} with {tool}");
+        }
+    }
 }
 
 /// An edit of graph design art alone changes nothing, but its params are checked also when the drawing
