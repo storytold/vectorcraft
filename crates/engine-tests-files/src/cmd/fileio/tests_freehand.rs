@@ -809,25 +809,47 @@ fn an_export_does_not_warn_of_the_color_of_pictures_it_leaves_out() {
     assert_eq!(notes(&mut s, "off.png", json!({})), 0, "off the artboard");
 }
 
+/// Takes the color off the first picture in `n`, and shows either that one or the `second`. `at` counts them.
+fn show_one_picture(n: &mut vectorcraft_doc::Node, second: bool, at: &mut usize) {
+    if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+        if *at == 0 {
+            n.extras_mut().colorize = None;
+        }
+        n.visible = (*at == 1) == second;
+        *at += 1;
+    }
+    for member in n.children_mut().into_iter().flatten() {
+        show_one_picture(std::sync::Arc::make_mut(member), second, at);
+    }
+}
+
 /// Two pictures show one file, which only the second can't take its color from. The export tells of it when it
-/// shows the second one.
+/// shows the second one, also in the art of a symbol.
 #[test]
 fn an_export_warns_of_color_for_the_picture_that_loses_it() {
-    let dir = vectorcraft_testkit::TempDir::new("freehand-export-one-colored");
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
-    let mut s = open_colored(&dir, &red, false);
-    let ids: Vec<_> = linked_ids(&s).into_iter().map(vectorcraft_doc::NodeId).collect();
-    write_gray_with_alpha(&dir.join("logo.png"));
-    for colored_shows in [true, false] {
-        s.edit("Hide", |d, _| {
-            d.node_mut(ids[0]).unwrap().extras_mut().colorize = None;
-            d.node_mut(ids[0]).unwrap().visible = !colored_shows;
-            d.node_mut(ids[1]).unwrap().visible = colored_shows;
-            Ok(())
-        })
-        .unwrap();
-        let r = s.execute("document.export", &json!({"path": dir.join("out.png")})).unwrap();
-        assert_eq!(notes_of(&r, "logo.png"), usize::from(colored_shows), "{r}");
+    for in_symbol in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-export-one-colored");
+        let mut s = open_colored(&dir, &red, false);
+        if in_symbol {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("symbol.new", &json!({"name": "Pictures"})).unwrap();
+        }
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for second in [true, false] {
+            let mut pictures = 0;
+            s.edit("Show One", |d, _| {
+                let roots = if in_symbol { vec![&mut d.symbols[0].art] } else { d.layers.iter_mut().collect() };
+                for root in roots {
+                    show_one_picture(std::sync::Arc::make_mut(root), second, &mut pictures);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(pictures, 2, "in a symbol: {in_symbol}");
+            let r = s.execute("document.export", &json!({"path": dir.join("out.png")})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(second), "in a symbol: {in_symbol}, second: {second}: {r}");
+        }
     }
 }
 

@@ -1230,6 +1230,8 @@ struct Printed<'a> {
     brushes: Rc<vectorcraft_brush::BrushLookup>,
     /// Whether the walk is among the objects of the document, not in art drawn for one.
     own: bool,
+    /// Whether the walk is in the art of a placed file, whose objects have ids of their own.
+    in_file: bool,
     fonts: BTreeSet<UsedFont>,
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
@@ -1616,6 +1618,7 @@ impl<'a> Printed<'a> {
             paints_around: false,
             brushes,
             own: true,
+            in_file: false,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
             ruby_omitted: BTreeSet::new(),
@@ -2055,9 +2058,11 @@ impl<'a> Printed<'a> {
                 let own = std::mem::replace(&mut self.own, false);
                 // The file's objects have ids of its own, which objects around it can have too.
                 let around = std::mem::take(&mut self.objects);
+                let in_file = std::mem::replace(&mut self.in_file, true);
                 for art in self.placed_art(n, p) {
                     self.node(&art, areas);
                 }
+                self.in_file = in_file;
                 let in_file = std::mem::replace(&mut self.objects, around);
                 if !in_file.is_empty() {
                     self.objects_in_files.entry(p.key.clone()).or_default().extend(in_file);
@@ -2667,7 +2672,7 @@ impl<'a> Printed<'a> {
             // With a color mask, `im` shows other pixels than those of the image's file.
             // An object of the document that no warning is about can share its file with one that has a warning.
             if let NodeKind::Image(own) = &n.kind
-                && !(self.own && self.d.is_image_unaffected(n.id))
+                && (self.in_file || !self.d.is_image_unaffected(n.id))
                 && let Some(file) = self.d.images.get(&own.key)
             {
                 fallbacks.image_files.insert(Arc::as_ptr(&file.bytes) as usize);

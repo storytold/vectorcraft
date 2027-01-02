@@ -3679,9 +3679,9 @@ pub(crate) struct ProfileNotes {
     /// Each file's path and note.
     notes: Vec<(String, String)>,
     files: fileio::KnownFiles,
-    /// The bytes of the images that the notes are about, each with the place of its note, or `None` for a
-    /// file noted under another path that can't be told.
-    images: Vec<(Option<usize>, Arc<Vec<u8>>)>,
+    /// The bytes of the images that the notes are about, by the place of the note, or `None` for a file noted
+    /// under another path that can't be told.
+    images: BTreeMap<Option<usize>, Vec<Arc<Vec<u8>>>>,
     /// The image objects whose files were read without a note.
     unaffected: BTreeSet<NodeId>,
 }
@@ -3701,8 +3701,9 @@ impl ProfileNotes {
     fn add_image(&mut self, path: &str, bytes: &Arc<Vec<u8>>) {
         let noted = |same: &dyn Fn(&str) -> bool| self.notes.iter().position(|(known, _)| same(known));
         let note = noted(&|known| known == path).or_else(|| noted(&|known| fileio::same_file(known, path)));
-        if !self.images.iter().any(|(at, known)| *at == note && Arc::ptr_eq(known, bytes)) {
-            self.images.push((note, bytes.clone()));
+        let images = self.images.entry(note).or_default();
+        if !images.iter().any(|known| Arc::ptr_eq(known, bytes)) {
+            images.push(bytes.clone());
         }
     }
 
@@ -3711,8 +3712,8 @@ impl ProfileNotes {
     fn images_by_warning(&self) -> vectorcraft_doc::placed_document::ImageNotes {
         let mut images_of = vectorcraft_doc::placed_document::ImageNotes::new();
         for (note, warning) in self.warnings().into_iter().enumerate() {
-            let images = self.images.iter().filter(|(at, _)| at.is_none_or(|at| at == note));
-            images_of.entry(warning).or_default().extend(images.map(|(_, bytes)| bytes.clone()));
+            let images = [Some(note), None].into_iter().filter_map(|at| self.images.get(&at));
+            images_of.entry(warning).or_default().extend(images.flatten().cloned());
         }
         // A note without a known image is not tied to any.
         images_of.retain(|_, images| !images.is_empty());
