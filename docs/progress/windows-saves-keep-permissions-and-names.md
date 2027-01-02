@@ -19,4 +19,9 @@
   `.unfinished` file beside it counts as unfinished: a save makes that file while it writes the content,
   and removes it before the content is put in place or an error can name it. A `.tmp` file that a save
   error named also has an empty `.keep` file beside it, or in the system's temporary folder, and stays.
+- A save on every system takes the next free temporary name when an ended process left files at the
+  names that its own process ID and counter give. It then replaces the document with one rename. The
+  files that were left stay.
+- A save on Windows leaves no second name of a document beside it when the access control lists of the
+  document and its folder deny deleting.
 - `vectorcraft-cli.exe` and `vectorcraft_thumbnail_handler.dll` have a version resource.
