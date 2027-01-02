@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::{AppearanceItem, ChangedMasks, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
-use vectorcraft_render::effects::rendered::{members_rendered_warning_in, places_rendered_members, rendered_warnings, renders};
+use vectorcraft_render::effects::rendered::{can_render, members_rendered_warning_in, places_rendered_members, rendered_warnings, renders};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
@@ -1247,7 +1247,7 @@ pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::
 /// ([`with_art_of_instances`]). The changes of an instance name the objects in the art of its symbol by their places, so
 /// this comes before objects are left out of that art.
 fn with_rendered_instances(doc: &Document) -> Document {
-    with_art_of_instances(&doc.with_open_fills_hidden(), renders)
+    with_art_of_instances(&doc.with_open_fills_hidden(), can_render)
 }
 
 /// Hide and empty the layers of `doc` that do not print, also those in the symbols, pattern tiles and opacity masks
@@ -1408,16 +1408,16 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
     doc
 }
 
-/// Does an object of `doc` have a 3D effect in Rendered mode ([`renders`]), or one in the art of its stored brushes?
+/// Can an object of `doc` have a 3D effect in Rendered mode ([`can_render`]), or one in the art of its stored brushes?
 pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
     let in_brushes = || {
         let mut found = false;
         for art in vectorcraft_brush::library(doc).iter().flat_map(vectorcraft_brush::Brush::art) {
-            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || renders(n));
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || can_render(n));
         }
         found
     };
-    doc.any_node(renders) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
+    doc.any_node(can_render) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
 }
 
 /// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
@@ -2786,7 +2786,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         let mut found = false;
         walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
             found = found
-                || renders(n)
+                || can_render(n)
                 || matches!(n.kind, NodeKind::SymbolInstance { .. })
                 || vectorcraft_brush::has_brush(n)
                 || node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. }));

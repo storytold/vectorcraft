@@ -134,9 +134,18 @@ pub fn places_rendered_members(doc: &Document, n: &Node, masks: bool) -> bool {
     n.visible && crate::group::places_faces(doc, n, renders, masks)
 }
 
-/// Is the 3D effect that `n` or a visible fill or stroke of it draws in rendered mode ([`built_effect`])? A 3D effect
-/// of the object itself is drawn in place of those of its fills and strokes.
+/// Is the 3D effect that `n` or a fill or stroke of it draws in rendered mode ([`built_effect`])? A 3D effect of the
+/// object itself is drawn in place of those of its fills and strokes, and a fill or stroke that paints nothing draws
+/// none ([`rendered_rows`]).
 pub fn renders(n: &Node) -> bool {
+    let revolves = super::builds_revolve(n);
+    let own = &n.appearance.effects;
+    built_effect(own, revolves).map_or_else(|| rendered_rows(n, revolves).next().is_some(), |at| crate::renders_image(&own[at]))
+}
+
+/// [`renders`] for `n` in the stored art of a symbol, where a symbol instance can give a paint to a fill or stroke that
+/// has none.
+pub fn can_render(n: &Node) -> bool {
     let revolves = super::builds_revolve(n);
     let built = |effects: &[Effect]| built_effect(effects, revolves).map(|at| crate::renders_image(&effects[at]));
     built(&n.appearance.effects).unwrap_or_else(|| n.appearance.items.iter().any(|i| i.visible() && built(i.effects()).unwrap_or(false)))

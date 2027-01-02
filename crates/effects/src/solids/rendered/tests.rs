@@ -127,6 +127,27 @@ fn a_rendered_effect_of_a_fill_that_is_not_drawn_gives_no_warning_in_a_group() {
     }
 }
 
+/// A fill without a paint draws no 3D effect. When only its effect is in rendered mode, an offset of a group around the
+/// object gives no warning, whether the warning is for the object or for the members of the group.
+#[test]
+fn a_rendered_effect_of_a_fill_without_a_paint_gives_no_warning_in_a_group() {
+    for (paint, want) in [(Paint::None, None), (Paint::solid(Color::WHITE), Some(PATHS_ONLY))] {
+        let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+        let mut n = solid_square(super::super::EXTRUDE, Color::BLACK, json!({}));
+        n.id = doc.alloc_id();
+        let shaded = n.appearance.effects.remove(0);
+        n.appearance.fill_mut().unwrap().effects.push(shaded);
+        let mut second = vectorcraft_doc::FillLayer::new(paint.clone());
+        second.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+        n.appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(second));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n.clone())]);
+        group.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({})).unwrap());
+        doc.insert(doc.default_layer(), 0, group.clone()).unwrap();
+        assert_eq!(rendered_warnings(&doc, &n), want.map(str::to_owned).into_iter().collect::<Vec<_>>(), "{paint:?}");
+        assert_eq!(members_rendered_warning(&doc, &group).as_deref(), want, "{paint:?}");
+    }
+}
+
 #[test]
 fn later_pathfinder_uses_shaded_faces_and_reports_the_fallback() {
     let doc = vectorcraft_doc::Document::new(400.0, 400.0);
