@@ -1058,7 +1058,8 @@ fn plates_param(v: &Value) -> Option<[f32; 4]> {
 
 /// Parse a gradient paint object (the `gradient` param of `paint.setFill`). Lossless for everything
 /// `vectorcraft_tools::params::gradient_params` writes, except an aspect past [`GradientGeom::ASPECT_RANGE`], which is
-/// held to that range. With `fits` (`fitGradient`) the gradient keeps such an aspect, as a gradient swatch does.
+/// held to that range. With `fits` (`fitGradient`) the gradient keeps such an aspect, as a gradient swatch does, from
+/// a millionth to a million.
 pub(crate) fn parse_gradient(g: &Value, fits: bool) -> Parsed<GradientPaint> {
     if !g.is_object() {
         return Err("`gradient` must be an object".into());
@@ -1079,7 +1080,7 @@ pub(crate) fn parse_gradient(g: &Value, fits: bool) -> Parsed<GradientPaint> {
     gp.angle = f64_or(g, "angle", 0.0);
     gp.swatch = swatch_name(g)?.map(str::to_string);
     let geom = GeomEdit::parse(g)?;
-    let given = g.get("aspect").and_then(Value::as_f64).map(|a| a / 100.0).filter(|a| fits && *a != 0.0);
+    let given = g.get("aspect").and_then(Value::as_f64).map(|a| a / 100.0).filter(|a| fits && (1e-6..=1e6).contains(&a.abs()));
     let aspect = geom.aspect.map(|a| aspect_for(kind, given.unwrap_or(a))).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
@@ -2741,6 +2742,7 @@ mod tests {
             (json!({"kind": "radial"}), 100_000.0, 1000.0, most),
             (vector.clone(), 100_000.0, 1000.0, most),
             (vector.clone(), 0.1, 0.001, least),
+            (vector.clone(), 1e308, most, most),
             (vector, 0.0, least, least),
         ] {
             let mut g = gradient;

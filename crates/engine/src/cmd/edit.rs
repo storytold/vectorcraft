@@ -2927,7 +2927,11 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`super::object::check_shared_masks`]). [`copy_beside`] checks this too, but a command checks it before its
 /// edit, which ends typing in progress even when it then fails.
 pub(crate) fn check_copies(d: &Document, roots: &[NodeId]) -> Result<()> {
-    let paths = d.index_paths(roots.iter().copied());
+    check_copies_at(d, roots, &d.index_paths(roots.iter().copied()))
+}
+
+/// [`check_copies`] with the `paths` of `roots` ([`Document::index_paths`]).
+fn check_copies_at(d: &Document, roots: &[NodeId], paths: &IdMap<Vec<usize>>) -> Result<()> {
     super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))
 }
 
@@ -2972,8 +2976,8 @@ pub(crate) fn copy_beside(
     below: bool,
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
-    check_copies(d, roots)?;
     let paths = d.index_paths(roots.iter().copied());
+    check_copies_at(d, roots, &paths)?;
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
     let twice = found.windows(2).any(|w| w[1] == w[0]);

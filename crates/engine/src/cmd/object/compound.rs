@@ -1481,6 +1481,8 @@ mod tests {
         let mut unused = s.clipboard.clone();
         unused.nodes.clear();
         unused.check_paste_masks(&other, 1).expect("no object uses them");
+        let inks = crate::DocState::new(Document::new_with_mode(200.0, 100.0, vectorcraft_doc::ColorMode::Cmyk), None);
+        assert!(unused.check_paste_masks(&inks, 1).is_err(), "the paste converts RGB colors to CMYK");
         unused.source_profiles = Some([vectorcraft_color::cms::DISPLAY_P3.into(), vectorcraft_color::cms::FOGRA51_CMYK.into()]);
         assert!(unused.check_paste_masks(&other, 1).is_err(), "the paste converts the colors");
     }

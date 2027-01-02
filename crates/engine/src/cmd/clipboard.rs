@@ -862,11 +862,14 @@ impl Clipboard {
     /// masks into too many objects: those of the objects, and those in the art of the symbols, patterns
     /// and graph designs that the paste adds. A paste that converts the colors copies the art of them all.
     pub(crate) fn check_paste_masks(&self, st: &DocState, times: usize) -> Result<()> {
-        let converts = self.source_profiles.as_ref().is_some_and(|from| *from != super::colormgmt::effective_profiles(&st.doc));
+        let same_doc = self.source_doc == Some(st.uid);
+        // As `paste_profiles` converts: between profiles, and RGB colors into another document that is not in RGB mode.
+        let converts = !same_doc && st.doc.color_mode != ColorMode::Rgb
+            || self.source_profiles.as_ref().is_some_and(|from| *from != super::colormgmt::effective_profiles(&st.doc));
         let definitions = if converts || self.shared_definition_masks == 0 {
             self.shared_definition_masks
         } else {
-            self.added_definition_masks(&st.doc, &self.used(&st.doc), self.source_doc == Some(st.uid))
+            self.added_definition_masks(&st.doc, &self.used(&st.doc), same_doc)
         };
         let objects = self.shared_mask_objects.saturating_mul(times);
         super::object::check_mask_objects(objects.saturating_add(definitions))

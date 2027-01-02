@@ -2619,20 +2619,28 @@ pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
     Cow::Owned(apart.unwrap_or(current))
 }
 
-/// [`with_previews_apart`] of `d`, a library document with art from a document that draws through `profiles`
-/// ([`super::colormgmt::effective_profiles`]): the previews have the colors that the art has there. `d` keeps its
-/// own profiles.
-pub(crate) fn with_source_previews_apart<'a>(d: &'a Document, profiles: &[String; 2]) -> Cow<'a, Document> {
-    if super::colormgmt::effective_profiles(d) == *profiles {
+/// The color mode that a document draws in, and the profiles that it draws through.
+pub(crate) type SourceColors = (ColorMode, [String; 2]);
+
+/// The [`SourceColors`] of `d`.
+pub(crate) fn source_colors(d: &Document) -> SourceColors {
+    (d.color_mode, super::colormgmt::effective_profiles(d))
+}
+
+/// [`with_previews_apart`] of `d`, a library document with art from a document with the colors `from`: the previews
+/// have the colors that the art has there. `d` keeps its own color mode and profiles.
+pub(crate) fn with_source_previews_apart<'a>(d: &'a Document, from: &SourceColors) -> Cow<'a, Document> {
+    if source_colors(d) == *from {
         return with_previews_apart(d);
     }
-    let [rgb, cmyk] = profiles.clone().map(Some);
+    let (mode, profiles) = from.clone();
+    let [rgb, cmyk] = profiles.map(Some);
     let mut source = d.clone();
-    source.color_profiles = ColorProfiles { rgb, cmyk };
+    (source.color_mode, source.color_profiles) = (mode, ColorProfiles { rgb, cmyk });
     match with_previews_apart(&source) {
         Cow::Borrowed(_) => Cow::Borrowed(d),
         Cow::Owned(mut apart) => {
-            apart.color_profiles = d.color_profiles.clone();
+            (apart.color_mode, apart.color_profiles) = (d.color_mode, d.color_profiles.clone());
             Cow::Owned(apart)
         }
     }
@@ -9737,12 +9745,16 @@ mod tests {
         assert_eq!(made(&d), (first.clone(), 0), "the next copy");
 
         // A library document has none of the profiles, and its previews the colors of the document its art is from.
-        let source = crate::cmd::colormgmt::effective_profiles(&d);
         let mut library = d.clone();
         library.color_profiles = ColorProfiles::default();
-        let stored = with_source_previews_apart(&library, &source);
+        let stored = with_source_previews_apart(&library, &source_colors(&d));
         assert_eq!(stored.images.values().map(|b| b.proxy.clone().expect("a preview")).collect::<Vec<_>>(), first);
         assert_eq!(stored.color_profiles, ColorProfiles::default());
+        // A CMYK document draws both objects through its own profile.
+        let mut inks = d.clone();
+        inks.color_mode = ColorMode::Cmyk;
+        let stored = with_source_previews_apart(&library, &source_colors(&inks));
+        assert_eq!((stored.images.len(), stored.color_mode), (1, ColorMode::Rgb));
 
         d.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
         let (other, count) = made(&d);
