@@ -1314,6 +1314,37 @@ fn links_in_stored_brush_art_open_by_id_and_unreadable_entries_stay() {
     assert!(doc.mounted_art.is_empty());
 }
 
+/// A links command gives the objects of a brush that repeat the id of an object on a layer ids of their own.
+/// They keep the fields that VectorCraft does not read.
+#[test]
+fn brush_objects_that_repeat_an_id_keep_their_unread_fields() {
+    let dir = Folder::new("brush-unread-fields");
+    write(&dir.file("leaf.png"), &png(20, 10, [30, 120, 90]));
+    let mut s = session();
+    let image = place(&mut s, &dir.file("leaf.png"));
+    let bar = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 10})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Leaves Here", "ids": [image.0, bar]})).unwrap();
+    let unread = json!({"enabled": true});
+    s.edit("Repeat an id", |d, _| {
+        let list = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut).unwrap();
+        let brush = list.iter_mut().find(|b| b["name"] == "Leaves Here").unwrap();
+        for member in brush["art"]["kind"]["children"].as_array_mut().unwrap() {
+            member["id"] = json!(image.0);
+            member["futureArtData"] = unread.clone();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let leaf = row_id_owned(&mut s, "leaf.png", "brush");
+    s.execute("links.embed", &json!({"ids": [leaf]})).unwrap();
+    assert!(brush_image(&s, "Leaves Here").link.is_none());
+    let list = s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap();
+    let brush = list.iter().find(|b| b["name"] == "Leaves Here").unwrap();
+    let members = brush["art"]["kind"]["children"].as_array().unwrap();
+    let kept: Vec<_> = members.iter().map(|n| (n["id"] == image.0, n["futureArtData"] == unread)).collect();
+    assert_eq!(kept, [(false, true); 2]);
+}
+
 /// The Color Mask of an image in a stored brush's art is made again for the new pixels when Update
 /// reads the image's changed file.
 #[test]

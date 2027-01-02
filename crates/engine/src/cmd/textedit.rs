@@ -1765,9 +1765,11 @@ pub(super) fn shown_stroke_weight(d: &Document, id: NodeId) -> Option<f64> {
     Some(first.style.stroke_width * crate::inspect::char_stroke_scale(t))
 }
 
-/// Whether two styles are set in one family, which either can give by any of its names.
+/// Whether two styles are set in one family, which either can give by any of its names. A composite font
+/// and an installed font of the same name are two families.
 pub(super) fn same_family(a: &CharStyle, b: &CharStyle) -> bool {
-    let stored = |st: &CharStyle| FontDb::global().stored_family(&st.font_family, &st.font_style);
+    let db = FontDb::global();
+    let stored = |st: &CharStyle| Some((db.stored_family(&st.font_family, &st.font_style)?, db.composite_font(&st.font_family).is_some()));
     a.font_family.eq_ignore_ascii_case(&b.font_family) || stored(a).is_some_and(|family| stored(b) == Some(family))
 }
 

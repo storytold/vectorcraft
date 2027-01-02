@@ -137,23 +137,16 @@ fn package_copies_distinct_font_versions_with_the_same_file_name() {
     }
 }
 
-#[test]
-fn package_copies_the_font_used_only_in_a_graph_design() {
-    use std::sync::Arc;
-    use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
-
-    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_graph_design") {
-        return;
-    }
-    let dir = Folder::new("package-graph-font");
-    let family = "Package Graph Label Sans";
-    let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageGraphLabelSans-Regular")).unwrap();
+/// Packages a document in `folder` with one text, which `add` puts in stored art and sets in the font family
+/// it is given. The font is in a folder beside the document. Find Font lists it once, and the package has a
+/// copy of its file.
+fn packages_the_font_of_stored_art(folder: &str, add: impl FnOnce(&mut Session, &str)) {
+    let dir = Folder::new(folder);
+    let family = "Package Stored Label Sans";
+    let bytes = vectorcraft_text::test_fonts::named_copy(false, (family, "Regular", "Version 1.000", "PackageStoredLabelSans-Regular")).unwrap();
     write(&dir.file("Fonts/Label.ttf"), &bytes);
     let mut s = session();
-    let style = CharStyle { font_family: family.into(), ..Default::default() };
-    let text = TextObject::point(craft_geom::Point::new(10.0, 40.0), "Label", style);
-    let design = GraphDesign { name: "Label".into(), art: Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text)))) };
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
+    add(&mut s, family);
     save(&mut s, &dir.file("doc.vectorcraft"));
     super::stop_font_search_clock();
     let loaded = run(&mut s, "text.useDocumentFonts", json!({}));
@@ -166,6 +159,35 @@ fn package_copies_the_font_used_only_in_a_graph_design() {
     assert_eq!(r["fonts"], 1, "{r}");
     let root = std::path::Path::new(r["folder"].as_str().unwrap());
     assert_eq!(std::fs::read(root.join("Fonts/Label.ttf")).unwrap(), bytes);
+}
+
+#[test]
+fn package_copies_the_font_used_only_in_a_graph_design() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, GraphDesign, Node, NodeId, NodeKind, TextObject};
+
+    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_graph_design") {
+        return;
+    }
+    packages_the_font_of_stored_art("package-graph-font", |s, family| {
+        let style = CharStyle { font_family: family.into(), ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(10.0, 40.0), "Label", style);
+        let design = GraphDesign { name: "Label".into(), art: Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(text)))) };
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(design);
+    });
+}
+
+/// The brush is one that nothing paints with.
+#[test]
+fn package_copies_the_font_used_only_in_a_brush() {
+    if !super::in_own_process("tests::package::package_copies_the_font_used_only_in_a_brush") {
+        return;
+    }
+    packages_the_font_of_stored_art("package-brush-font", |s, family| {
+        let text = run(s, "text.create", json!({"x": 10, "y": 40, "text": "Label", "font": family}));
+        run(s, "brush.new", json!({"type": "scatter", "name": "Labels", "ids": [text["id"]]}));
+        run(s, "edit.clear", json!({"ids": [text["id"]]}));
+    });
 }
 
 /// A file linked only from a stored brush's art is copied, and the packaged document's brush
