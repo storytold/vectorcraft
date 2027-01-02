@@ -1,6 +1,8 @@
 //! The data that objects keep and `.ai` files are written without: their attributes and the fold angles
 //! that a graph keeps for its marks and lines.
 
+use std::collections::HashSet;
+
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::{Document, GraphSpec, Node, ObjectAttributes};
 
@@ -30,7 +32,7 @@ pub(crate) fn has_object_data(doc: &Document) -> bool {
 /// Does `art`, or an opacity mask in it, hold an object that keeps such data ([`keeps_data`])?
 fn holds_kept_data(art: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= keeps_data(n));
+    vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= keeps_data(n));
     found
 }
 
@@ -148,6 +150,21 @@ mod tests {
         ];
         for (what, n, data) in cases {
             assert_eq!(has_object_data(&holding(n)), data, "{what}");
+        }
+    }
+
+    /// Data in the art of masks counts where objects share the masks, and art without data has none.
+    #[test]
+    fn data_in_shared_masks_counts() {
+        for noted in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut n = square();
+            if noted {
+                n.edit_attrs(|a| a.note = "Inside".into());
+            }
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, &n) {
+                assert_eq!(holds_kept_data(&row.art), noted, "{}, with a note: {noted}", row.name);
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer,
     Symbol, TextWrap,
@@ -3070,9 +3071,9 @@ impl<'a> Writer<'a> {
         let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).map(|a| &**a).collect();
         let painted = painted_patterns(doc, art, true);
         for def in doc.patterns.iter().filter(|def| painted.contains(&def.name)) {
-            let mut typed = false;
+            let (mut typed, mut seen) = (false, HashSet::new());
             for art in &def.art {
-                vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                walk_with_masks_once(art, &mut seen, &mut |n| {
                     typed |= matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
                         || n.appearance.painted_strokes().any(|s| s.brush.is_some());
                 });
@@ -4468,9 +4469,9 @@ fn takes_group_look(n: &Node, l: &Node, added: &[Arc<Node>]) -> bool {
 /// included ([`walk_placed`]), where the envelope distorts pattern fills. Those of inline graphics and
 /// painted frames in type aren't: such type is written as outlines, and an envelope of it isn't live.
 pub(super) fn distorted_patterns(doc: &Document) -> HashSet<String> {
-    let mut contents: Vec<&Node> = vec![];
+    let (mut contents, mut seen): (Vec<&Node>, _) = (vec![], HashSet::new());
     for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        walk_with_masks_once(art, &mut seen, &mut |n| {
             if let NodeKind::Envelope { content, options, .. } = &n.kind
                 && options.patterns()
             {
@@ -4496,13 +4497,18 @@ fn painted_patterns(doc: &Document, art: Vec<&Node>, in_type: bool) -> HashSet<S
 
 /// Visit the objects of `art`, those in opacity masks included, then once each those of the symbols
 /// placed there, of the brushes that strokes there name and of the documents placed there. With
-/// `in_type`, those of the inline graphics in type and of the brushes on its frames and paths too.
+/// `in_type`, those of the inline graphics in type and of the brushes on its frames and paths too. The art
+/// of an opacity mask that objects share is visited once, in each placed document too.
 pub(crate) fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mut dyn FnMut(&Node)) {
     let brushes = vectorcraft_brush::library(doc);
     let (mut placed, mut brushed, mut files) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut art: Vec<Cow<'_, Node>> = art.into_iter().map(Cow::Borrowed).collect();
+    let mut seen = HashSet::new();
     while let Some(root) = art.pop() {
-        vectorcraft_doc::swatches::walk_with_masks(&root, &mut |n| {
+        // The art of a placed document is in memory for its own visit only.
+        let mut own = HashSet::new();
+        let seen = if matches!(root, Cow::Owned(_)) { &mut own } else { &mut seen };
+        walk_with_masks_once(&root, seen, &mut |n| {
             f(n);
             let mut place = |symbol: &str| {
                 if placed.insert(symbol.to_string()) {
@@ -4538,7 +4544,7 @@ pub(crate) fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mu
 /// type?
 fn holds_text(art: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
+    walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
     found
 }
 
@@ -4774,6 +4780,42 @@ mod tests {
     use craft_geom::Rect;
     use vectorcraft_doc::Symbol;
     use vectorcraft_doc::live::{GradientMesh, MeshPoint, grid_points, smooth_handles};
+
+    /// The objects in shared opacity masks are visited once each, and the patterns of an envelope there and type
+    /// in it are found.
+    #[test]
+    fn placed_art_in_shared_masks_is_visited_once() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let mut ids = Document::new(100.0, 100.0);
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let dotted = Node::path(ids.alloc_id(), square, Appearance::basic(dots, Paint::None, 0.0));
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(dotted)],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+            frame: Box::default(),
+        };
+        let envelope = Node::new(ids.alloc_id(), kind);
+        let text = TextObject::point(craft_geom::Point::ZERO, "A", CharStyle::default());
+        let text = Node::new(ids.alloc_id(), NodeKind::Text(Box::new(text)));
+        for (object, patterns, typed) in [(&envelope, HashSet::from(["Dots".to_string()]), false), (&text, HashSet::new(), true)] {
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut ids, object) {
+                assert_eq!(holds_text(&row.art), typed, "{}", row.name);
+                let mut doc = Document::new(100.0, 100.0);
+                doc.layers = vec![Arc::new(row.art)];
+                assert_eq!(distorted_patterns(&doc), patterns, "{}", row.name);
+                let mut visits = 0;
+                walk_placed(&doc, vec![&doc.layers[0]], true, &mut |n| visits += usize::from(n.id == object.id));
+                assert_eq!(visits, row.copies, "{}", row.name);
+            }
+        }
+    }
 
     #[test]
     fn giving_back_mesh_art_preserves_the_spare_for_definitions() {

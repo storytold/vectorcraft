@@ -46,7 +46,7 @@ use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 use vectorcraft_doc::overprint::is_white;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_mask_uses;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::copies::anchor_count;
@@ -562,12 +562,13 @@ pub(super) fn patch_objects(m: &GradientMesh) -> usize {
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
 /// included, by id, in each place one is written ([`Writer::art_place`]).
 pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 2 * PLACES]> {
-    let mut own = HashMap::new();
+    let mut own: HashMap<NodeId, [usize; 2 * PLACES]> = HashMap::new();
     let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, PLACES)));
     for (n, place) in roots {
-        walk_with_masks(n, &mut |n| {
+        walk_with_mask_uses([&**n], &mut |n, uses| {
             if matches!(n.kind, NodeKind::Mesh(_)) {
-                own.entry(n.id).or_insert([0; 2 * PLACES]).iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
+                let places = own.entry(n.id).or_default().iter_mut().skip(place).take(PLACES);
+                places.for_each(|left| *left = left.saturating_add(uses));
             }
         });
     }
@@ -893,6 +894,28 @@ fn same_color(a: &Color, color: &Color) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mesh in an opacity mask counts for each object that has the mask, in the places where the layers' or the
+    /// symbols' art is written.
+    #[test]
+    fn meshes_in_shared_masks_count_for_each_use() {
+        use std::sync::Arc;
+        use vectorcraft_doc::Symbol;
+        use vectorcraft_doc::shared_mask_art::rows;
+
+        let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
+        let mut ids = Document::new(1.0, 1.0);
+        let mesh = Node::new(ids.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+        for row in rows(&mut ids, &mesh) {
+            let uses = row.copies << row.shared;
+            let art = Arc::new(row.art);
+            let mut doc = Document::new(1.0, 1.0);
+            doc.layers = vec![art.clone()];
+            assert_eq!(own_meshes(&doc), HashMap::from([(mesh.id, [[uses; PLACES], [0; PLACES]].concat().try_into().unwrap())]), "{}", row.name);
+            doc.symbols.push(Symbol { name: "Meshes".into(), art, dynamic: false });
+            assert_eq!(own_meshes(&doc), HashMap::from([(mesh.id, [uses; 2 * PLACES])]), "{}, in a symbol too", row.name);
+        }
+    }
 
     /// A mesh's clipping group holds the subpaths of its region that the mesh may paint in: the box
     /// around it and one in it, not the ones farther from the mesh than it is wide or high.

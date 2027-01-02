@@ -1523,7 +1523,7 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
         }
     }
     fn uses(doc: &Document, art: &Node, used: &mut Vec<Used>) {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             items(&n.appearance.items, used);
             match &n.kind {
                 NodeKind::Text(t) => {

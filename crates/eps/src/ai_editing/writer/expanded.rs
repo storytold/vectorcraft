@@ -77,7 +77,7 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
             if root.visible {
                 note_reshaped_instances(root, false, &mut reshaped);
             }
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
                 if n.children().is_some() && !adjusted.contains(&n.id) && vectorcraft_effects::has_adjustment(n) {
                     n.walk(&mut |c| {
                         adjusted.insert(c.id);
@@ -96,7 +96,7 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
         // Other expanded symbols can contain unrelated objects with the same id, so keep the largest count per id.
         let mut retained: HashMap<NodeId, usize> = HashMap::new();
         for root in after.iter().take_while(|_| !shown.is_empty()) {
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
                 if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
                     reshaped.remove(&n.id);
                 } else if shown.contains_key(&n.id) {
@@ -221,7 +221,7 @@ fn only_moved(n: &Node) -> Option<Vec2> {
 /// a color adjustment that can make new images, which only the copy would have.
 fn bakes_apart(n: &Node, doc: &Document) -> bool {
     let (mut known, mut pictures, mut adjusted) = (true, false, false);
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
         known &= !n.is_template() && n.extras().mask.as_ref().is_none_or(|m| !vectorcraft_effects::needs_bake(&m.art));
         adjusted |= vectorcraft_effects::has_adjustment(n);
         pictures |= inline_type(n);
@@ -269,18 +269,23 @@ impl ShapedSymbols {
         let mut found = Self::default();
         let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
         for s in &doc.symbols {
-            walk_drawn(&s.art, true, false, true, &mut |n, _| {
+            walk_drawn(&s.art, true, false, Some(&mut HashSet::new()), &mut |n, _| {
                 for symbol in symbols_shown(n) {
                     shown_by.entry(symbol).or_default().push(&s.name);
                 }
             });
             let (mut shaped, mut sized, mut masked) = (false, false, false);
-            walk_drawn(&s.art, true, false, false, &mut |n, in_blend| {
+            let mut masks = HashSet::new();
+            walk_drawn(&s.art, true, false, None, &mut |n, in_blend| {
                 // The masks in a symbol's art are baked in its own space, type in them too, and an instance
                 // scales the result. The effects that the definition keeps live there are read back at their
                 // size, but another app can scale them with the instance.
-                if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-                    walk_drawn(&m.art, true, false, true, &mut |n, in_blend| masked |= shaping_effects(&with_drawn_rows(n, in_blend)).0);
+                if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+                    && masks.insert(Arc::as_ptr(&m.art))
+                {
+                    walk_drawn(&m.art, true, false, Some(&mut masks), &mut |n, in_blend| {
+                        masked |= shaping_effects(&with_drawn_rows(n, in_blend)).0;
+                    });
                 }
                 if !is_type(n) {
                     let (any, with_lengths) = shaping_effects(&with_drawn_rows(n, in_blend));
@@ -349,21 +354,27 @@ fn scales_evenly(xf: Affine) -> bool {
     a > 0.0 && (a - d).abs() < near && b.abs() < near && c.abs() < near
 }
 
-/// Calls `f` for `n` and what is in it, the art of enabled opacity masks too with `masks`, as far as the
-/// canvas draws it: not for template layers and hidden objects, but for those that the steps of a blend can
-/// show (`in_blend`, which `f` also gets). A clipping path counts, and so does `n` when it is the `root` of
-/// a symbol's or mask's art. So do objects at 0% opacity, which can cut their shape out of a knockout group.
-fn walk_drawn<'a>(n: &'a Node, root: bool, in_blend: bool, masks: bool, f: &mut dyn FnMut(&'a Node, bool)) {
+/// Calls `f` for `n` and what is in it as far as the canvas draws it: not for template layers and hidden
+/// objects, but for those that the steps of a blend can show (`in_blend`, which `f` also gets). With `masks`,
+/// the art of enabled opacity masks counts too, once where objects share it, and `masks` holds the art visited.
+/// A clipping path counts, and so does `n` when it is the `root` of a symbol's or mask's art. So do objects at
+/// 0% opacity, which can cut their shape out of a knockout group.
+fn walk_drawn<'a>(n: &'a Node, root: bool, in_blend: bool, mut masks: Option<&mut HashSet<*const Node>>, f: &mut dyn FnMut(&'a Node, bool)) {
     let hidden = !root && !n.visible && !n.is_clipping_path();
     if (hidden && !in_blend) || n.is_template() {
         return;
     }
     f(n, in_blend);
-    if let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) {
-        walk_drawn(&m.art, true, false, masks, f);
+    if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+        && let Some(seen) = masks.as_deref_mut()
+        && seen.insert(Arc::as_ptr(&m.art))
+    {
+        walk_drawn(&m.art, true, false, Some(seen), f);
     }
     let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
-    n.children().into_iter().flatten().for_each(|c| walk_drawn(c, false, in_blend, masks, f));
+    for c in n.children().into_iter().flatten() {
+        walk_drawn(c, false, in_blend, masks.as_deref_mut(), f);
+    }
 }
 
 /// `n` without its fills and strokes that draw nothing: those that are hidden, and those without a paint or
@@ -417,8 +428,9 @@ fn has_length(e: &Effect) -> bool {
 
 /// Note in `kept`, by id, whether baking keeps the shape of each object of `n`, the art of its opacity
 /// masks included: no effect of the object, or of one around it (`reshaped`), changes its geometry.
-/// Objects with one id keep theirs only when all of them do.
-fn note_kept_shapes(n: &Node, reshaped: bool, kept: &mut HashMap<NodeId, bool>) {
+/// Objects with one id keep theirs only when all of them do. `seen`: the art of the masks looked at, by its
+/// address, with the `reshaped` it was looked at with.
+fn note_kept_shapes(n: &Node, reshaped: bool, seen: &mut HashSet<(*const Node, bool)>, kept: &mut HashMap<NodeId, bool>) {
     let reshaped = reshaped
         || if members(n).is_some() {
             // What the container has itself, whatever its members hold.
@@ -431,16 +443,19 @@ fn note_kept_shapes(n: &Node, reshaped: bool, kept: &mut HashMap<NodeId, bool>) 
             vectorcraft_effects::needs_reshaping(n)
         };
     kept.entry(n.id).and_modify(|k| *k &= !reshaped).or_insert(!reshaped);
-    n.children().into_iter().flatten().for_each(|c| note_kept_shapes(c, reshaped, kept));
-    if let Some(m) = n.extras().mask.as_ref() {
-        note_kept_shapes(&m.art, reshaped, kept);
+    n.children().into_iter().flatten().for_each(|c| note_kept_shapes(c, reshaped, seen, kept));
+    if let Some(m) = n.extras().mask.as_ref()
+        && seen.insert((Arc::as_ptr(&m.art), reshaped))
+    {
+        note_kept_shapes(&m.art, reshaped, seen, kept);
     }
 }
 
 /// Whether placement cuts an object of `art` or of its linked masks that baking has reshaped: one that
 /// `kept` ([`note_kept_shapes`]) doesn't tell keeps its shape. Type that still has its geometry effects
-/// is baked after placement ([`Writer::placed_type`]).
-fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<NodeId, bool>) -> bool {
+/// is baked after placement ([`Writer::placed_type`]). `seen`: the art of the masks looked at for the same
+/// placement, by its address.
+fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<NodeId, bool>, seen: &mut HashSet<*const Node>) -> bool {
     if map.one_cell(art, doc).is_some() || (is_type(art) && vectorcraft_effects::needs_reshaping(art)) {
         return false;
     }
@@ -465,8 +480,8 @@ fn cut_by_guides(art: &Node, map: NineSliceMap, doc: &Document, kept: &HashMap<N
             &[]
         }
     };
-    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, kept))
-        || art.extras().mask.as_ref().is_some_and(|m| m.linked && cut_by_guides(&m.art, map, doc, kept))
+    children.iter().filter(|c| !c.is_ruler_guide()).any(|c| cut_by_guides(c, map, doc, kept, seen))
+        || (art.extras().mask.as_ref()).is_some_and(|m| m.linked && seen.insert(Arc::as_ptr(&m.art)) && cut_by_guides(&m.art, map, doc, kept, seen))
 }
 
 impl<'a> Writer<'a> {
@@ -589,8 +604,8 @@ impl<'a> Writer<'a> {
         let Some(map) = map else { return };
         let Some(source) = self.live.symbols.iter().find(|s| s.name == symbol) else { return };
         let mut kept = HashMap::new();
-        note_kept_shapes(&source.art, false, &mut kept);
-        if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept) {
+        note_kept_shapes(&source.art, false, &mut HashSet::new(), &mut kept);
+        if kept.values().any(|k| !k) && cut_by_guides(art, map, live, &kept, &mut HashSet::new()) {
             self.warn(SYMBOL_SLICE_EFFECTS);
         }
     }
@@ -805,6 +820,32 @@ mod tests {
         Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
     }
 
+    /// Baking changes the shape of an object with a geometry effect, in an opacity mask too, and with an effect on
+    /// the object around the masks that of all of them.
+    #[test]
+    fn shapes_that_baking_keeps_are_noted_in_shared_masks() {
+        let mut doc = Document::new(100.0, 100.0);
+        let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let twist = fx("distort.twist", serde_json::json!({ "angle": 30.0 }));
+        let mut twisted = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        twisted.appearance.effects = vec![twist.clone()];
+        for (object, keeps) in [(&plain, true), (&twisted, false)] {
+            for mut row in vectorcraft_doc::shared_mask_art::rows(&mut doc, object) {
+                let mut kept = HashMap::new();
+                note_kept_shapes(&row.art, false, &mut HashSet::new(), &mut kept);
+                let changed: Vec<NodeId> = kept.iter().filter(|(_, keeps)| !**keeps).map(|(id, _)| *id).collect();
+                assert_eq!(kept.get(&object.id), Some(&keeps), "{}", row.name);
+                assert_eq!(changed, if keeps { vec![] } else { vec![object.id] }, "{}", row.name);
+
+                row.art.appearance.effects = vec![twist.clone()];
+                let objects = kept.len();
+                kept.clear();
+                note_kept_shapes(&row.art, false, &mut HashSet::new(), &mut kept);
+                assert_eq!(kept.values().filter(|keeps| !**keeps).count(), objects, "{}, in a twisted group", row.name);
+            }
+        }
+    }
+
     /// A document with the symbol `Badge`, of default 9-slice guides, whose art is a group of paths over
     /// `boxes` with `effect`.
     fn badge(boxes: &[Rect], effect: Effect) -> Document {
@@ -921,6 +962,32 @@ mod tests {
         assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.sized.contains(s)), [true, false, true]);
         assert_eq!(["Shaped", "Masked", "Outer"].map(|s| found.kept.contains(s)), [false, true, true]);
         assert!(found.upright.is_empty());
+    }
+
+    /// Opacity masks inside each other, each of which two objects share, are looked at once each. The effect in the
+    /// innermost one is still found.
+    #[test]
+    fn a_shared_mask_of_a_symbol_is_looked_at_once() {
+        let mut doc = Document::new(300.0, 300.0);
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        art.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 3}))];
+        let levels = 24;
+        for _ in 0..levels {
+            let mask = OpacityMask::new(art, true);
+            let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+            let pair = vec![masked(), masked()];
+            art = Node::group(doc.alloc_id(), pair);
+        }
+
+        let mut visited = vec![];
+        walk_drawn(&art, true, false, Some(&mut HashSet::new()), &mut |n, _| visited.push(n.id));
+        // Each level has a group and its two members, and the innermost mask has the square.
+        assert_eq!(visited.len(), 3 * levels + 1);
+        assert_eq!(visited.iter().collect::<HashSet<_>>().len(), visited.len());
+
+        doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+        let found = ShapedSymbols::of(&doc);
+        assert!(found.kept.contains("Masked") && found.sized.is_empty() && found.upright.is_empty());
     }
 
     /// A symbol that shows another one, in an instance or as an inline graphic, is of the same kind, at any

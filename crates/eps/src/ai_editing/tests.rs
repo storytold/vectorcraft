@@ -20,6 +20,7 @@ mod on_path;
 mod placed_brushes;
 mod placed_pdfs;
 mod read_symbols;
+mod shared_masks;
 mod v14;
 mod v15_v16;
 

@@ -1051,15 +1051,15 @@ fn bakes(n: &Node) -> bool {
 /// opacity masks and pattern tiles of the objects it samples show. The effect applies the mask of its
 /// own object to the dots, so that mask does not count.
 fn symbols_sampled(doc: &Document) -> HashSet<String> {
-    use vectorcraft_doc::{pattern::uses_pattern, swatches::walk_with_masks};
-    let mut sampled = HashSet::new();
+    use vectorcraft_doc::{pattern::uses_pattern, swatches::walk_with_masks_once};
+    let (mut sampled, mut seen) = (HashSet::new(), HashSet::new());
     let mut tiled = HashSet::new();
     let mut found: Vec<&Node> = vec![];
     for art in stored_art(doc) {
         art.walk(&mut |n| {
             if vectorcraft_effects::addons::halftone::has_halftone(n) {
                 found.push(n);
-                n.children().into_iter().flatten().for_each(|c| walk_with_masks(c, &mut |c| found.push(c)));
+                n.children().into_iter().flatten().for_each(|c| walk_with_masks_once(c, &mut seen, &mut |c| found.push(c)));
             }
         });
     }
@@ -1075,7 +1075,7 @@ fn symbols_sampled(doc: &Document) -> HashSet<String> {
                 arts.extend(&def.art);
             }
         }
-        arts.into_iter().for_each(|art| walk_with_masks(art, &mut |c| found.push(c)));
+        arts.into_iter().for_each(|art| walk_with_masks_once(art, &mut seen, &mut |c| found.push(c)));
     }
     sampled
 }
@@ -1117,9 +1117,9 @@ fn sliced_symbols(doc: &Document) -> HashSet<String> {
 
 /// The names of symbols with overridden instances in layers, symbol art, drawn pattern tiles, or opacity masks.
 fn overridden_symbols(doc: &Document) -> HashSet<String> {
-    let mut overridden = HashSet::new();
+    let (mut overridden, mut seen) = (HashSet::new(), HashSet::new());
     for art in stored_art(doc) {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut seen, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && !n.extras().symbol_overrides.is_empty()
             {

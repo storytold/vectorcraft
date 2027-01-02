@@ -63,21 +63,36 @@ impl OpacityMask {
 /// The art of the opacity masks that one pass over some trees has changed: the objects that shared a
 /// mask share the changed one, so the pass makes one copy of it however many objects have it. By the
 /// address of the art before the change, which is kept here so that no other art gets that address.
-/// One value serves one pass, whose change gives equal art the same result.
+/// One value serves one pass, whose change gives equal art the same result. It also keeps what the search of
+/// such a pass found in each art ([`Self::holds`]).
 #[derive(Debug, Default)]
-pub struct ChangedMasks(HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>);
+pub struct ChangedMasks {
+    made: HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>,
+    found: HashMap<*const Node, (Arc<Node>, bool)>,
+}
 
 impl ChangedMasks {
     /// What `change` makes of `art`, the art of an opacity mask: `None` when it makes nothing new.
     /// `change` runs once for each art, and gets this value for the masks in the art. Art with one owner is
     /// kept too: trees can share the object that has the mask.
     pub fn changed(&mut self, art: &Arc<Node>, change: impl FnOnce(&Arc<Node>, &mut Self) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
-        if let Some((_, made)) = self.0.get(&Arc::as_ptr(art)) {
+        if let Some((_, made)) = self.made.get(&Arc::as_ptr(art)) {
             return made.clone();
         }
         let made = change(art, self);
-        self.0.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
+        self.made.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
         made
+    }
+
+    /// Whether `search` finds something in `art`, the art of an opacity mask. `search` runs once for each art,
+    /// and gets this value for the masks in the art. All searches of one pass look for the same thing.
+    pub(crate) fn holds(&mut self, art: &Arc<Node>, search: impl FnOnce(&Arc<Node>, &mut Self) -> bool) -> bool {
+        if let Some((_, found)) = self.found.get(&Arc::as_ptr(art)) {
+            return *found;
+        }
+        let found = search(art, self);
+        self.found.insert(Arc::as_ptr(art), (art.clone(), found));
+        found
     }
 }
 

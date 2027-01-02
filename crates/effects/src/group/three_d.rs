@@ -1,9 +1,10 @@
 //! The 3D art of the members of a group or layer, drawn before the geometry effects of that group or
 //! layer reshape it ([`with_three_d_members_drawn`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Effect, Node, NodeKind, SymbolOverride};
 
 use super::{DRAWN, DRAWN_IMAGES, DRAWN_PLACED, has_own_paint, has_pathfinder, is_container};
 use crate::solids::Build;
@@ -590,30 +591,122 @@ pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
     reshaped_around(doc, n, |p| crate::rendered::reshapes_paths_only(&p.appearance.effects))
 }
 
+/// Does an effect of a group or layer around the symbol instance `n` in `doc`, one that reshapes paths and leaves
+/// images unchanged, have the art that `n` places show the shaded faces of an object that `renders`
+/// ([`places_faces`])?
+pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
+    let reshapes = |effects: &[Effect]| crate::rendered::reshapes_paths_only(effects) && super::reaches_instances(effects);
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && reshaped_around(doc, n, |p| reshapes(&p.appearance.effects))
+        && places_faces(doc, n, renders, masks)
+}
+
+/// Do the geometry effects around `n`, as if it were visible, have it drawn with the shaded faces of an object
+/// that `renders`: `n` itself, a member, one in the art that a symbol instance without geometry effects of its
+/// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Members, symbol
+/// art and mask art at 0% opacity draw nothing and do not count, and neither does an object whose paints draw nothing,
+/// each with the opacity and the paints that the instance around it gives it. Each symbol is looked through once for
+/// all the instances that hide and show the same objects in it and give them the same paints. Their other overrides do
+/// not change effects.
+pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
+    use vectorcraft_doc::symbol_overrides::{apply, opacity_switches, root_opacity};
+
+    // The objects that `overrides` paint, by path, with the whole paints and tints, as text. The size of a paint
+    // decides whether faces with a copy of it each can be drawn.
+    let paints = |overrides: &[SymbolOverride]| {
+        let painted = overrides.iter().filter(|o| o.fill.is_some() || o.stroke.is_some());
+        format!("{:?}", painted.map(|o| (&o.path, &o.fill, &o.stroke, &o.tint)).collect::<Vec<_>>())
+    };
+    let mut symbols = HashSet::new();
+    // Does an effect around an instance of the symbol with this name take its art?
+    let mut takes_effects: HashMap<&str, bool> = HashMap::new();
+    let mut looked_at = MasksLookedAt::new();
+    // Does `n` itself draw such faces? If not, what it holds goes into `left`.
+    let mut draws = |n: &Node, left: &mut Vec<Arc<Node>>| {
+        if stays_shown(n) {
+            return false;
+        }
+        let mut masked = || masks && mask_draws_faces(doc, n, renders, &mut looked_at);
+        if has_three_d(n) {
+            return (renders(n) || masked()) && draws_as_member(doc, n);
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            let overrides = &n.extras().symbol_overrides;
+            if !crate::reshape::has_own_effects_art(n)
+                && !super::has_placed_mask(n)
+                && let Some(symbol) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && symbols.insert((symbol.name.as_str(), opacity_switches(&symbol.art, overrides), paints(overrides)))
+                && root_opacity(&symbol.art, overrides) > 0.0
+                && *takes_effects
+                    .entry(symbol.name.as_str())
+                    .or_insert_with(|| !super::keeps_plain_instances(doc, symbol) && !crate::reshape::holds_placed_mask(&symbol.art))
+            {
+                let mut art = symbol.art.clone();
+                if !overrides.is_empty() {
+                    apply(Arc::make_mut(&mut art), overrides);
+                }
+                left.push(art);
+            }
+            return false;
+        }
+        if masked() {
+            return true;
+        }
+        if reshapes_three_d_members(n) {
+            left.extend(art_members(n).filter(|c| c.visible && c.opacity > 0.0).cloned());
+        }
+        false
+    };
+    let mut left = vec![];
+    if draws(n, &mut left) {
+        return true;
+    }
+    while let Some(n) = left.pop() {
+        if draws(&n, &mut left) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Does the linked opacity mask of `n`, a visible member in `doc`, hold an object that `renders`, with a 3D
 /// effect whose shaded faces the mask shows for the geometry effects of a group or layer around `n`? Every
 /// such effect takes the faces in a mask ([`draw`]). A disabled mask shows nothing, and neither does a 3D
 /// effect that makes no art.
 pub(crate) fn mask_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    mask_draws_faces(doc, n, renders) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
+    mask_draws_faces(doc, n, renders, &mut MasksLookedAt::new()) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
 }
 
-/// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`?
-fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    drawn_mask_follows(n) && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && draws_faces(doc, &m.art, renders))
+/// What [`draws_faces`] gives for the art of each opacity mask looked at, by its address. The art of a mask
+/// that objects share is looked at once. The stored art keeps its address reserved for its entry.
+type MasksLookedAt = HashMap<*const Node, (Arc<Node>, bool)>;
+
+/// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`? Not when
+/// the art of the mask is at 0% opacity, which draws nothing.
+fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, looked_at: &mut MasksLookedAt) -> bool {
+    let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled && m.art.opacity > 0.0 && drawn_mask_follows(n)) else {
+        return false;
+    };
+    let key = Arc::as_ptr(&mask.art);
+    if let Some((_, faces)) = looked_at.get(&key) {
+        return *faces;
+    }
+    let faces = draws_faces(doc, &mask.art, renders, looked_at);
+    looked_at.insert(key, (mask.art.clone(), faces));
+    faces
 }
 
-/// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. An object whose 3D effect makes
-/// no art keeps its own mask as it is too.
-fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
+/// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. Members at 0% opacity do not count.
+/// An object whose 3D effect makes no art keeps its own mask as it is too.
+fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, looked_at: &mut MasksLookedAt) -> bool {
     if stays_shown(n) {
         return false;
     }
     if has_three_d(n) {
-        return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
+        return (renders(n) || mask_draws_faces(doc, n, renders, looked_at)) && draws_as_member(doc, n);
     }
-    let mut members = art_members(n).filter(|c| c.visible);
-    mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
+    let mut members = art_members(n).filter(|c| c.visible && c.opacity > 0.0);
+    mask_draws_faces(doc, n, renders, looked_at) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders, looked_at))
 }
 
 /// Does `reshapes` hold for a group or layer around `n` in `doc` whose effects reshape the 3D art of the

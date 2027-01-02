@@ -183,15 +183,25 @@ pub(crate) fn validate_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value)
     let shapes = solid_shapes(n, (path, rule), solid_paints(n), before, (id, p));
     let b = union_bounds(&shapes).ok_or("Revolve requires a shape with at least two anchors")?;
     let [shape] = shapes.as_slice() else { return check_shapes(doc, id, p, &shapes, b) };
-    let wire = wireframe_params(id, p);
     let mut options = Revolve { fill_rule: shape.rule, ..art_options(id, p) };
     check_map_symbols(doc, id, p, &shapes, b, &mut options, &mut 0)?;
-    check_surface(&shape.path, b, options, surface_item(&shape.items).filter(|_| !wire), &mut 0, &mut RevolveBudget::default())?;
-    if wire {
-        return Ok(());
+    let mut sweep = RevolveBudget::default();
+    if wireframe_params(id, p) {
+        return check_surface(&shape.path, b, options, None, &mut 0, &mut sweep);
     }
-    check_graphics(doc, id, &shape.path, b, options, p, &mut 0)?;
+    let (painted, unlit) = crate::solids::material::painted(doc, id, p, &shapes);
+    let item = painted.first().and_then(|s| surface_item(&s.items));
+    let drawn = face_options(options, unlit);
+    check_surface(&shape.path, b, drawn, item, &mut 0, &mut sweep)?;
+    check_graphics(doc, id, &shape.path, b, drawn, p, &mut 0)?;
     check_shadow(p, [(&shape.path, rule)], b, options)
+}
+
+/// The options that the shaded faces of a surface are swept with, from `options`: without Shading for the
+/// `unlit` surface of a library material ([`crate::solids::material::painted`]). The shadow is cast from
+/// the surface that `options` themselves give.
+fn face_options(options: Revolve, unlit: bool) -> Revolve {
+    Revolve { shade: options.shade && !unlit, ..options }
 }
 
 /// An error when the surfaces of `shapes`, the members of a group or the copies of one object, swept
@@ -203,10 +213,12 @@ fn check_shapes(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile],
     let mut copies = 0;
     // In wireframe mode the edges are drawn with no paint copies, graphics or shadow.
     let wire = wireframe_params(id, p);
+    let (painted, unlit) = if wire { (Cow::Borrowed(shapes), false) } else { crate::solids::material::painted(doc, id, p, shapes) };
     // Each shape is swept with its own fill rule, as it is drawn.
-    let ruled = |s: &Profile| Revolve { fill_rule: s.rule, ..options };
+    let drawn = face_options(options, unlit);
+    let ruled = |s: &Profile| Revolve { fill_rule: s.rule, ..drawn };
     let mut sweep = RevolveBudget::default();
-    for s in shapes {
+    for s in painted.iter() {
         let item = surface_item(&s.items);
         let mut own_sweep = RevolveBudget::default();
         let budget = if item.is_some() { &mut sweep } else { &mut own_sweep };
@@ -359,19 +371,23 @@ pub(crate) fn validate_item_of(doc: Option<&Document>, n: &Node, id: &str, p: &V
         if edited {
             maps?;
         }
-        let path = shape.path;
-        let wire = wireframe_params(kind, &params);
-        check_surface(&path, b, options, (crate::paints(item) && !wire).then_some(item), &mut copies, &mut RevolveBudget::default())?;
-        if wire {
+        let path = &shape.path;
+        let mut sweep = RevolveBudget::default();
+        if wireframe_params(kind, &params) {
+            check_surface(path, b, options, None, &mut copies, &mut sweep)?;
             continue;
         }
+        let (painted, unlit) = crate::solids::material::painted(doc, kind, &params, std::slice::from_ref(&shape));
+        let paint = painted.first().and_then(|s| surface_item(&s.items)).filter(|_| crate::paints(item));
+        let drawn = face_options(options, unlit);
+        check_surface(path, b, drawn, paint, &mut copies, &mut sweep)?;
         // The graphics of every item add their paints' copies to the graphics' budget, as they
         // are drawn; only the edited item's graphics are refused here.
-        let graphics = check_graphics(doc, kind, &path, b, options, &params, &mut graphic_copies);
+        let graphics = check_graphics(doc, kind, path, b, drawn, &params, &mut graphic_copies);
         if edited {
             graphics?;
         }
-        check_shadow(&params, [(&path, shape.rule)], b, options)?;
+        check_shadow(&params, [(path, shape.rule)], b, options)?;
     }
     Ok(())
 }
@@ -852,9 +868,10 @@ fn ordered_facets(facets: Vec<vectorcraft_three_d::Facet>) -> Vec<vectorcraft_th
 }
 
 /// The surface of one object's `shape` about its own bounds, painted with its surface's fill or
-/// stroke and built with options derived from `fx` ([`rule_options`]), and when `fx` casts a shadow
-/// from it, the faces it is cast from ([`surface`]). `copies` is the count [`surface`] adds to; its
-/// graphics and mapped art take the symbols of `doc`.
+/// stroke or in the color of a library material ([`crate::solids::material::faces`]) and built with
+/// options derived from `fx` ([`rule_options`]), and when `fx` casts a shadow from it, the faces it
+/// is cast from ([`surface`]), none for an unlit material. `copies` is the count [`surface`] adds
+/// to; its graphics and mapped art take the symbols of `doc`.
 fn object_surface(
     doc: Option<&Document>,
     n: &Node,
@@ -865,11 +882,13 @@ fn object_surface(
     copies: &mut Copies,
 ) -> Option<(Node, Option<SolidFaces>)> {
     let b = shape.path.bounds()?;
+    let p = merged_params(&fx.id, &fx.params);
+    let faces = crate::solids::material::faces(doc, fx, &p, std::slice::from_ref(shape));
+    let (fx, shape) = (&*faces.fx, faces.shapes.first()?);
     let item = surface_item(&shape.items)?;
     let (paint, opacity, blend) = paint_of(item);
     let cast = casts(fx, opacity);
     let mut options = rule_options(fx, shape.rule);
-    let p = merged_params(&fx.id, &fx.params);
     let numbered = map_layout(&fx.id, &p, std::slice::from_ref(shape), b, options);
     let art = numbered.as_ref().and_then(|_| MapArt::of(doc, &fx.id, &p));
     options = numbered.as_ref().map_or(options, |numbered| numbered.options);
@@ -1845,6 +1864,9 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
     let map_art = numbered.as_ref().and_then(|_| MapArt::of(doc, &fx.id, &p));
     let mut options = numbered.as_ref().map_or(options, |numbered| numbered.options);
     let layouts = numbered.as_ref().map_or(&[][..], |numbered| numbered.layouts.as_slice());
+    // A library material colors the faces of every member. The shadow is cast from the members
+    // themselves, as it is in the rendered image.
+    let faces = crate::solids::material::faces(doc, fx, &p, shapes);
     // Member `k`'s surface with its opacity and blending mode; `None` for a member with no fill or
     // stroke.
     let member = |k: usize, s: &Profile, options: Revolve, copies: &mut Copies, maps: Option<PlacedMaps<'_, '_>>, dropped: &mut bool| {
@@ -1854,15 +1876,16 @@ fn shapes_art(doc: Option<&Document>, n: &Node, swept: Swept, expand: bool, buil
         // A member with transparency of its own keeps every face, as a transparent object does.
         let trim = trim && s.scopes.is_empty();
         let doc = doc.filter(|_| longest == Some(k));
+        let fx = &*faces.fx;
         let cast = casts(fx, opacity * s.opacity);
-        let options = Revolve { fill_rule: s.rule, ..options };
+        let options = Revolve { fill_rule: s.rule, ..face_options(options, faces.unlit) };
         Some((opacity, blend, surface(doc, n, &s.path, b, options, fx, paint, opacity, blend, trim, copies, cast, maps, dropped)))
     };
     // If a numbered sweep fails or the art exceeds the shared limits, every member draws without maps.
     let all = |options: Revolve, with_art: bool| {
         let (mut copies, mut budget, mut dropped) = (Copies::default(), MapBudget::default(), false);
         let mut built = Vec::with_capacity(shapes.len());
-        for (k, s) in shapes.iter().enumerate() {
+        for (k, s) in faces.shapes.iter().enumerate() {
             let maps = map_art.as_ref().filter(|_| with_art).zip(layouts.get(k)).map(|(art, layout)| PlacedMaps { art, layout, budget: &mut budget });
             built.push(member(k, s, options, &mut copies, maps, &mut dropped));
             // Nothing more is built for a member past the limits, or for art that is left out.

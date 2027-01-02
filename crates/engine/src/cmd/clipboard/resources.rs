@@ -214,8 +214,13 @@ fn node_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
     std::iter::once(&*n.appearance).chain(type_path).chain(shaper)
 }
 
-/// Every reference in the subtree of `n` (opacity-mask art included).
+/// Every reference in the subtree of `n` (opacity-mask art included, once for the objects that share it).
 fn node_refs(n: &Node, f: Visit) {
+    node_refs_once(n, &mut HashSet::new(), f);
+}
+
+/// [`node_refs`] without the opacity-mask art in `seen`, to which it adds the art that it visits.
+fn node_refs_once(n: &Node, seen: &mut HashSet<*const Node>, f: Visit) {
     n.walk(&mut |m| {
         node_looks(m).for_each(|ap| appearance_refs(ap, f));
         // An image's colorize paint, a Repeater's generated color and what a dynamic symbol's instance
@@ -228,8 +233,10 @@ fn node_refs(n: &Node, f: Visit) {
         if let Some(id) = m.extras().graphic_style {
             f(Ref::Style(id));
         }
-        if let Some(mask) = &m.extras().mask {
-            node_refs(&mask.art, f);
+        if let Some(mask) = &m.extras().mask
+            && seen.insert(Arc::as_ptr(&mask.art))
+        {
+            node_refs_once(&mask.art, seen, f);
         }
         // A color-masked image's masked pixels go with it.
         if let Some(cm) = Document::color_mask_of(m) {
@@ -309,12 +316,7 @@ fn appearance_filters(a: &Appearance, out: &mut BTreeSet<(String, String)>) {
 
 /// The SVG filter effects in the subtree of `n` (opacity-mask art included).
 fn node_filters(n: &Node, out: &mut BTreeSet<(String, String)>) {
-    n.walk(&mut |m| {
-        node_looks(m).for_each(|ap| appearance_filters(ap, out));
-        if let Some(mask) = &m.extras().mask {
-            node_filters(&mask.art, out);
-        }
-    });
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |m| node_looks(m).for_each(|ap| appearance_filters(ap, out)));
 }
 
 /// The names the SVG filter effects of appearance `a` give (its own and its fills' and strokes').
@@ -326,12 +328,7 @@ fn appearance_filter_names(a: &Appearance, out: &mut BTreeSet<String>) {
 
 /// The names the SVG filter effects in the subtree of `n` give (opacity-mask art included).
 fn node_filter_names(n: &Node, out: &mut BTreeSet<String>) {
-    n.walk(&mut |m| {
-        node_looks(m).for_each(|ap| appearance_filter_names(ap, out));
-        if let Some(mask) = &m.extras().mask {
-            node_filter_names(&mask.art, out);
-        }
-    });
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |m| node_looks(m).for_each(|ap| appearance_filter_names(ap, out)));
 }
 
 /// A global or spot colour of its own (not a tint of another swatch): what colours link to.
@@ -4690,10 +4687,34 @@ mod tests {
         assert_eq!(paste_styles(&mut d, vec![style("New", 7, 0.1)], false), [Some(2)]);
     }
 
-    /// Art counts as a user of a symbol when it places it, also through another symbol or a pattern, and
-    /// not when it places only others.
+    /// The resources and the filters of art in an opacity mask are read once for the objects that share the mask.
+    #[test]
+    fn what_the_art_of_a_shared_mask_uses_is_read_once() {
+        let mut instance = Node::new(vectorcraft_doc::NodeId(900), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Default::default() });
+        let filter = json!({"name": "Blur", "xml": "<filter/>"});
+        instance.appearance.effects = vec![Effect { id: Appearance::SVG_FILTER.into(), params: filter, visible: true }];
+        for row in vectorcraft_doc::shared_mask_art::rows(&mut Document::new(100.0, 100.0), &instance) {
+            let mut symbols = vec![];
+            node_refs(&row.art, &mut |r| {
+                if let Ref::Name(Res::Symbol, name) = r {
+                    symbols.push(name.to_string());
+                }
+            });
+            assert_eq!(symbols, vec!["Leaf"; row.copies], "{}", row.name);
+            let (mut filters, mut names) = (BTreeSet::new(), BTreeSet::new());
+            node_filters(&row.art, &mut filters);
+            node_filter_names(&row.art, &mut names);
+            assert_eq!(filters, BTreeSet::from([("Blur".to_string(), "<filter/>".to_string())]), "{}", row.name);
+            assert_eq!(names, BTreeSet::from(["Blur".to_string()]), "{}", row.name);
+        }
+    }
+
+    /// Art counts as a user of a symbol when it places it, also through another symbol, a pattern or opacity masks
+    /// that objects share, and not when it places only others.
     #[test]
     fn art_users_are_those_that_reach_the_symbol() {
+        use vectorcraft_doc::shared_mask_art::{LEVELS, nested};
+
         let mut d = Document::new(100.0, 100.0);
         let square = |d: &mut Document| {
             let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -4703,6 +4724,11 @@ mod tests {
         let mut marked = square(&mut d);
         marked.name = Some("Marked".into());
         for (name, art) in [("Holds", marked), ("Plain", square(&mut d)), ("Nested", place(&mut d, "Holds")), ("Apart", place(&mut d, "Plain"))] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        for (name, inside) in [("Masked", "Holds"), ("Plain masked", "Plain")] {
+            let innermost = place(&mut d, inside);
+            let art = nested(&mut d, innermost, LEVELS);
             d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
         }
         for (name, inside) in [("Tile", "Nested"), ("Plain tile", "Apart")] {
@@ -4716,8 +4742,12 @@ mod tests {
         };
         let (tile, plain_tile) = (filled("Tile"), filled("Plain tile"));
         let mut art = vec![(tile, true), (plain_tile, false), (square(&mut d), false)];
-        for (name, uses) in [("Holds", true), ("Plain", false), ("Nested", true), ("Apart", false), ("Missing", false)] {
-            art.push((place(&mut d, name), uses));
+        for (name, uses) in
+            [("Holds", true), ("Plain", false), ("Nested", true), ("Apart", false), ("Masked", true), ("Plain masked", false), ("Missing", false)]
+        {
+            let instance = place(&mut d, name);
+            art.push((nested(&mut d, instance.clone(), LEVELS), uses));
+            art.push((instance, uses));
         }
         let users = ArtUsers::of(&d, |n| n.name.as_deref() == Some("Marked"));
         let found: Vec<bool> = art.iter().map(|(n, _)| users.includes(n)).collect();

@@ -21,6 +21,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, MidpointCurve, Paint};
 use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::swatches::{walk_with_mask_uses, walk_with_masks_once};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
     RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject, random_transform,
@@ -109,20 +110,33 @@ fn envelopes(n: &Node, f: &mut dyn FnMut(&Node)) {
 }
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
-/// graphic style.
+/// graphic style, at most [`usize::MAX`]. Those in an opacity mask that several objects share count for each
+/// of them, as each is written with the mask.
 pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
-    fn count(n: &Node) -> usize {
+    // `masks`: the counts of the art of opacity masks, by its address.
+    fn count(n: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
         // Ruler guides are not written as objects.
         if n.is_ruler_guide() {
             return 0;
         }
-        let own = usize::from(n.extras().graphic_style.is_some());
-        let mask = n.extras().mask.as_ref().map_or(0, |m| count(&m.art));
-        own + mask + n.children().map_or(0, |c| c.iter().map(|m| count(m)).sum())
+        let mut links = usize::from(n.extras().graphic_style.is_some());
+        if let Some(m) = n.extras().mask.as_ref() {
+            let art = Arc::as_ptr(&m.art);
+            let held = match masks.get(&art) {
+                Some(&held) => held,
+                None => {
+                    let held = count(&m.art, masks);
+                    masks.insert(art, held);
+                    held
+                }
+            };
+            links = links.saturating_add(held);
+        }
+        n.children().into_iter().flatten().fold(links, |links, c| links.saturating_add(count(c, masks)))
     }
-    doc.layers.iter().map(|l| count(l)).sum::<usize>()
-        + doc.symbols.iter().map(|s| count(&s.art)).sum::<usize>()
-        + doc.patterns.iter().flat_map(|p| p.art.iter()).map(|a| count(a)).sum::<usize>()
+    let roots = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
+    let mut masks = HashMap::new();
+    roots.fold(0, |links: usize, n| links.saturating_add(count(n, &mut masks)))
 }
 
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
@@ -163,8 +177,10 @@ pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<Str
         if !out.is_empty() {
             // How many objects have each of the ids, and how many of them are outside the masks' art.
             let mut times: HashMap<NodeId, (usize, usize)> = out.keys().map(|id| (*id, (0, 0))).collect();
+            walk_with_mask_uses(art.iter().map(|n| &**n), &mut |n, uses| {
+                times.get_mut(&n.id).into_iter().for_each(|t| t.0 = t.0.saturating_add(uses));
+            });
             for n in art {
-                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.0 += 1));
                 n.walk(&mut |n| times.get_mut(&n.id).into_iter().for_each(|t| t.1 += 1));
             }
             out.retain(|id, n| times.get(id).is_some_and(|(all, outside)| if own(n) { *all == 1 } else { all - outside == 1 }));
@@ -202,27 +218,30 @@ fn loses_look(n: &Node) -> bool {
 /// `nodes` and their members that `own` takes and, with `masks`, all those of their opacity masks'
 /// art.
 pub(super) fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> StyledMap {
-    // `wrapping`: `nodes` are in an object with text wrap options.
-    fn walk(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool, wrapping: bool, out: &mut StyledMap) {
+    // `wrapping`: `nodes` are in an object with text wrap options. `seen`: the art of the opacity masks looked
+    // at, by its address.
+    fn walk(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool, wrapping: bool, seen: &mut HashSet<*const Node>, out: &mut StyledMap) {
         for n in nodes {
             let wrapping = wrapping || n.extras().wrap.is_some();
             if own(n) && candidate(n, wrapping) {
                 out.insert(n.id, n.clone());
             }
-            if let Some(m) = n.extras().mask.as_ref().filter(|_| masks) {
-                walk(&[shown(&m.art)], |_| true, true, false, out);
+            if let Some(m) = n.extras().mask.as_ref().filter(|_| masks)
+                && seen.insert(Arc::as_ptr(&m.art))
+            {
+                walk(&[shown(&m.art)], |_| true, true, false, seen, out);
             }
             // Baking a container with effects of its own that change its members' outlines changes the
             // members, which keep their ids: they are written as baking left them.
             if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
                 && !bakes_members(n)
             {
-                walk(children, own, masks, wrapping, out);
+                walk(children, own, masks, wrapping, seen, out);
             }
         }
     }
     let mut out = HashMap::new();
-    walk(nodes, own, masks, false, &mut out);
+    walk(nodes, own, masks, false, &mut HashSet::new(), &mut out);
     out
 }
 
@@ -330,12 +349,14 @@ fn id_counts(art: &Node) -> HashMap<NodeId, usize> {
     times
 }
 
-/// How many objects of `nodes` have each id, those of opacity masks' art included.
+/// How many objects of `nodes` have each id, those of opacity masks' art included, for each object that has
+/// the mask.
 pub(super) fn id_counts_with_masks(nodes: &[Arc<Node>]) -> HashMap<NodeId, usize> {
     let mut times: HashMap<NodeId, usize> = HashMap::new();
-    for n in nodes {
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| *times.entry(n.id).or_default() += 1);
-    }
+    walk_with_mask_uses(nodes.iter().map(|n| &**n), &mut |n, uses| {
+        let held = times.entry(n.id).or_default();
+        *held = held.saturating_add(uses);
+    });
     times
 }
 
@@ -397,14 +418,17 @@ pub(super) fn styled_contents(nodes: &[Arc<Node>]) -> StyledMap {
 
 /// Adds to `linked` the graphic styles that type is linked to in the contents of the envelopes in `n`,
 /// its opacity mask's art included, where it may be written with an art style ([`styled_contents`]).
-fn links_in_envelopes(n: &Node, linked: &mut HashSet<u32>) {
+/// `seen`: the art of the masks looked at, by its address, in trees that stay in memory and unchanged.
+fn links_in_envelopes(n: &Node, seen: &mut HashSet<*const Node>, linked: &mut HashSet<u32>) {
     if let NodeKind::Envelope { content, .. } = &n.kind {
         linked.extend(styled_contents(content).values().filter_map(|t| t.extras().graphic_style));
     }
-    if let Some(m) = &n.extras().mask {
-        links_in_envelopes(&m.art, linked);
+    if let Some(m) = &n.extras().mask
+        && seen.insert(Arc::as_ptr(&m.art))
+    {
+        links_in_envelopes(&m.art, seen, linked);
     }
-    n.children().into_iter().flatten().for_each(|m| links_in_envelopes(m, linked));
+    n.children().into_iter().flatten().for_each(|m| links_in_envelopes(m, seen, linked));
 }
 
 /// Do the layers or symbols of `doc` hold a path or compound path with a Warp, or an effect on a fill
@@ -422,8 +446,9 @@ pub(in crate::ai_editing) fn unstyled_distorts(doc: &Document, layers: &StyledMa
 
 /// Is there in the layers or symbols of `doc` a path that `loses` an effect ([`unstyled_path`])?
 fn unstyled_paths(doc: &Document, layers: &StyledMap, symbols: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> bool {
-    doc.layers.iter().any(|l| unstyled_path(l, Some(layers), false, loses))
-        || doc.symbols.iter().any(|s| unstyled_path(&s.art, symbols.get(&s.name), false, loses))
+    let mut seen = HashSet::new();
+    doc.layers.iter().any(|l| unstyled_path(l, Some(layers), false, loses, &mut seen))
+        || doc.symbols.iter().any(|s| unstyled_path(&s.art, symbols.get(&s.name), false, loses, &mut HashSet::new()))
 }
 
 /// The symbols of `doc` whose art, copied, has a path in an opacity mask that `loses` an effect there
@@ -462,11 +487,13 @@ struct Bend {
 }
 
 /// What [`WarpedArt::bent_in`] has looked in, with how it is bent: symbols, each with the instance's
-/// changes to its paints, and patterns.
+/// changes to its paints, patterns, and the art of opacity masks.
 #[derive(Default)]
 struct LookedIn {
     symbols: HashSet<(String, String, Bend)>,
     patterns: HashSet<(String, Bend)>,
+    /// By the address of the art, which each entry keeps in memory.
+    masks: HashMap<(*const Node, Option<Bend>), Arc<Node>>,
 }
 
 impl<'a> WarpedArt<'a> {
@@ -527,10 +554,11 @@ impl<'a> WarpedArt<'a> {
             }
         }
         // A mask that doesn't move with its object isn't bent with it.
-        if let Some(m) = n.extras().mask.as_ref()
-            && self.bent(doc, &m.art, within.filter(|b| b.masks.moves(m)).map(|b| Bend { masks: b.masks.mask_art(), ..b }), looked)
-        {
-            return true;
+        if let Some(m) = n.extras().mask.as_ref() {
+            let within = within.filter(|b| b.masks.moves(m)).map(|b| Bend { masks: b.masks.mask_art(), ..b });
+            if looked.masks.insert((Arc::as_ptr(&m.art), within), m.art.clone()).is_none() && self.bent(doc, &m.art, within, looked) {
+                return true;
+            }
         }
         let inside = match &n.kind {
             // Symbols that place each other in envelopes would count without end.
@@ -586,7 +614,7 @@ fn shown_patterns(n: &Node) -> Vec<&str> {
 /// inline graphic?
 fn places(n: &Node, symbols: &HashSet<&str>) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= places_itself(c, symbols));
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= places_itself(c, symbols));
     found
 }
 
@@ -624,15 +652,15 @@ pub(in crate::ai_editing) fn baked_copies_lose_distort(
 fn baked_copies_lose(doc: &Document, baked: &Document, symbols: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> (bool, HashSet<String>) {
     // A blend, repeat or the like may be baked as copies of its art, instances included, which have
     // other ids. In one (`in_live`), an object is known to be copied when it or something it is in
-    // (`bent`) has something of its own to bake.
-    fn lost(n: &Node, in_live: bool, bent: bool, warped: &HashSet<&str>, kept: &HashSet<NodeId>) -> bool {
+    // (`bent`) has something of its own to bake. `seen`: the art of the opacity masks looked at, by its address.
+    fn lost(n: &Node, in_live: bool, bent: bool, warped: &HashSet<&str>, kept: &HashSet<NodeId>, seen: &mut HashSet<*const Node>) -> bool {
         let bent = bent || bakes_members(n);
         if places_itself(n, warped) && !kept.contains(&n.id) && (bent || !in_live) {
             return true;
         }
         let in_live = in_live || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
-        n.extras().mask.as_ref().is_some_and(|m| lost(&m.art, false, false, warped, kept))
-            || n.children().into_iter().flatten().any(|c| lost(c, in_live, bent, warped, kept))
+        n.extras().mask.as_ref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && lost(&m.art, false, false, warped, kept, seen))
+            || n.children().into_iter().flatten().any(|c| lost(c, in_live, bent, warped, kept, seen))
     }
     let warped = warped_symbols(doc, symbols, loses);
     if warped.is_empty() {
@@ -640,15 +668,16 @@ fn baked_copies_lose(doc: &Document, baked: &Document, symbols: &BTreeMap<String
     }
     // Is one of `art` lost in `baked`, what baking makes of `art`?
     let copied = |art: &[&Arc<Node>], baked: &[&Arc<Node>]| {
-        let mut kept = HashSet::new();
+        let (mut kept, mut seen) = (HashSet::new(), HashSet::new());
         for n in baked {
-            vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            walk_with_masks_once(n, &mut seen, &mut |c| {
                 if matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::Text(_)) {
                     kept.insert(c.id);
                 }
             });
         }
-        art.iter().any(|n| lost(n, false, false, &warped, &kept))
+        seen.clear();
+        art.iter().any(|n| lost(n, false, false, &warped, &kept, &mut seen))
     };
     let layers = copied(&doc.layers.iter().collect::<Vec<_>>(), &baked.layers.iter().collect::<Vec<_>>());
     let symbols = doc.symbols.iter().any(|s| copied(&[&s.art], &baked.symbol(&s.name).map(|b| &b.art).into_iter().collect::<Vec<_>>()));
@@ -674,7 +703,10 @@ pub(in crate::ai_editing) fn distorted_tiles(doc: &Document, patterns: &BTreeMap
 
 /// The patterns of `doc` with a path in their tile art that `loses` an effect ([`unstyled_path`]).
 fn unstyled_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>, loses: fn(&Node) -> bool) -> HashSet<String> {
-    let lost = |p: &&PatternDef| p.art.iter().any(|a| unstyled_path(a, patterns.get(&p.name), false, loses));
+    let lost = |p: &&PatternDef| {
+        let mut seen = HashSet::new();
+        p.art.iter().any(|a| unstyled_path(a, patterns.get(&p.name), false, loses, &mut seen))
+    };
     doc.patterns.iter().filter(lost).map(|p| p.name.clone()).collect()
 }
 
@@ -682,16 +714,17 @@ fn unstyled_patterns(doc: &Document, patterns: &BTreeMap<String, StyledMap>, los
 /// and that [`Writer::with_style`] never sees? Such a path is not in `styled`, the
 /// objects that may have an art style: it defines a knockout shape, or is in the art of a symbol or
 /// pattern, in a blend, or in a group whose effects change its members. Or it is a clipping object,
-/// or in one (`clips`: `n` is, outside its opacity masks).
-fn unstyled_path(n: &Node, styled: Option<&StyledMap>, clips: bool, loses: fn(&Node) -> bool) -> bool {
-    if n.extras().mask.as_ref().is_some_and(|m| unstyled_path(&m.art, styled, false, loses)) {
+/// or in one (`clips`: `n` is, outside its opacity masks). `seen`: the art of the masks looked at for the
+/// same `styled` and `loses`, by its address, in trees that stay in memory and unchanged.
+fn unstyled_path(n: &Node, styled: Option<&StyledMap>, clips: bool, loses: fn(&Node) -> bool, seen: &mut HashSet<*const Node>) -> bool {
+    if n.extras().mask.as_ref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && unstyled_path(&m.art, styled, false, loses, seen)) {
         return true;
     }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return loses(n) && (clips || styled.is_none_or(|s| !s.contains_key(&n.id)));
     }
     let clip_at = n.clipping_path_index();
-    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_path(c, styled, clips || clip_at == Some(i), loses))
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| unstyled_path(c, styled, clips || clip_at == Some(i), loses, seen))
 }
 
 /// Is group `n` a clipping group whose clipping object isn't a path or compound path with points? Its
@@ -716,21 +749,24 @@ pub(in crate::ai_editing) fn defined_groups(doc: &Document) -> HashSet<NodeId> {
 
 /// The groups of `nodes` that [`applied_groups`] tells of.
 fn pathfinder_groups<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> HashSet<NodeId> {
-    fn walk(n: &Node, out: &mut HashSet<NodeId>) {
+    // `seen`: the art of the opacity masks looked at, by its address.
+    fn walk(n: &Node, seen: &mut HashSet<*const Node>, out: &mut HashSet<NodeId>) {
         if matches!(n.kind, NodeKind::Group { .. }) && !n.is_compound_shape() && vectorcraft_effects::has_pathfinder(n) {
             out.insert(n.id);
         }
-        if let Some(m) = n.extras().mask.as_ref() {
-            walk(&m.art, out);
+        if let Some(m) = n.extras().mask.as_ref()
+            && seen.insert(Arc::as_ptr(&m.art))
+        {
+            walk(&m.art, seen, out);
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind
             && !bakes_members(n)
         {
-            children.iter().for_each(|c| walk(c, out));
+            children.iter().for_each(|c| walk(c, seen, out));
         }
     }
-    let mut out = HashSet::new();
-    nodes.for_each(|n| walk(n, &mut out));
+    let (mut seen, mut out) = (HashSet::new(), HashSet::new());
+    nodes.for_each(|n| walk(n, &mut seen, &mut out));
     out
 }
 
@@ -1243,8 +1279,9 @@ fn weighed_paths<'a>(objects: &'a StyledMap, art: &[Arc<Node>]) -> Vec<&'a Arc<N
     // that holds them, and have its id.
     let mut unseen: HashMap<NodeId, &Arc<Node>> = paths.iter().filter(|(_, n)| graded(n)).map(|(id, n)| (*id, *n)).collect();
     if !unseen.is_empty() {
+        let mut seen = HashSet::new();
         for a in art {
-            vectorcraft_doc::swatches::walk_with_masks(a, &mut |look| {
+            walk_with_masks_once(a, &mut seen, &mut |look| {
                 if unseen.remove(&look.id).is_some_and(|n| !gradient_stays(look, n)) {
                     paths.remove(&look.id);
                 }
@@ -2708,7 +2745,8 @@ impl Writer<'_> {
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
         let mut linked: HashSet<u32> = self.styled.values().chain(definitions).filter_map(|n| n.extras().graphic_style).collect();
         // Type in envelopes' contents is only among the styled objects while these are written.
-        doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).for_each(|n| links_in_envelopes(n, &mut linked));
+        let mut seen = HashSet::new();
+        doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).for_each(|n| links_in_envelopes(n, &mut seen, &mut linked));
         if linked.is_empty() && !own {
             return;
         }
@@ -3613,22 +3651,28 @@ impl Writer<'_> {
     /// Art whose size is known only when written (type, live objects, and art cut by a clipping
     /// object other than a path) counts as less than it takes.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
-        fn room(w: &mut Writer<'_>, n: &Node, include_masks: bool) -> ImageRoom {
+        self.mask_room_in(orig, &mut HashMap::new())
+    }
+
+    /// [`Self::mask_room`]. `known`: the room of the art of the masks in `orig`'s looked at already, by its
+    /// address and [`Self::nest`] there.
+    fn mask_room_in(&mut self, orig: &Node, known: &mut HashMap<(*const Node, u32), ImageRoom>) -> ImageRoom {
+        fn room(w: &mut Writer<'_>, n: &Node, include_masks: bool, known: &mut HashMap<(*const Node, u32), ImageRoom>) -> ImageRoom {
             let with_points = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
             let objects = match &n.kind {
                 NodeKind::Group { children, clip } => {
-                    let mask = if include_masks { w.mask_room(n) } else { ImageRoom::default() };
+                    let mask = if include_masks { w.mask_room_in(n, known) } else { ImageRoom::default() };
                     let group = ImageRoom { objects: 1, bytes: 0 }.plus(mask);
                     if !clip {
-                        return children.iter().fold(group, |total, c| total.plus(room(w, c, include_masks)));
+                        return children.iter().fold(group, |total, c| total.plus(room(w, c, include_masks, known)));
                     }
                     let Some((first, rest)) = vectorcraft_doc::split_clipping_path(children) else { return group };
                     let Some((path, _)) = super::clip_path(first) else { return group };
                     let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
                     let objects = super::clip_object_count(&subpaths, None, None);
-                    let mask = if include_masks && objects > 0 { w.mask_room(first) } else { ImageRoom::default() };
+                    let mask = if include_masks && objects > 0 { w.mask_room_in(first, known) } else { ImageRoom::default() };
                     let clipping = group.plus(ImageRoom { objects, bytes: 0 }).plus(mask);
-                    return rest.fold(clipping, |total, c| total.plus(room(w, c, include_masks)));
+                    return rest.fold(clipping, |total, c| total.plus(room(w, c, include_masks, known)));
                 }
                 NodeKind::Path { path, guide: true, .. } => with_points(path),
                 NodeKind::Path { path, .. } => super::object_count(with_points(path)),
@@ -3641,11 +3685,11 @@ impl Writer<'_> {
                 w.written_image_bytes(n, &w.doc.shown_image(n, im)).map_or(0, |(bytes, _)| bytes)
             } else {
                 // Only count image data in art that may be written through a different structure.
-                n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c, false).bytes))
+                n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c, false, known).bytes))
             };
             let art = ImageRoom { objects, bytes };
             if include_masks && (objects > 0 || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. })) {
-                art.plus(w.mask_room(n))
+                art.plus(w.mask_room_in(n, known))
             } else {
                 art
             }
@@ -3655,14 +3699,19 @@ impl Writer<'_> {
             return ImageRoom::default();
         }
         let Some(mask) = &orig.extras().mask else { return ImageRoom::default() };
+        let key = (Arc::as_ptr(&mask.art), self.nest);
+        if let Some(needed) = known.get(&key) {
+            return *needed;
+        }
         self.hidden += 1;
         self.nest += 1;
-        let mut needed = room(self, &mask.art, true);
+        let mut needed = room(self, &mask.art, true, known);
         self.nest -= 1;
         self.hidden -= 1;
         if self.plain_mask_root(&mask.art) && mask.art.children().is_some_and(|c| c.len() != 1) {
             needed.objects = needed.objects.saturating_sub(1);
         }
+        known.insert(key, needed);
         needed
     }
 
@@ -3854,9 +3903,9 @@ impl Writer<'_> {
         let compared = |n: &&Arc<Node>| !matches!(n.kind, NodeKind::Text(_)) && crate::import::compared_in_mask(n);
         let mut wanted: HashSet<NodeId> = self.styled.values().filter(compared).map(|n| n.id).collect();
         // The groups written as the pieces of their Pathfinder effects keep the effects that baking left.
-        let mut pieces: HashMap<NodeId, &Node> = HashMap::new();
+        let (mut pieces, mut seen): (HashMap<NodeId, &Node>, _) = (HashMap::new(), HashSet::new());
         for l in doc.layers.iter().filter(|_| !self.applied_groups.is_empty()) {
-            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| {
+            walk_with_masks_once(l, &mut seen, &mut |n| {
                 if self.applied_groups.contains(&n.id) && !n.appearance.effects.is_empty() && crate::import::compared_in_mask(n) {
                     pieces.entry(n.id).or_insert(n);
                 }
@@ -6963,6 +7012,71 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A square linked to a graphic style counts for each object that has the opacity mask with it, and is found
+    /// once as an object that may have an art style.
+    #[test]
+    fn linked_objects_in_shared_masks_count_for_each_use() {
+        let mut ids = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut linked = Node::path(ids.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        linked.extras_mut().graphic_style = Some(7);
+        for row in vectorcraft_doc::shared_mask_art::rows(&mut ids, &linked) {
+            let uses = row.copies << row.shared;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.layers = vec![Arc::new(row.art)];
+            assert_eq!(style_links(&doc), uses, "{}", row.name);
+            assert_eq!(id_counts_with_masks(&doc.layers).get(&linked.id), Some(&uses), "{}", row.name);
+            let styled = styled_in(&doc.layers, |_| true, true);
+            assert_eq!(styled.keys().collect::<Vec<_>>(), [&linked.id], "{}", row.name);
+
+            // A path that no style holds loses an effect only where `loses` says so.
+            let art = &doc.layers[0];
+            let loses: [fn(&Node) -> bool; 2] = [|_| true, |_| false];
+            let lost = loses.map(|loses| unstyled_path(art, None, false, loses, &mut HashSet::new()));
+            assert_eq!(lost, [true, false], "{}", row.name);
+            assert!(!unstyled_path(art, Some(&styled), false, |_| true, &mut HashSet::new()), "{}", row.name);
+        }
+    }
+
+    /// An instance of a symbol, a group with a Pathfinder effect and the style of type in an envelope are each
+    /// found in shared opacity masks.
+    #[test]
+    fn searches_for_styles_look_into_shared_masks() {
+        use vectorcraft_doc::CharStyle;
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut united = Node::group(doc.alloc_id(), vec![Arc::new(instance.clone())]);
+        united.appearance.effects = vec![vectorcraft_effects::new_effect("pathfinder.add", &serde_json::json!({})).unwrap()];
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 0.0), "A", CharStyle::default()))));
+        text.extras_mut().graphic_style = Some(7);
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(text)],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        let envelope = Node::new(doc.alloc_id(), kind);
+        for object in [&instance, &united, &envelope] {
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, object) {
+                let what = format!("object {:?}, {}", object.id, row.name);
+                let is = |other: &Node| object.id == other.id;
+                let art = Arc::new(row.art);
+                assert_eq!(places(&art, &HashSet::from(["Dot"])), is(&instance) || is(&united), "{what}");
+                assert!(!places(&art, &HashSet::from(["Other"])), "{what}");
+                let groups: HashSet<NodeId> = is(&united).then_some(united.id).into_iter().collect();
+                assert_eq!(pathfinder_groups(std::iter::once(&art)), groups, "{what}");
+                let mut linked = HashSet::new();
+                links_in_envelopes(&art, &mut HashSet::new(), &mut linked);
+                assert_eq!(linked, if is(&envelope) { HashSet::from([7]) } else { HashSet::new() }, "{what}");
+            }
+        }
+    }
 
     /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
     /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which

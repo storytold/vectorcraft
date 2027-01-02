@@ -159,7 +159,7 @@ fn encode_checked(
     enc.warnings = warnings;
     enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&rects)));
     enc.areas = Some(rects);
-    enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: true };
+    enc.held = super::HeldArt { masks: false, tiles: false, ..super::HeldArt::default() };
     Ok(enc)
 }
 

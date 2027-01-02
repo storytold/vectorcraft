@@ -3035,15 +3035,8 @@ pub(crate) fn placement_counts_anchors() -> bool {
 /// and the anchors of its objects ([`Node::own_anchors`]), Intertwine areas and masks' art where the
 /// budget counts them ([`placement_counts_anchors`]).
 pub(crate) fn placement_size(n: &Node) -> usize {
-    fn held_anchors(n: &Node) -> usize {
-        let mut anchors = 0usize;
-        n.walk(&mut |c| {
-            let mask = c.extras().mask.as_ref().map_or(0, |m| held_anchors(&m.art));
-            anchors = [c.own_anchors(), crate::intertwine::area_anchors(c), mask].into_iter().fold(anchors, usize::saturating_add);
-        });
-        anchors
-    }
-    let anchors = if placement_counts_anchors() { held_anchors(n) } else { 0 };
+    let held_anchors = |c: &Node| c.own_anchors().saturating_add(crate::intertwine::area_anchors(c));
+    let anchors = if placement_counts_anchors() { n.total_with_masks(&held_anchors) } else { 0 };
     n.count_with_masks().saturating_add(anchors)
 }
 

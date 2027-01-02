@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use craft_raster3d::{Material, TexInfo, Vertex};
 use craft_texture::{Image, Kind, Limits};
@@ -11,7 +11,7 @@ const MAP_SIDE: u32 = 1024;
 const MAX_MAP_BYTES: u64 = 256 << 20;
 const MAX_TEXELS: usize = 8 << 20;
 
-const INVALID: &str = "A material texture is missing, invalid or over the texture limits";
+pub(super) const INVALID: &str = "A material texture is missing, invalid or over the texture limits";
 
 #[derive(Clone, Copy)]
 struct Slots {
@@ -63,10 +63,49 @@ fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, surf
     surface.filtered_map(&image, role, linear, [w, h]).ok_or_else(|| INVALID.into())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a texture.
+    pub(super) static TEXTURES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn decode(bytes: &[u8]) -> Result<vectorcraft_doc::decode::DecodedImage, String> {
+    #[cfg(test)]
+    TEXTURES_READ.with(|n| n.set(n.get() + 1));
+    vectorcraft_doc::decode::decode_within(bytes, MAX_MAP_BYTES).map_err(err)?.ok_or_else(|| INVALID.into())
+}
+
+/// Most image decode results kept for reuse.
+const KEPT_DECODES: usize = 8 * vectorcraft_doc::MaterialPreset::MAX;
+
+/// Whether each image decodes, newest last. The weak references keep the addresses unique.
+type KeptDecodes = Vec<(Weak<Vec<u8>>, bool)>;
+static DECODES: Mutex<KeptDecodes> = Mutex::new(Vec::new());
+
+fn remembered(list: &mut KeptDecodes, source: &Weak<Vec<u8>>) -> Option<bool> {
+    let at = list.iter().position(|(bytes, _)| bytes.ptr_eq(source))?;
+    let entry = list.remove(at);
+    let good = entry.1;
+    list.push(entry);
+    Some(good)
+}
+
+fn remember(list: &mut KeptDecodes, source: Weak<Vec<u8>>, good: bool) {
+    list.retain(|(bytes, _)| !bytes.ptr_eq(&source));
+    if list.len() >= KEPT_DECODES {
+        list.remove(0);
+    }
+    list.push((source, good));
+}
+
 fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result<Option<Image>, String> {
     let Some(reference) = surface.maps.get(&role) else { return Ok(None) };
     let blob = doc.and_then(|d| d.images.get(&reference.key)).ok_or(INVALID)?;
-    let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_MAP_BYTES).map_err(err)?.ok_or(INVALID)?;
+    let decoded = decode(&blob.bytes);
+    if let Ok(mut list) = DECODES.lock() {
+        remember(&mut list, Arc::downgrade(&blob.bytes), decoded.is_ok());
+    }
+    let (image, icc) = decoded?;
     let color = matches!(role, Role::BaseColor | Role::Emissive);
     let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
     // Filter color in linear light, sanitize float data before filtering, and keep the
@@ -111,9 +150,179 @@ fn same_size(images: &[Option<&Image>]) -> (u32, u32) {
     images.iter().flatten().fold((1, 1), |(w, h), image| (w.max(image.width()), h.max(image.height())))
 }
 
+/// The base color texture `base` of `surface` in linear light, its alpha multiplied by the texture
+/// `opacity`. `None` without either texture.
+fn colored(surface: &SurfaceMaterial, base: Option<Image>, opacity: Option<Image>) -> Result<Option<Image>, String> {
+    let tiling = surface.wrap.map(|mode| mode == MaterialWrap::Repeat);
+    if base.is_none() && opacity.is_none() {
+        return Ok(None);
+    }
+    let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
+    let premultiply = surface.alpha != MaterialAlpha::Opaque && base.as_ref().is_some_and(|image| (image.width(), image.height()) != (w, h));
+    let base = if premultiply {
+        base.map(|image| {
+            Image::try_generate(image.width(), image.height(), Kind::Color, &limits(), |x, y| {
+                let mut pixel = image.get(i64::from(x), i64::from(y), false);
+                let alpha = pixel[3];
+                pixel[..3].iter_mut().for_each(|v| *v *= alpha);
+                pixel
+            })
+            .map_err(err)
+        })
+        .transpose()?
+    } else {
+        base
+    };
+    Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
+        let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample_axes(u, v, tiling));
+        if premultiply && pixel[3] > 0.0 {
+            let alpha = pixel[3];
+            pixel[..3].iter_mut().for_each(|v| *v /= alpha);
+        }
+        pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_axes(u, v, tiling)[0]);
+        pixel
+    })
+    .map(Some)
+    .map_err(err)
+}
+
+/// A surface's textures in one value each, for faces that are drawn without textures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Averages {
+    /// The average linear color of the base color texture where the surface shows, white without one.
+    pub base: [f32; 3],
+    /// The part of the surface that shows, 0 to 1: its alpha, the share of it that passes the cutoff
+    /// of a mask, or all of an opaque surface.
+    pub shown: f32,
+    /// The average linear color of the emissive texture, white without one.
+    pub emissive: [f32; 3],
+}
+
+impl Averages {
+    /// The averages of `surface` over its [`colored`] and emissive textures.
+    fn of(surface: &SurfaceMaterial, colored: Option<&Image>, emissive: Option<&Image>) -> Self {
+        let factor = surface.base_color.map_or(1.0, |[.., alpha]| alpha);
+        let (base, shown) = average(colored, |alpha| match surface.alpha {
+            MaterialAlpha::Opaque => 1.0,
+            MaterialAlpha::Mask if factor * alpha < surface.alpha_cutoff => 0.0,
+            MaterialAlpha::Mask => 1.0,
+            MaterialAlpha::Auto | MaterialAlpha::Blend => factor * alpha,
+        });
+        let (emissive, _) = average(emissive, |_| 1.0);
+        Self { base, shown, emissive }
+    }
+}
+
+/// The average color of `texture` with each pixel weighted by what `weight` makes of its alpha, and
+/// the average weight. A missing texture is opaque white, and so is the color of one whose weights are all 0.
+fn average(texture: Option<&Image>, weight: impl Fn(f32) -> f32) -> ([f32; 3], f32) {
+    const WHITE: &[[f32; 4]] = &[[1.0; 4]];
+    let pixels = texture.map_or(WHITE, |image| image.data().as_chunks::<4>().0);
+    let (mut sum, mut weights) = ([0.0f64; 3], 0.0f64);
+    for &[r, g, b, alpha] in pixels {
+        let weight = f64::from(weight(alpha));
+        weights += weight;
+        for (sum, value) in sum.iter_mut().zip([r, g, b]) {
+            *sum += weight * f64::from(value);
+        }
+    }
+    let color = if weights > 0.0 { sum.map(|sum| (sum / weights) as f32) } else { [1.0; 3] };
+    (color, (weights / pixels.len().max(1) as f64) as f32)
+}
+
+/// Most surfaces whose [`averages`] are kept for reuse, as many as the material library holds.
+const KEPT_AVERAGES: usize = vectorcraft_doc::MaterialPreset::MAX;
+
+/// The averages made last, newest last: the surface they are of, the image data its textures were read
+/// from, and the averages.
+type KeptAverages = Vec<(SurfaceMaterial, Vec<Weak<Vec<u8>>>, Averages)>;
+
+/// The averages of `surface` with the images of `doc`. A texture that can't be read counts as none.
+/// Redrawing the surface reads no texture again, and neither does changing a property that the
+/// averages do not depend on.
+pub(super) fn averages(doc: Option<&Document>, surface: &SurfaceMaterial) -> Averages {
+    static KEPT: Mutex<KeptAverages> = Mutex::new(Vec::new());
+    averages_in(&KEPT, doc, surface)
+}
+
+/// [`averages`], reused from `kept` and added to it.
+fn averages_in(kept: &Mutex<KeptAverages>, doc: Option<&Document>, surface: &SurfaceMaterial) -> Averages {
+    let averaged = |role: &Role| matches!(role, Role::BaseColor | Role::Opacity | Role::Emissive);
+    let alpha = surface.base_color.map_or(1.0, |[.., alpha]| alpha);
+    let factor = if matches!(surface.alpha, MaterialAlpha::Auto | MaterialAlpha::Blend) { alpha } else { 1.0 };
+    let with_alpha = |mut values: Averages| {
+        values.shown *= factor;
+        // When no pixel shows, its color is white, as in `average`.
+        if factor == 0.0 {
+            values.base = [1.0; 3];
+        }
+        values
+    };
+    let mask = surface.alpha == MaterialAlpha::Mask;
+    let defaults = SurfaceMaterial::default();
+    let surface = SurfaceMaterial {
+        base_color: mask.then_some([1.0, 1.0, 1.0, alpha]),
+        maps: surface.maps.iter().filter(|(role, _)| averaged(role)).map(|(role, map)| (*role, map.clone())).collect(),
+        alpha: surface.alpha,
+        alpha_cutoff: if mask { surface.alpha_cutoff } else { defaults.alpha_cutoff },
+        wrap: surface.wrap,
+        ..defaults
+    };
+    if surface.maps.is_empty() {
+        return with_alpha(Averages::of(&surface, None, None));
+    }
+    let image = |key: &String| doc.and_then(|d| d.images.get(key)).map_or_else(Weak::new, |blob| Arc::downgrade(&blob.bytes));
+    let sources: Vec<Weak<Vec<u8>>> = surface.maps.values().map(|map| image(&map.key)).collect();
+    if let Ok(mut list) = kept.lock()
+        && let Some(at) = list.iter().position(|(of, from, _)| *of == surface && from.iter().zip(&sources).all(|(a, b)| a.ptr_eq(b)))
+    {
+        let entry = list.remove(at);
+        let found = entry.2;
+        list.push(entry);
+        return with_alpha(found);
+    }
+    let [base, opacity, emissive] = [Role::BaseColor, Role::Opacity, Role::Emissive].map(|role| load(doc, &surface, role));
+    let colored = colored(&surface, base.unwrap_or_default(), opacity.unwrap_or_default());
+    let found = Averages::of(&surface, colored.unwrap_or_default().as_ref(), emissive.unwrap_or_default().as_ref());
+    if let Ok(mut list) = kept.lock() {
+        if list.len() >= KEPT_AVERAGES {
+            list.remove(0);
+        }
+        list.push((surface, sources, found));
+    }
+    with_alpha(found)
+}
+
+/// Checks each texture's header and any remembered decode result. With `read`, also decodes images
+/// whose result is unknown.
+fn check_maps(doc: Option<&Document>, surface: &SurfaceMaterial, read: bool) -> Result<(), String> {
+    surface.maps.values().try_for_each(|map| {
+        let bytes = &doc.and_then(|d| d.images.get(&map.key)).ok_or(INVALID)?.bytes;
+        let (w, h) = vectorcraft_doc::header_size(bytes).ok_or(INVALID)?;
+        if (u64::from(w) * u64::from(h)).saturating_mul(4) > MAX_MAP_BYTES {
+            return Err(INVALID.into());
+        }
+        let source = Arc::downgrade(bytes);
+        let known = DECODES.lock().ok().and_then(|mut list| remembered(&mut list, &source));
+        let good = known.unwrap_or_else(|| {
+            let good = !read || decode(bytes).is_ok();
+            if read && let Ok(mut list) = DECODES.lock() {
+                remember(&mut list, source, good);
+            }
+            good
+        });
+        if good { Ok(()) } else { Err(INVALID.into()) }
+    })
+}
+
+/// The message for any texture of `surface` that can't be read from the images of `doc`.
+pub(super) fn unread(doc: Option<&Document>, surface: &SurfaceMaterial) -> Option<String> {
+    check_maps(doc, surface, true).err()
+}
+
 impl Textures {
-    /// Prepare each distinct surface once. Checking bounds validates the referenced image
-    /// headers without decoding or allocating their float planes.
+    /// Prepare each distinct surface once. Checking bounds validates the image headers and uses known
+    /// decode results without reading pixels or allocating their float planes.
     pub(super) fn prepare(doc: Option<&Document>, meshes: &[SolidMesh], decode: bool) -> Result<Self, String> {
         let mut out = Self::default();
         if meshes.iter().all(|mesh| mesh.surface.is_none()) {
@@ -128,13 +337,7 @@ impl Textures {
                     if known.len() == vectorcraft_doc::MaterialPreset::MAX {
                         return Err(INVALID.into());
                     }
-                    for map in surface.maps.values() {
-                        let bytes = &doc.and_then(|d| d.images.get(&map.key)).ok_or(INVALID)?.bytes;
-                        let (w, h) = vectorcraft_doc::header_size(bytes).ok_or(INVALID)?;
-                        if u64::from(w) * u64::from(h) * 4 > MAX_MAP_BYTES {
-                            return Err(INVALID.into());
-                        }
-                    }
+                    check_maps(doc, surface, false)?;
                     let slots = if decode {
                         out.add_surface(doc, surface)?
                     } else {
@@ -178,35 +381,8 @@ impl Textures {
     fn add_surface(&mut self, doc: Option<&Document>, surface: &SurfaceMaterial) -> Result<Slots, String> {
         let mut slots = Slots::default();
         let tiling = surface.wrap.map(|mode| mode == MaterialWrap::Repeat);
-        let base = load(doc, surface, Role::BaseColor)?;
-        let opacity = load(doc, surface, Role::Opacity)?;
-        if base.is_some() || opacity.is_some() {
-            let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
-            let premultiply = surface.alpha != MaterialAlpha::Opaque && base.as_ref().is_some_and(|image| (image.width(), image.height()) != (w, h));
-            let base = if premultiply {
-                base.map(|image| {
-                    Image::try_generate(image.width(), image.height(), Kind::Color, &limits(), |x, y| {
-                        let mut pixel = image.get(i64::from(x), i64::from(y), false);
-                        let alpha = pixel[3];
-                        pixel[..3].iter_mut().for_each(|v| *v *= alpha);
-                        pixel
-                    })
-                    .map_err(err)
-                })
-                .transpose()?
-            } else {
-                base
-            };
-            let combined = Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
-                let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample_axes(u, v, tiling));
-                if premultiply && pixel[3] > 0.0 {
-                    let alpha = pixel[3];
-                    pixel[..3].iter_mut().for_each(|v| *v /= alpha);
-                }
-                pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_axes(u, v, tiling)[0]);
-                pixel
-            })
-            .map_err(err)?;
+        let (base, opacity) = (load(doc, surface, Role::BaseColor)?, load(doc, surface, Role::Opacity)?);
+        if let Some(combined) = colored(surface, base, opacity)? {
             slots.transparent = combined.data().as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 1.0);
             slots.base = self.add(&combined, surface.wrap)?;
         }
@@ -535,6 +711,149 @@ mod tests {
             let mr = textures.pixels[textures.info[slots.mr as usize].offset as usize];
             assert_eq!(base[3], expected, "opacity edge for {mode:?}");
             assert_eq!(mr[2], expected, "metallic edge for {mode:?}");
+        }
+    }
+
+    /// A texture holds an opaque red pixel and a blue one at an alpha of 0.2. Each color counts by how much of its
+    /// pixel shows, and with a mask only the pixels that reach the cutoff show.
+    #[test]
+    fn averages_count_each_color_by_how_much_of_it_shows() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        map(
+            &mut doc,
+            &mut surface,
+            Role::BaseColor,
+            image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(if x == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 51] })),
+        );
+        let red = 1.0 / 1.2;
+        for (alpha, cutoff, factor, base, shown) in [
+            (MaterialAlpha::Auto, 0.5, 1.0, [red, 0.0, 1.0 - red], 0.6),
+            (MaterialAlpha::Blend, 0.5, 0.5, [red, 0.0, 1.0 - red], 0.3),
+            (MaterialAlpha::Opaque, 0.5, 0.5, [0.5, 0.0, 0.5], 1.0),
+            (MaterialAlpha::Mask, 0.5, 1.0, [1.0, 0.0, 0.0], 0.5),
+            (MaterialAlpha::Mask, 0.5, 0.5, [1.0, 0.0, 0.0], 0.5),
+            (MaterialAlpha::Mask, 0.125, 1.0, [0.5, 0.0, 0.5], 1.0),
+            (MaterialAlpha::Mask, 0.5, 0.25, [1.0; 3], 0.0),
+        ] {
+            (surface.alpha, surface.alpha_cutoff) = (alpha, cutoff);
+            surface.base_color = Some([1.0, 1.0, 1.0, factor]);
+            let found = averages(Some(&doc), &surface);
+            for (value, want) in found.base.into_iter().chain([found.shown]).zip(base.into_iter().chain([shown])) {
+                assert!((value - want).abs() < 0.00001, "{alpha:?}, cutoff {cutoff}, factor {factor}: {found:?}");
+            }
+        }
+    }
+
+    /// A black and a gray pixel average to half of the gray's light. The average of their stored values is darker
+    /// once it is converted to linear light, and lighter without a conversion.
+    #[test]
+    fn averages_are_taken_in_linear_light() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        for role in [Role::BaseColor, Role::Emissive] {
+            let pixels = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(if x == 0 { [0, 0, 0, 255] } else { [188, 188, 188, 255] }));
+            map(&mut doc, &mut surface, role, pixels);
+            surface.maps.get_mut(&role).unwrap().linear = false;
+        }
+        let half = srgb_to_linear(188.0 / 255.0) / 2.0;
+        let found = averages(Some(&doc), &surface);
+        for value in found.base.into_iter().chain(found.emissive) {
+            assert!((value - half).abs() < 0.0001, "{half} expected: {found:?}");
+        }
+    }
+
+    /// The average base color of `surface` in steps of 1/255, and how many textures were read for it.
+    fn base_and_reads(kept: &Mutex<KeptAverages>, doc: Option<&Document>, surface: &SurfaceMaterial) -> ([f32; 3], usize) {
+        let before = TEXTURES_READ.with(std::cell::Cell::get);
+        let base = averages_in(kept, doc, surface).base.map(|v| (v * 255.0).round());
+        (base, TEXTURES_READ.with(std::cell::Cell::get) - before)
+    }
+
+    fn one_pixel(color: [u8; 4]) -> image::RgbaImage {
+        image::RgbaImage::from_pixel(1, 1, image::Rgba(color))
+    }
+
+    /// A texture that can't be read counts as none, and the other textures of its surface stay. The surface then has
+    /// the message for it, also when the file has lost its last bytes and still gives the size of its image.
+    #[test]
+    fn averages_keep_the_textures_that_can_be_read() {
+        for (broken, lost) in
+            [(None, 0), (Some(Role::BaseColor), 20), (Some(Role::Opacity), 20), (Some(Role::Emissive), 20), (Some(Role::Emissive), usize::MAX)]
+        {
+            let mut doc = Document::new(10.0, 10.0);
+            let mut surface = SurfaceMaterial::default();
+            map(&mut doc, &mut surface, Role::BaseColor, one_pixel([255, 0, 0, 255]));
+            map(&mut doc, &mut surface, Role::Opacity, one_pixel([51, 51, 51, 255]));
+            map(&mut doc, &mut surface, Role::Emissive, one_pixel([0, 255, 0, 255]));
+            if let Some(role) = broken {
+                let key = surface.maps[&role].key.clone();
+                let bytes = &doc.images[&key].bytes;
+                let left = bytes[..bytes.len().saturating_sub(lost)].to_vec();
+                doc.images.insert(key, ImageBlob::png(left));
+            }
+            assert_eq!(check_maps(Some(&doc), &surface, false).is_ok(), lost != usize::MAX, "{broken:?}");
+            assert_eq!(unread(Some(&doc), &surface).is_some(), broken.is_some(), "{broken:?}");
+            let found = averages(Some(&doc), &surface);
+            let base = if broken == Some(Role::BaseColor) { [1.0; 3] } else { [1.0, 0.0, 0.0] };
+            let shown = if broken == Some(Role::Opacity) { 1.0 } else { 0.2 };
+            let emissive = if broken == Some(Role::Emissive) { [1.0; 3] } else { [0.0, 1.0, 0.0] };
+            let values = found.base.into_iter().chain([found.shown]).chain(found.emissive);
+            for (value, want) in values.zip(base.into_iter().chain([shown]).chain(emissive)) {
+                assert!((value - want).abs() < 0.00001, "{broken:?}: {found:?}");
+            }
+        }
+    }
+
+    /// Drawing a surface again reads no texture, and neither does a change of a property that the averages do not
+    /// depend on. Another image under the same key is read, and a texture that is not there counts as none.
+    #[test]
+    fn averages_read_a_texture_again_only_when_they_can_change() {
+        let [red, blue, white] = [[255.0, 0.0, 0.0], [0.0, 0.0, 255.0], [255.0; 3]];
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { base_color: Some([1.0; 4]), ..Default::default() };
+        map(&mut doc, &mut surface, Role::BaseColor, one_pixel([255, 0, 0, 255]));
+        let kept = Mutex::new(vec![]);
+        assert_eq!(base_and_reads(&kept, Some(&doc), &surface), (red, 1), "the first draw");
+        assert_eq!(base_and_reads(&kept, Some(&doc), &surface), (red, 0), "the same surface");
+        let other = SurfaceMaterial { roughness: 0.25, emissive: [0.5; 3], base_color: Some([0.5, 0.25, 0.0, 1.0]), ..surface.clone() };
+        assert_eq!(base_and_reads(&kept, Some(&doc), &other), (red, 0), "another roughness, emission and base color");
+        for (alpha, base) in [(0.25, red), (0.0, white)] {
+            let faded = SurfaceMaterial { base_color: Some([1.0, 1.0, 1.0, alpha]), ..surface.clone() };
+            let before = TEXTURES_READ.with(std::cell::Cell::get);
+            let found = averages_in(&kept, Some(&doc), &faded);
+            assert_eq!(TEXTURES_READ.with(std::cell::Cell::get), before, "reads at base alpha {alpha}");
+            assert_eq!(found.base.map(|v| (v * 255.0).round()), base, "color at base alpha {alpha}");
+            assert!((found.shown - alpha).abs() < f32::EPSILON, "coverage at base alpha {alpha}");
+            let plain = SurfaceMaterial { maps: Default::default(), ..faded };
+            let shown = averages_in(&kept, None, &plain).shown;
+            assert!((shown - alpha).abs() < f32::EPSILON, "coverage without textures at base alpha {alpha}");
+        }
+        assert_eq!(base_and_reads(&kept, None, &surface).0, white, "no image");
+        map(&mut doc, &mut surface, Role::BaseColor, one_pixel([0, 0, 255, 255]));
+        assert_eq!(base_and_reads(&kept, Some(&doc), &surface), (blue, 1), "another image");
+    }
+
+    /// A surface stays until as many others as the list holds have been drawn since its last draw.
+    #[test]
+    fn averages_keep_the_surfaces_drawn_last() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { alpha: MaterialAlpha::Mask, alpha_cutoff: 1.0, ..Default::default() };
+        map(&mut doc, &mut surface, Role::BaseColor, one_pixel([255, 0, 0, 255]));
+        let middle = KEPT_AVERAGES / 2;
+        for (others, again, reads) in [(KEPT_AVERAGES - 1, None, 0), (KEPT_AVERAGES, None, 1), (KEPT_AVERAGES, Some(middle), 0)] {
+            let kept = Mutex::new(vec![]);
+            base_and_reads(&kept, Some(&doc), &surface);
+            for i in 0..others {
+                if again == Some(i) {
+                    base_and_reads(&kept, Some(&doc), &surface);
+                }
+                let other = SurfaceMaterial { alpha_cutoff: i as f32 / KEPT_AVERAGES as f32, ..surface.clone() };
+                base_and_reads(&kept, Some(&doc), &other);
+            }
+            let (_, read) = base_and_reads(&kept, Some(&doc), &surface);
+            assert_eq!(read, reads, "after {others} others, drawn again before {again:?}");
+            assert_eq!(kept.lock().unwrap().len(), KEPT_AVERAGES, "cache size after {others} others");
         }
     }
 }

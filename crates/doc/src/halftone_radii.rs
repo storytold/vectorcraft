@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::limits::FORMAT_VERSION;
 use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
-use crate::{Appearance, Document, Effect, Node, NodeKind, RepeatKind};
+use crate::{Appearance, ChangedMasks, Document, Effect, Node, NodeKind, RepeatKind};
 
 /// The first document version whose Color Halftone radii are in pixels.
 const PIXEL_RADII_SINCE: u32 = 3;
@@ -61,20 +61,21 @@ impl Document {
     /// `fix` each effect `id` in the art, symbols, patterns (and the one being edited as it was),
     /// graph designs, opacity masks, Shaper edits, graphic styles and brush definitions.
     pub(crate) fn each_effect(&mut self, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
+        let mut masks = ChangedMasks::default();
         for l in &mut self.layers {
-            node(l, id, fix);
+            node(l, id, fix, &mut masks);
         }
         for s in &mut self.symbols {
-            node(&mut s.art, id, fix);
+            node(&mut s.art, id, fix, &mut masks);
         }
         // Pattern editing is saved with the pattern as it was, which Cancel puts back.
         for p in self.patterns.iter_mut().chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut())) {
             for a in &mut p.art {
-                node(a, id, fix);
+                node(a, id, fix, &mut masks);
             }
         }
         for g in &mut self.graph_designs {
-            node(&mut g.art, id, fix);
+            node(&mut g.art, id, fix, &mut masks);
         }
         if self.graphic_styles.iter().any(|s| has_effect(&s.appearance, id)) {
             for s in self.graphic_styles.iter_mut() {
@@ -103,53 +104,24 @@ impl Document {
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(patterns.flat_map(|p| p.art.iter()))
             .chain(self.graph_designs.iter().map(|g| &g.art));
-        roots.any(|n| any_object(n, test))
+        let mut seen = HashSet::new();
+        roots.any(|n| any_object(n, test, &mut seen))
     }
 }
 
-/// Does any object of `n`'s subtree, its opacity masks included, pass `test`?
-fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool) -> bool {
+/// Does any object of `n`'s subtree pass `test`, its opacity masks included except those in `seen`? Adds the masks
+/// it looks in to `seen`. The trees must stay in memory and unchanged while one `seen` is used.
+fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool, seen: &mut HashSet<*const Node>) -> bool {
     test(n)
-        || n.extras().mask.as_ref().is_some_and(|m| any_object(&m.art, test))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| any_object(c, test)))
+        || n.extras().mask.as_ref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && any_object(&m.art, test, seen))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| any_object(c, test, seen)))
 }
 
 /// `fix` each object of `n`'s subtree, its opacity masks included, that passes `test`. Only those
-/// objects and the ones they are in are copied: a save shares the rest with the open document.
-pub(crate) fn fix_objects(n: &mut Arc<Node>, test: &dyn Fn(&Node) -> bool, fix: &mut dyn FnMut(&mut Node)) {
-    let mut found = HashSet::new();
-    if find_objects(n, test, &mut found) {
-        fix_found(n, &found, test, fix);
-    }
-}
-
-/// Add the objects of `n`'s subtree that pass `test`, and the ones they are in, to `found`.
-/// Returns `true` when there is any.
-fn find_objects(n: &Arc<Node>, test: &dyn Fn(&Node) -> bool, found: &mut HashSet<*const Node>) -> bool {
-    let mut any = test(n);
-    for c in n.extras().mask.iter().map(|m| &m.art).chain(n.children().into_iter().flatten()) {
-        any |= find_objects(c, test, found);
-    }
-    if any {
-        found.insert(Arc::as_ptr(n));
-    }
-    any
-}
-
-fn fix_found(n: &mut Arc<Node>, found: &HashSet<*const Node>, test: &dyn Fn(&Node) -> bool, fix: &mut dyn FnMut(&mut Node)) {
-    if !found.contains(&Arc::as_ptr(n)) {
-        return;
-    }
-    let n = Arc::make_mut(n);
-    if test(n) {
-        fix(n);
-    }
-    if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-        fix_found(&mut m.art, found, test, fix);
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        fix_found(c, found, test, fix);
-    }
+/// objects and the ones they are in are copied: a save shares the rest with the open document. `masks` is for all
+/// calls with the same `test` and `fix` ([`crate::edit_branches_where`]).
+pub(crate) fn fix_objects(n: &mut Arc<Node>, test: &dyn Fn(&Node) -> bool, fix: &mut dyn FnMut(&mut Node), masks: &mut ChangedMasks) {
+    crate::edit_branches_where(n, &|n: &Node| test(n), &mut |n: &mut Node| fix(n), masks);
 }
 
 impl StyleLibrary {
@@ -158,8 +130,9 @@ impl StyleLibrary {
         for s in &mut self.styles {
             appearance(&mut s.appearance, id, fix);
         }
+        let mut masks = ChangedMasks::default();
         for a in self.patterns.iter_mut().flat_map(|p| &mut p.art) {
-            node(a, id, fix);
+            node(a, id, fix, &mut masks);
         }
         for b in &mut self.brushes {
             brushes(b, id, fix);
@@ -253,9 +226,9 @@ fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
 /// stored boundary effects, its opacity masks and its Shaper edits (copying only what changes).
 /// A Color Halftone on a type path or in a Repeater's stored list keeps its radius: both hold it in
 /// pixels in every document version, also in the version 2 documents that VectorCraft 0.26 and
-/// 0.27 save for older apps.
-fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
-    fix_objects(n, &|n| object_any(n, id, &|_| true), &mut |n| object(n, id, fix));
+/// 0.27 save for older apps. `masks` is for all calls with the same `id` and `fix`.
+fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect), masks: &mut ChangedMasks) {
+    fix_objects(n, &|n| object_any(n, id, &|_| true), &mut |n| object(n, id, fix), masks);
 }
 
 /// [`node`] for `n` itself, without its opacity mask and the objects in it.
@@ -334,12 +307,12 @@ mod tests {
         let (masked, plain) = (group(2, vec![]).with_mask(Some(Box::new(mask))), group(3, vec![Arc::new(group(4, vec![]))]));
         let before = Arc::new(group(5, vec![Arc::new(masked), Arc::new(plain)]));
         let mut after = before.clone();
-        node(&mut after, HALFTONE, &mut |e| e.params[RADIUS] = json!(9.0));
+        node(&mut after, HALFTONE, &mut |e| e.params[RADIUS] = json!(9.0), &mut ChangedMasks::default());
         let in_mask = |n: &Node| radius(&n.children().unwrap()[0].extras().mask.as_ref().unwrap().art.appearance.effects[0]);
         assert_eq!((in_mask(&before), in_mask(&after)), (8.0, 9.0));
         assert!(Arc::ptr_eq(&before.children().unwrap()[1], &after.children().unwrap()[1]), "the group without one");
         let mut same = after.clone();
-        node(&mut same, "blur.gaussian", &mut |_| panic!("no such effect"));
+        node(&mut same, "blur.gaussian", &mut |_| panic!("no such effect"), &mut ChangedMasks::default());
         assert!(Arc::ptr_eq(&same, &after));
     }
 

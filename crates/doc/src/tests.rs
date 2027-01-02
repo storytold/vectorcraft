@@ -2,6 +2,7 @@ use super::*;
 use craft_geom::shapes;
 
 mod lookups;
+mod shared_masks;
 mod slices;
 mod units;
 

@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use memchr::memmem;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, PerspectiveAttachment};
+use vectorcraft_doc::{ChangedMasks, Document, Node, PerspectiveAttachment};
 
 use super::document::own_data;
 use super::ops::Dictionaries;
@@ -562,36 +562,26 @@ pub(crate) fn scale_perspective(doc: &mut Document, k: f64) {
     if !kept {
         doc.unknown.remove(GRID_KEY);
     }
-    for layer in &mut doc.layers {
-        scale_depths(layer, kept.then_some(k));
-    }
+    scale_depths(&mut doc.layers, kept.then_some(k));
 }
 
-/// The depths of `n` and what it holds (opacity masks included) times `k`, or, with `None`, no
+/// The depths of the objects in `layers` (opacity masks included) times `k`, or, with `None`, no
 /// planes. An object that would be farther than [`MAX_DEPTH`] from its plane's first place is on no
 /// plane, as one read at that size ([`Grid::depth`]). Only the objects on the way to one on a plane
-/// are copied.
-fn scale_depths(n: &mut Arc<Node>, k: Option<f64>) {
-    let mut holds = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= c.extras().perspective.is_some());
-    if !holds {
-        return;
-    }
-    fn scale(n: &mut Node, k: Option<f64>) {
-        if let Some(extras) = n.extras_if_any() {
-            match (&mut extras.perspective, k) {
-                (Some(at), Some(k)) if (at.depth * k).abs() <= MAX_DEPTH => at.depth *= k,
-                (at, _) => *at = None,
-            }
-            if let Some(mask) = &mut extras.mask {
-                scale(Arc::make_mut(&mut mask.art), k);
-            }
+/// are copied. Objects that share an opacity mask go on sharing it.
+fn scale_depths(layers: &mut [Arc<Node>], k: Option<f64>) {
+    let on_plane = |n: &Node| n.extras().perspective.is_some();
+    let mut scale = |n: &mut Node| {
+        let Some(extras) = n.extras_if_any() else { return };
+        match (&mut extras.perspective, k) {
+            (Some(at), Some(k)) if (at.depth * k).abs() <= MAX_DEPTH => at.depth *= k,
+            (at, _) => *at = None,
         }
-        for c in n.children_mut().into_iter().flatten() {
-            scale(Arc::make_mut(c), k);
-        }
+    };
+    let mut masks = ChangedMasks::default();
+    for layer in layers {
+        vectorcraft_doc::edit_branches_where(layer, &on_plane, &mut scale, &mut masks);
     }
-    scale(Arc::make_mut(n), k);
 }
 
 /// Put each group and compound path in `n` whose objects all lie on one plane at one depth on that

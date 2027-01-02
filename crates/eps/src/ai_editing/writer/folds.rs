@@ -74,7 +74,8 @@ impl Fold {
         if !sizes.iter().all(|v| v.is_finite() && *v > 0.0) || !(cell.x0.is_finite() && cell.y0.is_finite()) {
             return None;
         }
-        if def.art.iter().any(|n| depth(n) >= vectorcraft_doc::MAX_DEPTH) {
+        let mut masks = HashMap::new();
+        if def.art.iter().any(|n| depth(n, &mut masks) >= vectorcraft_doc::MAX_DEPTH) {
             return None;
         }
         let slack = SLACK.min(1e-4 * cell.width().min(cell.height()));
@@ -175,16 +176,16 @@ fn measured(n: &Node) -> bool {
 fn objects<'a>(n: &'a Node, doc: &'a Document, level: u32, counted: &mut HashMap<(&'a str, u32), usize>) -> usize {
     let mut total = 0usize;
     let mut used = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        total += 1;
+    vectorcraft_doc::swatches::walk_with_mask_uses([n], &mut |c, uses| {
+        total = total.saturating_add(uses);
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
-            used.push(symbol.as_str());
+            used.push((symbol.as_str(), uses));
         }
     });
     if level >= MAX_NEST {
         return total;
     }
-    for name in used {
+    for (name, uses) in used {
         let count = match counted.get(&(name, level)) {
             Some(&count) => count,
             None => {
@@ -193,15 +194,25 @@ fn objects<'a>(n: &'a Node, doc: &'a Document, level: u32, counted: &mut HashMap
                 count
             }
         };
-        total = total.saturating_add(count);
+        total = total.saturating_add(count.saturating_mul(uses));
     }
     total
 }
 
-/// How many levels of objects `n` holds, itself and its opacity masks' art included.
-fn depth(n: &Node) -> usize {
-    let members = n.children().into_iter().flatten().map(|c| depth(c)).max().unwrap_or(0);
-    1 + members.max(n.extras().mask.as_ref().map_or(0, |m| depth(&m.art)))
+/// How many levels of objects `n` holds, itself and its opacity masks' art included. `masks` keeps the levels
+/// of the art of each mask, by the address of the art, which stays in memory and unchanged.
+fn depth(n: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
+    let members = n.children().into_iter().flatten().map(|c| depth(c, masks)).max().unwrap_or(0);
+    let Some(mask) = n.extras().mask.as_ref() else { return 1 + members };
+    let levels = match masks.get(&Arc::as_ptr(&mask.art)) {
+        Some(&levels) => levels,
+        None => {
+            let levels = depth(&mask.art, masks);
+            masks.insert(Arc::as_ptr(&mask.art), levels);
+            levels
+        }
+    };
+    1 + members.max(levels)
 }
 
 /// Does `a` moved by `d` draw what `b` draws, their points at most `slack` apart? For objects
@@ -327,7 +338,32 @@ fn covers(i: &AppearanceItem) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Affine, NodeExtras, Vec2, same_extras};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use vectorcraft_doc::shared_mask_art::{LEVELS, rows};
+    use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+
+    use super::{Affine, NodeExtras, Vec2, depth, objects, same_extras};
+
+    /// The art of an opacity mask counts for each object that has the mask, with the art of the symbols in it.
+    /// Masks that are in one another by sharing do not take a count for each way into them.
+    #[test]
+    fn tile_art_counts_the_objects_of_shared_masks_for_each_use() {
+        let mut doc = Document::new(100.0, 100.0);
+        let parts = (0..2).map(|_| Arc::new(Node::group(doc.alloc_id(), vec![]))).collect();
+        let art = Arc::new(Node::group(doc.alloc_id(), parts));
+        doc.symbols.push(Symbol { name: "Dots".into(), art, dynamic: false });
+        let dots = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+        // A group and the two objects with the masks, at each level, and the instance with the three objects of
+        // its symbol.
+        let uses = 1usize << LEVELS;
+        let wants = [(3 * (uses - 1) + 4 * uses, 2 * LEVELS + 1), (3 + 4 * 2, 3), (1 + 4, 2)];
+        for (row, want) in rows(&mut doc, &dots).iter().zip(wants) {
+            let found = (objects(&row.art, &doc, 0, &mut HashMap::new()), depth(&row.art, &mut HashMap::new()));
+            assert_eq!(found, want, "{}: objects and levels", row.name);
+        }
+    }
 
     #[test]
     fn same_extras_ignores_port_axes() {

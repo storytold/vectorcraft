@@ -37,8 +37,8 @@ use crate::inline::InlineSizes;
 use crate::source_icc::{InkSource, note_inks, watch_inks};
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
-    Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared, Symbol,
-    SymbolNineSlice,
+    Appearance, AppearanceItem, ChangedMasks, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared,
+    Symbol, SymbolNineSlice,
 };
 
 mod baked;
@@ -589,15 +589,9 @@ fn collected_prefix(key: &str) -> Option<String> {
     PREPARED.with_borrow(|reads| Some(reads.as_ref()?.collected.as_ref()?.get(key)?.as_ref()?.resource_prefix(key)))
 }
 
-/// `n` and every descendant, opacity-mask art included.
+/// `n` and every descendant, opacity-mask art included. The art of a mask that objects share is visited once.
 fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
-    f(n);
-    if let Some(m) = &n.extras().mask {
-        walk_all(&m.art, f);
-    }
-    for c in n.children().into_iter().flatten() {
-        walk_all(c, f);
-    }
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), f);
 }
 
 /// The roots of `d`'s art: layers, symbol definitions, graph designs, pattern swatches and
@@ -623,10 +617,11 @@ pub(crate) fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>
 
 impl Document {
     /// Visit every placed document: in the layers, then in symbol definitions and pattern
-    /// swatches, opacity-mask art included.
+    /// swatches, opacity-mask art included. One in a mask that objects share is visited once.
     pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a Node, &'a PlacedDocument)) {
+        let mut seen = HashSet::new();
         for root in roots(self) {
-            walk_all(root, &mut |n| {
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     f(n, p);
                 }
@@ -636,8 +631,10 @@ impl Document {
 
     /// Does the document hold a placed document anywhere?
     pub fn has_placed(&self) -> bool {
-        let mut any = false;
-        self.visit_placed(|_, _| any = true);
+        let (mut any, mut seen) = (false, HashSet::new());
+        for root in roots(self) {
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| any |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+        }
         any
     }
 
@@ -1897,10 +1894,10 @@ impl ReadDocument {
     }
 
     /// Visit the placed documents in the art and in the symbols, graph designs, patterns and stored brushes
-    /// of the file, opacity-mask art included.
+    /// of the file, opacity-mask art included. One in a mask that objects share is visited for each of them.
     pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a PlacedDocument)) {
         for art in self.art_and_resources() {
-            walk_all(art, &mut |n| {
+            crate::swatches::walk_with_masks(art, &mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     f(p);
                 }
@@ -1911,8 +1908,10 @@ impl ReadDocument {
     /// Whether [`Self::visit_placed`] visits any.
     pub fn places_files(&self) -> bool {
         *self.caches.places_files.get_or_init(|| {
-            let mut any = false;
-            self.visit_placed(|_| any = true);
+            let (mut any, mut seen) = (false, HashSet::new());
+            for art in self.art_and_resources() {
+                crate::swatches::walk_with_masks_once(art, &mut seen, &mut |n| any |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+            }
             any
         })
     }
@@ -3611,14 +3610,32 @@ fn art_id() -> crate::NodeId {
     crate::NodeId(0)
 }
 
-/// Visit `n` and every descendant (opacity-mask art included) mutably.
+/// Visit `n` and every descendant (opacity-mask art included) mutably. `f` runs once for each object in an
+/// opacity mask that objects share, and they go on sharing the mask.
 pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
+    each_mut_with(n, &mut ChangedMasks::default(), f);
+}
+
+/// [`each_mut`] for one tree of a pass over several, with `masks` for all of them.
+pub(crate) fn each_mut_with(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(&mut Node)) {
     f(n);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        each_mut(Arc::make_mut(&mut m.art), f);
+        if let Some(art) = Arc::get_mut(&mut m.art) {
+            // No other object has this art, so it is changed without a copy.
+            each_mut_with(art, masks, f);
+        } else {
+            let art = masks.changed(&m.art, |art, masks| {
+                let mut art = (**art).clone();
+                each_mut_with(&mut art, masks, f);
+                Some(Arc::new(art))
+            });
+            if let Some(art) = art {
+                m.art = art;
+            }
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        each_mut(Arc::make_mut(c), f);
+        each_mut_with(Arc::make_mut(c), masks, f);
     }
 }
 
@@ -3683,11 +3700,11 @@ pub fn rename_with_carried_brushes(n: &mut Node, prefix: &str, names: &BTreeMap<
 /// shared.
 pub fn name_joined_brushes(n: &mut Arc<Node>, names: &CarriedBrushes) {
     let mut any = false;
-    walk_all(n, &mut |c| any |= brushed_strokes(c).any(|s| s.brush_placement.is_some()));
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| any |= brushed_strokes(c).any(|s| s.brush_placement.is_some()));
     if !any {
         return;
     }
-    each_mut(Arc::make_mut(n), &mut |c| {
+    each_mut_with(Arc::make_mut(n), &mut ChangedMasks::default(), &mut |c| {
         if c.extras().laid_out_in.is_some() {
             c.extras_mut().laid_out_in = None;
         }
@@ -3851,9 +3868,9 @@ pub fn strokes_mut(n: &mut Node) -> impl Iterator<Item = &mut crate::StrokeLayer
 /// Whether `n` refers to an image, a symbol, a pattern, a placed file or another resource that
 /// [`rename`] names.
 pub fn uses_resources(n: &Node) -> bool {
-    let mut renamed = n.clone();
-    rename(&mut renamed, RESOURCE_PREFIX);
-    renamed != *n
+    let mut named = false;
+    map_resources(&mut n.clone(), &mut |_, resource| named |= resource != Resource::BrushOwner);
+    named
 }
 
 /// Does art `n` name an image, a symbol, a pattern, a font or a placed file of a file that is placed in
@@ -3905,7 +3922,7 @@ fn rename_resources(n: &mut Node, prefix: &str, brushes: BrushNames<'_>) {
             stroke.brush_placement = None;
         }
     };
-    each_mut(n, &mut |n| strokes_mut(n).for_each(name_brush));
+    each_mut_with(n, &mut ChangedMasks::default(), &mut |n| strokes_mut(n).for_each(name_brush));
 }
 
 /// What a name in art that [`map_resources`] visits is.
@@ -3921,9 +3938,10 @@ enum Resource {
 
 /// Calls `f` with each name by which `n`, its members and their opacity masks refer to a resource of
 /// the document, to change it. The paints that a graph keeps for its marks and labels and the
-/// appearances that a Shaper group keeps for its faces and edges count too.
+/// appearances that a Shaper group keeps for its faces and edges count too. A mask that objects share is
+/// visited once, and they go on sharing it.
 fn map_resources(n: &mut Node, f: &mut dyn FnMut(&mut String, Resource)) {
-    each_mut(n, &mut |n| {
+    each_mut_with(n, &mut ChangedMasks::default(), &mut |n| {
         let mut paint = |p: &mut Paint| {
             if let Paint::Pattern { pattern, .. } = p {
                 f(pattern, Resource::Named);

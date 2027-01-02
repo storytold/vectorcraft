@@ -868,6 +868,44 @@ pub fn walk_with_masks_once<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f:
     }
 }
 
+/// Visit each object of `roots` and of the opacity masks in them once, with the number of times that
+/// [`walk_with_masks`] visits it from those roots, at most [`usize::MAX`]: the art of a mask that objects share
+/// counts for each of them. The art of a mask comes after every object that has it, so this is not the order of
+/// [`walk_with_masks`].
+pub fn walk_with_mask_uses<'a>(roots: impl IntoIterator<Item = &'a Node>, f: &mut dyn FnMut(&'a Node, usize)) {
+    /// Add the art of the masks in `n` to `arts`, each once and after the art of the masks in it.
+    fn arts_in<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, arts: &mut Vec<&'a Arc<Node>>) {
+        n.walk(&mut |c| {
+            if let Some(mask) = c.extras().mask.as_deref()
+                && seen.insert(Arc::as_ptr(&mask.art))
+            {
+                arts_in(&mask.art, seen, arts);
+                arts.push(&mask.art);
+            }
+        });
+    }
+    /// Visit `n`'s tree for `times` uses of it, which count for the masks in it too.
+    fn visit<'a>(n: &'a Node, times: usize, uses: &mut HashMap<*const Node, usize>, f: &mut dyn FnMut(&'a Node, usize)) {
+        n.walk(&mut |c| {
+            f(c, times);
+            if let Some(mask) = c.extras().mask.as_deref() {
+                let held = uses.entry(Arc::as_ptr(&mask.art)).or_default();
+                *held = held.saturating_add(times);
+            }
+        });
+    }
+    let (mut seen, mut arts, mut uses) = (HashSet::new(), vec![], HashMap::new());
+    for root in roots {
+        arts_in(root, &mut seen, &mut arts);
+        visit(root, 1, &mut uses, f);
+    }
+    // From the last one back, every object that has a mask is visited before the art of the mask.
+    for art in arts.into_iter().rev() {
+        let times = uses.get(&Arc::as_ptr(art)).copied().unwrap_or_default();
+        visit(art, times, &mut uses, f);
+    }
+}
+
 /// [`Document::map_solid_paints`] for art a document keeps outside its trees, such as the art of a
 /// brush: `f` applied to the linkable colors of `n` and its subtree (opacity masks included). Only
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.
@@ -937,6 +975,100 @@ mod tests {
             walk_with_masks_once(root, &mut seen, &mut |n| visited.push(n.id.0));
         }
         assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
+    }
+
+    /// Shared masks in one another through `levels` levels, with an empty group in the innermost mask.
+    fn nested_shared_masks(doc: &mut Document, levels: usize) -> Node {
+        let innermost = Node::group(doc.alloc_id(), vec![]);
+        crate::shared_mask_art::nested(doc, innermost, levels)
+    }
+
+    /// An edit of a document changes each object of a shared mask once, and the objects that share the mask share
+    /// the changed art.
+    #[test]
+    fn an_edit_changes_shared_nested_masks_once_and_keeps_them_shared() {
+        let levels = 24;
+        let mut doc = Document::new(100.0, 100.0);
+        let group = Arc::new(nested_shared_masks(&mut doc, levels));
+        doc.layers = vec![group.clone()];
+        let mut edited = vec![];
+        doc.edit_nodes_where(
+            |_| true,
+            |n| {
+                edited.push(n.id);
+                n.name = Some("Edited".into());
+            },
+        );
+        // Each level has a group and its two members, and the innermost mask has one group.
+        assert_eq!(edited.len(), 3 * levels + 1);
+        assert_eq!(edited.iter().collect::<HashSet<_>>().len(), edited.len());
+
+        let mask_of = |n: &Node| n.extras().mask.as_ref().map(|m| m.art.clone()).unwrap();
+        let members = doc.layers[0].children().unwrap();
+        let (first, second) = (mask_of(&members[0]), mask_of(&members[1]));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.name.as_deref(), Some("Edited"));
+        assert_eq!(mask_of(&group.children().unwrap()[0]).name, None, "the art before the edit stays as it was");
+    }
+
+    /// The art of a shared mask counts for each object that has it. Counting it takes one look at each mask, so masks
+    /// in one another do not double the work, and a total too large to count stays at the largest count.
+    #[test]
+    fn the_count_with_masks_looks_at_a_shared_mask_once() {
+        use std::cell::Cell;
+
+        let levels = 24;
+        let mut doc = Document::new(100.0, 100.0);
+        let art = nested_shared_masks(&mut doc, levels);
+        let looks = Cell::new(0);
+        let counted = art.total_with_masks(&|_| {
+            looks.set(looks.get() + 1);
+            1
+        });
+        assert_eq!(looks.get(), 3 * levels + 1);
+        // Each level has three objects of its own and the art of its mask twice.
+        let expected = (0..levels).fold(1, |inside, _| 3 + 2 * inside);
+        assert_eq!(counted, expected);
+        assert_eq!(art.count_with_masks(), expected);
+
+        let past_the_largest = nested_shared_masks(&mut doc, usize::BITS as usize + 1);
+        assert_eq!(past_the_largest.count_with_masks(), usize::MAX);
+    }
+
+    /// A search of a document asks about each object of a shared mask once, also when masks nest in one another, and
+    /// asks about no object after the one it finds.
+    #[test]
+    fn any_node_checks_shared_nested_masks_once_and_stops_on_a_match() {
+        use std::cell::Cell;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let masked = |id, mask: &OpacityMask| Arc::new(Node::group(id, vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let levels = 3;
+        let mut mask = OpacityMask::new(Node::group(doc.alloc_id(), vec![]), true);
+        for _ in 1..levels {
+            let children = vec![masked(doc.alloc_id(), &mask), masked(doc.alloc_id(), &mask)];
+            mask = OpacityMask::new(Node::group(doc.alloc_id(), children), true);
+        }
+        doc.add_layer(None);
+        let top = [masked(doc.alloc_id(), &mask), masked(doc.alloc_id(), &mask)];
+        for (layer, object) in doc.layers.iter_mut().zip(top) {
+            Arc::make_mut(layer).children_mut().unwrap().push(object);
+        }
+
+        let nodes_per_level = 1 + 2; // The mask's art root and the two objects that use it.
+        let calls = Cell::new(0);
+        assert!(!doc.any_node(|_| {
+            calls.set(calls.get() + 1);
+            false
+        }));
+        assert_eq!(calls.get(), doc.layers.len() + levels * nodes_per_level);
+
+        calls.set(0);
+        assert!(doc.any_node(|_| {
+            calls.set(calls.get() + 1);
+            true
+        }));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

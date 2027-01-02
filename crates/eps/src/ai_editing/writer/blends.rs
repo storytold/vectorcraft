@@ -42,8 +42,10 @@ use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, GradientS
 use vectorcraft_doc::blend::{blend_expand, blend_matches, blend_spine, blend_steps, blend_steps_settled, member_pairs_of, pin_spine};
 use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, FillLayer, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer, TextKind, TextObject};
+use vectorcraft_doc::swatches::walk_with_masks_once;
+use vectorcraft_doc::{
+    AppearanceItem, ChangedMasks, ColorMode, Document, FillLayer, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer, TextKind, TextObject,
+};
 
 use super::paints::curve_as_stops;
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
@@ -371,7 +373,7 @@ impl Writer<'_> {
         let outer = (std::mem::replace(&mut self.full_size, counted), std::mem::replace(&mut self.full_size_drawn, self.drawn));
         // Its strokes and effects are scaled here, and those of its unlinked opacity masks where the
         // masks are written ([`Self::mask_art_in_layer`]).
-        crate::ai_editing::unmark_design_copies(&mut art);
+        crate::ai_editing::unmark_design_copies(&mut art, &mut ChangedMasks::default());
         crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale, true);
         self.node(&art);
         (self.full_size, self.full_size_drawn) = outer;
@@ -656,7 +658,8 @@ fn copies_read_back(n: &Node, by: f64) -> bool {
 }
 
 /// The objects [`counted_at_full_size`] finds, by id: each as it is at its own size, or `None` where
-/// two of them have the same id, which are then drawn at the canvas's scale.
+/// two of them have the same id, which are then drawn at the canvas's scale. An object in an opacity mask that
+/// several objects share is one object.
 pub(in crate::ai_editing) type FullSize = HashMap<NodeId, Option<Arc<Node>>>;
 
 /// The objects in `art` (of `doc`, at its own size), opacity masks' art included, whose blends are
@@ -676,14 +679,27 @@ pub(in crate::ai_editing) fn counted_at_full_size(
     files: &mut FileBlends,
     k: f64,
 ) -> FullSize {
+    /// The answers of `walk` for the art of opacity masks, by its address: `art` stays in memory and unchanged.
+    type Masks = HashMap<*const Node, bool>;
     /// Does an object that holds `n` draw it at the document's own size?
-    fn walk(n: &Arc<Node>, doc: &Document, symbols: &HashSet<String>, files: &mut FileBlends, k: f64, out: &mut FullSize) -> bool {
+    fn walk(n: &Arc<Node>, doc: &Document, symbols: &HashSet<String>, files: &mut FileBlends, k: f64, out: &mut FullSize, masks: &mut Masks) -> bool {
         let mut holds = false;
         for c in n.children().into_iter().flatten() {
-            holds |= walk(c, doc, symbols, files, k, out);
+            holds |= walk(c, doc, symbols, files, k, out, masks);
         }
         // `n`'s own mask is written with `n`, not drawn with its art.
-        let masked = n.extras().mask.as_ref().is_some_and(|mask| walk(&mask.art, doc, symbols, files, k, out) || !mask.linked);
+        let mut masked = false;
+        if let Some(mask) = n.extras().mask.as_ref() {
+            let art = Arc::as_ptr(&mask.art);
+            masked = match masks.get(&art) {
+                Some(&drawn) => drawn,
+                None => {
+                    let drawn = walk(&mask.art, doc, symbols, files, k, out, masks);
+                    masks.insert(art, drawn);
+                    drawn
+                }
+            } || !mask.linked;
+        }
         let full = match &n.kind {
             NodeKind::Blend { .. } => holds || !same_steps_scaled(&n.kind, k),
             NodeKind::Envelope { .. } => holds || bends_tiles(n),
@@ -696,9 +712,9 @@ pub(in crate::ai_editing) fn counted_at_full_size(
         }
         full || holds || masked || matches!(n.kind, NodeKind::Blend { .. }) || symbols_shown(n).any(|s| symbols.contains(s))
     }
-    let mut out = FullSize::new();
+    let (mut out, mut masks) = (FullSize::new(), Masks::new());
     for n in art {
-        walk(n, doc, symbols, files, k, &mut out);
+        walk(n, doc, symbols, files, k, &mut out, &mut masks);
     }
     out
 }
@@ -749,13 +765,17 @@ impl FileBlends {
 /// masks too, or a symbol's art ([`symbols_shown`]), another placed document or an envelope's pattern
 /// tiles ([`bends_tiles`]), which aren't looked into? Looks no further than the first of these.
 fn needs_full_size(n: &Node) -> bool {
-    #[cfg(test)]
-    FILE_OBJECTS_LOOKED_AT.with(|c| c.set(c.get() + 1));
-    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_))
-        || bends_tiles(n)
-        || symbols_shown(n).next().is_some()
-        || n.extras().mask.as_ref().is_some_and(|mask| !mask.linked || needs_full_size(&mask.art))
-        || n.children().into_iter().flatten().any(|c| needs_full_size(c))
+    /// `seen`: the art of the opacity masks looked at.
+    fn needs(n: &Node, seen: &mut HashSet<*const Node>) -> bool {
+        #[cfg(test)]
+        FILE_OBJECTS_LOOKED_AT.with(|c| c.set(c.get() + 1));
+        matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_))
+            || bends_tiles(n)
+            || symbols_shown(n).next().is_some()
+            || n.extras().mask.as_ref().is_some_and(|mask| !mask.linked || (seen.insert(Arc::as_ptr(&mask.art)) && needs(&mask.art, seen)))
+            || n.children().into_iter().flatten().any(|c| needs(c, seen))
+    }
+    needs(n, &mut HashSet::new())
 }
 
 /// The names of the symbols of `doc` with 9-slice guides, whose corners keep the size of the art, and
@@ -770,7 +790,7 @@ pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, shaped: &HashS
     let mut todo: Vec<&str> = vec![];
     for s in &doc.symbols {
         let mut holds = doc.symbol_nine_slice(&s.name).is_some() || shaped.contains(&s.name);
-        walk_with_masks(&s.art, &mut |n| {
+        walk_with_masks_once(&s.art, &mut HashSet::new(), &mut |n| {
             holds |= match &n.kind {
                 NodeKind::Blend { .. } => true,
                 NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
@@ -796,7 +816,8 @@ pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, shaped: &HashS
 
 /// Gives the live objects in `art` that have the id of another one there (9-slice guides draw an
 /// object once in each cell, and a repeat once for each copy) ids of their own where `counted` has
-/// that id, so [`counted_at_full_size`] finds each. True when it changed any.
+/// that id, so [`counted_at_full_size`] finds each. An object in an opacity mask that several objects share
+/// counts once, and they go on sharing the mask. True when it changed any.
 fn tell_apart(art: &mut Arc<Node>, counted: &FullSize) -> bool {
     fn shared(n: &Node, counted: &FullSize) -> bool {
         let live = matches!(
@@ -806,8 +827,15 @@ fn tell_apart(art: &mut Arc<Node>, counted: &FullSize) -> bool {
         live && counted.contains_key(&n.id)
     }
     /// `used`: every id in the art; `met`: those of the shared ids passed; `next`: above the ids left
-    /// to give.
-    fn renumber(n: &mut Arc<Node>, counted: &FullSize, used: &mut HashSet<NodeId>, met: &mut HashSet<NodeId>, next: &mut u64) {
+    /// to give; `masks`: the changed art of the opacity masks passed.
+    fn renumber(
+        n: &mut Arc<Node>,
+        counted: &FullSize,
+        used: &mut HashSet<NodeId>,
+        met: &mut HashSet<NodeId>,
+        next: &mut u64,
+        masks: &mut ChangedMasks,
+    ) {
         let n = Arc::make_mut(n);
         if shared(n, counted) && !met.insert(n.id) {
             while *next > 0 {
@@ -819,21 +847,28 @@ fn tell_apart(art: &mut Arc<Node>, counted: &FullSize) -> bool {
             }
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            renumber(&mut mask.art, counted, used, met, next);
+            let changed = masks.changed(&mask.art, |art, masks| {
+                let mut art = art.clone();
+                renumber(&mut art, counted, used, met, next, masks);
+                Some(art)
+            });
+            if let Some(changed) = changed {
+                mask.art = changed;
+            }
         }
         for c in n.children_mut().into_iter().flatten() {
-            renumber(c, counted, used, met, next);
+            renumber(c, counted, used, met, next, masks);
         }
     }
     let (mut used, mut met, mut twice) = (HashSet::new(), HashSet::new(), false);
-    walk_with_masks(art, &mut |n| {
+    walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
         used.insert(n.id);
         twice |= shared(n, counted) && !met.insert(n.id);
     });
     if twice {
         met.clear();
         let mut next = u64::MAX;
-        renumber(art, counted, &mut used, &mut met, &mut next);
+        renumber(art, counted, &mut used, &mut met, &mut next, &mut ChangedMasks::default());
     }
     twice
 }
@@ -1063,6 +1098,50 @@ mod tests {
     use super::super::SYMBOL_LIMIT;
     use super::*;
     use crate::import::blend_work;
+
+    /// An envelope that bends pattern tiles, in shared opacity masks, is found once and keeps the masks shared.
+    /// One that is there twice, in masks of their own too, gets an id for each.
+    #[test]
+    fn art_drawn_at_full_size_is_found_and_told_apart_in_shared_masks() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let square = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(square.clone())],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+            frame: Box::default(),
+        };
+        let bent = Node::new(doc.alloc_id(), kind);
+        let twice = Node::group(doc.alloc_id(), vec![Arc::new(bent.clone()), Arc::new(bent.clone())]);
+        for (object, envelopes) in [(&square, 0), (&bent, 1), (&twice, 2)] {
+            for row in rows(&mut doc, object) {
+                let what = format!("{envelopes} envelopes, {}", row.name);
+                let mut art = Arc::new(row.art);
+                assert_eq!(needs_full_size(&art), envelopes > 0, "{what}");
+                let mut placed = Document::new(100.0, 100.0);
+                placed.symbols.push(Symbol { name: "Masked".into(), art: art.clone(), dynamic: false });
+                let mut files = FileBlends::default();
+                let symbols = symbols_at_full_size(&placed, &HashSet::new(), &mut files);
+                assert_eq!(symbols.contains("Masked"), envelopes > 0, "{what}");
+                let counted = counted_at_full_size(&placed, std::slice::from_ref(&art), &symbols, &mut files, 0.1);
+                // An id that several objects have has no object.
+                let copies = envelopes * row.copies;
+                let found: Vec<_> = counted.iter().map(|(id, n)| (*id, n.is_some())).collect();
+                assert_eq!(found, if envelopes == 0 { vec![] } else { vec![(bent.id, copies == 1)] }, "{what}");
+
+                assert_eq!(tell_apart(&mut art, &counted), copies > 1, "{what}");
+                let ids = read_each(&art, |n| matches!(n.kind, NodeKind::Envelope { .. }).then_some(n.id));
+                assert_eq!((ids.len(), ids.iter().collect::<HashSet<_>>().len()), (copies, copies), "{what}");
+                assert_eq!(shared_levels(&art), row.shared, "{what}");
+            }
+        }
+    }
 
     /// A placed file counts at full size by the art that the document shows for it: what baking made of
     /// the file's art, else the art given in its place, else the file's own.

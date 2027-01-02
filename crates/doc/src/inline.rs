@@ -32,9 +32,13 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
 
 /// Whether `art` holds a symbol instance, the art of its opacity masks included.
 pub(crate) fn holds_instances(art: &Node) -> bool {
-    matches!(art.kind, NodeKind::SymbolInstance { .. })
-        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
-        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+    /// `seen` holds the art of the masks looked in, so that one that objects share is searched once.
+    fn holds(n: &Node, seen: &mut HashSet<*const Node>) -> bool {
+        matches!(n.kind, NodeKind::SymbolInstance { .. })
+            || n.extras().mask.as_deref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && holds(&m.art, seen))
+            || n.children().into_iter().flatten().any(|c| holds(c, seen))
+    }
+    holds(art, &mut HashSet::new())
 }
 
 /// Returns a fresh name for a copy of `symbol` and adds it to `taken`. `taken` includes the names of

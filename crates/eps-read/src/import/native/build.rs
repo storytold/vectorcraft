@@ -31,7 +31,9 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
 use vectorcraft_doc::live::BlendSpacing;
-use vectorcraft_doc::{Appearance, Artboard, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape};
+use vectorcraft_doc::{
+    Appearance, Artboard, ChangedMasks, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape,
+};
 use vectorcraft_pdf::ArtPages;
 
 /// Which box of the editing copy is the page.
@@ -5271,7 +5273,8 @@ fn scale_read_document(
 ) -> HashSet<NodeId> {
     let mut placed = HashMap::new();
     if !type_made.is_empty() {
-        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut placed));
+        let mut seen = HashSet::new();
+        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut seen, &mut placed));
     }
     scale_document(doc, k, styles, own_size);
     if styles {
@@ -5284,16 +5287,13 @@ fn scale_read_document(
         scale_mask_wrap_offsets(Arc::make_mut(layer), k, own_size, true);
     }
     if !own_size || compact_masks_present(doc) {
+        let mut masks = HashMap::new();
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size, &mut masks);
         }
     }
     let enlarged = enlarged_type(doc, k, &placed);
-    if !enlarged.is_empty() {
-        for layer in &mut doc.layers {
-            put_type(Arc::make_mut(layer), &enlarged);
-        }
-    }
+    put_type(&mut doc.layers, &enlarged);
     for layer in &mut doc.layers {
         Arc::make_mut(layer).keep_strokes_in_range();
     }
@@ -5312,8 +5312,9 @@ fn scale_read_document(
 
 /// Adds to `areas` how many times the matrix of each type object of `type_made` in `n` (opacity masks
 /// included) enlarges areas, by the object's id. The labels of a graph are left out: the graph sets
-/// them in its own units and draws them through its transform.
-fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId, f64>) {
+/// them in its own units and draws them through its transform. `seen` holds the art of the masks looked at
+/// so far, while the trees stay unchanged.
+fn type_areas(n: &Node, type_made: &HashSet<NodeId>, seen: &mut HashSet<*const Node>, areas: &mut HashMap<NodeId, f64>) {
     if n.extras().graph.is_some() {
         return;
     }
@@ -5322,10 +5323,12 @@ fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId,
     {
         areas.insert(n.id, t.xf.determinant());
     }
-    if let Some(mask) = n.extras().mask.as_deref() {
-        type_areas(&mask.art, type_made, areas);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        type_areas(&mask.art, type_made, seen, areas);
     }
-    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, areas));
+    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, seen, areas));
 }
 
 /// The type on the layers of `doc` (opacity masks included) whose matrix a scale by `k` has changed
@@ -5335,8 +5338,9 @@ fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId,
 /// type flows between the frames of one with the lengths it has.
 fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMap<NodeId, TextObject> {
     let mut scaled: HashMap<NodeId, &TextObject> = HashMap::new();
+    let mut seen = HashSet::new();
     for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(layer, &mut seen, &mut |n| {
             let NodeKind::Text(t) = &n.kind else { return };
             let now = t.xf.determinant();
             if areas.get(&n.id).is_some_and(|was| (now - was * k * k).abs() <= 1e-9 * now.abs()) {
@@ -5371,24 +5375,24 @@ fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMa
     enlarged
 }
 
-/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `n`,
-/// opacity masks included.
-fn put_type(n: &mut Node, enlarged: &HashMap<NodeId, TextObject>) {
-    if let NodeKind::Text(t) = &mut n.kind
-        && let Some(large) = enlarged.get(&n.id)
-    {
-        **t = large.clone();
+/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `layers`,
+/// opacity masks included. Art without such type stays shared, and objects that share a mask share the
+/// changed one.
+fn put_type(layers: &mut [Arc<Node>], enlarged: &HashMap<NodeId, TextObject>) {
+    if enlarged.is_empty() {
+        return;
     }
-    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        // The art of a mask at its own size stays shared.
-        let mut holds = false;
-        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| holds |= enlarged.contains_key(&c.id));
-        if holds {
-            put_type(Arc::make_mut(&mut mask.art), enlarged);
+    let is_enlarged = |n: &Node| matches!(n.kind, NodeKind::Text(_)) && enlarged.contains_key(&n.id);
+    let mut put = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(large) = enlarged.get(&n.id)
+        {
+            **t = large.clone();
         }
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        put_type(Arc::make_mut(child), enlarged);
+    };
+    let mut masks = ChangedMasks::default();
+    for layer in layers {
+        vectorcraft_doc::edit_branches_where(layer, &is_enlarged, &mut put, &mut masks);
     }
 }
 
@@ -5440,74 +5444,104 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
         scale_art(art, k, false);
-        transform_unlinked_masks(art, a, document_scaling(false), false);
+        transform_unlinked_masks(art, a, document_scaling(false), false, &mut HashMap::new());
         art.keep_strokes_in_range();
         scale_mask_wrap_offsets(art, k, false, true);
         place_instances_by(&mut s.art, back);
     }
 }
 
+/// The art that [`transform_unlinked_masks`] has made of the art of opacity masks, by the address of the
+/// art before and whether the mask is linked to its object. The art before is kept with it, so that no
+/// other art gets its address.
+type MasksInUnits = HashMap<(*const Node, bool), (Arc<Node>, Arc<Node>)>;
+
 /// The art of the opacity masks in `n` that don't move with their object, which
 /// [`Node::transform`] leaves where it is, transformed by `a` with `scaling` as `n` was: a change of
-/// units moves them too.
-fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool) {
+/// units moves them too. Objects that share a mask's art share what is made of it: `masks` holds what one
+/// pass with the same transform has made.
+fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool, masks: &mut MasksInUnits) {
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        let art = Arc::make_mut(&mut mask.art);
-        let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
-        if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
-            art.transform(a, scaling);
-            let k = a.determinant().abs().sqrt();
-            scale_blend_distances(art, k);
-            scale_live_paint_gaps(art, k);
+        let key = (Arc::as_ptr(&mask.art), mask.linked);
+        if let Some((_, made)) = masks.get(&key) {
+            mask.art = made.clone();
+        } else {
+            let mut art = (*mask.art).clone();
+            let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
+            if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
+                art.transform(a, scaling);
+                let k = a.determinant().abs().sqrt();
+                scale_blend_distances(&mut art, k);
+                scale_live_paint_gaps(&mut art, k);
+            }
+            transform_unlinked_masks(&mut art, a, scaling, compact_only, masks);
+            let was = std::mem::replace(&mut mask.art, Arc::new(art));
+            masks.insert(key, (was, mask.art.clone()));
         }
-        transform_unlinked_masks(art, a, scaling, compact_only);
     }
     if let Some(children) = n.children_mut() {
         for child in children {
-            transform_unlinked_masks(Arc::make_mut(child), a, scaling, compact_only);
+            transform_unlinked_masks(Arc::make_mut(child), a, scaling, compact_only, masks);
         }
     }
 }
 
 fn compact_masks_present(doc: &Document) -> bool {
-    let mut found = false;
+    let (mut found, mut seen) = (false, HashSet::new());
     for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |node| found |= node.extras().compact_unlinked_mask);
+        vectorcraft_doc::swatches::walk_with_masks_once(layer, &mut seen, &mut |node| found |= node.extras().compact_unlinked_mask);
     }
     found
 }
 
 pub(super) fn clear_compact_masks(doc: &mut Document) {
     if compact_masks_present(doc) {
+        let mut masks = HashMap::new();
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(false), true);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(false), true, &mut masks);
         }
     }
 }
 
 /// Every symbol instance in `n` (opacity masks included) placed by its transform times `m`. Only
-/// the objects on the way to an instance are copied.
+/// the objects on the way to an instance are copied, and objects that share a mask share the changed one.
 pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
+    place_instances(n, m, &mut ChangedMasks::default());
+}
+
+/// [`place_instances_by`] with the masks that the same pass has changed so far.
+fn place_instances(n: &mut Arc<Node>, m: Affine, masks: &mut ChangedMasks) {
     let mut holds = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
     if holds {
-        place_instances_in(Arc::make_mut(n), m);
+        place_all_instances(Arc::make_mut(n), m, masks);
     }
 }
 
 /// [`place_instances_by`] for an object that isn't shared. The art of the instances stays where it is,
 /// so an envelope around them keeps the box it maps from, which a document measures by their transforms.
 pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
+    place_all_instances(n, m, &mut ChangedMasks::default());
+}
+
+fn place_all_instances(n: &mut Node, m: Affine, masks: &mut ChangedMasks) {
     let source = vectorcraft_doc::live::envelope_source(n);
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf *= m;
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        place_instances_by(&mut mask.art, m);
+        let placed = masks.changed(&mask.art, |art, masks| {
+            let mut art = art.clone();
+            place_instances(&mut art, m, masks);
+            Some(art)
+        });
+        if let Some(placed) = placed {
+            mask.art = placed;
+        }
     }
     if let Some(children) = n.children_mut() {
         for c in children {
-            place_instances_by(c, m);
+            place_instances(c, m, masks);
         }
     }
     vectorcraft_doc::live::keep_envelope_source(n, source);
@@ -5518,21 +5552,32 @@ pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
 /// where `n` is itself scaled (`with`), and of the compact ones. Art whose offsets stay as they are stays
 /// shared.
 fn scale_mask_wrap_offsets(n: &mut Node, k: f64, own_size: bool, with: bool) {
-    if let Some(scaled) = with_scaled_mask_wraps(n, k, own_size, with, false) {
+    if let Some(scaled) = with_scaled_mask_wraps(n, k, own_size, with, false, &mut HashMap::new()) {
         *n = Arc::unwrap_or_clone(scaled);
     }
 }
 
+/// What [`with_scaled_mask_wraps`] makes of the art of opacity masks, by its address and `with`. It holds
+/// while the tree that the pass reads stays in memory and unchanged.
+type ScaledMaskWraps = HashMap<(*const Node, bool), Option<Arc<Node>>>;
+
 /// `n` with the offsets [`scale_mask_wrap_offsets`] scales times `k`, or `None` when none of them changes.
-/// `in_mask`: `n` is in a mask's art, where its own offset is one of them.
-fn with_scaled_mask_wraps(n: &Node, k: f64, own_size: bool, with: bool, in_mask: bool) -> Option<Arc<Node>> {
+/// `in_mask`: `n` is in a mask's art, where its own offset is one of them. Objects that share a mask share
+/// the changed one, which `known` holds.
+fn with_scaled_mask_wraps(n: &Node, k: f64, own_size: bool, with: bool, in_mask: bool, known: &mut ScaledMaskWraps) -> Option<Arc<Node>> {
     let offset = n.extras().wrap.filter(|_| in_mask && with).map(|w| (w.offset, scaled_wrap_offset(w.offset, k)));
     let offset = offset.filter(|(was, scaled)| was != scaled).map(|(_, scaled)| scaled);
     let mask = n.extras().mask.as_ref().and_then(|m| {
         let with = !own_size || if m.linked { with } else { m.art.extras().compact_unlinked_mask };
-        with_scaled_mask_wraps(&m.art, k, own_size, with, true)
+        let key = (Arc::as_ptr(&m.art), with);
+        if let Some(scaled) = known.get(&key) {
+            return scaled.clone();
+        }
+        let scaled = with_scaled_mask_wraps(&m.art, k, own_size, with, true, known);
+        known.insert(key, scaled.clone());
+        scaled
     });
-    let children = made_of(n.children().into_iter().flatten(), |c| with_scaled_mask_wraps(c, k, own_size, with, in_mask));
+    let children = made_of(n.children().into_iter().flatten(), |c| with_scaled_mask_wraps(c, k, own_size, with, in_mask, known));
     if offset.is_none() && mask.is_none() && children.is_empty() {
         return None;
     }
@@ -5570,26 +5615,41 @@ fn scale_wrap_offsets(n: &mut Node, k: f64) {
 fn scale_live_paint_gaps(n: &mut Node, k: f64) {
     use vectorcraft_doc::GapSize;
 
-    fn painted(n: &Node) -> bool {
-        n.extras().live_paint_gaps.is_some()
-            || n.children().into_iter().flatten().any(|c| painted(c))
-            || n.extras().mask.as_ref().is_some_and(|m| m.linked && painted(&m.art))
+    if k != 1.0 && holds_with_linked_masks(n, &mut HashSet::new(), &|n| n.extras().live_paint_gaps.is_some()) {
+        change_with_linked_masks(n, &mut ChangedMasks::default(), &|n| {
+            if let Some(gaps) = n.extras_if_any().and_then(|e| e.live_paint_gaps.as_mut()) {
+                let points = (gaps.size.points() * k).min(GapSize::MAX);
+                let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+                gaps.size = preset.unwrap_or(GapSize::Custom(points));
+            }
+        });
     }
-    fn scale(n: &mut Node, k: f64) {
-        if let Some(gaps) = n.extras_if_any().and_then(|e| e.live_paint_gaps.as_mut()) {
-            let points = (gaps.size.points() * k).min(GapSize::MAX);
-            let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
-            gaps.size = preset.unwrap_or(GapSize::Custom(points));
-        }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-            scale(Arc::make_mut(&mut mask.art), k);
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            scale(Arc::make_mut(c), k);
+}
+
+/// Is `found` true of `n`, an object in it, or one in the art of the opacity masks there that move with
+/// their objects? `seen` holds the masks' art looked at so far, by its address.
+fn holds_with_linked_masks(n: &Node, seen: &mut HashSet<*const Node>, found: &dyn Fn(&Node) -> bool) -> bool {
+    found(n)
+        || n.children().into_iter().flatten().any(|c| holds_with_linked_masks(c, seen, found))
+        || n.extras().mask.as_ref().is_some_and(|m| m.linked && seen.insert(Arc::as_ptr(&m.art)) && holds_with_linked_masks(&m.art, seen, found))
+}
+
+/// Calls `change` for `n`, each object in it, and each in the art of the opacity masks there that move
+/// with their objects. Objects that share a mask share the changed one, which `masks` holds.
+fn change_with_linked_masks(n: &mut Node, masks: &mut ChangedMasks, change: &dyn Fn(&mut Node)) {
+    change(n);
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+        let changed = masks.changed(&mask.art, |art, masks| {
+            let mut art = (**art).clone();
+            change_with_linked_masks(&mut art, masks, change);
+            Some(Arc::new(art))
+        });
+        if let Some(changed) = changed {
+            mask.art = changed;
         }
     }
-    if k != 1.0 && painted(n) {
-        scale(n, k);
+    for c in n.children_mut().into_iter().flatten() {
+        change_with_linked_masks(Arc::make_mut(c), masks, change);
     }
 }
 
@@ -5600,24 +5660,15 @@ fn scale_live_paint_gaps(n: &mut Node, k: f64) {
 pub fn scale_blend_distances(n: &mut Node, k: f64) {
     fn spaced(n: &Node) -> bool {
         matches!(&n.kind, NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::Distance(_)))
-            || n.children().into_iter().flatten().any(|c| spaced(c))
-            || n.extras().mask.as_ref().is_some_and(|m| m.linked && spaced(&m.art))
     }
-    fn scale(n: &mut Node, k: f64) {
-        if let NodeKind::Blend { spec, .. } = &mut n.kind
-            && let BlendSpacing::Distance(d) = &mut spec.spacing
-        {
-            *d = ai::scaled_distance(*d, k);
-        }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-            scale(Arc::make_mut(&mut mask.art), k);
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            scale(Arc::make_mut(c), k);
-        }
-    }
-    if spaced(n) {
-        scale(n, k);
+    if holds_with_linked_masks(n, &mut HashSet::new(), &spaced) {
+        change_with_linked_masks(n, &mut ChangedMasks::default(), &|n| {
+            if let NodeKind::Blend { spec, .. } = &mut n.kind
+                && let BlendSpacing::Distance(d) = &mut spec.spacing
+            {
+                *d = ai::scaled_distance(*d, k);
+            }
+        });
     }
 }
 
@@ -7460,6 +7511,141 @@ mod candidate_tests {
             let (was, now) = (art.children().unwrap(), now.children().unwrap());
             assert!(Arc::ptr_eq(&was[0], &now[0]), "the object without wrap options");
             assert_eq!(now[1].extras().wrap.map(|w| w.offset), if scaled { Some(60.0) } else { offset });
+        }
+    }
+
+    /// What a change of units does to the art of opacity masks, it does once for the objects that share a
+    /// mask, and they still share the changed one. Equal masks that are not shared are changed each.
+    #[test]
+    fn a_change_of_units_keeps_shared_masks_shared() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+        use vectorcraft_doc::{GapOptions, GapSize, live::BlendSpec};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let moved = Affine::translate((5.0, 0.0));
+        for row in rows(&mut doc, &instance) {
+            let mut n = Arc::new(row.art);
+            place_instances_by(&mut n, moved);
+            let placed = read_each(&n, |n| if let NodeKind::SymbolInstance { xf, .. } = &n.kind { Some(*xf) } else { None });
+            assert_eq!(placed, vec![moved; row.copies], "instances in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "instances in {}", row.name);
+        }
+
+        let mut wrapped = Node::group(doc.alloc_id(), vec![]);
+        wrapped.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+        for row in rows(&mut doc, &wrapped) {
+            let mut n = row.art;
+            scale_mask_wrap_offsets(&mut n, 10.0, false, true);
+            // Only offsets in the art of a mask are scaled.
+            let offset = if row.shared > 0 || row.copies > 1 { 60.0 } else { 6.0 };
+            assert_eq!(read_each(&n, |n| n.extras().wrap.map(|w| w.offset)), vec![offset; row.copies], "wrap options in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "wrap options in {}", row.name);
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(n)];
+            assert!(any_wraps(&page), "wrap options in {}", row.name);
+        }
+
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(8.0), ..BlendSpec::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![], spec: Box::new(spec) });
+        for row in rows(&mut doc, &blend) {
+            let mut n = row.art;
+            scale_blend_distances(&mut n, 0.5);
+            let spacing = read_each(&n, |n| if let NodeKind::Blend { spec, .. } = &n.kind { Some(spec.spacing) } else { None });
+            assert_eq!(spacing, vec![BlendSpacing::Distance(4.0); row.copies], "blends in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "blends in {}", row.name);
+        }
+
+        let mut painted = Node::group(doc.alloc_id(), vec![]);
+        painted.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+        for row in rows(&mut doc, &painted) {
+            let mut n = row.art;
+            scale_live_paint_gaps(&mut n, 10.0);
+            let sizes = read_each(&n, |n| n.extras().live_paint_gaps.as_ref().map(|gaps| gaps.size));
+            assert_eq!(sizes, vec![GapSize::Custom(30.0); row.copies], "gaps in {}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "gaps in {}", row.name);
+        }
+    }
+
+    /// Type in the art of a shared mask takes the scale of a change of units into its lengths once, and the
+    /// objects still share the mask.
+    #[test]
+    fn a_change_of_units_enlarges_the_type_in_a_shared_mask_once() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let sizes = |n: &Node| read_each(n, |n| if let NodeKind::Text(t) = &n.kind { Some(t.runs[0].style.size) } else { None });
+        for row in rows(&mut doc, &text) {
+            let mut areas = HashMap::new();
+            type_areas(&row.art, &HashSet::from([text.id]), &mut HashSet::new(), &mut areas);
+            assert_eq!(areas, HashMap::from([(text.id, 1.0)]), "{}", row.name);
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(row.art)];
+            Arc::make_mut(&mut page.layers[0]).transform(Affine::scale(10.0), Scaling::default());
+            let enlarged = enlarged_type(&page, 10.0, &areas);
+            put_type(&mut page.layers, &enlarged);
+            assert_eq!(sizes(&page.layers[0]), vec![30.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&page.layers[0]), row.shared, "{}", row.name);
+        }
+    }
+
+    /// All the steps of a change of units look at a shared mask once, and the objects still share it. A stroke in
+    /// the mask that gets too wide has the largest width a document takes, and the distance of an object from its
+    /// perspective plane is scaled.
+    #[test]
+    fn all_steps_of_a_change_of_units_look_at_a_shared_mask_once() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+        use vectorcraft_doc::{Appearance, MAX_COORD, PerspectiveAttachment};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), MAX_COORD / 2.0);
+        let mut square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        square.extras_mut().perspective = Some(Box::new(PerspectiveAttachment::new("left", 3.0)));
+        for row in rows(&mut doc, &square) {
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(row.art)];
+            scale_read_document(&mut page, 10.0, false, false, &HashSet::new(), &mut vec![]);
+            let widths = read_each(&page.layers[0], |n| n.appearance.stroke().map(|s| s.width));
+            assert_eq!(widths, vec![MAX_COORD; row.copies], "{}", row.name);
+            let depths = read_each(&page.layers[0], |n| n.extras().perspective.as_ref().map(|at| at.depth));
+            assert_eq!(depths, vec![30.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&page.layers[0]), row.shared, "{}", row.name);
+        }
+    }
+
+    /// A change of units scales the art of a mask for the objects that it is not linked to, and leaves it to
+    /// the transform of the object for the others, also where objects of both sorts share the mask.
+    #[test]
+    fn a_change_of_units_scales_a_shared_mask_for_the_objects_it_is_not_linked_to() {
+        use vectorcraft_doc::shared_mask_art::{LEVELS, pair, read_each, rows, shared_levels};
+
+        let scale = |n: &mut Node| transform_unlinked_masks(n, Affine::scale(10.0), document_scaling(false), false, &mut HashMap::new());
+        let widths = |n: &Node| read_each(n, |n| n.path_data().and_then(|_| n.geometric_bounds()).map(|r| r.width()));
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        for row in rows(&mut doc, &square) {
+            let mut n = row.art;
+            scale(&mut n);
+            assert_eq!(widths(&n), vec![10.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&n), row.shared, "{}", row.name);
+        }
+        for levels in [1, LEVELS] {
+            let mut n = (0..levels).fold(square.clone(), |art, _| {
+                let art = Arc::new(art);
+                let mut n = pair(&mut doc, [art.clone(), art]);
+                let first = Arc::make_mut(&mut n.children_mut().unwrap()[0]);
+                first.extras_mut().mask.as_mut().unwrap().linked = false;
+                n
+            });
+            scale(&mut n);
+            let mut widths = widths(&n);
+            widths.sort_by(f64::total_cmp);
+            widths.dedup();
+            assert_eq!(widths, [10.0, 100.0], "{levels} levels");
         }
     }
 

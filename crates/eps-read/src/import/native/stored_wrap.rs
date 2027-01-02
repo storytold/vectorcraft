@@ -8,9 +8,9 @@
 use super::build::{MAX_PLACED_DEPTH, PlacedMoves};
 use super::{Arc, Document, Node, NodeId, NodeKind};
 use crate::import::file_fonts::{document_art, remeasure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::text::{resolve_symbol_wrap, symbol_wrap_copy_units};
-use vectorcraft_doc::{TextObject, swatches::walk_with_masks};
+use vectorcraft_doc::{TextObject, swatches::walk_with_masks_once};
 
 /// The note that some of that type has its lines as they are without wrap.
 pub(super) const TOO_MUCH_WRAPPED: &str =
@@ -25,8 +25,8 @@ pub(super) fn lay_out_again(t: &mut TextObject) {
 /// Does any object of `doc` have text wrap options, on its layers or in the art [`wrap_stored_art`]
 /// lays out?
 pub(super) fn any_wraps(doc: &Document) -> bool {
-    let mut wraps = false;
-    document_art(doc).for_each(|root| walk_with_masks(root, &mut |n| wraps |= n.extras().wrap.is_some()));
+    let (mut wraps, mut seen) = (false, HashSet::new());
+    document_art(doc).for_each(|root| walk_with_masks_once(root, &mut seen, &mut |n| wraps |= n.extras().wrap.is_some()));
     wraps
 }
 

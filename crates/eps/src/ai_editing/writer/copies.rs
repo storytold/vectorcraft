@@ -37,8 +37,10 @@ use craft_pathops::BoolOp;
 use vectorcraft_brush::{Brush, type_size};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room_of, without_copies};
-use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, RepeatKind, StrokeLayer, SymbolBoxes, TextKind};
+use vectorcraft_doc::swatches::{walk_with_mask_uses, walk_with_masks_once};
+use vectorcraft_doc::{
+    ChangedMasks, Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, RepeatKind, StrokeLayer, SymbolBoxes, TextKind,
+};
 use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
@@ -183,17 +185,18 @@ pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) 
 pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
     let roots = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
     let instance = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let mut ids = HashSet::new();
+    let (mut ids, mut seen) = (HashSet::new(), HashSet::new());
     for n in roots() {
-        walk_with_masks(n, &mut |n| {
+        walk_with_masks_once(n, &mut seen, &mut |n| {
             if instance(n) && n.id != NodeId(0) {
                 ids.insert(n.id);
             }
         });
     }
     if !ids.is_empty() {
+        seen.clear();
         for n in roots() {
-            walk_with_masks(n, &mut |n| {
+            walk_with_masks_once(n, &mut seen, &mut |n| {
                 if !instance(n) {
                     ids.remove(&n.id);
                 }
@@ -216,10 +219,11 @@ pub(in crate::ai_editing) fn own_names<'a>(
     let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, PLACES)));
     let mut names: HashMap<&str, [usize; 2 * PLACES]> = HashMap::new();
     for (n, place) in roots {
-        walk_with_masks(n, &mut |n| {
+        walk_with_mask_uses([n], &mut |n, uses| {
             if let Some(name) = n.name.as_deref() {
                 let name = stand_ins.long(name).map_or(name, |long| &**long);
-                names.entry(name).or_default().iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
+                let places = names.entry(name).or_default().iter_mut().skip(place).take(PLACES);
+                places.for_each(|left| *left = left.saturating_add(uses));
             }
         });
     }
@@ -230,24 +234,32 @@ pub(in crate::ai_editing) fn own_names<'a>(
 /// [`SHORT_TEXT`]. The others hold no more than the objects they name.
 pub(super) fn long_names(n: &Node) -> usize {
     let mut bytes = 0_usize;
-    walk_with_masks(n, &mut |n| {
+    walk_with_mask_uses([n], &mut |n, uses| {
         if let Some(name) = n.name.as_deref().filter(|name| name.len() > SHORT_TEXT) {
-            bytes = bytes.saturating_add(name.len());
+            bytes = bytes.saturating_add(name.len().saturating_mul(uses));
         }
     });
     bytes
 }
 
-/// Each name in `n` that [`long_names`] counts becomes what `short` gives for it.
-fn shorten_names(n: &mut Node, short: &mut dyn FnMut(&str) -> String) {
+/// Each name in `n` that [`long_names`] counts becomes what `short` gives for it, the same each time. `masks`:
+/// for the opacity masks of one call or of several with the same `short`.
+fn shorten_names(n: &mut Node, masks: &mut ChangedMasks, short: &mut dyn FnMut(&str) -> String) {
     if let Some(name) = n.name.as_mut().filter(|name| name.len() > SHORT_TEXT) {
         *name = short(name);
     }
     if let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-        shorten_names(Arc::make_mut(&mut mask.art), short);
+        let shortened = masks.changed(&mask.art, |art, masks| {
+            let mut art = Node::clone(art);
+            shorten_names(&mut art, masks, short);
+            Some(Arc::new(art))
+        });
+        if let Some(art) = shortened {
+            mask.art = art;
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        shorten_names(Arc::make_mut(c), short);
+        shorten_names(Arc::make_mut(c), masks, short);
     }
 }
 
@@ -292,15 +304,15 @@ impl StandIns {
 /// then copy the short ones as the document is baked. The names that a repeat finds its sources by stay
 /// ([`finds_by_name`]).
 pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Document>, StandIns) {
-    let mut stand_ins = StandIns::default();
+    let (mut stand_ins, mut masks) = (StandIns::default(), ChangedMasks::default());
     let mut short = Cow::Borrowed(doc);
     for (i, n) in doc.layers.iter().enumerate() {
-        if let Some(n) = shortened(n, false, &mut stand_ins) {
+        if let Some(n) = shortened(n, false, &mut stand_ins, &mut masks) {
             short.to_mut().layers[i] = n;
         }
     }
     for (i, s) in doc.symbols.iter().enumerate() {
-        if let Some(n) = shortened(&s.art, false, &mut stand_ins) {
+        if let Some(n) = shortened(&s.art, false, &mut stand_ins, &mut masks) {
             let short = short.to_mut();
             short.keep_inline_sizes_of(doc);
             short.symbols[i].art = n;
@@ -308,7 +320,7 @@ pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Docu
     }
     for (i, p) in doc.patterns.iter().enumerate() {
         for (j, n) in p.art.iter().enumerate() {
-            if let Some(n) = shortened(n, false, &mut stand_ins) {
+            if let Some(n) = shortened(n, false, &mut stand_ins, &mut masks) {
                 short.to_mut().patterns[i].art[j] = n;
             }
         }
@@ -317,10 +329,11 @@ pub(in crate::ai_editing) fn without_long_names(doc: &Document) -> (Cow<'_, Docu
 }
 
 /// `n` with a name of `stand_ins` in place of each long one in it, its opacity masks' art included, or
-/// `None` when it has none. `n` itself keeps its name with `keep`.
-fn shortened(n: &Node, keep: bool, stand_ins: &mut StandIns) -> Option<Arc<Node>> {
-    let mask = n.extras().mask.as_ref().and_then(|m| shortened(&m.art, false, stand_ins));
-    let members = n.children().into_iter().flatten().map(|c| shortened(c, finds_by_name(n, c), stand_ins)).collect();
+/// `None` when it has none. `n` itself keeps its name with `keep`. `masks`: for the opacity masks of all the
+/// art that gets names of the same `stand_ins`.
+fn shortened(n: &Node, keep: bool, stand_ins: &mut StandIns, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+    let mask = n.extras().mask.as_ref().and_then(|m| masks.changed(&m.art, |art, masks| shortened(art, false, stand_ins, masks)));
+    let members = n.children().into_iter().flatten().map(|c| shortened(c, finds_by_name(n, c), stand_ins, masks)).collect();
     let changed = crate::ai_editing::with_parts(n, mask, members);
     let Some(name) = n.name.as_deref().filter(|name| !keep && name.len() > SHORT_TEXT) else { return changed };
     let mut n = changed.map_or_else(|| n.clone(), Arc::unwrap_or_clone);
@@ -575,11 +588,23 @@ struct Held<'a> {
     most: usize,
     all: usize,
     unshown: Option<&'a HashSet<*const Node>>,
+    /// What the art of the opacity masks counted with the same `unshown` adds to `charged`, `other` and
+    /// `typed`, by its address and `members` there. The art stays in memory and unchanged meanwhile.
+    masks: HashMap<(*const Node, bool), [usize; 3]>,
 }
 
-impl Held<'_> {
+impl<'a> Held<'a> {
     fn new(most: usize, all: usize) -> Self {
-        Self { charged: 0, other: 0, typed: 0, members: false, texts: false, links: false, most, all, unshown: None }
+        let masks = HashMap::new();
+        Self { charged: 0, other: 0, typed: 0, members: false, texts: false, links: false, most, all, unshown: None, masks }
+    }
+
+    /// Count the next art with the paths of the objects `unshown` cut away.
+    fn cut(&mut self, unshown: Option<&'a HashSet<*const Node>>) {
+        if self.unshown.is_some() || unshown.is_some() {
+            self.masks.clear();
+        }
+        self.unshown = unshown;
     }
 
     /// The anchors, mesh points and bytes of type counted, charged or not.
@@ -606,8 +631,27 @@ impl Held<'_> {
         if !self.done()
             && let Some(m) = n.extras().mask.as_deref()
         {
-            self.node(&m.art);
+            self.mask(&m.art);
         }
+    }
+
+    /// Count `art`, the art of an opacity mask, which several objects may share: it counts for each of them.
+    fn mask(&mut self, art: &Arc<Node>) {
+        let key = (Arc::as_ptr(art), self.members);
+        let before = [self.charged, self.other, self.typed];
+        if let Some([charged, other, typed]) = self.masks.get(&key).copied() {
+            self.charged = self.charged.saturating_add(charged);
+            self.other = self.other.saturating_add(other);
+            self.typed = self.typed.saturating_add(typed);
+            if !self.done() {
+                return;
+            }
+            // A limit is passed in this art. Counting its objects stops at the one that passes it.
+            [self.charged, self.other, self.typed] = before;
+        }
+        self.node(art);
+        let [charged, other, typed] = before;
+        self.masks.insert(key, [self.charged.saturating_sub(charged), self.other.saturating_sub(other), self.typed.saturating_sub(typed)]);
     }
 
     /// Count `n` without its own opacity mask.
@@ -848,7 +892,7 @@ impl Writer<'_> {
         }
         let mut short = art.clone();
         if long_names(art) > 0 {
-            shorten_names(Arc::make_mut(&mut short), &mut |name| self.stand_ins.add(name));
+            shorten_names(Arc::make_mut(&mut short), &mut ChangedMasks::default(), &mut |name| self.stand_ins.add(name));
         }
         self.copied_art.insert(key, (art.clone(), short.clone()));
         short
@@ -861,9 +905,9 @@ impl Writer<'_> {
         }
         let long = brush.art().into_iter().any(|n| long_names(n) > 0);
         let short = long.then(|| {
-            let mut short = brush.clone();
+            let (mut short, mut masks) = (brush.clone(), ChangedMasks::default());
             for n in short.art_mut() {
-                shorten_names(n, &mut |name| self.stand_ins.add(name));
+                shorten_names(n, &mut masks, &mut |name| self.stand_ins.add(name));
             }
             Rc::new(short)
         });
@@ -1015,7 +1059,7 @@ impl Writer<'_> {
         let (all, room) = (self.max_copied_anchors, self.last_room());
         let mut held = Held { links: self.places_links(), ..Held::new(room.unwrap_or(usize::MAX), all) };
         for (n, hidden) in &art {
-            held.unshown = hidden.as_deref();
+            held.cut(hidden.as_deref());
             held.node(n);
         }
         if room.is_some_and(|room| held.written() > room) || (self.made_room() == 0 && (held.made() > 0 || held.texts)) {
@@ -1348,6 +1392,70 @@ mod tests {
     use vectorcraft_doc::Appearance;
 
     use super::*;
+
+    /// A count that passes a limit in the art of a shared mask stops at the same object as in art that is not
+    /// shared. The mask has a mesh, whose points are not charged, and then a square, whose anchors are.
+    #[test]
+    fn counting_stops_in_the_art_of_a_shared_mask_where_a_limit_is_passed() {
+        use vectorcraft_doc::live::{GradientMesh, MeshPoint};
+        use vectorcraft_doc::shared_mask_art::{LEVELS, nested, pair};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
+        let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+        let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
+        let held = Node::group(doc.alloc_id(), vec![Arc::new(mesh), Arc::new(square)]);
+        let own = pair(&mut doc, [Arc::new(held.clone()), Arc::new(held.clone())]);
+        let shared = nested(&mut doc, held.clone(), 1);
+        let deep = nested(&mut doc, held, LEVELS);
+        // The most anchors that are charged and the most in all, and how many of both are counted.
+        for (most, all, want) in [(7, 11, (4, 12)), (7, 12, (8, 16)), (7, 15, (8, 16)), (3, 15, (4, 8)), (8, 16, (8, 16)), (7, 16, (8, 16))] {
+            for (name, art) in [("own masks", &own), ("a shared mask", &shared)] {
+                let mut count = Held::new(most, all);
+                count.node(art);
+                assert_eq!((count.written(), count.made()), want, "{name}, at most {most} and {all}");
+            }
+        }
+        let mut count = Held::new(usize::MAX, 1001);
+        count.node(&deep);
+        assert_eq!((count.written(), count.made()), (500, 1004), "shared masks in one another");
+    }
+
+    /// Names in opacity masks count for each object that has the mask. A short name in place of a long one leaves
+    /// the mask shared.
+    #[test]
+    fn names_in_shared_masks_count_for_each_use_and_are_shortened_once() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        for (length, long) in [(SHORT_TEXT, 0), (SHORT_TEXT + 1, SHORT_TEXT + 1)] {
+            let name = "n".repeat(length);
+            let mut named = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            named.name = Some(name.clone());
+            for row in rows(&mut doc, &named) {
+                let what = format!("{length} bytes, {}", row.name);
+                let uses = row.copies << row.shared;
+                assert_eq!(long_names(&row.art), long * uses, "{what}");
+
+                let mut once = row.art.clone();
+                shorten_names(&mut once, &mut ChangedMasks::default(), &mut |_| "short".into());
+                let want = if long > 0 { "short" } else { &*name };
+                assert_eq!(read_each(&once, |n| n.name.clone()), vec![want.to_string(); row.copies], "{what}");
+                assert_eq!(shared_levels(&once), row.shared, "{what}");
+
+                let mut own = Document::new(100.0, 100.0);
+                own.layers = vec![Arc::new(row.art)];
+                assert_eq!(instance_ids(&own), HashSet::from([named.id]), "{what}");
+                let (short, stand_ins) = without_long_names(&own);
+                let counts = own_names(&short, &[], &stand_ins);
+                assert_eq!(counts.get(&*name), Some(&std::array::from_fn(|place| if place < PLACES { uses } else { 0 })), "{what}");
+                assert_eq!(counts.len(), 1, "{what}");
+                let stored = read_each(&short.layers[0], |n| n.name.clone());
+                assert_eq!(stored.iter().map(|n| n.len() <= SHORT_TEXT).collect::<Vec<_>>(), vec![true; row.copies], "{what}");
+                assert_eq!(shared_levels(&short.layers[0]), row.shared, "{what}");
+            }
+        }
+    }
 
     /// A shape of many points cut down to its tiles cuts each tile as the whole shape does, and the parts
     /// of all tiles hold few of its points.

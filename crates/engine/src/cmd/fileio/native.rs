@@ -270,6 +270,8 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let doc = &*document_for(doc, f);
+    // Before the work on a preview, a PDF and the copies that hold the art of placed documents.
+    vectorcraft_format::check_size(doc).map_err(|e| bad(cmd, e.to_string()))?;
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.

@@ -175,8 +175,9 @@ impl crate::Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        let mut masks = crate::ChangedMasks::default();
         for root in roots {
-            crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
+            crate::placed_document::each_mut_with(std::sync::Arc::make_mut(root), &mut masks, &mut fix);
         }
     }
 }

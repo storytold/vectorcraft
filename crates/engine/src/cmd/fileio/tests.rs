@@ -7,6 +7,25 @@ use super::*;
 
 include!("../../tests/support/cmd/fileio/tests.rs");
 
+/// A document that no program can open again, because its shared masks make too many objects, is refused with the
+/// reason before its preview and its PDF copy are made, and nothing is written.
+#[test]
+fn a_native_file_with_too_many_objects_in_shared_masks_is_refused_before_its_preview_is_made() {
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let square = vectorcraft_doc::Node::path(doc.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    let levels = vectorcraft_doc::shared_mask_art::LEVELS;
+    doc.layers = vec![vectorcraft_doc::shared_mask_art::nested(&mut doc, square, levels).into()];
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for id in ["vectorcraft", "template"] {
+        let mut out = Vec::new();
+        let params = json!({"preview": true, "pdfCompatible": true});
+        let err = encode_native_into(&mut out, &doc, format(id).unwrap(), &params, crate::cmd::links::LinkBase::default()).err().unwrap();
+        assert!(err.to_string().contains(&why), "{id}: {err}");
+        assert!(out.is_empty(), "{id}");
+    }
+}
+
 /// A path outside a confined request's read roots shows as its file name, after the last `/` or `\`
 /// on every platform; one that ends in no name shows as nothing. Without roots it shows whole.
 #[test]
@@ -344,7 +363,9 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
         let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
         assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
-        let holds = |doc: &vectorcraft_doc::Document| with_png_export_warnings(doc, Default::default(), 0, None, |d| d.node(template.2).is_some()).0;
+        let holds = |doc: &vectorcraft_doc::Document| {
+            with_png_export_warnings(doc, Default::default(), 0, doc.artboards[0].rect, None, |d| d.node(template.2).is_some()).0
+        };
         assert!(!holds(&template.0) && holds(&art.0), "{look}: a picture drawn as a PNG export");
         let bounds = |doc: &vectorcraft_doc::Document| super::encode::export_art_bounds(doc, "png");
         assert_eq!(bounds(&template.0), bounds(&empty.0), "{look}: bounds of the art");
@@ -1578,7 +1599,8 @@ fn template_type_in_a_missing_font_gives_no_substitution_warning() {
                 let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
                 assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
             }
-            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, None, |_| ());
+            let area = doc.artboards[0].rect;
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, Default::default(), 0, area, None, |_| ());
             assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
         }
     }
@@ -1765,6 +1787,305 @@ fn pdf_page_thumbnails_leave_out_template_sublayers() {
             assert_ne!(picture(Sublayer::Art), empty, "{look}: an ordinary sublayer is drawn");
         }
     }
+}
+
+/// A black page whose opacity mask is the layer of [`dressed_layer`].
+fn masked_page(look: &str, sublayer: Sublayer) -> vectorcraft_doc::Document {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+
+    let mut doc = dressed_layer(look, sublayer).0;
+    let art = doc.layers.pop().unwrap();
+    let layer = Node::layer(doc.alloc_id(), "Masked", LayerColor::Preset(0));
+    let layer_id = layer.id;
+    doc.layers.push(std::sync::Arc::new(layer));
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0));
+    let mut page = Node::path(doc.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    page.extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+    doc.insert(Some(layer_id), 0, page).unwrap();
+    doc
+}
+
+/// Objects that share the art of an opacity mask share it in the shown art too. In nested masks a copy for
+/// each object doubles the art at each level.
+#[test]
+fn shown_art_preserves_sharing_in_nested_opacity_masks() {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+
+    const LEVELS: usize = 16;
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = |doc: &mut vectorcraft_doc::Document| {
+        let path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))
+    };
+    let mut art = square(&mut doc);
+    let leaf = art.id;
+    for _ in 0..LEVELS {
+        art.visible = false;
+        let mask = OpacityMask::new(art, true);
+        let children = [mask.clone(), mask].into_iter().map(|mask| Arc::new(square(&mut doc).with_mask(Some(Box::new(mask))))).collect();
+        art = Node::group(doc.alloc_id(), children);
+    }
+    doc.insert(doc.default_layer(), 0, art).unwrap();
+
+    let board = [doc.artboards[0].rect];
+    for regions in [board.as_slice(), &[]] {
+        let shown = shown_art(&doc, regions, HiddenArtwork::Omitted);
+        let mut level = &shown.layers[0].children().unwrap()[0];
+        for depth in 0..LEVELS {
+            let [first, second] = level.children().unwrap().as_slice() else { panic!("expected two paths at level {depth}") };
+            let first_art = &first.extras().mask.as_ref().unwrap().art;
+            let second_art = &second.extras().mask.as_ref().unwrap().art;
+            assert!(Arc::ptr_eq(first_art, second_art), "mask art at level {depth}");
+            assert!(first_art.visible, "the root of the mask art at level {depth}");
+            level = first_art;
+        }
+        assert_eq!(level.id, leaf);
+    }
+}
+
+/// An object on the artboard shows nothing there when its opacity mask lies beside the artboard and hides what is
+/// outside its art, as a mask with either Clip or Invert Mask on does. It shows without the mask when both are on or
+/// off, when the mask is disabled, and in a file that leaves out opacity masks. The art of the mask counts also when
+/// it is in layers.
+#[test]
+fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = |doc: &mut vectorcraft_doc::Document, x| {
+        let path = shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))
+    };
+    let beside = square(&mut doc, 110.0);
+    let mut in_layers = square(&mut doc, 110.0);
+    for name in ["Sublayer", "Layer"] {
+        let mut layer = Node::layer(doc.alloc_id(), name, LayerColor::Preset(0));
+        layer.children_mut().unwrap().push(std::sync::Arc::new(in_layers));
+        in_layers = layer;
+    }
+    let cases =
+        [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, true), (false, true, false, false)];
+    let mut objects = vec![];
+    for (art, place) in [(beside, "alone"), (in_layers, "in layers")] {
+        for (clip, invert, disabled, stays) in cases {
+            let mut object = square(&mut doc, 10.0);
+            objects.push((object.id, stays, format!("mask art {place}, clip {clip}, invert {invert}, disabled {disabled}")));
+            object.extras_mut().mask = Some(Box::new(OpacityMask { invert, disabled, ..OpacityMask::new(art.clone(), clip) }));
+            doc.insert(doc.default_layer(), usize::MAX, object).unwrap();
+        }
+    }
+    for masked in [true, false] {
+        let shown = super::export::shown_art_in(&doc, &[doc.artboards[0].rect], HiddenArtwork::Omitted, masked);
+        for (id, stays, what) in &objects {
+            let object = shown.node(*id);
+            assert_eq!(object.is_some(), *stays || !masked, "masks drawn {masked}, {what}");
+            if let Some(object) = object {
+                assert!(object.extras().mask.is_none(), "masks drawn {masked}, {what}");
+            }
+        }
+    }
+}
+
+/// The check for incomplete effects looks at the art over the areas of an image, at all art when the areas are not
+/// given, and at none when the list is empty.
+#[test]
+fn an_incomplete_effect_is_looked_for_in_the_given_areas_or_in_the_whole_document() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let mut square = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    square.appearance.effects.push(Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true });
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+
+    let [over, beside] = [0.0, 50.0].map(|x| [Rect::new(x, 0.0, x + 50.0, 50.0)]);
+    for (areas, want) in [(None, 1), (Some(over.as_slice()), 1), (Some(beside.as_slice()), 0), (Some(&over[..0]), 0)] {
+        let mut warnings = vec![];
+        super::export::note_incomplete_effects(&doc, areas, super::HeldArt::default(), &mut warnings);
+        assert_eq!(warnings, vec![INCOMPLETE_EFFECTS; want], "{areas:?}");
+    }
+}
+
+/// Turns the template layers of `doc` into ordinary layers whose Print option is off.
+fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Document {
+    let is_template = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Layer { template: true, .. });
+    assert!(doc.any_node(is_template), "a layer to change");
+    doc.edit_nodes_where(is_template, |n| {
+        if let NodeKind::Layer { template, printable, .. } = &mut n.kind {
+            (*template, *printable) = (false, false);
+        }
+    });
+    doc
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print, also in the art of a symbol, a
+/// pattern tile and an opacity mask, as the page does. It shows the layer when the page has it, with
+/// the option to include non-printing layers or to create PDF layers on.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_art_the_page_uses() {
+    type Made = fn(&str, Sublayer) -> vectorcraft_doc::Document;
+    let places: [(&str, Made); _] = [
+        ("a layer", |look, sublayer| dressed_layer(look, sublayer).0),
+        ("a symbol", |look, sublayer| dressed_instance(look, sublayer).0),
+        ("a pattern tile", |_, sublayer| patterned_doc(sublayer)),
+        ("an opacity mask", masked_page),
+    ];
+    let picture = |doc: &vectorcraft_doc::Document, params: &Value| {
+        let opts = super::pdf::options("document.export", doc, params).unwrap();
+        super::pdf::thumbnails(doc, &opts).unwrap().remove(0).rgb
+    };
+    let mut wrong = vec![];
+    for (place, made) in places {
+        for look in LOOKS {
+            let unprinted = with_print_off(made(look, Sublayer::Template));
+            let [all, none] = [Sublayer::Art, Sublayer::EmptyTemplate].map(|sublayer| picture(&made(look, sublayer), &json!({})));
+            assert_ne!(all, none, "{place}, {look}: an ordinary sublayer is drawn");
+            for (params, want) in [(json!({}), &none), (json!({"includeNonPrinting": true}), &all), (json!({"createLayers": true}), &all)] {
+                if picture(&unprinted, &params) != *want {
+                    wrong.push(format!("{place}, {look}, {params}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A page shows an object with a raster effect as an image of all its art, with the layers that do not
+/// print. The thumbnail shows them in that image too, and leaves them out of an instance of the same
+/// symbol without the effect.
+#[test]
+fn a_pdf_page_thumbnail_shows_unprinted_layers_only_in_the_images_of_raster_effects() {
+    use vectorcraft_doc::{Effect, Node};
+
+    let mut doc = with_print_off(dressed_instance("fill", Sublayer::Template).0);
+    // The art has no fill of its own, so the square on the sublayer is blue.
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 200.0, 80.0);
+    let mut blurred = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::translate((100.0, 0.0)) });
+    blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, blurred).unwrap();
+
+    let opts = super::pdf::options("document.export", &doc, &json!({})).unwrap();
+    let page = super::pdf::thumbnails(&doc, &opts).unwrap().remove(0);
+    let squares = [(20.0, 20.0), (70.0, 50.0), (120.0, 20.0), (170.0, 50.0)].map(|at| thumbnail_color(&page, 200.0, at));
+    assert_eq!(squares, ["green", "white", "green", "blue"]);
+}
+
+/// The color of `page`, the thumbnail of a page that is `width` pt wide, at the point `(x, y)` of the page.
+fn thumbnail_color(page: &vectorcraft_pdf::Thumbnail, width: f64, (x, y): (f64, f64)) -> &'static str {
+    let scale = f64::from(page.width) / width;
+    let at = ((y * scale) as usize * page.width as usize + (x * scale) as usize) * 3;
+    let [r, g, b] = [page.rgb[at], page.rgb[at + 1], page.rgb[at + 2]];
+    if r > 200 && g > 200 && b > 200 {
+        "white"
+    } else if b > r.max(g) {
+        "blue"
+    } else if g > r.max(b) {
+        "green"
+    } else {
+        "another color"
+    }
+}
+
+/// The colors that the page thumbnail of `doc`, a page that is 100 pt wide, has at `points`: in a PDF without the layers
+/// that do not print, in one that includes them and in one with PDF layers.
+fn thumbnail_colors(doc: &vectorcraft_doc::Document, points: [(f64, f64); 2]) -> [[&'static str; 2]; 3] {
+    [json!({}), json!({"includeNonPrinting": true}), json!({"createLayers": true})].map(|params| {
+        let opts = super::pdf::options("document.export", doc, &params).unwrap();
+        let page = super::pdf::thumbnails(doc, &opts).unwrap().remove(0);
+        points.map(|at| thumbnail_color(&page, 100.0, at))
+    })
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print in a placed file, also in the art of a symbol, a
+/// pattern tile and an opacity mask of that file, as the page does. It shows the layer when the page has it.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_a_placed_file() {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
+
+    let plain = |mut doc: Document| {
+        // The art has no fill of its own, so the square on the sublayer is blue.
+        for art in doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art)) {
+            std::sync::Arc::make_mut(art).appearance = Default::default();
+        }
+        doc
+    };
+    // A black page that shows in the two squares of its opacity mask.
+    let mut masked = masked_page("fill", Sublayer::Template);
+    let page = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut masked.layers[0]).children_mut().unwrap()[0]);
+    let mask = page.extras_if_any().unwrap().mask.as_mut().unwrap();
+    std::sync::Arc::make_mut(&mut mask.art).appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE));
+    // In each file, a point on a square that prints and one on the square that does not.
+    let squares = [(20.0, 20.0), (70.0, 50.0)];
+    for (i, (place, file, points, want)) in [
+        ("a layer", plain(dressed_layer("fill", Sublayer::Template).0), squares, ["green", "blue"]),
+        ("a symbol", plain(dressed_instance("fill", Sublayer::Template).0), squares, ["green", "blue"]),
+        ("a pattern tile", patterned_doc(Sublayer::Template), [(42.0, 42.0), (50.0, 50.0)], ["green", "blue"]),
+        ("an opacity mask", masked, squares, ["another color", "another color"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = with_print_off(file);
+        let frame = Rect::new(0.0, 0.0, 100.0, 80.0);
+        let p = PlacedDocument {
+            link: LinkInfo::new("unprinted.vectorcraft"),
+            key: format!("engine-thumbnail-unprinted-{i}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", format!("unprinted {i}").into_bytes());
+        let art = Node::group(NodeId(90), file.layers.clone());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+        let mut doc = Document::new(100.0, 80.0);
+        doc.images.insert(p.key.clone(), blob);
+        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, placed).unwrap();
+        assert_eq!(thumbnail_colors(&doc, points), [[want[0], "white"], want, want], "{place}");
+    }
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print in the art of a brush, as the page does. It shows
+/// the layer when the page has it.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    // A tile of 20 by 20 pt with a blue square in the middle and green ones in two corners.
+    let tile = with_print_off(patterned_doc(Sublayer::Template));
+    let art = Node::clone(&tile.patterns[0].art[0]);
+    let mut doc = vectorcraft_doc::Document::new(100.0, 80.0);
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Noted".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Noted".into());
+    // The brush stretches the tile to the length of the line: 4 pt along the line for each pt of the tile.
+    let [from, to] = [10.0, 90.0].map(|x| craft_geom::Point::new(x, 40.0));
+    let line = Node::path(doc.alloc_id(), craft_geom::shapes::line(from, to), look);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, line).unwrap();
+    // The green square is at 0 to 5 pt of the tile, on one side of the line, and the blue one at 8 to 13 pt.
+    let colors = thumbnail_colors(&doc, [(20.0, 32.5), (52.0, 40.5)]);
+    assert_eq!(colors, [["green", "white"], ["green", "blue"], ["green", "blue"]]);
 }
 
 /// The document an EPS carries for editing keeps the art of its template sublayers.

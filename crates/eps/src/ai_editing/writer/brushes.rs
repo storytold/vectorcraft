@@ -24,7 +24,7 @@ use craft_geom::{Affine, PathData, Point, SubPath, Vec2};
 use vectorcraft_brush::track::seed_of;
 use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Calligraphic, Colorization, Direction, Scatter, Variation};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, ColorMode, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::meshes::SETTLE_SHOWN;
 use super::{Writer, Xy};
@@ -387,7 +387,7 @@ const MAX_MASK_NEST: u32 = super::MAX_NEST - 1;
 /// none on a compound path's members? A path without points isn't written
 /// ([`Writer::plain_object`]).
 fn plain_art(art: &Node) -> bool {
-    plain_within(art, MAX_MASK_NEST)
+    plain_within(art, MAX_MASK_NEST, &mut HashSet::new())
 }
 
 /// Does no object of `art` have an opacity mask?
@@ -397,8 +397,9 @@ fn unmasked(art: &Node) -> bool {
     unmasked
 }
 
-/// [`plain_art`] with at most `masks` opacity masks in one another's art.
-fn plain_within(art: &Node, masks: u32) -> bool {
+/// [`plain_art`] with at most `masks` opacity masks in one another's art. `seen`: the art of the masks looked
+/// at in this check, by its address and the `masks` there. What was found in it is in the result already.
+fn plain_within(art: &Node, masks: u32, seen: &mut HashSet<(*const Node, u32)>) -> bool {
     let mut plain = true;
     art.walk(&mut |n| {
         let kind = match &n.kind {
@@ -430,7 +431,10 @@ fn plain_within(art: &Node, masks: u32) -> bool {
             && order
             && quiet
             && n.appearance.effects.is_empty()
-            && n.extras().mask.as_deref().is_none_or(|m| masks > 0 && plain_within(&m.art, masks - 1))
+            && n.extras()
+                .mask
+                .as_deref()
+                .is_none_or(|m| masks > 0 && (!seen.insert((Arc::as_ptr(&m.art), masks)) || plain_within(&m.art, masks - 1, seen)))
             && n.opacity >= 1.0
             && n.blend == BlendMode::Normal;
     });
@@ -441,12 +445,18 @@ fn plain_within(art: &Node, masks: u32) -> bool {
 /// compound path with the subpaths of all its members as one path ([`super::compound_path`]), is
 /// written as one path when it has one subpath with points and as a compound path when it has more
 /// ([`Writer::plain_object`]); the reader reads that compound path as one path for each subpath,
-/// each with the object's paint. An opacity mask's art is written shown ([`Writer::mask`]).
-fn as_read(art: &mut Node) {
-    if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let mask_art = Arc::make_mut(&mut m.art);
-        mask_art.visible = true;
-        as_read(mask_art);
+/// each with the object's paint. An opacity mask's art is written shown ([`Writer::mask`]). `masks`: those
+/// of the brush's art, which the objects that share one go on sharing.
+fn as_read(art: &mut Node, masks: &mut ChangedMasks) {
+    if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut())
+        && let Some(read) = masks.changed(&m.art, |mask_art, masks| {
+            let mut mask_art = Node::clone(mask_art);
+            mask_art.visible = true;
+            as_read(&mut mask_art, masks);
+            Some(Arc::new(mask_art))
+        })
+    {
+        m.art = read;
     }
     let (subpaths, rule) = match &art.kind {
         NodeKind::Path { path, rule, .. } => (path.subpaths.clone(), *rule),
@@ -454,7 +464,7 @@ fn as_read(art: &mut Node) {
         _ => {
             if let Some(children) = art.children_mut() {
                 for c in children.iter_mut() {
-                    as_read(Arc::make_mut(c));
+                    as_read(Arc::make_mut(c), masks);
                 }
             }
             return;
@@ -589,7 +599,7 @@ impl Writer<'_> {
                 if *to_section == Affine::IDENTITY {
                     crate::import::turn_brush_art_over(&mut read);
                 }
-                as_read(&mut read);
+                as_read(&mut read, &mut ChangedMasks::default());
                 Some(read)
             }
             None => None,
@@ -970,6 +980,28 @@ impl Writer<'_> {
 mod tests {
     use super::*;
     use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+
+    /// A hidden path with a subpath that has no points: the reader gives it back without that subpath, and shown
+    /// where it is the art of an opacity mask. The objects that share a mask share the changed one.
+    #[test]
+    fn brush_art_in_shared_masks_is_changed_to_what_the_reader_gives() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        path.subpaths.insert(0, SubPath::polyline(&[], false));
+        let mut doc = Document::new(100.0, 100.0);
+        let mut hidden = Node::path(doc.alloc_id(), path, Appearance::default());
+        hidden.visible = false;
+        for row in rows(&mut doc, &hidden) {
+            let mut art = row.art;
+            as_read(&mut art, &mut ChangedMasks::default());
+            let masked = row.shared > 0 || row.copies > 1;
+            let paths = read_each(&art, |n| n.path_data().map(|p| (p.subpaths.len(), n.visible)));
+            assert_eq!(paths, vec![(1, masked); row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&art), row.shared, "{}", row.name);
+        }
+    }
 
     /// The brush section treats a real object stroke as its own art even when its type shares an
     /// id with type whose character stroke moved to the object on the layers.
