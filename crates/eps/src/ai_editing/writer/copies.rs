@@ -510,8 +510,9 @@ impl<'o> TileClips<'o> {
 /// that the type is measured by. `false` when `n` can paint outside its measured box otherwise: it
 /// holds hidden art, a placed file, or type whose letters aren't measured or are moved by an effect, a
 /// live object or a symbol instance, or symbols nested [`MAX_NEST`] deep. `moved`: `n` is in one of these.
-/// `seen`: the symbols looked at; `nest`: how many of them `n` is in.
-fn add_letters<'d>(doc: &'d Document, n: &'d Node, (moved, nest): (bool, u32), seen: &mut HashSet<&'d str>, ink: &mut Option<Rect>) -> bool {
+/// `seen`: the symbols looked at, each with how many symbols its instance is in, which decides whether the
+/// symbols in it are too deep; `nest`: how many symbols `n` is in.
+fn add_letters<'d>(doc: &'d Document, n: &'d Node, (moved, nest): (bool, u32), seen: &mut HashSet<(&'d str, u32)>, ink: &mut Option<Rect>) -> bool {
     let still =
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
     let moved = moved || !still || n.appearance.effects.iter().any(|e| e.visible);
@@ -526,7 +527,7 @@ fn add_letters<'d>(doc: &'d Document, n: &'d Node, (moved, nest): (bool, u32), s
             *ink = craft_geom::union_opt(*ink, letters.map(|r| t.xf.transform_rect_bbox(r).inflate(paint, paint)));
         }
         NodeKind::SymbolInstance { .. } if nest >= MAX_NEST => return false,
-        NodeKind::SymbolInstance { symbol, .. } if seen.insert(symbol) => {
+        NodeKind::SymbolInstance { symbol, .. } if seen.insert((symbol, nest)) => {
             let art = doc.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art);
             if !art.is_none_or(|art| add_letters(doc, art, (true, nest + 1), seen, ink)) {
                 return false;
@@ -1460,6 +1461,13 @@ mod tests {
             ("type an effect moves", moved, false, None),
             ("type in a symbol", instance("Type"), false, None),
             ("symbols too deep in one another", instance("Nested 8"), false, None),
+            // The instance of `Square` in `Nested 0` is too deep in the second instance only.
+            (
+                "a symbol that is too deep in a later instance",
+                Node::group(NodeId(6), vec![Arc::new(instance("Nested 0")), Arc::new(instance("Nested 7"))]),
+                false,
+                None,
+            ),
         ] {
             let mut found = None;
             assert_eq!(add_letters(&doc, &within(n), (false, 0), &mut HashSet::new(), &mut found), known, "{what}");

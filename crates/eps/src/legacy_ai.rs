@@ -951,6 +951,52 @@ fn can_gain_outline(clip: &Node, scales: bool) -> bool {
     may_hold_template
 }
 
+/// Does clipping path `clip` hide the art it clips at its own size? It has no outline, or one without points, as
+/// type without characters does.
+fn hides_clipped(clip: &Node) -> bool {
+    vectorcraft_effects::clip_outline(clip).is_none_or(|(outline, _)| outline.elements().is_empty())
+}
+
+/// What the file has of `clip`, a clipping path that hides the art it clips ([`hides_clipped`]): the path, or of
+/// a group of a clipping path's pieces those that show ([`pieces_shown`]). With `hidden`, hidden pieces are
+/// written too. `None` when the file has nothing of it.
+fn written_of_empty_clip(clip: &Arc<Node>, hidden: bool) -> Option<Arc<Node>> {
+    if matches!(clip.kind, NodeKind::Group { .. }) && !clip.extras().clip_pieces {
+        return None;
+    }
+    // Without a region, the strokes of a group of pieces do not show ([`Node::strokes_over_clip`]).
+    pieces_shown(clip, vectorcraft_effects::clip_outline(clip).is_some(), hidden)
+}
+
+/// `n`, a clipping path or a piece of one, when its type frame, its Crop Marks or, with `strokes`, a stroke along
+/// its outline shows, without its fills. Stroked type with characters counts also when they are all blank, as it can
+/// be written as type. A group keeps only the pieces that count, and is left without any when its own Crop Marks
+/// alone show. Hidden pieces count with `hidden`. `None` when nothing of it does.
+fn pieces_shown(n: &Arc<Node>, strokes: bool, hidden: bool) -> Option<Arc<Node>> {
+    let NodeKind::Group { children, clip: false } = &n.kind else {
+        let marked = || n.clip_crop_marks().is_some() && n.visual_bounds().is_some();
+        let has_characters = || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.text.is_empty()));
+        let stroked = || strokes && n.strokes_as_clip() && (has_characters() || !hides_clipped(n));
+        if n.clip_paint().background.is_none() && !marked() && !stroked() {
+            return None;
+        }
+        // The fills paint inside the clip, which shows nothing. The paint of a type path does not.
+        let mut shown = n.only_strokes();
+        if let (NodeKind::Text(own), NodeKind::Text(t)) = (&n.kind, &mut shown.kind) {
+            t.type_path_paint.clone_from(&own.type_path_paint);
+        }
+        return Some(Arc::new(shown));
+    };
+    let shown = children.iter().filter(|c| c.visible || hidden);
+    let pieces: Vec<_> = shown.filter_map(|c| pieces_shown(c, strokes, hidden)).collect();
+    if pieces.is_empty() && !(vectorcraft_effects::has_crop_marks(n) && n.visual_bounds().is_some()) {
+        return None;
+    }
+    let mut group = Node::clone(n);
+    *group.children_mut()? = pieces;
+    Some(Arc::new(group))
+}
+
 /// Can `n` use the outlines of members that clipping or opacity hides? Effects and live objects
 /// can use them, as can visible fills and strokes that paint a layer or group.
 fn uses_members(n: &Node) -> bool {
@@ -1008,7 +1054,7 @@ fn without_unwritten_bakes(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Optio
     let clip_at = n.clipping_path_index();
     let clip = n.clipping_path();
     let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != clip_at);
-    let hides = |clip: &Node| vectorcraft_effects::clip_outline(clip).is_none() && !can_gain_outline(clip, scales);
+    let hides = |clip: &Node| hides_clipped(clip) && !can_gain_outline(clip, scales);
     if clip.is_some_and(|clip| members.clone().any(|(_, c)| bakes(c)) && hides(clip)) {
         if let Some(children) = changed.get_or_insert_with(|| n.clone()).children_mut() {
             children.swap(0, clip_at.unwrap_or(0));
@@ -2171,7 +2217,7 @@ fn hidden_group(n: &Node, members: Vec<Arc<Node>>, new_id: &mut dyn FnMut() -> N
     let mut children = vec![];
     if clip {
         let path = n.clipping_path()?;
-        if !can_gain_outline(path, true) && vectorcraft_effects::clip_outline(path).is_none() {
+        if !can_gain_outline(path, true) && hides_clipped(path) {
             return None;
         }
         // Its effects stay, as they are not scaled with an instance around it. Where the region depends on
@@ -2381,18 +2427,20 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live: &L
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            // A clipping path is written as its outline. One without an outline hides the clipped art.
+            // A clipping path is written as its outline. One without an outline hides the clipped art, and the
+            // path that type is in still paints.
             let clip = n.clipping_path();
+            let hides = std::cell::LazyCell::new(|| clip.is_some_and(|clip| hides_clipped(clip)));
             let omit = hidden == HiddenObjects::Omit && !in_hidden;
             let painted_clip = || {
                 clip.filter(|clip| is_written(clip, omit)).is_some_and(|clip| {
                     // The parts of a group of the path's pieces are groups with paints on their members.
                     let vectorcraft_doc::node::ClipPaint { background, fill, stroke } = clip.clip_paint();
-                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live))
+                    let live_part = |part: Option<Node>| part.is_some_and(|part| writes_live_object(&part, hidden, in_hidden, live));
+                    live_part(background) || ((live_part(fill) || live_part(stroke)) && !*hides)
                 })
             };
-            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live)) || painted_clip())
-                && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
+            (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live)) && !*hides) || painted_clip()
         }
         NodeKind::Image(_) => n.is_distorted_image(),
         NodeKind::SymbolInstance { .. }
@@ -2424,16 +2472,17 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
         brushes: Default::default(),
         left: vec![],
         seen: HashSet::new(),
+        scales: HashMap::new(),
         strokes: HashSet::new(),
     };
     for layer in &mounted.layers {
-        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, only_clips: false, redrawn: false }, true));
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, ..Around::default() }, true));
     }
     art.any(keeps_data)
 }
 
 /// What the objects around an object mean for how the file holds it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Around {
     /// Hidden objects are written, as in a hidden layer.
     with_hidden: bool,
@@ -2444,16 +2493,32 @@ struct Around {
     /// ([`reshapes_art`]), blended, reflected or stretched, in the copies of a Repeat, in type as an inline
     /// graphic or along the stroke of a brush.
     redrawn: bool,
+    /// Paths can be scaled or turned while their effects stay as they are, which can give a clipping path an
+    /// outline ([`can_gain_outline`]).
+    placed: bool,
+    /// An effect or live object can use the outlines of the objects that clipping hides ([`uses_members`]).
+    members_used: bool,
+    /// A Pathfinder operation takes in the outlines of objects at 0% opacity.
+    clear_used: bool,
+    /// The object is at 0% opacity, or is in one that is, and only its outline is used ([`Self::clear_used`]).
+    clear: bool,
 }
 
 /// Art outside the layers that an object shows.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ShownArt {
     Symbol(String),
+    /// A symbol as an instance with changes of its own shows it, those changes, and the bits of the scale that
+    /// it gives the strokes ([`Node::art_stroke_scale`]).
+    Instance(String, String, u64),
     Pattern(String),
     /// The file placed under this key.
     File(String),
 }
+
+/// The most stroke scales ([`Node::art_stroke_scale`]) that [`WrittenObjects`] looks at the art of one symbol
+/// with.
+const MAX_STROKE_SCALES: usize = 64;
 
 /// The objects that a file of `doc` holds, on its layers and in the art that the objects there show.
 /// The placed files are mounted in `doc` ([`Document::with_placed_art`]).
@@ -2465,6 +2530,8 @@ struct WrittenObjects<'a> {
     /// the root of a symbol's art is.
     left: Vec<(Arc<Node>, Around, bool)>,
     seen: HashSet<(ShownArt, Around)>,
+    /// The bits of the stroke scales, other than 1, that each symbol's art was added with, by its name.
+    scales: HashMap<String, HashSet<u64>>,
     /// The brush tiles added: the key of the placed file that the brush is from, if any, its name and the
     /// number of the tile ([`vectorcraft_brush::Brush::drawn_art`]).
     strokes: HashSet<(Option<Arc<str>>, String, usize, Around)>,
@@ -2475,16 +2542,32 @@ impl WrittenObjects<'_> {
     fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
         while let Some((n, around, root)) = self.left.pop() {
             // Ruler guides are kept in the document's native copy only.
-            if n.is_ruler_guide() || !is_written(&n, !around.with_hidden && !root) {
+            // A Pathfinder operation takes in no hidden objects and no images.
+            let taken_in = (n.visible || root) && !matches!(n.kind, NodeKind::Image(_));
+            let clear_used = around.clear_used && taken_in;
+            let left_out = LeftOut { hidden: !root && !around.with_hidden, clear: !clear_used };
+            if n.is_ruler_guide() || left_out.has(&n) || (around.clear && !taken_in) {
                 continue;
             }
             if wants(&n) || lends_outline(&n, &wants) {
                 return true;
             }
             let redrawn = around.redrawn || reshapes_art(&n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
-            let around = Around { redrawn, ..around };
+            let around = Around {
+                redrawn,
+                members_used: around.members_used || uses_members(&n),
+                clear_used: clear_used || vectorcraft_effects::has_pathfinder(&n),
+                clear: around.clear || n.opacity <= 0.0,
+                ..around
+            };
             // The members of a compound path give it their outlines and are not painted themselves.
-            if !matches!(n.kind, NodeKind::Compound { .. }) {
+            let hides = |clip: &Arc<Node>| !around.members_used && !can_gain_outline(clip, around.placed) && hides_clipped(clip);
+            if let Some(clip) = n.clipping_path().filter(|clip| hides(clip)) {
+                // Nothing to clip by hides the clipped art. The path that the type is in still paints, and so do the
+                // strokes and Crop Marks over the clipped art.
+                let shown = written_of_empty_clip(clip, around.with_hidden);
+                self.left.extend(shown.map(|clip| (clip, Around { only_clips: true, ..around }, false)));
+            } else if !matches!(n.kind, NodeKind::Compound { .. }) {
                 let clip = n.unpainted_clip_index();
                 let children = n.children().into_iter().flatten().enumerate();
                 self.left.extend(children.map(|(i, c)| {
@@ -2497,39 +2580,68 @@ impl WrittenObjects<'_> {
         false
     }
 
-    /// Adds the art that `n` itself shows. A brush with art takes the place of its stroke's paint.
+    /// Adds the art that `n` itself shows. A brush with art takes the place of its stroke's paint. An object of
+    /// which only the outline is used ([`Around::clear`]) shows no pattern or brush.
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                self.add(ShownArt::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
+                let around = Around { redrawn: around.redrawn || !keeps_corners(*xf), placed: around.placed || !only_moves(*xf), ..around };
+                self.add_instance(n, symbol, around);
             }
-            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
+            NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), Around { placed: true, ..around }),
             // Type with inline graphics is written as its outlines and the art of the graphics, which the type can
             // turn and stretch. Those that don't fit in the type's frame are not written.
             NodeKind::Text(t) if !around.only_clips && vectorcraft_effects::inline_symbols(n).next().is_some() => {
                 let t = self.doc.inline_resolved(t);
                 for graphic in &vectorcraft_text::laid_out(&t).inlines {
                     if let Some(art) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) {
-                        self.add(ShownArt::Symbol(art.symbol.clone()), Around { redrawn: true, ..around });
+                        self.add(ShownArt::Symbol(art.symbol.clone()), Around { redrawn: true, placed: true, ..around });
                     }
                 }
             }
             _ => {}
+        }
+        if around.clear {
+            return;
         }
         for row in own_rows(n) {
             if !self.add_brush(n, row, around) {
                 self.add_pattern(row.paint(), around);
             }
         }
-        for paint in other_paints(n) {
+        for paint in character_paints(n) {
             self.add_pattern(paint, around);
+        }
+    }
+
+    /// Adds the art of `symbol` as its instance `n` shows it. Symbols nested in one another can have many
+    /// stroke scales. Past [`MAX_STROKE_SCALES`] of one symbol, its art is taken at the scale of the symbol, and
+    /// what its clipping paths hide counts too.
+    fn add_instance(&mut self, n: &Node, symbol: &str, around: Around) {
+        let Some(&art) = self.symbols.get(symbol) else { return };
+        let (mut n, mut around) = (Cow::Borrowed(n), around);
+        if vectorcraft_doc::symbol_overrides::scales_art_strokes(&n) {
+            let scales = self.scales.entry(symbol.to_string()).or_default();
+            let scale = n.art_stroke_scale().to_bits();
+            if !scales.contains(&scale) && scales.len() >= MAX_STROKE_SCALES {
+                n.to_mut().extras_mut().art_stroke_scale = None;
+                around.members_used = true;
+            } else {
+                scales.insert(scale);
+            }
+        }
+        let (changes, scale) = (&n.extras().symbol_overrides, n.art_stroke_scale());
+        if changes.is_empty() && scale == 1.0 {
+            self.add(ShownArt::Symbol(symbol.to_string()), around);
+        } else if self.seen.insert((ShownArt::Instance(symbol.to_string(), format!("{changes:?}"), scale.to_bits()), around)) {
+            self.left.push((Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(art, &n)), around, true));
         }
     }
 
     /// Adds the art of the pattern that `paint` is of.
     fn add_pattern(&mut self, paint: &Paint, around: Around) {
         if let Paint::Pattern { pattern, .. } = paint {
-            self.add(ShownArt::Pattern(pattern.clone()), around);
+            self.add(ShownArt::Pattern(pattern.clone()), Around { placed: true, clear_used: false, ..around });
         }
     }
 
@@ -2539,7 +2651,7 @@ impl WrittenObjects<'_> {
             return;
         }
         let art: Vec<Arc<Node>> = match &shown {
-            ShownArt::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
+            ShownArt::Symbol(name) | ShownArt::Instance(name, ..) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
             ShownArt::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
             ShownArt::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
         };
@@ -2557,7 +2669,7 @@ impl WrittenObjects<'_> {
         let Some((brush, stroke)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
         if s.opacity > 0.0 {
             let path = || if around.redrawn { None } else { n.stroke_path() };
-            let inside = Around { with_hidden: false, redrawn: true, ..around };
+            let inside = Around { with_hidden: false, redrawn: true, placed: true, clear_used: false, ..around };
             for (tile, art) in brush.drawn_art(n, &stroke, path) {
                 if self.strokes.insert((s.brush_placement.clone(), name.clone(), tile, inside)) {
                     self.left.push((Arc::new(art.clone()), inside, true));
@@ -2572,14 +2684,13 @@ impl WrittenObjects<'_> {
 /// of the compound path `n`, or an object that shapes the region that `n` clips to?
 fn lends_outline(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
     (matches!(n.kind, NodeKind::Compound { .. }) && members_shape_region(n, wants))
-        || n.clipping_path().is_some_and(|clip| shapes_region(clip, wants) && vectorcraft_effects::clip_outline(clip).is_some())
+        || n.clipping_path().is_some_and(|clip| shapes_region(clip, wants) && !hides_clipped(clip))
 }
 
 /// Does `wants` hold for `n`, a clipping path or an object in one, or for an object in it, that adds to the
 /// region clipped to? Guides and symbol instances add nothing.
 fn shapes_region(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
-    let adds = || vectorcraft_effects::clip_outline(n).is_some_and(|(outline, _)| !outline.elements().is_empty());
-    (wants(n) && adds()) || members_shape_region(n, wants)
+    (wants(n) && !hides_clipped(n)) || members_shape_region(n, wants)
 }
 
 /// [`shapes_region`] of the members of `n`: all paths of a compound path, the clipping path of a clip group, and
@@ -2602,6 +2713,12 @@ fn keeps_corners(xf: Affine) -> bool {
     size > 0.0 && (a - d).abs().max((b + c).abs()) <= 1e-9 * size
 }
 
+/// Does `xf` move paths without scaling or turning them?
+fn only_moves(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    [a - 1.0, b, c, d - 1.0].iter().all(|v| v.abs() <= 1e-9)
+}
+
 /// Can `n` and the objects in it be written as other paths than they have: under an effect that reshapes or
 /// recolors art, in perspective, or in an envelope?
 fn reshapes_art(n: &Node) -> bool {
@@ -2619,12 +2736,11 @@ fn own_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     rows.filter(|item| vectorcraft_effects::paints(item))
 }
 
-/// The paints of the characters of `n`, and those that an instance gives its symbol's art.
-fn other_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+/// The paints of the characters of `n`.
+fn character_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
     let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
-    let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
-    characters.chain(vectorcraft_doc::swatches::override_paints(n))
+    characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten()
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box

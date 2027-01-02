@@ -31,13 +31,23 @@ type PlacedPattern = (usize, [u64; 6]);
 
 /// What the `<pattern>` defs that count may still hold, and the room kept for those that a filter was
 /// chosen for before they are written.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct PeriodRoom {
     work: TileWork,
     /// What was taken for each def that isn't written yet.
     ahead: BTreeMap<PlacedPattern, usize>,
     /// The sum of `ahead`.
     kept: usize,
+}
+
+impl Default for PeriodRoom {
+    fn default() -> Self {
+        #[cfg(not(test))]
+        let work = TileWork::default();
+        #[cfg(test)]
+        let work = period_room_tests::LIMIT.get().map_or_else(TileWork::default, TileWork::with_limit);
+        Self { work, ahead: BTreeMap::new(), kept: 0 }
+    }
 }
 
 impl PeriodRoom {
@@ -2009,6 +2019,14 @@ impl<'a> Writer<'a> {
                 }
                 n.drawn_children().map(AsRef::as_ref).fold(None, member)
             }
+            // Brushes along the letters and in inline graphics are measured with the whole type.
+            NodeKind::Text(t)
+                if !vectorcraft_brush::has_brush(n)
+                    && t.runs.iter().all(|r| r.inline.is_none())
+                    && let Some(path) = n.type_path_shape() =>
+            {
+                self.brush_box_in(symbols, brushes, &path, to, left)
+            }
             _ => whole(),
         }
     }
@@ -2165,13 +2183,15 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// [`MAX_FREEFORM_PX`], that many larger pixels span `cover` along that axis.
 /// The canvas's grid sets the colors past the box. Those colors extend from the centers of its
 /// edge cells, whose size depends on the area `placed` gives `b`. When `in_inks` is true, the
-/// colors show in the inks they separate into ([`vectorcraft_doc::inks::freeform_pixels`]).
+/// colors show in the inks they separate into, in the cells of `b` whatever `cover` is
+/// ([`vectorcraft_doc::inks::freeform_pixels_as_fine`]).
 fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, least: [f64; 2], in_inks: bool) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{PAGE_PX, grid_size};
     let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), PAGE_PX * w.max(h));
     // An enlarged size has the most cells along its longer side only: the other keeps its own.
     let sizes = [[1.0; 2], axis_scales(placed), least].map(|[x, y]| grid(b.width() * x.max(1.0), b.height() * y.max(1.0)));
     let (cols, rows) = sizes.into_iter().fold((1, 1), |most, size| (size.0.max(most.0), size.1.max(most.1)));
+    let over_box = (cols, rows);
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The pixels along a side and where they start and end: `cells` of `cell` from `lo` to `hi`,
     // and those that reach `from` before and `to` after them. A whole number of cells stays that
@@ -2186,7 +2206,7 @@ fn freeform_pixels(points: &Freeform, b: Rect, cover: Rect, placed: Affine, leas
     let (rows, y0, y1) = along(rows, cell_h, (b.y0, b.y1), (cover.y0, cover.y1));
     let cover = Rect::new(x0, y0, x1, y1);
     let scale = placed.determinant().abs().sqrt();
-    (vectorcraft_doc::inks::freeform_pixels(points, b, scale, cover, (cols, rows), in_inks), cols, rows, cover)
+    (vectorcraft_doc::inks::freeform_pixels_as_fine(points, b, scale, cover, (cols, rows), over_box, in_inks), cols, rows, cover)
 }
 
 /// Wedges a conic gradient with opaque stops is written as: one a degree.
@@ -2353,12 +2373,19 @@ pub(super) fn holds_effects(n: &Node) -> bool {
     holds
 }
 
-/// `n` without the raster effects of its own, of its fills and strokes and of the objects in it.
+/// `n` without the raster effects of its own, of its fills and strokes, of its type path and of the objects
+/// in it.
 fn without_raster_effects(n: &Node) -> Node {
     let shapes = |effects: &mut Vec<vectorcraft_doc::Effect>| effects.retain(|e| !vectorcraft_effects::is_raster(&e.id));
     let mut n = n.clone();
     shapes(&mut n.appearance.effects);
     n.appearance.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(look) = &mut t.type_path_paint
+    {
+        shapes(&mut look.effects);
+        look.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
+    }
     if let Some(children) = n.children_mut() {
         children.iter_mut().for_each(|c| *c = std::sync::Arc::new(without_raster_effects(c)));
     }
@@ -2756,6 +2783,66 @@ mod web_image_tests {
 mod period_room_tests {
     use super::*;
 
+    thread_local! {
+        /// The room for pattern tiles of the exports on this thread, in place of the one that files have.
+        pub(super) static LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Where the file has room for the pattern of only one of a path's two paints, the lower one has it, which
+    /// the filters around the path are chosen by first. The other one is written as one color. A paint that is
+    /// written at 0% opacity leaves the room to the other one, whichever is lower.
+    #[test]
+    fn the_lower_paint_of_a_path_takes_the_room_for_its_pattern_first() {
+        use vectorcraft_doc::{Appearance, Document, Effect, NodeId};
+        type Change = fn(&mut [AppearanceItem]);
+        let fx = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 1.0}), visible: true };
+        let square = |size: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size));
+        let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+        let written = |fill: Paint, limit: usize, change: Change| {
+            let mut d = Document::new(100.0, 100.0);
+            for name in ["Above", "Below"] {
+                let mut art = Node::path(d.alloc_id(), square(65.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                art.appearance.effects.push(fx("blur.gaussian"));
+                d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new(name, vec![art.into()]) });
+            }
+            let mut look = Appearance::basic(fill, pattern("Below"), 4.0);
+            look.items.sort_by_key(|i| matches!(i, AppearanceItem::Fill(_)));
+            change(&mut look.items);
+            look.effects.push(fx("stylize.feather"));
+            let n = Node { appearance: look.into(), ..Node::path(NodeId(900), square(80.0), Appearance::default()) };
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            LIMIT.set(Some(limit));
+            let svg = crate::export(&d, &crate::ExportOptions::default());
+            LIMIT.set(None);
+            svg
+        };
+        // Less than twice what one of them needs.
+        let limit = (0..24).map(|k| 1 << k).find(|&limit| written(Paint::None, limit, |_| {}).contains("<pattern")).unwrap();
+        // Each puts the items in order, the lower one first. An opacity of 0.0004 is written as 0.
+        let cases: [(&str, bool, bool, Change); _] = [
+            ("the stroke below", true, true, |_| {}),
+            ("a clear stroke below", true, false, |items| {
+                if let AppearanceItem::Stroke(s) = &mut items[0] {
+                    s.opacity = 0.0004;
+                }
+            }),
+            ("the fill below", false, false, |items| items.reverse()),
+            ("a clear fill below", false, true, |items| {
+                items.reverse();
+                if let AppearanceItem::Fill(f) = &mut items[0] {
+                    f.opacity = 0.0004;
+                }
+            }),
+        ];
+        for (what, stroke_below, stroke_tiled, change) in cases {
+            let svg = written(pattern("Above"), limit, change);
+            assert_eq!(svg.contains("paint-order=\"stroke\""), stroke_below, "{what}: {svg}");
+            let tiled = (svg.contains(" stroke=\"url(#"), svg.contains(" fill=\"url(#"));
+            assert_eq!(tiled, (stroke_tiled, !stroke_tiled), "{what}: {svg}");
+            assert_eq!(svg.matches("<pattern").count(), 1, "{what}: {svg}");
+        }
+    }
+
     /// Room kept for a def is taken once. A def that finds none gets what is kept for others, and leaves
     /// it kept when that is too little.
     #[test]
@@ -2829,6 +2916,33 @@ mod freeform_pixel_tests {
         }
         let (_, capped, _, covered) = freeform_pixels(&points, b, Rect::new(0.0, 0.0, 1e6, 50.0), Affine::IDENTITY, [1.0; 2], false);
         assert_eq!((f64::from(capped), covered), (MAX_FREEFORM_PX, Rect::new(0.0, 0.0, 1e6, 50.0)));
+    }
+
+    /// Lab colors in a CMYK document are separated in cells of the box's own image, also in an image that
+    /// reaches so far past the box that it has the most pixels there are.
+    #[test]
+    fn a_far_cover_keeps_the_colors_of_lab_points() {
+        use vectorcraft_color::FreeformPoint;
+        // A red point between two blue ones that lie in the middle of cells an eighth of the box wide.
+        let (red, blue) = (Color::lab(50.0, 65.0, 45.0), Color::lab(40.0, 10.0, -50.0));
+        let points =
+            [(18.75, blue), (25.0, red), (31.25, blue)].map(|(x, c)| FreeformPoint { spread: 0.0, ..FreeformPoint::new(Point::new(x, 50.0), c) });
+        let points = Freeform { points: points.to_vec(), ..Default::default() };
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let pixels = |cover| freeform_pixels(&points, b, cover, Affine::scale(0.01), [4.0; 2], true);
+        let (own, cols, rows, _) = pixels(b);
+        assert_eq!((cols, rows), (256, 256));
+        // Pixels of 100 points, the center of the one at 512 on the red point.
+        let (far, far_cols, far_rows, _) = pixels(Rect::new(-51_225.0, 0.0, 51_175.0, 100.0));
+        assert_eq!((far_cols, far_rows), (1024, 256));
+        let pixel = |rgba: &[u8], cols: u16, column: usize| {
+            let at = (128 * usize::from(cols) + column) * 4;
+            [0, 1, 2].map(|i| rgba[at + i])
+        };
+        let apart = |a: [u8; 3], b: [u8; 3]| a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        let (on_red, on_blue, got) = (pixel(&own, cols, 64), pixel(&own, cols, 48), pixel(&far, far_cols, 512));
+        assert!(apart(on_red, on_blue) > 60, "setup: {on_red:?} beside {on_blue:?}");
+        assert!(apart(got, on_red) < 12, "{got:?}, not {on_red:?}");
     }
 
     /// A gradient that is drawn stretched in one direction takes the grid of the stretched box.
