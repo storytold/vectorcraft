@@ -332,7 +332,8 @@ fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
 /// Last Effect…: a new dialog of `effect` opened with the values it was last applied with.
 /// `params` is those values, or a recorded step's whole params (Action Studio's Effect Settings…
 /// passes those): an object under `params` unwraps to the effect's own values, so the step's
-/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse.
+/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse. The values of an effect
+/// plug-in are those the installed version of it takes.
 pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -> Result<Value, String> {
     vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
     check_target(app, effect)?;
@@ -365,6 +366,10 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
             m.remove("ids");
             m
         }
+    };
+    let seed = match super::plugin::effect_values(effect, Value::Object(seed)) {
+        Value::Object(seed) => seed,
+        _ => Map::new(),
     };
     launch(app, open, defaults_of(effect), seed)
 }
@@ -513,12 +518,16 @@ pub(crate) fn fields_of_params(id: &str, rows: &[Param], params: &Map<String, Va
     form::fields_in(ColorForm::of_effect(id), rows, params)
 }
 
-/// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
+/// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution, and
+/// only the parameters that an installed effect plug-in declares.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_in(ColorForm::of_effect(id), rows, fields);
     // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
     // plug-ins may declare parameters named `sliders` or `effect`.
-    if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
+    if let Some(plugin) = vectorcraft_plugins::effect::installed(id) {
+        let declared = &plugin.manifest().params;
+        params.retain(|key, _| declared.iter().any(|(name, _)| name == key));
+    } else if rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
         params.remove(super::effect_adjust::SLIDERS_ROW);
     }
     if id == vectorcraft_effects::RASTERIZE {
@@ -822,7 +831,7 @@ impl AppliedEffect {
         self.read.effect(&self.edit_target, self.index)
     }
 
-    /// Why an edit would no longer change the effect that was read.
+    /// Why an edit would no longer change the effect that was read, in English.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         (!self.read.unchanged(app, &self.edit_target)).then(changed)
     }
@@ -836,9 +845,9 @@ impl AppliedEffect {
     }
 }
 
-/// What a dialog says when the effects it read have changed.
+/// What a dialog says when the effects it read have changed, in English.
 fn changed() -> &'static str {
-    tl!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
+    tl_later!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
 }
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's
@@ -1189,6 +1198,53 @@ mod tests {
     }
 
     #[test]
+    fn generic_effect_fields_take_the_documented_upper_bound() {
+        for (effect, key, end, outside) in
+            [(DROP_SHADOW, "blur", 1000.0, 1001.0), ("stylize.feather", "radius", 1000.0, 1001.0), ("path.offsetPath", "miterLimit", 500.0, 501.0)]
+        {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+            let original = number(&mut app, key).unwrap();
+            let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+            let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, key, json!(outside)));
+            assert!(result.is_err(), "{effect}.{key} accepted {outside}");
+            assert_eq!(number(&mut app, key), Some(original), "{effect}.{key}");
+            set(&mut app, key, json!(end));
+            assert_eq!(number(&mut app, key), Some(end), "{effect}.{key}");
+
+            // A small blur or radius keeps raster work down when OK applies the effect.
+            let applied = if key == "miterLimit" { end } else { 6.0 };
+            if applied != end {
+                set(&mut app, key, json!(applied));
+            }
+            ok(&mut app);
+            assert_eq!(params(&app, node)[key].as_f64(), Some(applied), "{effect}.{key}");
+        }
+    }
+
+    #[test]
+    fn feather_keeps_an_unedited_radius_outside_the_dialog_range() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        let effect = "stylize.feather";
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        let stored = json!({"radius": 1500.0});
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        doc.node_mut(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params = stored.clone();
+        let before = steps(&app);
+
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "radius"), Some(1500.0));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none());
+        assert_eq!(params(&app, node), stored);
+        assert_eq!(steps(&app), before);
+    }
+
+    #[test]
     fn halftone_dialog_normalizes_stored_style_case() {
         let mut app = app();
         let node = rect(&mut app, 10);
@@ -1221,6 +1277,59 @@ mod tests {
             stored.get("effect").is_none() && stored.get("ids").is_none() && stored.get("params").is_none() && stored.get("sliders").is_none(),
             "no step or UI-only keys leak into effect params: {stored}"
         );
+    }
+
+    /// Apply Last Effect and Last Effect give an effect plug-in the values it was last applied with that its installed
+    /// version declares, also when the version they come from declared one more.
+    #[test]
+    fn last_effect_leaves_out_a_value_the_installed_plugin_no_longer_takes() {
+        use vectorcraft_plugins::wat as tpl;
+
+        let id = "test.ui.last_effect.updated";
+        let effect = vectorcraft_plugins::effect::effect_id(id);
+        let manifest = tpl::manifest(id, "effect", r#"{"size":{"type":"number","min":0,"max":10,"default":3}}"#);
+        let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+        for command in ["effect.applyLast", "effect.last"] {
+            let mut app = app();
+            app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+            let node = rect(&mut app, 10);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.last_effect = Some((effect.clone(), json!({"size": 4, "old": 1})));
+            app.run(command, json!({})).unwrap();
+            if command == "effect.last" {
+                ok(&mut app);
+            }
+            let stored = params(&app, node);
+            assert_eq!((stored["size"].as_f64(), stored.get("old")), (Some(4.0), None), "{command}");
+        }
+        app().run("plugin.remove", json!({"id": id})).unwrap();
+    }
+
+    /// When a plug-in is replaced while its effect dialog is open, OK applies the effect without a changed value of a
+    /// parameter that the new plug-in does not declare.
+    #[test]
+    fn ok_leaves_out_a_changed_value_that_a_replaced_plugin_no_longer_takes() {
+        use vectorcraft_plugins::wat as tpl;
+
+        let id = "test.ui.effect_dialog.replaced";
+        let install = |app: &mut VectorcraftApp, declared: &str| {
+            let wasm = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", declared), r#"{"objects":[]}"#)).unwrap();
+            app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+        };
+        let number = r#"{"type":"number","min":0,"max":10,"default":3}"#;
+        let mut app = app();
+        install(&mut app, &format!(r#"{{"size":{number},"old":{number}}}"#));
+        let node = rect(&mut app, 10);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        super::open_last(&mut app, &vectorcraft_plugins::effect::effect_id(id), json!({})).unwrap();
+        set(&mut app, "size", json!(4));
+        set(&mut app, "old", json!(5));
+        install(&mut app, &format!(r#"{{"size":{number}}}"#));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applies the effect");
+        let stored = params(&app, node);
+        assert_eq!((stored["size"].as_f64(), stored.get("old")), (Some(4.0), None));
+        app.run("plugin.remove", json!({"id": id})).unwrap();
     }
 
     /// The rows show the numbers and switches that the effect draws with, whichever way a file stores them.

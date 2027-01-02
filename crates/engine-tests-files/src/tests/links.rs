@@ -3428,7 +3428,7 @@ fn confined_single_file_pdf_checks_every_artboard_it_carries() {
     assert!(!Path::new(&home.file("linked")).exists(), "the refused export writes no folder");
     let asset = s.execute("assets.add", &json!({"ids": [rect.0]})).unwrap()["assets"][0].as_u64().unwrap();
     let assets = json!({"assets": [asset], "folder": home.file("assets"), "pdfs": "single", "formats": [{"format": "pdf", "preserveEditing": true}]});
-    let e = confine(roots.as_ref(), || s.execute("assets.export", &assets)).expect_err("single-file PDF of assets").to_string();
+    let e = confine(roots.as_ref(), || s.execute("document.exportForScreens", &assets)).expect_err("single-file PDF of assets").to_string();
     assert!(e.contains("pdfs `single` writes artboards as the pages of one PDF"), "{e}");
     assert!(!Path::new(&home.file("assets")).exists(), "the refused export writes no folder");
 }

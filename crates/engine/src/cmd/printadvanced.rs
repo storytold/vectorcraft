@@ -921,7 +921,7 @@ impl<'a> CharacterOutlines<'a> {
         }
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(false) };
         self.charge_copy(&symbol.art)?;
-        let painted = vectorcraft_render::instance_art(&symbol.art, node);
+        let painted = effects::stained_art(self.doc, &symbol.art, node);
         self.reaches_characters(&painted, depth, inline_depth, scan)
     }
 
@@ -1500,7 +1500,7 @@ impl<'a> CharacterOutlines<'a> {
     fn place_instance(&self, node: &Node, name: &str, xf: Affine, depth: OutlineDepth, inline_depth: u32) -> Result<Option<Node>> {
         let Some(symbol) = self.symbols.symbol(name) else { return Ok(None) };
         self.charge_copy(&symbol.art)?;
-        let mut painted = vectorcraft_render::instance_art(&symbol.art, node);
+        let mut painted = effects::stained_art(self.doc, &symbol.art, node);
         painted.visible = true;
         cancel::check()?;
         let sheared = vectorcraft_doc::orient::has_shear(xf);

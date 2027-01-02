@@ -1535,7 +1535,9 @@ mod tests {
                     ("ui.dialog.confirm", json!({"dialog": picker_id})),
                     ("ui.dialog.set", json!({"dialog": picker_id, "action": "confirm", "color": "#204060"})),
                 ] {
-                    let reply = crate::testing::control_reply(&mut panel.app(), method, params);
+                    // The reason is in English, whatever language the interface has.
+                    let confirm = || crate::testing::control_reply(&mut panel.app(), method, params);
+                    let reply = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, confirm);
                     assert_eq!(reply["ok"], false, "{reply}");
                     assert!(reply["error"].as_str().is_some_and(|error| error.contains(changed)), "{reply}");
                     assert_eq!(picker_color(&panel), before);

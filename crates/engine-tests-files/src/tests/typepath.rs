@@ -1835,7 +1835,7 @@ fn type_path_review_journal_keeps_frame_selection() {
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
     let mut replay = Session::new();
     for (command, params) in &s.journal {
-        replay.execute(command, params).unwrap();
+        replay.replay(command, params).unwrap();
     }
     assert_eq!(text(&replay, id), text(&s, id));
     assert!(replay.doc().unwrap().selection.is_type_paths());
@@ -2546,6 +2546,10 @@ fn aligned_overprint_resolves_the_row_of_each_named_type_path() {
     assert_eq!(flags(&s, a), [(false, false), (true, true)]);
     assert_eq!(flags(&s, b), [(true, true), (false, false)]);
     assert!(text(&s, empty).type_path_paint.is_none());
+    // The overprint values of `attributes.set` are aimed the same way.
+    let off = json!({"ids": [a.0, b.0, empty.0], "typePaths": true, "item": 1, "aligned": true, "overprintFill": false});
+    assert_eq!(s.execute("attributes.set", &off).unwrap()["changed"], json!(2));
+    assert_eq!((flags(&s, a), flags(&s, b)), (vec![(false, false), (true, false)], vec![(true, false), (false, false)]));
 }
 
 /// An unsupported singular target cannot bypass the frame-copy guard.

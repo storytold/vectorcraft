@@ -3670,8 +3670,8 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         // Without a gutter, neighbours share an edge.
         edges.dedup_by(|a, b| a.0 == b.0 && (a.1 - b.1).abs() < 1e-9);
     }
-    let ids = s.edit("Split Into Grid", |d, sel| {
-        let sources: Vec<_> = below.iter().copied().chain([top.id]).collect();
+    let sources: Vec<_> = below.iter().copied().chain([top.id]).collect();
+    let ids = s.edit_keeping_template_sources("Split Into Grid", &sources, |d, sel| {
         let mut role = top.clone();
         super::object::mark_replacement(d, &sources, &mut role);
         d.remove_many(&below)?;
@@ -4061,59 +4061,63 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                 && d.node(*id).and_then(Node::geometric_bounds).is_some_and(|b| b.overlaps(cb))
         });
         drop(editable);
-        let mut out = vec![];
-        let mut failed = None;
-        let mut cut = Beside::replacing(d, &[targets.as_slice(), &[cutter_id]].concat());
-        for t in targets {
-            let Some(n) = d.node(t).cloned() else { continue };
-            let Some((tp, tr)) = node_path(&n) else { continue };
-            let pieces = if let Some(lines) = &lines {
-                match cut_along(&tp, tr, lines) {
-                    Ok(Some(pieces)) => pieces,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                        continue;
+        let replaced = [targets.as_slice(), &[cutter_id]].concat();
+        let (out, failed) = d.keep_template_sources(&replaced, |d| {
+            let mut out = vec![];
+            let mut failed = None;
+            let mut cut = Beside::replacing(d, &replaced);
+            for t in targets {
+                let Some(n) = d.node(t).cloned() else { continue };
+                let Some((tp, tr)) = node_path(&n) else { continue };
+                let pieces = if let Some(lines) = &lines {
+                    match cut_along(&tp, tr, lines) {
+                        Ok(Some(pieces)) => pieces,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            continue;
+                        }
                     }
-                }
-            } else {
-                let part = |op: BoolOp| po::try_boolean(&tp, tr, &cpath, crule, op, po::DEFAULT_PRECISION);
-                match part(BoolOp::Intersect).and_then(|inside| Ok((inside, part(BoolOp::Difference)?))) {
-                    Ok((inside, outside)) if inside.is_empty() || outside.is_empty() => continue,
-                    Ok((inside, outside)) => vec![outside, inside],
-                    Err(e) => {
-                        failed.get_or_insert(e.to_string());
-                        continue;
+                } else {
+                    let part = |op: BoolOp| po::try_boolean(&tp, tr, &cpath, crule, op, po::DEFAULT_PRECISION);
+                    match part(BoolOp::Intersect).and_then(|inside| Ok((inside, part(BoolOp::Difference)?))) {
+                        Ok((inside, outside)) if inside.is_empty() || outside.is_empty() => continue,
+                        Ok((inside, outside)) => vec![outside, inside],
+                        Err(e) => {
+                            failed.get_or_insert(e.to_string());
+                            continue;
+                        }
                     }
+                };
+                let mut role = n.clone();
+                super::object::mark_replacement(d, &[t], &mut role);
+                // The pieces keep the gradients where the whole object has them. Those of a key of a blend stay one path,
+                // which the gradients still fit.
+                let mut look = n;
+                if !is_blend_key(d, t) {
+                    look.appearance = placed_style_of(d, &look).appearance.into();
                 }
-            };
-            let mut role = n.clone();
-            super::object::mark_replacement(d, &[t], &mut role);
-            // The pieces keep the gradients where the whole object has them. Those of a key of a blend stay one path,
-            // which the gradients still fit.
-            let mut look = n;
-            if !is_blend_key(d, t) {
-                look.appearance = placed_style_of(d, &look).appearance.into();
+                let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&look))).collect();
+                let pieces = if role.is_clipping_path() {
+                    // All pieces together replace the clipping path, which keeps its whole region.
+                    let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());
+                    group.set_clipping_path(true);
+                    group.extras_mut().clip_pieces = true;
+                    d.clipping_replacements.push((t, group.id));
+                    vec![group]
+                } else {
+                    as_one_key(d, t, pieces)
+                };
+                out.extend(pieces.iter().map(|p| p.id));
+                cut.put(d, t, pieces)?;
             }
-            let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&look))).collect();
-            let pieces = if role.is_clipping_path() {
-                // All pieces together replace the clipping path, which keeps its whole region.
-                let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());
-                group.set_clipping_path(true);
-                group.extras_mut().clip_pieces = true;
-                d.clipping_replacements.push((t, group.id));
-                vec![group]
-            } else {
-                as_one_key(d, t, pieces)
-            };
-            out.extend(pieces.iter().map(|p| p.id));
-            cut.put(d, t, pieces)?;
-        }
-        if out.is_empty() {
-            return Err(EngineError::Other(failure(failed.as_deref().unwrap_or("the path cuts no object below it"))));
-        }
-        cut.put(d, cutter_id, vec![])?;
-        cut.finish(d)?;
+            if out.is_empty() {
+                return Err(EngineError::Other(failure(failed.as_deref().unwrap_or("the path cuts no object below it"))));
+            }
+            cut.put(d, cutter_id, vec![])?;
+            cut.finish(d)?;
+            Ok((out, failed))
+        })?;
         sel.set(out.iter().copied());
         Ok((out, failed))
     })?;

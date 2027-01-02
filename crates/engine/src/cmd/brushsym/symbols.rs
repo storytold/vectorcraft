@@ -18,12 +18,15 @@ use crate::cmd::textwrap_results::{
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 pub(crate) use vectorcraft_doc::SYMBOL_SET;
 pub use vectorcraft_doc::is_symbol_set;
-use vectorcraft_doc::{ChangedMasks, VariantBases, VariantLookup, live::max_generated};
+use vectorcraft_doc::{ChangedMasks, VariantBases, VariantLookup, live::max_generated, placed_document::art_requests};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget, edited_layer_with_overrides};
 pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
 };
-use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_nested_instance_wrap};
+use vectorcraft_flatten::symbols::{
+    InstancePlace, expand_in_place, expanded_bound, expanded_instance, gives_drawn_art, needs_live_instance, noting_row_effects_left_out, past_bound,
+    take_nested_instance_wrap,
+};
 use vectorcraft_flatten::wraps::{clip_pieces_join, on_copy, pieces_join, runs_inside, set_wrap_alone, stops_joining};
 
 // ---------- symbols ----------
@@ -659,16 +662,44 @@ fn expansion_fits(costs: impl Iterator<Item = u64>) -> bool {
 /// Takes `costs` out of `left`, the objects a command may still make; an error as soon as they don't
 /// fit, which leaves `left` as it was.
 fn take_costs(left: &mut u64, mut costs: impl Iterator<Item = u64>) -> Result<()> {
-    *left = costs.try_fold(*left, u64::checked_sub).ok_or_else(|| EngineError::Other("Too many pieces to make at once".into()))?;
+    *left = costs.try_fold(*left, u64::checked_sub).ok_or_else(too_many_pieces)?;
     Ok(())
 }
 
-/// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
+fn too_many_pieces() -> EngineError {
+    EngineError::Other("Too many pieces to make at once".into())
+}
+
+/// What Break Link and Delete Symbol say when the art drawn for an instance lacks a part of an effect.
+const INSTANCE_EFFECT_INCOMPLETE: &str = "a geometry effect of a symbol instance could not be applied in full";
+/// What they say when the art drawn for an instance has to show a placed document.
+const INSTANCE_DRAWS_PLACED: &str = "a symbol instance in perspective, or with shape effects both on it and on its fill or stroke, shows a placed \
+     document: expand the placed document in the symbol first";
+/// Their warning when an object in the art goes without effects of the instance ([`noting_row_effects_left_out`]).
+const ROW_EFFECTS_LEFT_OUT: &str = "an object that shows a placed document or makes too many objects stays without the effects on the fill and \
+     stroke of its symbol instance";
+
+/// The art of instance `inst` of `d`, or of a copy of it at `place` ([`expanded_instance`]). Fails when the art
+/// is drawn and takes that of a placed document in the symbol, whose resources `d` can lack, and when a
+/// geometry effect in art that is drawn could not be applied in full, which the art would then lose.
+fn whole_instance_art(d: &mut Document, inst: &Node, place: InstancePlace) -> Result<Option<Node>> {
+    use vectorcraft_render::effects::try_whole_effects;
+
+    let drawn = gives_drawn_art(d, inst, place);
+    let requests = art_requests();
+    let art = try_whole_effects(|| expanded_instance(d, inst, place));
+    if drawn && art_requests() != requests {
+        return Err(EngineError::Other(INSTANCE_DRAWS_PLACED.into()));
+    }
+    art.map_err(|_| EngineError::Other(INSTANCE_EFFECT_INCOMPLETE.into()))
+}
+
+/// Replace instances `ids` with their art ([`whole_instance_art`]). A hidden or
 /// locked instance's art stays hidden or locked, and the art keeps the instance's text wrap. While a
 /// dynamic symbol is edited, the art in it takes the instance's id. Returns each replaced instance's
-/// id with its art's id. Fails before any edit when the instances together
-/// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
-/// group can't be intertwined, naming command `cmd`.
+/// id with its art's id. Fails when the instances together make more than [`MAX_EXPAND_NODES`] objects, when
+/// [`whole_instance_art`] does, and when the art of one in an Intertwine group can't be intertwined, naming
+/// command `cmd`. An error can leave `d` part way.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     break_links_within(d, ids, None, &mut (MAX_EXPAND_NODES as u64), cmd)
 }
@@ -680,12 +711,17 @@ type Nested<'a> = (&'a [String], &'a mut Settled);
 /// `id` stays as it is. The command expands the instances of `nested` in that art later.
 fn break_link(d: &mut Document, id: NodeId, nested: Option<Nested<'_>>) -> Result<Option<NodeId>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(None) };
-    let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(None) };
+    let Some(mut art) = whole_instance_art(d, &inst, InstancePlace::default())? else { return Ok(None) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     // The changes that the symbol's instances make to this one follow to its art by its id.
     if in_edited_dynamic_art(d, id) {
         art = with_own_look_inside(art, &inst);
         d.take_instance_id(&mut art, id);
+    } else {
+        // A Transform effect with Random on gives other values to an object with another id.
+        let made = std::mem::replace(&mut art.id, id);
+        vectorcraft_doc::random_transform::settle_own(&mut art);
+        art.id = made;
     }
     take_nested_instance_wrap(&mut art, &inst, |art| {
         let (names, settled) = nested?;
@@ -708,7 +744,9 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], mut nested: Option<Neste
     d.keep_envelope_sources(ids, |d| -> Result<()> {
         for id in ids {
             let nested = nested.as_mut().map(|(names, settled)| (*names, &mut **settled));
+            let bound = d.node(*id).and_then(|n| drawn_bound(d, n));
             if let Some(art) = break_link(d, *id, nested)? {
+                take_costs(left, d.node(art).into_iter().map(|n| bound.map_or(0, |bound| past_bound(n, bound))))?;
                 out.push((*id, art));
             }
         }
@@ -717,6 +755,12 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], mut nested: Option<Neste
     let made: Vec<NodeId> = out.iter().map(|(_, art)| *art).collect();
     crate::cmd::intertwine::check_placed(d, &made, cmd)?;
     Ok(out)
+}
+
+/// The estimate for instance `inst` ([`expanded_bound`]) when its art can have more objects than that: type
+/// and live objects in the art of one that [`needs_live_instance`] can become the art drawn for them.
+fn drawn_bound(d: &Document, inst: &Node) -> Option<u64> {
+    needs_live_instance(inst).then(|| expanded_bound(d, inst))
 }
 
 /// Object › Expand: the symbol instances under `roots` of `d` ([`instances_outside_envelopes`]) replaced
@@ -838,10 +882,14 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
         }));
         Ok(made.into_iter().map(|(_, art)| art).collect())
     };
-    let (out, wrap_dropped) = with_dropped(|| s.edit("Break Link to Symbol", break_all))?;
+    let (out, effects_left_out) = noting_row_effects_left_out(|| with_dropped(|| s.edit("Break Link to Symbol", break_all)));
+    let (out, wrap_dropped) = out?;
     let mut reply = json!({ "ids": ids_json(&out) });
     report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
+    if effects_left_out {
+        append_warning(&mut reply, ROW_EFFECTS_LEFT_OUT);
+    }
     Ok(reply)
 }
 
@@ -1086,9 +1134,10 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
 
 /// Delete Symbol in the stored art of `d` ([`each_stored_art`]): its instances of `names` replaced
 /// by their art as [`break_links`] places it, or taken out when `expand` is false. One level of
-/// nesting: instances that the placed art holds stay. Fails before any edit when the instances
-/// together would make more objects than the command has `left` ([`break_links_within`]), and when
-/// the art of one in an Intertwine group can't be intertwined, naming command `cmd`. Area type in the art
+/// nesting: instances that the placed art holds stay. Fails when the instances together make more objects
+/// than the command has `left` ([`break_links_within`]), when [`whole_instance_art`] does, and when the art
+/// of one in an Intertwine group can't be intertwined, naming command `cmd`; an error can leave `d` part way.
+/// Area type in the art
 /// wraps around the wrap objects that this leaves there, within the budget of `wraps`. Returns
 /// whether the own paint of a group around an instance paints the art put in its place.
 fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, wraps: &mut StoredWraps, cmd: &str) -> Result<bool> {
@@ -1115,22 +1164,25 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         placed: vec![],
         rewrapped: vec![],
         painted_over: false,
-        solid: false,
+        place: InstancePlace::default(),
+        refused: None,
     };
     let mut masked = vec![];
     d.walk(|n| {
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, names)) {
-            masked.push((n.id, Arc::clone(&mask.art)));
+            masked.push((n.id, mask.clone()));
         }
     });
-    for (id, art) in masked {
-        let art = Arc::new(art_without_instances(d, &art, &mut take));
+    for (id, mask) in masked {
+        take.place = InstancePlace::of(d, id).in_mask(&mask);
+        let art = Arc::new(art_without_instances(d, &mask.art, &mut take));
         if let Some(n) = d.node_mut(id)
             && let Some(mask) = n.extras_mut().mask.as_mut()
         {
             mask.art = art;
         }
     }
+    take.place = InstancePlace::default();
     let mut changed = vec![];
     for i in 0..d.symbols.len() {
         if !names.contains(&d.symbols[i].name) && !is_edited(d, &d.symbols[i].name) && places_any(&d.symbols[i].art, names) {
@@ -1192,6 +1244,9 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
     if changed {
         d.unknown.insert(brush::DOC_KEY.into(), Value::Array(stored));
     }
+    if let Some(refused) = take.refused {
+        return Err(refused);
+    }
     crate::cmd::intertwine::check_placed(d, &take.placed, cmd)?;
     Ok(take.painted_over)
 }
@@ -1244,8 +1299,11 @@ struct Take<'a> {
     /// Whether the own paint of a group around an instance can't become paths, so that it paints the art
     /// put there.
     painted_over: bool,
-    /// Whether a 3D effect around the art gone through builds faces from it.
-    solid: bool,
+    /// The place of the art gone through.
+    place: InstancePlace,
+    /// Why the command fails: the art made so far does not fit in `left`, or [`whole_instance_art`] failed. The
+    /// other instances stay then.
+    refused: Option<EngineError>,
 }
 
 impl Take<'_> {
@@ -1409,21 +1467,31 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
     if !take.expand && instance_of(&n, take.names) {
         return None;
     }
-    if let Some(art) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, take.names)).map(|m| Arc::clone(&m.art)) {
-        // A 3D effect builds no faces from an opacity mask.
-        let solid = std::mem::take(&mut take.solid);
-        let art = Arc::new(art_without_instances(d, &art, take));
-        take.solid = solid;
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, take.names)).cloned() {
+        let place = take.place;
+        take.place = place.in_mask(&mask);
+        let art = Arc::new(art_without_instances(d, &mask.art, take));
+        take.place = place;
         if let Some(mask) = n.extras_mut().mask.as_mut() {
             mask.art = art;
         }
     }
     if instance_of(&n, take.names) {
-        let Some(mut art) = expanded_instance(d, &n, take.solid) else { return Some(n) };
+        if take.refused.is_some() {
+            return Some(n);
+        }
+        let art = whole_instance_art(d, &n, take.place).unwrap_or_else(|refused| {
+            take.refused = Some(refused);
+            None
+        });
+        let Some(mut art) = art else { return Some(n) };
+        if let Some(bound) = drawn_bound(d, &n) {
+            take.refused = take_costs(take.left, std::iter::once(past_bound(&art, bound))).err();
+        }
         if take.in_dynamic {
             art = with_own_look_inside(art, &n);
         }
-        take.wraps.settled.solid = take.solid;
+        take.wraps.settled.place = take.place;
         take_nested_instance_wrap(&mut art, &n, |art| take.wraps.settled.of(d, art, take.names, !take.in_dynamic));
         art.visible &= n.visible;
         art.locked |= n.locked;
@@ -1432,8 +1500,8 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         take.rewrapped.push(art.id);
         return Some(art);
     }
-    let solid = take.solid;
-    take.solid |= vectorcraft_render::effects::builds_faces(d, &n);
+    let place = take.place;
+    take.place = place.inside(d, &n);
     let wrapped = n.extras().wrap.is_some_and(runs_inside).then(|| n.clone());
     let clip = n.clipping_path().map(|c| c.id);
     // An envelope maps the art as it mapped the instances.
@@ -1443,7 +1511,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         *children = list_without_instances(d, old, take, clip);
     }
     vectorcraft_doc::live::keep_envelope_source(&mut n, source);
-    take.wraps.settled.solid = solid;
+    take.wraps.settled.place = place;
     if wrapped.is_some_and(|from| stops_joining(&from, &n))
         && !(is_clip && clip_pieces_join(&n))
         && !take.wraps.settled.joins(d, &n, take.names, !take.in_dynamic)
@@ -1452,7 +1520,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         note_dropped(true);
         take.rewrapped.push(n.id);
     }
-    take.solid = solid;
+    take.place = place;
     Some(n)
 }
 
@@ -1465,14 +1533,13 @@ struct Settled {
     scratch: Option<Document>,
     /// The layer whose groups keep their own paint ([`edited_layer_with_overrides`]).
     painted: Option<NodeId>,
-    /// A 3D effect around the art that is copied builds faces from it, so that the art of an instance keeps
-    /// the instance's own paint ([`expanded_instance`]).
-    solid: bool,
+    /// The place of the art that is copied.
+    place: InstancePlace,
 }
 
 impl Settled {
     fn new() -> Self {
-        Self { left: MAX_EXPAND_NODES as u64, scratch: None, painted: None, solid: false }
+        Self { left: MAX_EXPAND_NODES as u64, scratch: None, painted: None, place: InstancePlace::default() }
     }
 
     /// A copy of `n` with its instances of `names` expanded at every level. The objects keep their ids, and
@@ -1500,7 +1567,7 @@ impl Settled {
                     before_stored(scratch, &mut n, &|c| instance_of(c, names), true, limit);
                     *left = left.saturating_sub(n.count_with_masks().saturating_sub(before) as u64);
                 }
-                if !expand_level(scratch, &mut n, names, left, self.solid)? {
+                if !expand_level(scratch, &mut n, names, left, self.place)? {
                     return Some(n);
                 }
             }
@@ -1514,24 +1581,31 @@ impl Settled {
     }
 
     /// Whether the own paint of the groups around object `id` on the layers of `d` becomes paths. The next
-    /// copies are of art in the place of `id`: [`Self::solid`] is set for it.
+    /// copies are of art in the place of `id`: [`Self::place`] is set for it.
     fn converts(&mut self, d: &Document, id: NodeId) -> bool {
-        self.solid = vectorcraft_render::effects::in_faces(d, id);
+        self.place = InstancePlace::of(d, id);
         self.painted.is_none_or(|layer| !d.ancestry(id).is_some_and(|around| around.contains(&layer)))
     }
 }
 
-/// Expand one level of the instances of `names` in `n` for [`Settled::of`], but not those in opacity masks.
-/// Returns whether it expanded any, or `None` when they would make more than `left` objects. `solid`: a 3D
-/// effect around `n` builds faces from it.
-fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64, solid: bool) -> Option<bool> {
+/// Expand one level of the instances of `names` in `n`, which is at `place`, for [`Settled::of`], but not
+/// those in opacity masks. Returns whether it expanded any, or `None` when they make more than `left` objects.
+fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64, place: InstancePlace) -> Option<bool> {
     if instance_of(n, names) {
-        let Some(rest) = left.checked_sub(expanded_bound(d, n)) else {
+        let bound = expanded_bound(d, n);
+        let Some(rest) = left.checked_sub(bound) else {
             *left = 0;
             return None;
         };
         *left = rest;
-        let Some(mut art) = expanded_instance(d, n, solid) else { return Some(false) };
+        let Some(mut art) = expanded_instance(d, n, place) else { return Some(false) };
+        if needs_live_instance(n) {
+            let Some(rest) = left.checked_sub(past_bound(&art, bound)) else {
+                *left = 0;
+                return None;
+            };
+            *left = rest;
+        }
         // `d` has no layers to find the role of the instance in.
         art.set_clipping_path(n.is_clipping_path());
         // Members that share options take those of the instance when it is expanded in its turn.
@@ -1544,9 +1618,9 @@ fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64
         return Some(true);
     }
     let mut any = false;
-    let solid = solid || vectorcraft_render::effects::builds_faces(d, n);
+    let place = place.inside(d, n);
     for c in n.children_mut().into_iter().flatten().filter(|c| places_any(c, names)) {
-        any |= expand_level(d, Arc::make_mut(c), names, left, solid)?;
+        any |= expand_level(d, Arc::make_mut(c), names, left, place)?;
     }
     Some(any)
 }
@@ -1690,23 +1764,27 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::variants::derive_edited_variants(&before, d, &wraps.variants, &mut wraps.budget)?;
         Ok((painted_over, wraps.budget.stored_warnings()))
     };
-    let ((painted_over, wrap_warnings), wrap_dropped) = with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete))?;
+    let (out, effects_left_out) = noting_row_effects_left_out(|| with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete)));
+    let ((painted_over, wrap_warnings), wrap_dropped) = out?;
     if let Some(se) = &session {
         crate::cmd::symboledit::leave_editing(s, se)?;
     }
-    delete_reply(painted_over, wrap_dropped, wrap_warnings)
+    delete_reply(painted_over, effects_left_out, wrap_dropped, wrap_warnings)
 }
 
 /// What Delete Symbol returns: nothing, or its warnings. `wrap_warnings` are about type in stored art that
 /// was not wrapped again.
-fn delete_reply(painted_over: bool, wrap_dropped: bool, wrap_warnings: [Option<&'static str>; 2]) -> Result<Value> {
-    if !wrap_dropped && !painted_over && wrap_warnings == [None, None] {
+fn delete_reply(painted_over: bool, effects_left_out: bool, wrap_dropped: bool, wrap_warnings: [Option<&'static str>; 2]) -> Result<Value> {
+    if !wrap_dropped && !painted_over && !effects_left_out && wrap_warnings == [None, None] {
         return ok();
     }
     let mut reply = json!({});
     if painted_over {
         reply["warning"] = json!(PAINTED_OVER);
         reply["warningDetails"] = json!([PAINTED_OVER]);
+    }
+    if effects_left_out {
+        append_warning(&mut reply, ROW_EFFECTS_LEFT_OUT);
     }
     warn_dropped(&mut reply, wrap_dropped);
     for warning in wrap_warnings.into_iter().flatten() {
@@ -2573,6 +2651,50 @@ mod tests {
         delete(both).unwrap();
         let err = delete(both - 1).unwrap_err();
         assert!(err.to_string().contains("Too many pieces"), "{err}");
+    }
+
+    /// Break Link and Delete Symbol count the steps drawn for a blend that takes an effect of the instance. The
+    /// estimate for the instance counts the blend and its two squares.
+    #[test]
+    fn expanding_an_instance_counts_the_art_drawn_for_a_blend() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+        let look = || vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut d = Document::new(200.0, 200.0);
+        let keys = [0.0, 100.0].map(|x| {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+            Arc::new(Node::path(d.alloc_id(), square, look()))
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(5), ..BlendSpec::default() });
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+        d.symbols.push(Symbol { name: "Steps".into(), art: Arc::new(blend), dynamic: false });
+        let id = d.alloc_id();
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::IDENTITY });
+        instance.appearance = look().into();
+        let offset = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        instance.appearance.items[0].effects_mut().push(offset);
+        let estimate = expanded_bound(&d, &instance);
+
+        let (layer, card) = (d.layers[0].id, Node::group(d.alloc_id(), vec![Arc::new(instance.clone())]));
+        let (mut on_layer, mut stored) = (d.clone(), d);
+        on_layer.insert(Some(layer), 0, instance).unwrap();
+        stored.symbols.push(Symbol { name: "Card".into(), art: Arc::new(card), dynamic: false });
+        let unlink = |mut left: u64| {
+            let mut d = on_layer.clone();
+            let made = break_links_within(&mut d, &[id], None, &mut left, "symbol.breakLink")?;
+            Ok::<_, EngineError>((d.node(made[0].1).unwrap().count_with_masks() as u64, left))
+        };
+        let names = ["Steps".to_string()];
+        let delete = |left| take_instances(&mut stored.clone(), &names, true, left, &mut StoredWraps::new(), "symbol.delete", &mut vec![]);
+
+        let (objects, left) = unlink(1_000).unwrap();
+        assert!(objects > estimate, "{objects} objects, {estimate} estimated");
+        assert_eq!(left, 1_000 - objects);
+        assert_eq!(unlink(objects).unwrap(), (objects, 0));
+        delete(objects).unwrap();
+        for err in [unlink(objects - 1).unwrap_err(), delete(objects - 1).unwrap_err()] {
+            assert!(err.to_string().contains("Too many pieces"), "{err}");
+        }
     }
 
     const NEAR: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 6.0, invert: false };

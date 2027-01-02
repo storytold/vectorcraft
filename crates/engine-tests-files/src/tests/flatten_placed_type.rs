@@ -1044,20 +1044,28 @@ fn flattening_keeps_the_size_of_a_linked_file_in_an_envelope() {
     assert!(moved.iter().all(|d| d.abs() < 0.01), "{before:?} became {after:?}");
 }
 
+/// An envelope around `n` that does not bend it.
+fn in_envelope(d: &mut Document, n: Node) -> Node {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let content = vec![Arc::new(n)];
+    let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
+    let envelope = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options: EnvelopeOptions::NEW, frame: Default::default() };
+    Node::new(d.alloc_id(), envelope)
+}
+
 /// An envelope in the art of a placed document maps a symbol instance from the 20 × 20 square that stands for
 /// it, and so it does the outlines of the type in the symbol.
 #[test]
 fn flattening_the_type_of_an_instance_in_an_envelope_of_a_linked_file_keeps_the_box_of_the_envelope() {
-    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_source};
+    use vectorcraft_doc::live::envelope_source;
     let _g = settings_lock();
     let dir = Folder::new("flatten-instance-in-envelope");
     let src = dir.file("sign.vectorcraft");
     source(&src, "flatten-instance-in-envelope", |d| {
         let art = letters(d);
-        let content = vec![Arc::new(instance(d, "Word", art))];
-        let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
-        let envelope = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options: EnvelopeOptions::NEW, frame: Default::default() };
-        vec![Node::new(d.alloc_id(), envelope)]
+        let n = instance(d, "Word", art);
+        vec![in_envelope(d, n)]
     });
     let mut s = session();
     let id = place(&mut s, &src);
@@ -1072,6 +1080,37 @@ fn flattening_the_type_of_an_instance_in_an_envelope_of_a_linked_file_keeps_the_
     });
     let [kept] = boxes[..] else { panic!("one envelope: {boxes:?}") };
     assert!((kept.width() - 20.0).abs() < 1e-6 && (kept.height() - 20.0).abs() < 1e-6, "{kept:?}");
+}
+
+/// An envelope leaves out the effects on the fill of an instance in it, so nothing keeps the file in the
+/// instance's symbol linked.
+#[test]
+fn flattening_outlines_type_in_a_file_held_by_an_enveloped_instance() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-file-in-enveloped-instance");
+    let (card, poster) = (dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    source(&card, "flatten-file-in-enveloped-instance card", |d| vec![letters(d)]);
+    let mut file = session();
+    let link = place(&mut file, &card);
+    file.edit("Put the link in an enveloped symbol instance", |d, _| {
+        let layer = d.layers[0].id;
+        let link = d.remove(link)?;
+        let art = Node::group(d.alloc_id(), vec![link]);
+        let n = instance_with_a_fill_effect(d, "Card", art);
+        let envelope = in_envelope(d, n);
+        d.insert(Some(layer), usize::MAX, envelope)?;
+        let beside = letters(d);
+        d.insert(Some(layer), usize::MAX, beside)?;
+        Ok(())
+    })
+    .unwrap();
+    save(&mut file, &poster);
+
+    let mut s = session();
+    let id = place(&mut s, &poster);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    assert_eq!(r["warning"], Value::Null, "{r}");
 }
 
 /// The copies of a Repeat are placed before the link they show, selected alone, is opened for its

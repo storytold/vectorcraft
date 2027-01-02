@@ -1775,7 +1775,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 && rows(&d.fields).get(row) != Some(&was)
             {
                 d.picked_swatch = None;
-                app.status(super::color_picker::rows_changed());
+                app.status(super::color_picker::ROWS_CHANGED);
                 return;
             }
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB

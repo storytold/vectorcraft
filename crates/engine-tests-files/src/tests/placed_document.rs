@@ -5272,7 +5272,9 @@ fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
         };
         let before = red(&s);
         assert_eq!((before.first(), before.last()), (Some(&190), Some(&209)), "{command}");
-        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        // Expand takes the selection, which is the placed document.
+        let params = if command == "object.expand" { json!({}) } else { json!({"ids": [id.0]}) };
+        s.execute(command, &params).unwrap();
         let doc = &s.doc().unwrap().doc;
         let mut envelopes = 0;
         doc.walk(|n| envelopes += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
@@ -6843,11 +6845,13 @@ fn editable_copies_look_as_placed(src: &str) -> [Vec<u8>; 3] {
         let before = picture(&s);
         let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
         assert!(near(shown, RED) && near(masked, [255; 3]), "{src}, {command}: {shown:?}, {masked:?}");
-        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        // Expand takes no objects: it edits the selection.
+        let params = if command == "object.expand" { json!({}) } else { json!({"ids": [id.0]}) };
+        s.execute(command, &params).unwrap();
         assert!(!s.doc().unwrap().doc.has_placed());
         let after = picture(&s);
         let share = changed(&before, &after);
-        assert!(share < 0.005, "{src}, {command}: {share} of the picture changed");
+        assert!(share < 0.005, "{src}, {command}:{share} of the picture changed");
         (before, after)
     });
     [linked, expanded, embedded]
@@ -6954,7 +6958,9 @@ fn editable_copies_of_a_clipping_placed_document_clip_by_its_frame() {
             };
             let before = region(&s);
             assert!((before.area().abs() - 1600.0).abs() < 1.0, "{command}, {how}: the frame clips, {}", before.area());
-            s.execute(command, &json!({"ids": [clip.0, shown.0]})).unwrap();
+            // Expand takes the selection, which holds both.
+            let params = if command == "object.expand" { json!({}) } else { json!({"ids": [clip.0, shown.0]}) };
+            s.execute(command, &params).unwrap();
             let after = region(&s);
             assert!((after.area().abs() - 1600.0).abs() < 1.0, "{command}, {how}: {}", after.area());
             let (a, b) = (before.bounding_box(), after.bounding_box());

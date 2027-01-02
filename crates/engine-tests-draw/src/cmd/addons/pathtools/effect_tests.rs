@@ -110,9 +110,20 @@ fn picking_a_reference_point_drops_the_map_of_a_placement() {
     let params = node(&s, id).appearance.effects[0].params.clone();
     assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(8), None), "another point");
     // The effect draws about the last of the nine points for every number past it, so 8 to 9 is no change.
+    // Only a saved step sets a number that is not one of the nine.
     for (reference, map_after) in [(9, Some(&map)), (7, None), (-1, None), (0, Some(&map))] {
         s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"referenceMap": map}})).unwrap();
-        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference}})).unwrap();
+        let pick = json!({"index": 0, "item": null, "params": {"reference": reference}});
+        if (0..=8).contains(&reference) {
+            s.execute("effect.setParams", &pick).unwrap();
+        } else {
+            let before = node(&s, id).appearance.effects[0].params.clone();
+            let refused = s.execute("effect.setParams", &pick).unwrap_err().to_string();
+            assert!(refused.contains("`reference` must be from 0 to 8"), "{reference}: {refused}");
+            assert_eq!(node(&s, id).appearance.effects[0].params, before, "{reference} is refused");
+            s.replay("effect.setParams", &pick).unwrap();
+        }
+        assert_eq!(node(&s, id).appearance.effects[0].params["reference"], json!(reference));
         assert_eq!(node(&s, id).appearance.effects[0].params.get("referenceMap"), map_after, "to {reference}");
     }
     // The map given with another point is the same one when its numbers are, whole or decimal.

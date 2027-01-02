@@ -76,6 +76,10 @@ impl HeldHost for VectorcraftApp {
     fn retire_other_contexts(&mut self) {
         super::host::retire_other_contexts(self);
     }
+
+    fn refusal(&mut self, id: DialogId, why: String) -> String {
+        self.refusal(id, why)
+    }
 }
 
 impl Holds for VectorcraftApp {

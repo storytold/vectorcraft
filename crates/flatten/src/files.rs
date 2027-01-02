@@ -261,7 +261,7 @@ impl Files {
     /// hold. Such an instance stays as it is.
     fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut Symbols) -> Holds {
         let h = self.symbol_in(d, n, name, known);
-        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n) {
+        if h != Holds::default() && expands_as_drawn(d, n) && places_files(d, n) {
             // The type and strokes can also be the symbol's own: then the warning still says that
             // art stays.
             let unread = self.files_with_art(d, n, false, &mut HashMap::new()).max(1);

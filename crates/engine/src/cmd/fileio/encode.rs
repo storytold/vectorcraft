@@ -96,13 +96,16 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
-    /// The areas of the document the files show, for the checks of their type's fonts and of the
-    /// linked files they draw from previews; `None`: the whole of it.
+    /// The areas of the document whose objects the files hold, for the checks of their type's fonts, of the
+    /// linked files they draw from previews, of incomplete effects and of shaded 3D faces; `None`: the whole
+    /// of it. The area of an image is that of its whole pixels. The area of an EPS page includes the 1 pt
+    /// around it, unless stroke trimming crops the art to the page.
     pub(super) areas: Option<Vec<Rect>>,
     /// The art the files can hold besides shown objects, for the incomplete-effect check.
     pub(super) held: super::HeldArt,
-    /// The art that a PSD's layer records draw ([`psd::LayerReport::art`]), hidden layers included.
-    pub(super) layer_art: Vec<Arc<Node>>,
+    /// The art that the layer records of each PSD draw ([`psd::LayerReport::art`]), hidden layers included, in the
+    /// order of [`Self::areas`]. Empty for a PSD without records, and the list is empty for the other formats.
+    pub(super) layer_art: Vec<Vec<Arc<Node>>>,
     /// An EMF, WMF or PICT that differs from the art in a way that can be seen
     /// ([`vectorcraft_metafile::Output::changes_look`]); `false` for the other formats.
     pub(crate) metafile_changes_look: bool,
@@ -1021,7 +1024,7 @@ fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, ent
 
 /// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
 /// by it and a suffix is a name that no symbol of `doc` has.
-fn free_separator(doc: &Document) -> String {
+pub(super) fn free_separator(doc: &Document) -> String {
     let longest = |name: &str| name.split(|c| c != '\0').map(str::len).max().unwrap_or(0);
     "\0".repeat(doc.symbols.iter().map(|s| longest(&s.name)).max().unwrap_or(0) + 1)
 }
@@ -2185,12 +2188,12 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         _ => HiddenArtwork::Omitted,
     };
     if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
-        return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
+        return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art.concat(), enc.areas.as_deref(), hidden, None);
     }
     // DXF and DWG write art without its raster effects.
     let images = if matches!(format, "dxf" | "dwg") { EffectImages::Never } else { EffectImages::RasterEffects };
     let held = (super::HeldArt { hidden, ..enc.held }, images);
-    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held)
+    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art.concat(), enc.areas.as_deref(), held)
 }
 
 /// [`drawn_previews`] of files that hold no images: only the warning about the placed documents whose files
@@ -2201,7 +2204,7 @@ fn placed_without_file(enc: &Encoded, doc: &Document, all: &[String], hidden: su
     let tells = |w: &String| previews_counted(warn_placed_without_file, w).is_some();
     let all: Vec<String> = all.iter().filter(|w| tells(w)).cloned().collect();
     let held = (super::HeldArt { hidden, ..enc.held }, crate::cmd::fonts::EffectImages::Never);
-    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held);
+    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art.concat(), enc.areas.as_deref(), held);
     drawn.retain(tells);
     drawn
 }
@@ -2237,10 +2240,16 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 
 /// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
 /// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
-/// counts in the art that the files hold: a writer bakes the whole document. The encoders of `.ai` files
-/// give that warning themselves, for the pages and the editing copy they write. The document's links are
-/// looked for from `base`.
+/// counts in the art that the files hold: a writer bakes the whole document. Pictures are drawn without a
+/// bake, so the art they hold is baked here ([`super::export::note_incomplete_effects`]). 3D effects in that
+/// art that draw their shaded faces and not their image add the reason
+/// ([`super::export::note_shaded_faces`]), but not for a text file, which holds no art. The layer records of
+/// a PSD hold its hidden layers too ([`Encoded::layer_art`]), and each PSD counts with its own. The encoders
+/// of `.ai` files give both warnings themselves, for the pages and the editing copy they write. The art on the
+/// temporary layer of opacity mask or symbol editing is in none of the files. The document's links are looked
+/// for from `base`.
 pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
+    let doc = &*doc.without_edit_modes();
     let before = if matches!(format, "ai" | "ait") {
         before.incomplete_effects_over(doc, Some(&[]), enc.held)
     } else if before.left_incomplete() {
@@ -2253,6 +2262,32 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
         before
     };
     crate::cmd::rasterfx::note_left_out(before, &mut enc.warnings);
+    if !matches!(format, "ai" | "ait" | "txt") {
+        // The layer records of a PSD draw all of its shown art. Each PSD is checked with its own records.
+        let areas = enc.areas.as_deref();
+        let records = enc.layer_art.iter().zip(areas.unwrap_or_default()).filter(|(art, _)| !art.is_empty());
+        let mut pictures: Vec<_> =
+            records.map(|(art, area)| (Cow::<Document>::Owned(with_layers(doc, art.clone())), Some(std::slice::from_ref(area)))).collect();
+        if pictures.is_empty() {
+            pictures.push((Cow::Borrowed(doc), areas));
+        }
+        if super::format(format).is_some_and(|f| f.raster) {
+            for (drawn, areas) in &pictures {
+                super::export::note_incomplete_effects(drawn, *areas, enc.held, &mut enc.warnings);
+            }
+        }
+        for (drawn, areas) in &pictures {
+            super::export::note_shaded_faces(drawn, *areas, enc.held, &mut enc.warnings);
+        }
+    }
+}
+
+/// A copy of `doc` with `layers` in place of its own.
+fn with_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut copy = doc.clone();
+    copy.layers = layers;
+    copy.drop_lookup_cache();
+    copy
 }
 
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
@@ -2558,11 +2593,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));
             }
+            // What the pixels of each image show.
+            let mut areas = Vec::with_capacity(images.len());
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 settings.ppi = ppi;
                 let scale = settings.scale();
+                let area = vectorcraft_render::pixel_area(region, scale);
                 if let Some(limit) = requested_scale.and_then(passed_limit) {
                     let dimension = match size {
                         Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
@@ -2596,9 +2634,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 vectorcraft_doc::cancel::check()?;
                 let (bytes, report) = file.map_err(EngineError::Other)?;
                 if let Some(report) = report {
-                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, area, &report.art));
                     lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
-                    enc.layer_art.extend(report.art);
+                    enc.layer_art.push(report.art);
                 }
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
@@ -2610,6 +2648,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let bytes =
                     if format == RasterFormat::Png && settings.jpeg.embed_icc { vectorcraft_render::encode::png::with_srgb(bytes) } else { bytes };
                 enc.files.push((Some(b), bytes));
+                areas.push(area);
             }
             if enc.files.is_empty() {
                 return Err(bad(C, "the document has no artboard"));
@@ -2621,7 +2660,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
-            enc.areas = Some(regions);
+            enc.areas = Some(areas);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

@@ -231,7 +231,11 @@ fn recorded_raster_exports_keep_the_black_output_used_to_write_them() {
         ("file.saveForWeb", "Web.png", "png24"),
     ] {
         let path = dir.join(name);
-        let mut params = json!({"path": path, "ppi": 72});
+        let mut params = json!({"path": path});
+        // Save for Web has no resolution: its size is in pixels.
+        if id != "file.saveForWeb" {
+            params["ppi"] = json!(72);
+        }
         if matches!(id, "file.exportAs" | "document.exportSelection" | "file.saveForWeb") {
             params["format"] = json!(format);
         }

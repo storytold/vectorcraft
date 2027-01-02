@@ -71,6 +71,19 @@ fn launching_after_a_crash_offers_the_copies() {
     assert!(!is_open::<RecoveryDialog>(&next));
 }
 
+/// A Data Recovery folder that cannot be listed is reported in the status bar, which keeps the message in English
+/// whatever language the interface has.
+#[test]
+fn a_recovery_folder_that_cannot_be_listed_is_reported_in_english() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-not-a-folder");
+    let file = dir.join("recovery");
+    std::fs::write(&file, b"a file, not a folder").unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.prefs.recovery_folder = file.to_string_lossy().into_owned();
+    assert!(!crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || recovery::offer(&mut app)));
+    assert_eq!(app.ui.status, "Could not check for recovered documents. Check the Data Recovery folder in Preferences.");
+}
+
 /// A save whose folder does not answer keeps the recovery copy of the document. The details of that copy name the
 /// version that the save wrote, also when the file was streamed.
 #[cfg(unix)]

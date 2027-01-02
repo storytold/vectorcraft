@@ -497,14 +497,19 @@ pub use super::fonts::checking_type_edges;
 /// art ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
 /// frame or (File Handling › Warn When Type Runs Over an Artboard's Edge, [`checking_type_edges`])
 /// runs over its edge, then a stroke outline drawn with its inner lobes
-/// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
-/// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
-/// no notes. The document's links are looked for from `base`. `trace_options` identifies
-/// which Image Trace views draw their source images in the render.
+/// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then live effects that could not be
+/// applied in full (`fileio::note_incomplete_effects`), then 3D effects that draw their
+/// shaded faces and not their image (`fileio::note_shaded_faces`), then type in a missing font or
+/// style (drawn in another one), then linked files drawn from their previews. The last four count the
+/// art over `area`, the area of the document that the pixels of the picture show
+/// ([`vectorcraft_render::pixel_area`]). A canceled draw gives no notes. The document's links are
+/// looked for from `base`. `trace_options` identifies which Image Trace views draw their source images
+/// in the render.
 pub fn with_png_export_warnings<R>(
     doc: &Document,
     base: super::links::LinkBase<'_>,
     artboard: usize,
+    area: Rect,
     trace_options: Option<&RenderOptions>,
     draw: impl FnOnce(&Document) -> R,
 ) -> (R, Vec<String>) {
@@ -528,9 +533,12 @@ pub fn with_png_export_warnings<R>(
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
+    let areas = [area];
+    super::fileio::note_incomplete_effects(shown, Some(&areas), super::fileio::HeldArt::default(), &mut warnings);
+    super::fileio::note_shaded_faces(shown, Some(&areas), super::fileio::HeldArt::default(), &mut warnings);
     let hidden = super::fileio::HiddenArtwork::Omitted;
-    warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&regions), hidden));
-    warnings.extend(super::fonts::drawn_bitmap_preview_warnings(&linked, shown, &[], Some(&regions), hidden, trace_options));
+    warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&areas), hidden));
+    warnings.extend(super::fonts::drawn_bitmap_preview_warnings(&linked, shown, &[], Some(&areas), hidden, trace_options));
     (drawn, warnings)
 }
 
@@ -3056,16 +3064,18 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 }
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
-/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
-/// which recolors the art here, or staging leaves groups or changed parts live in the symbol
-/// ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
-/// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
-/// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
-/// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own
-/// symbol or of [`MAX_DEPTH`] placed instances.
+/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment, which
+/// recolors the art here, or staging leaves groups or changed parts live in the symbol
+/// ([`StagedSymbols::placed_apart`]). An adjustment of its fill changes the color that stains the art. When the
+/// staging budget has room, [`staged`] makes the images. Otherwise the bake makes those of a recolored instance
+/// from its moved art, and any other instance shows the images in its symbol. `None` for that instance and any
+/// other object, for an instance whose placement exceeds the remaining work, for one with raster effects on a
+/// clipping path in it, and inside the art of its own symbol or of [`MAX_DEPTH`] placed instances.
 fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let adjusted = effects::has_adjustment(n);
+    let shown = effects::with_adjusted_rows(out, n);
+    let n = &*shown;
     let apart = report.symbols.placed_apart(symbol, report.groups_live);
     if report.keeps_parts || !(adjusted || apart) || !effects::keeps_canvas_type(n) {
         return None;
@@ -3080,7 +3090,8 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
     let mut art = placed_instance_art(out, &source, n, report)?;
     let mut budget = report.live_raster;
     let reserved = reserve_stage_images(out, &art, 1, report.spot_plates.as_ref(), &mut budget).is_some();
-    if adjusted {
+    // The art already has the stain of an adjusted fill.
+    if has_own_adjustment(n) {
         art = effects::adjust_in_document(out, &art, None)?;
     }
     if !reserved {

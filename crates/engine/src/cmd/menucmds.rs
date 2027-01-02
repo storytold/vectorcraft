@@ -1616,7 +1616,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
             quads.push(quad);
         }
     }
-    let (gid, n, wrap_dropped) = s.edit("Create Object Mosaic", |d, sel| {
+    // Without the image, the tiles take its place, and their group has a name of its own.
+    let replaced = delete.then_some(id);
+    let (gid, n, wrap_dropped) = s.edit_keeping_template_sources("Create Object Mosaic", replaced.as_slice(), |d, sel| {
         let mut tiles = vec![];
         for r in 0..rows {
             for c in 0..cols {
@@ -2389,7 +2391,7 @@ fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = number_or(p, "offset", default, CMD)?;
     let roots = selected_roots(s)?;
     s.note_journal("offset", json!(offset));
-    let (n, kept) = s.edit("Convert to Artboards", |d, sel| {
+    let (n, kept) = s.edit_keeping_template_sources("Convert to Artboards", &roots, |d, sel| {
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let has_area = |r: &Rect| r.width() > 0.0 && r.height() > 0.0;
         let symbols = d.symbol_boxes();

@@ -184,10 +184,10 @@
 //!   the command, which also agrees when nothing moves ([`unseen_move`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
-//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses, or to an effect that does not take it ([`command_params`]).
-//!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
-//!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, or to an effect
+//!   that does not take it ([`command_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace, and the parameters that the code of a command reads and its text does not list
+//!   ([`command_reads`]).
 //! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
 //!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its

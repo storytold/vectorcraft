@@ -15,6 +15,25 @@ use crate::{Services, VectorcraftApp};
 
 include!("../../tests/support/dialogs/save_for_web/tests.rs");
 
+/// The reason why the dialog's answer is refused in another document, or after File › Revert, is in English, as the status
+/// bar keeps it, whatever language the interface has.
+#[test]
+fn a_refused_answer_gives_its_reason_in_english() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    for (opened, reason) in [
+        (None, Some(WRONG_DOCUMENT)),
+        (Some((uid + 1, reverts)), Some(WRONG_DOCUMENT)),
+        (Some((uid, reverts + 1)), Some("The document was reverted. Reopen this dialog to continue.")),
+        (Some((uid, reverts)), None),
+    ] {
+        app.web_export.document = opened;
+        let given = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || document_problem(&app));
+        assert_eq!(given, reason, "{opened:?}");
+    }
+}
+
 /// The dialog's options and its colour table give every setting the engine has but the output settings, which
 /// [`export_of`] adds: Save and Done lose none.
 #[test]
@@ -25,6 +44,28 @@ fn the_dialog_gives_every_engine_setting() {
     let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
     assert_eq!(missing, ["outputSettings"], "missing from {given}");
     assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
+}
+
+/// Each command the dialog gives its settings to takes every key in them.
+#[test]
+fn the_commands_take_every_key_the_dialog_gives() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-keys");
+    let (app, _) = app(&dir, false);
+    let engine = WebSettings::default();
+    let (options, table) = (options_of(&engine, None), serde_json::to_value(&engine.color_table).unwrap());
+    let mut preset = export_of(&app, &options, &table);
+    preset["name"] = json!("Small");
+    let mut export = export_of(&app, &options, &table);
+    export["path"] = json!(dir.join("page.gif"));
+    for (id, params) in [
+        ("webExport.settings", settings_of(None, &options, &table, None)),
+        ("webExport.presets.save", preset),
+        ("webExport.optimizeToFileSize", optimize_params(&app, &options, 20.0, Some("auto"), "allSlices")),
+        ("document.exportForWeb", export),
+    ] {
+        assert_eq!(params["colors"], json!(engine.colors), "{id} gets the settings");
+        vectorcraft_engine::cmd::params::check_params(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
 }
 
 #[test]

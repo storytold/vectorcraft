@@ -5,8 +5,8 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
+    Appearance, Arc, ChangedMasks, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE,
+    SYMBOL_NINE_SLICE, SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -592,19 +592,22 @@ impl Document {
     /// Does `wants` hold for a node anywhere in the document's art ([`Self::art_roots`]) or its
     /// opacity masks?
     pub fn any_node(&self, wants: impl Fn(&Node) -> bool) -> bool {
-        let mut any = false;
-        for root in self.art_roots() {
-            crate::swatches::walk_with_masks(root, &mut |n| any |= wants(n));
-        }
-        any
+        let mut seen = HashSet::new();
+        self.art_roots().any(|root| {
+            let mut found = false;
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| found = found || wants(n));
+            found
+        })
     }
 
     /// Change with `f` every node for which `wants` holds, anywhere in the document's art (as
     /// [`Self::any_node`] looks). Only the trees that hold such a node are copied out of the art
-    /// they share.
+    /// they share. The art of an opacity mask that objects share is changed once, and they share the
+    /// changed art.
     pub fn edit_nodes_where(&mut self, wants: impl Fn(&Node) -> bool, mut f: impl FnMut(&mut Node)) {
+        let mut masks = ChangedMasks::default();
         for root in self.art_roots_mut() {
-            edit_branches_where(root, &wants, &mut f);
+            edit_branches_where(root, &wants, &mut f, &mut masks);
         }
     }
 
@@ -710,8 +713,9 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        let mut masks = ChangedMasks::default();
         for root in roots {
-            edit_branches_where(root, &is_star, &mut plain);
+            edit_branches_where(root, &is_star, &mut plain, &mut masks);
         }
         if let Some(brushes) = self.unknown.get_mut("brushes") {
             json_stars_to_paths(brushes);
@@ -1496,11 +1500,11 @@ impl<'a> crate::SymbolBoxes<'a> {
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,
-/// copying out of the shared art only the branches that hold one. [`Document::edit_nodes_where`] does it in every
-/// tree of a document.
-pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
+/// copying out of the shared art only the branches that hold one. `masks` keeps the changed art of each
+/// mask for the other objects that have it. [`Document::edit_nodes_where`] does it in every tree of a document.
+pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node), masks: &mut ChangedMasks) {
     let mut any = false;
-    crate::swatches::walk_with_masks(n, &mut |c| any |= wants(c));
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| any = any || wants(c));
     if !any {
         return;
     }
@@ -1509,10 +1513,17 @@ pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f:
         f(node);
     }
     if let Some(m) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        edit_branches_where(&mut m.art, wants, f);
+        let changed = masks.changed(&m.art, |art, masks| {
+            let mut edited = art.clone();
+            edit_branches_where(&mut edited, wants, f, masks);
+            (!Arc::ptr_eq(&edited, art)).then_some(edited)
+        });
+        if let Some(art) = changed {
+            m.art = art;
+        }
     }
     for c in node.children_mut().into_iter().flatten() {
-        edit_branches_where(c, wants, f);
+        edit_branches_where(c, wants, f, masks);
     }
 }
 

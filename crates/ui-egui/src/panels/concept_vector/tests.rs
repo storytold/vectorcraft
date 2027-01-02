@@ -224,6 +224,25 @@ fn generate_runs_off_the_ui_thread_and_cancel_drops_it() {
     assert_eq!(undo_steps(&app), steps);
 }
 
+/// The status bar keeps the line of a Generate in English and shows it in the interface language, and Cancel takes it
+/// off.
+#[test]
+fn the_line_of_a_generate_is_kept_in_english() {
+    use crate::i18n::{Lang, LangExt as _, in_language};
+
+    let mut app = app();
+    app.concept_runs.off_the_ui_thread = true;
+    in_language(Lang::from_code("sv").expect("Swedish is bundled"), || {
+        generate(&mut app).unwrap();
+        assert_eq!(app.ui.status, "Making the Concept to Vector styles…");
+        let shown = crate::chrome::status_message(&app);
+        assert_eq!(shown, format!("{}…", tl!("Making the Concept to Vector styles")));
+        assert_ne!(shown, app.ui.status, "Swedish has this text");
+        cancel(&mut app);
+    });
+    assert_eq!(app.ui.status, "");
+}
+
 /// `ui.conceptVector.cancel` is the panel's Cancel: on while styles are being made, it stops them
 /// and says so, and nothing is kept or shown.
 #[test]

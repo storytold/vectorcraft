@@ -82,11 +82,10 @@ fn copy_reports_the_warnings_of_the_css() {
     // CSS has no star: its rule is only its box.
     let star = app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap()["id"].clone();
     app.run("layer.setProps", json!({"id": star, "name": "Badge"})).unwrap();
-    for p in [json!({"unnamed": false}), json!({"scope": "all", "unnamed": false})] {
-        let id = if p["scope"] == "all" { "css.generate" } else { "css.selection" };
-        let made = app.session.execute(id, &p).unwrap();
-        let r = app.run("css.copy", p.clone()).unwrap();
-        assert_eq!((&r["warnings"], &r["skipped"]), (&made["warnings"], &made["skipped"]), "{p}");
+    for (id, scope) in [("css.selection", "selection"), ("css.generate", "all")] {
+        let made = app.session.execute(id, &json!({"unnamed": false})).unwrap();
+        let r = app.run("css.copy", json!({"scope": scope, "unnamed": false})).unwrap();
+        assert_eq!((&r["warnings"], &r["skipped"]), (&made["warnings"], &made["skipped"]), "{scope}");
         let notes = crate::io::notes_of(&r);
         assert_eq!(notes.len(), 1, "{r}");
         assert_eq!(app.ui.status, format!("Copied with 1 note: {}", notes[0]));

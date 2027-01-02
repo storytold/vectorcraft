@@ -173,6 +173,7 @@ impl PlacedDocument {
         reserve: Option<&dyn Fn(usize) -> bool>,
         place: Option<FileArtHook>,
     ) -> Option<Node> {
+        ART_REQUESTS.set(ART_REQUESTS.get().wrapping_add(1));
         if crossed() {
             return reserve.is_none_or(|charge| charge(2)).then(|| self.crossed_art(n));
         }
@@ -3265,6 +3266,8 @@ thread_local! {
     static MOST_BAKED: Cell<Option<usize>> = const { Cell::new(Some(usize::MAX)) };
     /// The largest count in the current scope. The outer option is absent outside a scope.
     static LARGEST_BAKED_USE: Cell<Option<Option<usize>>> = const { Cell::new(None) };
+    /// The count that [`art_requests`] gives.
+    static ART_REQUESTS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Limits baked art on the current thread and restores the previous limit on drop.
@@ -3306,6 +3309,13 @@ pub fn largest_baked_use<T>(run: impl FnOnce() -> T) -> (T, Option<usize>) {
 
     let _scope = Scope(LARGEST_BAKED_USE.replace(Some(None)));
     (run(), LARGEST_BAKED_USE.get().flatten())
+}
+
+/// How often live evaluation on this thread has asked a placed document for the art of its file, also
+/// one whose file is not read. A caller compares the count before and after an evaluation to learn
+/// whether it asked for such art.
+pub fn art_requests() -> u64 {
+    ART_REQUESTS.get()
 }
 
 /// How many objects `n`, shown by `doc`, holds: itself, the art of opacity masks, and for each placed

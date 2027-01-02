@@ -114,6 +114,7 @@ fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | crate::panels::mockup::ID
                 | "openType"
                 | "paragraph"
+                | crate::addons::pathtools::parallel_offset::ID
                 | crate::panels::path_length::ID
                 | "pathfinder"
                 | "patternOptions"

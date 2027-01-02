@@ -3329,7 +3329,8 @@ fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut
 
 /// The undo step `label` of a join of the paths `ids`. `f` sees them all as the first one is stored,
 /// so their ends meet where the canvas shows them when a blend turns some of them. A path left over
-/// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
+/// goes back to where it is stored, and the turned keys keep their placement ([`holding`]). Fails when a
+/// Template Repeater around them then has no source to place, also when a part of its last source is left.
 pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut seen = BTreeSet::new();
@@ -3340,7 +3341,7 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
         None => vec![],
     };
     holding(s, ids.iter().copied(), |s| {
-        s.edit(label, |d, sel| {
+        s.edit_keeping_template_sources(label, ids, |d, sel| {
             for (id, m) in &turned {
                 path_mut(d, *id)?.transform(*m);
             }

@@ -27,10 +27,8 @@ use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::i18n::{LangExt as _, fmt};
 
-/// What the row or the status bar says when automation asks for files or for a run with them.
-fn person_only() -> &'static str {
-    tl!("Only the person at the keyboard can choose files for a plug-in and run it with them")
-}
+/// What the dialog or the status bar says when automation asks for files or for a run with them, in English.
+const PERSON_ONLY: &str = tl_later!("Only the person at the keyboard can choose files for a plug-in and run it with them");
 
 /// What a row says where plug-ins read no files (the web).
 fn unsupported() -> &'static str {
@@ -109,7 +107,7 @@ impl FileRows {
     /// and when they cancel.
     fn choose(&self, app: &mut VectorcraftApp, id: DialogId, key: &str) {
         if app.automation_asked() {
-            app.status(person_only());
+            app.status(PERSON_ONLY);
             return;
         }
         if crate::io::is_web(app) || crate::plugin_runs::in_workers(app) {
@@ -157,7 +155,7 @@ impl FileRows {
             return Ok(None);
         }
         if app.automation_asked() {
-            return Err(person_only().into());
+            return Err(PERSON_ONLY.into());
         }
         let plugin = self.plugin().ok_or_else(|| format!("no plug-in {:?} is installed", self.manifest.id))?;
         PickedFiles::new(&plugin, &self.manifest, files).map(|files| Some(Arc::new(files))).map_err(|e| e.to_string())

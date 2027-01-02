@@ -33,14 +33,14 @@ pub use warp::{
     strokes_bend,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
@@ -1131,6 +1131,57 @@ struct PatternOptions {
     colorization: Colorization,
 }
 
+/// The fields of a brush definition of type `type_id` ([`BrushKind::type_id`]), the optional ones included, without
+/// its `name` and `type`. None for an unknown type.
+pub fn definition_keys(type_id: &str) -> &'static [&'static str] {
+    match type_id {
+        "calligraphic" => &["angle", "roundness", "size", "variation", "modes"],
+        "scatter" => &[
+            "art",
+            "size",
+            "spacing",
+            "scatter",
+            "rotation",
+            "rotation_relative_to_path",
+            "colorization",
+            "hue_jitter",
+            "saturation_jitter",
+            "brightness_jitter",
+            "modes",
+        ],
+        "art" => &["art", "direction", "scale", "width", "width_mode", "width_max", "flip_along", "flip_across", "overlap", "colorization"],
+        "pattern" => &[
+            "side",
+            "side_frame",
+            "side_swatch",
+            "outer_corner",
+            "outer_corner_frame",
+            "outer_corner_swatch",
+            "inner_corner",
+            "inner_corner_frame",
+            "inner_corner_swatch",
+            "outer_source",
+            "inner_source",
+            "start",
+            "start_frame",
+            "start_swatch",
+            "end",
+            "end_frame",
+            "end_swatch",
+            "scale",
+            "scale_mode",
+            "scale_max",
+            "spacing",
+            "fit",
+            "flip_along",
+            "flip_across",
+            "colorization",
+        ],
+        "bristle" => &["shape", "size", "length", "density", "thickness", "opacity", "stiffness"],
+        _ => &[],
+    }
+}
+
 impl BrushKind {
     /// The definition fields, by their `brush.options` names, that the Brushes panel's Options of
     /// Selected Object sets for one stroke ([`StrokeLayer::brush_options`]). A Bristle brush has none.
@@ -1613,12 +1664,18 @@ pub fn with_placed_brushes(doc: &Document) -> std::borrow::Cow<'_, Document> {
 /// The placed documents in the art of the brushes that visible strokes of `art` draw with, those of
 /// the brushes used in that art included.
 pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
-    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)), false)
+    dependencies(doc, |f| walk_each(art, f), |n, f| walk_each(&[n], f), false)
 }
 
 /// [`brush_dependencies`] of hidden strokes too, whose brushes an editable copy keeps.
 fn all_brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
-    dependencies(doc, |f| art.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c))), |n, f| walk_with_masks(n, &mut |c| f(c)), true)
+    dependencies(doc, |f| walk_each(art, f), |n, f| walk_each(&[n], f), true)
+}
+
+/// Visit the objects of `art` and those in them, with the art of each opacity mask once.
+fn walk_each(art: &[&Node], f: &mut dyn FnMut(&Node)) {
+    let mut masks = HashSet::new();
+    art.iter().for_each(|n| walk_with_masks_once(n, &mut masks, &mut |c| f(c)));
 }
 
 /// [`brush_dependencies`] of what drawing shows: `drawn` without its hidden objects and template
@@ -1628,32 +1685,35 @@ fn all_brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc:
 pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&Node], hidden_too: bool) -> Vec<vectorcraft_doc::PlacedDocument> {
     let art = |f: &mut dyn FnMut(&Node)| {
         drawn.iter().for_each(|n| walk_shown(n, false, &mut |c| f(c)));
-        resources.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c)));
+        walk_each(resources, f);
     };
-    let in_brush =
-        |n: &Node, f: &mut dyn FnMut(&Node)| if hidden_too { walk_with_masks(n, &mut |c| f(c)) } else { walk_shown(n, true, &mut |c| f(c)) };
+    let in_brush = |n: &Node, f: &mut dyn FnMut(&Node)| if hidden_too { walk_each(&[n], f) } else { walk_shown(n, true, &mut |c| f(c)) };
     dependencies(doc, art, in_brush, false)
 }
 
 /// Visit `n` and what drawing shows in it, the art of opacity masks that are not disabled included,
 /// without hidden objects and template layers. `forced`: `n` is drawn whatever its own visibility, as
 /// mask art is. The steps of a blend with two keys or more show its hidden keys and the hidden
-/// objects in them.
+/// objects in them. The art of a mask that several objects in `n` have is visited once, and once more
+/// where the steps of a blend show what is hidden in it.
 pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
-    fn walk<'a>(n: &'a Node, forced: bool, steps: bool, f: &mut dyn FnMut(&'a Node)) {
+    /// `masks` holds the masks visited, by the address of their art and `steps`.
+    fn walk<'a>(n: &'a Node, forced: bool, steps: bool, masks: &mut HashSet<(*const Node, bool)>, f: &mut dyn FnMut(&'a Node)) {
         if !forced && !steps && (!n.visible || n.is_template()) {
             return;
         }
         f(n);
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            walk(&mask.art, true, steps, f);
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+            && masks.insert((Arc::as_ptr(&mask.art), steps))
+        {
+            walk(&mask.art, true, steps, masks, f);
         }
         let steps = steps || matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1);
         for c in n.children().into_iter().flatten() {
-            walk(c, false, steps, f);
+            walk(c, false, steps, masks, f);
         }
     }
-    walk(n, forced, false, f);
+    walk(n, forced, false, &mut HashSet::new(), f);
 }
 
 /// A brush of a placed file that strokes in the file's art use.

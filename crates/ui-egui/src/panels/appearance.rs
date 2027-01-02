@@ -846,7 +846,7 @@ pub(crate) struct EffectColor {
 }
 
 impl EffectColor {
-    /// Why the picker's OK would not change the effect it opened for.
+    /// Why the picker's OK would not change the effect it opened for, in English.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         self.effect.problem(app)
     }

@@ -289,7 +289,7 @@ fn load_options_read_pages_crop_and_password() {
 
 /// `cropTo` (and `crop`), `password`, `colorMode` and `textAs` given as anything but a string are an
 /// error naming the param: `document.open` opens nothing and `file.place` places nothing and records
-/// no undo step. Null is the same as leaving the param out.
+/// no undo step. Null is refused too. Of the commands that read a PDF, only `document.open` takes `colorMode`.
 #[test]
 fn pdf_options_of_the_wrong_type_are_refused() {
     let bytes = three_pages();
@@ -324,10 +324,20 @@ fn pdf_options_of_the_wrong_type_are_refused() {
     for (key, v) in &wrong {
         let mut p = json!({"name": "pages.pdf", "dataBase64": b64(&bytes)});
         p[*key] = v.clone();
-        let e = s.execute("file.place", &p).unwrap_err().to_string();
-        assert!(e.contains(&format!("`{key}` must be a string")), "{key}: {e}");
+        let why = if *key == "colorMode" { "unknown parameter `colorMode`".to_owned() } else { format!("`{key}` must be a string") };
+        for command in ["file.place", "file.place.info", "document.pdfInfo"] {
+            let e = s.execute(command, &p).unwrap_err().to_string();
+            assert!(e.contains(&why), "{command} {key}: {e}");
+        }
         assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.node_count()), (undo, nodes), "{key}: nothing placed");
     }
+    // The choice of the fonts is a switch in all four.
+    for command in ["document.open", "file.place", "file.place.info", "document.pdfInfo"] {
+        let p = json!({"name": "pages.pdf", "dataBase64": b64(&bytes), "embeddedFonts": "yes"});
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("embeddedFonts must be true or false"), "{command}: {e}");
+    }
+    assert_eq!((s.documents().len(), s.doc().unwrap().doc.node_count()), (1, nodes), "nothing opened or placed");
     // Null is refused; keys left out take their defaults, and valid strings read as before.
     for key in ["cropTo", "crop", "password", "colorMode", "textAs"] {
         let mut p = json!({});
@@ -371,8 +381,6 @@ fn pdf_info_refuses_a_thumbnail_size_that_is_not_a_number() {
     assert!(smallest["thumbnail"].is_string());
     assert_eq!(saved, smallest);
     s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnailSize": 1024})).unwrap();
-    let e = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "colorMode": 1})).unwrap_err().to_string();
-    assert!(e.contains("`colorMode` must be a string"), "{e}");
     let v = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1})).unwrap();
     let png = vectorcraft_format::base64_decode(v["thumbnail"].as_str().unwrap()).unwrap();
     assert_eq!(

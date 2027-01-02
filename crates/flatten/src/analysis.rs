@@ -1927,7 +1927,7 @@ pub fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 /// [`instance_group`], and whether the outline limit drops the text wrap options of `n`.
 fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| effects::stained_art(d, &s.art, n));
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| {
         let (mut g, wrap_dropped) = carry_with_wrap(d, n, g, false);
         // The effects of `n` count: under a hidden Pathfinder effect the copies stay marked.
@@ -1936,16 +1936,17 @@ fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     })
 }
 
-/// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
-/// ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
+/// [`instance_group`], except that an instance on a perspective plane, or with geometry effects that run
+/// before those of its fill and stroke ([`effects::own_effects_run_before_rows`]), gives the art drawn for
+/// it ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
 /// a member with a 3D effect in Rendered mode, as on the canvas, or its shaded faces with `faces`
 /// ([`draws_faces`]). Also whether the outline limit drops the text wrap options of `n`.
 pub fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    if n.projection().is_none() {
+    if n.projection().is_none() && !effects::own_effects_run_before_rows(n) {
         return with_three_d_art(faces, || instance_group_with_wrap(d, n));
     }
-    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| effects::stained_art(d, &s.art, n));
     art.and_then(|a| drawn_in_perspective_with_wrap(d, n, Some(&a), faces))
 }
 
@@ -2057,8 +2058,8 @@ pub fn draws_faces(n: &Node) -> bool {
         || effects::reshapes_paths_only(&n.appearance.effects) && reaches()
 }
 
-/// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
-/// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
+/// The art drawn for type or a symbol instance `n` of `d` ([`effects::reshape`]): its geometry effects
+/// applied, then projected onto its perspective plane when it is on one, keeping
 /// its transparency, opacity mask, text wrap options and raster effects. `faces` is that of
 /// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
@@ -2069,7 +2070,7 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces
 fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
     let drawn = with_three_d_art(faces, || {
         let mut art = effects::reshape(Some(d), n, symbol_art)?;
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some() {
             effects::draw_three_d_on_page(d, &mut art);
         }
         Some(art)
@@ -5261,6 +5262,32 @@ mod tests {
         let made = instance_group(&d, &n).unwrap();
         assert_eq!(made.appearance.effects, [hidden]);
         assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
+    }
+
+    /// The fill of an instance stains the group that stands for it with the color that an adjustment gives that fill,
+    /// on a perspective plane and off it: red turns green.
+    #[test]
+    fn the_group_for_an_instance_has_the_adjusted_stain() {
+        use vectorcraft_doc::{PerspectiveAttachment, Symbol};
+
+        let mut d = Document::new(200.0, 200.0);
+        let art = black_square(&mut d, Rect::new(0.0, 0.0, 80.0, 80.0));
+        d.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let mut flat = instance(&mut d, "S");
+        flat.appearance.set_fill(vectorcraft_color::Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let hue = Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 120}), visible: true };
+        flat.appearance.fill_mut().unwrap().effects.push(hue);
+        let mut on_plane = flat.clone();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        on_plane.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+
+        let fills = [flat, on_plane].map(|n| {
+            let (made, _) = instance_group_as_drawn(&d, &n, false).unwrap();
+            let mut fills = vec![];
+            made.walk(&mut |c| fills.extend(c.path_data().and_then(|_| c.appearance.fill_paint().color()).map(|color| color.to_hex())));
+            fills
+        });
+        assert_eq!(fills, [["#00ff00"], ["#00ff00"]], "off the plane and on it");
     }
 
     /// The art of a symbol keeps the marks on the copies of raised members. The group that stands for an

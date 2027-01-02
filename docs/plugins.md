@@ -44,7 +44,7 @@ The existing plug-in interface includes dedicated dockable panels, native number
 |---|---|---|
 | `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, ownIcon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon`, `ownIcon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`), and `ownIcon` is true when the plug-in [draws its icon itself](#a-tools-own-icon); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
-| `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
+| `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...], "useSelection"?: bool}` (plug-in params may be top-level keys in the place of `params`; a name the plug-in does not declare is an error). `useSelection: true` needs `params`, `{}` when none is changed: without `params` it is a param of the plug-in, and an error when the plug-in does not declare one of that name | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
 | `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli run` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). An `mcp` session without a window keeps an installed plug-in only for that session. A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) or [exporter](#heavy-exporters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in `vectorcraft-cli run` started with `--allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.capabilities` | `{}` | Reports supported manifest API levels, the WebAssembly ABI version, plug-in kinds, permission names, events and WebAssembly host imports. Works without an open document or an installed module. Use `plugin.inspect` to validate a specific module. A supported permission name does not grant that permission. |
@@ -87,6 +87,7 @@ under; the status bar says how many loaded. The item is disabled while no plug-i
 An exporter adds a write-only format, `plugin.<id>`, which `document.formats` lists with its `plugin` id.
 `document.export {"format": "plugin.<id>", "params"?: {…}, "path"?}` writes it, and so does a `path` ending in one of
 its extensions that no built-in format has; `selectedOnly` hands it the selection, as for the built-in formats.
+`file.exportAs` with a path refuses a parameter that the exporter does not declare, as `document.export` does.
 
 An importer adds a read-only format, `plugin.<id>`, which `document.formats` lists with its `plugin` id. `openExtensions`
 holds the extensions File › Open opens with the importer (the lists below describe which are left out). `document.open
@@ -106,7 +107,8 @@ An importer whose manifest has `"place": true` also places its files. `document.
 `place: true`. `file.place`, `file.place.info` and `file.place.queue` read a file with it by the rules above, among the
 importers that set `place`: when no built-in format reads the file, the first such importer by id that lists its
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
-also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
+also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. When
+the place cursor places a queued file, it drops the parameters that the importer used then does not declare. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
 File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
 the limit, and some larger files need `importer`
@@ -240,10 +242,11 @@ replaced by a module without it.
   shortcut. A manifest cannot give a command a shortcut.
 - **Actions and agents.** A command run is recorded in an action like any other command and plays back with its
   parameters. `run`, MCP and `command.batch` call it as `plugin.<id>.<command>` with `{"ids"?: [...], "params"?: {…}}`
-  (its parameters may also be top-level keys). MCP's `command_list` and `list_commands` list it, and `plugin.list`
+  (its parameters may be top-level keys in the place of `params`). MCP's `command_list` and `list_commands` list it, and `plugin.list`
   lists a plug-in's commands as `commands: [{id, command, label, params, paramsSchema, menu?}]`, with `menu` for a
   command whose manifest places it in another menu.
-- **Runs.** The parameters are checked against the command's declarations before the plug-in runs. The plug-in runs
+- **Runs.** The parameters are checked against the command's declarations before the plug-in runs: a name that they
+  do not have is an error ([Parameters](#parameters)). The plug-in runs
   through `vc_run` on the selection (or `ids`) as a filter run does, with `_context.mode` `"command"` and
   `_context.command` set to the command's id ([Parameters](#parameters)), and with the [document
   information](#document-information) its manifest's `context` lists, under the plug-in's
@@ -1605,7 +1608,10 @@ or the document's contents.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
   `preview`. The host validates the user's values before calling: missing values take the default, numbers are
-  clamped to `min..max` (ints rounded), a wrong type or an unknown choice is an error. Numeric defaults are also clamped
+  clamped to `min..max` (ints rounded), a wrong type or an unknown choice is an error. `plugin.run`, a plug-in's own
+  commands, the effect commands, and the commands that export, open or place a file with the plug-in refuse a name that
+  `params` does not declare and give the nearest one. Saved steps, saved presets and the effects that a document holds
+  still work with such a name, and the plug-in is not given it. Numeric defaults are also clamped
   to their range, including the implicit zero default of an `int` parameter. Besides `number`, `int`, `bool` and
   `choice` there are `string` (`{"type": "string", "default": "", "maxLength": 256}`: a text field; longer text is cut
   to `maxLength`, at most 4,096 characters) and `numberList` (`{"type": "numberList", "min": 0, "max": 360, "default":

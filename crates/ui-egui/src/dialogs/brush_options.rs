@@ -479,6 +479,10 @@ fn create(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
                 brush_params[key] = value.clone();
             }
         }
+        // The tile menus are in the art fields above: only `brush.options` takes them as choices.
+        if let Some(fields) = brush_params.as_object_mut() {
+            fields.retain(|key, _| !key.ends_with("_tile"));
+        }
     }
     if let Some(def) = json(d, "__def") {
         for key in ["art", "side"] {

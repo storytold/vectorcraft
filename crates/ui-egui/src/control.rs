@@ -32,8 +32,9 @@
 //!   their files, the artboard's background color behind its art, and the temporary layer of symbol
 //!   or opacity mask editing left out; `warnings` as a PNG export gives them: type that doesn't fit
 //!   its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a
-//!   Rasterize image made at the resolution of the drawing around it, type in a missing font or
-//!   style, and linked files drawn from their previews)
+//!   Rasterize image made at the resolution of the drawing around it, a live effect that could not be
+//!   applied in full, a 3D object drawn with its shaded faces instead of its image, type in a missing
+//!   font or style, and linked files drawn from their previews)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -1286,6 +1287,8 @@ pub(crate) struct HeldConfirm {
     dialog: Option<Value>,
     /// The libraries hidden before the request ran ([`handle`]): the reply hides them too.
     before: Hiding,
+    /// Why the app refused the OK: as the dialog shows it, and in English.
+    refused: Option<(String, String)>,
 }
 
 impl HeldConfirm {
@@ -1294,23 +1297,35 @@ impl HeldConfirm {
     pub(crate) fn hold(req: &mut ControlRequest, target: (DialogId, u64), dialog: Option<Value>, before: Hiding) -> Self {
         let (to_confirm, answer) = std::sync::mpsc::channel();
         let reply = std::mem::replace(&mut req.reply, to_confirm);
-        Self { target, answer, reply, params: req.params.clone(), dialog, before }
+        Self { target, answer, reply, params: req.params.clone(), dialog, before, refused: None }
     }
 
     pub(crate) fn confirms(&self, target: (DialogId, u64)) -> bool {
         self.target == target
     }
 
-    /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
-    /// `action`, and under a read root with the libraries hidden before the request ran and what `hiding` returns
-    /// hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an answer sent under a read
-    /// root that may hold a path ([`may_hold_a_path`]). True while the answer has not come.
+    /// The app refused the OK: the dialog shows `shown`, and the reply gives `english`. A later refusal answers a later
+    /// confirm.
+    pub(crate) fn refused(&mut self, shown: &str, english: &str) {
+        self.refused.get_or_insert_with(|| (shown.to_owned(), english.to_owned()));
+    }
+
+    /// Sends the control channel's answer on as the request's reply: with the reason of a refusal in English, inside
+    /// `{dialog, result}` for a set with an `action`, and under a read root with the libraries hidden before the request
+    /// ran and what `hiding` returns hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an
+    /// answer sent under a read root that may hold a path ([`may_hold_a_path`]). True while the answer has not come.
     pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
-        let answer = match self.answer.try_recv() {
+        let mut answer = match self.answer.try_recv() {
             Ok(answer) => answer,
             Err(std::sync::mpsc::TryRecvError::Empty) => return true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
         };
+        // The control channel reads the reason from the dialog.
+        if let Some((shown, english)) = &self.refused
+            && answer["error"] == *shown
+        {
+            answer["error"] = json!(english);
+        }
         let mut reply = match &self.dialog {
             Some(dialog) => answered_set(dialog.clone(), answer),
             None => answer,
@@ -1883,8 +1898,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
             let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let area = vectorcraft_render::pixel_area(r, scale);
             let (img, warnings) = checking_type_edges(edges, || {
-                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+                with_png_export_warnings(&doc, base, index, area, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
             });
             let png = match img.to_png() {
                 Ok(png) => png,

@@ -489,6 +489,8 @@ enum Use {
     OtherArtboardReshapedInSymbol,
     /// By the brush that a stroke draws with.
     Brush,
+    /// By the brush of a stroke that is too short for its first copy.
+    ShortBrush,
     /// By nothing, while a brush of the same name that no stroke draws with is in the document.
     BrushName,
 }
@@ -599,8 +601,10 @@ fn strip_is_named(pattern: bool, used: Use, strip_effects: Vec<Effect>) -> bool 
             }
             add(&mut d, object);
         }
-        Use::Brush => {
-            let line = brushed_line(&mut d, user);
+        Use::Brush | Use::ShortBrush => {
+            // The first copy of art 1300 pt wide is 650 pt along the line.
+            let length = if matches!(used, Use::ShortBrush) { 600.0 } else { 700.0 };
+            let line = brushed_line(&mut d, user, length);
             add(&mut d, line);
         }
         Use::BrushName => {
@@ -628,15 +632,15 @@ fn moved_image() -> Vec<Effect> {
     vec![rasterize(), Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true }]
 }
 
-/// A line for `d` whose stroke draws with a scatter brush of `art`, the only brush of `d`.
-fn brushed_line(d: &mut Document, art: Node) -> Node {
+/// A line for `d`, `length` pt long, whose stroke draws with a scatter brush of `art`, the only brush of `d`.
+fn brushed_line(d: &mut Document, art: Node, length: f64) -> Node {
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
 
     let scatter = Scatter { art, ..Default::default() };
     vectorcraft_brush::store(d, &[Brush { name: "Strips".into(), kind: BrushKind::Scatter(scatter) }]);
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     look.stroke_mut().unwrap().brush = Some("Strips".into());
-    Node::path(d.alloc_id(), shapes::line((100.0, 50.0).into(), (300.0, 50.0).into()), look)
+    Node::path(d.alloc_id(), shapes::line((100.0, 50.0).into(), (100.0 + length, 50.0).into()), look)
 }
 
 /// The warnings about reduced images name the art of a symbol or pattern only when the file shows its
@@ -836,12 +840,14 @@ fn pdf_resolution_cap_names_a_symbol_that_a_drawn_3d_effect_maps() {
     }
 }
 
+/// The pattern in a scatter brush does not count for a stroke that is too short for the first copy, which draws nothing.
 #[test]
 fn pdf_resolution_cap_names_the_symbols_and_patterns_in_the_brush_of_a_stroke() {
     for pattern in [false, true] {
         assert!(strip_is_named(pattern, Use::Brush, moved_image()), "pattern {pattern}");
         assert!(!strip_is_named(pattern, Use::Nothing, moved_image()), "pattern {pattern}, without the stroke");
     }
+    assert!(!strip_is_named(true, Use::ShortBrush, moved_image()), "a stroke without room for a copy");
 }
 
 /// The shadow of a symbol instance makes the instance a group of the symbol's art, whose images count
@@ -1001,7 +1007,7 @@ fn placed_strip_is_named(dir: &crate::tests_links::Folder, used: PlacedUse) -> b
         PlacedUse::Instance | PlacedUse::DocumentBrush => add(d, instance),
         PlacedUse::Nothing => {}
         PlacedUse::FileBrush => {
-            let line = brushed_line(d, instance);
+            let line = brushed_line(d, instance, 200.0);
             add(d, line);
         }
     }
@@ -1016,7 +1022,7 @@ fn placed_strip_is_named(dir: &crate::tests_links::Folder, used: PlacedUse) -> b
     d.raster_effects_ppi = 2400.0;
     if used == PlacedUse::DocumentBrush {
         let art = Node::clone(&d.remove(placed).unwrap());
-        let line = brushed_line(d, art);
+        let line = brushed_line(d, art, 200.0);
         add(d, line);
     }
     // An image of the document that a Transform effect moves, too.

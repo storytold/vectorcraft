@@ -1,6 +1,8 @@
 //! Injected writers and picker answers: no native panel or filesystem permissions are needed.
 
+use std::cell::RefCell;
 use std::io::ErrorKind;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
@@ -85,6 +87,93 @@ fn readonly_background_completion_resumes_the_original_uid_without_repeating_sav
         assert!(app.session.document_mut(other).unwrap().path.is_none());
         assert_eq!(files.lock().unwrap().attempts, [original, chosen]);
         assert_eq!(picker.requests().len(), 1);
+    }
+}
+
+/// A PDF written to the place picked after its own location refused it opens in the viewer when that Save asked for it. A
+/// Save that repeats the options of an earlier one opens nothing, also when a question comes before the write, and the
+/// document keeps those options unless the Save leaves them out.
+#[test]
+fn readonly_retry_views_a_pdf_only_when_its_save_asked_for_it() {
+    let view = json!({"viewAfterSaving": true});
+    // The params of the Save, whether it asks for the viewer, and whether the document remembers the option after it.
+    let saves = [
+        (json!({"options": view}), true, true),
+        (view, true, true),
+        (json!({}), false, true),
+        (json!({"useRememberedOptions": false}), false, false),
+    ];
+    for ((params, asked, kept), question) in saves.iter().flat_map(|save| [(save, false), (save, true)]) {
+        let (mut app, files) = app("pdf", ErrorKind::ReadOnlyFilesystem);
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        app.services.open_file = Some(Box::new(move |path| {
+            seen.borrow_mut().push(path.to_owned());
+            Ok(())
+        }));
+        let st = app.session.doc_mut().unwrap();
+        st.save_options = json!({"viewAfterSaving": true}).as_object().unwrap().clone();
+        if question {
+            st.imported_from = Some("/elsewhere/Poster.pdf".into());
+            st.import_losses = vec!["hidden type".into()];
+        }
+        let picker = scripted(&mut app);
+        app.run("file.save", params.clone()).unwrap();
+        background::wait_all(&mut app);
+        picker.answer_saved("/elsewhere/Poster.pdf", None);
+        poll(&mut app);
+        let case = format!("{params}, question: {question}");
+        assert_eq!(confirm::open_question(&app).is_some(), question, "{case}");
+        if question {
+            let id = picks::open_dialogs(&app).pop().expect("the question is open").id;
+            picks::answer_dialog(&mut app, id, &[], true);
+        }
+        background::wait_all(&mut app);
+        assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.pdf", "/elsewhere/Poster.pdf"], "{case}");
+        let viewed = std::path::absolute("/elsewhere/Poster.pdf").unwrap().to_string_lossy().into_owned();
+        assert_eq!(*opened.borrow(), if *asked { vec![viewed] } else { vec![] }, "{case}");
+        let (path, dirty, format, options) = state(&app);
+        assert_eq!((path.as_deref(), dirty, format), (Some("/elsewhere/Poster.pdf"), false, "pdf"), "{case}");
+        assert_eq!(options["viewAfterSaving"] == true, *kept, "{case}");
+    }
+}
+
+/// A Save whose compression the document is not to remember keeps to that after its own location refused it. A PDF picked
+/// there has no compression to remember: it asks for its own options and leaves the document as it was. Both hold also when
+/// the first name picked is the one of another open document, which is a PDF.
+#[test]
+fn readonly_retry_remembers_its_compression_only_when_its_save_does() {
+    let (native, pdf, taken) = ("/elsewhere/Poster.vectorcraft", "/elsewhere/Poster.pdf", "/elsewhere/Taken.pdf");
+    for (picked, asks, remembered) in [
+        (&[native][..], false, Value::Null),
+        (&[pdf][..], true, json!(true)),
+        (&[taken, pdf][..], true, json!(true)),
+        (&[taken, native][..], false, Value::Null),
+    ] {
+        let (mut app, files) = app("vectorcraft", ErrorKind::ReadOnlyFilesystem);
+        app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+        app.session.doc_mut().unwrap().path = Some(taken.into());
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let picker = scripted(&mut app);
+        app.run("file.save", json!({"options": {"compress": false}, "rememberCompression": false})).unwrap();
+        background::wait_all(&mut app);
+        for path in picked {
+            picker.answer_saved(path, None);
+            poll(&mut app);
+            assert_eq!(confirm::open_question(&app).is_some(), *path == taken, "{picked:?}: {}", app.ui.status);
+            if *path == taken {
+                let id = picks::open_dialogs(&app).pop().expect("the question is open").id;
+                picks::answer_dialog(&mut app, id, &[], true);
+                poll(&mut app);
+            }
+        }
+        background::wait_all(&mut app);
+        assert_eq!(app.any_dialog_open(), asks, "{picked:?}: {}", app.ui.status);
+        assert_eq!(files.lock().unwrap().attempts.len(), if asks { 1 } else { 2 }, "{picked:?}");
+        assert_eq!(state(&app).3["compress"], remembered, "{picked:?}");
+        if !asks {
+            assert_eq!(state(&app).0.as_deref(), Some(native), "{picked:?}");
+        }
     }
 }
 

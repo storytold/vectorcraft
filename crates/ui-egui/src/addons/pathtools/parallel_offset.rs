@@ -5,11 +5,12 @@
 
 use craft::behavior::IconId;
 use craft::ui::buttons::ToggleButton;
-use craft::ui::choice::Checkbox;
+use craft::ui::choice::{Checkbox, SegmentStyle, Segmented};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
-use craft::ui::pickers::Select;
+use craft::ui::runtime::env::with_env;
+use craft::ui::style::Adjust;
 use craft::ui::text::NumberField;
 use craft_geom::BezPath;
 use egui::Ui;
@@ -19,7 +20,7 @@ use vectorcraft_tools::Overlay;
 use vectorcraft_tools::addons::parallel_offset as tool;
 use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, offset_subpath_copies};
 
-use super::{row, run};
+use super::{place, row, run};
 use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::panels::empty_state;
@@ -35,7 +36,18 @@ const MAX_PREVIEW_PATHS: usize = 64;
 /// Most subpaths previewed across all selected paths in one pass.
 const MAX_PREVIEW_SUBPATHS: usize = 256;
 
-const CORNER_ENTRIES: [(&str, &str); 3] = [("miter", "Miter"), ("round", "Round"), ("bevel", "Bevel")];
+/// Icon side length inside each Corners radio button (3x a standard 16 pt icon).
+const CORNER_ICON_PT: f32 = 48.0;
+/// Clickable square side length for each Corners radio button.
+const CORNER_BUTTON_PT: f32 = 56.0;
+
+static CORNER_SEGMENT: Adjust<SegmentStyle> = Adjust::new("vectorcraft.parallel_offset.corner_segment", |style, _| {
+    style.icon.side = CORNER_ICON_PT;
+    style.metrics.min_size = egui::Vec2::splat(CORNER_BUTTON_PT);
+});
+
+const CORNER_ENTRIES: [(&str, &str, &str); 3] =
+    [("miter", "Miter", "dc-parallel-offset-miter"), ("round", "Round", "dc-parallel-offset-round"), ("bevel", "Bevel", "dc-parallel-offset-bevel")];
 
 /// Object › Plug-ins › Path Precision Tools › Parallel Offset Tool.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -259,9 +271,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         updates.insert("count".into(), json!(c));
     }
 
-    let corner_entries: Vec<Entry<&'static str>> = CORNER_ENTRIES.iter().map(|&(k, label)| Entry::new(k, tl!(label))).collect();
-    let corner_field = |ui: &mut Ui| Select::new(tl!("Corners"), Bind::given(opts.joins.as_str()), &corner_entries).show(ui).events.landed().copied();
-    if let Some(joins) = row(ui, "Corners", "parallel-offset-joins", corner_field) {
+    let corner_entries: Vec<Entry<&'static str>> =
+        CORNER_ENTRIES.iter().map(|&(k, label, icon)| Entry::new(k, tl!(label)).icon(IconId::new(icon))).collect();
+    let corner_field = |ui: &mut Ui| {
+        with_env(
+            ui,
+            |o| {
+                o.adjust(&CORNER_SEGMENT);
+            },
+            |ui| Segmented::new(tl!("Corners"), Bind::given(opts.joins.as_str()), &corner_entries).show(ui).events.committed().copied(),
+        )
+    };
+    if let Some(joins) = place(ui, "Corners", "parallel-offset-joins", corner_field) {
         updates.insert("joins".into(), json!(joins));
     }
 
@@ -317,6 +338,52 @@ mod tests {
         panel.type_into("Step", "7 pt");
         let step = read_options(&panel.app()).step;
         assert!((step - 7.0).abs() < 1e-6, "the step typed beside the note is set: {step}");
+    }
+
+    #[test]
+    fn corners_radio_group_selects_round_and_hides_miter_limit() {
+        use craft::ui::contract::Role;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.frame();
+        assert_eq!(read_options(&panel.app()).joins, CornerJoin::Miter);
+        assert!(panel.shows("Miter Limit"), "Miter Limit is shown while Miter is selected");
+        assert!(panel.shows_role("Corners", Role::RADIO_GROUP), "the radio group is named Corners");
+
+        panel.click("Round");
+        panel.frame();
+        assert_eq!(read_options(&panel.app()).joins, CornerJoin::Round);
+        assert!(!panel.shows("Miter Limit"), "Miter Limit is hidden when Round is selected");
+        assert!(panel.shows_role("Corners", Role::RADIO_GROUP), "the radio group remains named Corners");
+        assert_eq!(
+            panel.toggled_role("Round", Role::RADIO_BUTTON),
+            Some(craft::behavior::Mixed::Same(true)),
+            "Round is selected in the Corners group"
+        );
+    }
+
+    #[test]
+    fn short_dock_scrolls_to_delete_original_curve() {
+        let room = egui::vec2(234.0, 160.0);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| crate::dock::panel_body(app, ui, ID));
+        panel.room(room);
+        panel.frame();
+        panel.frame();
+        assert!(!read_options(&panel.app()).delete_original);
+        assert!(panel.rect("Delete Original Curve").top() >= room.y, "Delete Original Curve starts below the short viewport");
+
+        panel.scroll_at(egui::pos2(room.x * 0.5, room.y * 0.5), -600.0);
+        panel.frame();
+        assert!(panel.rect("Delete Original Curve").bottom() <= room.y + 0.5, "scrolling brings Delete Original Curve into view");
+
+        panel.click("Delete Original Curve");
+        panel.frame();
+        assert!(read_options(&panel.app()).delete_original, "clicking Delete Original Curve after scrolling toggles it on");
     }
 
     #[test]

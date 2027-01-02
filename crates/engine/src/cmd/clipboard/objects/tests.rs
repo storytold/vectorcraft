@@ -1432,6 +1432,23 @@ fn a_symbol_instance_in_perspective_copies_as_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// The fill of an instance stains the art drawn on the plane with the color that an adjustment gives that fill.
+#[test]
+fn a_symbol_instance_is_drawn_on_its_plane_with_its_adjusted_stain() {
+    let (s, instance, _) = in_perspective();
+    let doc = &s.doc().unwrap().doc;
+    let mut n = doc.node(instance).unwrap().clone();
+    n.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let hue = Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+    n.appearance.fill_mut().unwrap().effects.push(hue);
+
+    let drawn = super::write::on_plane(doc, &n).unwrap();
+
+    let mut fills = vec![];
+    drawn.walk(&mut |c| fills.extend(c.path_data().and_then(|_| c.appearance.fill_paint().color()).map(|color| color.to_hex())));
+    assert_eq!(fills, ["#00ff00"]);
+}
+
 /// Type on a perspective plane pastes as the outlines drawn on the plane, which its fallback holds
 /// as paths.
 #[test]

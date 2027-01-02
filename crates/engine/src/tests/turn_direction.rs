@@ -19,6 +19,7 @@ const NOT_A_TURN: &[(&str, &str, &str)] = &[
     ("object.transform", "keepBoxAngle", "a switch: the boxes keep their angles"),
     ("path.reshapeSegment", "keepAngles", "a switch: the handles keep their directions"),
     ("perspective.grid.define", "angle", "the viewing angle, 0 to 90°"),
+    ("perspective.grid.set", "angle", "the viewing angle, as perspective.grid.define takes it"),
 ];
 
 /// A param name that is an angle or a turn.

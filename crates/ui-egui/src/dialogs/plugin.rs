@@ -468,9 +468,11 @@ impl PresetTarget {
 /// What a [`PluginDialog`] is for. `params` is every row the plug-in declares, hidden ones too: the
 /// dialog shows only those whose `visibleWhen` holds, and its values keep the rest.
 pub(crate) enum Opened {
-    /// A filter's own dialog (`command` is `None`), or the dialog of one of its commands.
+    /// A filter's own dialog (`command` is `None`), or the dialog of one of its commands. `serial` is the
+    /// installation ([`Plugin::serial`]) whose parameters the rows are.
     Filter {
         plugin: String,
+        serial: u64,
         command: Option<String>,
         /// The undo step's name, as the preview and the commit report it.
         label: String,
@@ -488,15 +490,17 @@ pub(crate) enum Opened {
         /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
         /// The files a person chose in it, when it has file rows.
-        files: Option<FileRows>,
+        files: Option<Box<FileRows>>,
     },
     /// A generator's parameters: for new generated art (`edit` is `None`), or for drawing the
     /// generated art object `edit` names again. `serial` is the installation ([`Plugin::serial`])
     /// whose parameters the rows are.
     Generate { plugin: String, serial: u64, edit: Option<EditTarget>, params: Arc<[Param]> },
-    /// An exporter's parameters, with Export As's own parameters (`format`, `path`, …) kept for Export.
+    /// An exporter's parameters, with Export As's own parameters (`format`, `path`, …) kept for Export. `serial` is
+    /// the installation ([`Plugin::serial`]) whose parameters the rows are.
     Export {
         plugin: String,
+        serial: u64,
         export: Value,
         export_as_scope: Option<super::export_as::Scope>,
         /// The drawing the dialog opened on and its revert count then: Export writes that drawing.
@@ -504,8 +508,9 @@ pub(crate) enum Opened {
         params: Arc<[Param]>,
     },
     /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open;
-    /// `bytes` holds the file the web's picker answered (`open` then names it with `name`).
-    Import { plugin: String, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
+    /// `bytes` holds the file the web's picker answered (`open` then names it with `name`). `serial` is the
+    /// installation ([`Plugin::serial`]) whose parameters the rows are.
+    Import { plugin: String, serial: u64, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
     /// The parameters of the plug-in's tool, whose id is `tool`; `serial` is the installation
     /// ([`Plugin::serial`]) whose parameters the rows are.
     Tool { plugin: String, serial: u64, tool: String, params: Arc<[Param]> },
@@ -1041,6 +1046,7 @@ fn open_filter(
     let (id, params, presets) = open_hosted(app, KIND, &instance, m, values, look)?;
     let kind = Opened::Filter {
         plugin: plugin.id().to_string(),
+        serial: plugin.serial(),
         command,
         label: heading,
         preview: Default::default(),
@@ -1051,7 +1057,7 @@ fn open_filter(
         ids,
         use_selection,
         doc,
-        files,
+        files: files.map(Box::new),
     };
     app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(())
@@ -1243,7 +1249,14 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
         Ok((id, params, presets)) => {
             app.plugin_dialog = Some(PluginDialog {
                 id,
-                kind: Opened::Export { plugin: plugin.id().to_string(), export, export_as_scope: app.export_as_scope, document, params },
+                kind: Opened::Export {
+                    plugin: plugin.id().to_string(),
+                    serial: plugin.serial(),
+                    export,
+                    export_as_scope: app.export_as_scope,
+                    document,
+                    params,
+                },
                 presets,
             })
         }
@@ -1277,7 +1290,8 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
     };
     match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
         Ok((id, params, presets)) => {
-            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params }, presets })
+            let kind = Opened::Import { plugin: plugin.id().to_string(), serial: plugin.serial(), open, bytes, params };
+            app.plugin_dialog = Some(PluginDialog { id, kind, presets })
         }
         Err(e) => app.status(e),
     }
@@ -1288,8 +1302,8 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
 /// since is not exported, and the status bar says why.
 fn export_with(app: &mut VectorcraftApp, export: Value, document: Option<(u64, u64)>, values: Map<String, Value>) -> Result<Value, String> {
     if let Some((uid, reverts)) = document {
-        let closed = tl!("The drawing was closed while its export options were open");
-        let reverted = tl!("The drawing was reverted while its export options were open");
+        let closed = tl_later!("The drawing was closed while its export options were open");
+        let reverted = tl_later!("The drawing was reverted while its export options were open");
         if !crate::file_asks::back_to(app, uid, Some(reverts), closed, reverted) {
             return Ok(Value::Null);
         }
@@ -1325,10 +1339,11 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
     if kind.elsewhere(app) {
         return Err(FILTER_DOCUMENT_CHANGED.into());
     }
-    let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
+    let Opened::Filter { plugin, serial, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
         return Ok(Value::Null);
     };
     let preview = std::mem::take(preview);
+    let values = filter_answers(plugin, *serial, own.as_deref(), values);
     let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
     let kept = *light && *previewing && app.session.in_interaction() && !*refused;
     match registry::get(plugin) {
@@ -1369,16 +1384,39 @@ fn confirm_with_files(app: &mut VectorcraftApp, kind: &mut Opened, mut values: M
     r
 }
 
-/// The answers `values` of a generator's or tool's dialog, opened for the installation `serial` of
-/// plug-in `id`, as it takes them now. When it was installed again since, they are the parameters
-/// its manifest still declares, brought into range, and the default for a value it no longer takes.
+/// The answers `values` of a generator's, exporter's, importer's or tool's dialog, opened for the
+/// installation `serial` of plug-in `id`, as the installed plug-in takes them. When that is another installation,
+/// they are the parameters its manifest declares, brought into range, and the default for a value it does not take.
 /// The `saved` parameters of the generated art object being edited are answers too, for those the
 /// dialog has no row for.
 fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<String, Value>) -> Map<String, Value> {
     let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
     let mut answers = saved;
     answers.extend(values);
-    let m = plugin.manifest();
+    taken_by(plugin.manifest(), answers)
+}
+
+/// The answers `values` of the dialog of filter `id`, or of its command `own`, as the run takes them now
+/// ([`still_taken`]).
+fn filter_answers(id: &str, serial: u64, own: Option<&str>, values: Map<String, Value>) -> Map<String, Value> {
+    let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
+    match own.and_then(vectorcraft_engine::cmd::plugin::command_of) {
+        Some((_, c)) => taken_by(&plugin.manifest().for_command(&c), values),
+        None => taken_by(plugin.manifest(), values),
+    }
+}
+
+/// The parameters `values` that effect `effect` was last applied with, as the installed effect plug-in takes them
+/// ([`taken_by`]). Those of any other effect stay as they are.
+pub(crate) fn effect_values(effect: &str, values: Value) -> Value {
+    match (vectorcraft_plugins::effect::installed(effect), values) {
+        (Some(plugin), Value::Object(values)) => Value::Object(taken_by(plugin.manifest(), values)),
+        (_, values) => values,
+    }
+}
+
+/// The `answers` that `m` declares a parameter for, brought into range, and the default for a value it does not take.
+fn taken_by(m: &Manifest, answers: Map<String, Value>) -> Map<String, Value> {
     let mut defaults = m.defaults();
     let taken = |(k, v): (String, Value)| {
         let v = match m.resolve_params(&Value::Object(Map::from_iter([(k.clone(), v)]))) {
@@ -1468,7 +1506,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             } else {
                 confirm_with_files(app, &mut open.kind, values)
             };
-            let verdict = result.map(|_| ()).map_err(Into::into);
+            let verdict = result.map(|_| ()).map_err(|why| app.refusal(id, why).into());
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     dialog.answer_ok(verdict);
@@ -1477,9 +1515,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             app.plugin_dialog = Some(open);
             return;
         }
-        if let Opened::Filter { plugin, command: own, label, preview, previewing, refused, light, ids, use_selection, .. } = &mut open.kind {
+        if let Opened::Filter { plugin, serial, command: own, label, preview, previewing, refused, light, ids, use_selection, .. } = &mut open.kind {
             *previewing = on;
             if *light {
+                let values = filter_answers(plugin, *serial, own.as_deref(), values);
                 let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
                 if let Some(answer) = preview.run(app, on, label, &cmd, &p) {
                     *refused = answer.is_err();
@@ -1507,10 +1546,11 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let values = still_taken(&plugin, serial, saved, values);
             generate_with(app, plugin, edit, values)
         }
-        Opened::Export { export, export_as_scope, document, .. } => {
+        Opened::Export { plugin, serial, export, export_as_scope, document, .. } => {
+            let values = still_taken(&plugin, serial, Map::new(), values);
             super::export_as::scoped(app, export_as_scope, |app| export_with(app, export, document, values))
         }
-        Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
+        Opened::Import { plugin, serial, open, bytes, .. } => import_with(app, open, bytes, still_taken(&plugin, serial, Map::new(), values)),
         Opened::Tool { plugin, serial, tool, .. } => {
             let values = Value::Object(still_taken(&plugin, serial, Map::new(), values));
             let values = Map::from_iter([(vectorcraft_tools::plugin_tool::PARAMS.to_string(), values)]);

@@ -53,9 +53,9 @@ use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precis
 mod clipped;
 mod three_d;
 pub(crate) use three_d::{
-    art_members, draw_placed_three_d, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work,
-    mask_shows_faces, measured_bounds, measuring_beside_members, source_member, stays, take_measured_art, taken_from_around,
-    with_three_d_members_drawn,
+    art_members, draw_placed_three_d, drawn_mask_follows, draws_as_member, ends_paths_only, instance_shows_faces, keeping_three_d_members,
+    limiting_dropped_work, mask_shows_faces, measured_bounds, measuring_beside_members, places_faces, source_member, stays, take_measured_art,
+    taken_from_around, with_three_d_members_drawn,
 };
 pub use three_d::{
     counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, draws_member_solids, evaluate_container_unprojected,
@@ -6689,8 +6689,8 @@ pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Sy
 /// [`members_as_drawn`] call runs, what is found of each symbol reached is kept, so it reads the art of
 /// each once.
 fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
-    /// Add the names of the symbols that `n` shows to `names`.
-    fn add_shown<'a>(doc: &Document, n: &'a Node, names: &mut BTreeSet<&'a str>) {
+    /// Add the names of the symbols that `n` shows to `names`. `seen` holds the mask art that is read already.
+    fn add_shown<'a>(doc: &Document, n: &'a Node, names: &mut BTreeSet<&'a str>, seen: &mut HashSet<*const Node>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 names.insert(symbol);
@@ -6698,13 +6698,15 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
             NodeKind::Text(t) => names.extend(crate::reshape::laid_out_symbols(doc, t)),
             _ => {}
         }
-        if let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked || !m.disabled) {
-            add_shown(doc, &mask.art, names);
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked || !m.disabled)
+            && seen.insert(Arc::as_ptr(&mask.art))
+        {
+            add_shown(doc, &mask.art, names, seen);
         }
         // The steps of a blend can show a hidden key.
         let skips_hidden = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         for c in n.children().into_iter().flatten().filter(|c| c.visible || !skips_hidden) {
-            add_shown(doc, c, names);
+            add_shown(doc, c, names, seen);
         }
     }
     let keep = DRAWN.get().0 > 0;
@@ -6723,7 +6725,7 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
     let mut shows: Vec<Vec<usize>> = vec![];
     while let Some(&s) = reached.get(shows.len()) {
         let mut names = BTreeSet::new();
-        add_shown(doc, &s.art, &mut names);
+        add_shown(doc, &s.art, &mut names, &mut HashSet::new());
         let mut shown = vec![];
         for name in names {
             if let Some(&at) = places.get(name) {
@@ -7081,9 +7083,15 @@ fn paints_apart(n: &Node) -> bool {
 /// and an effect that a mask cannot take leaves the whole art as it is, the objects beside `n`
 /// included. A disabled mask counts too: it keeps its link, so the effects reshape it with `n`.
 pub(crate) fn has_placed_mask(n: &Node) -> bool {
-    n.extras().mask.as_deref().filter(|m| m.linked).is_some_and(|m| {
+    has_new_placed_mask(n, &mut HashSet::new())
+}
+
+/// [`has_placed_mask`] for one of several objects that stay in memory. Art of masks that is in `seen` gave its answer
+/// for an object before `n` and does not count again. What this reads goes into `seen`.
+pub(crate) fn has_new_placed_mask(n: &Node, seen: &mut HashSet<*const Node>) -> bool {
+    n.extras().mask.as_deref().filter(|m| m.linked && seen.insert(Arc::as_ptr(&m.art))).is_some_and(|m| {
         let mut placed = false;
-        vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |c| {
+        vectorcraft_doc::swatches::walk_with_masks_once(&m.art, seen, &mut |c| {
             placed |= match &c.kind {
                 NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } => false,
                 NodeKind::RulerGuide { .. } => false,

@@ -3396,7 +3396,9 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             unmatched.len() + letters_unmatched
         )));
     }
-    let made = s.edit("Retype", |d, sel| {
+    // An image's letters are no objects: the image stays.
+    let replaced: Vec<NodeId> = lines.iter().filter(|l| l.image.is_none()).flat_map(|l| l.pieces.iter().copied()).collect();
+    let made = s.edit_keeping_template_sources("Retype", &replaced, |d, sel| {
         // The layers as they were, for the Text Wrap check below.
         let before = lines.iter().any(|l| l.point.is_some()).then(|| d.clone());
         let mut ids = vec![];
@@ -3429,15 +3431,14 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             ids.push(id);
         }
         let mut removed = std::collections::HashSet::new();
-        // An image's letters are no objects: the image stays.
-        for pc in lines.iter().filter(|l| l.image.is_none()).flat_map(|l| l.pieces.iter()) {
-            if !removed.insert(*pc) {
+        for &pc in &replaced {
+            if !removed.insert(pc) {
                 continue;
             }
-            if let Some((Some(parent), _, _)) = d.position(*pc) {
+            if let Some((Some(parent), _, _)) = d.position(pc) {
                 emptied.push(parent);
             }
-            d.remove(*pc)?;
+            d.remove(pc)?;
         }
         // A group left holding only the new type (Create Outlines' group) gives way to it, unless
         // the group has transparency, effects, a mask or a name of its own, which then keep

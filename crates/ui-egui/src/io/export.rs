@@ -7,6 +7,7 @@ use vectorcraft_engine::cmd::MeshExport;
 use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
 use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_engine::cmd::links::LinkPaths;
+use vectorcraft_engine::cmd::params::{check_exporter_params, drop_undeclared_params};
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -94,6 +95,21 @@ pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str,
     fileio::check_acknowledge_loss(params, cmd, lists).map_err(|e| e.to_string())
 }
 
+/// Refuses a name in the exporter plug-in's `params` of an export to `format` that its manifest does not declare. The
+/// export that runs again after the user confirmed it (`confirmed`) leaves out the names that the installed version
+/// does not declare. A saved step that plays takes any name.
+fn check_exporter_values(app: &VectorcraftApp, format: &str, params: &mut Value, confirmed: bool) -> Result<(), String> {
+    let Some(given) = params.as_object_mut() else { return Ok(()) };
+    if confirmed
+        && let Some(values) = given.get_mut("params")
+        && let Some(plugin) = vectorcraft_plugins::export::by_format(format)
+    {
+        drop_undeclared_params(&plugin, values);
+    }
+    let check = || check_exporter_params("file.exportAs", "", given, Some(format));
+    vectorcraft_engine::cmd::reading_saved_step(app.session.replaying(), check).map_err(|e| e.to_string())
+}
+
 /// Prepare and write an export using `crop` to measure and isolate the selection.
 fn export_with_crop(
     app: &mut VectorcraftApp,
@@ -106,13 +122,14 @@ fn export_with_crop(
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
-    let (selection, params) = take_selection(params)?;
+    let (selection, mut params) = take_selection(params)?;
     check_loss_answer(app, &params, "file.exportAs", true)?;
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     app.session.finish_fonts().map_err(|e| e.to_string())?;
     let f = fileio::writable_format(format, path.as_deref())?;
+    check_exporter_values(app, f.id, &mut params, retry.is_some())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
     }
@@ -756,9 +773,9 @@ fn guarded_selection_path(
     };
     let opening = source(app).ok_or("no document")?;
     let check: SelectionCheck = Box::new(move |app| {
-        file_asks::return_to(app, (opening.0, opening.1)).map_err(|why| tl!(&why).to_owned())?;
+        file_asks::return_to(app, (opening.0, opening.1))?;
         if source(app).as_ref() != Some(&opening) {
-            return Err(tl!("The selection changed. Run Export Selection again.").into());
+            return Err(tl_later!("The selection changed. Run Export Selection again.").into());
         }
         Ok(())
     });
@@ -1100,7 +1117,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
         forget_stopped_notes(app);
         let write = move |app: &mut VectorcraftApp, path: &str| {
             if let Some(drawing) = asked_in {
-                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+                file_asks::return_to(app, drawing)?;
             }
             let step = written_step(app, recorded.as_ref(), path)?;
             let own = for_export(app, asked_in.map(|(uid, _)| uid), path, reached.as_ref())?;
@@ -1760,15 +1777,18 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
             status = saved_status(r["path"].as_str().unwrap_or(shown), &r);
         }
         let notes = notes_of(&r);
-        if open_location
-            && let Some(first) = first
-            && let Err(e) = show_in_file_manager(app, &first)
-        {
-            let error = if hidden.is_some() { e.replace(folder, shown) } else { e };
+        let revealed = first.filter(|_| open_location).map(|first| show_in_file_manager(app, &first));
+        if let Some(Err(e)) = &revealed {
+            let error = e.replace(folder, shown);
             show_with_notes(app, format!("{status} ({error})"), notes);
             app.ui.status_reveal_error = Some((status, error));
         } else {
             show_with_notes(app, status, notes);
+        }
+        // An error that comes later names the folder as the reply does, too.
+        if let (Some(Ok(())), Some(hidden)) = (revealed, hidden) {
+            let (folder, hidden) = (folder.to_owned(), hidden.to_owned());
+            app.when_launch_fails(move |_, error| Some(error.replace(&folder, &hidden)));
         }
     } else if let Some(download) = app.services.download.as_mut() {
         // A browser download has no folders: a file from a sub-folder (`2x/Logo@2x.png`) is named alone.
@@ -2644,6 +2664,26 @@ mod tests {
             // The write that goes on does not see the cancel.
             assert_eq!(r.ok(), goes_on.then_some(false), "together: {together}, begun: {begun}");
         }
+    }
+
+    /// An error that the file manager reports after it took an export's file names the folder as the export's reply does.
+    /// The warnings of the export follow the error in the status bar's hover.
+    #[test]
+    fn a_file_manager_that_fails_later_names_the_folder_as_the_reply_does() {
+        let (end, ended) = std::sync::mpsc::channel();
+        let launches = crate::Launches { count: Arc::new(1.into()), ended };
+        let services = crate::Services { reveal: Some(Box::new(|_| Ok(()))), launches: Some(launches), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        let notes = |app: &VectorcraftApp| app.ui.status_notes.as_ref().unwrap().1.clone();
+        let warnings = ["a layer was left out", "an image was left out"];
+        report_exported(&mut app, json!({"files": ["a.png"], "warnings": warnings}), "/tmp/job/out", Some("out"), true).unwrap();
+        assert_eq!(notes(&app), warnings, "the file manager has the file");
+        let error = Some("can't show /tmp/job/out/a.png: it was not found".to_owned());
+        end.send(crate::LaunchEnd { launch: 1, error }).unwrap();
+        app.report_launches();
+        let error = "can't show out/a.png: it was not found";
+        assert_eq!(app.ui.status, error);
+        assert_eq!(notes(&app), [error, warnings[0], warnings[1]]);
     }
 
     /// Selection export reports a fallback raised while cropping even when encoding has none.

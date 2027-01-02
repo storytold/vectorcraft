@@ -247,6 +247,26 @@ fn refused_by_template(s: &mut Session, command: &str, params: &Value) {
     assert_eq!(undo_steps(s), steps, "{command}");
 }
 
+/// Check that the Template Repeater `outer` refuses `command`, which takes its source `gone` away, until
+/// `spare` has the name of its area too.
+fn needs_a_spare_source(s: &mut Session, outer: NodeId, [gone, spare]: [NodeId; 2], command: &str, params: &Value) {
+    refused_by_template(s, command, params);
+    name(s, spare, "Tile");
+    s.execute(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(gone).is_none(), "{command}");
+    assert!(!spec(s, outer).expand(Some(doc)).is_empty(), "{command}");
+}
+
+/// A black square on a white one, as one image.
+fn picture(s: &mut Session) -> NodeId {
+    let paper = rect(s, 200.0, 0.0, 40.0, 40.0);
+    let ink = rect(s, 210.0, 10.0, 20.0, 20.0);
+    s.execute("paint.setFill", &json!({"ids": [ink.0], "color": "#000000"})).unwrap();
+    select(s, &[paper, ink]);
+    id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap())
+}
+
 #[test]
 fn wrapping_a_templates_only_source_is_refused() {
     let mut s = session();
@@ -682,6 +702,9 @@ fn expanding_or_replacing_the_instance_that_is_a_templates_only_source_is_refuse
     refused_by_template(&mut s, "symbol.breakLink", &json!({}));
     refused_by_template(&mut s, "symbol.replace", &json!({"name": "Other"}));
     refused_by_template(&mut s, "symbol.delete", &json!({"name": "Square"}));
+    refused_by_template(&mut s, "object.expand", &json!({}));
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 3}})).unwrap();
+    refused_by_template(&mut s, "effect.expandAppearance", &json!({}));
 
     // Deleting the instances with the symbol is allowed.
     s.execute("symbol.delete", &json!({"name": "Square", "expandInstances": false})).unwrap();
@@ -712,11 +735,7 @@ fn deleting_nested_symbols_together_keeps_the_source_their_art_makes() {
 fn releasing_an_image_trace_that_is_a_templates_only_source_is_refused() {
     let mut s = session();
     let spare = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
-    let paper = rect(&mut s, 200.0, 0.0, 40.0, 40.0);
-    let ink = rect(&mut s, 210.0, 10.0, 20.0, 20.0);
-    s.execute("paint.setFill", &json!({"ids": [ink.0], "color": "#000000"})).unwrap();
-    select(&mut s, &[paper, ink]);
-    let image = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
+    let image = picture(&mut s);
     select(&mut s, &[image]);
     let trace = id_of(&s.execute("imageTrace.make", &json!({})).unwrap());
     // An Image Trace object keeps its own name, by which it is known.
@@ -730,6 +749,194 @@ fn releasing_an_image_trace_that_is_a_templates_only_source_is_refused() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.node(trace).is_none());
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+/// What each of these commands puts in an object's place does not have the object's name.
+#[test]
+fn turning_a_templates_only_source_into_other_objects_is_refused() {
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>";
+    // Whether the object is an image, and the command.
+    let cases = [
+        (false, "object.path.splitIntoGrid", json!({"gutter": 0})),
+        (false, "object.flattenTransparency", json!({})),
+        (false, "artboard.convertToArtboards", json!({})),
+        (false, "addon.pathtools.centerline", json!({})),
+        (false, "addon.pathtools.parallelOffset", json!({"distance": 2, "deleteOriginal": true})),
+        (false, "shapeBuilder.merge", json!({"points": [[210, 5]]})),
+        (true, "imageTrace.makeAndExpand", json!({})),
+        (true, "object.createObjectMosaic", json!({"columns": 2, "rows": 2, "deleteRaster": true})),
+        (true, "file.place", json!({"replace": true, "name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)})),
+    ];
+    for (image, command, params) in cases {
+        let mut s = session();
+        let spare = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
+        let source = if image { picture(&mut s) } else { rect(&mut s, 200.0, 0.0, 100.0, 16.0) };
+        name(&mut s, source, "Tile");
+        // Only see-through art is flattened.
+        if command == "object.flattenTransparency" {
+            s.execute("transparency.set", &json!({"ids": [source.0], "opacity": 50})).unwrap();
+        }
+        let outer = tile_repeater(&mut s, &[spare, source]);
+        select(&mut s, &[source]);
+        needs_a_spare_source(&mut s, outer, [source, spare], command, &params);
+    }
+}
+
+/// A live tracing has a name of its own and keeps the image that it was made from, hidden, as its first member.
+#[test]
+fn tracing_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
+    let image = picture(&mut s);
+    name(&mut s, image, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, image]);
+    select(&mut s, &[image]);
+    refused_by_template(&mut s, "imageTrace.make", &json!({}));
+
+    name(&mut s, spare, "Tile");
+    s.execute("imageTrace.make", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let tracing = doc.parent_of(image).and_then(|id| doc.node(id)).unwrap();
+    assert_eq!(tracing.name.as_deref(), Some(vectorcraft_doc::TRACE_NAME));
+    assert_eq!(doc.parent_of(tracing.id), Some(outer));
+    let kept = &tracing.children().unwrap()[0];
+    assert_eq!((kept.id, kept.visible), (image, false));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn the_shape_builder_can_delete_a_templates_only_source() {
+    let mut s = session();
+    let source = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    name(&mut s, source, "Tile");
+    let outer = tile_repeater(&mut s, &[source]);
+    select(&mut s, &[source]);
+    s.execute("shapeBuilder.merge", &json!({"points": [[210, 10]], "erase": true})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(source).is_none());
+    assert!(spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+/// Each of these commands makes one of two objects part of the other, which keeps its own name.
+#[test]
+fn joining_a_templates_only_source_to_another_object_is_refused() {
+    let paths = |lines: [&str; 2]| lines.map(|d| ("path.create", json!({"d": d})));
+    let lines = paths(["M200 0 L240 30", "M245 32 L290 60"]);
+    // The scrub runs over the end of each line that reaches past the other one.
+    let crossing = paths(["M200 30 L260 30", "M240 0 L244 50"]);
+    let words =
+        |y: i32| [(50, 100, "Left"), (110, y, "Right")].map(|(x, y, text)| ("text.create", json!({"x": x, "y": y, "text": text, "size": 20})));
+    let line_join = json!({"x1": 240, "y1": 30, "x2": 245, "y2": 32, "join": true});
+    // The two objects, which of them goes, the command, and its parameters apart from the ids.
+    let cases = [
+        (lines.clone(), 1, "path.join", json!({})),
+        (lines.clone(), 1, "path.averageJoin", json!({"to": "corner"})),
+        (lines.clone(), 1, "path.joinScrub", json!({"points": [[238, 22], [250, 42]]})),
+        (crossing, 1, "path.joinScrub", json!({"points": [[256, 25], [232, 49]]})),
+        (lines.clone(), 1, "path.freehand", json!({"points": [[240, 30], [243, 33], [245, 32]]})),
+        (lines.clone(), 1, "shape.line", line_join.clone()),
+        (lines.clone(), 1, "shape.arc", line_join),
+        (lines.clone(), 1, "shape.threePointArc", json!({"start": [240, 30], "through": [242, 28], "end": [245, 32], "join": true})),
+        (lines, 0, "addon.cleanup.rejoin", json!({"gap": 6})),
+        (words(100), 1, "addon.cleanup.combineText", json!({})),
+        (words(130), 1, "addon.cleanup.joinText", json!({})),
+    ];
+    for (objects, gone, command, mut params) in cases {
+        let mut s = session();
+        let ids = objects.map(|(make, params)| id_of(&s.execute(make, &params).unwrap()));
+        name(&mut s, ids[gone], "Tile");
+        let outer = tile_repeater(&mut s, &ids);
+        select(&mut s, &ids);
+        match command {
+            "path.freehand" => {
+                params["extend"] = json!({"id": ids[0].0});
+                params["connect"] = json!({"id": ids[1].0, "end": "start"});
+            }
+            "path.join" | "path.averageJoin" | "addon.cleanup.rejoin" | "addon.cleanup.combineText" | "addon.cleanup.joinText" => {
+                params["ids"] = json!(ids.map(|id| id.0));
+            }
+            _ => {}
+        }
+        needs_a_spare_source(&mut s, outer, [ids[gone], ids[1 - gone]], command, &params);
+    }
+}
+
+/// These joins make the source a level line, which has no height to place: the subpath that the join does not
+/// take, or the source joined to a path outside the Repeater.
+#[test]
+fn a_join_that_makes_a_templates_only_source_level_is_refused() {
+    // The command, the two paths, and which of them is the source.
+    let cases = [
+        ("path.join", ["M200 0 L240 30", "M245 32 L290 60 M245 80 L290 80"], 1),
+        ("path.joinScrub", ["M200 0 L240 3", "M245 -3 L290 0"], 0),
+        ("addon.cleanup.rejoin", ["M200 0 L240 0", "M243 2 L290 0"], 1),
+    ];
+    for (command, paths, source) in cases {
+        let mut s = session();
+        let spare = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
+        let ids = paths.map(|d| id_of(&s.execute("path.create", &json!({ "d": d })).unwrap()));
+        name(&mut s, ids[source], "Tile");
+        let outer = tile_repeater(&mut s, &[spare, ids[source]]);
+        select(&mut s, &ids);
+        let both = json!(ids.map(|id| id.0));
+        let params = match command {
+            "path.join" => json!({"ids": both, "subpaths": [0, 0]}),
+            "path.joinScrub" => json!({"points": [[240, 3], [245, -3]]}),
+            _ => json!({"ids": both, "gap": 6}),
+        };
+        refused_by_template(&mut s, command, &params);
+
+        name(&mut s, spare, "Tile");
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.node(ids[source]).unwrap().geometric_bounds().unwrap().height(), 0.0, "{command}");
+        assert!(!spec(&s, outer).expand(Some(doc)).is_empty(), "{command}");
+    }
+}
+
+/// The pieces that a path cuts an object into do not have the object's name.
+#[test]
+fn dividing_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let source = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    name(&mut s, source, "Tile");
+    let cutter = rect(&mut s, 205.0, -5.0, 5.0, 30.0);
+    let outer = tile_repeater(&mut s, &[spare, source, cutter]);
+    select(&mut s, &[cutter]);
+    needs_a_spare_source(&mut s, outer, [source, spare], "object.path.divideObjectsBelow", &json!({}));
+}
+
+#[test]
+fn making_a_templates_only_source_the_spine_of_a_blend_is_refused() {
+    let mut s = session();
+    let keys = [300.0, 360.0].map(|x| rect(&mut s, x, 0.0, 10.0, 10.0).0);
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let spare = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let source = id_of(&s.execute("path.create", &json!({"d": "M200 0 L220 20"})).unwrap());
+    name(&mut s, source, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, source]);
+    select(&mut s, &[blend, source]);
+    needs_a_spare_source(&mut s, outer, [source, spare], "object.blend.replaceSpine", &json!({}));
+}
+
+#[test]
+fn retyping_outlined_letters_that_include_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let text =
+        id_of(&s.execute("text.create", &json!({"x": 40, "y": 200, "text": "ab", "size": 40, "font": "Source Sans 3", "style": "Regular"})).unwrap());
+    select(&mut s, &[text]);
+    let outlined = s.execute("type.createOutlines", &json!({})).unwrap();
+    let group = NodeId(outlined["ids"][0].as_u64().unwrap());
+    let [a, b] = &s.doc().unwrap().doc.node(group).unwrap().children().unwrap()[..] else { panic!("two outlined letters") };
+    let letters = [a.id, b.id];
+    s.execute("object.ungroup", &json!({"ids": [group.0]})).unwrap();
+    let spare = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    name(&mut s, letters[0], "Tile");
+    let outer = tile_repeater(&mut s, &[letters[0], letters[1], spare]);
+    select(&mut s, &letters);
+    needs_a_spare_source(&mut s, outer, [letters[0], spare], "type.retype", &json!({"installed": false}));
+    assert!(s.doc().unwrap().doc.node(letters[1]).is_none());
 }
 
 #[test]

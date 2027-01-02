@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; brush art inherits Overprint Stroke; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A format other than eps, a key EPS doesn't take, and an unknown key inside flattener, are refused",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; brush art inherits Overprint Stroke; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard; in a CMYK document's copy RGB and Lab colors without a global or spot swatch are stored in CMYK), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true), includeArtboardFill?: true (each exported artboard's background color behind its art; false leaves it out), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none), and so is an image with partly transparent pixels (at level 2, fully clear ones too) over other art; the native document is embedded in comments for reopening. If native serialization fails, export writes the visible artwork with a warning and omits the native document, even with includeLinkedFiles or editableEps. That EPS cannot reopen as the original document. Same as document.export {format: eps}. A format other than eps, a key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
@@ -629,12 +629,17 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
             };
             // Colors are worked out in the document's own spaces, whichever document is in front.
             let spaces = crate::cmd::colormgmt::doc_cms(doc);
-            let editing = cms::with_active(spaces, || vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region));
+            let held = filled.without_edit_modes();
+            let editing = cms::with_active(spaces, || vectorcraft_eps::eps_editing_data(&held, &options, region));
             let (editing, warnings) = editing.map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
                     enc.warnings.push(w);
                 }
+            }
+            // The editing copy of every page holds the same art.
+            if !carries_editing {
+                super::export::note_all_shaded_faces(&held, super::HeldArt::editing_copy(), &mut enc.warnings);
             }
             carries_editing = true;
             Some(editing)
@@ -693,7 +698,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&shown), super::export::HiddenArtwork::Omitted));
     // Without the native document, the file holds no placed document.
     enc.warnings.extend(not_included.into_iter().filter(|_| carries_native));
-    enc.areas = Some(regions);
+    enc.areas = Some(shown);
     Ok(enc)
 }
 

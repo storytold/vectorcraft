@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
-    RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
 
@@ -107,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area Type Options…",
             ["Type"],
             None,
-            "{ids?|id?, width?, height?: pt 1..100000, rows?, columns? (whole numbers 1..100), gutter?: pt (gutter, rowGutter, inset and firstBaselineMin: 0..10000; a number outside its range is an error, except a size or length that one of the frames has already, which every frame of the call then gets; between rows and columns), rowGutter?: pt|null (between rows when it differs from gutter, which is then between columns; gutter given alone sets both; the reply gives the rows' gutter either way), inset?: pt, firstBaseline?: ascent|capHeight|xHeight|leading|emBoxHeight|fixed (emBoxHeight: the top of the first line's ideographic em box, the largest on the line, touches the top of the type area inside the inset), firstBaselineMin?: pt (the least distance from that top to the first baseline; with fixed, the distance), verticalAlign?: top|center|bottom|justify, flow?: columns|rows (Text Flow: down each column's rows, then across, the default; or across each row's columns, then down), fit?: none|autoHeight|shrinkText|block, fitMinPercent?: 10..100, wordGap?: % 0..1000, lineGap?: pt -1296..1296, keepOwnSize?: bool (true in the journal's step of a call that kept a size past its limit because the frame had it, so a replay keeps it too while one of the frames has it), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} set the selected area type's options (each frame takes the options given over its own and keeps the rest; fit resolves against each frame's own; options that change nothing add no undo step); width and height size the type area from its top-left corner, along the type's own axes, and the text reflows at its size (with fit autoHeight, Auto Size, the frame's height follows the text after every edit and height is ignored; setting the height by hand turns it off); fit shrinkText scales overflowing text down (size, leading, baseline shift) by the largest factor down to fitMinPercent % (default 50) that makes it fit; fit block is Dynamic Text's Block, as type.dynamicText sets it (in place of Auto Size and Shrink Text to Fit; threaded frames are refused; another fit turns it off, keeping the sizes it wrote), and wordGap and lineGap set its gaps (kept while Block is off; out of range is an error; a leading change on the text also sets lineGap, as type.dynamicText says) (none given: query) → the first object's options, plus wordGap and lineGap, overflow (the text doesn't fit its frame) and fitScale (Shrink Text's factor, 1 unshrunk)",
+            "{ids?|id?, width?, height?: pt 1..100000, rows?, columns? (whole numbers 1..100), gutter?: pt (gutter, rowGutter, inset and firstBaselineMin: 0..10000; a number outside its range is an error, except a size or length that one of the frames has already, which every frame of the call then gets; between rows and columns), rowGutter?: pt|null (between rows when it differs from gutter, which is then between columns; gutter given alone sets both; the reply gives the rows' gutter either way), inset?: pt, firstBaseline?: ascent|capHeight|xHeight|leading|emBoxHeight|fixed (emBoxHeight: the top of the first line's ideographic em box, the largest on the line, touches the top of the type area inside the inset), firstBaselineMin?: pt (the least distance from that top to the first baseline; with fixed, the distance), verticalAlign?: top|center|bottom|justify, flow?: columns|rows (Text Flow: down each column's rows, then across, the default; or across each row's columns, then down), fit?: none|autoHeight|shrinkText|block, fitMinPercent?: 10..100, wordGap?: % 0..1000, lineGap?: pt -1296..1296, keepOwnSize?: bool (true in the journal's step of a call that kept a size past its limit because the frame had it, so a replay keeps it too while one of the frames has it), overflow?, fitScale? (ignored: the reply holds them, and can be passed back)} set the selected area type's options (each frame takes the options given over its own and keeps the rest; fit resolves against each frame's own; options that change nothing add no undo step); width and height size the type area from its top-left corner, along the type's own axes, and the text reflows at its size (with fit autoHeight, Auto Size, the frame's height follows the text after every edit and height is ignored; setting the height by hand turns it off); fit shrinkText scales overflowing text down (size, leading, baseline shift) by the largest factor down to fitMinPercent % (default 50) that makes it fit; fit block is Dynamic Text's Block, as type.dynamicText sets it (in place of Auto Size and Shrink Text to Fit; threaded frames are refused; another fit turns it off, keeping the sizes it wrote), and wordGap and lineGap set its gaps (kept while Block is off; out of range is an error; a leading change on the text also sets lineGap, as type.dynamicText says) (none given: query) → the first object's options, plus wordGap and lineGap, overflow (the text doesn't fit its frame) and fitScale (Shrink Text's factor, 1 unshrunk)",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type (text in a frame)"),
             area_options
         ),
@@ -880,7 +879,7 @@ fn outlines_on_plane(d: &mut Document, holder: Option<NodeId>, n: &Node, outline
     // The copies of raised members in inline graphics keep their marks only inside an operation.
     effects::settle_raised_copies(&mut g);
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
-    g.extras_mut().perspective = plane_attachment(n);
+    g.extras_mut().perspective = n.drawn_plane();
     d.adopt_pixels(&mut g);
     Ok(g)
 }
@@ -925,12 +924,6 @@ fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
     }
 }
 
-/// The attachment to the perspective plane of type `n` for art already drawn on that plane.
-fn plane_attachment(n: &Node) -> Option<Box<PerspectiveAttachment>> {
-    let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
-    plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)))
-}
-
 /// The region that type `n` in a clipping path clips to, as a path with `id` (an empty one when it
 /// clips everything away), attached to the perspective plane of the type.
 fn region_path(n: &Node, id: NodeId) -> Node {
@@ -940,7 +933,7 @@ fn region_path(n: &Node, id: NodeId) -> Node {
     });
     path.id = id;
     path.set_clipping_path(n.is_clipping_path());
-    path.extras_mut().perspective = plane_attachment(n);
+    path.extras_mut().perspective = n.drawn_plane();
     path
 }
 
@@ -1179,7 +1172,7 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
     let (mut g, wrap_dropped) = super::flatten::carry_with_wrap(d, n, runs, true);
     note_dropped(take_joinable_wrap(&mut g, n) || wrap_dropped);
     (g.visible, g.locked) = (n.visible, n.locked);
-    g.extras_mut().perspective = plane_attachment(n);
+    g.extras_mut().perspective = n.drawn_plane();
     let gid = g.id;
     let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
     d.remove(n.id)?;
@@ -1562,7 +1555,7 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
     if reshaped && dropped {
         return Err(EngineError::Other(REPEATER_OUTLINE_EFFECTS.into()));
     }
-    if let Some(plane) = plane_attachment(&n) {
+    if let Some(plane) = n.drawn_plane() {
         letters.extras_mut().perspective = Some(plane);
     }
     note_dropped(letters.take_text_wrap(&n));
@@ -1693,7 +1686,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
                         queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
                         // Already outlined, where the plane shows it.
-                        piece.extras_mut().perspective = plane_attachment(&n);
+                        piece.extras_mut().perspective = n.drawn_plane();
                         out.push(id);
                         if selected.contains(&id) {
                             new_sel.push(id);

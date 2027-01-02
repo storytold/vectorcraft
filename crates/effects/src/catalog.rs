@@ -108,6 +108,22 @@ pub(crate) fn any_documented_range(id: &str, key: &str) -> Option<std::ops::Rang
     })
 }
 
+/// The range a command takes a number for parameter `key` of effect `id` from: the documented one
+/// ([`any_documented_range`]), widened to the size that scaling the object with its effects reached in `params`
+/// ([`crate::drawn_length_range`]). `None` for a parameter documented without a range, for the scaling and relief of a
+/// texture surface ([`texture_surface_range`]), and for the 3D effects, whose values [`crate::validate_three_d`]
+/// checks together.
+pub fn taken_range(id: &str, key: &str, params: &serde_json::Value) -> Option<std::ops::RangeInclusive<f64>> {
+    if crate::is_three_d(id) || texture_surface_range(id, key).is_some() {
+        return None;
+    }
+    let documented = any_documented_range(id, key)?;
+    Some(match crate::drawn_length_range(id, key, params) {
+        Some(drawn) => documented.start().min(*drawn.start())..=documented.end().max(*drawn.end()),
+        None => documented,
+    })
+}
+
 /// The choices parameter `key` of effect `id` is documented with (`key: "a"|"b"`, a note in
 /// parentheses allowed after a choice: `key: "a" (note)|"b"`); `None` when its documentation gives
 /// fewer than two.
@@ -199,7 +215,7 @@ fn lengths_of(id: &str) -> Lengths {
     }
 }
 
-const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (0), vertical: % distortion (0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep), strokeBounds: bool (false; true: the bounds of a path or compound path take in its strokes, as in stroked paths whose warp .ai import reads that way)}";
+const WARP_DOC: &str = "{bend: % (-100..100, 50; with a bend or a distortion, placed gradients move and scale from the object's bounds to its warped bounds, and images bend as 10 × 10 cells of two triangles unless the pieces would make the art pass 2,000,000 objects or the image's frame keeps its shape past the anchor budget), horizontal: % distortion (-100..100, 0), vertical: % distortion (-100..100, 0), orientation: \"horizontal\"|\"vertical\", version: 0|1 (the map: 1 bends each style as one Bézier patch over the bounds, which new and imported warps get; 0, or none, is VectorCraft's earlier map, which warps saved without a version keep), strokeBounds: bool (false; true: the bounds of a path or compound path take in its strokes, as in stroked paths whose warp .ai import reads that way)}";
 
 const DT: &[&str] = &["Effect", "Distort & Transform"];
 
@@ -347,14 +363,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.roughen",
             "Roughen…",
             DT,
-            "{size: 0..100 (5; 0 keeps the outline and adds its points along it), relative: bool (true: % of size; false: pt), detail: per inch 0..100 (10), points: \"smooth\"|\"corner\", seed: int (0)}",
+            "{size: 0..10000 (5; 0 keeps the outline and adds its points along it), relative: bool (true: % of size; false: pt), detail: per inch 0..100 (10), points: \"smooth\"|\"corner\", seed: int (0)}",
             json!({"size": 5.0, "relative": true, "detail": 10.0, "points": "smooth", "seed": 0}),
         ),
         g(
             "distort.transform",
             "Transform…",
             DT,
-            "{scaleH: % (100), scaleV: % (100), moveH: pt (0; right = +), moveV: pt (0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), stackOrder: \"below\"|\"above\" (\"below\"; \"below\" paints each copy below the one before with the original on top; \"above\" paints each copy above the one before with the original at the bottom; omitting stackOrder behaves like \"below\" except on a brushed stroke, where omitted keeps copies in one path while an explicit \"below\" or \"above\" splits them into separate objects; on a gradient fill or stroke row with Transform Patterns and Scale Strokes & Effects off, the row stays one path so the order has no effect; before a 3D effect, applies only when a paint differs per copy — gradients, or patterns with Transform Patterns on), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right; the bounds take in what the visible raster effects listed before this effect in the same list paint past the art, such as a Drop Shadow, except Rasterize, SVG filters and Radial Blur; VectorCraft's own rule), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says, with random by the shares the object takes: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), Color Halftone's channel angles turn and reflect with the art (0 to 360), and the patterns of Angled Strokes, Crosshatch, Mezzotint, Halftone Pattern, Grain, Texturizer and De-Interlace turn and reflect with the art and are not stretched; so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies holds back; on, with copies, each copy of an object or group carries the raster effects listed before this effect in the object's or group's own list, SVG filters included and Rasterize excepted, transformed with the copy), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it), moveMap?: [a, b, c, d], scaleSharesSwapped?: bool, referenceMap?: [a, b, c, d] (these three are what the placement of a placed document gave the effect: the map of a random or very long move, whether random takes the shares of the two scales swapped, and the turn or skew of the art, turned back by which the bounds hold the reference point; an edit that picks another reference drops referenceMap), randomSettled?: bool (the values are the ones random took when a placed document was expanded, and a placement still takes the move as that of an effect with random on; an edit that changes a value drops it), _rasterEffects?: [effect, …] (stored when export, Expand Appearance or another command takes raster effects before this effect out of the list and keeps what they paint, not by effect.remove: those raster effects and the Transform effects between them, as effect.list gives them; the bounds take in what these paint in place of what the raster effects still listed paint)}",
+            "{scaleH: % (-100000..100000, 100), scaleV: % (-100000..100000, 100), moveH: pt (-10000000..10000000, 0; right = +), moveV: pt (-10000000..10000000, 0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), stackOrder: \"below\"|\"above\" (\"below\"; \"below\" paints each copy below the one before with the original on top; \"above\" paints each copy above the one before with the original at the bottom; omitting stackOrder behaves like \"below\" except on a brushed stroke, where omitted keeps copies in one path while an explicit \"below\" or \"above\" splits them into separate objects; on a gradient fill or stroke row with Transform Patterns and Scale Strokes & Effects off, the row stays one path so the order has no effect; before a 3D effect, applies only when a paint differs per copy — gradients, or patterns with Transform Patterns on), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right; the bounds take in what the visible raster effects listed before this effect in the same list paint past the art, such as a Drop Shadow, except Rasterize, SVG filters and Radial Blur; VectorCraft's own rule), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says, with random by the shares the object takes: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), Color Halftone's channel angles turn and reflect with the art (0 to 360), and the patterns of Angled Strokes, Crosshatch, Mezzotint, Halftone Pattern, Grain, Texturizer and De-Interlace turn and reflect with the art and are not stretched; so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies holds back; on, with copies, each copy of an object or group carries the raster effects listed before this effect in the object's or group's own list, SVG filters included and Rasterize excepted, transformed with the copy), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it), moveMap?: [a, b, c, d], scaleSharesSwapped?: bool, referenceMap?: [a, b, c, d] (these three are what the placement of a placed document gave the effect: the map of a random or very long move, whether random takes the shares of the two scales swapped, and the turn or skew of the art, turned back by which the bounds hold the reference point; an edit that picks another reference drops referenceMap), randomSettled?: bool (the values are the ones random took when a placed document was expanded, and a placement still takes the move as that of an effect with random on; an edit that changes a value drops it), _rasterEffects?: [effect, …] (stored when export, Expand Appearance or another command takes raster effects before this effect out of the list and keeps what they paint, not by effect.remove: those raster effects and the Transform effects between them, as effect.list gives them; the bounds take in what these paint in place of what the raster effects still listed paint)}",
             json!({"scaleH": 100.0, "scaleV": 100.0, "moveH": 0.0, "moveV": 0.0, "rotate": 0.0, "copies": 0, "reflectX": false, "reflectY": false, "reference": 4, "random": false, "objects": true, "patterns": false, "strokes": false}),
         ),
         g(
@@ -375,14 +391,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.zigZag",
             "Zig Zag…",
             DT,
-            "{size: (10), relative: bool (false: pt; true: % of size), ridges: per segment 0..100 (4), points: \"smooth\"|\"corner\"}",
+            "{size: (-10000..10000, 10), relative: bool (false: pt; true: % of size), ridges: per segment 0..100 (4), points: \"smooth\"|\"corner\"}",
             json!({"size": 10.0, "relative": false, "ridges": 4, "points": "smooth"}),
         ),
         g(
             "path.offsetPath",
             "Offset Path…",
             PATH,
-            "{offset: pt (10; negative insets), joins: \"miter\"|\"round\"|\"bevel\", miterLimit: (4)}",
+            "{offset: pt (-100000..100000, 10; negative insets), joins: \"miter\"|\"round\"|\"bevel\", miterLimit: (1..500, 4)}",
             json!({"offset": 10.0, "joins": "miter", "miterLimit": 4.0}),
         ),
         g(
@@ -405,42 +421,42 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "stylize.scribble",
             "Scribble…",
             STYLIZE,
-            "{angle: deg (30; counterclockwise from level, so the lines rise to the right at 30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (3), curviness: % (5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} (simplified: a single hatching scribble outlined to a filled shape)",
+            "{angle: deg (30; counterclockwise from level, so the lines rise to the right at 30; stored above -180 and up to 180: 270 becomes -90, -180 becomes 180), overlap: pt (0; Path Overlap: a positive value extends each line beyond the path, a negative one ends it inside), overlapVariation: pt (0..100, 0.5; how far each line's ends move along it), strokeWidth: pt (0.01..1000, 3), curviness: % (0..100, 5), curvinessVariation: % (0..100, 0; how far each turn's curviness moves from curviness), spacing: pt (5), spacingVariation: pt (0..100, 0.5; how far each line's ends move across it), variation: pt (the earlier form, read as overlapVariation and spacingVariation unless those are given), seed: int (0), onArt?: bool (as an effect of a path: each fill and the area of each stroke is scribbled in its own paint, and the lines have no stroke; a stroke with a brush or with a gradient along or across it stays as it is; a new effect of a path has it on, and an effect saved without it has it off)} (simplified: a single hatching scribble outlined to a filled shape)",
             json!({"angle": 30.0, "overlap": 0.0, "overlapVariation": 0.5, "strokeWidth": 3.0, "curviness": 5.0, "curvinessVariation": 0.0, "spacing": 5.0, "spacingVariation": 0.5, "seed": 0}),
         ),
         r(
             "stylize.dropShadow",
             "Drop Shadow…",
             STYLIZE,
-            "{mode: blend mode (\"multiply\"; normal, darken, multiply, colorBurn, lighten, screen, colorDodge, overlay, softLight, hardLight, difference, exclusion, hue, saturation, color or luminosity, in any letter case), opacity: % (75), x: pt (7), y: pt (7), blur: pt (5), shade: \"color\"|\"darkness\" (\"color\"), color: \"#rrggbb\" (\"#000000\"), darkness: % (100)} (shade \"darkness\": use d = darkness / 100 on the source colors before document color conversion and blur; RGB channels become max(0, channel - d), CMYK keeps C/M/Y and sets K to min(1, K + d), and Gray sets its black component to min(1, K + d). The near-100% endpoint is gray black. Shadow opacity remains separate)",
+            "{mode: blend mode (\"multiply\"; normal, darken, multiply, colorBurn, lighten, screen, colorDodge, overlay, softLight, hardLight, difference, exclusion, hue, saturation, color or luminosity, in any letter case), opacity: % (0..100, 75), x: pt (-10000..10000, 7), y: pt (-10000..10000, 7), blur: pt (0..1000, 5), shade: \"color\"|\"darkness\" (\"color\"), color: \"#rrggbb\" (\"#000000\"), darkness: % (0..100, 100)} (shade \"darkness\": use d = darkness / 100 on the source colors before document color conversion and blur; RGB channels become max(0, channel - d), CMYK keeps C/M/Y and sets K to min(1, K + d), and Gray sets its black component to min(1, K + d). The near-100% endpoint is gray black. Shadow opacity remains separate)",
             json!({"mode": "multiply", "opacity": 75.0, "x": 7.0, "y": 7.0, "blur": 5.0, "shade": "color", "color": "#000000", "darkness": 100.0}),
         ),
         r(
             "stylize.innerGlow",
             "Inner Glow…",
             STYLIZE,
-            "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (75), blur: pt (5), color: \"#rrggbb\" (\"#ffffff\"), source: \"center\"|\"edge\" (\"edge\")}",
+            "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (0..100, 75), blur: pt (0..1000, 5), color: \"#rrggbb\" (\"#ffffff\"), source: \"center\"|\"edge\" (\"edge\")}",
             json!({"mode": "screen", "opacity": 75.0, "blur": 5.0, "color": "#ffffff", "source": "edge"}),
         ),
         r(
             "stylize.outerGlow",
             "Outer Glow…",
             STYLIZE,
-            "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (75), blur: pt (5), color: \"#rrggbb\" (\"#ffff00\")}",
+            "{mode: blend mode (\"screen\"; one of Drop Shadow's modes), opacity: % (0..100, 75), blur: pt (0..1000, 5), color: \"#rrggbb\" (\"#ffff00\")}",
             json!({"mode": "screen", "opacity": 75.0, "blur": 5.0, "color": "#ffff00"}),
         ),
         r(
             "stylize.feather",
             "Feather…",
             STYLIZE,
-            "{radius: pt (5), wide?: bool (false; keeps art with an outline sharp and fades its corners and narrow parts more than straight sides, as the Feather of an opened .ai file does; art without an outline blurs either way)}",
+            "{radius: pt (0..1000, 5), wide?: bool (false; keeps art with an outline sharp and fades its corners and narrow parts more than straight sides, as the Feather of an opened .ai file does; art without an outline blurs either way)}",
             json!({"radius": 5.0}),
         ),
         r(
             "blur.gaussian",
             "Gaussian Blur…",
             BLUR,
-            "{radius: pt (5), linear?: bool (false; blurs the colours in linear light, as an SVG filter with color-interpolation-filters=\"linearRGB\" does)}",
+            "{radius: pt (0..1000, 5), linear?: bool (false; blurs the colours in linear light, as an SVG filter with color-interpolation-filters=\"linearRGB\" does)}",
             json!({"radius": 5.0}),
         ),
         r(
@@ -779,7 +795,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.colorHalftone",
             "Color Halftone…",
             PIXELATE,
-            "{maxRadius: px 4..127 (8; the radius of a dot at full strength, which fills its square cell, in pixels of the Document Raster Effects resolution), channel1: screen angle deg -360..360 (108), channel2: deg (162), channel3: deg (90), channel4: deg (45)} The effect screens cyan, magenta and yellow ink (channels 1 to 3; CMYK mode adds black as channel 4) at their angles into dots whose area follows the cell's mean ink coverage.",
+            "{maxRadius: px 4..127 (8; the radius of a dot at full strength, which fills its square cell, in pixels of the Document Raster Effects resolution), channel1: screen angle deg -360..360 (108), channel2: deg -360..360 (162), channel3: deg -360..360 (90), channel4: deg -360..360 (45)} The effect screens cyan, magenta and yellow ink (channels 1 to 3; CMYK mode adds black as channel 4) at their angles into dots whose area follows the cell's mean ink coverage.",
             json!({"maxRadius": 8.0, "channel1": 108.0, "channel2": 162.0, "channel3": 90.0, "channel4": 45.0}),
         ),
         r(
@@ -879,7 +895,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "adjust.hueSaturation",
             "Hue/Saturation…",
             ADJUST,
-            "{hue: deg -180..180 (0), saturation: -100..100 (0), lightness: -100..100 (0), colorize: bool (false; true: every colour takes hue `hue` (0..360) at saturation (100 + saturation) / 2 %)} recolours as Brightness/Contrast does",
+            "{hue: deg -360..360 (0), saturation: -100..100 (0), lightness: -100..100 (0), colorize: bool (false; true: every colour takes hue `hue` (0..360) at saturation (100 + saturation) / 2 %)} recolours as Brightness/Contrast does",
             json!({"hue": 0.0, "saturation": 0.0, "lightness": 0.0, "colorize": false}),
         ),
         g(

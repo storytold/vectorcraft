@@ -1712,7 +1712,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         // The document's own file, whatever a save panel answered with this name before.
         fileio::settle_new(path);
-        let view = params["options"]["viewAfterSaving"] == true;
+        let view = asks_to_view(&params);
         let r = plan(app, mode, &params).and_then(|plan| write_plan(app, plan, params, retry, false, compared));
         // A Save As over the file whose write found another version goes on here.
         if view && let Ok(r) = &r {
@@ -1726,7 +1726,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         }
         return r;
     }
-    let first = plan_acknowledged(app, mode, &params)?;
+    let first = plan_suggesting(app, mode, &params, &suggested, retrying)?;
     let answered = path.to_string();
     let path = with_picked_type(&answered, &suggested, picked_ext.as_deref(), first.format, mode);
     let unasked = app.saves.flows.get(&uid).is_some_and(SaveFlow::write_unasked);
@@ -1748,8 +1748,12 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     let source = app.session.active().map(|d| (d.uid, d.reverts)).ok_or("no document")?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         // A control request can make another document active, or close or revert this one, while the question is open.
-        file_asks::return_to(app, source).map_err(|why| tl!(&why).to_string())?;
+        file_asks::return_to(app, source)?;
         let r = finish_picked(app, mode, &params, ask, (&path, compared), retrying, false)?;
+        // A PDF saved with View PDF after Saving opens under the name that was picked for it too.
+        if asks_to_view(&params) {
+            view_written(app, &r);
+        }
         // The write of the picked file is not the flow's, which ended above, but the work in the queue waited for it too.
         if r["queued"] == true {
             app.background.goes_first();
@@ -1772,30 +1776,34 @@ fn to_front(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 /// The save panel again for the active document's save (`mode`, `params`), in the folder the last
 /// answer was in and suggesting `name` in the format its extension names, as a new flow with the
-/// same options question (`ask_options`) and `target`. A read-only retry (`retrying`) that changes
-/// format drops the options it carries and asks for the new format's, as [`finish_picked`] does.
+/// same options question (`ask_options`) and `target`. A retry (`retrying`) keeps its params, also when
+/// `name` has another format: [`finish_picked`] compares the format of the answer with theirs.
 fn ask_again(
     app: &mut VectorcraftApp,
     mode: SaveMode,
     params: &Value,
-    mut ask_options: bool,
+    ask_options: bool,
     target: SaveTarget,
     retrying: bool,
     (name, directory): (String, Option<PathBuf>),
 ) -> Result<Value, String> {
-    let original = plan_acknowledged(app, mode, params)?.format.id;
     let mut q = if params.is_object() { params.clone() } else { json!({}) };
-    if let Some(f) = fileio::format_for_name(&name) {
-        if retrying && f.id != original {
-            if let Some(o) = q.as_object_mut() {
-                o.remove("options");
-            }
-            ask_options = true;
-        }
+    if !retrying && let Some(f) = fileio::format_for_name(&name) {
         q["format"] = json!(f.id);
     }
-    let first = plan_acknowledged(app, mode, &q)?;
+    let first = plan_suggesting(app, mode, &q, &name, retrying)?;
     start_flow(app, &first, Start { mode, params: &q, ask_options, target, retry: None, name, directory, retrying, later: None })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The plan of the active document's save (`mode`, `params`) whose panel suggests `name`. The panel of a retry
+/// (`retrying`) is for the format that `name` names, whatever the format of its params is.
+fn plan_suggesting(app: &VectorcraftApp, mode: SaveMode, params: &Value, name: &str, retrying: bool) -> Result<SavePlan, String> {
+    let mut plan = plan_acknowledged(app, mode, params)?;
+    if retrying && let Some(f) = fileio::format_for_name(name) {
+        plan.format = f;
+    }
+    Ok(plan)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1878,7 +1886,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
             let label = format!("Saving {}", own.as_deref().map_or_else(|| name.clone(), |path| fileio::file_name(&path.to_string_lossy())));
             let key = format!("{mode:?} {target:?} {reverts} {params}");
             return background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
-                let r = not_reverted(app, reverts).and_then(|()| plan_acknowledged(app, mode, &params)).and_then(|first| {
+                let r = not_reverted(app, reverts).and_then(|()| plan_suggesting(app, mode, &params, &name, retrying)).and_then(|first| {
                     let start = Start { mode, params: &params, ask_options, target, retry, name, directory, retrying, later: None };
                     start_flow(app, &first, start)
                 });
@@ -2246,11 +2254,11 @@ pub(crate) fn ask_save_path(
         replaces_unasked(app, &picked, &path, move |app, path| {
             // A control request can make another document active, or close this one, while the question is open.
             if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
-                // The requester gets the English text and translates it where it draws it.
+                // The requester translates the English text where it draws it, as the status bar does.
                 if let Some(on_failure) = on_failure {
                     on_failure(app, &why);
                 }
-                return Err(tl!(&why).into());
+                return Err(why);
             }
             let result = then(app, path);
             if let Err(error) = &result
@@ -2716,7 +2724,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Optio
     if let Some(r) = first.path.as_deref().and_then(|path| ask_before_losing(app, path, "file.save", p)) {
         return Ok(r);
     }
-    let retry = super::read_only_save::Retry::new(&first, folder);
+    let retry = super::read_only_save::Retry::new(&first, p, folder);
     // Only `path` was asked about: the save asks about the files it writes beside it, those the
     // document was read from among them. The flow checks that another app did not change the file since.
     start_in_place(app, &first, p, Some(retry))
@@ -2954,6 +2962,7 @@ fn finish_picked(
         o.remove("format");
         if changed_retry_format {
             o.remove("options");
+            o.remove("rememberCompression");
         }
         o.insert("path".into(), json!(picked));
     }
@@ -3138,7 +3147,7 @@ fn save_again(
             if compared.is_none() || joins {
                 return dialogs::confirm::run_again(command, params)(app);
             }
-            let view = params["options"]["viewAfterSaving"] == true;
+            let view = asks_to_view(&params);
             remember_view(app);
             let r = write_plan(app, plan(app, mode, &params)?, params, retry, automatic, compared)?;
             if view {
@@ -3662,9 +3671,19 @@ pub(crate) fn save_pdf_with(app: &mut VectorcraftApp, mode: SaveMode, mut params
     Ok(r)
 }
 
-/// Opens the file of the save that replied `r` in the system viewer once it is written: now, when its
-/// background job ends, or when a queued save has run. A save that asks first has written nothing to
-/// open yet.
+/// Whether the params `p` of a save ask for View PDF after Saving, in `options` or beside the path.
+pub(crate) fn asks_to_view(p: &Value) -> bool {
+    p["options"]["viewAfterSaving"] == true || p["viewAfterSaving"] == true
+}
+
+/// The PDF that the save which replied `r` has written. A save that asks first has written nothing yet.
+fn written_pdf(r: &Value) -> Option<&str> {
+    let written = r["cancelled"] != true && r.get("pending").is_none() && r["format"] == "pdf";
+    r["path"].as_str().filter(|_| written)
+}
+
+/// Opens the PDF of the save that replied `r` ([`written_pdf`]) in the system viewer once it is written:
+/// now, when its background job ends, or when a queued save has run.
 pub(crate) fn view_written(app: &mut VectorcraftApp, r: &Value) {
     if app.automation_asked() {
         return;
@@ -3678,19 +3697,14 @@ pub(crate) fn view_written(app: &mut VectorcraftApp, r: &Value) {
             background::after(app, id, |app, r| {
                 // A person asked for it, also when a control client's request applies the result.
                 if let Ok(r) = r
-                    && r["cancelled"] != true
-                    && r.get("pending").is_none()
-                    && let Some(path) = r["path"].as_str()
+                    && let Some(path) = written_pdf(r)
                     && !is_web(app)
                 {
                     open_written_pdf(app, path);
                 }
             });
         }
-    } else if r["cancelled"] != true
-        && r.get("pending").is_none()
-        && let Some(path) = r["path"].as_str()
-    {
+    } else if let Some(path) = written_pdf(r) {
         view_file(app, path);
     }
 }
@@ -3704,18 +3718,29 @@ pub(super) fn view_file(app: &mut VectorcraftApp, path: &str) {
     }
 }
 
-/// A written PDF opens in the system's app for PDF files, not the browser (which is still used for
-/// Show in Browser). Fall back to the browser if the host's file opener is absent or fails, or
-/// when the caller gave the output an extension other than PDF: do not invoke other file associations.
+/// A written PDF opens in the system's app for PDF files. The browser opens the file when the viewer is absent,
+/// the viewer refuses the file at once, or the file has another extension. The status bar then shows the URL, unless it
+/// shows a message with notes, such as the warnings of the save. If the viewer reports an error later, the host's browser
+/// service opens the file when available.
 fn open_written_pdf(app: &mut VectorcraftApp, path: &str) {
+    let url = file_url(path);
     if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
         let result = std::path::absolute(path).map_err(|e| e.to_string()).and_then(|path| open_in_app_for_person(app, &path.to_string_lossy()));
         match result {
-            Ok(()) => return,
+            Ok(()) => {
+                return app.when_launch_fails(move |app, error| match app.open_written_url(&url) {
+                    Some(result) => result.err(),
+                    None => Some(error),
+                });
+            }
             Err(error) => log::warn!("could not open {path:?}: {error}"),
         }
     }
-    app.open_url(&file_url(path));
+    if app.ui.status_notes.as_ref().is_some_and(|(shown, _)| *shown == app.ui.status) {
+        app.queue_url(&url);
+    } else {
+        app.open_url(&url);
+    }
 }
 
 /// "Saved <path>", with the first of the result's warnings and how many there are; hovering the

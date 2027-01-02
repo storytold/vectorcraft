@@ -42,6 +42,9 @@ use crate::type_combine::{CombinedLetters, combined_letters};
 use crate::type_paths::{LettersAlone, TypeOnOnePath, TypePaths, reads_sibling_rows, take_paths, takes_member_paths};
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_counted, is_geometry, merged_params, painted_run_needs_document, spend_painted_run};
 
+mod kept_rows;
+pub use kept_rows::{KeptRowEffects, keep_instance_row_effects};
+
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
 /// neither a path nor a container)?
 pub fn needs_outline(n: &Node) -> bool {
@@ -1254,11 +1257,20 @@ struct RowTransfer<'a> {
     level: usize,
     slice_levels: usize,
     clip_groups: Option<&'a HashSet<*const Node>>,
+    /// Set when a fill, a stroke or a symbol instance in the art takes some of the effects.
+    taken: Option<&'a Cell<bool>>,
 }
 
 impl<'a> RowTransfer<'a> {
     fn new(doc: Option<&'a Document>, live: bool) -> Self {
-        Self { doc, live, print: None, level: 0, slice_levels: 0, clip_groups: None }
+        Self { doc, live, print: None, level: 0, slice_levels: 0, clip_groups: None, taken: None }
+    }
+
+    /// Notes whether an object in the art took some of the effects ([`Self::taken`]).
+    fn note_taken(self, took: bool) {
+        if let Some(taken) = self.taken.filter(|_| took) {
+            taken.set(true);
+        }
     }
 
     fn enter(mut self, n: &Node) -> Self {
@@ -1293,15 +1305,20 @@ impl<'a> RowTransfer<'a> {
 
 /// [`add_instance_row_effects`], evaluating live objects in the art only with `live`.
 fn add_instance_rows(n: &Node, art: &mut Node, transfer: RowTransfer<'_>) -> Option<InstanceRowEffects> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(InstanceRowEffects::default()) };
+    let Some(rows) = instance_rows(n) else { return Some(InstanceRowEffects::default()) };
+    apply_rows(art, &rows, transfer).then_some(rows)
+}
+
+/// The effects that `n` passes on to its art. `None` when it passes none on ([`passes_row_effects`]).
+fn instance_rows(n: &Node) -> Option<InstanceRowEffects> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let fill = active_fill(n).map_or(vec![], |f| row_effects_of(&f.effects));
     let stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
     if fill.is_empty() && stroke.is_empty() {
-        return Some(InstanceRowEffects::default());
+        return None;
     }
     let around = n.extras().image_marks.as_ref().filter(|marks| marks.images > 0).cloned();
-    let rows = InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke, around };
-    apply_rows(art, &rows, transfer).then_some(rows)
+    Some(InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke, around })
 }
 
 /// Applies the instance's row effects. On the canvas, the live objects in its art share one limit on generated objects.
@@ -2236,12 +2253,13 @@ fn with_row_effects(item: &AppearanceItem, fx: &[Effect]) -> Option<AppearanceIt
 
 /// Add `fill` to the effects of the fills of `n` itself, and `stroke` to those of its strokes, that
 /// take them ([`takes_row_effects`]). The fills of a path that was a character's stroke take `stroke`.
-/// A path that takes some without image marks of an instance of its own takes `around`.
-fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<&ImageMarks>) {
+/// A path that takes some without image marks of an instance of its own takes `around`. Returns whether
+/// `n` takes some.
+fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<&ImageMarks>) -> bool {
     let outlined_stroke = n.extras().outlined_text_stroke;
     let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
     if !n.appearance.items.iter().any(|item| takes_row_effects(item, row(item))) {
-        return;
+        return false;
     }
     if let Some(around) = around
         && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
@@ -2255,6 +2273,7 @@ fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<
             item.effects_mut().extend_from_slice(fx);
         }
     }
+    true
 }
 
 /// [`add_instance_row_effects`] of `rows` to `n` and the art in it, the art of an
@@ -2281,6 +2300,7 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
             };
             if allowed {
                 add_to_instance(n, fill, stroke);
+                transfer.note_taken(true);
             }
             return true;
         }
@@ -2301,11 +2321,12 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
         }
         _ if n.extras().pattern_tiles => {
             let row = if n.extras().outlined_text_stroke { stroke } else { fill };
+            transfer.note_taken(!row.is_empty());
             return add_pattern_row_effects(transfer.doc, n, row, transfer.print.map(|(_, reserve, _)| reserve));
         }
         _ => {}
     }
-    add_to_rows(n, fill, stroke, rows.around.as_deref());
+    transfer.note_taken(add_to_rows(n, fill, stroke, rows.around.as_deref()));
     // A compound path paints its members with its own fills and strokes.
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
@@ -3463,7 +3484,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 INLINES_DROPPED.set(true);
                 return None;
             }
-            let art = vectorcraft_doc::symbol_overrides::instance_art(art, m);
+            let art = crate::stained_art(symbols.document(), art, m);
             let mut holds_nested_instance = false;
             let mut holds_live_effects = false;
             let transfers_rows = has_item_geometry(m) || has_instance_row_raster(m);
@@ -3531,7 +3552,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 }
                 return art;
             }
-            let Some(mut art) = place_as_written(symbols.document(), symbol, &art, *xf, || source_count) else {
+            let Some(mut art) = place_as_written(symbols.document(), symbol, &art, *xf, None, || source_count) else {
                 INLINES_DROPPED.set(true);
                 return None;
             };
@@ -4564,9 +4585,9 @@ fn set_outline_id(art: &mut Node, id: NodeId) {
 /// effects: type outlined ([`outline_text`], with the art of its inline graphics when `doc` is
 /// given, or `symbol_art` as its outlines), live objects evaluated (type inside them outlined),
 /// a symbol instance as `symbol_art` (the symbol's art, stained as the caller draws it) placed by
-/// the instance's transform (through the symbol's 9-slice guides in `doc`, when it has them), as
-/// the art its members draw when the instance has geometry effects of its own
-/// ([`crate::group::members_as_drawn`]), its Intertwine groups then being plain groups of their
+/// the instance's transform (through the symbol's 9-slice guides in `doc`, when it has them) with its
+/// boxes turned as the instance's own box is, as the art its members draw when the instance has
+/// geometry effects of its own ([`crate::group::members_as_drawn`]), its Intertwine groups then being plain groups of their
 /// art, and its fills and strokes carrying the geometry and raster
 /// effects of the instance's active fill and stroke ([`add_instance_row_effects`]).
 /// `None` for other kinds (images, paths, containers), and for an instance whose art placed
@@ -5007,28 +5028,37 @@ fn sharing_generation<T>(live: bool, f: impl FnOnce() -> T) -> T {
 /// `art`, the art of the symbol of `d` named `symbol`, placed by `xf` through the symbol's 9-slice
 /// guides, whose cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]). The
 /// caller charges the `charged` objects of the art, and the pieces that the guides add are reserved
-/// here. `None` when the placement limit refuses those.
-fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, charged: impl FnOnce() -> usize) -> Option<Node> {
+/// here. Art whose cells can be clipped turns its boxes with an instance's box at `box_angle`
+/// ([`Document::place_symbol_art_for_angle`]), or only by `xf` without one. `None` when the placement
+/// limit refuses the pieces.
+fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, box_angle: Option<f64>, charged: impl FnOnce() -> usize) -> Option<Node> {
     let reserve = |most: u64| {
         let most = usize::try_from(most).unwrap_or(usize::MAX);
         vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(charged()))
     };
-    if crate::bake::clips_slices() {
-        d.place_symbol_art_reserving(symbol, art, xf, reserve)
-    } else {
-        d.place_symbol_art_unclipped_reserving(symbol, art, xf, reserve)
+    if !crate::bake::clips_slices() {
+        return d.place_symbol_art_unclipped_reserving(symbol, art, xf, reserve);
+    }
+    match box_angle {
+        Some(angle) => d.place_symbol_art_reserving_for_angle(symbol, art, xf, angle, reserve),
+        None => d.place_symbol_art_reserving(symbol, art, xf, reserve),
     }
 }
 
-/// `art`, the art of the symbol named `symbol`, as an instance placed by `xf` shows it, through the
-/// symbol's 9-slice guides in `symbols`. The canvas draws it whatever its visibility, as the instance's
-/// own applies. `None` when the placement limit refuses what the guides cut it into.
-fn placed_art_of(symbols: Option<&Document>, symbol: &str, art: &Node, xf: Affine) -> Option<Node> {
+/// `art`, the art of the symbol that instance `n` shows, where `n` places it, through the symbol's 9-slice
+/// guides in `symbols`. Its boxes turn with the box of `n`, also after Reset Bounding Box
+/// ([`Document::place_symbol_art_for_angle`]). For an instance in perspective, also as the flat copy that
+/// [`unprojected`] makes, they turn only by the transform of `n`. The canvas draws the art whatever its
+/// visibility, as the instance's own applies. `None` when the placement limit refuses what the guides
+/// cut it into, and for an object that is no instance.
+fn placed_art_of(symbols: Option<&Document>, n: &Node, art: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    let on_plane = n.extras().perspective.as_deref().is_some_and(|plane| plane.homography().is_some());
     let mut placed = match symbols {
-        Some(d) => place_as_written(d, symbol, art, xf, || art.count_with_masks())?,
+        Some(d) => place_as_written(d, symbol, art, *xf, (!on_plane).then_some(n.bbox_angle), || art.count_with_masks())?,
         None => {
             let mut placed = art.clone();
-            placed.transform(xf, false);
+            placed.transform(*xf, false);
             placed
         }
     };
@@ -5112,8 +5142,8 @@ fn outlined_art(
                 None => outline_text_with_paint(n, PaintedType::outlines(n), paint, &type_rows.effects())?,
             },
         },
-        NodeKind::SymbolInstance { symbol, xf } => {
-            let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, symbol, symbol_art?, *xf)?)]);
+        NodeKind::SymbolInstance { .. } => {
+            let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, n, symbol_art?)?)]);
             if evaluates_live {
                 marked_live = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             }
@@ -6687,11 +6717,18 @@ pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
 
 /// Do the own geometry effects of `n`, a symbol instance in a live object that carries them as `effects`
 /// says, run on its art before those of its active fill and stroke, as they do on an instance outside one?
-/// They do where an operation takes the shapes of its art ([`PathShapes`]), for an instance with both. A 3D
-/// effect builds from the art that carries them all, and an envelope bends the art before either.
+/// They do where an operation takes the shapes of its art ([`PathShapes`]), for an instance with both
+/// ([`own_effects_run_before_rows`]). An envelope bends the art before either.
 fn runs_before_rows(n: &Node, nodes: &SymbolNodes, effects: InstanceEffects<'_>) -> bool {
     let takes_shapes = matches!(effects, InstanceEffects::Carry) && PathShapes::on() && !nodes.in_envelope();
-    takes_shapes && has_item_geometry(n) && !geometry_effects(n).is_empty() && !crate::live::makes_solid(n)
+    takes_shapes && own_effects_run_before_rows(n)
+}
+
+/// Is `n` a symbol instance with geometry effects of its own that reshape its art before those of its
+/// active fill and stroke do? A group takes its effects after those of the fills and strokes in it, so it
+/// draws something else with the same effects. A 3D effect builds from the art that carries them all.
+pub fn own_effects_run_before_rows(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && has_item_geometry(n) && !geometry_effects(n).is_empty() && !crate::live::makes_solid(n)
 }
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the
@@ -10422,11 +10459,12 @@ fn copied_art_nodes_counting(n: &Node, art: &Node, placed: u64, path_members: bo
 /// it as it is too.
 pub(crate) fn holds_placed_mask(n: &Node) -> bool {
     let mut any = false;
+    let mut seen = HashSet::new();
     n.walk(&mut |c| {
         any |= match &c.kind {
             NodeKind::SymbolInstance { .. } => false,
             NodeKind::Image(_) => c.extras().mask.as_ref().is_some_and(|m| m.linked),
-            _ => crate::group::has_placed_mask(c),
+            _ => crate::group::has_new_placed_mask(c, &mut seen),
         };
     });
     any
@@ -20376,6 +20414,27 @@ mod instance_effect_order_tests {
         assert!(!runs_before_rows(&both, &nodes, InstanceEffects::InArt), "the instance is taken as it is");
         assert!(!nodes.for_envelope(|| runs(&both)), "in an envelope");
         assert!(runs(&both), "after the envelope");
+    }
+
+    /// The boxes of the art that an instance draws turn with the instance's own box, which Reset Bounding Box
+    /// made upright here. In perspective they turn by the transform alone, also in the flat copy.
+    #[test]
+    fn the_boxes_of_drawn_art_turn_with_the_box_of_a_flat_instance() {
+        let xf = craft_geom::rotate_deg(30.0);
+        let turned = vectorcraft_doc::orient::transformed_angle(0.0, xf);
+        assert!((turned.abs() - 30.0).abs() < 1e-6, "{turned}");
+        let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), Appearance::default_art());
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Symbol".into(), art: Arc::new(art.clone()), dynamic: false });
+        let flat = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf });
+        let mut tilted = flat.clone();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        tilted.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        let copied = unprojected(&tilted).unwrap();
+        for (what, n, expected) in [("flat", &flat, 0.0), ("in perspective", &tilted, turned), ("its flat copy", &copied, turned)] {
+            let angle = placed_art_of(Some(&doc), n, &art).unwrap().bbox_angle;
+            assert!((angle - expected).abs() < 1e-6, "{what}: {angle}, not {expected}");
+        }
     }
 }
 

@@ -300,7 +300,7 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
-fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
+pub(super) fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let nodes = || ids.iter().filter_map(|id| d.node(*id));
     let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)));
@@ -1043,9 +1043,14 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(effect_reply(&ids, anchor, item.flatten(), index))
 }
 
-/// The ids of the effects `effect.setParams` with `p` edits, for the check of their parameters
-/// (none when `p` doesn't say which: running it reports why).
+/// The ids of the effects `effect.setParams` with `p` edits (none when `p` doesn't say which: running it reports why).
 pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
+    set_params_edited(s, p).into_iter().map(|(id, _)| id).collect()
+}
+
+/// The effects `effect.setParams` with `p` edits, for the check of their parameters: the id each has once it is edited
+/// and the parameters it has now.
+pub(crate) fn set_params_edited<'a>(s: &'a Session, p: &Value) -> Vec<(String, &'a Value)> {
     const C: &str = "effect.setParams";
     let (Ok(index), Ok(item), Ok(st)) = (index_param(p, "index", C), item_target(s, p, C), s.doc()) else {
         return vec![];
@@ -1055,13 +1060,22 @@ pub(crate) fn set_params_effects(s: &Session, p: &Value) -> Vec<String> {
     // the new effect's parameters.
     let kind = three_d_type(p, C).ok().flatten();
     let warp = p.get("warpStyle").and_then(Value::as_str).filter(|style| effects::WarpStyle::from_id(style).is_some());
-    edited_effect_ids(&st.doc, &targets, kind, warp)
+    edited_effects(&st.doc, &targets, kind, warp)
 }
 
 fn edited_effect_ids(d: &vectorcraft_doc::Document, targets: &[EffectTarget], kind: Option<&str>, warp: Option<&str>) -> Vec<String> {
-    let effect = |&(id, at, index): &(NodeId, Option<usize>, usize)| {
-        let id = &d.node(id)?.appearance.effects_at(at)?.get(index)?.id;
-        Some(edited_effect_id(id, kind, warp))
+    edited_effects(d, targets, kind, warp).into_iter().map(|(id, _)| id).collect()
+}
+
+fn edited_effects<'a>(
+    d: &'a vectorcraft_doc::Document,
+    targets: &[EffectTarget],
+    kind: Option<&str>,
+    warp: Option<&str>,
+) -> Vec<(String, &'a Value)> {
+    let effect = |&(id, at, index): &EffectTarget| {
+        let effect = d.node(id)?.appearance.effects_at(at)?.get(index)?;
+        Some((edited_effect_id(&effect.id, kind, warp), &effect.params))
     };
     targets.iter().filter_map(effect).collect()
 }
@@ -1535,8 +1549,9 @@ pub(super) fn check_texture_type(cmd: &str, texture: &Value) -> Result<()> {
 /// fills or strokes, effects, transparency of a fill or stroke, a brush), a group or layer with
 /// fills, strokes or effects of its own or such members, other objects with effects, type with
 /// fills or strokes of its own, or a symbol instance whose active fill or stroke has a geometry or
-/// raster effect ([`effects::has_item_geometry`], [`effects::has_instance_row_raster`])? The
-/// clipping path of a clip group in it counts by [`clip_expandable`].
+/// raster effect ([`effects::has_item_geometry`], [`effects::has_instance_row_raster`]) or a color
+/// adjustment ([`effects::has_adjustment`])? The clipping path of a clip group in it counts by
+/// [`clip_expandable`].
 pub(crate) fn expandable(n: &Node) -> bool {
     expandable_except(n, &[])
 }
@@ -1560,6 +1575,8 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
                 || !n.appearance.effects.is_empty()
                 || n.type_path_shape().is_some_and(|frame| expandable_except(&frame, skip))
         }
+        // Expanding one that has adjustments on its fill alone gives that fill the adjusted color.
+        NodeKind::SymbolInstance { .. } if effects::has_adjustment(n) => true,
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
             effects::has_item_geometry(n) || effects::has_instance_row_raster(n) || !n.appearance.effects.is_empty()
         }
@@ -2651,7 +2668,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     if count > *budget {
         return None;
     }
-    let art = vectorcraft_render::instance_art(&sym.art, c);
+    let art = effects::stained_art(d, &sym.art, c);
     let row = rasterfx::split_at(d, c);
     let before = has_raster.then(|| Unexpanded::of(d, effects::shows_placed_document(&d.symbol_boxes(), c), true, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
@@ -3935,17 +3952,6 @@ fn joins_resources(d: &Document, n: &Node) -> bool {
     own && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
-/// The art of symbol instance `n` when it has a color adjustment: the instance's fill tints its art
-/// before the adjustment, as the canvas draws it.
-fn adjusted_symbol_art(d: &Document, n: &Node) -> Option<Node> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    if !effects::has_adjustment(n) {
-        return None;
-    }
-    let symbol = d.symbols.iter().find(|s| s.name == *symbol)?;
-    Some(vectorcraft_render::instance_art(&symbol.art, n))
-}
-
 /// `n`, an object that is no group, layer or type, without its visible Pathfinder effects, which draw
 /// nothing on it: what is left when none of its other effects makes art. `None` when it has none.
 fn without_idle_pathfinder(n: &Node) -> Option<Node> {
@@ -3961,12 +3967,11 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
 /// Give `n` the colors that its color adjustments make, without those adjustments, and list it in `out`.
 /// Returns whether it changed, or `None` when the result does not fit in the budget.
 fn adjust_first(d: &mut Document, n: &mut Node, out: &mut Vec<Listed>, raster: &mut RasterBudget) -> Option<bool> {
-    let symbol_art = adjusted_symbol_art(d, n);
     let before = n.count_with_masks();
     let adjusted = raster
         .try_render(|| {
             vectorcraft_doc::live::charging_unreserved(
-                || effects::adjust_in_document(d, n, symbol_art),
+                || effects::adjust_in_document(d, n, None),
                 |art| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before)),
             )
         })
@@ -4729,11 +4734,13 @@ impl EffectObjects {
 
 /// Object Expand keeps sampled copies with projection or visible row effects linked. The effects take from
 /// `objects`, which gets the objects that stay as they are because they made too many or shape 3D faces.
+/// `in_expand` makes this a step of Object Expand: the paint of a clipping path among the objects is selected
+/// too, and Expand checks the sources of Template Repeaters itself after its last step.
 pub(super) fn expand_appearance_except(
     s: &mut Session,
     p: &Value,
     linked: &mut Vec<NodeId>,
-    select_paint: bool,
+    in_expand: bool,
     objects: &mut EffectObjects,
 ) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
@@ -4765,7 +4772,7 @@ pub(super) fn expand_appearance_except(
         } else if s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, select_paint, objects));
+        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, in_expand, objects));
         let mut reply = reply?;
         for note in inks.warnings() {
             append_warning(&mut reply, note);
@@ -4867,13 +4874,13 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
-/// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
-/// [`expand_appearance_except`].
+/// adds nothing to the region expands as it does with any other symbol instance in it. `in_expand` and
+/// `objects` are as for [`expand_appearance_except`].
 fn expand_appearance_of(
     s: &mut Session,
     roots: Vec<NodeId>,
     linked: &mut Vec<NodeId>,
-    select_paint: bool,
+    in_expand: bool,
     objects: &mut EffectObjects,
 ) -> Result<Value> {
     let doc = &s.doc()?.doc;
@@ -4941,7 +4948,7 @@ fn expand_appearance_of(
         let placed_brushes = vectorcraft_flatten::outline::PlacedBrushes::name();
         let drawn = DrawnFills::of(&before);
         for id in &roots {
-            let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
+            let direct_clip = in_expand && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
             expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
             if direct_clip {
@@ -4970,7 +4977,10 @@ fn expand_appearance_of(
         Ok((out, skip.sampled_copies))
     };
     // The art can have other bounds than the object: effects reach past it, and an instance counts as a square.
-    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| d.keep_envelope_sources(&roots, |d| expand(d, sel));
+    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| {
+        if in_expand { expand(d, sel) } else { d.keep_template_sources(&roots, |d| expand(d, sel)) }
+    });
     objects.left = raster.objects_left;
     let d = &s.doc()?.doc;
     for n in raster.refused.iter().filter_map(|id| d.node(*id)) {

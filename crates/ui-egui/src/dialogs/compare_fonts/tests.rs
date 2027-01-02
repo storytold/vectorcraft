@@ -149,10 +149,15 @@ fn presentation_mode_disables_the_menu_and_closes_the_dialog() {
     assert!(open_id(&app).is_some());
     app.run("view.presentation", json!({})).unwrap();
     assert!(!crate::menus::enabled(&app, CMD));
-    assert_eq!(app.run(CMD, json!({})).unwrap_err(), "Compare Fonts is unavailable in Presentation Mode");
 
+    // The error and the status bar's line are in English, whatever language the interface has.
+    let reason = "Compare Fonts is unavailable in Presentation Mode";
     let ctx = app.ui_ctx.clone().unwrap();
-    crate::dialogs::host::pump(&mut app, &ctx);
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
+        assert_eq!(app.run(CMD, json!({})).unwrap_err(), reason);
+        crate::dialogs::host::pump(&mut app, &ctx);
+    });
+    assert_eq!(app.ui.status, reason);
     assert!(open_id(&app).is_none());
     assert!(!font_comparison::active(&app));
 }

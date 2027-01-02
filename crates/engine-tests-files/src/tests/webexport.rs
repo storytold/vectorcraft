@@ -679,8 +679,13 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
         assert_eq!(black(&mut s, json!({"format": format})), rgb_black, "{format}");
     }
     assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": false})), accurate, "turned off in the call");
-    for id in ["document.exportForWeb", "document.exportForWeb.preview", "document.exportForWeb.saveColorTable", "webExport.optimizeToFileSize"] {
-        let e = s.execute(id, &json!({"richBlack": "yes", "desiredK": 100})).unwrap_err().to_string();
+    for (id, p) in [
+        ("document.exportForWeb", json!({"richBlack": "yes"})),
+        ("document.exportForWeb.preview", json!({"richBlack": "yes"})),
+        ("document.exportForWeb.saveColorTable", json!({"richBlack": "yes"})),
+        ("webExport.optimizeToFileSize", json!({"richBlack": "yes", "desiredK": 100})),
+    ] {
+        let e = s.execute(id, &p).unwrap_err().to_string();
         assert!(e.contains("`richBlack` must be true or false"), "{id}: {e}");
     }
 }
@@ -1286,6 +1291,34 @@ fn presets_and_remembered_settings() {
     assert_eq!(run(&mut s, "webExport.settings", json!({"preset": "PNG-24"}))["settings"]["format"], "png24");
     assert_eq!(run(&mut s, "webExport.settings", json!({"reset": true}))["settings"], defaults());
     assert!(s.execute("webExport.settings", &json!({"quality": 500})).is_err());
+}
+
+#[test]
+fn web_presets_check_nested_settings() {
+    let mut s = two_colours();
+    let save = "webExport.presets.save";
+    for (settings, expected) in [
+        (json!({"quailty": 10}), "unknown parameter `settings.quailty`; did you mean `settings.quality`?"),
+        (json!({"newName": "Ours"}), "unknown parameter `settings.newName`; `settings` takes:"),
+        (json!(5), "`settings` must be an object"),
+    ] {
+        let err = s.execute(save, &json!({"name": "Mine", "settings": settings})).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+        assert!(s.prefs.web_export_presets.is_empty());
+    }
+
+    let r = run(&mut s, save, json!({"name": "Mine", "settings": {"preset": "JPEG, quality 80", "quality": 10}}));
+    assert_eq!(r["created"], true);
+    assert_eq!(r["settings"]["format"], "jpg");
+    assert_eq!(r["settings"]["quality"], 10);
+    let list = run(&mut s, "webExport.presets.list", json!({}));
+    let saved = list["presets"].as_array().unwrap().iter().find(|preset| preset["name"] == "Mine").unwrap();
+    assert_eq!(saved["settings"], r["settings"]);
+
+    for settings in [json!(5), json!({"quailty": 20})] {
+        let replayed = s.replay(save, &json!({"name": "Mine", "settings": settings})).unwrap();
+        assert_eq!(replayed["settings"], r["settings"]);
+    }
 }
 
 #[test]

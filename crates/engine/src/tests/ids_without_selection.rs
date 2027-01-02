@@ -117,7 +117,7 @@ fn a_bad_id_is_refused_as_the_same_ids_are_and_changes_nothing() {
             // The error for an `ids` entry names the key and the entry; the one for `id` names the value.
             let entry = format!("`ids` entry 0 is {bad}, not a non-negative integer object id");
             with_ids.0 = with_ids.0.map_err(|e| e.replace(&entry, &format!("invalid object id {bad}: expected a non-negative integer")));
-            let effect_named = spec.id == "effect.apply" && bad.is_string();
+            let effect_named = matches!(spec.id, "effect.apply" | "appearance.addEffect") && bad.is_string();
             if with_id.0.is_ok() || !with_id.1 || (with_id != with_ids && !effect_named) {
                 failures.push(format!(
                     "{} {bad}: with id {:.160} (unchanged: {}); with ids {:.160}",

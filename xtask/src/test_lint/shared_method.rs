@@ -155,17 +155,27 @@ const ROWS: &[Row] = &[
             },
             Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "bounds_without", why: "the copy is measured and not written" },
             Keep {
+                file: "crates/engine/src/cmd/fileio/encode.rs",
+                function: "with_layers",
+                why: "the copy is searched for 3D effects and is not written",
+            },
+            Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "without_unused_resources",
                 why: "the copy is searched for the names of symbols and patterns",
             },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
-            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shows_incomplete_effect",
-                why: "the copy is baked to look for effects left incomplete and not written",
+                function: "empty_non_printing_layers",
+                why: "the copy is searched for 3D effects and is not written",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "shaded_faces_warnings_in",
+                why: "the copy is searched for 3D effects and is not written",
+            },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_band_fallback", why: "the copy is searched for images" },
+            Keep { file: "crates/engine/src/cmd/fileio/export.rs", function: "writes_blend_loss", why: "the copy is searched for images" },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
                 function: "art_over_regions",
@@ -188,8 +198,13 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/export.rs",
-                function: "shown_art",
+                function: "shown_art_cropped",
                 why: "the copy is searched for the objects and definitions that the pages draw",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/export.rs",
+                function: "held_art_over",
+                why: "the copy is searched for effects and is not written",
             },
             Keep { file: "crates/engine/src/cmd/fileio/importer.rs", function: "build", why: "it fills a new document with the objects it reads" },
             Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "flattened", why: "the copy is drawn into an image" },
@@ -217,6 +232,11 @@ const ROWS: &[Row] = &[
                 file: "crates/engine/src/cmd/fileio/pdf.rs",
                 function: "pdf_art",
                 why: "the copy is drawn and searched for warnings, and is not written",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdf.rs",
+                function: "without_non_printing_in_art",
+                why: "the copy is drawn for the thumbnails of the pages and is not written",
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/save.rs",
@@ -328,8 +348,8 @@ const ROWS: &[Row] = &[
         keeps: &[
             Keep {
                 file: "crates/ui-egui/src/app/links.rs",
-                function: "VectorcraftApp::open_pending_url",
-                why: "it opens the URL given to `open_url`, whose callers with a file are checked by the row of `io::file_url`",
+                function: "VectorcraftApp::open_written_url",
+                why: "it opens the URL given to `open_url`, whose callers with a file are checked by the row of `io::file_url`, and a PDF that a person asked to view",
             },
             Keep {
                 file: "crates/ui-egui/src/io/export.rs",

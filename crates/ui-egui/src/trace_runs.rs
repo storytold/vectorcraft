@@ -26,8 +26,13 @@ use vectorcraft_engine::cmd::{TraceRun, Traced};
 
 use crate::{VectorcraftApp, export_progress};
 
-/// What the status bar and the progress window say.
-const LABEL: &str = "Tracing the image";
+/// What the status bar and the progress window say, in English and without the ellipsis.
+const LABEL: &str = tl_later!("Tracing the image");
+
+/// The status bar's line while a trace runs, in English.
+fn running_status() -> String {
+    format!("{LABEL}…")
+}
 
 /// What a trace's thread hands back: the run, and what it traced or why it has nothing.
 type Done = (TraceRun, Result<Traced, String>);
@@ -131,7 +136,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-    let status = format!("{}…", crate::i18n::msg(LABEL));
+    let status = running_status();
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
 }
@@ -200,7 +205,7 @@ fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
     let r = app.trace_runs.running.remove(i);
     // The status bar no longer says it is tracing, unless the trace that took its place still runs.
     let is_replaced = r.superseded && app.trace_runs.running.iter().any(|other| !other.token.is_cancelled());
-    if !is_replaced && app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
+    if !is_replaced && app.ui.status == running_status() {
         app.ui.status.clear();
     }
     finish(app, r, done);
