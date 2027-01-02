@@ -54,15 +54,9 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // Shortcut Halo pick mode intercepts menu bar / context menu clicks before text-field handlers so
     // items like Edit › Cut assign to the slot instead of editing a focused label field, while leaving
-    // keyboard shortcuts unaffected. Resolve the normalized menu target first so rows like Clean Up
-    // capture their options dialog action instead of raw defaults.
-    if fired.source == FireSource::Menu && crate::shortcut_halo::is_picking(app) {
-        let (pick_id, pick_params) = menu_target(&fired.command)
-            .or_else(|| clicked_row(app, fired.source, &fired.command))
-            .unwrap_or_else(|| (fired.command.id.clone(), shortcut_params(&fired.command)));
-        if crate::shortcut_halo::intercept_pick_command(app, &pick_id, &pick_params) {
-            return;
-        }
+    // keyboard shortcuts unaffected.
+    if intercept_halo_pick(app, fired) {
+        return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's
@@ -237,9 +231,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
     }
-    if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
-        crate::shortcut_halo::note_key_open(app, ctx, fired.mods);
-    }
+    note_halo_key_open(app, ctx, command, fired);
     #[cfg(windows)]
     if let Some(original_read) = original_read {
         app.services.clipboard_read_later = original_read;
@@ -247,6 +239,33 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     if picked {
         crate::palette::record_pick(app, command);
         crate::palette::say_state(app, ctx, command, status_sets);
+    }
+}
+
+/// Intercepts a menu click or toolbar pointer tool pick while Shortcut Halo pick mode is active, resolving the
+/// normalized menu action first so rows like Clean Up capture their options dialog action instead of raw defaults.
+fn intercept_halo_pick(app: &mut VectorcraftApp, fired: &Fired) -> bool {
+    if !crate::shortcut_halo::is_picking(app) {
+        return false;
+    }
+    if fired.source == FireSource::Pointer
+        && let Some(tool) = fired.command.id.strip_prefix("tool:")
+    {
+        return crate::shortcut_halo::intercept_pick_tool(app, tool);
+    }
+    if fired.source != FireSource::Menu {
+        return false;
+    }
+    let (pick_id, pick_params) = menu_target(&fired.command)
+        .or_else(|| clicked_row(app, fired.source, &fired.command))
+        .unwrap_or_else(|| (fired.command.id.clone(), shortcut_params(&fired.command)));
+    crate::shortcut_halo::intercept_pick_command(app, &pick_id, &pick_params)
+}
+
+/// Records the activation chord when Shortcut Halo opens via a key press so Flick-to-Fire tracks that binding.
+fn note_halo_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, command: &CommandRef, fired: &Fired) {
+    if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
+        crate::shortcut_halo::note_key_open(app, ctx, fired.mods);
     }
 }
 

@@ -858,12 +858,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         out.edit_toolbar = tools_edit;
     }
     if let Some(tool) = out.select.as_deref() {
-        if crate::shortcut_halo::intercept_pick_tool(app, tool) {
-            // Consumed by Shortcut Halo pick mode (even when clicking the already-active tool).
-        } else if tool != app.session.tool_id() {
-            // Not an error to report: a tool the command refuses stays unselected.
-            app.run("tool.select", json!({ "tool": tool })).ok();
-        }
+        select_rail_tool(app, tool);
     }
     // A refusal, such as the one while the Home screen covers the document, is shown in the status bar.
     if let Some(tool) = &out.double_clicked {
@@ -906,6 +901,18 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         crate::edit_toolbar::drawer(app, ui, &out, opens);
     }
     rect.height()
+}
+
+/// Applies a toolbar button click; during Shortcut Halo pick mode `run_fired` owns the queued `tool:` pick so
+/// neither the slot assignment nor an active-tool switch happens twice here.
+fn select_rail_tool(app: &mut VectorcraftApp, tool: &str) {
+    if crate::shortcut_halo::is_picking(app) {
+        return;
+    }
+    if tool != app.session.tool_id() {
+        // Not an error to report: a tool the command refuses stays unselected.
+        app.run("tool.select", json!({ "tool": tool })).ok();
+    }
 }
 
 /// The reason a tool's options give while the Home screen covers the document ([`not_under_home`]).

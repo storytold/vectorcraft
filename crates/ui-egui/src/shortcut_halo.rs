@@ -5,10 +5,11 @@
 
 use std::f32::consts::TAU;
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Mixed};
 use craft::keymap::CommandRef;
-use craft::ui::contract::{Bind, Show};
-use craft::ui::display::Icon;
+use craft::ui::contract::{Bind, Entry, Show};
+use craft::ui::display::{Divider, Icon};
+use craft::ui::pickers::Select;
 use craft::ui::primitives::{IconSpec, has_icon};
 use craft::ui::style::DataColor;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
@@ -422,6 +423,8 @@ pub(crate) struct PendingPick {
 pub(crate) struct Runtime {
     pub open: bool,
     pub center: Pos2,
+    /// Pointer position when the Halo opened, used to avoid firing a sector on a stationary edge release.
+    pub open_pointer: Option<Pos2>,
     pub anim: f32,
     pub anim_target: f32,
     pub conn_angle_deg: Option<f32>,
@@ -454,9 +457,10 @@ impl Runtime {
         self.hold_keys.clear();
     }
 
-    fn start_open(&mut self, center: Pos2) {
+    fn start_open(&mut self, center: Pos2, pointer: Option<Pos2>) {
         self.open = true;
         self.center = center;
+        self.open_pointer = pointer;
         self.anim = 0.0;
         self.anim_target = 1.0;
         self.hovered_slot = None;
@@ -516,6 +520,16 @@ pub(crate) fn is_picking(app: &VectorcraftApp) -> bool {
     app.shortcut_halo.pick_target.is_some()
 }
 
+fn keymap_key_to_egui(key: craft::keymap::Key) -> Option<egui::Key> {
+    let name = key.to_string();
+    match name.as_str() {
+        "+" => Some(egui::Key::Plus),
+        "=" => Some(egui::Key::Equals),
+        "-" => Some(egui::Key::Minus),
+        _ => egui::Key::from_name(&name),
+    }
+}
+
 fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
     let texts: Vec<String> = match app.shortcut_overrides.get(CMD_OPEN) {
         Some(list) => list.iter().filter(|s| !s.trim().is_empty()).cloned().collect(),
@@ -523,9 +537,9 @@ fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
     };
     let mut keys = Vec::new();
     for text in texts {
-        if let Some(last) = text.split('+').map(str::trim).next_back()
-            && !matches!(last, "Alt" | "Option" | "Ctrl" | "Control" | "Shift" | "Cmd" | "Command" | "Super" | "Meta")
-            && let Some(key) = egui::Key::from_name(last)
+        if let Ok(trigger) = crate::shortcut_editor::parse_trigger(&text)
+            && let Some(chord) = trigger.chord()
+            && let Some(key) = keymap_key_to_egui(chord.key)
             && !keys.contains(&key)
         {
             keys.push(key);
@@ -551,8 +565,10 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             let want = p.get("open").and_then(Value::as_bool);
             let next = want.unwrap_or(!app.shortcut_halo.open);
             if next {
+                let pointer =
+                    app.ui_ctx.as_ref().and_then(|ctx| ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()).or(i.pointer.latest_pos())));
                 let center = cursor_or_center(app);
-                app.shortcut_halo.start_open(center);
+                app.shortcut_halo.start_open(center, pointer);
             } else {
                 app.shortcut_halo.start_close();
             }
@@ -786,11 +802,12 @@ fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, d
         return;
     }
     let dir = delta / len;
-    let mut dist = 0.0;
-    while dist < len {
+    let stride = (dash + gap).max(1.0);
+    let steps = (len / stride).ceil() as usize;
+    for k in 0..steps {
+        let dist = k as f32 * stride;
         let end = (dist + dash).min(len);
         painter.line_segment([a + dir * dist, a + dir * end], stroke);
-        dist += dash + gap;
     }
 }
 
@@ -873,23 +890,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     let key_up = app.shortcut_halo.hold_keys.iter().any(|k| !i.key_down(*k));
                     mod_up || key_up
                 });
-            let can_fire = app.shortcut_halo.anim >= 0.35;
-            if released && can_fire {
-                let mut fired: Option<(String, String)> = None;
-                if !app.shortcut_halo.hub_hovered && !app.shortcut_halo.gear_hovered {
-                    if let (Some(fi), Some(si)) = (app.shortcut_halo.open_folder, app.shortcut_halo.hovered_sub)
-                        && let Some(item) =
-                            profile.slots.get(fi).and_then(|s| s.folder.as_ref()).and_then(|f| f.items.iter().filter(|it| !it.is_empty()).nth(si))
-                    {
-                        fired = Some((item.command.clone(), item.label.clone()));
-                    } else if let Some(hi) = app.shortcut_halo.hovered_slot
-                        && let Some(slot) = profile.slots.get(hi)
-                        && slot.folder.is_none()
-                        && !slot.is_empty()
-                    {
-                        fired = Some((slot.command.clone(), slot.label.clone()));
-                    }
-                }
+            if released {
+                // Resolve directly from the live pointer against the final ring geometry so fast flicks
+                // work even before the open animation finishes, while stationary releases near a window
+                // edge fire nothing.
+                let fired = resolve_flick_target(app, &ctx, &profile);
                 app.shortcut_halo.clear_hold();
                 if let Some((cmd, lbl)) = fired {
                     app.shortcut_halo.start_close();
@@ -957,6 +962,51 @@ fn subfolder_fan(m: Metrics, count: usize) -> (f32, f32, f32) {
     (base_r.max(chord_r), spread, step)
 }
 
+fn pointer_moved_since_open(rt: &Runtime, p: Pos2) -> bool {
+    rt.open_pointer.is_some_and(|op| p.distance(op) >= 6.0)
+}
+
+fn resolve_flick_target(app: &VectorcraftApp, ctx: &egui::Context, profile: &HaloProfile) -> Option<(String, String)> {
+    let p = ctx.input(|i| i.pointer.hover_pos())?;
+    if !pointer_moved_since_open(&app.shortcut_halo, p) {
+        return None;
+    }
+    let m = profile.size.metrics();
+    let n = profile.visible_count().max(1);
+    let step = 360.0 / n as f32;
+    let center = app.shortcut_halo.center;
+    let gear_pos = center + vec2(-(m.hub_r + 7.5), -(m.hub_r + 7.5));
+    if p.distance(gear_pos) <= 12.0 || p.distance(center) <= m.hub_r + 4.0 {
+        return None;
+    }
+    if let Some(fi) = app.shortcut_halo.open_folder
+        && !app.shortcut_halo.closing_folder
+        && let Some(folder) = profile.slots.get(fi).and_then(|s| s.folder.as_ref())
+    {
+        let visible: Vec<&HaloSlot> = folder.items.iter().filter(|it| !it.is_empty()).collect();
+        let f_deg = fi as f32 * step;
+        let f_rad = angle_rad(f_deg);
+        let f_center = center + vec2(f_rad.cos(), f_rad.sin()) * m.orbit;
+        let (fan_r, spread, s_step) = subfolder_fan(m, visible.len());
+        let s_start = f_deg - spread * 0.5;
+        for (j, item) in visible.iter().enumerate() {
+            let a = angle_rad(s_start + j as f32 * s_step);
+            let sc = f_center + vec2(a.cos(), a.sin()) * fan_r;
+            if p.distance(sc) <= m.node_r + 3.0 {
+                return Some((item.command.clone(), item.label.clone()));
+            }
+        }
+    }
+    let delta = p - center;
+    let mut deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+    if deg < 0.0 {
+        deg += 360.0;
+    }
+    let sector = (((deg + step * 0.5) % 360.0) / step).floor() as usize % n;
+    let slot = profile.slots.get(sector)?;
+    if slot.folder.is_none() && !slot.is_empty() { Some((slot.command.clone(), slot.label.clone())) } else { None }
+}
+
 fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &HaloProfile) {
     if !app.shortcut_halo.open || app.shortcut_halo.anim < 0.85 {
         return;
@@ -1006,8 +1056,8 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
 
     // Check direct hover on any visible root icon node (used for auto-open & auto-close folder fan).
     let mut direct_root_hit = None;
-    for i in 0..n {
-        if profile.slots[i].is_empty() {
+    for (i, slot) in profile.slots.iter().take(n).enumerate() {
+        if slot.is_empty() {
             continue;
         }
         let rad = angle_rad(i as f32 * step);
@@ -1034,7 +1084,7 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
         app.shortcut_halo.hovered_slot = None;
     } else if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
         app.shortcut_halo.hovered_slot = app.shortcut_halo.open_folder;
-    } else if p.distance(center) > m.hub_r + 3.0 {
+    } else if pointer_moved_since_open(&app.shortcut_halo, p) && p.distance(center) > m.hub_r + 3.0 {
         let delta = p - center;
         let mut deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
         if deg < 0.0 {
@@ -1047,6 +1097,16 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
     }
 }
 
+struct FanData {
+    folder_idx: usize,
+    center: Pos2,
+    items: Vec<HaloSlot>,
+    start_deg: f32,
+    step_deg: f32,
+    radius: f32,
+}
+
+#[allow(clippy::cognitive_complexity)]
 fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &egui::Visuals, profile: &HaloProfile, dt: f32, animating: &mut bool) {
     let m = profile.size.metrics();
     let n = profile.visible_count().max(1);
@@ -1125,7 +1185,7 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
             }
 
             // 2. Dashed leader lines for any open sub-folder fan (skip empty items).
-            let mut fan_data: Option<(usize, Pos2, Vec<HaloSlot>, f32, f32, f32, Color32)> = None;
+            let mut fan_data: Option<FanData> = None;
             if let Some(fi) = app.shortcut_halo.open_folder
                 && let Some(folder_slot) = profile.slots.get(fi)
                 && let Some(folder) = folder_slot.folder.as_ref()
@@ -1157,7 +1217,8 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
                         let b_pt = f_center + dir * (fan_r - m.node_r - 2.0).max(m.node_r + 6.0);
                         draw_dashed_line(&painter, a_pt, a_pt.lerp(b_pt, p), Stroke::new(if is_sub_hi { 2.2 } else { 1.5 }, stroke_col), 4.0, 4.0);
                     }
-                    fan_data = Some((fi, f_center, visible_items, s_start, s_step, fan_r, f_accent));
+                    fan_data =
+                        Some(FanData { folder_idx: fi, center: f_center, items: visible_items, start_deg: s_start, step_deg: s_step, radius: fan_r });
                 }
             }
 
@@ -1229,7 +1290,7 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
             }
 
             // 4. Fanned sub-item round icons.
-            if let Some((fi, f_center, items, s_start, s_step, fan_r, _)) = fan_data {
+            if let Some(FanData { folder_idx: fi, center: f_center, items, start_deg: s_start, step_deg: s_step, radius: fan_r }) = fan_data {
                 let items_len = items.len();
                 for (j, item) in items.iter().enumerate() {
                     let a = angle_rad(s_start + j as f32 * s_step);
@@ -1402,27 +1463,22 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 ui.style_mut().interaction.selectable_labels = false;
                 // 1. Profile controls at the TOP of the panel.
                 let profile_lbl = ui.label(egui::RichText::new(tl!("Profile")).strong().size(11.5));
-                let active_idx = app.ui.shortcut_halo.active_profile;
-                let active_name = app.ui.shortcut_halo.active().name.clone();
+                let active_idx = app.ui.shortcut_halo.active_profile.min(app.ui.shortcut_halo.profiles.len().saturating_sub(1));
+                let entries: Vec<Entry<usize>> =
+                    app.ui.shortcut_halo.profiles.iter().enumerate().map(|(i, prof)| Entry::new(i, prof.name.clone())).collect();
+                let _ = profile_lbl;
                 ui.horizontal(|ui| {
-                    let combo =
-                        egui::ComboBox::from_id_salt(ui.scope_id().with("halo_profile_combo")).selected_text(active_name.clone()).show_ui(ui, |ui| {
-                            for (i, prof) in app.ui.shortcut_halo.profiles.iter().enumerate() {
-                                if ui.selectable_label(i == active_idx, &prof.name).clicked() {
-                                    app.ui.shortcut_halo.active_profile = i;
-                                    app.shortcut_halo.settings_folder_idx = None;
-                                    app.shortcut_halo.settings_sel_idx = 0;
-                                    app.shortcut_halo.open_folder = None;
-                                    app.shortcut_halo.pick_target = None;
-                                    changed = true;
-                                }
-                            }
-                        });
-                    let combo_resp = combo.response.labelled_by(profile_lbl.id);
-                    ui.ctx().accesskit_node_builder(combo_resp.id, |node| {
-                        node.set_label(tl!("Profile"));
-                        node.set_value(active_name);
-                    });
+                    let out = Select::new(tl!("Profile"), Bind::given(Mixed::Same(active_idx)), &entries).show(ui);
+                    if let Some(&picked_idx) = out.events.committed()
+                        && picked_idx != active_idx
+                    {
+                        app.ui.shortcut_halo.active_profile = picked_idx;
+                        app.shortcut_halo.settings_folder_idx = None;
+                        app.shortcut_halo.settings_sel_idx = 0;
+                        app.shortcut_halo.open_folder = None;
+                        app.shortcut_halo.pick_target = None;
+                        changed = true;
+                    }
                     if ui.small_button(tl!("+ New")).clicked() && app.ui.shortcut_halo.profiles.len() < MAX_PROFILES {
                         let n = app.ui.shortcut_halo.profiles.len() + 1;
                         let mut created = HaloProfile::default_vector_craft();
@@ -1447,17 +1503,17 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                         changed = true;
                     }
                 });
-                ui.separator();
+                Divider::horizontal().show(ui);
 
                 // 2. Centered interactive mini Halo preview & slot/folder editor (no background fill).
                 draw_mini_halo_editor(app, ui, tools, &mut changed);
-                ui.separator();
+                Divider::horizontal().show(ui);
 
                 // 3. Behavior checkboxes (section header removed per UX feedback).
                 let p = app.ui.shortcut_halo.active_mut();
                 changed |= ui.checkbox(&mut p.flick_to_fire, tl!("Flick-to-Fire on release")).changed();
                 changed |= ui.checkbox(&mut p.always_show_labels, tl!("Always show labels")).changed();
-                ui.separator();
+                Divider::horizontal().show(ui);
 
                 // 4. Shortcut, size, icon count, and opacity controls (label before slider; section header removed).
                 let shortcut_label = active_shortcut_label(app);
@@ -1516,6 +1572,7 @@ pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: ToolIcons, changed: &mut bool) {
     let profile = app.ui.shortcut_halo.active().clone();
     let folder_idx = app.shortcut_halo.settings_folder_idx.filter(|&i| profile.slots.get(i).is_some_and(|s| s.folder.is_some()));
@@ -1804,6 +1861,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
         start_pick(app, target);
     }
 
+    let mut slot_replaced = false;
     // "+ Folder" and "Clear" (or "← Root", "+ Add", and "Remove" inside a folder) centered directly UNDER the mini Halo.
     ui.add_space(2.0);
     ui.vertical_centered(|ui| {
@@ -1845,6 +1903,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                     app.shortcut_halo.hovered_sub = None;
                     app.shortcut_halo.conn_angle_deg = None;
                     app.shortcut_halo.pick_target = None;
+                    slot_replaced = true;
                     *changed = true;
                 }
             } else {
@@ -1872,11 +1931,13 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                     app.shortcut_halo.settings_sel_idx = 0;
                     app.shortcut_halo.settings_drag = None;
                     app.shortcut_halo.pick_target = None;
+                    slot_replaced = true;
                 }
                 if ui.small_button(tl!("Clear")).clicked() {
                     let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
                     *s = HaloSlot::empty(s.color_index);
                     app.shortcut_halo.pick_target = None;
+                    slot_replaced = true;
                     *changed = true;
                 }
             }
@@ -1916,7 +1977,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                 }
             }
         }
-        if edit_resp.lost_focus() {
+        if edit_resp.lost_focus() && !slot_replaced {
             let trimmed = label_buf.trim().to_owned();
             let final_label = if trimmed.is_empty() { "Empty".to_owned() } else { trimmed };
             match folder_idx {
@@ -2122,7 +2183,7 @@ mod tests {
         assert_eq!(FOLDER_ICON_CHOICES.len(), 100);
         let unique: std::collections::HashSet<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).collect();
         assert_eq!(unique.len(), 100, "folder icon IDs must be unique");
-        let missing: Vec<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).filter(|id| !has_icon(&IconId::new(*id))).collect();
+        let missing: Vec<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).filter(|id| !has_icon(&IconId::new(id))).collect();
         assert!(missing.is_empty(), "missing registered icons: {missing:?}");
     }
 }

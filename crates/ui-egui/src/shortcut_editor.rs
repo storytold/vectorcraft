@@ -2260,7 +2260,7 @@ pub(crate) fn parse_chord(text: &str) -> Result<craft::keymap::Chord, String> {
 }
 
 /// A shortcut in VectorCraft's spelling: a chord `X`, a double press `X X` or a hold `Hold X` (kb.C13b).
-fn parse_trigger(text: &str) -> Result<Trigger, String> {
+pub(crate) fn parse_trigger(text: &str) -> Result<Trigger, String> {
     let text = text.trim();
     if let Some(chord) = text.strip_prefix("Hold ") {
         return Ok(Trigger::hold(parse_chord(chord)?));
