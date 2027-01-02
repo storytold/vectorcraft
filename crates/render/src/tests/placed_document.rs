@@ -643,6 +643,9 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
     Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
     draft(&mut r);
     assert_eq!(reads(), before + 3, "the draft after it tries the file again");
+    placed_document::end_pauses();
+    draft(&mut r);
+    assert_eq!(reads(), before + 3, "its next frame, drawn after the pause, does not read the file again");
 }
 
 /// How many times the draft tests tried to read `draft-3d-missing` again.
