@@ -46,11 +46,12 @@ impl Libraries {
         Ok((lib, hash))
     }
 
-    /// Whether the file of library `id` is there but can't be read, or can't be parsed here for want of memory (the
-    /// bytes are too large to read, or the library they hold too large to build), so that it may hold a library that
-    /// is still valid. A file that is read and is not a library is not one of those.
-    pub(super) fn unreadable_file(&self, id: &str) -> bool {
-        self.path(id).is_some_and(|path| !self.file_gone(id) && library_bytes(&path).is_none_or(|bytes| !parses(&bytes)))
+    /// Whether the file of library `id` is there, is read now, and holds something that is not a library: the one case
+    /// where a deletion may go ahead after a read that failed. A file that can't be read, or that can't be parsed here
+    /// for want of memory (the bytes are too large to read, or the library they hold too large to build), may hold a
+    /// library that is still valid, so it is not one of those.
+    pub(super) fn readable_non_library(&self, id: &str) -> bool {
+        self.path(id).is_some_and(|path| library_bytes(&path).is_some_and(|bytes| parses(&bytes) && parse_library(&path, &bytes).is_none()))
     }
 
     /// Library `id` is what its file has from now on, when the file is not the one that was taken over or written

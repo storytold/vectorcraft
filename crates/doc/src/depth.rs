@@ -25,7 +25,7 @@ use crate::{CanvasKind, Document, Knockout, Node, NodeKind, PatternDef, ShapeMod
 ///
 /// A native file writes three levels of JSON for each level of objects, and its reader stops at
 /// 128 levels: 32 leaves the deepest object 29 of them for its own data, so every document that
-/// can be made can be saved and opened again.
+/// can be made can be saved to a native file and opened again.
 pub const MAX_DEPTH: usize = 32;
 
 /// Most objects the symbol instances drawn in one frame or written in one export may hold
@@ -148,9 +148,9 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
 }
 
 /// [`with_deep_stack`] for work that can't run on the stack of the thread that asks: where no thread with room
-/// for it can be started, the work is refused ([`NoDeepStack`]) and does not run. The web has no threads, and its
-/// canvas draws the same tree on its own stack as it always has, so there the work runs here and is not refused:
-/// only a native thread that can't be started refuses it.
+/// for it can be started, the work is refused ([`NoDeepStack`]) and does not run. The web has no threads, so there
+/// the work runs on the caller's stack and is not refused. Whether that stack has room for a document of
+/// [`MAX_DEPTH`] is not verified on the web: the 16 MB thread and the refusal are native only.
 pub fn try_with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> Result<T, NoDeepStack> {
     let f = with_room(f);
     #[cfg(target_arch = "wasm32")]

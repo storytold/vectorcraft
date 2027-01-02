@@ -778,6 +778,35 @@ fn a_library_file_that_is_not_a_library_is_deleted_when_asked() {
     assert!(!file.exists());
 }
 
+/// A library file whose first read fails for a moment is not deleted while it may hold a library, though the next read
+/// finds one: the deletion can't tell what the first read would have found. A file that is read and is not a library
+/// is deleted when asked, as it always was.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_whose_first_read_fails_is_kept_unless_its_file_is_not_a_library() {
+    use crate::cmd::library::FAILING_READS;
+
+    let dir = vectorcraft_testkit::TempDir::new("library-transient-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let library = std::fs::read(&file).unwrap();
+    FAILING_READS.with(|n| n.set(1));
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    FAILING_READS.with(|n| n.set(0));
+    assert!(e.contains("can't be read") && e.contains("its file stays"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), library);
+    assert!(s.libraries.get("Brand").is_some());
+    std::fs::write(&file, b"{").unwrap();
+    FAILING_READS.with(|n| n.set(1));
+    let deleted = s.execute("library.delete", &json!({"library": "Brand"}));
+    FAILING_READS.with(|n| n.set(0));
+    deleted.unwrap();
+    assert!(!file.exists());
+    assert!(s.libraries.get("Brand").is_none());
+}
+
 /// A library file that is read, but whose library can't be built here for want of memory, is not deleted: it may hold
 /// a library that is still valid. A byte more than this window wrote makes the file one it doesn't know.
 #[cfg(not(target_family = "wasm"))]

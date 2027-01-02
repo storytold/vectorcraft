@@ -1041,6 +1041,8 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 thread_local! {
     /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many of the next library reads on this thread fail, as a read that fails for a moment does ([`library_bytes`]).
+    pub(crate) static FAILING_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// How many times a library's text was built.
     pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// What another window does before the next turn on this thread: that of a save, which then looks at the file it
@@ -1209,6 +1211,14 @@ fn read_library(path: &str) -> Option<Library> {
 /// The bytes of library file `path`; `None` when it can't be read. The file is the app's own: automation roots
 /// don't apply to it ([`crate::file_access`]).
 fn library_bytes(path: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if FAILING_READS.with(|left| {
+        let failing = left.get() > 0;
+        left.set(left.get().saturating_sub(1));
+        failing
+    }) {
+        return None;
+    }
     crate::file_access::unconfined(|| {
         let (len, _) = super::fileio::file_stamp(path)?;
         if !fits(len) {
@@ -1694,16 +1704,17 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
     // No other window saves the library between the look at its file and the deletion.
     let _turn = s.libraries.turn(&id)?;
-    // What another window put in the library since is not deleted unseen. A file that is there but can't be read at all
-    // is kept too: it may hold a library that is still valid. A file that is read and is not a library is deleted, as
-    // it always was when asked; so is a damaged file this window wrote itself, which `read_changes` takes as written.
+    // What another window put in the library since is not deleted unseen. A file that can't be read at either look is
+    // kept, though the first look may have failed only for a moment: it may hold a library that is still valid. A file
+    // that is read and is not a library is deleted, as it always was when asked; so is a damaged file this window wrote
+    // itself, which `read_changes` takes as written.
     match read_changes(s, &id) {
         Ok(None) => {}
         Ok(Some(changes)) => {
             let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
             return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
         }
-        Err(e) if s.libraries.unreadable_file(&id) => {
+        Err(e) if !s.libraries.readable_non_library(&id) => {
             return Err(EngineError::Other(format!("{e}: the library was not deleted, so its file stays")));
         }
         Err(_) => {}

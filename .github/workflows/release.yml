@@ -375,12 +375,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}
-          # Recorded waiver for 0.28.0 vs the v0.27.0 stable baseline:
-          # packages grew +31% to +49.4% from shipped-code growth in the
-          # cycle. Revisit the limit and size budget before 0.29.0
-          # (follow-ups #17340, #17341, #17342).
-          LIMIT_PERCENT: "50"
-        run: python3 .github/scripts/release_sizes.py
+        # The limit is 10 % (docs/releasing.md). The 0.28.0 release gets a recorded waiver of 50 %, against v0.27.0:
+        # packages grew +31% to +49.4% from shipped-code growth in that cycle. Revisit the limit and size budget before
+        # 0.29.0 (follow-ups #17340, #17341, #17342). Only 0.28.0 gets the waiver; remove it before any later release.
+        run: |
+          LIMIT_PERCENT=10
+          if [[ "$VERSION" == "0.28.0" ]]; then
+            LIMIT_PERCENT=50
+          fi
+          LIMIT_PERCENT="$LIMIT_PERCENT" python3 .github/scripts/release_sizes.py
 
   flatpak-oci:
     if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
