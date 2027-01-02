@@ -175,13 +175,29 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
     // A form that this font lacks is drawn with its glyph for the sign.
     assert_eq!(drawn_in("Symbol,Forms", &format!("{swapped} (\\322\\342\\323\\343\\324\\344) show")), ("®®©©™™".to_string(), gids("SRcctT")));
 
+    // A right-to-left letter between two signs turns them round, each with the glyph of its own code.
+    let names = encoded(["registersans", "afii57664", "registerserif", "a", "b", "c"]);
+    let r = super::tests::read(&format!("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto {names} (ABC) show"));
+    let mut signs = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let text = t.plain_text();
+            let glyphs = vectorcraft_text::layout(db, t).glyphs;
+            signs.extend(glyphs.iter().filter(|g| text[g.byte..].starts_with('®')).map(|g| (g.byte, g.gid)));
+        }
+    });
+    signs.sort_unstable();
+    assert_eq!(signs, [(0, gids("R")[0]), ("®א".len(), gids("S")[0])]);
+
     // The current point moves by the advance of the glyph shown.
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..Default::default() };
     let sign = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "M", style);
     let advance: f64 = vectorcraft_text::layout(db, &sign).glyphs.iter().map(|g| g.advance).sum();
-    super::tests::check(&format!(
-        "/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto (m) show currentpoint pop 10 sub {advance} sub abs 0.01 lt"
-    ));
+    let r = super::tests::read("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto (m) show currentpoint 5 5 rectfill");
+    let drawn = super::tests::objects(&r.document);
+    assert_eq!(drawn.len(), 2);
+    let square = super::tests::bounds(&drawn[1]).x0;
+    assert!((square - 10.0 - advance).abs() < 0.01, "the square is at {square}, the sign is {advance} wide");
 }
 
 /// A family can hold hyphens: the name splits before the part that names the style, not at its

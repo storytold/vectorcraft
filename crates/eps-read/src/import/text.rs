@@ -1191,12 +1191,10 @@ impl Interp<'_> {
     /// them ([`Self::keep`]). `typed` is the text of `t`, whose codes tell the form of a sign
     /// ([`Self::sign_form`]).
     fn choose_signs(&mut self, typed: &Typed, t: &mut TextObject) -> Res {
-        let codes: &[(u32, usize)] = if typed.is_turned() { &[] } else { typed.codes };
-        let codes = codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(Some(code), n)).chain(std::iter::repeat(None));
         let signs: Vec<(Range<usize>, char)> = typed
             .text
             .char_indices()
-            .zip(codes)
+            .zip(typed.code_values().chain(std::iter::repeat(None)))
             .filter(|&((_, c), _)| vectorcraft_text::symbol_sign_of(c).is_some())
             .map(|((at, c), code)| (at..at + c.len_utf8(), self.sign_form(c, code).unwrap_or(c)))
             .collect();

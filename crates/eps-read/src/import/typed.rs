@@ -91,6 +91,15 @@ impl<'a> Typed<'a> {
         })
     }
 
+    /// The value of the code of each character, in typing order.
+    pub fn code_values(&self) -> impl Iterator<Item = Option<u32>> + '_ {
+        let shown: Vec<u32> = self.codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(code, n)).collect();
+        (0..shown.len()).map(move |i| {
+            let at = self.order.as_ref().and_then(|order| order.get(i)).copied().unwrap_or(i);
+            shown.get(at).copied()
+        })
+    }
+
     /// Give the paragraph of `t`, which holds this text, the direction it shows in.
     pub fn direct(&self, t: &mut TextObject) {
         t.para.direction = self.direction;
@@ -256,8 +265,9 @@ mod tests {
     #[test]
     fn a_codes_characters_keep_their_order() {
         // Lam and alef in one code, then beh.
-        let typed = Typed::of("\u{644}\u{627}\u{628}", &[(0, 2), (0, 1)], false);
+        let typed = Typed::of("\u{644}\u{627}\u{628}", &[(7, 2), (9, 1)], false);
         assert_eq!(typed.text, "\u{628}\u{644}\u{627}");
+        assert_eq!(typed.code_values().collect::<Vec<_>>(), [Some(9), Some(7), Some(7)]);
         assert_eq!(typed.as_typed(vec![1.0, 2.0, 3.0]), [3.0, 1.0, 2.0]);
         assert_eq!(typed.as_shown(vec![3.0, 1.0, 2.0]), [1.0, 2.0, 3.0]);
         // The lam is drawn at the ligature's right end, and the last letter of a Latin one is.

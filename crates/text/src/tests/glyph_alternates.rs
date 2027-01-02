@@ -70,7 +70,7 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
         let font = symbol_map_font(family, postscript, SYMBOL_CODES).expect("the test font builds");
         assert_eq!(db.add_font(font), 1, "{family}");
     }
-    let few = symbol_map_font("Symbol Few", "Symbol,Few", &[(0xB5, 'p'), (0x31, '1')]).expect("the test font builds");
+    let few = symbol_map_font("Symbol Few", "Symbol,Few", &[(0xB5, 'p'), (0x31, '1'), (0xD2, 'R')]).expect("the test font builds");
     assert_eq!(db.add_font(few), 1);
     let characters = [('µ', 'µ'), ('m', 'm'), ('®', 'R'), ('\u{F8E8}', 'S')];
     let unicode = remapped_source_sans("Symbol Unicode", "Symbol,Unicode", &characters).expect("the test font builds");
@@ -129,10 +129,13 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
         assert_ne!(face.glyph_for('µ'), 0, "{family}");
         assert_eq!(face.symbol_sign('µ'), None, "{family}");
     }
-    // A Unicode map can have a form of a sign as well.
-    let face = db.face("Symbol Unicode", "Regular").expect("the font is there");
-    let choice = |c| face.symbol_sign(c).map(|choice| (choice.ch, choice.gid));
-    assert_eq!([choice('®'), choice('\u{F8E8}'), choice('\u{F8E9}')], [None, Some(('®', g('S'))), None]);
+    // A Unicode map can have a form of a sign as well. A font without the form has the glyph of the sign.
+    let choices = |family| {
+        let face = db.face(family, "Regular").expect("the font is there");
+        ['®', '\u{F8E8}', '\u{F8E9}'].map(|c| face.symbol_sign(c).map(|choice| (choice.ch, choice.gid)))
+    };
+    assert_eq!(choices("Symbol Unicode"), [None, Some(('®', g('S'))), None]);
+    assert_eq!(choices("Symbol Few"), [Some(('®', g('R'))), Some(('®', g('R'))), None]);
 }
 
 /// Without a feature the word is beh initial, teh medial, noon final.

@@ -156,16 +156,19 @@ impl FontFace {
     /// a character up to U+00FF selects the glyph of the code with its number: `µ` (U+00B5) the glyph of
     /// code B5, which is the proportional sign, while the font's own micro sign has the code 6D. For a
     /// serif or sans serif form of a sign, the choice is that form's glyph for the sign
-    /// ([`symbol_sign_of`]), also in a Symbol font with a Unicode map that has the form. `None` for every
-    /// other font, for a character that shows its own sign already, and for a sign the font has no glyph
-    /// for.
+    /// ([`symbol_sign_of`]), also in a Symbol font with a Unicode map that has the form. A font without
+    /// that form has the choice of the sign itself. `None` for every other font, for a character that
+    /// shows its own sign already, and for a sign the font has no glyph for.
     pub fn symbol_sign(&self, c: char) -> Option<GlyphChoice> {
         let &(_, sign, code) = SYMBOL_SIGNS.iter().find(|&&(given, ..)| given == c)?;
         if !is_symbol_font_name(&self.postscript_name()) {
             return None;
         }
         let map = self.character_map()?;
-        let gid = if map.is_symbol() { map.map(code) } else { map.map(c) }?;
-        (map.map(sign) != Some(gid)).then(|| self.choice(sign, gid.to_u32()))
+        match if map.is_symbol() { map.map(code) } else { map.map(c) } {
+            Some(gid) => (map.map(sign) != Some(gid)).then(|| self.choice(sign, gid.to_u32())),
+            None if c != sign => self.symbol_sign(sign),
+            None => None,
+        }
     }
 }
