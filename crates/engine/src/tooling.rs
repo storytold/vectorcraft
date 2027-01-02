@@ -1453,7 +1453,8 @@ impl Session {
     /// Feed a pointer event to the active tool. Returns requests for the UI. While the tool computes
     /// an edit on another thread, a press and what follows it are held and made once the edit is
     /// applied, in order ([`Session::tool_poll`]); moves of the pointer with no button held go to
-    /// the tool at once.
+    /// the tool at once. A move after a held press whose release did not come is held too, so that
+    /// the press ends there when it is made.
     pub fn pointer(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         if self.script_running() {
             return if ev.kind == PointerKind::Move { Ok(vec![]) } else { Err(EngineError::Busy) };
@@ -1467,6 +1468,10 @@ impl Session {
             return Ok(vec![]);
         }
         if ev.kind == PointerKind::Move {
+            // A move has no button down, so the queued press ends here although its release never came.
+            if self.queued_pointer_held() {
+                self.held_input.push_back((n, HeldInput::Pointer(*ev), view));
+            }
             self.held_hover = (!self.held_input.is_empty()).then_some(HeldHover { moved: Some((*ev, view)), next: self.input_count });
         }
         let r = self.pointer_now(ev, view);
@@ -2337,12 +2342,21 @@ impl Session {
         r
     }
 
-    /// Reports whether the last queued press or release is a press.
+    /// Reports whether the queued input leaves the button down. A release ends a press, and a move ends it until a
+    /// drag goes on with it.
     fn queued_pointer_held(&self) -> bool {
-        self.held_input.iter().rev().find_map(|(_, input, _)| match input {
-            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
-            _ => None,
-        }) == Some(PointerKind::Down)
+        let (mut pressed, mut held) = (false, false);
+        for (_, input, _) in &self.held_input {
+            let HeldInput::Pointer(ev) = input else { continue };
+            match ev.kind {
+                PointerKind::Down => (pressed, held) = (true, true),
+                PointerKind::Drag => held = pressed,
+                PointerKind::Up => (pressed, held) = (false, false),
+                PointerKind::Move => held = false,
+                _ => {}
+            }
+        }
+        held
     }
 
     /// Drops the edit the active tool, or the tool Cmd lent the selection tool's drag away from,
