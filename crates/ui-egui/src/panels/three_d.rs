@@ -264,9 +264,9 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     };
     if result.is_ok() {
         for (slot, from, merged) in outgoing {
-            // The settings of an effect that an open undo group replaced are not those of the effect there now.
+            // The settings kept are those of the effect that canceling the open undo group puts back.
             if app.session.cancel_restores_effect(&slot) {
-                app.three_d.remembered.remove(&slot);
+                continue;
             }
             let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
             entry.reverts = reverts;

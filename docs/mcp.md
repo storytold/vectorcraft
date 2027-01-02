@@ -24240,7 +24240,8 @@ GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails w
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
 showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
 for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
-keeping its bounds by default. An image with a color mask or one changed by Perspective Distort or Free Distort stays
+keeping its bounds by default. `document.open` keeps the bounds of an image that shows the preview of a file that did
+not change. An image with a color mask or one changed by Perspective Distort or Free Distort stays
 as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image file
 becomes a linked image in the same way. `links.relink` does the same with the
 file it is given. It refuses an ordinary EPS file with `copy` or for an image with a color mask or one changed by

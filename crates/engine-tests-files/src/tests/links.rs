@@ -2476,8 +2476,8 @@ fn opening_updates_only_the_undistorted_image_of_an_eps_file() {
 }
 
 /// Images that show their saved preview of an unchanged EPS file become placed documents of it when the
-/// document opens, in the same bounds. A distorted image stays an image, and its file is listed as missing.
-/// With Use Low Resolution Proxy for Linked EPS, the previews stay.
+/// document opens, in the same bounds whatever their Placement Options are. A distorted image stays an
+/// image, and its file is listed as missing. With Use Low Resolution Proxy for Linked EPS, the previews stay.
 #[test]
 fn opening_shows_an_unchanged_eps_file_for_images_of_its_preview() {
     for low_res in [false, true] {
@@ -2494,6 +2494,11 @@ fn opening_shows_an_unchanged_eps_file_for_images_of_its_preview() {
             for id in [plain, distorted] {
                 let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("an image") };
                 im.link = Some(link.clone());
+                if id == plain {
+                    // Half the file's size, which an update with these options would give it.
+                    im.xf *= craft_geom::Affine::scale(0.5);
+                    im.placement.preserve = vectorcraft_doc::links::Preserve::FileDimensions;
+                }
             }
             Ok(())
         })

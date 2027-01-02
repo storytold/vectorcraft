@@ -4852,13 +4852,19 @@ struct OpenReads {
 /// has never been read, and shows it.
 fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
-    let force = unread.then_some(Preserve::Bounds);
+    show_file(d, f, g, unread, out, reads)
+}
+
+/// Reads the file `f` and shows it in the objects of `g`. With `same_file`, they show a preview of that
+/// file, and keep their bounds whatever their Placement Options are.
+fn show_file(d: &mut Document, f: &mut Found, g: &Group, same_file: bool, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
+    let force = same_file.then_some(Preserve::Bounds);
     let path = f.path.clone();
     let OpenReads { notes: read_notes, images, room } = reads;
     let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", images));
     let installed = read.and_then(Read::with_plate_names).and_then(|read| {
         room.count(g, &f.path, read.blob());
-        let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
+        let profile = if same_file { None } else { refreshed_profile_note(d, g, &read) };
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
         notes.extend(file_notes(std::iter::once(&read)));
@@ -4874,15 +4880,15 @@ fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved,
     match installed {
         Ok(notes) => {
             out.warn_of_file(&path, notes);
-            if unread { Listing::Unlisted } else { Listing::Updated }
+            if same_file { Listing::Unlisted } else { Listing::Updated }
         }
         Err(_) => Listing::Missing,
     }
 }
 
 /// Reads the unchanged EPS file `f` for the images of `g`, which show their saved previews. They become
-/// placed documents of it, except for those that stay images ([`groups_to_read`]), whose file is listed as
-/// missing. `was_read` as in [`leave_unread`].
+/// placed documents of it in the same bounds, except for those that stay images ([`groups_to_read`]), whose
+/// file is listed as missing. `was_read` as in [`leave_unread`].
 fn read_previewed_eps(d: &mut Document, f: &mut Found, g: Group, doc: Option<&str>, was_read: bool, out: &mut Resolved, reads: &mut OpenReads) {
     for g in groups_to_read(f, g) {
         let row = rows(std::iter::once(&g), doc);
@@ -4890,10 +4896,8 @@ fn read_previewed_eps(d: &mut Document, f: &mut Found, g: Group, doc: Option<&st
             leave_unread(&g, f, was_read, false, row, out, &mut reads.room);
             continue;
         }
-        // The file is the one the link records, so it is no update.
-        if matches!(read_modified(d, f, &g, out, reads), Listing::Missing) {
-            out.list(Listing::Missing, row);
-        }
+        let listing = show_file(d, f, &g, true, out, reads);
+        out.list(listing, row);
     }
 }
 

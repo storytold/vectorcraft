@@ -408,6 +408,11 @@ pub(super) fn wrapped_together(
 /// in `nodes`, the same art put together by [`wrapped_together`]. `doc` has the resources of the art.
 fn bounds_with_type_of(doc: &Document, layers: &[Arc<Node>], nodes: &[Node], board: Rect) -> Option<Rect> {
     fn replace(n: &mut Arc<Node>, types: &HashMap<NodeId, &NodeKind>) {
+        let mut holds_type = false;
+        n.walk(&mut |c| holds_type |= types.contains_key(&c.id));
+        if !holds_type {
+            return;
+        }
         let n = Arc::make_mut(n);
         if let Some(wrapped) = types.get(&n.id) {
             n.kind = NodeKind::clone(wrapped);
