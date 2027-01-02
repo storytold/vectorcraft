@@ -1129,7 +1129,7 @@ The lint fails on a hit of `untargeted-field`, which reads the code of `crates/u
 
 ### Commands that are on for a selection they refuse
 
-The check of a `cmd!` row decides whether its menu item is on. With `has_selection`, the item is on for every object, also when the command then answers "select paths". Give a command that works on paths `has_selected_path`, `has_selected_path_or_guide` if it also takes guides, or `has_selected_drawn_path` if it leaves out guides and clipping paths and takes compound paths. The item is then dimmed and says why.
+The check of a `cmd!` row decides whether its menu item is on. With `has_selection`, the item is on for every object, also when the command then answers "select paths". Give a command that works on paths `has_selected_path`, `has_selected_path_or_guide` if it also takes guides, or `has_selected_drawn_path` if it leaves out guides and clipping paths and takes compound paths. For these checks a selected member of a compound path also counts when the compound path holds such a path. Use `has_selected_path_itself` for a command that changes such a member on its own, and `has_selected_path_where` with a function of your own for other kinds of path. The item is then dimmed and says why.
 
 The lint fails on a hit of `late-refusal`, which reads the `cmd!` rows of `crates/engine/src/cmd` that ship. It reports a row with `has_selection` whose run function, in the same file, holds a text that starts with "select" and names paths, shapes or rectangles, or that says "no … selected" about them. It does not report a text about a number of objects, such as "select two closed paths", or a text in a constant or in another function.
 
