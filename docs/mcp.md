@@ -26303,8 +26303,8 @@ object.
 A group or layer is such an image too, with its members, when it or one of its own fills and strokes has a raster effect
 and one of those fills and strokes mixes with the members or with another one. The image has the size of the group at the
 document's raster effects resolution. A group without a raster effect keeps its vector art, and a warning names the lost
-blending modes and opacity. When the image does not fit in the limits on images, the members are written as objects of
-their own, with the warnings about what is lost.
+blending modes and opacity. A group too large for an image at that resolution gets one at a lower resolution. When the image cannot be made, the members are written as objects of their own, with the
+warnings about what is lost.
 
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances

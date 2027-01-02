@@ -154,7 +154,11 @@ fn mixed(mode: &str, kind: &str, settings: &Value, (id, params): (&str, &Value))
 
 /// The document of `s` as its `format` file shows it when it is opened again.
 fn opened_again(s: &mut Session, format: &str) -> Document {
-    let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
+    opened_file(format, &s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"])
+}
+
+/// The document that a `format` file with the bytes `data`, in Base64, opens as.
+fn opened_file(format: &str, data: &Value) -> Document {
     let mut opened = Session::new();
     opened.execute("document.open", &json!({"name": format!("art.{format}"), "dataBase64": data})).unwrap();
     opened.doc().unwrap().doc.as_ref().clone()
@@ -212,6 +216,23 @@ fn check_mixed_color(s: &mut Session, formats: &[&str], want: [u8; 3], case: &st
     }
 }
 
+/// The EMF that Copy offers has the colors of the canvas for a group whose fill multiplies, when the fill or the group
+/// has a raster effect.
+#[test]
+fn a_copied_group_whose_fill_mixes_has_the_colors_of_the_canvas_in_its_emf() {
+    let multiply = json!({"color": "#2060d0", "blend": "multiply"});
+    for (kind, effect) in [("group", "stylize.feather"), ("whole group", "stylize.dropShadow")] {
+        let mut s = mixed("rgb", kind, &multiply, (effect, &json!({})));
+        s.execute("edit.copy", &json!({})).unwrap();
+        let copied = s.clipboard.emf().unwrap().expect("a metafile");
+        let file = opened_file("emf", &json!(vectorcraft_format::base64_encode(&copied.bytes)));
+        let near = |p: [u8; 4]| [14u8, 30, 29].iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
+        let [canvas, file] = [s.doc().unwrap().doc.as_ref(), &file].map(|d| render_artboard(d).count(near));
+        // The pixels at the edges of an image mix.
+        assert!(canvas > 400 && file * 4 > canvas * 3, "{kind}: {file} of {canvas} pixels");
+    }
+}
+
 /// Type with a painted frame or path has the colors of the canvas in a metafile when a fill of it multiplies and has a
 /// Feather, also when an effect that is not a raster effect changes all of the type, and when it is in a clip group, a
 /// symbol or a pattern tile.
@@ -255,20 +276,27 @@ fn framed_type_with_a_geometry_effect_has_the_colors_of_the_canvas_in_a_metafile
     }
 }
 
-/// A group whose fill multiplies over its members has no image in a metafile when neither has a raster effect. The
-/// export warns about the blend mode.
+/// A group whose fill multiplies over its members has no image in a metafile when neither has a raster effect, and when
+/// the image cannot be made. The export warns about the blend mode.
 #[test]
-fn a_group_without_raster_effects_stays_paths_in_a_metafile() {
+fn a_group_without_an_image_stays_paths_in_a_metafile() {
+    use vectorcraft_render::effects::render_allowance::{Allowance, with_allowance};
+
     let multiply = json!({"color": "#2060d0", "blend": "multiply"});
-    let mut s = mixed("rgb", "group", &multiply, ("stylize.feather", &json!({})));
-    s.execute("edit.undo", &json!({})).unwrap();
-    for format in ["wmf", "emf", "pict"] {
-        let exported = s.execute("document.export", &json!({"format": format})).unwrap();
-        assert!(exported["warnings"].to_string().contains("blending modes"), "{format}: {exported}");
-        let d = opened_again(&mut s, format);
-        let count = |kind: fn(&NodeKind) -> bool| art_nodes(&d).iter().filter(|n| kind(&n.kind) && !n.is_clipping_path()).count();
-        let found = [count(|k| matches!(k, NodeKind::Path { .. })), count(|k| matches!(k, NodeKind::Image(_)))];
-        assert_eq!(found, [2, 0], "paths and images, {format}");
+    for refused in [false, true] {
+        let mut s = mixed("rgb", "group", &multiply, ("stylize.feather", &json!({})));
+        if !refused {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        for format in ["wmf", "emf", "pict"] {
+            let allowance = Allowance { images: u32::MAX, pixels: u64::MAX, refused };
+            let exported = with_allowance(allowance, || s.execute("document.export", &json!({"format": format})).unwrap()).0;
+            assert!(exported["warnings"].to_string().contains("blending modes"), "{format}, refused {refused}: {exported}");
+            let d = opened_file(format, &exported["dataBase64"]);
+            let count = |kind: fn(&NodeKind) -> bool| art_nodes(&d).iter().filter(|n| kind(&n.kind) && !n.is_clipping_path()).count();
+            let found = [count(|k| matches!(k, NodeKind::Path { .. })), count(|k| matches!(k, NodeKind::Image(_)))];
+            assert_eq!(found, [2, 0], "paths and images, {format}, refused {refused}");
+        }
     }
 }
 

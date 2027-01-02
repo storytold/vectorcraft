@@ -2976,6 +2976,15 @@ fn has_own_adjustment(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id))
 }
 
+/// Type `n` whose painted frame has raster effects, as the group of the frame and the characters that staging makes
+/// of it. `None` for a frame that draws nothing, which stays with its text, whose image keeps its place. Also `None`
+/// for one that the white behind the images of the characters would cover: [`walk_inner`] lays one image below both.
+fn frame_apart(doc: &Document, n: &Node, which: Which) -> Option<Node> {
+    let frame = n.type_path_shape()?;
+    let apart = effects::type_path_draws(&frame) && needs(&frame, which) && !exports_with_frame(doc, n, which);
+    if apart { effects::separate_type_path(doc, n) } else { None }
+}
+
 fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_own: bool) -> Option<Node> {
     let separate = |n: &Node| separate_raster_type_clip(n, report.which).or_else(|| separate_staged_clip(out, n));
     if let Some(mut group) = hidden::separated(n, separate) {
@@ -2998,12 +3007,8 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
             return made;
         }
     }
-    // A frame that draws nothing stays with its text, whose image keeps its place. So does one that the white behind
-    // the images of the characters would cover: [`walk_inner`] lays one image below both.
     if n.visible
-        && !exports_with_frame(out, n, report.which)
-        && n.type_path_shape().is_some_and(|shape| effects::type_path_draws(&shape) && needs(&shape, report.which))
-        && let Some(group) = effects::separate_type_path(out, n)
+        && let Some(group) = frame_apart(out, n, report.which)
     {
         let mut prepared = staged_with_own_effects(out, &group, report, stage_own).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
@@ -3508,10 +3513,9 @@ fn reserve_stage_images(
     };
     let stage_own = recolored.is_none() || !has_own_adjustment(n);
     let n = recolored.as_ref().unwrap_or(n);
-    // The image of type with its frame shows the frame too ([`nested_stage_pixels`]).
     let whole = staged_whole(n, to);
-    if !whole && let Some(frame) = n.type_path_shape() {
-        reserve_stage_images(out, &frame, copies, spot_plates, budget)?;
+    if !whole && let Some(group) = frame_apart(out, n, budget.which) {
+        return reserve_stage_images(out, &group, copies, spot_plates, budget);
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| budget.masks && !m.disabled) {
         reserve_stage_images(out, &mask.drawn_art(), copies, Some(&BTreeSet::new()), budget)?;
@@ -3597,9 +3601,6 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
         if let Some(mask) = art.extras().mask.as_ref().filter(|m| !m.disabled) {
             pixels = visit(out, &mask.drawn_art(), left, depth, visits, copies, symbols)?;
         }
-        if let Some(frame) = art.type_path_shape() {
-            pixels = pixels.checked_add(visit(out, &frame, left, depth, visits, copies, symbols)?)?;
-        }
         let group = effects::placed_image_group(art);
         if group.is_none()
             && let Some((stage, _)) = vectorcraft_render::rasterize_stage(out, art).filter(|(_, maps)| maps.iter().any(|m| places(*m)))
@@ -3612,6 +3613,15 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
             let own =
                 rasterize_pixels(out, &mut source, r).unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
             return pixels.checked_add(inner)?.checked_add(own);
+        }
+        // The member of a group and the source of an image, both visited above or below, are type with its frame.
+        if group.is_none()
+            && let Some(frame) = art.type_path_shape()
+        {
+            // Each copy that the Transform effects of the type make shows the image of its frame.
+            let shown = effects::geometry_copies(&art.appearance.effects) as u64;
+            let frame = visit(out, &frame, left, depth, visits, copies, symbols)?;
+            pixels = pixels.checked_add(frame.checked_mul(shown)?)?;
         }
         let mut inner = 0u64;
         for child in group.as_ref().unwrap_or(art).children().into_iter().flatten() {
@@ -7771,7 +7781,7 @@ mod tests {
         let mut group = group_that_mixes(&mut doc);
         let mut upper = vectorcraft_doc::Node::clone(&group.children().unwrap()[0]);
         upper.id = doc.alloc_id();
-        upper.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        upper.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
         upper.opacity = 0.5;
         group.children_mut().unwrap().push(std::sync::Arc::new(upper));
         doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
@@ -7788,6 +7798,36 @@ mod tests {
             let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
             assert!(off < Some(4), "{what}: {:?}", &drawn.pixels[..4]);
         }
+    }
+
+    /// A group whose fill mixes stays a group when its image cannot be made. A member that Transform effects move still
+    /// becomes an image, and the fill, a path over it, keeps its blend mode and its Feather.
+    #[test]
+    fn a_group_whose_fill_mixes_keeps_its_members_when_it_gets_no_image() {
+        use super::effects::render_allowance::{Allowance, with_allowance};
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::{Document, Effect, Node};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut group = group_that_mixes(&mut doc);
+        let mut member = Node::clone(&group.children().unwrap()[0]);
+        for (id, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 5}))] {
+            member.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        group.children_mut().unwrap()[0] = std::sync::Arc::new(member);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.mixing = super::Mixing::Opaque;
+        report.live_raster.mixing = super::Mixing::Opaque;
+        let none_left = Allowance { images: 0, pixels: 0, refused: true };
+        let out = with_allowance(none_left, || super::staged_document(&doc, &mut report)).0.unwrap();
+        let group = &out.layers[0].children().unwrap()[0];
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert_eq!(images_and_effects(group).0, 1);
+        let mut feathered = vec![];
+        group.walk(&mut |n| feathered.extend(n.appearance.items.iter().filter(|i| !i.effects().is_empty()).map(|i| i.blend())));
+        assert_eq!(feathered, [BlendMode::Multiply]);
     }
 
     /// Whether type with a painted frame needs staging in a file depends on how its fills mix, also when a Transform
@@ -7820,34 +7860,46 @@ mod tests {
     }
 
     /// An EMF holds the opacity of a gradient and of its stops, except in a contour gradient, which is one opaque
-    /// color there. A WMF or PICT holds none of them. The black shadow of each fill has one color with its blend mode
-    /// and without it.
+    /// color there, and in a stroke with a brush at partial opacity. A WMF or PICT holds none of them. The black shadow
+    /// of each fill or stroke has one color with its blend mode and without it.
     #[test]
     fn a_contour_gradient_that_fades_mixes_in_an_emf() {
         use super::Mixing;
         use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, StrokeLayer};
 
         let mut doc = Document::new(100.0, 100.0);
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0));
         let id = doc.alloc_id();
-        for (kind, opacity, stop, want) in [
-            (GradientKind::Linear, 0.6, 1.0, [false, true]),
-            (GradientKind::Linear, 1.0, 0.6, [false, true]),
-            (GradientKind::Freeform, 0.6, 1.0, [false, true]),
-            (GradientKind::Conic, 1.0, 0.6, [false, true]),
-            (GradientKind::Contour, 0.6, 1.0, [true, true]),
-            (GradientKind::Contour, 1.0, 0.6, [true, true]),
-            (GradientKind::Contour, 1.0, 1.0, [false, false]),
+        for (item, kind, opacity, stop, want) in [
+            ("fill", GradientKind::Linear, 0.6, 1.0, [false, true]),
+            ("fill", GradientKind::Linear, 1.0, 0.6, [false, true]),
+            ("fill", GradientKind::Radial, 0.6, 1.0, [false, true]),
+            ("fill", GradientKind::Radial, 1.0, 0.6, [false, true]),
+            ("fill", GradientKind::Diamond, 0.6, 1.0, [false, true]),
+            ("fill", GradientKind::Diamond, 1.0, 0.6, [false, true]),
+            ("fill", GradientKind::Freeform, 0.6, 1.0, [false, true]),
+            ("fill", GradientKind::Conic, 1.0, 0.6, [false, true]),
+            ("fill", GradientKind::Contour, 0.6, 1.0, [true, true]),
+            ("fill", GradientKind::Contour, 1.0, 0.6, [true, true]),
+            ("fill", GradientKind::Contour, 1.0, 1.0, [false, false]),
+            ("stroke", GradientKind::Linear, 0.6, 1.0, [false, true]),
+            ("brush", GradientKind::Linear, 0.6, 1.0, [true, true]),
+            ("brush", GradientKind::Linear, 1.0, 1.0, [false, true]),
         ] {
             let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: stop, ..GradientStop::new(offset, Color::WHITE) });
-            let mut fill = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec())))));
-            fill.opacity = opacity;
-            fill.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec()))));
+            let mut over = if item == "fill" {
+                AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(paint) })
+            } else {
+                let brush = (item == "brush").then(|| "3 pt. Round".to_string());
+                AppearanceItem::Stroke(StrokeLayer { opacity, brush, ..StrokeLayer::new(paint, 8.0) })
+            };
+            over.effects_mut().push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
             let mut n = Node::path(id, square.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-            n.appearance.items.push(AppearanceItem::Fill(fill));
+            n.appearance.items.push(over);
             let mixes = [Mixing::Translucent, Mixing::Opaque].map(|mixing| super::rows_mix(&n, mixing));
-            assert_eq!(mixes, want, "{kind:?}, opacity {opacity}, stops {stop}");
+            assert_eq!(mixes, want, "{item}, {kind:?}, opacity {opacity}, stops {stop}");
         }
     }
 
@@ -7857,6 +7909,45 @@ mod tests {
     fn framed_type_whose_fills_mix_reserves_the_image_that_staging_makes() {
         let (doc, text) = framed_type_that_mixes();
         assert_eq!(stage_images_reserved(&doc, &text), [0, 1, 1]);
+    }
+
+    /// Type and its painted frame both have Rasterize and then Transform. Staging makes the image of the frame in each
+    /// copy of the type, and the limits count these images and their pixels once each. This also holds with a shadow
+    /// on the type. The image of a group with the type in it counts the same pixels.
+    #[test]
+    fn moved_framed_type_takes_the_images_of_its_frame_once() {
+        use vectorcraft_doc::{Effect, Node};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let moved = |copies: usize| vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 5, "copies": copies}))];
+        let (doc, mut text) = framed_type_that_mixes();
+        text.appearance.items.pop();
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        t.type_path_paint.as_mut().unwrap().effects = moved(0);
+
+        let full = super::FlattenReport::new(super::Which::All, &doc).live_raster;
+        let taken = |n: &Node| {
+            let mut budget = full;
+            super::reserve_stage_images(&doc, n, 1, None, &mut budget).unwrap();
+            (full.images - budget.images, full.pixels - budget.pixels)
+        };
+        let (images, pixels) = taken(&text.type_path_shape().unwrap());
+        assert!(images == 1 && pixels > 0, "{images} images, {pixels} pixels");
+
+        for (copies, shadow) in [(0, false), (0, true), (2, false), (2, true)] {
+            let mut n = text.clone();
+            n.appearance.effects = moved(copies);
+            if shadow {
+                n.appearance.effects.push(effect("stylize.dropShadow", json!({})));
+            }
+            let shown = copies + 1;
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let staged = super::staged(&mut doc.clone(), &n, &mut report).unwrap();
+            assert_eq!(images_and_effects(&staged).0, shown, "images made, {copies} copies, shadow {shadow}");
+            assert_eq!(taken(&n), (shown, pixels * shown as u64), "{copies} copies, shadow {shadow}");
+            let group = Node::group(n.id, vec![std::sync::Arc::new(n)]);
+            assert_eq!(super::nested_stage_pixels(&doc, &group, 8), pixels * shown as u64, "{copies} copies, shadow {shadow}, in a group");
+        }
     }
 
     /// The painted frame of type holds an image that moves, and a stroke of the type has a shadow whose white
