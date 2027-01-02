@@ -420,6 +420,20 @@ pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl
     })
 }
 
+/// A copy of each object of type in symbol art `art` that passes `wanted` and that `overrides` give a
+/// fill or stroke, with all the paints they give it.
+pub(crate) fn painted_type<'a>(art: &'a Node, overrides: &'a [SymbolOverride], wanted: fn(&Node) -> bool) -> impl Iterator<Item = Node> + 'a {
+    let mut objects: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
+    for o in overrides.iter().filter(|o| o.paints()) {
+        objects.entry(&o.path).or_default().push(o);
+    }
+    objects.into_iter().filter_map(move |(path, own)| {
+        let mut n = part(art, path).filter(|n| matches!(n.kind, NodeKind::Text(_)) && wanted(n))?.clone();
+        own.into_iter().for_each(|o| o.apply(&mut n, None, None));
+        Some(n)
+    })
+}
+
 /// The path from the root of `art` to the group whose drawing an override of the object at `path`
 /// can turn on: the outermost clip group or clip layer on the way to it, or the object itself when it
 /// is a group or layer without a clipping path. `None` for other objects, under a hidden object

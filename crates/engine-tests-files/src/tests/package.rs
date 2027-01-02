@@ -1465,6 +1465,30 @@ fn a_relinked_document_that_lost_settings_warns() {
     }
 }
 
+/// A linked document with see-through type that is written again with its links relinked warns with
+/// its name that earlier apps drop the opacity. One that is copied as it is gives no warning.
+#[test]
+fn a_relinked_document_with_see_through_type_warns() {
+    use vectorcraft_doc::{CharStyle, Node, NodeKind, TextObject};
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let dir = Folder::new("package-see-through-type");
+    let mut parent = poster_with_placed_document(&dir);
+    let part = dir.file("art/part.vectorcraft");
+    let linked = vectorcraft_format::load(&std::fs::read(&part).unwrap()).unwrap();
+    for (folder, fill_opacity, relink, warned) in [("relinked", 0.3, true, 1), ("opaque", 1.0, true, 0), ("copied", 0.3, false, 0)] {
+        let mut doc = linked.clone();
+        let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+        let style = CharStyle { fill_opacity, ..CharStyle::default() };
+        let glass = TextObject::point(craft_geom::Point::new(5.0, 5.0), "Glass", style);
+        doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(glass)))).unwrap();
+        write(&part, &vectorcraft_format::save(&doc, false));
+        let result = run(&mut parent, "file.package", json!({ "folder": dir.file(folder), "relink": relink, "copyFonts": false }));
+        let warnings = result["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+        let named: Vec<bool> = warnings.filter(|w| w.contains(SEE_THROUGH_TYPE)).map(|w| w.contains("part.vectorcraft: ")).collect();
+        assert_eq!(named, vec![true; warned], "{folder}: {result}");
+    }
+}
+
 /// A document opened without settings that can't be used isn't saved over its file, which still has
 /// them, unless the save says so.
 #[test]
