@@ -15,6 +15,14 @@
 //! `FontDb::global().family_list()`, `wait_for_installed()` or another call that lists the installed
 //! families.
 //!
+//! In the crates of the interface, the rule also reads the counters of the runs of a memoized view
+//! ([`runs`]), such as `BAR_RUNS.with(Cell::get)`, `runs_in(…)` of another file or
+//! `last_pass_memo_runs(…)`, in a test that makes the app, itself or through the functions of its file:
+//! the keys of those views can hold the fonts' generation too. `Panel::steady` and `steady_inputs()`
+//! wait for the scan and keep the other tests from changing the fonts. A wait alone is enough for
+//! such a count only in a test that runs in a process of its own (`in_own_process`). A counter that
+//! the test declares for a view of its own is not read.
+//!
 //! A tool that snaps answers a question about the object under the pointer from its last snap, which
 //! counts only while the fonts stay the same. In the crates of the interface, the rule also reports a
 //! test that sends the event of a pointer move ([`MOVES`]) and then asks a tool for that object
@@ -31,13 +39,17 @@ use super::document_date::{Code, Source, Span};
 use super::double_borrow::last_word;
 use super::flow::{Callable, callables, is_declared, path_start};
 use super::name_scopes::binders;
+use super::shared_process::runs_alone;
 use super::{
-    File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws,
-    split_args, statement_end, statement_start, words,
+    File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, find_all, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm,
+    skip_ws, split_args, statement_end, statement_start, words,
 };
 
 /// Calls that wait until the installed fonts are read.
 const WAITS: &[&str] = &["family_list", "families", "listed_families", "wait_for_installed", "wait_for_installed_or_cancel"];
+
+/// The functions that keep the other tests from changing the fonts, and from changing the plug-ins.
+const HOLDS_ONE: &[&str] = &["steady_fonts", "steady_plugins"];
 
 /// How the paths of the crates start whose tests run the app, which scans the fonts in the background.
 const INTERFACE: &str = "crates/ui-egui";
@@ -51,20 +63,32 @@ const MOVES: &[(&str, &str)] = &[("Move", "PointerKind::"), ("PointerMoved", "Ev
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let holds = |name: &str| contains(&file.m, name.as_bytes());
     let counted = COUNTS.iter().any(|(name, _)| holds(name));
-    let asked = file.path.starts_with(INTERFACE) && ASKS.iter().any(|name| holds(name));
-    if !counted && !asked {
+    let in_interface = file.path.starts_with(INTERFACE);
+    let asked = in_interface && ASKS.iter().any(|name| holds(name));
+    let views = in_interface && (holds(RUNS) || holds("counts::runs") || RUN_COUNTS.iter().any(|name| holds(name)));
+    if !counted && !asked && !views {
         return vec![];
     }
     let Some(source) = Source::new(file) else { return vec![] };
     let mut hits = vec![];
     let all = if asked { callables(source.m) } else { vec![] };
     for t in &file.tests {
-        if counted {
-            hits.extend(unwaited(file, &source, t, counts, |_| Some(vec![]), "counts builds that the end of the installed-font scan adds to"));
-        }
+        let views = views && makes_app(&source, t);
+        let none = |_| Some(vec![]);
+        let build = || {
+            let note = "counts builds or runs of a view that the end of the installed-font scan adds to";
+            unwaited(file, &source, t, counts, |_, run| waits(&source, run), none, note)
+        };
+        let run = || {
+            // In a process of the test's own, no other test changes the fonts after the scan.
+            let held = |at: usize, run: &[Code]| if runs_alone(file, t, t, at) { waits(&source, run) } else { holds_inputs(&source, run) };
+            let note = "counts runs of a view that the end of the installed-font scan, or a font or plug-in of another test, adds to";
+            unwaited(file, &source, t, runs, held, none, note)
+        };
+        hits.extend(counted.then(build).flatten().or_else(|| views.then(run).flatten()));
         if asked {
             let note = "asks for the object under the pointer after a move, which the end of the installed-font scan makes the tool forget";
-            hits.extend(unwaited(file, &source, t, moves, |after| asks(&source, &all, after), note));
+            hits.extend(unwaited(file, &source, t, moves, |_, run| waits(&source, run), |after| asks(&source, &all, after), note));
         }
     }
     hits
@@ -94,13 +118,14 @@ fn way(
 }
 
 /// The hit for the first place that `find` gives in the test or in the functions of the test code that it calls.
-/// `None` when something waits for the scan before it, or when `matters` gives `None` for the code that runs after it.
-/// Otherwise `matters` gives the places there for which the scan counts.
+/// `None` when `waits`, which gets that place in the test and the code that runs before it, says that the code waits
+/// for the scan, or when `matters` gives `None` for the code that runs after it. Otherwise `matters` gives the places there for which the scan counts.
 fn unwaited(
     file: &File,
     source: &Source,
     t: &TestFn,
     find: impl Fn(&Source, Code) -> Option<usize>,
+    waits: impl Fn(usize, &[Code]) -> bool,
     matters: impl Fn(Vec<Code>) -> Option<Vec<usize>>,
     note: &str,
 ) -> Option<Hit> {
@@ -123,7 +148,7 @@ fn unwaited(
         }));
     }
     let run = reached(source, first, inner);
-    if run.iter().any(|&code| waits(source, code)) {
+    if waits(at, &run) {
         return None;
     }
     let after = way.iter().enumerate().flat_map(|(step, &(code, at))| {
@@ -224,6 +249,66 @@ fn counts(source: &Source, code: Code) -> Option<usize> {
             })
         })
         .min()
+}
+
+/// How the name of a counter of the runs of a view ends.
+const RUNS: &str = "RUNS";
+
+/// The functions of other files that count the runs of a view.
+const RUN_COUNTS: &[&str] = &["runs_in", "runs_during", "last_pass_memo_runs"];
+
+/// The first place where `code` reads how often a view ran: a counter with a name that ends with [`RUNS`]
+/// ([`read_counter`]), one of [`RUN_COUNTS`] that the file does not declare, or `counts::runs()`.
+fn runs(source: &Source, code: Code) -> Option<usize> {
+    let m = source.m;
+    let (from, to) = code.body;
+    let counters = find_all(&m[from..to], RUNS.as_bytes()).filter_map(|at| read_counter(m, code.body, from + at));
+    let calls = calls_at(m, from, to).into_iter().filter(|(at, name, method)| {
+        let imported = RUN_COUNTS.contains(&name.as_str()) && !source.functions.contains_key(name);
+        let panels = name == "runs" && m[path_start(m, *at)..*at].ends_with(b"counts::");
+        !method && (imported || panels) && !is_declared(m, *at)
+    });
+    counters.chain(calls.map(|(at, ..)| at)).filter(|&at| !in_stringify(m, from, to, at)).min()
+}
+
+/// Where the name starts that holds [`RUNS`] at `at`, when it is a counter that the code in `span` reads: with `.get()`,
+/// `.with(Cell::get)` or a closure that gets its value and does not set it. `None` for a counter that the same code
+/// declares, which counts the runs of a view of the test's own.
+fn read_counter(m: &[u8], span: Span, at: usize) -> Option<usize> {
+    let ident = |from: usize| m[from..].iter().take_while(|&&c| is_ident(c)).count();
+    let end = at + RUNS.len();
+    if ident(end) > 0 {
+        return None;
+    }
+    let start = end - m[span.0..end].iter().rev().take_while(|&&c| is_ident(c)).count();
+    let declares = |keyword: usize| {
+        let declared = m[skip_ws(m, keyword + "static".len())..].strip_prefix(&m[start..end]);
+        declared.is_some_and(|rest| rest.trim_ascii_start().starts_with(b":"))
+    };
+    if words(m, b"static", span.0, span.1).into_iter().any(declares) {
+        return None;
+    }
+    let dot = skip_ws(m, end);
+    if m.get(dot) != Some(&b'.') {
+        return None;
+    }
+    let method = skip_ws(m, dot + 1);
+    let name = &m[method..method + ident(method)];
+    let open = skip_ws(m, method + name.len());
+    let close = matching(m, open).filter(|_| m[open] == b'(')?;
+    let given = norm(&m[open + 1..close]);
+    let reads = name == b"get" || name == b"with" && (given.ends_with("::get") || given.contains(".get()") && !given.contains(".set("));
+    reads.then_some(start)
+}
+
+/// Whether the test makes the app, itself or through functions of its file.
+fn makes_app(source: &Source, t: &TestFn) -> bool {
+    let m = source.m;
+    let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
+    reached(source, vec![test], usize::MAX).iter().any(|code| {
+        let calls = calls_at(m, code.body.0, code.body.1);
+        calls.iter().any(|(at, name, _)| name == "new" && m[path_start(m, *at)..*at].ends_with(b"VectorcraftApp::"))
+    })
 }
 
 /// The parts of `code` that run before what is at `at`: the code in front of it and, when it is in
@@ -344,12 +429,28 @@ fn reached(source: &Source, first: Vec<Code>, count: usize) -> Vec<Code> {
     found
 }
 
-/// Whether `code` waits for the scan of the installed fonts, or calls something that can.
-fn waits(source: &Source, code: Code) -> bool {
-    let (from, to) = code.body;
-    calls_at(source.m, from, to).iter().any(|(at, name, _)| {
-        let other = || !source.functions.contains_key(name) && ["settle", "steady"].iter().any(|part| name.contains(part));
-        (WAITS.contains(&name.as_str()) || other()) && !in_stringify(source.m, from, to, *at)
+/// Whether the code in `run` waits for the scan of the installed fonts, or calls something that can.
+fn waits(source: &Source, run: &[Code]) -> bool {
+    calls_one(source, run, |name| WAITS.contains(&name) || is_steady(source, name))
+}
+
+/// Whether the code in `run` calls a function of another file that waits for the scan and can keep the other tests from
+/// changing the fonts and the plug-ins. [`HOLDS_ONE`] are functions that hold one of the two each, so it calls both.
+fn holds_inputs(source: &Source, run: &[Code]) -> bool {
+    calls_one(source, run, |name| is_steady(source, name) && !HOLDS_ONE.contains(&name))
+        || HOLDS_ONE.iter().all(|one| calls_one(source, run, |name| name == *one))
+}
+
+/// Whether `name` is that of a function of another file with `settle` or `steady` in it.
+fn is_steady(source: &Source, name: &str) -> bool {
+    !source.functions.contains_key(name) && ["settle", "steady"].iter().any(|part| name.contains(part))
+}
+
+/// Whether the code in `run` calls a function with a name that `is` one of those asked for.
+fn calls_one(source: &Source, run: &[Code], is: impl Fn(&str) -> bool) -> bool {
+    run.iter().any(|code| {
+        let (from, to) = code.body;
+        calls_at(source.m, from, to).iter().any(|(at, name, _)| is(name) && !in_stringify(source.m, from, to, *at))
     })
 }
 
@@ -454,6 +555,68 @@ mod tests {
         ] {
             assert_eq!(found(&src), [], "{src}");
         }
+    }
+
+    /// Functions of a test file that count the runs of a view of the app.
+    const VIEW: &str = "thread_local! {\nstatic BAR_RUNS: Cell<u64> = const { Cell::new(0) };\n}\nfn count_run() {\nBAR_RUNS.with(|n| n.set(n.get() + 1));\n}\n\
+        fn bar_runs() -> u64 {\nBAR_RUNS.with(std::cell::Cell::get)\n}\n\
+        fn count_in(panel: &mut Panel, frames: usize) -> u64 {\nlet before = bar_runs();\npanel.frames(frames);\nbar_runs() - before\n}\n\
+        fn docked() -> Panel {\nlet mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), draw);\ncount_in(&mut panel, 10);\npanel\n}\n";
+
+    /// The lines of the hits in a test with `body` in the file at `path`, which has the functions in `view`.
+    fn viewed(path: &str, body: &str, view: &str) -> Vec<usize> {
+        let src = format!("#[test]\nfn t() {{\n{body}\n}}\n{view}");
+        lint_file(path, &src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "font-scan").map(|h| h.line).collect()
+    }
+
+    /// A panel over a new app, made in the test itself.
+    const PANEL: &str = "let mut panel = Panel::new(crate::VectorcraftApp::new(Session::new(), Default::default()), draw);";
+
+    #[test]
+    fn a_count_of_a_views_runs_without_a_wait_for_the_fonts_is_found() {
+        let idle = "let mut panel = docked();\nassert_eq!(count_in(&mut panel, 5), 0);";
+        assert_eq!(viewed(CANVAS, idle, VIEW), [3], "the helper counts while the scan can end");
+        for (count, line) in [
+            ("let before = bar_runs();\npanel.frame();\nassert_eq!(bar_runs(), before);", 4),
+            ("assert_eq!(runs_in(&mut panel, 5), 0);", 4),
+            ("let runs = runs_during(|| panel.frame());\nassert_eq!(runs, [0; 5]);", 4),
+            ("assert_eq!(last_pass_memo_runs(panel.ctx()).len(), 4);", 4),
+            ("let runs = crate::dock::counts::runs();\npanel.frame();\nassert_eq!(crate::dock::counts::runs(), runs);", 4),
+            ("panel.frame();\nassert_eq!(crate::panels::PROXY_RUNS\n.get(), 0);", 5),
+            ("assert_eq!(RAIL_RUNS.with(|n| n.get()), 0);", 4),
+            ("let runs = runs_in(&mut panel, 5);\nlet panel = panel.steady();\nassert_eq!(runs, 0);", 4),
+            // The scan has ended, and another test can still change the fonts.
+            ("FontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+            // Another test can still change the plug-ins.
+            ("let _fonts = steady_fonts(FontDb::global());\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+        ] {
+            assert_eq!(viewed(CANVAS, &format!("{PANEL}\n{count}"), VIEW), [line], "{count}");
+        }
+    }
+
+    #[test]
+    fn a_count_of_a_views_runs_after_a_wait_and_other_names_pass() {
+        let idle = "let mut panel = docked();\nassert_eq!(count_in(&mut panel, 5), 0);";
+        let steady = VIEW.replace(", draw);", ", draw).steady();");
+        assert_ne!(steady, VIEW, "the helper holds the fonts");
+        assert!(viewed(CANVAS, idle, &steady).is_empty());
+        for body in [
+            format!("let _steady = crate::testing::steady_inputs();\n{PANEL}\nassert_eq!(runs_in(&mut panel, 5), 0);"),
+            format!("let runs = || BAR_RUNS.with(Cell::get);\n{PANEL}\nlet panel = panel.steady();\nassert_eq!(runs(), 0);"),
+            format!("if !in_own_process(\"t\") {{\nreturn;\n}}\n{PANEL}\nFontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);"),
+            format!("if in_own_process(\"t\") {{\n{PANEL}\nFontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);\n}}"),
+            format!("let _held = (steady_fonts(FontDb::global()), steady_plugins());\n{PANEL}\nassert_eq!(runs_in(&mut panel, 5), 0);"),
+            format!("{PANEL}\nBAR_RUNS.with(|n| n.set(0));\ncount_run();\nassert!(list.len() < MAX_RUNS);"),
+            format!("{PANEL}\nassert_eq!(BAR_RUNS_SEEN.get(), 0);\nassert_eq!(line.runs(), 2);"),
+            format!("{PANEL}\nassert_eq!(stringify!(BAR_RUNS.get()), text());"),
+            // The test counts the runs of a view of its own.
+            format!("thread_local! {{\nstatic RUNS: Cell<u32> = const {{ Cell::new(0) }};\n}}\n{PANEL}\nassert_eq!(RUNS.get(), 0);"),
+            // A function of another file makes the app, and waits or not.
+            "let mut panel = panel(\"color\");\nassert_eq!(runs_in(&mut panel, 5), 0);".to_owned(),
+        ] {
+            assert!(viewed(CANVAS, &body, VIEW).is_empty(), "{body}");
+        }
+        assert!(viewed("crates/tools/src/circle/tests.rs", idle, VIEW).is_empty(), "a crate without the app");
     }
 
     /// Functions of a test file that send events of the pointer and ask for the box of the object under it.

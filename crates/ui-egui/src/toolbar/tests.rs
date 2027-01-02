@@ -1048,6 +1048,7 @@ fn settled_two_columns(app: &mut VectorcraftApp, ctx: &egui::Context) -> f64 {
 /// The Tools rail and Color panel show live shortcut hints, including after the rail has begun replaying.
 #[test]
 fn proxy_tips_follow_changed_and_removed_shortcuts() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     app.run("window.panel", json!({"panel": "color"})).unwrap();
     let ctx = reader();
@@ -1102,6 +1103,7 @@ fn proxy_tips_follow_changed_and_removed_shortcuts() {
 /// canvas included, and the replayed controls still show and still take clicks.
 #[test]
 fn idle_and_canvas_hover_frames_replay_the_controls_under_the_tools() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     let ctx = reader();
     let mut t = settled_two_columns(&mut app, &ctx);
@@ -1379,6 +1381,7 @@ fn a_right_click_on_the_selection_tool_opens_its_settings() {
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
 #[test]
 fn a_new_drawing_mode_runs_only_the_mode_buttons() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     let ctx = reader();
     let mut t = settled_two_columns(&mut app, &ctx);
@@ -1402,6 +1405,7 @@ fn a_new_drawing_mode_runs_only_the_mode_buttons() {
 /// A new last solid color runs the chips alone, and the Color chip paints it.
 #[test]
 fn a_new_last_color_runs_only_the_chips() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     let ctx = reader();
     let t = settled_two_columns(&mut app, &ctx);
@@ -1434,6 +1438,7 @@ fn a_new_last_color_runs_only_the_chips() {
 /// A new fill or stroke, or a swap of the active proxy, runs the Fill/Stroke proxy alone.
 #[test]
 fn a_new_proxy_paint_runs_only_the_proxy() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     let ctx = reader();
     let mut t = settled_two_columns(&mut app, &ctx);
@@ -1457,6 +1462,7 @@ fn a_new_color_profile_runs_the_chips_and_the_proxy() {
     if !crate::testing::in_own_process("toolbar::tests::a_new_color_profile_runs_the_chips_and_the_proxy") {
         return;
     }
+    let _steady = crate::testing::steady_inputs();
     let mut app = app_with(200, 200);
     let ctx = reader();
     let mut t = settled_two_columns(&mut app, &ctx);

@@ -68,9 +68,9 @@ const PREFERENCES: &[(&[u8], &str)] = &[(b"\"hyphenationExceptions\"", "\"\""), 
 /// and the interface's.
 const SESSION_CRATES: &[&str] = &["crates/engine", "crates/ui-egui"];
 
-/// The functions of the engine that count a change of the fonts or the Language packs. The documents
+/// The functions of the engine and of the text crate that count a change of the fonts or the Language packs. The documents
 /// of every session in the process are laid out again after it.
-const RAISERS: &[&str] = &["fonts_changed", "packs_changed", "packs::set_backend"];
+const RAISERS: &[&str] = &["fonts_changed", "packs_changed", "packs::set_backend", "change_language_packs"];
 
 /// The method of the font database that adds fonts for a document. The engine counts a change when
 /// that document lets go of them.
@@ -811,6 +811,8 @@ mod tests {
             ("let _steady = steady_fonts(db);\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();", 4),
             ("let _turn = packs_lock();\npacks::set_backend(Some(fake));", 4),
             ("let _turn = packs_lock();\npacks::set_backend(packs::backend());", 4),
+            ("let changing = std::thread::spawn(|| vectorcraft_text::hyphen::change_language_packs(|| ()));", 3),
+            ("use vectorcraft_text::hyphen::change_language_packs;\nchange_language_packs(|| ());", 4),
             ("let loaded = run(&mut s, \"text.useDocumentFonts\", json!({}));", 3),
             ("s.execute(\"command.batch\", &json!({\"commands\": [{\"command\": \"text.rescanFonts\"}]})).unwrap();", 3),
             ("s.execute(\"prefs.set\", &json!({\"key\": \"fontsFolder\", \"value\": dir})).unwrap();", 3),

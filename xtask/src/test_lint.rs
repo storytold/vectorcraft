@@ -167,8 +167,8 @@
 //!   differ when a second passes between them ([`document_date`]).
 //! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
 //!   date ([`export_date`]).
-//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
-//!   fonts, whose end adds one, or that moves the pointer and asks for the object under it without
+//! - `font-scan`: a test that counts the app's builds or the runs of a memoized view without a wait
+//!   for the scan of the installed fonts, whose end adds one, or that moves the pointer and asks for the object under it without
 //!   that wait ([`font_scan`]).
 //! - `shared-state`: a test that changes a setting of the whole process, other than the color
 //!   settings, without a lock or a process of its own, or the fonts or Language packs in an engine
@@ -1242,10 +1242,10 @@ impl Rule {
                 "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
             }
             Rule::FontScan => {
-                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read. A test that moves the pointer and asks what is under it calls `wait_for_installed()` before the move"
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read. A test that counts the runs of a view makes its panel with `Panel::new(…).steady()`, or holds `crate::testing::steady_inputs()`, before the frames that settle it. A test that moves the pointer and asks what is under it calls `wait_for_installed()` before the move"
             }
             Rule::SharedState => {
-                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate needs the process of its own"
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process. No lock holds back the tests that compare document revisions, so a change of the fonts or Language packs in an engine crate or the interface needs the process of its own"
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"

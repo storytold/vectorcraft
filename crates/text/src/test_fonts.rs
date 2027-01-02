@@ -179,7 +179,6 @@ pub(crate) fn font_change() -> FontChange {
     }
     let holder = STEADY.with(std::cell::Cell::get) > 0;
     let mut s = steadiness();
-    #[cfg(test)]
     font_changers().push(std::thread::current().id());
     s.waiting += 1;
     s.holders_waiting += usize::from(holder);
@@ -205,10 +204,15 @@ pub(crate) fn font_changes_held_back() -> bool {
 }
 
 /// The threads that have asked to change a font database's generation ([`font_change`]).
-#[cfg(test)]
 pub(crate) fn font_changers() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>> {
     static CHANGERS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
     CHANGERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the thread `id` has asked to change the fonts, the hyphenation exceptions or the Language
+/// packs: the change has been made, or waits for the [`SteadyFonts`] that other threads hold.
+pub fn font_change_asked(id: std::thread::ThreadId) -> bool {
+    font_changers().contains(&id)
 }
 
 /// What a thread asked the gate for: its first [`SteadyFonts`] or a [`FontChange`].
