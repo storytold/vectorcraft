@@ -7,12 +7,7 @@ use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 
 use super::COMMAND;
 use crate::Session;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
+use crate::tests::{calls::undo_len, links::session};
 
 fn ellipse(s: &mut Session, x: f64, y: f64, w: f64, h: f64, rotation: f64) -> u64 {
     let id = s.execute("shape.ellipse", &json!({"x": x, "y": y, "width": w, "height": h, "rotation": rotation})).unwrap()["id"].as_u64().unwrap();
@@ -22,10 +17,6 @@ fn ellipse(s: &mut Session, x: f64, y: f64, w: f64, h: f64, rotation: f64) -> u6
 
 fn circle(s: &mut Session, cx: f64, cy: f64, r: f64) -> u64 {
     ellipse(s, cx - r, cy - r, 2.0 * r, 2.0 * r, 0.0)
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn count(s: &Session) -> usize {
@@ -42,9 +33,9 @@ fn drawn(s: &Session, id: &Value) -> (Point, f64) {
 }
 
 fn refused(s: &mut Session, p: Value) -> String {
-    let (steps, objects) = (undo_steps(s), count(s));
+    let (steps, objects) = (undo_len(s), count(s));
     let e = s.execute(COMMAND, &p).unwrap_err().to_string();
-    assert_eq!((undo_steps(s), count(s)), (steps, objects), "{p} changed the document");
+    assert_eq!((undo_len(s), count(s)), (steps, objects), "{p} changed the document");
     e
 }
 
@@ -54,12 +45,12 @@ fn two_circles_and_a_radius_draw_every_circle_as_one_step() {
     let a = circle(&mut s, 100.0, 100.0, 10.0);
     let b = circle(&mut s, 130.0, 100.0, 10.0);
     s.execute("paint.setFill", &json!({"color": "#12ab34"})).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(COMMAND, &json!({"ids": [a, b], "radius": 20})).unwrap();
     assert_eq!(r["found"], 6);
     let ids = r["ids"].as_array().unwrap().clone();
     assert_eq!(ids.len(), 6);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(count(&s), 8);
     let st = s.doc().unwrap();
     assert_eq!(st.selection.objects.len(), 6);

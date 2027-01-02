@@ -6,13 +6,10 @@ use vectorcraft_addons::testing::angle::own_angle;
 use vectorcraft_graph::testing::SERIES_COUNT_SCANS;
 
 use super::fold_angles;
+use crate::tests::calls::undo_len;
 use crate::*;
 
 include!("../../../../tests/support/cmd/addons/packaging/angle/tests.rs");
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 fn err(s: &mut Session, p: Value) -> String {
     s.execute(SET, &p).unwrap_err().to_string()
@@ -29,18 +26,18 @@ fn stored(s: &Session, id: u64) -> Option<String> {
 fn set_fold_angle_keeps_the_angle_on_the_line_and_reset_takes_it_away() {
     let mut s = session();
     let (_, creases) = tray(&mut s);
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute(SET, &json!({"angle": 45, "ids": [creases[0]]})).unwrap();
     assert_eq!((r["changed"].as_u64(), r["skipped"].as_u64(), &r["ids"]), (Some(1), Some(0), &json!([creases[0]])), "{r}");
     assert_eq!(stored(&s, creases[0]).as_deref(), Some("45"));
-    assert_eq!(steps(&s), before + 1, "one undo step");
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
     // The same angle again changes nothing and records no undo step.
     let r = s.execute(SET, &json!({"angle": 45.0, "ids": [creases[0]]})).unwrap();
     assert_eq!(r["changed"].as_u64(), Some(0));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // An angle is kept to the millionth of a degree, so one closer to 45 than that is 45.
     let r = s.execute(SET, &json!({"angle": 45.00000001, "ids": [creases[0]]})).unwrap();
-    assert_eq!((r["changed"].as_u64(), steps(&s)), (Some(0), before + 1), "{r}");
+    assert_eq!((r["changed"].as_u64(), undo_len(&s)), (Some(0), before + 1), "{r}");
     s.execute(SET, &json!({"angle": 179.99999998, "ids": [creases[3]]})).unwrap();
     assert_eq!(stored(&s, creases[3]).as_deref(), Some("180"));
     s.execute("edit.undo", &json!({})).unwrap();
@@ -53,9 +50,9 @@ fn set_fold_angle_keeps_the_angle_on_the_line_and_reset_takes_it_away() {
     assert_eq!(r["changed"].as_u64(), Some(2), "the line without an angle of its own is unchanged: {r}");
     assert_eq!((stored(&s, creases[0]), stored(&s, creases[1])), (None, None));
     // Nothing left to reset: no undo step.
-    let at = steps(&s);
+    let at = undo_len(&s);
     let r = s.execute(SET, &json!({"reset": true, "ids": [creases[0]]})).unwrap();
-    assert_eq!((r["changed"].as_u64(), steps(&s)), (Some(0), at));
+    assert_eq!((r["changed"].as_u64(), undo_len(&s)), (Some(0), at));
     // Undo brings the angle back.
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(stored(&s, creases[0]).as_deref(), Some("45"));
@@ -66,7 +63,7 @@ fn bad_angles_and_targets_are_refused() {
     let mut s = session();
     let (outline, creases) = tray(&mut s);
     let plain = path(&mut s, "M10 10 L50 50");
-    let before = steps(&s);
+    let before = undo_len(&s);
     let ids = json!([creases[0]]);
     assert!(err(&mut s, json!({"ids": ids})).contains("missing `angle`"));
     assert!(err(&mut s, json!({"angle": 30, "reset": true, "ids": ids})).contains("not both"));
@@ -80,7 +77,7 @@ fn bad_angles_and_targets_are_refused() {
     // An id of no object is named as such, alone or beside a crease.
     assert!(err(&mut s, json!({"angle": 30, "ids": [999_999]})).contains("no such object id 999999"));
     assert!(err(&mut s, json!({"angle": 30, "ids": [creases[0], 999_999]})).contains("no such object id 999999"));
-    assert_eq!(steps(&s), before, "no refusal records an undo step");
+    assert_eq!(undo_len(&s), before, "no refusal records an undo step");
     // The ends of the range are allowed; cut lines and plain paths among fold lines are skipped.
     let r = s.execute(SET, &json!({"angle": -180, "ids": [creases[0], outline, plain]})).unwrap();
     assert_eq!((r["changed"].as_u64(), r["skipped"].as_u64(), &r["ids"]), (Some(1), Some(2), &json!([creases[0]])), "{r}");
@@ -262,9 +259,9 @@ fn an_angle_stored_as_other_text_for_the_same_number_is_unchanged() {
         Ok(())
     })
     .unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute(SET, &json!({"angle": 45, "ids": [creases[0]]})).unwrap();
-    assert_eq!((r["changed"].as_u64(), steps(&s)), (Some(0), before), "{r}");
+    assert_eq!((r["changed"].as_u64(), undo_len(&s)), (Some(0), before), "{r}");
     assert_eq!(stored(&s, creases[0]).as_deref(), Some("45.0"));
     s.execute(SET, &json!({"reset": true, "ids": [creases[0]]})).unwrap();
     assert_eq!(stored(&s, creases[0]), None);

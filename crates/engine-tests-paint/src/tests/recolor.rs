@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::Node;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::cmd::color_value;
 use crate::*;
@@ -973,10 +974,6 @@ fn inked(s: &mut Session, color: Color, kind: &str, tint: f64) -> [NodeId; 2] {
     })
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 /// Recoloring one color leaves the ink of the row not touched as it is: the spot swatch's art keeps
 /// its color, link and tint, at 100% and at a tint finer than its color key.
 #[test]
@@ -1016,12 +1013,12 @@ fn colors_mapped_to_themselves_change_nothing() {
         let listed = run(&mut s, "recolor.colors", json!({}))["colors"].clone();
         let map: Vec<Value> = listed.as_array().unwrap().iter().map(|c| json!({"from": [c["key"]], "to": c["key"]})).collect();
         assert_eq!(map.len(), 2, "the ink and its tint: {listed}");
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         for method in ["exact", "preserveTints", "scaleTints", "tintsShades", "hueShift"] {
             let r = run(&mut s, "recolor.apply", json!({"map": map, "method": method}));
             assert_eq!(r["changed"], 0, "{method} {color:?}: {r}");
             assert_eq!(paints(&s), before, "{method} {color:?}");
-            assert_eq!(undo_steps(&s), undo, "{method} {color:?}: no undo step");
+            assert_eq!(undo_len(&s), undo, "{method} {color:?}: no undo step");
         }
     }
 }
@@ -1049,13 +1046,13 @@ fn an_untouched_gradient_stop_keeps_its_swatch() {
     let listed = run(&mut s, "recolor.colors", json!({}))["colors"].clone();
     let map: Vec<Value> = listed.as_array().unwrap().iter().map(|c| json!({"from": [c["key"]], "to": c["key"]})).collect();
     let key = vectorcraft_color::recolor::ColorKey::of(&ink).to_string();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for params in [json!({"map": map}), json!({"map": map, "group": "Inks", "groupColors": [key]})] {
         let r = run(&mut s, "recolor.apply", params);
         assert_eq!(r["changed"], 0, "{r}");
         assert_eq!(paint(&s), before);
         assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(ink), "the swatch is not rounded");
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
 }
 
@@ -1094,12 +1091,12 @@ fn art_linked_to_its_rows_swatch_already_changes_nothing() {
     select_all(&mut s);
     let from: Vec<String> = ink.map(|id| vectorcraft_color::recolor::ColorKey::of(&fill(&s, id)).to_string()).to_vec();
     let row = json!([{"from": from, "to": from[0], "swatch": {"name": "Ink"}}]);
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for params in [json!({"map": row, "method": "scaleTints"}), json!({"map": row, "method": "scaleTints", "limitTo": "document"})] {
         let r = run(&mut s, "recolor.apply", params);
         assert_eq!(r["changed"], 0, "{r}");
         assert_eq!(ink.map(|id| solid(&s, id)), before);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
     // Exact makes the tint the full ink, and a row tint makes the full ink a tint.
     run(&mut s, "recolor.apply", json!({"map": row}));
@@ -1219,12 +1216,12 @@ fn a_global_adjust_with_no_effect_keeps_the_link_to_the_groups_swatch() {
     let before = ids.map(|id| solid(&s, id));
     let key = before.each_ref().map(|p| vectorcraft_color::recolor::ColorKey::of(&p.0).to_string());
     run(&mut s, "select.set", json!({"ids": ids.map(|id| id.0)}));
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let params = json!({"map": [{"from": key, "to": key[0]}], "method": "hueShift", "group": "Inks", "globalAdjust": {"brightness": 50}});
     let r = run(&mut s, "recolor.apply", params);
     assert_eq!(r["changed"], 0, "{r}");
     assert_eq!(ids.map(|id| solid(&s, id)), before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// With `model` "document" and a Global Adjust, one new color given to a row and to the group's

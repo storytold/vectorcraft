@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::live::{self, EnvelopeMap};
 use vectorcraft_doc::{EnvelopeKind, Node, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::meshedit::EditPoints;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
@@ -163,10 +164,6 @@ fn kind(s: &Session, e: NodeId) -> EnvelopeKind {
         NodeKind::Envelope { kind, .. } => *kind,
         k => panic!("{k:?}"),
     }
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// Moving a point of a warp envelope makes it a mesh envelope on the warp's grid with that point

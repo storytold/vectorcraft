@@ -2,15 +2,10 @@
 //! next tool's drag starts from a document without it and takes nothing over.
 
 use serde_json::json;
+use vectorcraft_engine_test_support::session;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn send(s: &mut Session, kind: PointerKind, x: f64, y: f64) {
     s.pointer(&PointerEvent::new(kind, x, y), ViewInfo::default()).unwrap();

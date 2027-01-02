@@ -6,15 +6,10 @@ use std::collections::BTreeSet;
 use craft_geom::{AnchorKind, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine_test_support::{calls::undo_len, links::session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::{Session, ViewInfo};
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 fn line(s: &mut Session, pts: &[(f64, f64)]) -> NodeId {
     let anchors: Vec<Value> = pts.iter().map(|(x, y)| json!({"x": x, "y": y})).collect();
@@ -25,17 +20,13 @@ fn path(s: &Session, id: NodeId) -> PathData {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 /// Each of `bad` is refused and leaves the document as it was.
 fn refuses(s: &mut Session, cmd: &str, bad: &[Value]) {
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(s));
     for p in bad {
         assert!(s.execute(cmd, p).is_err(), "{cmd} {p}");
     }
-    assert_eq!(steps(s), n, "{cmd}");
+    assert_eq!(undo_len(s), n, "{cmd}");
     assert!(*s.doc().unwrap().doc == *before, "{cmd} changed the document");
 }
 
@@ -47,10 +38,10 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
 fn append_adds_a_straight_or_curved_segment() {
     let mut s = session();
     let id = line(&mut s, &[(0.0, 100.0), (100.0, 100.0)]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.pen.append", &json!({"id": id.0, "x": 150, "y": 150, "segment": "curved"})).unwrap();
     assert_eq!(r["anchor"], json!(2));
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     let sp = &path(&s, id).subpaths[0];
     // The curve leaves (100, 100) along the straight segment before it.
     let a = sp.anchors[1];
@@ -91,11 +82,11 @@ fn append_adds_a_straight_or_curved_segment() {
 fn close_makes_the_closing_segment_straight_or_curved() {
     let mut s = session();
     let id = line(&mut s, &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     s.execute("addon.pen.close", &json!({"id": id.0, "segment": "curved"})).unwrap();
     let sp = &path(&s, id).subpaths[0];
     assert!(sp.closed && !sp.segment_is_line(2));
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("addon.pen.close", &json!({"id": id.0, "segment": "straight"})).unwrap();
     assert!(path(&s, id).subpaths[0].segment_is_line(2));
@@ -107,16 +98,16 @@ fn close_makes_the_closing_segment_straight_or_curved() {
 fn segment_switches_between_straight_and_curved() {
     let mut s = session();
     let id = line(&mut s, &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute("addon.pen.segment", &json!({"id": id.0, "segment": 1, "curved": true})).unwrap();
     assert_eq!(r["changed"], json!(true));
     assert!(!path(&s, id).subpaths[0].segment_is_line(1));
     s.execute("addon.pen.segment", &json!({"id": id.0, "segment": 1, "curved": false})).unwrap();
     assert!(path(&s, id).subpaths[0].segment_is_line(1));
-    assert_eq!(steps(&s), n + 2);
+    assert_eq!(undo_len(&s), n + 2);
     // Already straight: no step.
     let r = s.execute("addon.pen.segment", &json!({"id": id.0, "segment": 1, "curved": false})).unwrap();
-    assert_eq!((r["changed"].clone(), steps(&s)), (json!(false), n + 2));
+    assert_eq!((r["changed"].clone(), undo_len(&s)), (json!(false), n + 2));
     refuses(
         &mut s,
         "addon.pen.segment",
@@ -135,11 +126,11 @@ fn remove_point_keeps_the_shape_or_deletes_plainly() {
     let e = NodeId(s.execute("shape.ellipse", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
     s.execute("object.path.addAnchorPoints", &json!({})).unwrap();
     let before = path(&s, e);
-    let n = steps(&s);
+    let n = undo_len(&s);
     s.execute("addon.pen.removePoint", &json!({"id": e.0, "anchor": 1})).unwrap();
     let after = path(&s, e);
     assert_eq!(after.anchor_count(), 7);
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     // The outline barely moved: its bounds are the circle's.
     let (b0, b1) = (before.bounds().unwrap(), after.bounds().unwrap());
     assert!((b0.width() - b1.width()).abs() < 2.0 && (b0.height() - b1.height()).abs() < 2.0, "{b0:?} {b1:?}");
@@ -172,13 +163,13 @@ fn remove_point_keeps_the_shape_or_deletes_plainly() {
 fn toggle_point_and_reshape() {
     let mut s = session();
     let id = line(&mut s, &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute("addon.pen.togglePoint", &json!({"id": id.0, "anchor": 1})).unwrap()["smooth"], json!(true));
     let smooth = path(&s, id).subpaths[0].anchors[1];
     assert_eq!(s.execute("addon.pen.togglePoint", &json!({"id": id.0, "anchor": 1})).unwrap()["smooth"], json!(false));
     let corner = path(&s, id).subpaths[0].anchors[1];
     assert_eq!((corner.h_in, corner.h_out), (smooth.h_in, smooth.h_out), "nothing moved");
-    assert_eq!(steps(&s), n + 2);
+    assert_eq!(undo_len(&s), n + 2);
     refuses(&mut s, "addon.pen.togglePoint", &[json!({"id": id.0, "anchor": 9}), json!({"id": id.0, "anchor": 1, "ratio": 2})]);
     // The grabbed point follows the drag.
     let l = line(&mut s, &[(0.0, 200.0), (100.0, 200.0)]);
@@ -208,7 +199,7 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     let mut s = session();
     let id = line(&mut s, &[(3_999_800.0, 0.0), (3_999_999.0, 50.0), (3_999_999.0, 300.0)]);
     s.execute("select.none", &json!({})).unwrap();
-    let (before, n) = (path(&s, id), steps(&s));
+    let (before, n) = (path(&s, id), undo_len(&s));
     for (command, params) in [
         ("addon.pen.togglePoint", json!({"id": id.0, "anchor": 1})),
         ("addon.pen.segment", json!({"id": id.0, "segment": 1, "curved": true})),
@@ -216,7 +207,7 @@ fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("coordinates out of range"), "{command}: {error}");
-        assert_eq!((path(&s, id), steps(&s)), (before.clone(), n), "{command}");
+        assert_eq!((path(&s, id), undo_len(&s)), (before.clone(), n), "{command}");
     }
 }
 
@@ -235,9 +226,9 @@ fn the_panel_commands_set_the_next_segment_and_close_or_join() {
         sel.anchors.insert(b, BTreeSet::from([(0, 0)]));
     })
     .unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     s.execute("addon.pen.closeJoin", &json!({})).unwrap();
-    assert_eq!(steps(&s), n + 1);
+    assert_eq!(undo_len(&s), n + 1);
     assert!(s.doc().unwrap().doc.node(b).is_none() || s.doc().unwrap().doc.node(a).is_none(), "one path is left");
     // Otherwise the selected open paths close.
     let c = line(&mut s, &[(0.0, 100.0), (100.0, 100.0), (100.0, 200.0)]);
@@ -293,7 +284,7 @@ fn only_path(s: &Session) -> (NodeId, PathData) {
 fn the_tool_draws_a_path_one_step_per_anchor_and_closes_it() {
     let mut s = session();
     s.select_tool("smartPen", view()).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     gesture(&mut s, &[(50.0, 50.0)], Mods::default());
     gesture(&mut s, &[(150.0, 50.0)], Mods::default());
     s.execute("addon.pen.nextSegment", &json!({"curved": true})).unwrap();
@@ -311,14 +302,14 @@ fn the_tool_draws_a_path_one_step_per_anchor_and_closes_it() {
     assert!(path(&s, id).subpaths[0].segment_is_line(2));
     gesture(&mut s, &[(50.0, 50.0)], Mods::default());
     assert!(path(&s, id).subpaths[0].closed);
-    assert_eq!(steps(&s), n + 6, "one step per anchor, the Tab and the close");
+    assert_eq!(undo_len(&s), n + 6, "one step per anchor, the Tab and the close");
     // Edits with the same tool: a drag on an anchor moves it, Alt-click removes one keeping the shape.
     s.select(|_, sel| sel.set([id])).unwrap();
     gesture(&mut s, &[(150.0, 50.0), (160.0, 40.0)], Mods::default());
     assert_eq!(path(&s, id).subpaths[0].anchors[1].p, Point::new(160.0, 40.0));
     gesture(&mut s, &[(160.0, 40.0)], Mods { alt: true, ..Mods::default() });
     assert_eq!(path(&s, id).subpaths[0].anchors.len(), 3);
-    assert_eq!(steps(&s), n + 8);
+    assert_eq!(undo_len(&s), n + 8);
 }
 
 /// #6634: the tool's closing drag on the first anchor sets that anchor's incoming handle to the

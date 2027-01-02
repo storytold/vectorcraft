@@ -256,12 +256,12 @@ fn refusing_a_perspective_move_keeps_an_older_envelope_in_a_turned_key_unchanged
     // Put the stored box 10 points from the right plane's vanishing point, at (104, 360) to (774, 400).
     n.transform(Affine::translate((104.0, 360.0)) * Affine::scale_non_uniform(670.0 / 60.0, 2.0) * Affine::translate((-220.0, -240.0)), false);
     set_attachment(n, Plane::Right, 0.0);
-    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     assert_ne!(before.corner_placement(e), Affine::IDENTITY);
     let p = json!({"ids": [e.0], "from": [584, 380], "to": [551, 380], "snap": false});
     let error = s.execute("perspective.move", &p).unwrap_err();
     assert!(error.to_string().contains("would cross the horizon"), "{error}");
-    assert_eq!((s.doc().unwrap().doc.clone(), undo_steps(&s)), (before, steps));
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), (before, steps));
 }
 
 /// Resizing only a Repeater's boundary leaves its source envelope without axes.

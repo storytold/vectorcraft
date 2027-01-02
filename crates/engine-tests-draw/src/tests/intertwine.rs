@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Node};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_render::Rendered;
 
 use super::previewbounds::{steady_live_inputs, with_steady_reads};
@@ -922,10 +923,6 @@ fn kids(s: &Session, g: NodeId) -> Vec<NodeId> {
 
 fn rows(s: &mut Session, ids: &[NodeId], target: NodeId, place: &str, copy: bool) -> Result<Value> {
     s.execute("layer.move", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "target": target.0, "place": place, "copy": copy}))
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn has_areas(s: &Session, id: NodeId) -> bool {

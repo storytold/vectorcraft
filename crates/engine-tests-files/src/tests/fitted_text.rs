@@ -5,6 +5,7 @@ use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::fitted_text::{FittedPath, fitted};
 use vectorcraft_doc::{Node, NodeKind, TextKind, TextObject};
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -12,12 +13,6 @@ use crate::*;
 const FIT: &str = "type.fitTextToPath";
 const DISTANCE: &str = "type.pathTextDistance";
 const BREAK: &str = "type.breakPathText";
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn made(s: &mut Session, command: &str, params: Value) -> NodeId {
     NodeId(s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))["id"].as_u64().unwrap())
@@ -67,18 +62,14 @@ fn origins(s: &Session, id: NodeId) -> Vec<Point> {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| t.xf * g.origin).collect()
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.05
 }
 
 fn error(s: &mut Session, command: &str, params: Value) -> String {
-    let before = steps(s);
+    let before = undo_len(s);
     let e = s.execute(command, &params).expect_err(&params.to_string()).to_string();
-    assert_eq!(steps(s), before, "{params}");
+    assert_eq!(undo_len(s), before, "{params}");
     e
 }
 
@@ -92,9 +83,9 @@ fn text_goes_along_a_path_in_a_group_with_it() {
     let id = words(&mut s, "Along");
     s.execute("text.setStyle", &json!({"ids": [id.0], "size": 18})).unwrap();
     let (looks, runs) = (node(&s, path).appearance.clone(), text(&s, id).runs.clone());
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute(FIT, &json!({"id": id.0, "path": path.0, "distance": 10, "start": 0.25})).unwrap();
-    assert_eq!((steps(&s), &r["text"], &r["path"], &r["distance"]), (before + 1, &json!(id.0), &json!(path.0), &json!(10.0)));
+    assert_eq!((undo_len(&s), &r["text"], &r["path"], &r["distance"]), (before + 1, &json!(id.0), &json!(path.0), &json!(10.0)));
     let group = NodeId(r["id"].as_u64().unwrap());
     assert_eq!(s.doc().unwrap().selection.objects, [group]);
     let members: Vec<NodeId> = node(&s, group).children().unwrap().iter().map(|n| n.id).collect();
@@ -182,12 +173,12 @@ fn fitting_the_text_again_selects_its_group() {
     let path = line(&mut s);
     let id = words(&mut s, "Again");
     let group = made(&mut s, FIT, json!({"id": id.0, "path": path.0}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     for (distance, added) in [(0, 0), (4, 1), (4, 1)] {
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(made(&mut s, FIT, json!({"path": path.0, "distance": distance})), group);
         assert_eq!(s.doc().unwrap().selection.objects, [group], "{distance}");
-        assert_eq!(steps(&s), before + added, "{distance}");
+        assert_eq!(undo_len(&s), before + added, "{distance}");
     }
 }
 
@@ -294,9 +285,9 @@ fn text_moves_from_one_path_to_another() {
     let group = made(&mut s, FIT, json!({"id": id.0, "path": first.0}));
     let same = made(&mut s, FIT, json!({"ids": [group.0], "path": first.0, "distance": 4}));
     assert_eq!((same, record(&s, id).unwrap().distance), (group, 4.0));
-    let before = steps(&s);
+    let before = undo_len(&s);
     let new = made(&mut s, FIT, json!({"id": id.0, "path": second.0}));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let d = &s.doc().unwrap().doc;
     assert!(new != group && d.node(group).is_none());
     assert_eq!((d.parent_of(first), d.parent_of(id), d.parent_of(second)), (d.parent_of(new), Some(new), Some(new)));
@@ -309,13 +300,13 @@ fn the_distance_changes_and_the_brackets_stay_beside_the_path() {
     let path = line(&mut s);
     let id = words(&mut s, "Along");
     let group = made(&mut s, FIT, json!({"id": id.0, "path": path.0, "start": 0.25}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute(DISTANCE, &json!({"distance": -12})).unwrap();
     assert_eq!(r, json!({"ids": [id.0], "distance": -12.0}));
     let at = origins(&s, id)[0];
     assert!(near(at.x, 200.0) && near(at.y, 312.0), "{at:?}");
     s.execute(DISTANCE, &json!({"ids": [group.0], "distance": -12})).unwrap();
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // Type on a Path Options › Flip puts the text on the other side, and it still follows there.
     s.execute("type.pathOptions", &json!({"ids": [id.0], "flip": true})).unwrap();
     s.execute("object.move", &json!({"ids": [path.0], "dx": 0, "dy": 10})).unwrap();
@@ -332,9 +323,9 @@ fn break_apart_undoes_it() {
     let group = made(&mut s, FIT, json!({"id": id.0, "path": path.0, "distance": 10, "start": 0.25}));
     let other = words(&mut s, "Other");
     s.execute(FIT, &json!({"id": other.0, "path": path.0, "distance": -20})).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute(BREAK, &json!({"ids": [id.0]})).unwrap();
-    assert_eq!((steps(&s), &r["texts"], &r["paths"]), (before + 1, &json!([id.0]), &json!([path.0])));
+    assert_eq!((undo_len(&s), &r["texts"], &r["paths"]), (before + 1, &json!([id.0]), &json!([path.0])));
     assert!(matches!(text(&s, id).kind, TextKind::Point) && record(&s, id).is_none());
     let at = origins(&s, id)[0];
     assert!(near(at.x, 200.0) && near(at.y, 290.0), "{at:?}");
@@ -494,10 +485,10 @@ fn the_tools_place_the_text_and_change_it() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute(FIT, &json!({})).unwrap();
     assert_eq!(s.tool_id(), "fitTextToPath");
-    let before = steps(&s);
+    let before = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Move, 400.0, 200.0), v).unwrap();
     drag(&mut s, Point::new(400.0, 180.0), Point::new(400.0, 180.0));
-    assert_eq!((s.tool_id(), steps(&s)), ("selection", before + 1));
+    assert_eq!((s.tool_id(), undo_len(&s)), ("selection", before + 1));
     assert!(near(record(&s, id).unwrap().distance, 20.0) && record(&s, id).unwrap().path == path);
     // The lowest point of the "d", away from the brackets, dragged 15 pt away from the center.
     let center = Point::new(400.0, 300.0);
@@ -507,7 +498,7 @@ fn the_tools_place_the_text_and_change_it() {
     let on = points.min_by(|a, b| a.distance(center).total_cmp(&b.distance(center))).unwrap();
     let out = (on - center) / on.distance(center);
     drag(&mut s, on, on + out * 15.0);
-    assert_eq!(steps(&s), before + 2);
+    assert_eq!(undo_len(&s), before + 2);
     assert!(near(record(&s, id).unwrap().distance, 35.0), "{:?}", record(&s, id));
     assert!(near(track(&s, id).width(), 270.0));
     // Direct Selection's handle stands past the end of the text.
@@ -515,7 +506,7 @@ fn the_tools_place_the_text_and_change_it() {
     s.select_tool("directSelection", v).unwrap();
     let handle = s.overlays(v).into_iter().find_map(|o| if let vectorcraft_tools::Overlay::Handle { p, .. } = o { Some(p) } else { None }).unwrap();
     drag(&mut s, handle, craft_geom::Affine::rotate_about(0.1, center) * handle);
-    assert_eq!(steps(&s), before + 3);
+    assert_eq!(undo_len(&s), before + 3);
     let tracking = text(&s, id).runs[0].style.tracking;
     // 13.5 pt over five 12 pt letters.
     assert!((tracking - 225.0).abs() < 3.0, "{tracking}");
@@ -531,10 +522,10 @@ fn escape_places_nothing() {
     s.select_tool("pen", v).unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute(FIT, &json!({})).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     s.pointer(&PointerEvent::new(PointerKind::Move, 400.0, 200.0), v).unwrap();
     let asked = s.tool_key(vectorcraft_tools::ToolKey::Escape, Mods::default(), v).unwrap();
     switch(&mut s, asked);
-    assert_eq!((s.tool_id(), steps(&s)), ("pen", before));
+    assert_eq!((s.tool_id(), undo_len(&s)), ("pen", before));
     assert!(matches!(text(&s, id).kind, TextKind::Point));
 }

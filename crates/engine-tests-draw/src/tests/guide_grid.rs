@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::guide_grid::LOCKED;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -44,10 +45,6 @@ fn places(s: &Session, vertical: bool) -> Vec<f64> {
 
 fn near(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 #[test]

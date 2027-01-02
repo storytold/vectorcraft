@@ -4,6 +4,7 @@ use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::distort::perspective::{self as persp, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -348,10 +349,6 @@ fn gesture(s: &mut Session, tool: &str, pts: &[(f64, f64)], mods: Mods) -> Vec<U
 
 fn close(a: Rect, b: Rect) -> bool {
     (a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6 && (a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The positions of the anchors of path `id`.

@@ -4,6 +4,7 @@
 use crate::Session;
 use serde_json::json;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 include!("../../../../../engine/src/tests/support/cmd/addons/typetools/tests.rs");
 
@@ -35,20 +36,16 @@ fn styles(s: &Session, id: NodeId) -> Vec<(char, CharStyle)> {
     obj(s, id).runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.clone())).collect::<Vec<_>>()).collect()
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn a_straight_ramp_sizes_each_letter_and_skips_spaces() {
     let mut s = session();
     let id = text(&mut s, "ab cd");
     select(&mut s, &[id]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let out = s.execute(C, &json!({"attribute": "size", "from": 10, "to": 40})).unwrap();
     // `b` is 20 pt already: three characters change.
     assert_eq!(out, json!({"count": 3, "ids": [id.0]}));
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     let sizes: Vec<(char, f64)> = styles(&s, id).into_iter().map(|(c, st)| (c, st.size)).collect();
     assert_eq!(sizes, [('a', 10.0), ('b', 20.0), (' ', 20.0), ('c', 30.0), ('d', 40.0)], "the space keeps its size");
     assert_eq!(obj(&s, id).plain_text(), "ab cd", "the text stays live");
@@ -153,9 +150,9 @@ fn empty_text_and_only_spaces_change_nothing() {
     let mut s = session();
     let id = text(&mut s, "   ");
     select(&mut s, &[id]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(C, &json!({})).unwrap(), json!({"count": 0, "ids": []}));
-    assert_eq!(steps(&s), n, "no step");
+    assert_eq!(undo_len(&s), n, "no step");
 }
 
 #[test]
@@ -166,9 +163,9 @@ fn characters_that_already_have_the_value_are_left_out() {
     let p = json!({"attribute": "rotation", "from": 0, "to": 30});
     // The first character already has 0°.
     assert_eq!(s.execute(C, &p).unwrap(), json!({"count": 2, "ids": [id.0]}));
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     assert_eq!(s.execute(C, &p).unwrap(), json!({"count": 0, "ids": []}), "again: nothing to change");
-    assert_eq!((s.doc().unwrap().doc.clone(), steps(&s)), (before, n), "no step");
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), (before, n), "no step");
 }
 
 #[test]
@@ -176,7 +173,7 @@ fn bad_params_are_refused_without_a_change() {
     let mut s = session();
     let id = text(&mut s, "abc");
     select(&mut s, &[id]);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     for p in [
         json!({"attribute": "colour"}),
         json!({"attribute": 3}),
@@ -195,7 +192,7 @@ fn bad_params_are_refused_without_a_change() {
     ] {
         assert!(s.execute(C, &p).is_err(), "{p}");
         assert_eq!(s.doc().unwrap().doc, before, "{p}");
-        assert_eq!(steps(&s), n, "{p}");
+        assert_eq!(undo_len(&s), n, "{p}");
     }
 }
 
@@ -215,36 +212,27 @@ mod release {
     use serde_json::{Value, json};
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, Document, Justify, NodeId, NodeKind, TextKind, TextObject};
+    use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of, session};
 
     use crate::Session;
 
     const C: &str = "addon.type.releasePath";
 
-    fn session() -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-        s
-    }
-
-    fn new_id(v: &Value) -> NodeId {
-        NodeId(v["id"].as_u64().unwrap())
-    }
-
     /// 12 pt type `words` on a path along `d` (SVG path data), starting where the path is nearest
     /// `at`, selected.
     fn path_type(s: &mut Session, d: &str, at: [f64; 2], words: &str) -> NodeId {
         let pid = s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap();
-        let id = new_id(&s.execute("text.createInPath", &json!({"path": pid, "mode": "onPath", "text": words, "size": 12, "at": at})).unwrap());
+        let id = id_of(&s.execute("text.createInPath", &json!({"path": pid, "mode": "onPath", "text": words, "size": 12, "at": at})).unwrap());
         select(s, &[id]);
         id
     }
 
     fn rect(s: &mut Session, x: f64) -> NodeId {
-        new_id(&s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 20, "height": 20})).unwrap())
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 20, "height": 20})).unwrap())
     }
 
     fn point_type(s: &mut Session) -> NodeId {
-        new_id(&s.execute("text.create", &json!({"x": 40, "y": 500, "text": "point", "size": 12})).unwrap())
+        id_of(&s.execute("text.create", &json!({"x": 40, "y": 500, "text": "point", "size": 12})).unwrap())
     }
 
     fn select(s: &mut Session, ids: &[NodeId]) {
@@ -253,10 +241,6 @@ mod release {
 
     fn doc(s: &Session) -> Document {
         (*s.doc().unwrap().doc).clone()
-    }
-
-    fn steps(s: &Session) -> usize {
-        s.doc().unwrap().history.undo.len()
     }
 
     fn selected(s: &Session) -> Vec<NodeId> {
@@ -341,10 +325,10 @@ mod release {
         select(&mut s, &[id]);
         let before = text(&s, id);
         let (layer, idx) = place(&s, id);
-        let (start, n) = (doc(&s), steps(&s));
+        let (start, n) = (doc(&s), undo_len(&s));
 
         let out = s.execute(C, &json!({})).unwrap();
-        assert_eq!(steps(&s), n + 1, "one undo step");
+        assert_eq!(undo_len(&s), n + 1, "one undo step");
         let (paths, texts) = (ids(&out, "paths"), ids(&out, "texts"));
         assert_eq!((paths.len(), texts.len()), (1, 1));
         let (p, t) = (paths[0], texts[0]);
@@ -422,9 +406,9 @@ mod release {
         let b = path_type(&mut s, "M100 400 L500 400", [100.0, 400.0], "Two");
         let others = [r, pt].map(|id| s.doc().unwrap().doc.node(id).cloned().unwrap());
         select(&mut s, &[r, pt, a, b]);
-        let n = steps(&s);
+        let n = undo_len(&s);
         let out = s.execute(C, &json!({})).unwrap();
-        assert_eq!(steps(&s), n + 1, "one undo step for the whole selection");
+        assert_eq!(undo_len(&s), n + 1, "one undo step for the whole selection");
         assert_eq!((ids(&out, "paths").len(), ids(&out, "texts")), (2, vec![a, b]));
         assert_eq!([r, pt].map(|id| s.doc().unwrap().doc.node(id).cloned().unwrap()), others);
         assert_eq!(selected(&s).len(), 4, "the two paths and the two texts");
@@ -444,9 +428,9 @@ mod release {
         let r = rect(&mut s, 10.0);
         let pt = point_type(&mut s);
         select(&mut s, &[r, pt]);
-        let (before, n, sel) = (doc(&s), steps(&s), selected(&s));
+        let (before, n, sel) = (doc(&s), undo_len(&s), selected(&s));
         assert_eq!(s.execute(C, &json!({})).unwrap(), json!({"ids": [], "paths": [], "texts": []}));
-        assert_eq!((doc(&s), steps(&s), selected(&s)), (before, n, sel), "no change, no step");
+        assert_eq!((doc(&s), undo_len(&s), selected(&s)), (before, n, sel), "no change, no step");
     }
 
     #[test]
@@ -586,7 +570,7 @@ mod release {
     fn previews_cancel_and_commit() {
         let mut s = session();
         let id = path_type(&mut s, "M100 300 L500 300", [100.0, 300.0], "Preview");
-        let (start, n, sel) = (doc(&s), steps(&s), selected(&s));
+        let (start, n, sel) = (doc(&s), undo_len(&s), selected(&s));
         let count = paths_in;
         s.begin_interaction("Release Type on a Path").unwrap();
         s.preview(C, &json!({"mode": "both"})).unwrap();
@@ -597,12 +581,12 @@ mod release {
         assert_eq!(count(&s), 1);
         assert!(matches!(text(&s, id).kind, TextKind::OnPath { .. }));
         s.cancel_interaction().unwrap();
-        assert_eq!((doc(&s), steps(&s), selected(&s)), (start.clone(), n, sel), "Cancel: as it was, no step");
+        assert_eq!((doc(&s), undo_len(&s), selected(&s)), (start.clone(), n, sel), "Cancel: as it was, no step");
 
         s.begin_interaction("Release Type on a Path").unwrap();
         s.preview(C, &json!({"mode": "both"})).unwrap();
         s.commit_interaction().unwrap();
-        assert_eq!(steps(&s), n + 1, "OK: one step");
+        assert_eq!(undo_len(&s), n + 1, "OK: one step");
         assert_eq!(text(&s, id).kind, TextKind::Point);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(doc(&s), start);
@@ -612,7 +596,7 @@ mod release {
     fn bad_params_are_refused_without_a_change() {
         let mut s = session();
         path_type(&mut s, "M100 300 L500 300", [100.0, 300.0], "Bad");
-        let (before, n) = (doc(&s), steps(&s));
+        let (before, n) = (doc(&s), undo_len(&s));
         for p in [
             json!({"mode": "all"}),
             json!({"mode": 1}),
@@ -623,7 +607,7 @@ mod release {
             json!({"colour": "red"}),
         ] {
             assert!(s.execute(C, &p).is_err(), "{p}");
-            assert_eq!((doc(&s), steps(&s)), (before.clone(), n), "{p}");
+            assert_eq!((doc(&s), undo_len(&s)), (before.clone(), n), "{p}");
         }
     }
 }

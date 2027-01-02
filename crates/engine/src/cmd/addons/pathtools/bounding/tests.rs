@@ -10,6 +10,7 @@ use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
 
 use super::{CIRCLE, RECTANGLE};
 use crate::Session;
+use crate::tests::{calls::undo_len, clip::id_of};
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -21,20 +22,12 @@ fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()
 }
 
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn ids_of(v: &Value) -> Vec<NodeId> {
     v["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect()
 }
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn object_count(s: &Session) -> usize {

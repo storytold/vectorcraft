@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
@@ -28,10 +29,6 @@ fn points(s: &Session, id: u64) -> Vec<(f64, f64)> {
 
 fn aligned(s: &Session, id: u64) -> bool {
     s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().pixel_aligned
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// Whether every coordinate is a whole number of points (within rounding error).

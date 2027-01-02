@@ -2,6 +2,7 @@
 //! while text is selected.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -18,10 +19,6 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn selected(s: &Session) -> Vec<NodeId> {
     s.active().unwrap().selection.objects.clone()
 }
@@ -35,7 +32,7 @@ fn in_tool(s: &Session) -> (Value, Value, Value) {
 #[test]
 fn select_makes_the_range_the_selected_text() {
     let (mut s, id) = doc_with("one two three");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(
         &mut s,
         &format!(
@@ -51,7 +48,7 @@ fn select_makes_the_range_the_selected_text() {
     assert_eq!(r["log"], json!([[0, 0], true, ["TextRange", "two", 4, "two"], [1, "two", "two"], [0, "t", "two"], ["t", "two", true]]));
     // The document is as it was, and the Type tool has the text selected.
     assert_eq!(r["changed"], json!([]));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(selected(&s), vec![id]);
     assert_eq!(s.tool_id(), "type");
     assert_eq!(in_tool(&s), (json!(id.0), json!(4), json!(7)));
@@ -490,7 +487,7 @@ fn big_and_small() -> (Session, NodeId) {
 #[test]
 fn copied_characters_keep_their_attributes_where_they_are_pasted() {
     let (mut s, id) = big_and_small();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(
         &mut s,
         &format!(
@@ -505,7 +502,7 @@ fn copied_characters_keep_their_attributes_where_they_are_pasted() {
     // The word that starts at the insertion point does not take the pasted text in.
     assert_eq!(r["log"], json!([["Big", "Big small"], ["Big Big", 0, 7, 12, 40, 40], ["BigBig Big", 3, "Big", 3]]));
     assert_eq!(r["copied"], json!(true));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!(on_clipboard(&s).as_deref(), Some("Big"));
     // The insertion point after the pasted text is selected in the Type tool.
     assert_eq!(in_tool(&s), (json!(id.0), json!(3), json!(3)));
@@ -514,7 +511,7 @@ fn copied_characters_keep_their_attributes_where_they_are_pasted() {
 #[test]
 fn cut_takes_the_characters_out_and_leaves_an_insertion_point() {
     let (mut s, id) = doc_with("one two three");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(
         &mut s,
         &format!(
@@ -525,7 +522,7 @@ fn cut_takes_the_characters_out_and_leaves_an_insertion_point() {
     .unwrap();
     assert_eq!(r["log"], json!([["one  three", 0, 4, "three", 5]]));
     assert_eq!(r["copied"], json!(true));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!(on_clipboard(&s).as_deref(), Some("two"));
     assert_eq!(in_tool(&s), (json!(id.0), json!(4), json!(4)));
     s.execute("edit.undo", &json!({})).unwrap();
@@ -536,7 +533,7 @@ fn cut_takes_the_characters_out_and_leaves_an_insertion_point() {
 fn copy_and_cut_at_an_insertion_point_keep_the_clipboard() {
     let (mut s, _) = doc_with("one two three");
     log(&mut s, &format!("{FRAME} t.words[0].select(); app.copy();"));
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(
         &mut s,
         &format!("{FRAME} var r = t.characters[5]; r.length = 0; r.select(); app.copy(); app.cut(); vc.log([t.contents, d.selection.start]);"),
@@ -544,7 +541,7 @@ fn copy_and_cut_at_an_insertion_point_keep_the_clipboard() {
     .unwrap();
     assert_eq!(r["log"], json!([["one two three", 5]]));
     assert_eq!(r.get("copied"), None);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(on_clipboard(&s).as_deref(), Some("one"));
 }
 
@@ -552,22 +549,22 @@ fn copy_and_cut_at_an_insertion_point_keep_the_clipboard() {
 #[test]
 fn pasting_the_same_characters_edits_nothing() {
     let (mut s, id) = big_and_small();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, &format!("{FRAME} t.words[0].select(); app.copy(); app.paste(); vc.log([t.contents, d.selection.length]);")).unwrap();
     assert_eq!(r["log"], json!([["Big small", 0]]));
     assert_eq!(r["changed"], json!([]));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(in_tool(&s), (json!(id.0), json!(3), json!(3)));
     // A whole story over itself too.
     let (mut s, (_, first), (_, second)) = threaded();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let source = "var st = app.activeDocument.stories[0]; st.textRange.select(); app.copy(); app.paste();\
                   vc.log([st.textRange.contents, app.selection.length, app.selection.start]);";
     let r = run(&mut s, source).unwrap();
     let all = first + &second;
     assert_eq!(r["log"], json!([[all, 0, all.len()]]));
     assert_eq!(r["changed"], json!([]));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// Pasted text that flows into a locked frame leaves the insertion point in the frame it was put
@@ -682,7 +679,7 @@ fn cut_and_paste_of_a_story_refuse_a_hidden_or_locked_frame() {
         let (mut s, (_, first), (b, second)) = threaded();
         let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
         log(&mut s, &format!("{story} a.words[0].select(); app.copy(); {hide}"));
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let out = log(
             &mut s,
             &format!(
@@ -693,7 +690,7 @@ fn cut_and_paste_of_a_story_refuse_a_hidden_or_locked_frame() {
         let refused = json!(format!("Cannot edit TextFrame {}: it, or a layer or group it is in, is hidden or locked", b.0));
         let all = first + &second;
         assert_eq!(out, [refused.clone(), refused, json!([all, all])], "{hide}");
-        assert_eq!(undo_steps(&s), before, "{hide}");
+        assert_eq!(undo_len(&s), before, "{hide}");
         assert_eq!(on_clipboard(&s).as_deref(), Some("alpha"), "{hide}");
         log(&mut s, &format!("{story} st.textRange.select(); app.copy();"));
         assert_eq!(on_clipboard(&s), Some(all), "{hide}");
@@ -795,11 +792,11 @@ fn text_of_another_document_that_flows_into_the_next_frame_moves_the_ranges_afte
 fn a_failed_run_puts_the_cut_text_and_the_clipboard_back() {
     let (mut s, _) = doc_with("one two three");
     log(&mut s, &format!("{FRAME} t.words[0].select(); app.copy();"));
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let e = failure(&mut s, &format!("{FRAME} t.words[1].select(); app.cut(); app.paste(); app.paste(); throw new Error('stop');"));
     assert!(e.contains("stop"), "{e}");
     assert_eq!(on_clipboard(&s).as_deref(), Some("one"));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(log(&mut s, &format!("{FRAME} vc.log(t.contents);")), [json!("one two three")]);
 }
 

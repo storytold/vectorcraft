@@ -1,22 +1,13 @@
 //! Fill and stroke commands on a selected blend change its key objects, as on a group, so the
 //! steps follow the keys and the blend gets no paint row of its own (#12843).
 
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::{clip::id_of, session};
 use vectorcraft_tools::Overlay;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()

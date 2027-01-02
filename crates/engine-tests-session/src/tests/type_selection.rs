@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Justify, NodeId, NodeKind, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{Mods, ToolKey};
 
 use crate::*;
@@ -66,10 +67,6 @@ fn play(s: &mut Session, command: &str, step: &Value) {
     s.replay("command.batch", &steps).unwrap_or_else(|e| panic!("{command} {step}: {e}"));
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn a_step_on_selected_letters_plays_on_the_letters_selected_then() {
     let mut s = session();
@@ -82,10 +79,10 @@ fn a_step_on_selected_letters_plays_on_the_letters_selected_then() {
     // Other letters of the same type.
     run(&mut s, "text.setRangeStyle", json!({"id": a.0, "size": 12}));
     edit(&mut s, a, 6, 11);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     play(&mut s, "text.setRangeStyle", &step);
     assert_eq!(sized(&s, a, 30.0), "words");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(sized(&s, a, 30.0), "");
 
@@ -102,10 +99,10 @@ fn a_step_on_selected_letters_plays_on_all_selected_type() {
     edit(&mut s, a, 0, 5);
     let step = recorded(&mut s, "text.setRangeStyle", json!({"id": a.0, "start": 0, "end": 5, "typeSelection": true, "size": 30}));
     pick(&mut s, &[a, b]);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     play(&mut s, "text.setRangeStyle", &step);
     assert_eq!((sized(&s, a, 30.0), sized(&s, b, 30.0)), ("First words".into(), "Other line".into()));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -115,12 +112,12 @@ fn a_step_on_selected_letters_fails_with_no_type_selected() {
     edit(&mut s, a, 0, 5);
     let step = recorded(&mut s, "text.setRangeStyle", json!({"id": a.0, "start": 0, "end": 5, "typeSelection": true, "size": 30}));
     pick(&mut s, &[]);
-    let (runs, before) = (obj(&s, a).runs, undo_steps(&s));
+    let (runs, before) = (obj(&s, a).runs, undo_len(&s));
     for command in ["text.setRangeStyle", "text.setFormat"] {
         assert!(s.replay(command, &json!({"typeSelection": true, "underline": true})).is_err(), "{command}");
     }
     assert!(s.replay("text.setRangeStyle", &step).is_err());
-    assert_eq!((obj(&s, a).runs, undo_steps(&s)), (runs, before));
+    assert_eq!((obj(&s, a).runs, undo_len(&s)), (runs, before));
 }
 
 /// Whole type recorded with the Selection tool, played on selected letters and on other type.
@@ -194,7 +191,7 @@ fn modifiers_leave_paragraph_steps_at_the_caret() {
 fn nonnumeric_kerning_before_is_refused_away_from_the_line_start() {
     let mut s = session();
     let a = text(&mut s, 50.0, "First");
-    let (before, undo) = (obj(&s, a).runs, undo_steps(&s));
+    let (before, undo) = (obj(&s, a).runs, undo_len(&s));
     for (start, end) in [(2, 2), (1, 3)] {
         edit(&mut s, a, start, end);
         for value in [json!("auto"), json!("optical"), json!(false)] {
@@ -203,7 +200,7 @@ fn nonnumeric_kerning_before_is_refused_away_from_the_line_start() {
             assert!(refused.contains("`kerningBefore` must be a number"), "{refused}");
         }
     }
-    assert_eq!((obj(&s, a).runs, undo_steps(&s)), (before, undo));
+    assert_eq!((obj(&s, a).runs, undo_len(&s)), (before, undo));
 }
 
 /// Kerning at a caret goes to the pair around it, or before the first character of a line.

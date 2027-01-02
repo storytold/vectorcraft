@@ -2,14 +2,11 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
 include!("../../../../engine/src/tests/support/cmd/effectcmd/graphics/tests.rs");
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 #[test]
 fn add_as_single_graphic_keeps_the_art_and_makes_a_symbol() {

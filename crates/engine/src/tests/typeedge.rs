@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
+use crate::tests::clip::id_of;
 use crate::*;
 
 const LONG: &str = "This line is much too long for a 300 pt wide artboard";
@@ -23,10 +24,6 @@ fn session() -> Session {
 /// Turns File Handling › Warn When Type Runs Over an Artboard's Edge on or off.
 fn warn(s: &mut Session, on: bool) {
     s.execute("prefs.set", &json!({"key": "warnTypeOverArtboardEdge", "value": on})).unwrap();
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 /// Point type at (x, y) in 24 pt.

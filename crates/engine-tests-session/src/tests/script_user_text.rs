@@ -2,15 +2,12 @@
 //! tool has selected after the run.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
 include!("../../../engine/src/tests/support/script_user_text.rs");
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
 
 const FRAME: &str = "var d = app.activeDocument, t = d.textFrames[0];";
 
@@ -18,7 +15,7 @@ const FRAME: &str = "var d = app.activeDocument, t = d.textFrames[0];";
 fn a_script_reads_the_text_the_person_selected_and_leaves_it_selected() {
     for (anchor, caret) in [(4, 7), (7, 4)] {
         let (mut s, id) = editing(anchor, caret);
-        let (steps, options) = (undo_steps(&s), s.tool_options());
+        let (steps, options) = (undo_len(&s), s.tool_options());
         assert_eq!(options["prevTool"], "directSelection");
         let r = run(
             &mut s,
@@ -30,7 +27,7 @@ fn a_script_reads_the_text_the_person_selected_and_leaves_it_selected() {
         .unwrap();
         assert_eq!(r["log"], json!([["TextRange", "two", 4, "two"], [1, "two", 0, true]]), "{anchor} {caret}");
         assert_eq!(r["changed"], json!([]));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(selected(&s), [id]);
         assert_eq!(s.tool_id(), "type");
         assert_eq!(s.tool_options(), options, "{anchor} {caret}");
@@ -50,12 +47,12 @@ fn a_script_reads_the_persons_insertion_point() {
 #[test]
 fn typing_in_progress_is_kept_before_the_script_reads_the_selection() {
     let (mut s, id) = editing(3, 3);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.tool_text("X", ViewInfo::default()).unwrap();
     assert_eq!(s.tool_options()["typing"], true);
     let out = log(&mut s, &format!("{FRAME} vc.log([t.contents, d.selection.start, d.selection.length]);"));
     assert_eq!(out, [json!(["oneX two three", 4, 0])]);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(4)]);
     assert_eq!(s.tool_options()["typing"], false);
 }
@@ -189,21 +186,21 @@ fn a_script_changes_or_ends_the_persons_text_selection() {
 #[test]
 fn copy_and_cut_take_the_characters_the_person_selected() {
     let (mut s, _) = editing(7, 4);
-    let (steps, options) = (undo_steps(&s), s.tool_options());
+    let (steps, options) = (undo_len(&s), s.tool_options());
     let r = run(&mut s, "app.copy(); vc.log(app.selection.contents);").unwrap();
     assert_eq!(r["log"], json!(["two"]));
     assert_eq!(r["copied"], json!(true));
     assert_eq!(s.clipboard.text().as_deref(), Some("two"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(s.tool_options(), options);
 
     let (mut s, id) = editing(7, 4);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = run(&mut s, &format!("{FRAME} app.cut(); vc.log([t.contents, d.selection.length, d.selection.start]);")).unwrap();
     assert_eq!(r["log"], json!([["one  three", 0, 4]]));
     assert_eq!(r["copied"], json!(true));
     assert_eq!(s.clipboard.text().as_deref(), Some("two"));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(s.tool_id(), "type");
     assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(4)]);
     assert_eq!(s.tool_options()["prevTool"], "directSelection");
@@ -213,12 +210,12 @@ fn copy_and_cut_take_the_characters_the_person_selected() {
 #[test]
 fn copy_and_cut_do_nothing_at_the_persons_insertion_point() {
     let (mut s, id) = editing(3, 3);
-    let (steps, options) = (undo_steps(&s), s.tool_options());
+    let (steps, options) = (undo_len(&s), s.tool_options());
     let r = run(&mut s, &format!("{FRAME} app.copy(); app.cut(); vc.log([t.contents, d.textFrames.length]);")).unwrap();
     assert_eq!(r["log"], json!([["one two three", 1]]));
     assert_eq!(r.get("copied"), None);
     assert!(s.clipboard.is_empty());
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(s.tool_options(), options);
     assert_eq!(selected(&s), [id]);
 }
@@ -248,12 +245,12 @@ fn cutting_the_persons_whole_story_goes_on_in_its_first_frame() {
     let (mut s, [a, b], [first, second]) = threaded(LONG);
     select_text(&mut s, "type", b, 0, 0);
     s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
     let out = log(&mut s, &format!("{story} app.cut(); vc.log([a.contents, b.contents, d.selection.length, a.selected, b.selected]);"));
     assert_eq!(out, [json!(["", "", 0, true, false])]);
     assert_eq!(s.clipboard.text(), Some(first + &second));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(0)]);
     assert_eq!(s.tool_options()["story"], Value::Null);
     assert_eq!(s.tool_options()["prevTool"], "directSelection");
@@ -300,13 +297,13 @@ fn a_run_that_fails_leaves_the_persons_text_selection_as_it_was() {
         ("var = 1;", "SyntaxError"),
     ] {
         let (mut s, id) = editing(7, 4);
-        let (steps, options) = (undo_steps(&s), s.tool_options());
+        let (steps, options) = (undo_len(&s), s.tool_options());
         let e = run(&mut s, source).unwrap_err().to_string();
         assert!(e.contains(message), "{source} {e}");
         assert_eq!(s.tool_id(), "type", "{source}");
         assert_eq!(s.tool_options(), options, "{source}");
         assert_eq!(selected(&s), [id], "{source}");
-        assert_eq!(undo_steps(&s), steps, "{source}");
+        assert_eq!(undo_len(&s), steps, "{source}");
         assert_eq!(plain(&s, id), "one two three", "{source}");
         assert!(s.clipboard.is_empty(), "{source}");
     }
@@ -574,7 +571,7 @@ fn discarding_the_new_type_a_run_emptied_is_part_of_its_undo_step() {
         s.tool_text("new", ViewInfo::default()).unwrap();
         // A run applies the typing in progress as its own step first.
         assert_eq!(log(&mut s, "vc.log(app.selection.typename);"), [json!("TextRange")]);
-        let (steps, before) = (undo_steps(&s), s.active().unwrap().doc.clone());
+        let (steps, before) = (undo_len(&s), s.active().unwrap().doc.clone());
         s.script_frames = true;
         let pick = if script_picks { "app.selectTool('pen');" } else { "" };
         let source = format!("{EMPTY}{}{pick}", if moves { MOVE } else { "" });
@@ -585,13 +582,13 @@ fn discarding_the_new_type_a_run_emptied_is_part_of_its_undo_step() {
         (0..10_000).find_map(|_| s.script_pump()).expect("the run ends").unwrap();
         let after = s.active().unwrap().doc.clone();
         assert!(after.node(id).is_none(), "{script_picks}");
-        assert_eq!(undo_steps(&s), steps + 1, "{script_picks}");
+        assert_eq!(undo_len(&s), steps + 1, "{script_picks}");
         assert_eq!(s.active().unwrap().history.undo.last().unwrap().label, crate::script::STEP_LABEL);
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.active().unwrap().doc == before, "{script_picks}");
         s.execute("edit.redo", &json!({})).unwrap();
         assert!(s.active().unwrap().doc == after, "{script_picks}");
-        assert_eq!(undo_steps(&s), steps + 1, "{script_picks}");
+        assert_eq!(undo_len(&s), steps + 1, "{script_picks}");
     }
 }
 

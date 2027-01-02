@@ -521,6 +521,7 @@ mod tests {
 
     use super::*;
     use crate::lru::FrameCache;
+    use crate::testing::effect;
     use crate::{RenderOptions, Rendered};
 
     fn square(d: &mut Document, at: (f64, f64), side: f64, color: Color) -> Node {
@@ -538,10 +539,6 @@ mod tests {
         });
         let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() });
         Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec })
-    }
-
-    fn effect(id: &str, params: serde_json::Value) -> Effect {
-        Effect { id: id.into(), params, visible: true }
     }
 
     fn page(art: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {

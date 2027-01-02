@@ -1,22 +1,13 @@
 //! Tests for Fill Area (`shapeBuilder.copyRegion` and the `fillArea` tool).
 
 use craft_geom::{FillRule, PathData, Point};
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Node;
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of, session};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
@@ -48,10 +39,6 @@ fn triangle(s: &mut Session) -> [NodeId; 3] {
 fn stack(s: &Session) -> Vec<NodeId> {
     let d = &s.doc().unwrap().doc;
     d.children(d.default_layer()).map(|c| c.iter().map(|n| n.id).collect()).unwrap_or_default()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn deselect(s: &mut Session) {

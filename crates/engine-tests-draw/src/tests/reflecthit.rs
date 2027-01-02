@@ -2,19 +2,10 @@
 
 use craft_geom::Point;
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{clip::id_of, session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 /// A click with the Selection tool at (x, y): what it selects.
 fn click(s: &mut Session, x: f64, y: f64) -> Vec<NodeId> {

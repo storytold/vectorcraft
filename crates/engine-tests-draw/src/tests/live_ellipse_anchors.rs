@@ -5,6 +5,7 @@
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::pie::{PieEnd, PieWidget};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -51,10 +52,6 @@ fn live(s: &Session, id: NodeId) -> Option<((f64, f64), u32)> {
     }
 }
 
-fn depth(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 /// Asserts that `path` is a pie of the ellipse centered on (150, 150): the center, then `n` anchors
 /// on the outline.
 fn is_pie(path: &PathData, n: usize) {
@@ -76,17 +73,17 @@ fn the_preference_keeps_a_six_anchor_ellipse_live_and_cuts_its_pie() {
     let plain = draw(&mut off, &six(6));
     assert_eq!(live(&off, plain), None);
     let outline = path(&off, plain);
-    let steps = depth(&off);
+    let steps = undo_len(&off);
     let _ = off.execute("object.setLiveShape", &json!({"pieEnd": 90}));
-    assert_eq!((path(&off, plain), depth(&off)), (outline.clone(), steps), "a plain path has no pie");
+    assert_eq!((path(&off, plain), undo_len(&off)), (outline.clone(), steps), "a plain path has no pie");
 
     let mut s = session(true);
     let id = draw(&mut s, &six(6));
     assert_eq!(live(&s, id), Some(((0.0, 360.0), 6)));
     assert_eq!(path(&s, id), outline);
-    let steps = depth(&s);
+    let steps = undo_len(&s);
     s.execute("object.setLiveShape", &json!({"pieEnd": 90})).unwrap();
-    assert_eq!((live(&s, id), depth(&s)), (Some(((0.0, 90.0), 6)), steps + 1));
+    assert_eq!((live(&s, id), undo_len(&s)), (Some(((0.0, 90.0), 6)), steps + 1));
     is_pie(&path(&s, id), 6);
     s.execute("object.setLiveShape", &json!({"invertPie": true})).unwrap();
     assert_eq!(live(&s, id), Some(((90.0, 360.0), 6)));
@@ -111,11 +108,11 @@ fn live_overrides_the_preference_and_must_be_true_or_false() {
             }
         }
         let before = json!(s.doc().unwrap().doc);
-        let steps = depth(&s);
+        let steps = undo_len(&s);
         for bad in [json!("true"), json!(1), Value::Null] {
             let r = s.execute("shape.ellipse", &with(six(6), "live", bad.clone()));
             assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`live` must be true or false"), "{bad}: {r:?}");
-            assert_eq!((json!(s.doc().unwrap().doc), depth(&s)), (before.clone(), steps), "{bad}");
+            assert_eq!((json!(s.doc().unwrap().doc), undo_len(&s)), (before.clone(), steps), "{bad}");
         }
     }
 }

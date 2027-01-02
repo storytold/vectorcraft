@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::calls::undo_len;
 use craft_geom::PathData;
 
 /// A document of `width` by `height` points with one empty artboard.
@@ -30,10 +31,6 @@ fn doc(s: &Session) -> &Document {
 
 fn bounds(s: &Session, id: u64) -> Rect {
     doc(s).node(NodeId(id)).unwrap().geometric_bounds().unwrap()
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The object and the artboard of `ch` in the reply of the command.
@@ -72,12 +69,12 @@ fn two_rows(s: &mut Session) -> Drawn {
 fn art_is_read_in_rows_from_the_left() {
     let mut s = session(600., 400.);
     let drawn = two_rows(&mut s);
-    let undo = steps(&s);
+    let undo = undo_len(&s);
     let order = s.execute(ORDER, &json!({})).unwrap();
     let listed: Vec<_> = order["objects"].as_array().unwrap().iter().map(|o| (o["id"].as_u64().unwrap(), o["row"].as_u64().unwrap())).collect();
     assert_eq!(listed, [(drawn.a, 0), (drawn.g, 0), (drawn.o, 0), (drawn.b, 1), (drawn.dot, 1)]);
     assert_eq!(order["objects"][1]["bounds"], json!([80., 40., 50., 90.]));
-    assert_eq!(steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// The rows of `ids`, by the object.
@@ -239,7 +236,7 @@ fn selected_art_becomes_characters_on_one_baseline() {
     let mut s = session(600., 400.);
     let drawn = two_rows(&mut s);
     let before: Vec<Rect> = [drawn.a, drawn.g, drawn.o, drawn.b, drawn.dot].iter().map(|id| bounds(&s, *id)).collect();
-    let undo = steps(&s);
+    let undo = undo_len(&s);
     let reply = s.execute(ADD, &json!({"characters": "Ag O\nB."})).unwrap();
     assert_eq!(reply["scale"], json!(100.));
     assert_eq!(reply["issues"], json!([]));
@@ -265,7 +262,7 @@ fn selected_art_becomes_characters_on_one_baseline() {
     assert_eq!(coverage["missing"], json!([]));
     assert_eq!(s.doc().unwrap().selection.objects.len(), 5);
 
-    assert_eq!(steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(doc(&s).artboards.len(), 1);
     let after: Vec<Rect> = [drawn.a, drawn.g, drawn.o, drawn.b, drawn.dot].iter().map(|id| bounds(&s, *id)).collect();
@@ -471,10 +468,10 @@ fn a_dash_drawn_as_a_line_starts_a_font() {
 
 /// Runs the command and checks that it fails with `message` and changes nothing.
 fn refused(s: &mut Session, p: &Value, message: &str) {
-    let (before, undo) = (s.doc().unwrap().doc.clone(), steps(s));
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(s));
     let error = s.execute(ADD, p).unwrap_err().to_string();
     assert!(error.contains(message), "{p}: {error}");
-    assert!(*doc(s) == *before && steps(s) == undo, "{p} changed the document");
+    assert!(*doc(s) == *before && undo_len(s) == undo, "{p} changed the document");
 }
 
 #[test]

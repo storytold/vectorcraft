@@ -5,14 +5,9 @@
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_color::{GradientGeom, Paint};
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();

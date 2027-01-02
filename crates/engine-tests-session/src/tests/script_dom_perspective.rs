@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{calls::undo_len, links::session};
 use vectorcraft_tools::distort::perspective::GridDefinition;
 
 use crate::*;
@@ -22,33 +23,23 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn doc() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn grid(s: &mut Session) -> Value {
     s.execute("perspective.grid.get", &json!({})).unwrap()["grid"].clone()
 }
 
 #[test]
 fn show_and_hide_change_the_view_without_an_undo_step() {
-    let mut s = doc();
-    let before = undo_steps(&s);
+    let mut s = session();
+    let before = undo_len(&s);
     let out =
         log(&mut s, "var d = app.activeDocument; vc.log(d.hidePerspectiveGrid()); vc.log(d.showPerspectiveGrid()); vc.log(d.showPerspectiveGrid());");
     assert_eq!(out, vec![json!(false), json!(true), json!(true)]);
     assert_eq!(grid(&mut s)["visible"], true);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     let out = log(&mut s, "var d = app.activeDocument; vc.log(d.hidePerspectiveGrid()); vc.log(d.hidePerspectiveGrid());");
     assert_eq!(out, vec![json!(true), json!(false)]);
     assert_eq!(grid(&mut s)["visible"], false);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// A grid that can't be read stays stored: the methods that need it throw its cause. A preset replaces it
@@ -57,13 +48,13 @@ fn show_and_hide_change_the_view_without_an_undo_step() {
 fn a_grid_that_cannot_be_read_is_an_error_until_a_preset_replaces_it() {
     use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid};
 
-    let mut s = doc();
+    let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let mut stored = serde_json::to_value(PerspectiveGrid::current(d)).unwrap();
     stored["plane"] = json!("ceiling");
     d.unknown.insert(persp::DOC_KEY.into(), stored.clone());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for call in [
         "showPerspectiveGrid()",
         "hidePerspectiveGrid()",
@@ -75,9 +66,9 @@ fn a_grid_that_cannot_be_read_is_an_error_until_a_preset_replaces_it() {
         assert!(error.contains("ceiling"), "{call}: {error}");
         assert_eq!(s.active().unwrap().doc.unknown[persp::DOC_KEY], stored, "{call}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     run(&mut s, "app.activeDocument.selectPerspectivePreset(PerspectiveGridType.OnePointPerspectiveGridType, '[1P-Normal View]');").unwrap();
-    assert_eq!((undo_steps(&s), grid(&mut s)["kind"].clone()), (before + 1, json!(1)));
+    assert_eq!((undo_len(&s), grid(&mut s)["kind"].clone()), (before + 1, json!(1)));
 }
 
 #[test]
@@ -86,7 +77,7 @@ fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
 
     for (call, edit) in [("showPerspectiveGrid", false), ("hidePerspectiveGrid", false), ("showPerspectiveGrid", true), ("hidePerspectiveGrid", true)]
     {
-        let mut s = doc();
+        let mut s = session();
         let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
         let id = NodeId(made["id"].as_u64().unwrap());
         let st = s.doc_mut().unwrap();
@@ -95,10 +86,10 @@ fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
         g.visible = call == "hidePerspectiveGrid";
         g.attached.insert(id.0.to_string(), Plane::Right);
         d.unknown.insert(persp::DOC_KEY.into(), serde_json::to_value(&g).unwrap());
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let draw = if edit { "vc.run('shape.rectangle', {x: 50, y: 50, width: 10, height: 10});" } else { "" };
         run(&mut s, &format!("app.activeDocument.{call}(); {draw}")).unwrap();
-        assert_eq!(undo_steps(&s), before + usize::from(edit));
+        assert_eq!(undo_len(&s), before + usize::from(edit));
         let d = &s.active().unwrap().doc;
         assert_eq!(PerspectiveGrid::current(d).attachment_of(d, id), Some((Plane::Right, 0.0)));
         assert!(d.node(id).unwrap().extras().perspective.is_some());
@@ -107,41 +98,41 @@ fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
 
 #[test]
 fn grid_view_commands_in_a_run_add_no_undo_step_but_an_edit_still_does() {
-    let mut s = doc();
-    let before = undo_steps(&s);
+    let mut s = session();
+    let before = undo_len(&s);
     run(&mut s, "vc.run('perspective.grid.show', {visible: true}); vc.run('perspective.plane.set', {plane: 'ground'});").unwrap();
     assert_eq!((grid(&mut s)["visible"].clone(), grid(&mut s)["plane"].clone()), (json!(true), json!("ground")));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     run(&mut s, "app.activeDocument.hidePerspectiveGrid(); vc.run('shape.rectangle', {x: 0, y: 0, width: 10, height: 10});").unwrap();
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(grid(&mut s)["visible"], true);
 }
 
 #[test]
 fn a_grid_view_run_after_an_edit_adds_no_undo_step() {
-    let mut s = doc();
+    let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let drawn = s.active().unwrap().doc.node_count();
     run(&mut s, "app.activeDocument.showPerspectiveGrid(); vc.run('perspective.plane.set', {plane: 'ground'});").unwrap();
     assert_eq!((grid(&mut s)["visible"].clone(), grid(&mut s)["plane"].clone()), (json!(true), json!("ground")));
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.active().unwrap().doc.node_count(), drawn - 1);
 }
 
 #[test]
 fn a_grid_edit_that_changes_only_view_fields_keeps_its_undo_step_in_a_run() {
-    let mut s = doc();
-    let before = undo_steps(&s);
+    let mut s = session();
+    let before = undo_len(&s);
     s.execute("perspective.grid.set", &json!({"locked": true})).unwrap();
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
-    let mut s = doc();
+    let mut s = session();
     let source = "vc.run('perspective.grid.set', {locked: true}); app.activeDocument.setActivePlane(PerspectiveGridPlaneType.GRIDFLOORPLANETYPE);";
     run(&mut s, source).unwrap();
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!((grid(&mut s)["locked"].clone(), grid(&mut s)["plane"].clone()), (json!(true), json!("ground")));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!grid(&mut s).get("locked").and_then(Value::as_bool).unwrap_or(false));
@@ -149,7 +140,7 @@ fn a_grid_edit_that_changes_only_view_fields_keeps_its_undo_step_in_a_run() {
 
 #[test]
 fn the_active_plane_round_trips_and_a_failed_run_puts_it_back() {
-    let mut s = doc();
+    let mut s = session();
     let out = log(
         &mut s,
         "var d = app.activeDocument; vc.log(d.getPerspectiveActivePlane());\
@@ -167,7 +158,7 @@ fn the_active_plane_round_trips_and_a_failed_run_puts_it_back() {
 
 #[test]
 fn a_bad_plane_or_a_right_plane_on_a_one_point_grid_throws() {
-    let mut s = doc();
+    let mut s = session();
     for bad in ["'left'", "0", "PerspectiveGridType.OnePointPerspectiveGridType", "undefined"] {
         let e = failure(&mut s, &format!("app.activeDocument.setActivePlane({bad});"));
         assert!(e.contains("PerspectiveGridPlaneType"), "{bad}: {e}");
@@ -215,7 +206,7 @@ fn bring_in_perspective_puts_the_top_left_corner_at_the_position_on_the_plane() 
     use vectorcraft_tools::distort::perspective::Plane;
 
     for (plane, name) in [(Plane::Left, "GRIDLEFTPLANETYPE"), (Plane::Right, "GRIDRIGHTPLANETYPE"), (Plane::Ground, "GRIDFLOORPLANETYPE")] {
-        let mut s = doc();
+        let mut s = session();
         let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
         let id = NodeId(made["id"].as_u64().unwrap());
         let g = grid_of(&s);
@@ -226,23 +217,23 @@ fn bring_in_perspective_puts_the_top_left_corner_at_the_position_on_the_plane() 
         let (first, second) = (at(&s, 0.4, 0.4), at(&s, 0.5, 0.5));
         let on = |s: &Session| grid_of(s).attachment_of(&s.active().unwrap().doc, id).map(|(p, _)| p);
         assert_eq!(on(&s), None);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         run(&mut s, &bring(first, name)).unwrap();
         assert_eq!(on(&s), Some(plane));
-        assert_eq!(undo_steps(&s), steps + 1, "{name}: the move and the attachment are one step");
+        assert_eq!(undo_len(&s), steps + 1, "{name}: the move and the attachment are one step");
         let before = anchors(&mut s);
         assert!(nearest(&before, first) < 1e-6, "{name}: {before:?} has a corner at {first:?}");
         // The same call again finds the corner at the position.
         run(&mut s, &bring(first, name)).unwrap();
         assert_eq!(anchors(&mut s), before, "{name}");
-        assert_eq!(undo_steps(&s), steps + 1, "{name}");
+        assert_eq!(undo_len(&s), steps + 1, "{name}");
         // On the plane already: the object slides along it until that corner is at the position.
         let board = s.active().unwrap().doc.artboards[0].rect;
         let page = |p: [f64; 2]| craft_geom::Point::new(p[0] + board.x0, board.y1 - p[1]);
         let slide = g.move_map(plane, page(first), page(second)).unwrap();
         run(&mut s, &bring(second, name)).unwrap();
         assert_eq!(on(&s), Some(plane));
-        assert_eq!(undo_steps(&s), steps + 2, "{name}");
+        assert_eq!(undo_len(&s), steps + 2, "{name}");
         let after = anchors(&mut s);
         for p in &before {
             let expected = to_script(&s, slide(page(*p)).unwrap());
@@ -262,7 +253,7 @@ fn bring_in_perspective_again_leaves_type_symbols_and_images_where_they_are() {
         ("symbol", "symbol.new", json!({"name": "Box"})),
         ("image", "object.rasterize", json!({"ppi": 72})),
     ] {
-        let mut s = doc();
+        let mut s = session();
         // Selected, it becomes the symbol or the image.
         s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 24, "height": 12})).unwrap();
         let id = NodeId(s.execute(id, &params).unwrap()["id"].as_u64().unwrap());
@@ -275,13 +266,13 @@ fn bring_in_perspective_again_leaves_type_symbols_and_images_where_they_are() {
         assert!(is_kind, "{kind}");
         let g = grid_of(&s);
         let at = to_script(&s, g.to_page(Plane::Left, g.domain(Plane::Left).center()).unwrap());
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        assert_eq!(undo_len(&s), steps + 1, "{kind}");
         let placed = s.active().unwrap().doc.node(id).unwrap().clone();
         assert_ne!(placed, made, "{kind}");
         run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        assert_eq!(undo_len(&s), steps + 1, "{kind}");
         assert_eq!(s.active().unwrap().doc.node(id), Some(&placed), "{kind}");
     }
 }
@@ -290,7 +281,7 @@ fn bring_in_perspective_again_leaves_type_symbols_and_images_where_they_are() {
 /// call again changes nothing.
 #[test]
 fn bring_in_perspective_again_leaves_a_pixel_aligned_object_where_it_is() {
-    let mut s = doc();
+    let mut s = session();
     let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap();
     let id = NodeId(made["id"].as_u64().unwrap());
     s.execute("object.setPixelAligned", &json!({"ids": [id.0], "on": true})).unwrap();
@@ -299,15 +290,15 @@ fn bring_in_perspective_again_leaves_a_pixel_aligned_object_where_it_is() {
     // A quarter point off the half-point lines that a one-point centered stroke snaps to.
     let center = to_script(&s, g.to_page(plane, g.domain(plane).center()).unwrap());
     let at = [center[0].floor() + 0.25, center[1]];
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let corners = anchors(&mut s);
     let by = |q: &[f64; 2]| (q[0] - at[0]).abs() <= 0.5 + 1e-6 && (q[1] - at[1]).abs() <= 0.5 + 1e-6;
     assert!(corners.iter().any(by), "{corners:?} has a corner by {at:?}");
     let placed = s.active().unwrap().doc.node(id).unwrap().clone();
     run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(s.active().unwrap().doc.node(id), Some(&placed));
 }
 
@@ -317,7 +308,7 @@ fn bring_in_perspective_again_leaves_a_pixel_aligned_object_where_it_is() {
 fn bring_in_perspective_takes_the_position_in_the_runs_coordinates() {
     use vectorcraft_tools::distort::perspective::Plane;
 
-    let mut s = doc();
+    let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
     let g = grid_of(&s);
     let d = g.domain(Plane::Left);
@@ -335,7 +326,7 @@ fn bring_in_perspective_takes_the_position_in_the_runs_coordinates() {
 fn bring_in_perspective_puts_an_object_on_a_locked_artboard() {
     use vectorcraft_tools::distort::perspective::Plane;
 
-    let mut s = doc();
+    let mut s = session();
     let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
     let id = NodeId(made["id"].as_u64().unwrap());
     let g = grid_of(&s);
@@ -343,11 +334,11 @@ fn bring_in_perspective_puts_an_object_on_a_locked_artboard() {
     s.execute("artboard.new", &json!({"x": at.x - 5.0, "y": at.y - 5.0, "width": 60, "height": 60})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
     assert!(s.active().unwrap().doc.is_editable(id));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let start = s.journal.len();
     let at = to_script(&s, at);
     run(&mut s, &bring(at, "GRIDLEFTPLANETYPE")).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let corners = anchors(&mut s);
     assert!(nearest(&corners, at) < 1e-6, "{corners:?} has a corner at {at:?}");
     let d = &s.active().unwrap().doc;
@@ -367,10 +358,10 @@ fn bring_in_perspective_puts_an_object_on_a_locked_artboard() {
 
 #[test]
 fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
-    let mut s = doc();
+    let mut s = session();
     let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 8, "height": 6})).unwrap();
     let id = NodeId(made["id"].as_u64().unwrap());
-    let (steps, before) = (undo_steps(&s), s.active().unwrap().doc.node(id).unwrap().clone());
+    let (steps, before) = (undo_len(&s), s.active().unwrap().doc.node(id).unwrap().clone());
     // Nothing on the floor plane lies above the horizon.
     let above = to_script(&s, craft_geom::Point::new(200.0, grid_of(&s).horizon - 40.0));
     let left = "PerspectiveGridPlaneType.GRIDLEFTPLANETYPE";
@@ -393,7 +384,7 @@ fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
         let e = out[0].as_str().unwrap_or_default();
         assert!(e.contains(part), "{call}: {e}");
         assert_eq!(s.active().unwrap().doc.node(id), Some(&before), "{call}");
-        assert_eq!(undo_steps(&s), steps, "{call}");
+        assert_eq!(undo_len(&s), steps, "{call}");
     }
     // An object in a locked layer is not moved.
     let layer = s.active().unwrap().doc.layers[0].id.0;
@@ -414,7 +405,7 @@ fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
 
 #[test]
 fn select_perspective_preset_checks_the_type_and_the_name() {
-    let mut s = doc();
+    let mut s = session();
     let one = s.execute("perspective.presets.list", &json!({})).unwrap()["presets"]
         .as_array()
         .unwrap()
@@ -422,7 +413,7 @@ fn select_perspective_preset_checks_the_type_and_the_name() {
         .find(|p| p["kind"] == 1)
         .map(|p| p["name"].as_str().unwrap().to_string())
         .unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for (call, message) in [
         (format!("PerspectiveGridType.TwoPointPerspectiveGridType, '{one}'"), "not a grid of that type"),
         (format!("PerspectiveGridType.InvalidPerspectiveGridType, '{one}'"), "has no presets"),
@@ -434,7 +425,7 @@ fn select_perspective_preset_checks_the_type_and_the_name() {
         let e = failure(&mut s, &format!("app.activeDocument.selectPerspectivePreset({call});"));
         assert!(e.contains(message), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(grid(&mut s)["kind"], 2);
     let out = log(
         &mut s,
@@ -443,14 +434,14 @@ fn select_perspective_preset_checks_the_type_and_the_name() {
     assert_eq!(out, vec![json!(true)]);
     let g = grid(&mut s);
     assert_eq!((g["kind"].clone(), g["visible"].clone()), (json!(1), json!(true)));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
 fn hostile_names_and_numbers_throw_with_nothing_changed() {
-    let mut s = doc();
+    let mut s = session();
     s.execute("perspective.presets.save", &json!({"name": "Mine"})).unwrap();
-    let before = (undo_steps(&s), grid(&mut s));
+    let before = (undo_len(&s), grid(&mut s));
     for name in ["../Mine", "..\\\\Mine", "/Mine", "C:\\\\Mine", "Mine/..", "Mi\\u0000ne", "~/Mine"] {
         for call in [
             format!("app.activeDocument.selectPerspectivePreset(PerspectiveGridType.TwoPointPerspectiveGridType, '{name}');"),
@@ -470,12 +461,12 @@ fn hostile_names_and_numbers_throw_with_nothing_changed() {
         let e = failure(&mut s, &format!("app.activeDocument.selectPerspectivePreset(PerspectiveGridType.TwoPointPerspectiveGridType, {value});"));
         assert!(refused(&e, "presetName must be a string"), "{value}: {e}");
     }
-    assert_eq!((undo_steps(&s), grid(&mut s)), before);
+    assert_eq!((undo_len(&s), grid(&mut s)), before);
 }
 
 #[test]
 fn a_closed_document_throws_on_every_grid_member() {
-    let mut s = doc();
+    let mut s = session();
     run(&mut s, "#targetengine keep\nvar held = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nheld.showPerspectiveGrid();");
     assert!(e.contains("Stale document"), "{e}");
@@ -605,7 +596,7 @@ fn startup_presets_list_names_presets_add_document_takes() {
 
 #[test]
 fn members_not_built_yet_say_so() {
-    let mut s = doc();
+    let mut s = session();
     for (owner, member) in [("app", "loadColorSettings"), ("app", "showPresets")] {
         let e = failure(&mut s, &format!("{owner}.{member}('x');"));
         assert!(e.contains(&format!("{member} is not available yet")), "{member}: {e}");
@@ -649,10 +640,10 @@ fn saved(s: &Session) -> Vec<(&str, f64)> {
 /// taken. Both give `undefined`, leave the document as it was and add no undo step.
 #[test]
 fn preset_files_write_the_saved_presets_and_read_them_back() {
-    let mut s = doc();
+    let mut s = session();
     save(&mut s, "Street", 20.0);
     save(&mut s, "Tower", 30.0);
-    let (before, before_grid) = (undo_steps(&s), grid(&mut s));
+    let (before, before_grid) = (undo_len(&s), grid(&mut s));
     let out = log(
         &mut s,
         "var d = app.activeDocument, f = new File(Folder.temp + '/grids');\
@@ -668,7 +659,7 @@ fn preset_files_write_the_saved_presets_and_read_them_back() {
     let names: Vec<&Value> = file["presets"].as_array().unwrap().iter().map(|p| &p["name"]).collect();
     assert_eq!(names, ["Street", "Tower"]);
     assert_eq!(saved(&s), [("Street", 20.0), ("Tower", 30.0), ("Street 2", 20.0), ("Tower 2", 30.0)]);
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(grid(&mut s), before_grid);
 }
 
@@ -678,7 +669,7 @@ fn preset_files_write_the_saved_presets_and_read_them_back() {
 #[test]
 fn importing_one_preset_leaves_the_others_in_the_file() {
     let base = folder("one");
-    let mut s = doc();
+    let mut s = session();
     let presets = json!([
         {"name": "Street", "kind": 2, "gridline": 20},
         {"name": "Tower", "kind": 3, "gridline": 30},
@@ -703,7 +694,7 @@ fn importing_one_preset_leaves_the_others_in_the_file() {
 #[test]
 fn a_refused_import_adds_nothing() {
     let base = folder("refused");
-    let mut s = doc();
+    let mut s = session();
     save(&mut s, "Kept", 12.0);
     preset_file(&base, "good.vcperspective", &json!([{"name": "Street", "gridline": 20}]));
     preset_file(&base, "bad.vcperspective", &json!([{"name": "Street", "gridline": 20}, {"name": "Steep", "angle": 120}]));
@@ -739,7 +730,7 @@ fn a_refused_import_adds_nothing() {
 #[test]
 fn an_import_leaves_at_most_a_thousand_saved_presets() {
     let base = folder("many");
-    let mut s = doc();
+    let mut s = session();
     save(&mut s, "Kept", 12.0);
     let kept = s.prefs.perspective_presets[0].clone();
     s.prefs.perspective_presets = (0..999).map(|i| GridDefinition { name: format!("Kept {i}"), ..kept.clone() }).collect();
@@ -757,7 +748,7 @@ fn an_import_leaves_at_most_a_thousand_saved_presets() {
 #[test]
 fn a_refused_export_writes_no_file() {
     let base = folder("export");
-    let mut s = doc();
+    let mut s = session();
     let source = "var f = new File(Folder.temp + '/grids.vcperspective');\
                   try { app.activeDocument.exportPerspectiveGridPreset(f); } catch (e) { vc.log(e.message); } vc.log(f.exists);";
     assert_eq!(log(&mut s, source), [json!("there are no saved perspective grid presets to export"), json!(false)]);
@@ -777,7 +768,7 @@ fn a_refused_export_writes_no_file() {
 /// A presets file the script holds open for writing is refused until it is closed.
 #[test]
 fn a_file_open_for_writing_is_not_imported() {
-    let mut s = doc();
+    let mut s = session();
     let text = json!({"format": "vcperspective", "presets": [{"name": "Street", "gridline": 20}]}).to_string();
     let source = format!(
         "var d = app.activeDocument, f = new File(Folder.temp + '/grids.vcperspective'); f.open('w'); f.write('{text}');\
@@ -795,7 +786,7 @@ fn a_file_open_for_writing_is_not_imported() {
 #[test]
 fn a_failed_run_puts_the_saved_presets_back() {
     let base = folder("failed");
-    let mut s = doc();
+    let mut s = session();
     save(&mut s, "Kept", 12.0);
     preset_file(&base, "grids.vcperspective", &json!([{"name": "Street", "gridline": 20}]));
     let import = "app.activeDocument.importPerspectiveGridPreset(new File('grids.vcperspective'));";
@@ -817,7 +808,7 @@ fn a_failed_run_puts_the_saved_presets_back() {
 #[test]
 fn a_run_adds_its_presets_to_the_ones_saved_meanwhile() {
     let base = folder("meanwhile");
-    let mut s = doc();
+    let mut s = session();
     save(&mut s, "Gone", 12.0);
     preset_file(&base, "grids.vcperspective", &json!([{"name": "Étage", "gridline": 20}, {"name": "Tower", "gridline": 30}]));
     s.script_frames = true;

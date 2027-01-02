@@ -4,6 +4,7 @@
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -538,10 +539,6 @@ fn run_paints(s: &Session, t: NodeId, stroke: bool) -> Vec<(String, Paint)> {
     text.runs.iter().filter(|r| !r.text.is_empty()).map(|r| (r.text.clone(), paint(r))).collect()
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn gradient_edits_change_only_the_selected_characters() {
     let edits = [
@@ -559,7 +556,7 @@ fn gradient_edits_change_only_the_selected_characters() {
             select_characters(&mut s, t, anchor, caret);
             let before = run_paints(&s, t, false);
             let [(_, original)] = before.as_slice() else { panic!("one run") };
-            let (steps, default) = (undo_steps(&s), s.paint.fill.clone());
+            let (steps, default) = (undo_len(&s), s.paint.fill.clone());
             let r = s.execute(cmd, params).unwrap();
             assert_eq!(r["ids"], json!([t.0]), "{cmd} {params}");
             let after = run_paints(&s, t, false);
@@ -569,7 +566,7 @@ fn gradient_edits_change_only_the_selected_characters() {
             assert_ne!(after[1].1, *original, "{cmd} {params}: the selected characters");
             assert_eq!(s.paint.fill, default, "{cmd} {params}: the default for new art");
             assert_eq!(s.proxy_paints().0, after[1].1, "{cmd} {params}: the proxy follows the selected characters");
-            assert_eq!(undo_steps(&s), steps + 1, "{cmd} {params}: one undo step");
+            assert_eq!(undo_len(&s), steps + 1, "{cmd} {params}: one undo step");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(run_paints(&s, t, false), before, "{cmd} {params}");
         }
@@ -586,10 +583,10 @@ fn a_gradient_edit_that_changes_no_selected_character_makes_no_undo_step() {
         Ok(())
     })
     .unwrap();
-    let (steps, before) = (undo_steps(&s), node(&s, t));
+    let (steps, before) = (undo_len(&s), node(&s, t));
     s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
     s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#ff0000"}})).unwrap();
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(node(&s, t), before);
     assert!(s.execute("paint.editGradient", &json!({"spread": "sideways"})).is_err());
     assert_eq!(node(&s, t), before);
@@ -714,11 +711,11 @@ fn a_missing_freeform_point_in_a_later_selected_run_refuses_the_edit() {
     assert_eq!(s.proxy_freeform(false).unwrap().0.points.len(), index as usize, "the second run lacks the point");
     select_characters(&mut s, t, 0, 6);
     assert!(s.proxy_freeform(false).unwrap().0.points.len() > index as usize, "the first run has the point");
-    let (steps, before) = (undo_steps(&s), node(&s, t));
+    let (steps, before) = (undo_len(&s), node(&s, t));
     let err = s.execute("paint.freeform.setPoint", &json!({"index": index, "color": "#00ff00"})).unwrap_err();
     assert!(err.to_string().contains(&format!("no point {index}")));
     assert_eq!(node(&s, t), before);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -786,9 +783,9 @@ fn skip_freeform_leaves_out_characters_with_a_freeform_gradient() {
         if whole {
             params["ids"] = json!([t.0]);
         }
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert_eq!(s.execute("paint.editGradient", &params).unwrap()["ids"], json!([t.0]), "whole {whole}");
-        assert_eq!(undo_steps(&s), steps + 1, "whole {whole}");
+        assert_eq!(undo_len(&s), steps + 1, "whole {whole}");
         let after = run_paints(&s, t, false);
         assert_eq!(after[0], before[0], "whole {whole}: the freeform characters");
         let Paint::Gradient(edited) = &after[1].1 else { panic!("the other characters keep a gradient") };
@@ -805,13 +802,13 @@ fn skip_freeform_leaves_out_characters_with_a_freeform_gradient() {
             let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("not text") };
             text.cached_bounds = None;
         }
-        let (doc, steps, last, default) = (s.doc().unwrap().doc.clone(), undo_steps(&s), s.last_gradient.clone(), s.paint.fill.clone());
+        let (doc, steps, last, default) = (s.doc().unwrap().doc.clone(), undo_len(&s), s.last_gradient.clone(), s.paint.fill.clone());
         params["stops"] = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
         assert_eq!(s.execute("paint.editGradient", &params).unwrap()["ids"], json!([]), "whole {whole}");
         params["spread"] = json!("repeat");
         assert!(s.execute("paint.editGradient", &params).is_err(), "whole {whole}: a freeform gradient has no ends");
         assert_eq!(s.doc().unwrap().doc, doc, "whole {whole}");
-        assert_eq!((undo_steps(&s), &s.last_gradient, &s.paint.fill), (steps, &last, &default), "whole {whole}");
+        assert_eq!((undo_len(&s), &s.last_gradient, &s.paint.fill), (steps, &last, &default), "whole {whole}");
     }
 }
 
@@ -827,11 +824,11 @@ fn skip_freeform_gives_the_strokes_it_leaves_out_no_weight() {
         Ok(())
     })
     .unwrap();
-    let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let r = s.execute("paint.editGradient", &json!({"stroke": true, "reverse": true, "skipFreeform": true})).unwrap();
     assert_eq!(r["ids"], json!([]));
     assert_eq!(s.doc().unwrap().doc, doc);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -1219,7 +1216,7 @@ fn a_range_that_rounds_to_a_caret_edits_the_whole_type() {
         select_characters(&mut s, t, 1, 2);
         assert_eq!(s.proxy_text_selection(), None);
         assert!(s.proxy_shows_all(false), "{cmd}: the proxy stands for the whole type");
-        let (before, steps) = (node(&s, t), undo_steps(&s));
+        let (before, steps) = (node(&s, t), undo_len(&s));
         if kind == "freeform" {
             let shown = s.execute("paint.freeform.get", &json!({})).unwrap();
             assert!(!shown["points"].as_array().unwrap().is_empty(), "the gradient the proxy shows");
@@ -1228,7 +1225,7 @@ fn a_range_that_rounds_to_a_caret_edits_the_whole_type() {
         assert_ne!(node(&s, t), before, "{cmd}");
         let stroke = cmd.ends_with("fillToStroke");
         assert_eq!(run_paints(&s, t, stroke).len(), 1, "{cmd}: both characters");
-        assert_eq!(undo_steps(&s), steps + 1, "{cmd}");
+        assert_eq!(undo_len(&s), steps + 1, "{cmd}");
     }
 }
 

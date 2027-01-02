@@ -51,6 +51,16 @@ impl Manifests {
         Manifests(members.into_iter().filter_map(manifest).collect())
     }
 
+    /// Whether the manifest of the member `own` has the package of the member `other` as a dependency.
+    pub(super) fn names(&self, own: &str, other: &str) -> bool {
+        self.0.get(own).zip(self.0.get(other)).is_some_and(|(own, other)| own.dependencies.contains(&other.name))
+    }
+
+    /// Whether the member `own` depends on the package of the member `other`, directly or through other members.
+    pub(super) fn is_built_with(&self, own: &str, other: &str) -> bool {
+        self.0.get(own).zip(self.0.get(other)).is_some_and(|(own, other)| self.depends(own, &other.name))
+    }
+
     /// What the member `own` reads at `path` without saying so: the other member, or the folder with members.
     fn undeclared(&self, own: &str, path: &str) -> Option<String> {
         let around = |outer: &str, inner: &str| inner.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));

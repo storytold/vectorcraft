@@ -1,6 +1,7 @@
 //! The script object model: a page item's `translate`, `rotate`, `resize` and `transform`.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -33,10 +34,6 @@ fn doc() -> (Session, NodeId, NodeId) {
     (s, a, b)
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 /// The numbers of a logged array, or a logged number as one.
 fn numbers(v: &Value) -> Vec<f64> {
     match v.as_array() {
@@ -52,7 +49,7 @@ fn close(a: &[f64], b: &[f64]) -> bool {
 #[test]
 fn translate_moves_by_the_offsets_with_y_up_in_one_undo_step() {
     let (mut s, a, _) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(
         &mut s,
         "var i = app.activeDocument.pageItems[0]; var l = i.left, t = i.top;\
@@ -65,7 +62,7 @@ fn translate_moves_by_the_offsets_with_y_up_in_one_undo_step() {
     assert!(close(&numbers(&out[1]), &[10.0, 10.0]), "{out:?}");
     // With Y down from the artboard's top, a move up reads as a smaller top.
     assert!(close(&numbers(&out[2]), &[-5.0]), "{out:?}");
-    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    assert_eq!(undo_len(&s), steps + 1, "one undo step for the run");
     s.execute("edit.undo", &json!({})).unwrap();
     let r = s.active().unwrap().doc.bounds_of(&[a], false).unwrap();
     assert!(close(&[r.x0, r.y0], &[10.0, 20.0]), "{r:?}");
@@ -135,12 +132,12 @@ fn a_line_width_of_the_scale_itself_keeps_a_path_stroke_within_1000_points() {
     let (mut s, _, _) = doc();
     log(&mut s, "app.activeDocument.pageItems[0].strokeWidth = 600;");
     let before = s.active().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for call in ["resize(200, 200, true, true, true, true, 200)", "transform(app.getScaleMatrix(200), true, true, true, true, 200)"] {
         let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].{call};"));
         assert!(e.contains("more than 1000 points"), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
     // A scale that keeps the weight within the limit still scales it.
     let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; i.resize(150, 150, true, true, true, true, 150); vc.log(i.strokeWidth);");
@@ -152,10 +149,10 @@ fn a_line_width_of_the_scale_itself_keeps_a_path_stroke_within_1000_points() {
     s.execute("appearance.addStroke", &json!({"id": a.0})).unwrap();
     log(&mut s, "app.activeDocument.pageItems[0].strokeWidth = 1;");
     let before = s.active().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.pageItems[0].resize(200, 200, true, true, true, true, 200);");
     assert!(e.contains("more than 1000 points"), "{e}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
 
     // A nonfinite scale must not turn a zero-width stroke into NaN.
@@ -163,10 +160,10 @@ fn a_line_width_of_the_scale_itself_keeps_a_path_stroke_within_1000_points() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     log(&mut s, "var n = app.activeDocument.pathItems.add(); n.strokeWidth = 0;");
     let before = s.active().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.pathItems[0].resize(1e202, 1e202, true, true, true, true, 1e202);");
     assert!(e.contains("more than 1000 points"), "{e}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
 }
 
@@ -196,7 +193,7 @@ fn an_empty_path_takes_any_transformation_about_any_point() {
 #[test]
 fn transform_applies_a_matrix_record_about_the_center() {
     let (mut s, _, _) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(
         &mut s,
         "var i = app.activeDocument.pageItems[0], r = i.geometricBounds;\
@@ -207,13 +204,13 @@ fn transform_applies_a_matrix_record_about_the_center() {
     let side = 70.0 / 2f64.sqrt();
     assert!(close(&numbers(&out[0]), &[side, side, 0.0, 0.0]), "{out:?}");
     assert!(close(&numbers(&out[1]), &[5.0]), "{out:?}");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
 fn transforms_that_change_nothing_add_no_undo_step() {
     let (mut s, _, _) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(
         &mut s,
         "var i = app.activeDocument.pageItems[0]; i.translate(); i.translate(0, 0); i.rotate(0); i.rotate(360);\
@@ -221,7 +218,7 @@ fn transforms_that_change_nothing_add_no_undo_step() {
          i.translate(7000000, 0, false, false, false, false);\
          i.transform(app.getScaleMatrix(Math.pow(2, 600) * 100), false, false, false, false, 100);",
     );
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -259,10 +256,10 @@ fn an_offset_past_the_canvas_is_taken_when_the_call_moves_nothing() {
 #[test]
 fn a_move_too_small_to_round_away_moves_the_object() {
     let (mut s, _, _) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(&mut s, "var i = app.activeDocument.pageItems[0], l = i.left; i.translate(5e-13, 0); vc.log(i.left > l);");
     assert_eq!(out, vec![json!(true)]);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
@@ -358,21 +355,21 @@ fn a_transformation_whose_bounds_reach_past_the_canvas_is_kept_when_the_art_does
 fn locked_art_and_art_on_a_locked_artboard_are_refused() {
     let (mut s, a, b) = doc();
     let before = s.active().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for call in ["translate(5, 0)", "rotate(30)", "resize(50, 50)", "transform(app.getScaleMatrix(200))"] {
         let e = failure(&mut s, &format!("var i = app.activeDocument.pageItems[0]; i.locked = true; i.{call};"));
         assert!(e.contains(&format!("cannot transform locked objects: {}", a.0)), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
     // A group that holds a locked object is refused too.
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let (before, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    let (before, steps) = (s.active().unwrap().doc.clone(), undo_len(&s));
     let e = failure(&mut s, "app.activeDocument.pageItems[0].translate(5, 0);");
     assert!(e.contains("cannot transform locked objects"), "{e}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     s.edit("Lock Artboard", |d, _| {
@@ -380,17 +377,17 @@ fn locked_art_and_art_on_a_locked_artboard_are_refused() {
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.pageItems[1].rotate(45);");
     assert!(e.contains("cannot transform objects on a locked artboard"), "{e}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
 fn bad_arguments_throw_and_change_nothing() {
     let (mut s, _, _) = doc();
     let before = s.active().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for (call, says) in [
         ("rotate('x')", "angle must be a finite number"),
         ("rotate()", "angle must be a finite number"),
@@ -418,7 +415,7 @@ fn bad_arguments_throw_and_change_nothing() {
         let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].{call};"));
         assert!(e.contains(says), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert_eq!(*s.active().unwrap().doc, *before);
     // A deleted object is stale before its arguments are used.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.rotate(10);");

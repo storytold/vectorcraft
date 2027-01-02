@@ -4,16 +4,11 @@
 use craft_geom::kurbo::Shape;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
+use vectorcraft_engine_test_support::links::session;
 
 use crate::Session;
 
 const BRIDGE: &str = "addon.pathtools.bridge";
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 /// A circle about (`x`, `y`) with radius `r`.
 fn circle(s: &mut Session, x: f64, y: f64, r: f64) -> NodeId {

@@ -9,14 +9,9 @@ use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{ParamCurve, PathData, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn path_of(s: &Session, id: NodeId) -> PathData {
     match &s.doc().unwrap().doc.node(id).unwrap().kind {
@@ -41,10 +36,6 @@ fn wave(s: &mut Session) -> NodeId {
 fn select_anchors(s: &mut Session, id: NodeId, ranges: &[(usize, usize)]) {
     let anchors: Vec<Value> = ranges.iter().flat_map(|&(a, b)| (a..=b).map(|i| json!([0, i]))).collect();
     s.execute("select.anchors", &json!({"id": id.0, "anchors": anchors})).unwrap();
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The farthest any of 11 points along each of `original`'s segments `segs` lies from `fitted`'s

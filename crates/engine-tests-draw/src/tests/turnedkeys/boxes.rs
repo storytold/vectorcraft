@@ -97,13 +97,13 @@ fn a_transform_of_turned_keys_is_one_on_the_canvas() {
         let ids = [bar, inner, plain];
         let (before, at) = (ids.map(|id| stored(&s, id)), ids.map(|id| drawn(&s, id)));
         select(&mut s, &ids);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         p["drawn"] = json!(true);
         s.execute(cmd, &p).unwrap();
         for ((id, at), why) in ids.iter().zip(&at).zip(["the key", "the object inside a key", "the plain object"]) {
             assert_at(&drawn(&s, *id), &map(m, at), &format!("{cmd}, {why}"));
         }
-        assert_eq!(undo_steps(&s), steps + 1, "{cmd}");
+        assert_eq!(undo_len(&s), steps + 1, "{cmd}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(ids.map(|id| stored(&s, id)), before, "{cmd}: one undo step");
     }
@@ -207,12 +207,12 @@ fn set_bounds_sizes_a_turned_key_as_it_is_drawn() {
         (vec![bar, inner], json!({"height": 130, "reference": 4}), Rect::new(240.0, 187.5, 260.0, 317.5)),
     ] {
         select(&mut s, &ids);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let mut p = p;
         (p["basis"], p["drawn"]) = (json!("page"), json!(true));
         s.execute("object.setBounds", &p).unwrap();
         assert_rect(s.selection_page_bounds().unwrap(), want, &p.to_string());
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
         s.execute("edit.undo", &json!({})).unwrap();
     }
 }
@@ -249,13 +249,13 @@ fn a_copy_of_an_object_inside_a_turned_key_lands_at_the_offset() {
     let (_, _, bar) = quarter_turned_group(&mut s);
     let at = drawn(&s, bar);
     select(&mut s, &[bar]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("object.move", &json!({"dx": 15, "dy": 0, "copy": true, "drawn": true})).unwrap();
     let copy = s.doc().unwrap().selection.objects[0];
     assert_ne!(copy, bar);
     assert_at(&drawn(&s, copy), &map(Affine::translate((15.0, 0.0)), &at), "the copy");
     assert_at(&drawn(&s, bar), &at, "the original");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 /// Free Distort puts the corners of the drawn box of a turned key where they are sent.
@@ -264,12 +264,12 @@ fn a_distort_of_a_turned_key_takes_its_drawn_corners() {
     let mut s = session();
     let bar = quarter_turned_bar(&mut s);
     select(&mut s, &[bar]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     // The drawn box (240, 220)–(260, 280) with its top corners 5 pt farther out.
     s.execute("object.distort", &json!({"corners": [[235, 220], [265, 220], [260, 280], [240, 280]], "drawn": true})).unwrap();
     let want = [Point::new(265.0, 220.0), Point::new(260.0, 280.0), Point::new(240.0, 280.0), Point::new(235.0, 220.0)];
     assert_at(&drawn(&s, bar), &want, "the drawn corners");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn drawn_distort_applies_a_small_move_to_unturned_art() {
     let plain = rect(&mut s, (50.0, 50.0), (100.0, 100.0));
     select(&mut s, &[plain]);
     let before = stored_at(&s, plain);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let d = 5e-8;
     let params = json!({"from": [0, 0, 100, 100], "corners": [[d, 0], [100.0 + d, 0], [100.0 + d, 100], [d, 100]], "drawn": true});
     s.execute("object.distort", &params).unwrap();
@@ -286,7 +286,7 @@ fn drawn_distort_applies_a_small_move_to_unturned_art() {
     assert_eq!(before.len(), 4);
     assert_eq!(after.len(), 4);
     assert!(after.iter().zip(before).all(|(after, before)| (after.x - before.x - d).abs() < 1e-10));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 /// Area type inside a turned key, resized on the canvas: the frame changes as it is drawn, and the
@@ -420,9 +420,9 @@ fn bounding_box_commands_turn_a_turned_key_s_box_on_the_canvas() {
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
     assert!(near(shown_angle(&s), 0.0), "squared on the canvas: {}", shown_angle(&s));
     assert_rect(on_page(s.shown_box(&[bar]).unwrap()), Rect::new(240.0, 220.0, 260.0, 280.0), "the drawn box");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 0);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     s.execute("object.rotateBoundingBox", &json!({"angle": 30, "absolute": true})).unwrap();
     assert!(near(shown_angle(&s), 30.0), "turned to 30° on the canvas: {}", shown_angle(&s));
     let r = s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap();
@@ -483,9 +483,9 @@ fn a_pattern_only_nudge_moves_the_tiles_of_a_linked_mask() {
     })
     .unwrap();
     select(&mut s, &[plain]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("object.nudge", &json!({"dx": 1, "objects": false, "patterns": true})).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_ne!(stored(&s, plain).extras().mask.as_ref().unwrap().art.appearance.items, tiled(Affine::IDENTITY).items, "the mask's tiles moved");
 }
 
@@ -504,9 +504,9 @@ fn a_distort_to_the_drawn_box_changes_nothing() {
         (blend, json!({"corners": key, "drawn": true, "ids": [bar.0]})),
     ] {
         select(&mut s, &[selected]);
-        let (before, steps) = (stored(&s, blend), undo_steps(&s));
+        let (before, steps) = (stored(&s, blend), undo_len(&s));
         s.execute("object.distort", &p).unwrap();
-        assert_eq!((stored(&s, blend), undo_steps(&s)), (before, steps), "{p}");
+        assert_eq!((stored(&s, blend), undo_len(&s)), (before, steps), "{p}");
     }
 }
 
@@ -547,9 +547,9 @@ fn a_distort_of_a_blend_of_instances_is_about_the_art_its_turned_keys_draw() {
         "from": [corner.x, corner.y, corner.x + 200.0, corner.y + 80.0],
         "corners": [at(0.0, 0.0), at(200.0, 20.0), at(180.0, 90.0), at(10.0, 80.0)],
     });
-    let (before, steps) = (place(&s), undo_steps(&s));
+    let (before, steps) = (place(&s), undo_len(&s));
     s.execute("object.distort", &p).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let map = place(&s) * before.inverse();
     let want = corner + craft_geom::Vec2::new(3160.0 / 31.0, 1580.0 / 31.0);
     assert!((map * drawn_center).distance(want) < 1e-6, "{:?}, not {want:?}", map * drawn_center);
@@ -634,12 +634,12 @@ fn replaying_a_distort_preserves_inferred_box_rounding() {
     let shift = 5e-8;
     for (id, [x0, y0, x1, y1]) in [(bar, [240., 220., 260., 280.]), (blend, [40., 40., 260., 280.])] {
         select(&mut s, &[id]);
-        let (before, steps) = (stored(&s, blend), undo_steps(&s));
+        let (before, steps) = (stored(&s, blend), undo_len(&s));
         let mut params = json!({"corners": [[x0 + shift, y0], [x1 + shift, y0], [x1 + shift, y1], [x0 + shift, y1]], "drawn": true});
         s.execute("object.distort", &params).unwrap();
-        assert_eq!((stored(&s, blend), undo_steps(&s)), (before.clone(), steps));
+        assert_eq!((stored(&s, blend), undo_len(&s)), (before.clone(), steps));
         params["resolvedFrom"] = json!([x0, y0, x1, y1]);
         s.replay("object.distort", &params).unwrap();
-        assert_eq!((stored(&s, blend), undo_steps(&s)), (before, steps));
+        assert_eq!((stored(&s, blend), undo_len(&s)), (before, steps));
     }
 }

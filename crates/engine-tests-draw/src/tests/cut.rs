@@ -3,18 +3,9 @@
 use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of, session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
@@ -57,16 +48,12 @@ fn near(a: Rect, b: Rect) -> bool {
     [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(p, q)| (p - q).abs() < 0.05)
 }
 
-fn undo_depth(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn line_cut_splits_a_shape_in_one_undo_step() {
     let mut s = session();
     let r = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     select(&mut s, &[r]);
-    let before = undo_depth(&s);
+    let before = undo_len(&s);
     let out = s.execute("path.lineCut", &json!({"from": [30, -10], "to": [30, 10]})).unwrap();
     let pieces = ids(&out);
     assert_eq!(pieces.len(), 2);
@@ -75,7 +62,7 @@ fn line_cut_splits_a_shape_in_one_undo_step() {
     assert!((areas[0] - 3000.0).abs() < 1.0 && (areas[1] - 7000.0).abs() < 1.0, "{areas:?}");
     // The pieces are selected, and the cut is one undo step.
     assert_eq!(s.doc().unwrap().selection.len(), 2);
-    assert_eq!(undo_depth(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!((area(&s, r) - 10_000.0).abs() < 1.0);
 }
@@ -110,10 +97,10 @@ fn line_cut_that_misses_changes_nothing() {
     let mut s = session();
     let r = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     select(&mut s, &[r]);
-    let before = undo_depth(&s);
+    let before = undo_len(&s);
     let out = s.execute("path.lineCut", &json!({"from": [200, 0], "to": [200, 10]})).unwrap();
     assert!(ids(&out).is_empty());
-    assert_eq!(undo_depth(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert!(s.execute("path.lineCut", &json!({"from": [5, 5], "to": [5, 5]})).is_err());
     assert!(s.execute("path.lineCut", &json!({"from": [5, 5]})).is_err());
 }
@@ -124,12 +111,12 @@ fn rect_cut_rejects_non_numeric_rectangle_elements_without_modifying_art() {
     let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     select(&mut s, &[id]);
     let original = bounds(&s, id);
-    let history = undo_depth(&s);
+    let history = undo_len(&s);
     // The old parser dropped the string and used the four remaining values.
     for params in [json!([0, "ignored", 10, 50, 50]), json!([0, 10, 50, null, 50]), json!([0, 10, 50, 50, 5])] {
         assert!(s.execute("path.rectCut", &json!({"rect": params})).is_err());
         assert!(near(bounds(&s, id), original), "failed cut must not change geometry");
-        assert_eq!(undo_depth(&s), history, "failed cut must not add undo history");
+        assert_eq!(undo_len(&s), history, "failed cut must not add undo history");
     }
     // Proper rectangular cuts still work.
     s.execute("path.rectCut", &json!({"rect": [10, 10, 70, 70]})).unwrap();
@@ -180,16 +167,16 @@ fn rect_cut_keeps_a_very_long_line_through_a_narrow_rectangle() {
     let line = path(&mut s, &[(0.0, 150.0), (10000.0, 150.0)], false);
     select(&mut s, &[line]);
     let original = geometry(&s, line);
-    let undo = undo_depth(&s);
+    let undo = undo_len(&s);
     assert!(s.execute("path.rectCut", &json!({"rect": [5001, 100, 0, 100]})).is_err());
     assert_eq!(geometry(&s, line), original, "a rejected rectangle keeps the long line");
-    assert_eq!(undo_depth(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     s.execute("path.rectCut", &json!({"rect": [-1, 100, 10002, 100]})).unwrap();
     assert_eq!(geometry(&s, line), original, "a containing rectangle keeps the long line");
-    assert_eq!(undo_depth(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     s.execute("path.rectCut", &json!({"rect": [5001, 100, 1, 100]})).unwrap();
     assert!(near(bounds(&s, line), Rect::new(5001.0, 150.0, 5002.0, 150.0)), "{:?}", bounds(&s, line));
-    assert_eq!(undo_depth(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(geometry(&s, line), original, "undo restores the long line");
 }
@@ -266,9 +253,9 @@ fn line_cut_keeps_a_compound_clipping_path_whole() {
     select(&mut s, &[art, mask]);
     let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
     select(&mut s, &[group]);
-    let before = undo_depth(&s);
+    let before = undo_len(&s);
     s.execute("path.lineCut", &json!({"from": [0, 150], "to": [300, 150]})).unwrap();
-    assert_eq!(undo_depth(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let doc = &s.doc().unwrap().doc;
     let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
     assert_eq!(children.len(), 3, "the mask and the two pieces of the art: {children:?}");
@@ -309,9 +296,9 @@ fn cut_commands_keep_the_pieces_of_a_clipping_path_in_it() {
                 json!({})
             }
         };
-        let before = undo_depth(&s);
+        let before = undo_len(&s);
         s.execute(command, &params).unwrap();
-        assert_eq!(undo_depth(&s), before + 1, "{command}");
+        assert_eq!(undo_len(&s), before + 1, "{command}");
         let doc = &s.doc().unwrap().doc;
         let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
         assert_eq!(children, [art, mask], "{command}: no piece beside the mask");
@@ -375,11 +362,11 @@ fn line_cut_along_an_earlier_cut_changes_nothing() {
         let mut s = session();
         let key = blend_key(&mut s, "M100 100H200V200H100Z");
         s.execute("path.lineCut", &cut).unwrap();
-        let (before, undo) = (geometry(&s, key), undo_depth(&s));
+        let (before, undo) = (geometry(&s, key), undo_len(&s));
         assert_eq!(before.0.subpaths.len(), 2, "{cut}");
         let out = s.execute("path.lineCut", &cut).unwrap();
         assert!(ids(&out).is_empty(), "{cut}: {out}");
-        assert_eq!((geometry(&s, key), undo_depth(&s)), (before, undo), "{cut}");
+        assert_eq!((geometry(&s, key), undo_len(&s)), (before, undo), "{cut}");
     }
 }
 
@@ -446,7 +433,7 @@ mod tools {
         let mut s = session();
         let r = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
         select(&mut s, &[r]);
-        let before = undo_depth(&s);
+        let before = undo_len(&s);
         s.select_tool("lineCut", view()).unwrap();
         press(&mut s, PointerKind::Down, 50.0, -20.0);
         press(&mut s, PointerKind::Drag, 50.0, 40.0);
@@ -456,7 +443,7 @@ mod tools {
         press(&mut s, PointerKind::Drag, 50.0, 120.0);
         press(&mut s, PointerKind::Up, 50.0, 120.0);
         assert!(!s.in_interaction());
-        assert_eq!(undo_depth(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         assert_eq!(s.journal.last().map(|j| j.0.as_str()), Some("path.lineCut"));
         assert!((area(&s, r) - 5000.0).abs() < 1.0);
         s.execute("edit.undo", &json!({})).unwrap();

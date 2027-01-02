@@ -3,14 +3,9 @@
 use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, TextObject};
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn create(s: &mut Session, size: f64) -> NodeId {
     NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "Axis label", "size": size})).unwrap()["id"].as_u64().unwrap())

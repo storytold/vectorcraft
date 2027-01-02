@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, ParaStyle, TextKind, TextObject};
+use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -13,10 +14,6 @@ include!("../../../engine/src/tests/support/library_text.rs");
 fn placed(r: &Value) -> NodeId {
     assert_eq!((&r["kind"], r["ids"].as_array().map(Vec::len)), (&json!("text"), Some(1)), "{r}");
     NodeId(r["ids"][0].as_u64().unwrap())
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The params the journal has for the last `library.use`.
@@ -62,9 +59,9 @@ fn a_text_item_is_placed_with_its_styles_in_another_document() {
     let source = obj(&s, id);
 
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "center": [150, 120]}));
-    assert_eq!(steps(&s), before + 1, "one undo step");
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
     let new = placed(&r);
     let t = obj(&s, new);
     assert_eq!(look(&t), [("Sale ".into(), 20.0, None), ("now".into(), 30.0, Some("Loud"))]);
@@ -240,7 +237,7 @@ fn a_text_item_goes_into_the_type_being_edited() {
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
     let id = text(&mut s, "Buy it today");
     edit(&mut s, id, 4, 6);
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, "library.use", json!({"kind": "text", "item": "Sale now", "place": "inline"}));
     assert_eq!(r, json!({"kind": "text", "id": id.0, "caret": 12}));
     let t = obj(&s, id);
@@ -248,7 +245,7 @@ fn a_text_item_goes_into_the_type_being_edited() {
     assert_eq!(look(&t), [("Buy Sale ".into(), 20.0, None), ("now".into(), 30.0, Some("Loud")), (" today".into(), 20.0, None)]);
     let o = s.tool_options();
     assert_eq!((&o["editing"], &o["start"], &o["end"]), (&json!(id.0), &json!(12), &json!(12)));
-    assert_eq!(steps(&s), before + 1, "one undo step");
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Place Inline");
 
     let mut step = last_use(&s);
@@ -644,7 +641,7 @@ fn text_items_that_cannot_be_added_or_placed_are_refused() {
     let r = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
     run(&mut s, "select.none", json!({}));
     s.select_tool("selection", ViewInfo::default()).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     for p in
         [json!({}), json!({"ids": []}), json!({"ids": [r]}), json!({"ids": [id.0, r]}), json!({"ids": [id.0, other.0]}), json!({"ids": [9_999_999]})]
     {
@@ -670,7 +667,7 @@ fn text_items_that_cannot_be_added_or_placed_are_refused() {
         }
         assert!(s.execute("library.use", &q).is_err(), "{p}");
     }
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(obj(&s, other).plain_text(), "Other");
 }
 
@@ -719,11 +716,11 @@ fn imported_text_items_are_made_consistent() {
     run(&mut s, "library.import", json!({"data": messy.to_string()}));
     assert_eq!(names(&mut s), ["Text", "A", "A 2"]);
     assert_eq!(run(&mut s, "library.get", json!({}))["texts"][1]["thumbnail"], "");
-    let before = steps(&s);
+    let before = undo_len(&s);
     for item in ["Text", "A", "A 2"] {
         assert!(s.execute("library.use", &json!({"kind": "text", "item": item})).is_err(), "{item}");
     }
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// Edited, saved and placed again, a text item has its new text with its character and paragraph

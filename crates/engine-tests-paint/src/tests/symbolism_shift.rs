@@ -5,6 +5,7 @@
 use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -38,10 +39,6 @@ fn center(s: &Session, id: NodeId) -> Point {
 
 fn width(s: &Session, id: NodeId) -> f64 {
     node(s, id).geometric_bounds().unwrap().width()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn state(s: &Session) -> (Document, usize) {

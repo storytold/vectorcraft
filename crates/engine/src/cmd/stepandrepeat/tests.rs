@@ -2,6 +2,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 
 use super::*;
+use crate::tests::calls::undo_len;
 
 const A4: (f64, f64) = (210.0, 297.0);
 
@@ -38,23 +39,19 @@ fn bounds(s: &Session, id: u64) -> (f64, f64, f64, f64) {
     (b.x0, b.y0, b.x1, b.y1)
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn creates_the_grid_in_one_undo_step_and_undoes_cleanly() {
     let (mut s, _) = setup();
-    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let r = s.execute(CMD, &json!({"rows": 2, "columns": 3, "gap": 3})).unwrap();
     assert_eq!((r["count"].clone(), r["rows"].clone(), r["columns"].clone()), (json!(6), json!(2), json!(3)));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect();
     assert_eq!(bounds(&s, ids[0]), (0.0, 0.0, 50.0, 30.0));
     assert_eq!(bounds(&s, ids[4]), (53.0, 33.0, 103.0, 63.0));
     assert_eq!(bounds(&s, ids[5]), (106.0, 33.0, 156.0, 63.0));
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.artboards.len(), before.artboards.len());
     assert!(d.node(NodeId(ids[0])).is_some());
@@ -67,13 +64,13 @@ fn a_single_unchanged_cell_keeps_undo_and_redo() {
         let (mut s, id) = setup();
         let copies = s.execute(CMD, &json!({"columns": 2})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let redo = s.doc().unwrap().history.redo.len();
         assert!(redo > 0);
         let r = s.execute(CMD, &json!({"fill": fill, "sheet": {"x": 0, "y": 0, "width": 50, "height": 30}})).unwrap();
         assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
         assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(s.doc().unwrap().history.redo.len(), redo);
         s.execute("edit.redo", &json!({})).unwrap();
         let copy = copies["ids"][1].as_u64().unwrap();
@@ -90,7 +87,7 @@ fn a_single_unchanged_cell_clears_the_layer_target_without_an_undo_step() {
         let before = s.doc().unwrap().selection.clone();
         assert_eq!(before.objects, [NodeId(id)]);
         assert_eq!(before.target, Some(layer));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
         let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
         assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
@@ -98,7 +95,7 @@ fn a_single_unchanged_cell_clears_the_layer_target_without_an_undo_step() {
         expected.set([NodeId(id)]);
         assert_eq!(s.doc().unwrap().selection, expected);
         assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -120,12 +117,12 @@ fn a_single_unchanged_cell_records_the_resolved_patterns_setting() {
                     params["patterns"] = json!(expected);
                 }
                 let start = s.journal.len();
-                let steps = undo_steps(&s);
+                let steps = undo_len(&s);
                 let r = s.execute(CMD, &params).unwrap();
                 assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
                 params["patterns"] = json!(expected);
                 assert_eq!(s.journal_for_action(start), [(CMD.to_string(), params)]);
-                assert_eq!(undo_steps(&s), steps);
+                assert_eq!(undo_len(&s), steps);
             }
         }
     }
@@ -144,7 +141,7 @@ fn a_single_unchanged_cell_selects_the_compound_without_an_undo_step() {
         s.execute("edit.undo", &json!({})).unwrap();
         s.select(|_, sel| sel.set([NodeId(member)])).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, [NodeId(member)]);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let redo = s.doc().unwrap().history.redo.len();
         assert!(redo > 0);
         let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
@@ -152,7 +149,7 @@ fn a_single_unchanged_cell_selects_the_compound_without_an_undo_step() {
         assert_eq!(r, json!({"ids": [compound], "rows": 1, "columns": 1, "count": 1}));
         assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
         assert_eq!(bounds(&s, compound), before);
-        assert_eq!((undo_steps(&s), s.doc().unwrap().history.redo.len()), (steps, redo));
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.redo.len()), (steps, redo));
     }
 }
 
@@ -166,7 +163,7 @@ fn a_single_unchanged_cell_selects_the_whole_path_without_an_undo_step() {
             sel.anchors.insert(id, [(0, 0), (0, 1)].into_iter().collect());
         })
         .unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
         let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
         assert_eq!(r, json!({"ids": [id.0], "rows": 1, "columns": 1, "count": 1}));
@@ -174,18 +171,18 @@ fn a_single_unchanged_cell_selects_the_whole_path_without_an_undo_step() {
         assert!(s.doc().unwrap().selection.anchors.is_empty());
         assert!(s.doc().unwrap().selection.segments.is_empty());
         assert_eq!(bounds(&s, id.0), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
 #[test]
 fn a_single_moved_cell_records_an_undo_step() {
     let (mut s, id) = setup();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(CMD, &json!({"fill": true, "sheet": {"x": 5, "y": 5, "width": 50, "height": 30}})).unwrap();
     assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
     assert_eq!(bounds(&s, id), (5.0, 5.0, 55.0, 35.0));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
 }
@@ -302,9 +299,9 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
             params["cutLayer"] = json!("Die Cut");
             params["cutStroke"] = json!({"color": "#ff00ff"});
         }
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without live effects"));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].closed);
         s.edit("Hide the stroke effect", |doc, _| {
             doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().effects[0].visible = false;
@@ -331,7 +328,7 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
 #[test]
 fn cut_bridges_refuse_a_key_they_do_not_have() {
     let (mut s, cut) = setup();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for key in ["placment", "gap"] {
         let mut bridges = json!({"count": 4, "width": 2.25});
         bridges[key] = json!("extremes");
@@ -340,7 +337,7 @@ fn cut_bridges_refuse_a_key_they_do_not_have() {
         let saved = crate::cmd::reading_saved_step(true, || super::bridge_params(&json!({"bridges": bridges}))).unwrap().unwrap();
         assert!((saved.width - 2.25).abs() < 1e-9 && !saved.at_extremes, "{key}");
     }
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -350,12 +347,12 @@ fn cut_bridges_leave_global_edit_matches_untouched() {
     s.execute("select.set", &json!({"ids": [cut]})).unwrap();
     let global_edit = s.execute("select.globalEdit", &json!({"size": false})).unwrap();
     assert_eq!(global_edit["count"], json!(2));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let command = json!({"bridges": {"count": 4, "width": 2.25, "placement": "extremes"}});
     assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("Global Edit"));
     let is_closed = |s: &Session, id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().path_data().unwrap().subpaths[0].closed;
     assert!(is_closed(&s, cut) && is_closed(&s, other));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     assert_eq!(s.execute(CMD, &json!({})).unwrap()["ids"], json!([cut]));
     assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["active"], json!(false));
@@ -380,10 +377,10 @@ fn cut_bridges_refuse_unplaced_fallback_gradients_and_keep_placed_paint() {
     gradient.stops[0].opacity = 0.0;
     let mut gradient = GradientPaint::new(gradient);
     set_fill(&mut s, Paint::Gradient(Box::new(gradient.clone())));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let command = json!({"bridges": {"count": 1, "width": 70, "placement": "extremes"}});
     assert!(s.execute(CMD, &command).unwrap_err().to_string().contains("gradients that keep their placement"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
 
     gradient.pin(Rect::new(0.0, 0.0, 50.0, 30.0));
@@ -482,11 +479,11 @@ fn cut_bridges_space_subdivisions_equally_between_extremes() {
 
     let (mut s, cut) = setup();
     let cut = NodeId(cut);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let spaced = |spacing, width| json!({"bridges": {"spacing": spacing, "width": width, "placement": "extremes"}});
     assert!(s.execute(CMD, &spaced(15.0, 13.5)).unwrap_err().to_string().contains("overlap"));
     assert!(s.execute(CMD, &spaced(0.25, 0.1)).unwrap_err().to_string().contains("512 bridges"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.execute(CMD, &spaced(15.0, 12.0)).unwrap();
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
@@ -510,9 +507,9 @@ fn cut_bridges_keep_extreme_spacing_at_a_rounded_boundary() {
     let (mut s, _) = setup();
     let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.1, "height": 29.9})).unwrap()["id"].as_u64().unwrap();
     let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 25, "placement": "extremes"}});
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert!(s.execute(CMD, &command(39.99999)).unwrap_err().to_string().contains("overlap"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.execute(CMD, &command(40.0)).expect("a rounded extreme interval should still fit one bridge");
     let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
@@ -525,9 +522,9 @@ fn cut_bridges_keep_even_spacing_at_a_rounded_perimeter_boundary() {
     let (mut s, _) = setup();
     let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.10000000000002, "height": 29.9})).unwrap()["id"].as_u64().unwrap();
     let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 35, "placement": "even"}});
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert!(s.execute(CMD, &command(39.99999)).unwrap_err().to_string().contains("leave room"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.execute(CMD, &command(40.0)).expect("a rounded perimeter should still fit four bridges");
     let path = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap();
@@ -539,10 +536,10 @@ fn cut_bridges_keep_even_spacing_at_a_rounded_perimeter_boundary() {
 fn cut_bridges_with_an_extreme_count_leave_room_for_the_cuts() {
     let (mut s, cut) = setup();
     let cut = NodeId(cut);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let counted = |width| json!({"bridges": {"count": 9, "width": width, "placement": "extremes"}});
     assert!(s.execute(CMD, &counted(14.0)).unwrap_err().to_string().contains("overlap"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     s.execute(CMD, &counted(12.0)).unwrap();
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
     assert_eq!(path.subpaths.len(), 9);
@@ -565,12 +562,12 @@ fn cut_bridges_keep_clear_of_corners_between_extremes() {
                 Ok(())
             })
             .unwrap();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             let result = s.execute(CMD, &json!({"bridges": bridges}));
             let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
             if cap == LineCap::Square {
                 assert!(result.is_err(), "square caps close a gap in either layout");
-                assert_eq!(undo_steps(&s), steps);
+                assert_eq!(undo_len(&s), steps);
                 assert!(path.subpaths[0].closed);
                 continue;
             }
@@ -597,7 +594,7 @@ fn every_repeated_contour_moves_to_the_cut_layer_with_its_new_stroke() {
     s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
     s.execute("select.set", &json!({"ids": [art, cut]})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
 
     let params = json!({"rows": 1, "columns": 3, "gap": 2, "cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}});
     let result = s.execute(CMD, &params).unwrap();
@@ -612,7 +609,7 @@ fn every_repeated_contour_moves_to_the_cut_layer_with_its_new_stroke() {
     assert_eq!(bounds(&s, cuts[2].id.0), (104.0, 0.0, 154.0, 30.0));
     let artwork = &s.doc().unwrap().doc.layers[0];
     assert_eq!(artwork.children().unwrap().len(), 3, "the artwork also repeats on its own layer");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "undo removes the new cut layer");
     assert!(s.doc().unwrap().doc.node(NodeId(cut)).is_some(), "undo returns the contour to its original group");
@@ -641,12 +638,12 @@ fn cut_layer_rejects_effects_on_source_containers() {
             .unwrap();
             let with_effect = s.doc().unwrap().doc.clone();
             let selection = s.doc().unwrap().selection.clone();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut"})).unwrap_err().to_string();
             assert!(err.contains("source container"), "{effect}: {err}");
             assert_eq!(s.doc().unwrap().doc, with_effect);
             assert_eq!(s.doc().unwrap().selection, selection);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(s.doc().unwrap().doc, before);
         }
@@ -660,13 +657,13 @@ fn cut_layer_rejects_active_destination_effects_and_accepts_hidden_ones() {
     s.execute("effect.apply", &json!({"ids": [layer.0], "item": null, "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let params = json!({"cutId": cut, "cutLayer": "Die Cut"});
     let err = s.execute(CMD, &params).unwrap_err().to_string();
     assert!(err.contains("destination layer"), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.edit("Hide effect", |d, _| {
         d.node_mut(layer).unwrap().appearance.effects[0].visible = false;
@@ -791,10 +788,10 @@ fn cut_bridges_retry_when_equal_subdivision_exhausts_its_budget() {
 
     let width = 2.5;
     let spacing = 13.5;
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let even = json!({"bridges": {"count": 12, "width": width, "placement": "even"}});
     assert!(s.execute(CMD, &even).unwrap_err().to_string().contains("too complex to check"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
 
     for mut bridges in [json!({"count": 12}), json!({"spacing": spacing})] {
@@ -830,14 +827,14 @@ fn cut_bridges_limit_the_count_after_subdividing_unequal_extreme_intervals() {
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     // 512 bridges could cover the perimeter at this spacing, but the required extreme centers
     // split it into four intervals that need 513 bridges in total.
     let spacing = (200.0 + 100.0 * 2.0_f64.sqrt()) / 511.99;
     // Keep the gaps across the acute corners wide enough on the cutter's axes.
     let command = |spacing| json!({"bridges": {"spacing": spacing, "width": 0.3, "placement": "extremes"}});
     assert!(s.execute(CMD, &command(spacing)).unwrap_err().to_string().contains("512 bridges"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     s.execute(CMD, &command(0.67)).unwrap();
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
     assert_eq!(path.subpaths.len(), 512);
@@ -852,17 +849,17 @@ fn bridge_stroke_case(inherited: bool, strokes: impl IntoIterator<Item = vectorc
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let result = s.execute(CMD, &json!({"bridges": {"count": 4, "width": 2.25, "placement": "extremes"}}));
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
     if accepted {
         assert!(result.is_ok(), "{result:?}");
         assert!(path.subpaths.iter().all(|span| !span.closed));
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
     } else {
         assert!(result.is_err(), "the stroke must be refused before opening the contour");
         assert!(path.subpaths[0].closed);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -904,13 +901,13 @@ fn cut_bridges_account_for_square_cap_corners_at_a_bend() {
             Ok(())
         })
         .unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &params);
         if accepted {
             assert!(result.is_ok(), "{result:?}");
         } else {
             assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -931,14 +928,14 @@ fn cut_bridges_refuse_butt_ends_that_meet_at_a_sharp_tip() {
             Ok(())
         })
         .unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": width, "placement": "extremes"}}));
         if accepted {
             assert!(result.is_ok(), "{result:?}");
-            assert_eq!(undo_steps(&s), steps + 1);
+            assert_eq!(undo_len(&s), steps + 1);
         } else {
             assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -968,7 +965,7 @@ fn cut_bridges_keep_separated_caps_at_a_step() {
             Ok(())
         })
         .unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": step + 1.0}}));
         let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
         if accepted {
@@ -978,11 +975,11 @@ fn cut_bridges_keep_separated_caps_at_a_step() {
             let start = span.anchors.first().unwrap().p;
             let end = span.anchors.last().unwrap().p;
             assert!(end.x < 20.0 && start.x > 20.0, "the bridge straddles the step");
-            assert_eq!(undo_steps(&s), steps + 1);
+            assert_eq!(undo_len(&s), steps + 1);
         } else {
             assert!(result.unwrap_err().to_string().contains("the stroke caps can close"), "{cap:?}");
             assert!(path.subpaths[0].closed);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -1015,10 +1012,10 @@ fn cut_bridges_refuse_caps_that_touch_the_neighboring_stroke_body() {
             // The straight legs end at (0, 3) and (1, 6). Their caps are disjoint, but the lower
             // cap reaches the stroke that continues past it on the opposite leg.
             set_stroke(&mut s, 2.0);
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("neighboring stroke"));
             assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
 
             set_stroke(&mut s, 0.75);
             s.execute(CMD, &params).unwrap();
@@ -1062,7 +1059,7 @@ fn cut_bridges_reject_projecting_caps_covering_the_gap_center() {
         // The bridge center is (0, 0). The cap at (-1, 0) reaches it without
         // touching the opposite cap or stroke body.
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &json!({"bridges": {"count": count, "width": 10.0}}));
         if accepted {
             result.unwrap();
@@ -1072,7 +1069,7 @@ fn cut_bridges_reject_projecting_caps_covering_the_gap_center() {
         } else {
             assert!(result.unwrap_err().to_string().contains("covers the center"), "{cap:?}");
             assert_eq!(s.doc().unwrap().doc, before);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -1103,9 +1100,9 @@ fn cut_bridges_reject_stroke_bodies_covering_the_gap_center() {
         let params = json!({"bridges": {"count": count, "width": 10.0, "placement": "extremes"}});
         set_path(&mut s, painted);
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(s.doc().unwrap().doc, before);
         set_path(&mut s, clear);
         s.execute(CMD, &params).unwrap();
@@ -1223,14 +1220,14 @@ fn cut_bridges_stay_clear_after_svg_rounds_the_geometry() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let extremes = bridges["placement"] == "extremes";
         let result = s.execute(CMD, &json!({"bridges": bridges}));
         if let Some(refusal) = refusal {
             let err = result.expect_err(case).to_string();
             assert!(err.contains(refusal), "{case}: {err}");
             assert_eq!(s.doc().unwrap().doc, before, "{case}");
-            assert_eq!(undo_steps(&s), steps, "{case}");
+            assert_eq!(undo_len(&s), steps, "{case}");
         } else {
             result.unwrap_or_else(|err| panic!("{case}: {err}"));
             let doc = &s.doc().unwrap().doc;
@@ -1312,13 +1309,13 @@ fn cut_bridges_check_rounded_joins_across_the_single_span_midpoint() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": 10.0, "placement": "extremes"}}));
         if refusal {
             let err = result.expect_err(contour).to_string();
             assert!(err.contains("neighboring stroke"), "{contour}: {err}");
             assert_eq!(s.doc().unwrap().doc, before);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         } else {
             result.unwrap_or_else(|err| panic!("{contour}: {err}"));
             assert!(!s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths[0].closed);
@@ -1345,7 +1342,7 @@ fn cut_bridges_check_profiled_miters_across_the_single_span_midpoint() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &params);
         if accepted {
             result.unwrap();
@@ -1353,7 +1350,7 @@ fn cut_bridges_check_profiled_miters_across_the_single_span_midpoint() {
         } else {
             assert!(result.expect_err("the native miter reaches the opposite cap").to_string().contains("neighboring stroke"));
             assert_eq!(s.doc().unwrap().doc, before);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -1430,7 +1427,7 @@ fn cut_bridges_bound_the_anchors_across_cells() {
 
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let redo = s.doc().unwrap().history.redo.len();
         params["columns"] = json!(154);
         params["bridges"]["placement"] = json!("even");
@@ -1439,7 +1436,7 @@ fn cut_bridges_bound_the_anchors_across_cells() {
         assert!(result.unwrap_err().to_string().contains("too many cut anchors"));
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(s.doc().unwrap().selection, selection);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert_eq!(s.doc().unwrap().history.redo.len(), redo);
 
         params["bridges"]["placement"] = json!("extremes");
@@ -1465,13 +1462,13 @@ fn cut_bridges_retry_when_a_corner_gap_is_too_narrow_for_hpgl() {
     })
     .unwrap();
     let before = s.doc().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for (mut bridges, expected) in [(json!({"count": 12}), 12), (json!({"spacing": 25.0}), 16)] {
         bridges["placement"] = json!("extremes");
         bridges["width"] = json!(0.06);
         assert!(s.execute(CMD, &json!({"bridges": bridges})).unwrap_err().to_string().contains("HP-GL"));
         assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
 
         bridges["width"] = json!(0.09);
         s.execute(CMD, &json!({"bridges": bridges})).expect("midpoint subdivision moves the corner gaps onto the sides");
@@ -1534,12 +1531,12 @@ fn cut_bridges_keep_hpgl_endpoints_apart() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &json!({"bridges": {"count": 1, "width": width}}));
         if !accepted {
             assert!(result.expect_err("the bridge is narrower than one step on both axes").to_string().contains("HP-GL"));
             assert_eq!(s.doc().unwrap().doc, before);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
             continue;
         }
         result.unwrap();
@@ -1596,13 +1593,13 @@ fn cut_bridges_bound_checks_for_joins_created_by_svg_rounding() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let result = s.execute(CMD, &bridges);
         if fails {
             let err = result.expect_err(case).to_string();
             assert!(err.contains("too complex to check"), "{case}: {err}");
             assert_eq!(s.doc().unwrap().doc, before);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         } else {
             result.unwrap_or_else(|err| panic!("{case}: {err}"));
             assert!(!s.doc().unwrap().doc.node(NodeId(cut)).unwrap().path_data().unwrap().subpaths[0].closed);
@@ -1622,7 +1619,7 @@ fn cut_bridges_refuse_protected_source_containers_before_grouping() {
 
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert!(before.ancestry(NodeId(cut)).unwrap().contains(&NodeId(source)));
         assert!(!before.ancestry(NodeId(art)).unwrap().contains(&NodeId(source)));
         for cut_layer in [None, Some("Die Cut")] {
@@ -1634,7 +1631,7 @@ fn cut_bridges_refuse_protected_source_containers_before_grouping() {
             assert!(error.contains("outside a clipped or live object") || error.contains("source container"), "{command}: {error}");
             assert_eq!(s.doc().unwrap().doc, before);
             assert_eq!(s.doc().unwrap().selection, selection);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         }
     }
 }
@@ -1648,7 +1645,7 @@ fn cut_bridges_refuse_a_live_paint_edge() {
     let group = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let cut = edges(before.node(group).unwrap())[0];
     assert!(cut.path_data().unwrap().subpaths[0].closed);
     let params = json!({"cutId": cut.id.0, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
@@ -1656,7 +1653,7 @@ fn cut_bridges_refuse_a_live_paint_edge() {
     assert!(error.to_string().contains("outside a Live Paint group"), "{error}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -1685,14 +1682,14 @@ fn cut_bridges_check_source_effects_before_regrouping() {
             .unwrap();
         let before = s.doc().unwrap().doc.clone();
         let selection = s.doc().unwrap().selection.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let params = json!({"cutId": cut, "columns": 2, "bridges": {"count": 4, "width": 2.25}});
         let result = s.execute(CMD, &params);
         if active {
             assert!(result.expect_err("the source effect must protect the contour").to_string().contains("source container"));
             assert_eq!(s.doc().unwrap().doc, before);
             assert_eq!(s.doc().unwrap().selection, selection);
-            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(undo_len(&s), steps);
         } else {
             assert_eq!(result.unwrap()["count"], 2);
             let doc = &s.doc().unwrap().doc;
@@ -1724,11 +1721,11 @@ fn cut_bridges_check_the_parent_used_after_grouping() {
     let params = json!({"cutId": cut, "columns": 2, "gapX": 120.0, "bridges": {"count": 1, "width": 10.0, "placement": "extremes"}});
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("covers the center"));
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.edit("Move the inherited stroke to the source group", |doc, _| {
         let paint = std::mem::take(&mut doc.node_mut(destination).unwrap().appearance.items);
@@ -2107,12 +2104,12 @@ fn cut_bridges_retry_when_an_extreme_subdivision_leaves_an_unpainted_cut() {
     })
     .unwrap();
     let before = s.doc().unwrap().doc.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     // Even placement has the same centers as the first extreme layout on this contour.
     let even = json!({"bridges": {"spacing": 25.0, "width": 2.0}});
     assert!(s.execute(CMD, &even).unwrap_err().to_string().contains("cannot verify paint"));
     assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 
     s.execute(CMD, &json!({"bridges": {"spacing": 25.0, "width": 2.0, "placement": "extremes"}}))
         .expect("midpoint subdivision extends each cut into painted parts of the contour");
@@ -2924,11 +2921,11 @@ fn cut_bridges_bound_work_by_distinct_stroke_geometry() {
     // their budget during validation, where an extreme layout can hit a corner first.
     for (styles, placements) in [(distinct_widths, &["even", "extremes"][..]), (distinct_miters, &["even"][..])] {
         set_strokes(&mut s, styles);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         for &placement in placements {
             assert!(s.execute(CMD, &params(placement)).unwrap_err().to_string().contains("too complex to check"));
         }
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         assert!(s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap().subpaths[0].closed);
     }
 
@@ -2954,14 +2951,14 @@ fn cut_bridges_use_the_reach_of_asymmetric_round_caps() {
                 Ok(())
             })
             .unwrap();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             let result = s.execute(CMD, &json!({"bridges": {"count": 4, "width": width, "placement": "extremes"}}));
             if accepted {
                 assert!(result.is_ok(), "{result:?}");
-                assert_eq!(undo_steps(&s), steps + 1);
+                assert_eq!(undo_len(&s), steps + 1);
             } else {
                 assert!(result.unwrap_err().to_string().contains("the stroke caps can close"));
-                assert_eq!(undo_steps(&s), steps);
+                assert_eq!(undo_len(&s), steps);
             }
         }
     }
@@ -2984,7 +2981,7 @@ fn invalid_cut_layer_settings_leave_the_document_and_selection_intact() {
     .unwrap();
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for (params, reason) in [
         (json!({"cutStroke": {"color": "#ff00ff"}}), "needs a cut layer"),
         (json!({"cutId": cut, "cutLayer": "   "}), "needs a layer name"),
@@ -3000,7 +2997,7 @@ fn invalid_cut_layer_settings_leave_the_document_and_selection_intact() {
         assert!(err.contains(reason), "{params}: {err}");
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(s.doc().unwrap().selection, selection);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -3041,14 +3038,14 @@ fn cut_layer_refuses_to_prune_an_export_asset_member() {
         let ids = if shared_asset { vec![inner.0, other] } else { vec![root.0] };
         s.execute("assets.add", &json!({"ids": ids, "multiple": false, "name": "Cut artwork"})).unwrap();
         let state = s.doc().unwrap();
-        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
         let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
         assert!(err.contains("export asset"), "{err}");
         let state = s.doc().unwrap();
         assert_eq!(state.doc, before);
         assert_eq!(state.selection, selection);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -3137,10 +3134,10 @@ fn cut_bridges_keep_zero_reach_gradient_rows_when_setting_cut_color() {
         .unwrap();
         let params = json!({"cutId": cut, "cutLayer": "Die Cut", "cutStroke": {"color": "#ff00ff"}, "bridges": {"count": 4, "width": 2.25}});
         let before = s.doc().unwrap().doc.clone();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert!(s.execute(CMD, &params).unwrap_err().to_string().contains("without live effects"));
         assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
 
         s.edit("Hide the gradient stroke's effect", |doc, _| {
             doc.node_mut(cut).unwrap().appearance.stroke_mut().unwrap().effects[0].visible = false;
@@ -3248,10 +3245,10 @@ fn cut_bridges_place_an_extreme_inside_a_curve_and_refuse_overlapping_bridges() 
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let placement = "extremes";
     assert!(s.execute(CMD, &json!({"bridges": {"count": 4, "width": 42, "placement": placement}})).is_err());
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     s.execute(CMD, &json!({"bridges": {"count": 1, "width": 2.25, "placement": placement}})).unwrap();
     let path = s.doc().unwrap().doc.node(cut).unwrap().path_data().unwrap();
     let [span] = path.subpaths.as_slice() else { panic!("one bridge leaves one open span") };
@@ -3302,14 +3299,14 @@ fn cut_layer_refuses_to_prune_a_variable_target() {
     s.execute("variable.define", &json!({"name": "Show cut", "kind": "visibility"})).unwrap();
     s.execute("variable.bind", &json!({"variable": "Show cut", "ids": [group.0]})).unwrap();
     let state = s.doc().unwrap();
-    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
     let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut"})).unwrap_err().to_string();
     assert!(err.contains("variable binding"), "{err}");
     let state = s.doc().unwrap();
     assert_eq!(state.doc, before);
     assert_eq!(state.selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -3326,14 +3323,14 @@ fn cut_layer_refuses_to_prune_a_saved_selection_member() {
     s.execute("select.save", &json!({"name": "Cut group"})).unwrap();
     s.select(|_, sel| sel.set([root])).unwrap();
     let state = s.doc().unwrap();
-    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
     let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
     assert!(err.contains("saved selection"), "{err}");
     let state = s.doc().unwrap();
     assert_eq!(state.doc, before);
     assert_eq!(state.selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     s.execute("select.recall", &json!({"name": "Cut group"})).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects, [inner]);
 }
@@ -3352,14 +3349,14 @@ fn cut_layer_refuses_to_prune_an_object_slice() {
     s.execute("object.slice.make", &json!({})).unwrap();
     let state = s.doc().unwrap();
     assert!(state.doc.slice_options(root).is_some());
-    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
     let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
     assert!(err.contains("object slice"), "{err}");
     let state = s.doc().unwrap();
     assert_eq!(state.doc, before);
     assert_eq!(state.selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -3386,14 +3383,14 @@ fn cut_layer_refuses_to_prune_a_group_with_metadata() {
         })
         .unwrap();
         let state = s.doc().unwrap();
-        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+        let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
         let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
         assert!(err.contains("discard metadata on group"), "{err}");
         let state = s.doc().unwrap();
         assert_eq!(state.doc, before);
         assert_eq!(state.selection, selection);
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 }
 
@@ -3482,7 +3479,7 @@ fn cut_layer_copy_budget_counts_masks_and_rolls_back_extraction() {
     })
     .unwrap();
     let state = s.doc().unwrap();
-    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
     // The 23 art objects, their wrapper, the mask and the cut make 26 objects per new cell.
     let error = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "rows": 100, "columns": 100})).unwrap_err();
@@ -3490,7 +3487,7 @@ fn cut_layer_copy_budget_counts_masks_and_rolls_back_extraction() {
     let state = s.doc().unwrap();
     assert_eq!(state.doc, before);
     assert_eq!(state.selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]
@@ -3554,12 +3551,12 @@ fn contour_spacing_rejects_an_enveloped_path_before_copying_but_allows_groups() 
     assert!(right - left > 65.0, "the deformed contour is wider than the undeformed pitch");
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let err = s.execute(CMD, &params).unwrap_err();
     assert!(err.to_string().contains("expand the envelope before measuring contour spacing"));
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().selection, selection);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 #[test]
@@ -3661,11 +3658,11 @@ fn contour_spacing_rejects_a_large_ellipse_before_copying() {
     let size = vectorcraft_doc::MAX_COORD / 4.0;
     s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": size, "height": size, "anchors": 3})).unwrap();
     let before = s.doc().unwrap().doc.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let err = s.execute(CMD, &json!({"spacing": "contour", "columns": 2})).unwrap_err();
     assert!(err.to_string().contains("the cut contour is too complex"));
     assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 #[test]
@@ -3688,23 +3685,23 @@ fn rejects_a_grid_whose_copies_would_hold_too_many_objects() {
         s.execute("shape.rectangle", &json!({"x": i, "y": 0, "width": 10, "height": 10})).unwrap();
     }
     s.execute("select.all", &json!({})).unwrap();
-    let (count, steps) = (s.doc().unwrap().doc.node_count(), undo_steps(&s));
+    let (count, steps) = (s.doc().unwrap().doc.node_count(), undo_len(&s));
     // 25 objects and the group they go into, in each of 9,999 copies, are more than the limit,
     // though the cells are not.
     let e = s.execute(CMD, &json!({"rows": 100, "columns": 100})).unwrap_err();
     assert!(e.to_string().contains("objects"), "{e}");
-    assert_eq!((s.doc().unwrap().doc.node_count(), undo_steps(&s)), (count, steps));
+    assert_eq!((s.doc().unwrap().doc.node_count(), undo_len(&s)), (count, steps));
 }
 
 #[test]
 fn rejects_a_negative_margin_and_gaps_that_fold_the_grid_back() {
     let (mut s, _) = setup();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert!(s.execute(CMD, &json!({"fill": true, "margin": -5})).is_err());
     assert!(s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": -50})).is_err());
     assert!(s.execute(CMD, &json!({"rows": 3, "columns": 1, "gapY": -40})).is_err());
     assert!(s.execute(CMD, &json!({"fill": true, "gap": -50})).is_err());
-    assert_eq!(undo_steps(&s), steps, "a refusal records no undo step");
+    assert_eq!(undo_len(&s), steps, "a refusal records no undo step");
     let r = s.execute(CMD, &json!({"rows": 1, "columns": 2, "gapX": -10})).unwrap();
     assert_eq!(bounds(&s, r["ids"][1].as_u64().unwrap()), (40.0, 0.0, 90.0, 30.0), "a gap above minus the width overlaps neighbors");
 }
@@ -3889,11 +3886,11 @@ fn turned_pixel_aligned_cells_stay_on_the_sheet() {
     s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
     s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
     let sheet = json!({"x": 0, "y": 0, "width": 101, "height": 30.75});
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(CMD, &json!({"fill": true, "rotate": "columns", "cutId": cut, "sheet": sheet})).unwrap();
     assert_eq!(r["columns"], json!(1));
     assert_eq!(r["count"], json!(1));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let group = NodeId(r["ids"][0].as_u64().unwrap());
     assert!(matches!(s.doc().unwrap().doc.node(group).unwrap().kind, vectorcraft_doc::NodeKind::Group { .. }));
     s.execute("edit.undo", &json!({})).unwrap();
@@ -4016,10 +4013,10 @@ fn fill_counts_only_the_pixel_aligned_copies_that_stay_on_the_sheet() {
     // The 1 pt stroke puts the snapped rectangle at (0.5, 0.5), 50 by 30.
     s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
     assert_eq!(bounds(&s, id), (0.5, 0.5, 50.5, 30.5));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 100.6, "height": 30}})).unwrap();
     assert_eq!(r["columns"], json!(1));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     let (mut s, id) = setup();
     s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
     let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 101, "height": 30}})).unwrap();
@@ -4038,10 +4035,10 @@ fn fill_rounds_pixel_aligned_origins_inside_the_sheet_near_whole_points() {
         s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
         let (x, y, _, _) = bounds(&s, id);
         let (sx, sy) = (x + dx, y + dy);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let tight = json!({"x": sx, "y": sy, "width": 50, "height": 30});
         assert!(s.execute(CMD, &json!({"fill": true, "sheet": tight})).is_err());
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         let sheet = json!({"x": sx, "y": sy, "width": 51, "height": 31});
         let r = s.execute(CMD, &json!({"fill": true, "sheet": sheet})).unwrap();
         assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
@@ -4200,14 +4197,14 @@ fn a_separate_cut_with_a_whole_clip_cannot_empty_an_export_asset_group() {
     s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
     s.execute("select.set", &json!({"ids": [art, mask, cut_group]})).unwrap();
     let state = s.doc().unwrap();
-    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_len(&s));
 
     let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
     assert!(err.contains("export asset"), "{err}");
     let state = s.doc().unwrap();
     assert_eq!(state.doc, before);
     assert_eq!(state.selection, selection);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]

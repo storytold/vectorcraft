@@ -3,6 +3,7 @@
 
 use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
+pub(crate) use vectorcraft_engine_test_support::calls::undo_len;
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -11,10 +12,6 @@ use crate::*;
 pub(crate) use vectorcraft_engine_test_support::persp_select::persp_session;
 
 include!("../../../engine/src/tests/support/persp_select.rs");
-
-pub(crate) fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 /// Where `id` is attached (plane, depth).
 pub(crate) fn attached(s: &Session, id: NodeId) -> Option<(Plane, f64)> {

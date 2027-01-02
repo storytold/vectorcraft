@@ -880,22 +880,8 @@ mod tests {
 
     /// The hits that count when the files of `base` change to those of `work`.
     fn since(base: &[(&str, &str)], work: &[(&str, &str)]) -> Vec<(String, usize, &'static str)> {
-        let repo = tempfile::Builder::new().prefix("test-lint-moved-").tempdir().unwrap();
+        let (repo, tree) = super::super::testing::changed_repo(base, work);
         let root = repo.path();
-        let write = |files: &[(&str, &str)]| {
-            for (path, src) in files {
-                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-                std::fs::write(root.join(path), src).unwrap();
-            }
-        };
-        git(root, &["init", "--quiet"]).unwrap();
-        write(base);
-        git(root, &["add", "-A"]).unwrap();
-        let tree = git(root, &["write-tree"]).unwrap();
-        for (path, _) in base {
-            std::fs::remove_file(root.join(path)).unwrap();
-        }
-        write(work);
         git(root, &["add", "-A"]).unwrap();
         let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|p| is_scanned(p)).collect();
         let found = hits_since(root, &tree, &files, Default::default(), &Default::default()).unwrap();

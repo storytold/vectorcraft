@@ -5,6 +5,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::{COMMAND, LAYER_NAME};
 use crate::Session;
+use crate::tests::calls::undo_len;
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -14,10 +15,6 @@ fn session() -> Session {
 
 fn run(s: &mut Session, p: Value) -> Value {
     s.execute(COMMAND, &p).unwrap()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn node(s: &Session, id: u64) -> Node {

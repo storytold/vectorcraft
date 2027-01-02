@@ -3,15 +3,10 @@
 
 use serde_json::json;
 use vectorcraft_doc::{Justify, NodeId, NodeKind, TextObject};
+use vectorcraft_engine_test_support::session;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn area(s: &mut Session, text: &str) -> u64 {
     s.execute("text.create", &json!({"x": 10, "y": 10, "text": text, "area": {"width": 300, "height": 300}})).unwrap()["id"].as_u64().unwrap()

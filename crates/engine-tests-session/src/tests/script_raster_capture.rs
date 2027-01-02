@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -11,10 +12,6 @@ include!("../../../engine/src/tests/support/script_raster_capture.rs");
 
 fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 /// The size of each embedded image of the active document, in pixels.
@@ -31,7 +28,7 @@ fn images(s: &Session) -> Vec<(u32, u32)> {
 #[test]
 fn script_rasterize_explicit_sources_preserves_selection() {
     let (mut s, a, b) = doc();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let out = log(
         &mut s,
         &format!(
@@ -43,7 +40,7 @@ fn script_rasterize_explicit_sources_preserves_selection() {
     let st = s.active().unwrap();
     assert!(st.doc.node(a).is_none(), "the source art is replaced");
     assert_eq!(st.selection.objects, vec![b], "the selection stays as it was");
-    assert_eq!(undo_steps(&s), undo + 1, "one undo step");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
 }
 
 #[test]
@@ -160,10 +157,10 @@ fn script_rasterize_rejects_a_clipping_path() {
     s.execute("object.clippingMask.make", &json!({})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     // The clipping path is `b`, the topmost of the two.
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let e = s.execute("object.rasterize", &json!({"ids": [b.0]})).unwrap_err().to_string();
     assert!(e.contains("is a clipping path"), "{e}");
-    assert_eq!(undo_steps(&s), undo, "a refused clipping path adds no undo step");
+    assert_eq!(undo_len(&s), undo, "a refused clipping path adds no undo step");
     s.execute("object.rasterize", &json!({"ids": [a.0]})).unwrap();
 }
 
@@ -177,33 +174,33 @@ fn script_rasterize_rejects_sources_clipped_differently() {
     s.execute("object.clippingMask.make", &json!({})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     let before = s.active().unwrap().doc.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let e = s.execute("object.rasterize", &json!({"ids": [c.0, a.0]})).unwrap_err().to_string();
     assert!(e.contains("is clipped differently"), "{e}");
     assert!(*before == *s.active().unwrap().doc, "a refused call leaves the document as it was");
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     assert!(s.active().unwrap().doc.node(c).is_some(), "the unclipped object stays");
 }
 
 #[test]
 fn script_rasterize_disposes_several_sources_in_one_step() {
     let (mut s, a, b) = doc();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let out = log(&mut s, "var d = app.activeDocument; var r = d.rasterize([d.pageItems[1], d.pageItems[0]]); vc.log(d.pageItems.length);");
     assert_eq!(out, [json!(1)]);
     let st = s.active().unwrap();
     assert!(st.doc.node(a).is_none() && st.doc.node(b).is_none());
-    assert_eq!(undo_steps(&s), undo + 1);
+    assert_eq!(undo_len(&s), undo + 1);
 }
 
 /// Each bad call throws and leaves the document as it was, with no undo step.
 fn refused(s: &mut Session, source: &str, message: &str) {
     let before = s.active().unwrap().doc.clone();
-    let undo = undo_steps(s);
+    let undo = undo_len(s);
     let e = failure(s, source);
     assert!(e.contains(message), "{source}: {e}");
     assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc) || *before == *s.active().unwrap().doc, "{source} changed the document");
-    assert_eq!(undo_steps(s), undo, "{source} added an undo step");
+    assert_eq!(undo_len(s), undo, "{source} added an undo step");
 }
 
 #[test]
@@ -239,12 +236,12 @@ fn script_rasterize_rejects_groups_with_locked_descendants() {
     for id in [inner, outer] {
         let before = s.active().unwrap().doc.clone();
         let selection = s.active().unwrap().selection.objects.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let e = s.execute("object.rasterize", &json!({"ids": [id]})).unwrap_err().to_string();
         assert!(e.contains("locked"), "{e}");
         assert_eq!(*s.active().unwrap().doc, *before);
         assert_eq!(s.active().unwrap().selection.objects, selection);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
     refused(&mut s, "var d = app.activeDocument; d.rasterize(d.pageItems[0]);", "locked");
     s.execute("object.setProps", &json!({"id": a.0, "locked": false})).unwrap();
@@ -260,11 +257,11 @@ fn rasterize_rejects_explicit_hidden_art() {
     s.execute("object.setProps", &json!({"id": group, "visible": false})).unwrap();
     for id in [a.0, b.0] {
         let before = s.active().unwrap().doc.clone();
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         let e = s.execute("object.rasterize", &json!({"ids": [id]})).unwrap_err().to_string();
         assert!(e.contains("hidden"), "{e}");
         assert_eq!(*s.active().unwrap().doc, *before);
-        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(undo_len(&s), undo);
     }
     s.execute("object.setProps", &json!({"id": a.0, "visible": true})).unwrap();
     s.execute("object.rasterize", &json!({"ids": [a.0], "ppi": 72})).unwrap();
@@ -275,11 +272,11 @@ fn rasterize_rejects_explicit_art_on_a_locked_artboard() {
     let (mut s, a, b) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
     let before = s.active().unwrap().doc.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let e = s.execute("object.rasterize", &json!({"ids": [a.0, b.0]})).unwrap_err().to_string();
     assert!(e.contains("locked artboard"), "{e}");
     assert_eq!(*s.active().unwrap().doc, *before);
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
     refused(&mut s, "var d = app.activeDocument; d.rasterize(d.pageItems[0]);", "locked artboard");
     s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
     s.execute("object.rasterize", &json!({"ids": [a.0, b.0]})).unwrap();
@@ -406,11 +403,11 @@ fn script_rasterize_rejects_bad_clip_bounds() {
 #[test]
 fn object_rasterize_refuses_clip_bounds_between_the_sources() {
     let (mut s, a, b) = doc();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     // The rectangle lies inside the box around `a` and `b` but reaches neither of them.
     let e = s.execute("object.rasterize", &json!({"ids": [a.0, b.0], "clipBounds": [55, 45, 65, 55]})).unwrap_err().to_string();
     assert!(e.contains("does not overlap the art"), "{e}");
-    assert_eq!(undo_steps(&s), undo, "no edit");
+    assert_eq!(undo_len(&s), undo, "no edit");
     assert_eq!(images(&s), Vec::<(u32, u32)>::new());
     // A rectangle that reaches only `a` is still accepted.
     s.execute("object.rasterize", &json!({"ids": [a.0, b.0], "clipBounds": [30, 30, 65, 55]})).unwrap();
@@ -446,12 +443,12 @@ fn object_rasterize_refuses_clip_bounds_in_the_gap_of_a_group() {
             outer = group(&mut s, &[outer]);
         }
         to_guides(&mut s, &[between]);
-        let undo = undo_steps(&s);
+        let undo = undo_len(&s);
         for gap in [[50, 65, 70, 85], [70, 65, 90, 85]] {
             let e = s.execute("object.rasterize", &json!({"ids": [outer.0], "clipBounds": gap})).unwrap_err().to_string();
             assert!(e.contains("does not overlap the art"), "nested {nested}, {gap:?}: {e}");
         }
-        assert_eq!(undo_steps(&s), undo, "nested {nested}: no edit");
+        assert_eq!(undo_len(&s), undo, "nested {nested}: no edit");
         assert_eq!(images(&s), Vec::<(u32, u32)>::new());
         // A rectangle over the guide that also reaches `a` is accepted.
         s.execute("object.rasterize", &json!({"ids": [outer.0], "clipBounds": [30, 30, 70, 85], "ppi": 72})).unwrap();
@@ -552,7 +549,7 @@ fn image_capture_whole_artwork_including_pasteboard() {
     paint(&mut s, &[c], "#0000ff");
     // The capture's own 150 ppi applies, not the document's raster effects resolution.
     s.execute("document.rasterEffectsSettings", &json!({"resolution": 300})).unwrap();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let out = script(
         &mut s,
         &base,
@@ -563,7 +560,7 @@ fn image_capture_whole_artwork_including_pasteboard() {
     assert_eq!((img.width(), img.height()), (500, 271), "240 × 130 pt at 150 ppi");
     assert_eq!(img.get_pixel(5, 30).0, [0, 0, 255, 255], "the art off the artboard is there");
     assert_eq!(img.get_pixel(499, 0).0, [255, 255, 255, 255], "white where there is no art");
-    assert_eq!(undo_steps(&s), undo, "a capture changes nothing in the document");
+    assert_eq!(undo_len(&s), undo, "a capture changes nothing in the document");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -622,7 +619,7 @@ fn image_capture_of_bounds_without_art_is_blank() {
         f("blank.png"),
         f("clear.png")
     );
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     script(&mut s, &base, &source);
     for (name, blank) in [("blank.png", [255, 255, 255, 255]), ("clear.png", [0, 0, 0, 0])] {
         let img = png(&dir.join(name));
@@ -630,7 +627,7 @@ fn image_capture_of_bounds_without_art_is_blank() {
         assert_eq!(img.pixels().len(), 2500, "{name}");
         assert!(img.pixels().all(|p| p.0 == blank), "{name}: every pixel is {blank:?}");
     }
-    assert_eq!(undo_steps(&s), undo, "a capture changes nothing in the document");
+    assert_eq!(undo_len(&s), undo, "a capture changes nothing in the document");
     let _ = std::fs::remove_dir_all(base);
 }
 

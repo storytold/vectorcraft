@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
+use vectorcraft_engine_test_support::clip::id_of;
 
 use crate::*;
 
@@ -14,10 +15,6 @@ fn session() -> Session {
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 fn node(s: &Session, id: NodeId) -> Node {

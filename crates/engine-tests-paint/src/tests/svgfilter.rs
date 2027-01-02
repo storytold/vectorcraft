@@ -2,6 +2,7 @@
 //! `svg.filter` effect, and what SVG export and the native format keep of them.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -23,10 +24,6 @@ fn rect(s: &mut Session, x: f64) -> NodeId {
     NodeId(run(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 30}))["id"].as_u64().unwrap())
 }
 
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
 fn names(s: &mut Session) -> Vec<String> {
     run(s, "svgFilter.list", json!({}))["filters"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
 }
@@ -44,7 +41,7 @@ fn byte_import_keeps_svg_encodings_and_uses_one_undo_step() {
         let out = run(&mut s, "svgFilter.import", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)}));
         assert_eq!(out["added"], json!(["café"]));
         assert_eq!(names(&mut s), ["café"]);
-        assert_eq!(steps(&s), 1);
+        assert_eq!(undo_len(&s), 1);
         run(&mut s, "edit.undo", json!({}));
         assert!(names(&mut s).is_empty());
     }
@@ -59,11 +56,11 @@ fn byte_import_refuses_invalid_oversized_and_compressed_files_without_an_edit() 
     inline.push(' ');
     assert!(err(&mut s, "svgFilter.import", json!({"svg": inline})).contains("larger than 16777216 bytes"));
     assert!(names(&mut s).is_empty());
-    assert_eq!(steps(&s), 0);
+    assert_eq!(undo_len(&s), 0);
     for bytes in [vec![0xff], vec![b' '; (16 << 20) + 1], vectorcraft_svg::compress("<svg/>")] {
         assert!(s.execute("svgFilter.import", &json!({"dataBase64": vectorcraft_format::base64_encode(&bytes)})).is_err());
         assert!(names(&mut s).is_empty());
-        assert_eq!(steps(&s), 0);
+        assert_eq!(undo_len(&s), 0);
     }
 }
 
@@ -85,9 +82,9 @@ fn filters_are_defined_edited_and_deleted_in_one_undo_step_each() {
     assert_eq!(names(&mut s), ["Soft", "Shift"]);
     assert!(err(&mut s, "svgFilter.define", json!({"xml": SHIFT, "replace": "Nope"})).contains("no SVG filter named \"Nope\""));
     // The same filter again changes nothing and makes no undo step.
-    let before = steps(&s);
+    let before = undo_len(&s);
     run(&mut s, "svgFilter.define", json!({"xml": SHIFT, "replace": "Shift"}));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(run(&mut s, "svgFilter.delete", json!({"name": "Soft"}))["filters"].as_array().unwrap().len(), 1);
     assert!(err(&mut s, "svgFilter.delete", json!({"name": "Soft"})).contains("no SVG filter named"));
     assert!(err(&mut s, "svgFilter.delete", json!({"name": " "})).contains("give `name`"));
@@ -109,7 +106,7 @@ fn define_refuses_what_is_not_one_filter() {
         let e = err(&mut s, "svgFilter.define", p.clone());
         assert!(e.contains(why), "{p}: {e}");
     }
-    assert_eq!(steps(&s), 0, "nothing recorded");
+    assert_eq!(undo_len(&s), 0, "nothing recorded");
 }
 
 #[test]
@@ -141,9 +138,9 @@ fn import_adds_the_files_filters_it_does_not_have() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(names(&mut s), ["Shift"], "one step");
     // Nothing new: no undo step.
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert_eq!(run(&mut s, "svgFilter.import", json!({"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"}))["added"], json!([]));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert!(err(&mut s, "svgFilter.import", json!({"svg": "<svg"})).contains("isn't valid SVG"));
     // Read with SVG import's limits: elements nested past them are refused before parsing.
     let deep = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}{BLUR}{}</svg>", "<g>".repeat(5000), "</g>".repeat(5000));
@@ -169,11 +166,11 @@ fn apply_adds_the_filter_as_a_live_effect_in_one_undo_step() {
     let a = rect(&mut s, 10.0);
     let b = rect(&mut s, 50.0);
     run(&mut s, "svgFilter.define", json!({"xml": BLUR}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
     let r = run(&mut s, "svgFilter.apply", json!({"name": "Soft"}));
     assert_eq!(r["ids"].as_array().unwrap().len(), 2);
-    assert_eq!(steps(&s), before + 1, "one step for both objects");
+    assert_eq!(undo_len(&s), before + 1, "one step for both objects");
     for id in [a, b] {
         let fx = s.doc().unwrap().doc.node(id).unwrap().appearance.effects.clone();
         assert_eq!(fx.len(), 1);
@@ -207,9 +204,9 @@ fn editing_a_filter_changes_every_object_that_uses_it() {
     let c = rect(&mut s, 90.0);
     run(&mut s, "svgFilter.define", json!({"xml": SHIFT}));
     run(&mut s, "svgFilter.apply", json!({"name": "Shift", "ids": [a.0, b.0]}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     run(&mut s, "svgFilter.define", json!({"xml": SHIFT_MORE, "replace": "Shift"}));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!((drawn(&s, a), drawn(&s, b)), (json!(SHIFT_MORE), json!(SHIFT_MORE)));
     // One undo puts both back.
     run(&mut s, "edit.undo", json!({}));
@@ -455,11 +452,11 @@ fn a_paste_with_no_free_name_for_its_filter_is_refused() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>{big}</defs><rect width="30" height="30" filter="url(#S)"/></svg>"#
     );
     run(&mut s, "clipboard.importSvg", json!({"svg": svg}));
-    let (before, effects) = (steps(&s), filter_effects(&s).len());
+    let (before, effects) = (undo_len(&s), filter_effects(&s).len());
     assert_eq!(effects, 32);
     assert!(err(&mut s, "edit.pasteInPlace", json!({})).contains("no free name"));
     assert_eq!(filter_effects(&s).len(), effects, "nothing pasted");
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// A pasted filter whose name holds a tab, a line feed or a carriage return keeps those characters
@@ -555,10 +552,10 @@ fn effect_commands_refuse_another_definition_of_a_document_filter() {
     rect(&mut s, 10.0);
     run(&mut s, "svgFilter.define", json!({"xml": BLUR}));
     let other = r#"<filter id="Soft"><feGaussianBlur stdDeviation="9"/></filter>"#;
-    let before = steps(&s);
+    let before = undo_len(&s);
     let e = err(&mut s, "effect.apply", json!({"effect": "svg.filter", "params": {"xml": other}}));
     assert!(e.contains("another SVG filter named \"Soft\""), "{e}");
-    assert_eq!(steps(&s), before, "nothing recorded");
+    assert_eq!(undo_len(&s), before, "nothing recorded");
     run(&mut s, "effect.apply", json!({"effect": "svg.filter", "params": {"xml": format!(" {BLUR} ")}}));
     run(&mut s, "effect.apply", json!({"effect": "svg.filter", "params": {"xml": SHIFT}}));
     let e = err(&mut s, "effect.setParams", json!({"index": 1, "params": {"xml": other}}));
@@ -904,10 +901,10 @@ fn a_default_filter_is_listed_and_copied_into_the_document_when_applied() {
     assert_eq!(run(&mut s, "svgFilter.list", json!({}))["defaults"][2], json!({"name": "Soft Shadow", "xml": soft.xml, "inDocument": false}));
     let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 50.0));
     run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, "svgFilter.apply", json!({"name": "Soft Shadow"}));
     assert_eq!((r["ids"].as_array().unwrap().len(), &r["index"]), (2, &json!(0)));
-    assert_eq!(steps(&s), before + 1, "the effect and the copy are one step");
+    assert_eq!(undo_len(&s), before + 1, "the effect and the copy are one step");
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "SVG Filter");
     assert_eq!(names(&mut s), ["Soft Shadow"]);
     assert_eq!(drawn(&s, a), json!(soft.xml));
@@ -925,7 +922,7 @@ fn a_default_filter_is_listed_and_copied_into_the_document_when_applied() {
     let mut s = session();
     assert!(s.execute("svgFilter.apply", &json!({"name": "Glow"})).is_err(), "nothing selected");
     assert!(names(&mut s).is_empty());
-    assert_eq!(steps(&s), 0);
+    assert_eq!(undo_len(&s), 0);
     assert!(err(&mut s, "svgFilter.apply", json!({"name": "glow", "ids": []})).contains("no SVG filter named \"glow\""), "names match exactly");
 }
 
@@ -938,10 +935,10 @@ fn a_default_applied_with_a_full_history_is_still_one_step() {
     let a = rect(&mut s, 10.0);
     rect(&mut s, 30.0);
     rect(&mut s, 50.0);
-    assert_eq!(steps(&s), 3);
+    assert_eq!(undo_len(&s), 3);
     run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0]}));
     // The application takes one place in the history: only the oldest step went.
-    assert_eq!(steps(&s), 3);
+    assert_eq!(undo_len(&s), 3);
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "SVG Filter");
     run(&mut s, "edit.undo", json!({}));
     assert!(names(&mut s).is_empty(), "the copy is undone with the effect");
@@ -957,10 +954,10 @@ fn an_edited_default_is_saved_in_the_document_and_delete_restores_the_default() 
     let glow = default_filter("Glow").unwrap();
     // Saved with its own code: nothing to keep, and no undo step.
     run(&mut s, "svgFilter.define", json!({"xml": glow.xml, "replace": "Glow"}));
-    assert_eq!((names(&mut s).len(), steps(&s)), (0, 0));
+    assert_eq!((names(&mut s).len(), undo_len(&s)), (0, 0));
     let edited = r#"<filter id="Renamed"><feGaussianBlur stdDeviation="9"/></filter>"#;
     assert_eq!(run(&mut s, "svgFilter.define", json!({"xml": edited, "replace": "Glow"}))["name"], "Glow");
-    assert_eq!((names(&mut s), steps(&s)), (vec!["Glow".to_string()], 1));
+    assert_eq!((names(&mut s), undo_len(&s)), (vec!["Glow".to_string()], 1));
     assert_eq!(s.doc().unwrap().history.undo[0].label, "Edit SVG Filter");
     let kept = r#"<filter id="Glow"><feGaussianBlur stdDeviation="9"/></filter>"#;
     assert_eq!(run(&mut s, "svgFilter.list", json!({}))["filters"][0]["xml"], kept, "it keeps the default's name");
@@ -973,15 +970,15 @@ fn an_edited_default_is_saved_in_the_document_and_delete_restores_the_default() 
     assert_eq!(drawn(&s, a), json!(""));
     assert!(defaults(&mut s).contains(&("Glow".to_string(), false)));
     // The default itself is not deleted.
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert!(err(&mut s, "svgFilter.delete", json!({"name": "Glow"})).contains("is a default SVG filter"));
     assert!(err(&mut s, "svgFilter.delete", json!({"name": "Nope"})).contains("no SVG filter named"));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     // Applied again, the default is copied back, and the object that named it draws with it.
     let b = rect(&mut s, 50.0);
     run(&mut s, "svgFilter.apply", json!({"name": "Glow", "ids": [b.0]}));
     assert_eq!((drawn(&s, a), drawn(&s, b)), (json!(glow.xml), json!(glow.xml)));
-    assert_eq!(steps(&s), before + 2, "the rectangle and one step for the application");
+    assert_eq!(undo_len(&s), before + 2, "the rectangle and one step for the application");
     // A new filter may take a default's name the document does not hold.
     let mut s = session();
     run(&mut s, "svgFilter.define", json!({"xml": r#"<filter id="Invert"><feOffset dx="1"/></filter>"#}));
@@ -999,10 +996,10 @@ fn apply_with_an_index_replaces_an_applied_filter() {
     run(&mut s, "svgFilter.define", json!({"xml": SHIFT}));
     run(&mut s, "svgFilter.apply", json!({"name": "Shift", "ids": [a.0]}));
     run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "ids": [a.0]}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0], "index": 0, "item": null}));
     assert_eq!(r["ids"], json!([a.0]));
-    assert_eq!(steps(&s), before + 1, "one step");
+    assert_eq!(undo_len(&s), before + 1, "one step");
     let fx = s.doc().unwrap().doc.node(a).unwrap().appearance.effects.clone();
     assert_eq!((fx.len(), fx[0].params["name"].as_str(), fx[1].id.as_str()), (2, Some("Invert"), "stylize.feather"));
     assert_eq!(names(&mut s), ["Shift", "Invert"]);
@@ -1010,7 +1007,7 @@ fn apply_with_an_index_replaces_an_applied_filter() {
     assert_eq!(names(&mut s), ["Shift"]);
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects[0].params["name"], "Shift");
     // Not an SVG filter, no effect there, or not an index: refused, and the default is not copied.
-    let before = steps(&s);
+    let before = undo_len(&s);
     for (index, why) in [
         (json!(1), "applied SVG filter"),
         (json!(7), "applied SVG filter"),
@@ -1021,7 +1018,7 @@ fn apply_with_an_index_replaces_an_applied_filter() {
         let e = err(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0], "index": index, "item": null}));
         assert!(e.contains(why), "{index}: {e}");
     }
-    assert_eq!((names(&mut s), steps(&s)), (vec!["Shift".to_string()], before));
+    assert_eq!((names(&mut s), undo_len(&s)), (vec!["Shift".to_string()], before));
 }
 
 /// The names of the SVG filters in the own effects of `id`, in order.
@@ -1097,14 +1094,14 @@ fn an_aligned_apply_on_a_fill_finds_the_equal_fill() {
 #[test]
 fn apply_refuses_an_aligned_that_is_not_a_boolean() {
     let (mut s, [a, ..]) = shared_filter();
-    let before = steps(&s);
+    let before = undo_len(&s);
     for index in [json!({}), json!({"index": 0})] {
         let mut p = json!({"name": "Invert", "ids": [a.0], "item": null, "aligned": "yes"});
         p.as_object_mut().unwrap().extend(index.as_object().unwrap().clone());
         let e = err(&mut s, "svgFilter.apply", p);
         assert!(e.contains("`aligned` must be"), "{e}");
     }
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// A default needs room in the document: at 64 filters applying one is refused, and a filter the
@@ -1116,11 +1113,11 @@ fn a_full_document_refuses_a_default_it_does_not_hold() {
     for i in 0..64 {
         run(&mut s, "svgFilter.define", json!({"xml": format!("<filter id=\"f{i}\"><feOffset/></filter>")}));
     }
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert!(err(&mut s, "svgFilter.apply", json!({"name": "Glow", "ids": [a.0]})).contains("at most 64 SVG filters"));
     let edited = r#"<filter id="Glow"><feOffset dx="2"/></filter>"#;
     assert!(err(&mut s, "svgFilter.define", json!({"xml": edited, "replace": "Glow"})).contains("at most 64 SVG filters"));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects.is_empty());
     run(&mut s, "svgFilter.apply", json!({"name": "f3", "ids": [a.0]}));
 }

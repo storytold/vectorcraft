@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 
 use crate::*;
 
@@ -14,20 +15,12 @@ fn session(mode: &str) -> Session {
     s
 }
 
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn rect(s: &mut Session, x: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 40, "height": 40})).unwrap())
 }
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn set_role(s: &mut Session, p: Value) -> Value {
@@ -53,10 +46,10 @@ fn set_role_makes_the_spot_swatch_and_links_the_top_stroke() {
     let mut s = session("cmyk");
     let a = rect(&mut s, 20.0);
     assert!(s.doc().unwrap().doc.swatch("Cut").is_none());
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     assert_eq!((r["changed"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(0)));
-    assert_eq!(steps(&s), before + 1, "one undo step");
+    assert_eq!(undo_len(&s), before + 1, "one undo step");
     let d = &s.doc().unwrap().doc;
     let sw = d.swatch("Cut").unwrap();
     assert!(sw.global && sw.spot, "{sw:?}");
@@ -67,7 +60,7 @@ fn set_role_makes_the_spot_swatch_and_links_the_top_stroke() {
     // Again: nothing changes, and no undo step is recorded.
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     assert_eq!(r["changed"].as_u64(), Some(0));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // Undo takes the swatch away with the role.
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.swatch("Cut").is_none());
@@ -111,17 +104,17 @@ fn none_takes_the_role_away_and_keeps_the_color() {
     let (a, b) = (rect(&mut s, 20.0), rect(&mut s, 100.0));
     set_role(&mut s, json!({"role": "perforation", "ids": [a.0]}));
     let shown = node(&s, a).appearance.stroke().unwrap().paint.color().unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = set_role(&mut s, json!({"role": "none", "ids": [a.0, b.0]}));
     assert_eq!(r["changed"].as_u64(), Some(1), "the plain rectangle has no role to take away");
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let st = node(&s, a).appearance.stroke().cloned().unwrap();
     assert_eq!(st.paint, Paint::solid(shown));
     assert!(!st.overprint);
     assert_eq!(counts(&mut s, json!({"ids": [a.0, b.0]})), [0, 0, 0, 0]);
     // Nothing left with a role: no undo step.
     set_role(&mut s, json!({"role": "none", "ids": [a.0, b.0]}));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -134,9 +127,9 @@ fn bad_roles_and_targets_are_refused() {
     s.execute("select.none", &json!({})).unwrap();
     assert!(s.execute("addon.packaging.setRole", &json!({"role": "cut"})).is_err(), "nothing selected");
     let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 200, "text": "Lid", "size": 20})).unwrap());
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert!(err(&mut s, "addon.packaging.setRole", json!({"role": "cut", "ids": [t.0]})).contains("select a path"));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert!(s.doc().unwrap().doc.swatch("Cut").is_none(), "a refused run makes no swatch");
     // Text beside a path is skipped and counted.
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0, t.0]}));
@@ -162,9 +155,9 @@ fn groups_are_walked_and_their_locked_and_hidden_members_left_out() {
     // Named directly, a locked or hidden path is left out too.
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0, b.0, c.0]}));
     assert_eq!((r["ids"].clone(), r["skipped"].as_u64()), (json!([a.0]), Some(2)));
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert!(err(&mut s, "addon.packaging.setRole", json!({"role": "cut", "ids": [b.0]})).contains("locked"));
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(counts(&mut s, json!({"ids": [b.0, c.0]})), [0, 0, 0, 0]);
 }
 
@@ -284,19 +277,19 @@ fn role_swatches_maps_a_role_to_another_swatch() {
     let a = rect(&mut s, 20.0);
     set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     s.execute("swatch.new", &json!({"name": "Die", "color": {"model": "cmyk", "c": 0, "m": 0.8, "y": 0.2, "k": 0}, "spot": true})).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = s.execute("addon.packaging.setRoleSwatch", &json!({"role": "cut", "swatch": "Die"})).unwrap();
     assert_eq!(r["changed"], json!(true));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     assert_eq!(s.doc().unwrap().doc.unknown.get("packagingRoles").unwrap()["cut"], json!("Die"));
     // The old swatch's objects keep their color and lose the role.
     assert_eq!(counts(&mut s, json!({"ids": [a.0]})), [0, 0, 0, 0]);
     set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     assert!(matches!(&node(&s, a).appearance.stroke().unwrap().paint, Paint::Solid { swatch: Some(n), .. } if n == "Die"));
     // The same mapping again changes nothing.
-    let steps_now = steps(&s);
+    let steps_now = undo_len(&s);
     let r = s.execute("addon.packaging.setRoleSwatch", &json!({"role": "cut", "swatch": "Die"})).unwrap();
-    assert_eq!((r["changed"].clone(), steps(&s)), (json!(false), steps_now));
+    assert_eq!((r["changed"].clone(), undo_len(&s)), (json!(false), steps_now));
 }
 
 #[test]
@@ -439,11 +432,11 @@ fn set_role_makes_a_deleted_role_swatch_again_for_strokes_that_still_name_it() {
     set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     s.execute("swatch.delete", &json!({"name": "Cut", "unlink": false})).unwrap();
     assert!(s.doc().unwrap().doc.swatch("Cut").is_none());
-    let before = steps(&s);
+    let before = undo_len(&s);
     let r = set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     assert_eq!(r["changed"].as_u64(), Some(0), "the stroke already names the swatch");
     assert!(s.doc().unwrap().doc.swatch("Cut").is_some_and(|w| w.spot), "the swatch is back");
-    assert_eq!(steps(&s), before + 1, "as one undo step");
+    assert_eq!(undo_len(&s), before + 1, "as one undo step");
 }
 
 #[test]
@@ -512,7 +505,7 @@ fn role_swatches_refuses_swatches_that_cannot_carry_a_role() {
     s.execute("swatch.new", &json!({"name": "Ink", "color": {"model": "cmyk", "c": 0, "m": 1, "y": 1, "k": 0}, "spot": true})).unwrap();
     s.execute("swatch.new", &json!({"name": "Ink Tint", "swatch": "Ink", "tint": 0.5})).unwrap();
     s.execute("swatch.new", &json!({"name": "Crease", "color": {"model": "cmyk", "c": 1, "m": 0, "y": 0, "k": 0}, "spot": true})).unwrap();
-    let before = steps(&s);
+    let before = undo_len(&s);
     for (swatch, says) in [
         ("Nope", "no swatch"),
         ("Ramp", "isn't a color swatch"),
@@ -527,7 +520,7 @@ fn role_swatches_refuses_swatches_that_cannot_carry_a_role() {
     }
     assert!(err(&mut s, "addon.packaging.setRoleSwatch", json!({"role": "none", "swatch": "Ink"})).contains("unknown role"));
     assert!(err(&mut s, "addon.packaging.setRoleSwatch", json!({"role": "cut"})).contains("swatch"));
-    assert_eq!(steps(&s), before, "no refusal records an undo step");
+    assert_eq!(undo_len(&s), before, "no refusal records an undo step");
 }
 
 #[test]
@@ -716,10 +709,10 @@ fn role_strokes(nodes: &[Node]) -> Vec<(String, bool)> {
 fn a_graph_keeps_the_role_of_a_series_mark_when_it_is_drawn_again() {
     let (mut s, id) = graph("column");
     let mark = marks(&s, id, 0)[0].id;
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}))["changed"], json!(1));
     set_role(&mut s, json!({"role": "cut", "ids": [mark.0]}));
-    assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+    assert_eq!(undo_len(&s), before + 1, "one undo step, and none when nothing changes");
     redraw(&mut s, id);
     assert_eq!(role_strokes(&marks(&s, id, 0)), vec![("Cut".to_string(), true); 4], "three columns and the legend swatch");
     assert_eq!(role_strokes(&marks(&s, id, 1)), vec![(String::new(), false); 4], "the other series");
@@ -741,11 +734,11 @@ fn a_role_a_series_mark_already_shows_sets_what_its_graph_keeps() {
     set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}));
     // The second column shows Crease now, which the graph keeps for the series.
     set_role(&mut s, json!({"role": "crease", "ids": [ids[1].0], "overprint": false}));
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}))["changed"], json!(0), "no object looks different");
-    assert_eq!(steps(&s), before + 1, "the graph keeps another role");
+    assert_eq!(undo_len(&s), before + 1, "the graph keeps another role");
     set_role(&mut s, json!({"role": "cut", "ids": [ids[0].0]}));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     redraw(&mut s, id);
     assert_eq!(role_strokes(&marks(&s, id, 0)), vec![("Cut".to_string(), true); 4]);
 
@@ -761,9 +754,9 @@ fn a_role_a_series_mark_already_shows_sets_what_its_graph_keeps() {
 fn a_graph_keeps_the_role_of_an_axis_line_when_it_is_drawn_again() {
     let (mut s, id) = graph("column");
     let line = axis_lines(&s, id)[0].clone();
-    let before = steps(&s);
+    let before = undo_len(&s);
     set_role(&mut s, json!({"role": "crease", "ids": [line.id.0]}));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     redraw(&mut s, id);
     let lines = axis_lines(&s, id);
     assert!(lines.len() > 3, "axes and tick marks: {}", lines.len());
@@ -877,14 +870,14 @@ fn a_role_on_a_marker_or_swatch_beside_a_filled_line_band_is_kept() {
         let was = marks(&s, id, 0);
         assert_eq!(was.len(), 5, "a band, three markers and the legend swatch");
         let looks = |s: &Session| marks(s, id, 0).iter().map(|n| n.appearance.clone()).collect::<Vec<_>>();
-        let before = steps(&s);
+        let before = undo_len(&s);
         let kept = |s: &Session| node(s, id).extras().graph.as_ref().unwrap().series_paints.clone();
         let kept_before = kept(&s);
         let result = set_role(&mut s, json!({"role": "cut", "ids": [was[at].id.0]}));
         assert!(result.get("notKept").is_none(), "mark {at}: {result}");
         assert_eq!(result["storedChanged"], true);
         assert_eq!(set_role(&mut s, json!({"role": "cut", "ids": [was[at].id.0]}))["storedChanged"], false);
-        assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+        assert_eq!(undo_len(&s), before + 1, "one undo step, and none when nothing changes");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(kept(&s), kept_before, "the undo takes back what the graph keeps");
         s.execute("edit.redo", &json!({})).unwrap();
@@ -1048,10 +1041,10 @@ fn the_art_of_a_graph_design_takes_no_role() {
     s.execute("graph.column", &json!({"id": id.0, "seriesIndexes": [0], "design": "Squares"})).unwrap();
     let copy = marks(&s, id, 0)[0].clone();
     assert!(matches!(copy.kind, NodeKind::Group { .. }), "a copy of the design");
-    let before = steps(&s);
+    let before = undo_len(&s);
     let refused = err(&mut s, "addon.packaging.setRole", json!({"role": "cut", "ids": [copy.id.0]}));
     assert!(refused.contains("drawn again from the design"), "{refused}");
-    assert_eq!(steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert!(s.doc().unwrap().doc.swatch("Cut").is_none(), "no swatch is made for art that takes no role");
     // With a column of the other series, that column takes the role and the art is skipped.
     let column = marks(&s, id, 1)[0].id;
@@ -1076,12 +1069,12 @@ fn an_axis_line_role_replaces_a_kept_weight_of_0_only() {
             s.execute("stroke.set", &json!({"ids": [lines[1].id.0], "weight": 0})).unwrap();
         }
         s.execute("stroke.set", &json!({"ids": [lines[0].id.0], "weight": stored})).unwrap();
-        let before = steps(&s);
+        let before = undo_len(&s);
         let role = json!({"role": "crease", "ids": [lines[1].id.0]});
         set_role(&mut s, role.clone());
-        assert_eq!(steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         set_role(&mut s, role);
-        assert_eq!(steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         redraw(&mut s, id);
         let drawn = axis_lines(&s, id);
         assert!(drawn.len() > 3);
@@ -1186,15 +1179,15 @@ fn removing_a_stored_role_reports_storage_without_counting_unchanged_targets() {
         set_role(&mut s, json!({"role": "cut", "ids": [targets[0].id.0]}));
         let stale = targets[1].id;
         let appearance = node(&s, stale).appearance;
-        let before = steps(&s);
+        let before = undo_len(&s);
         let result = set_role(&mut s, json!({"role": "none", "ids": [stale.0]}));
         assert_eq!(result["changed"], 0);
         assert_eq!(result["storedChanged"], true);
         assert_eq!(node(&s, stale).appearance, appearance);
-        assert_eq!(steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         let result = set_role(&mut s, json!({"role": "none", "ids": [stale.0]}));
         assert_eq!(result["storedChanged"], false);
-        assert_eq!(steps(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
     }
 }
 
@@ -1339,12 +1332,12 @@ fn creased(ty: &str) -> (Session, NodeId) {
 fn a_graph_keeps_the_fold_angle_of_a_mark_and_of_an_axis_line() {
     let (mut s, id) = creased("column");
     let (bar, line) = (marks(&s, id, 0)[0].id, axis_lines(&s, id)[0].id);
-    let before = steps(&s);
+    let before = undo_len(&s);
     let result = set_angle(&mut s, json!({"angle": 45, "ids": [bar.0]}));
     assert_eq!(result, json!({"ids": [bar.0], "changed": 1, "storedChanged": true, "skipped": 0}));
     let result = set_angle(&mut s, json!({"angle": 45, "ids": [bar.0]}));
     assert_eq!(result, json!({"ids": [bar.0], "changed": 0, "storedChanged": false, "skipped": 0}));
-    assert_eq!(steps(&s), before + 1, "one undo step, and none when nothing changes");
+    assert_eq!(undo_len(&s), before + 1, "one undo step, and none when nothing changes");
     set_angle(&mut s, json!({"angle": -30, "ids": [line.0]}));
     redraw(&mut s, id);
     assert_eq!(angles(&marks(&s, id, 0)), vec![Some("45".to_string()); 4], "three columns and the legend swatch");
@@ -1403,10 +1396,10 @@ fn a_reset_of_a_stale_mark_takes_the_kept_fold_angle_away() {
 
     let other: Vec<NodeId> = marks(&s, id, 1).iter().map(|n| n.id).collect();
     set_angle(&mut s, json!({"angle": 60, "ids": [other[0].0]}));
-    let (before, kept) = (steps(&s), node(&s, id).extras().graph.clone());
+    let (before, kept) = (undo_len(&s), node(&s, id).extras().graph.clone());
     let result = set_angle(&mut s, json!({"reset": true, "ids": [other[1].0]}));
     assert_eq!((&result["changed"], &result["storedChanged"]), (&json!(0), &json!(true)));
-    assert_eq!(steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(node(&s, id).extras().graph, kept, "the undo gives the graph its angle back");
     s.execute("edit.redo", &json!({})).unwrap();

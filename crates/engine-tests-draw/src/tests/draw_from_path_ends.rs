@@ -3,6 +3,7 @@
 
 use craft_geom::{AnchorKind, PathData, Point};
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -17,10 +18,6 @@ fn view() -> ViewInfo {
     ViewInfo { smart_guides: false, ..ViewInfo::default() }
 }
 
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn open_path(s: &mut Session, d: &str) -> NodeId {
     id_of(&s.execute("path.create", &json!({ "d": d })).unwrap())
 }
@@ -33,10 +30,6 @@ fn path(s: &Session, id: NodeId) -> PathData {
 fn anchors(s: &Session, id: NodeId) -> (Vec<Point>, bool) {
     let sp = &path(s, id).subpaths[0];
     (sp.anchors.iter().map(|a| a.p).collect(), sp.closed)
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn object_count(s: &Session) -> usize {

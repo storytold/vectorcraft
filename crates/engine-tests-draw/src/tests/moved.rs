@@ -4,19 +4,10 @@
 use std::sync::Arc;
 
 use craft_geom::Vec2;
-use serde_json::{Value, json};
+use serde_json::json;
+use vectorcraft_engine_test_support::{clip::id_of, links::session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn rect(s: &mut Session, x: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 30, "height": 20})).unwrap())

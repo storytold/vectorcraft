@@ -7,6 +7,7 @@ use craft_geom::{Affine, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AreaFit, Node, TextKind, TextObject};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;
@@ -34,34 +35,26 @@ fn reads(s: &mut Session, source: &str, want: &[f64]) {
     }
 }
 
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
-
 fn new_doc() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     s
 }
 
-fn made(r: &Value) -> NodeId {
-    NodeId(r["id"].as_u64().unwrap())
-}
-
 /// Area type in the rectangle from (10, 10) to (130, 100) of the document.
 fn area_type(s: &mut Session) -> NodeId {
-    made(&s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Area", "size": 12, "area": {"width": 120, "height": 90}})).unwrap())
+    id_of(&s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Area", "size": 12, "area": {"width": 120, "height": 90}})).unwrap())
 }
 
 /// Type on an open path from (50, 50) through (150, 50) to (150, 250).
 fn path_type(s: &mut Session) -> NodeId {
     let anchors = json!([{"x": 50, "y": 50}, {"x": 150, "y": 50}, {"x": 150, "y": 250}]);
-    let path = made(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
-    made(&s.execute("text.createInPath", &json!({"path": path.0, "mode": "onPath", "text": "Path"})).unwrap())
+    let path = id_of(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
+    id_of(&s.execute("text.createInPath", &json!({"path": path.0, "mode": "onPath", "text": "Path"})).unwrap())
 }
 
 fn point_type(s: &mut Session) -> NodeId {
-    made(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Point", "size": 12})).unwrap())
+    id_of(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Point", "size": 12})).unwrap())
 }
 
 fn type_of(s: &Session, id: NodeId) -> TextObject {
@@ -90,26 +83,26 @@ fn change(s: &mut Session, id: NodeId, f: impl FnOnce(&mut Node)) {
 
 /// `source` changes the document in one undo step.
 fn one_step(s: &mut Session, source: &str) {
-    let before = undo_steps(s);
+    let before = undo_len(s);
     run(s, source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    assert_eq!(undo_steps(s), before + 1, "{source}");
+    assert_eq!(undo_len(s), before + 1, "{source}");
 }
 
 /// `source` runs and leaves the document and its undo history as they are.
 fn no_step(s: &mut Session, source: &str) {
-    let (before, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+    let (before, doc) = (undo_len(s), s.active().unwrap().doc.clone());
     run(s, source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    assert_eq!(undo_steps(s), before, "{source}");
+    assert_eq!(undo_len(s), before, "{source}");
     assert_eq!(s.active().unwrap().doc, doc, "{source}");
 }
 
 /// `source` throws an error that holds `part` and leaves the document and its undo history as
 /// they are.
 fn refused(s: &mut Session, source: &str, part: &str) {
-    let (before, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+    let (before, doc) = (undo_len(s), s.active().unwrap().doc.clone());
     let e = run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string();
     assert!(e.contains(part), "{source}: {e}");
-    assert_eq!(undo_steps(s), before, "{source}");
+    assert_eq!(undo_len(s), before, "{source}");
     assert_eq!(s.active().unwrap().doc, doc, "{source}");
 }
 
@@ -233,7 +226,7 @@ fn an_infinite_canvas_keeps_the_largest_size() {
 fn auto_size_of_a_turned_frame_ends_with_the_height_along_its_own_axes() {
     let mut s = new_doc();
     let area = json!({"x": 200, "y": 100, "text": "Area", "size": 12, "rotation": 90, "area": {"width": 120, "height": 90}});
-    let id = made(&s.execute("text.create", &area).unwrap());
+    let id = id_of(&s.execute("text.create", &area).unwrap());
     change(&mut s, id, |n| {
         if let NodeKind::Text(t) = &mut n.kind {
             t.area.fit = AreaFit::AutoHeight;
@@ -316,7 +309,7 @@ fn a_placed_gradient_goes_with_the_path() {
 fn a_placed_gradient_goes_with_a_turned_frame() {
     let mut s = new_doc();
     let area = json!({"x": 200, "y": 100, "text": "Area", "size": 12, "rotation": 30, "area": {"width": 120, "height": 90}});
-    let id = made(&s.execute("text.create", &area).unwrap());
+    let id = id_of(&s.execute("text.create", &area).unwrap());
     let from = outline(&s, id).bounds().unwrap();
     s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
     s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
@@ -457,12 +450,12 @@ fn commands_refuse_the_type_path_of_type_that_cannot_be_edited() {
         ("object.setOverprint", json!({"ids": [id.0], "typePaths": true, "stroke": true})),
     ];
     let refuse = |s: &mut Session, state: &str| {
-        let (steps, doc) = (undo_steps(s), s.active().unwrap().doc.clone());
+        let (steps, doc) = (undo_len(s), s.active().unwrap().doc.clone());
         for (cmd, params) in &edits {
             let e = s.execute(cmd, params).map(|r| panic!("{state}, {cmd} ran: {r}")).unwrap_err().to_string();
             assert!(e.contains(&format!("object {} is hidden or locked, or on a locked artboard", id.0)), "{state}, {cmd}: {e}");
         }
-        assert_eq!(undo_steps(s), steps, "{state}");
+        assert_eq!(undo_len(s), steps, "{state}");
         assert_eq!(s.active().unwrap().doc, doc, "{state}");
     };
     change(&mut s, id, |n| n.locked = true);
@@ -477,9 +470,9 @@ fn commands_refuse_the_type_path_of_type_that_cannot_be_edited() {
     refuse(&mut s, "on a locked artboard");
     s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
     for (cmd, params) in &edits {
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         s.execute(cmd, params).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "{cmd}");
+        assert_eq!(undo_len(&s), steps + 1, "{cmd}");
     }
 }
 
@@ -554,7 +547,7 @@ fn the_points_of_a_type_path_read_as_selected_together() {
         // Each is the point of `pathPoints` at its place.
         let same = "for (var i = 0; i < p.pathPoints.length; i++) vc.log(p.selectedPathPoints[i].anchor.join() == p.pathPoints[i].anchor.join());";
         assert_eq!(log(&mut s, &format!("{PATH} {same}")), vec![json!(true); points]);
-        let group = made(&s.execute("object.group", &json!({"ids": [id.0]})).unwrap());
+        let group = id_of(&s.execute("object.group", &json!({"ids": [id.0]})).unwrap());
         s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
         let before = selection(&s).clone();
         assert_eq!(log(&mut s, &read), [json!([points, ANCHOR, ANCHOR])]);
@@ -573,18 +566,18 @@ fn selecting_a_point_selects_the_type_path_as_a_direct_selection_click_does() {
         let mut s = new_doc();
         let id = make(&mut s);
         s.execute("select.none", &json!({})).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let all = |to: &str| format!("{PATH} for (var i = 0; i < p.pathPoints.length; i++) p.pathPoints[i].selected = {to};");
         let r = run(&mut s, &all(ANCHOR)).unwrap();
         assert_eq!(select_calls(&r), [("select.typePath".to_string(), 1)], "one command selects every point");
         assert_eq!(selection(&s).objects, [id]);
         assert!(selection(&s).is_type_paths());
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         let by_script = selection(&s).clone();
         let r = run(&mut s, &all(NONE)).unwrap();
         assert_eq!(select_calls(&r), [("select.remove".to_string(), 1)]);
         assert!(selection(&s).is_empty() && !selection(&s).is_type_paths());
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         let r = run(&mut s, &all(NONE)).unwrap();
         assert!(select_calls(&r).is_empty(), "a value the points have runs no command: {r}");
         // The last value assigned to any point is the value of all.
@@ -616,7 +609,7 @@ fn selecting_a_point_keeps_what_else_is_selected() {
     assert_eq!(selection(&s).objects, [on_path]);
     assert!(selection(&s).is_type_paths());
     // Next to an anchor of a path, the type is added as an object and the anchor stays picked.
-    let line = made(&s.execute("path.create", &json!({"anchors": [{"x": 300, "y": 300}, {"x": 400, "y": 300}], "closed": false})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"anchors": [{"x": 300, "y": 300}, {"x": 400, "y": 300}], "closed": false})).unwrap());
     s.execute("select.anchorsMany", &json!({"items": [{"id": line.0, "anchors": [[0, 1]]}], "mode": "set"})).unwrap();
     let picked = selection(&s).anchors.clone();
     assert_eq!(picked.get(&line).map(|a| a.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 1)]));
@@ -665,7 +658,7 @@ fn selecting_a_point_in_a_document_in_the_back_changes_that_document() {
     let id = area_type(&mut s);
     s.execute("select.none", &json!({})).unwrap();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    let front = made(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let front = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
     s.execute("select.set", &json!({"ids": [front.0]})).unwrap();
     let source = |to: &str| format!("var p = app.documents[1].textFrames[0].textPath; p.pathPoints[0].selected = {to}; {SELECTED}");
     assert_eq!(log(&mut s, &source(ANCHOR)), [json!([4, ANCHOR, ANCHOR])]);
@@ -722,7 +715,7 @@ fn a_type_path_is_selected_inside_the_isolated_group_only() {
     let mut s = new_doc();
     let area = area_type(&mut s);
     let on_path = path_type(&mut s);
-    let group = made(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let group = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
     s.execute("object.isolate", &json!({"id": group.0})).unwrap();
     let select = |kind: &str| format!("{} p.pathPoints[0].selected = {ANCHOR};", path_of(kind));
     refused(&mut s, &select("PATHTEXT"), &format!("Cannot select TextPath {}", on_path.0));
@@ -877,17 +870,17 @@ fn set_anchors_takes_the_path_of_type() {
     let point = point_type(&mut s);
     let id = path_type(&mut s);
     let path = |xs: &[f64]| json!([{"anchors": xs.iter().map(|x| json!({"x": x, "y": 80})).collect::<Vec<_>>(), "closed": false}]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": path(&[10.0, 90.0])})).unwrap();
     boxed(&s, id, Rect::new(10.0, 80.0, 90.0, 80.0));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": path(&[10.0, 90.0])})).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     // A selected anchor the type path does not have leaves the selection, with no undo step.
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 99]]})).unwrap();
     s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": path(&[10.0, 90.0])})).unwrap();
     let selected: Vec<_> = s.doc().unwrap().selection.anchors[&id].iter().copied().collect();
-    assert_eq!((selected, undo_steps(&s)), (vec![(0, 1)], steps + 1));
+    assert_eq!((selected, undo_len(&s)), (vec![(0, 1)], steps + 1));
     for (id, subpaths, part) in [
         (id, path(&[10.0]), "at least two anchors"),
         (id, json!([]), "at least two anchors"),
@@ -897,7 +890,7 @@ fn set_anchors_takes_the_path_of_type() {
         let e = s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": subpaths})).unwrap_err().to_string();
         assert!(e.contains(part), "{subpaths}: {e}");
     }
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     boxed(&s, id, Rect::new(10.0, 80.0, 90.0, 80.0));
 }
 
@@ -1104,16 +1097,16 @@ fn overprint_of_selected_type_paths_changes_their_own_rows() {
         s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
         s.execute("appearance.setActiveItem", &json!({"index": active})).unwrap();
         assert_eq!(info(&mut s), (json!(false), json!(false)), "{case}");
-        let (start, steps) = (s.journal.len(), undo_steps(&s));
+        let (start, steps) = (s.journal.len(), undo_len(&s));
         assert_eq!(s.execute(command, &params).unwrap()["changed"], 2, "{case}");
-        assert_eq!(undo_steps(&s), steps + 1, "{case}");
+        assert_eq!(undo_len(&s), steps + 1, "{case}");
         assert_eq!(overprints(&s), want, "{case}");
         assert_eq!(characters(&s), plain, "{case}");
         assert_eq!(info(&mut s), reads, "{case}");
         let action = s.journal_for_action(start).remove(0);
         let edited = s.active().unwrap().doc.clone();
         s.execute(command, &params).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "{case}: nothing left to change");
+        assert_eq!(undo_len(&s), steps + 1, "{case}: nothing left to change");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(overprints(&s), [vec![false, false], vec![false, false]], "{case}");
         s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
@@ -1131,11 +1124,11 @@ fn overprint_of_selected_type_paths_changes_their_own_rows() {
         }
     }
     s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert!(s.execute("object.setOverprint", &json!({"id": null, "fill": true})).is_err(), "a null id is not the selection");
     let e = s.execute("attributes.set", &json!({"typePaths": true, "note": "proof"})).unwrap_err().to_string();
     assert!(e.contains("typePaths"), "no overprint value and no named type: {e}");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// The saved step of a row edit that names its type path by id edits that path whatever is selected,
@@ -1171,12 +1164,12 @@ fn type_paths_without_a_target_paints_neither_characters_nor_defaults() {
     s.tool_text("Hello", v).unwrap();
     s.set_tool_option("select", &json!({"start": 0, "end": 2}));
     assert!(s.typing_in_progress());
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let red = json!({"typePaths": true, "color": "#ff0000"});
     let e = s.execute("paint.setFill", &red).unwrap_err().to_string();
     assert!(e.contains("needs ids or id"), "{e}");
     assert!(s.typing_in_progress(), "the typing session goes on");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     // The Live Paint Bucket paints with the defaults.
     s.select_tool("livePaintBucket", v).unwrap();
     let paints = (s.new_art().fill_paint(), s.new_art().stroke_paint());

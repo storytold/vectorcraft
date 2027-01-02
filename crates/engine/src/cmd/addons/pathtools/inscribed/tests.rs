@@ -8,15 +8,12 @@ use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 
 use super::COMMAND;
 use crate::Session;
+use crate::tests::{calls::undo_len, clip::id_of};
 
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
     s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 fn ids_of(v: &Value) -> Vec<NodeId> {
@@ -25,10 +22,6 @@ fn ids_of(v: &Value) -> Vec<NodeId> {
 
 fn select(s: &mut Session, ids: &[NodeId]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn object_count(s: &Session) -> usize {

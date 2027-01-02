@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Anchor, ParamCurve, PathData, Point, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -35,10 +36,6 @@ fn select(mut s: Session, id: NodeId, segments: &[usize]) -> Session {
     let refs: Vec<_> = segments.iter().map(|&seg| [0, seg]).collect();
     s.execute("select.segments", &json!({"id": id.0, "segments": refs})).unwrap();
     s
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn segment(s: &Session, id: NodeId) -> SubPath {
@@ -116,10 +113,10 @@ fn a_selected_straight_segment_beside_a_curved_one_moves_whole() {
 fn a_segment_whose_handles_lie_across_the_arrow_records_no_undo_step() {
     // Both handles point up: ← and → bend nothing.
     let (mut s, id) = selected_segment(Point::new(100.0, 150.0), Point::new(400.0, 150.0));
-    let (before, steps) = (segment(&s, id), undo_steps(&s));
+    let (before, steps) = (segment(&s, id), undo_len(&s));
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
     assert_eq!(segment(&s, id), before);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 #[test]

@@ -3,14 +3,9 @@
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
@@ -22,10 +17,6 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
     s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn near(a: f64, b: f64) -> bool {
@@ -65,11 +56,11 @@ fn each_outside_edge_puts_the_object_against_the_key_from_outside() {
     ];
     for (axis, value, check) in cases {
         let (mut s, a, key) = with_key();
-        let (before, key_before, steps) = (bounds(&s, a), bounds(&s, key), undo_steps(&s));
+        let (before, key_before, steps) = (bounds(&s, a), bounds(&s, key), undo_len(&s));
         run(&mut s, "object.align", json!({axis: value}));
         let (got, k) = (bounds(&s, a), bounds(&s, key));
         assert!(check(got, k), "{value}: {got:?} against {k:?}");
-        assert_eq!((k, undo_steps(&s)), (key_before, steps + 1), "{value}: the key stays and one undo step");
+        assert_eq!((k, undo_len(&s)), (key_before, steps + 1), "{value}: the key stays and one undo step");
         assert!(near(got.width(), before.width()) && near(got.height(), before.height()), "{value}: the object only moves");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(bounds(&s, a), before, "{value}: undo puts it back");
@@ -80,13 +71,13 @@ fn each_outside_edge_puts_the_object_against_the_key_from_outside() {
 #[test]
 fn an_object_already_outside_records_no_undo_step() {
     let (mut s, a, key) = with_key();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     run(&mut s, "object.align", json!({"horizontal": "outsideRight", "vertical": "outsideBottom"}));
     let (after, k) = (bounds(&s, a), bounds(&s, key));
-    assert!(near(after.x0, k.x1) && near(after.y0, k.y1) && undo_steps(&s) == steps + 1, "the first click moves it: {after:?}");
-    let steps = undo_steps(&s);
+    assert!(near(after.x0, k.x1) && near(after.y0, k.y1) && undo_len(&s) == steps + 1, "the first click moves it: {after:?}");
+    let steps = undo_len(&s);
     run(&mut s, "object.align", json!({"horizontal": "outsideRight", "vertical": "outsideBottom"}));
-    assert_eq!((bounds(&s, a), undo_steps(&s)), (after, steps));
+    assert_eq!((bounds(&s, a), undo_len(&s)), (after, steps));
 }
 
 /// Aligning to the selection puts every object outside the bounds the selection had.
@@ -177,7 +168,7 @@ fn selected_points_go_to_the_reference_edge() {
 #[test]
 fn outside_values_outside_align_are_errors() {
     let (mut s, a, _) = with_key();
-    let before = (bounds(&s, a), undo_steps(&s));
+    let before = (bounds(&s, a), undo_len(&s));
     for (cmd, p) in [
         ("object.align", json!({"horizontal": "outside"})),
         ("object.align", json!({"horizontal": "outsideTop"})),
@@ -187,5 +178,5 @@ fn outside_values_outside_align_are_errors() {
         let e = s.execute(cmd, &p).expect_err(&p.to_string()).to_string();
         assert!(e.contains("must be one of"), "{cmd} {p}: {e}");
     }
-    assert_eq!((bounds(&s, a), undo_steps(&s)), before);
+    assert_eq!((bounds(&s, a), undo_len(&s)), before);
 }

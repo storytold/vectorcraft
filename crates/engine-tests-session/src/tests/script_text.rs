@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Justify;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -10,10 +11,6 @@ include!("../../../engine/src/tests/support/script_text.rs");
 /// The message of the run's failure.
 fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 fn sizes(s: &Session, id: NodeId) -> Vec<(String, f64)> {
@@ -40,7 +37,7 @@ fn text_frames_add_point_area_and_path_type() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 200, "height": 100})).unwrap();
     s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 200}, {"x": 300, "y": 220}], "closed": false})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var d = app.activeDocument, p = d.pageItems;\
@@ -60,12 +57,12 @@ fn text_frames_add_point_area_and_path_type() {
         out[2..],
         [json!("TextFrame"), json!(true), json!(["At", "Area"]), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]
     );
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // A path of another kind, or no path, is refused.
     assert!(failure(&mut s, "app.activeDocument.textFrames.areaText(app.activeDocument.textFrames[0]);").contains("PathItem"));
     assert!(failure(&mut s, "app.activeDocument.textFrames.pointText([1]);").contains("anchor"));
     assert!(failure(&mut s, "app.activeDocument.textFrames.pointText([1, 2], 'up');").contains("TextOrientation"));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // pathText takes its orientation fourth, after the start and end positions.
     s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 250}, {"x": 300, "y": 260}], "closed": false})).unwrap();
     let find = "var d = app.activeDocument, p = d.pageItems, q; for (var i = 0; i < p.length; i++) if (p[i].typename == 'PathItem') q = p[i];";
@@ -111,14 +108,14 @@ fn offsets_count_utf16_units_and_keep_surrogate_pairs_whole() {
 #[test]
 fn the_first_character_of_each_word_grows_in_one_undo_step() {
     let (mut s, id) = doc_with("one two");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     log(
         &mut s,
         "var text = app.activeDocument.textFrames[0].textRange;\
          for (var j = 0; j < text.words.length; j++) { var f = text.words[j].characters[0]; f.size = f.size * 1.5; }",
     );
     assert_eq!(sizes(&s, id), vec![("o".into(), 18.0), ("ne ".into(), 12.0), ("t".into(), 18.0), ("wo".into(), 12.0)]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -204,7 +201,7 @@ fn a_range_an_edit_covers_holds_the_edits_new_text() {
 #[test]
 fn bad_attribute_values_are_refused_without_a_change() {
     let (mut s, id) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for (src, want) in [
         ("r.size = 0;", "size must be from 0.1"),
         ("r.size = 'big';", "size must be a finite number"),
@@ -227,20 +224,20 @@ fn bad_attribute_values_are_refused_without_a_change() {
         let e = failure(&mut s, &format!("var r = app.activeDocument.textFrames[0].textRange; {src}"));
         assert!(e.contains(want), "{src}: {e}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(sizes(&s, id), vec![("abc".into(), 12.0)]);
 }
 
 #[test]
 fn setting_the_value_a_range_has_records_no_undo_step() {
     let (mut s, _) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     log(
         &mut s,
         "var t = app.activeDocument.textFrames[0], r = t.textRange; r.size = r.size; r.underline = false;\
          t.contents = t.contents; r.paragraphAttributes.leftIndent = 0; r.characters[0].characterAttributes.size = 12;",
     );
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 fn paints(s: &Session, id: NodeId) -> Vec<(String, Paint, Paint, f64)> {
@@ -253,7 +250,7 @@ fn paints(s: &Session, id: NodeId) -> Vec<(String, Paint, Paint, f64)> {
 #[test]
 fn character_attributes_paint_only_their_own_characters() {
     let (mut s, id) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var r = app.activeDocument.textFrames[0].textRange, b = r.characters[1].characterAttributes;\
@@ -274,11 +271,11 @@ fn character_attributes_paint_only_their_own_characters() {
     assert!(b.3 > 1.0);
     assert_eq!(runs.iter().filter(|r| r.0 != "b").count(), 2);
     assert!(runs.iter().filter(|r| r.0 != "b").all(|r| r.1 != b.1 && r.2 == Paint::None), "{runs:?}");
-    assert!(undo_steps(&s) > before);
+    assert!(undo_len(&s) > before);
 
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "var b = app.activeDocument.textFrames[0].textRange.characters[1]; b.fillColor = b.fillColor; b.strokeWeight = b.strokeWeight;");
-    assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
+    assert_eq!(undo_len(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
     assert_eq!(paints(&s, id).len(), 3);
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
@@ -294,9 +291,9 @@ fn an_rgb_paint_a_cmyk_document_already_stores_records_no_undo_step() {
         "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red; vc.log(r.fillColor.typename);",
     );
     assert_eq!(out[0], json!("CMYKColor"), "the document stores the color as CMYK");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "var r = app.activeDocument.textFrames[0].textRange, red = new RGBColor(); red.red = 255; r.fillColor = red;");
-    assert_eq!(undo_steps(&s), steps, "assigning the color the text already stores records no undo step");
+    assert_eq!(undo_len(&s), steps, "assigning the color the text already stores records no undo step");
 }
 
 #[test]
@@ -327,15 +324,15 @@ fn stroke_weight_reads_back_in_document_points_on_scaled_type() {
     assert!((out[0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{out:?}");
     let stored = paints(&s, id)[0].3;
     assert!(stored < 2.0, "the type's own scale draws the stored width wider: {stored}");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.strokeWeight = r.strokeWeight;");
-    assert_eq!(undo_steps(&s), steps, "the weight read back is the weight it has");
+    assert_eq!(undo_len(&s), steps, "the weight read back is the weight it has");
 }
 
 #[test]
 fn bad_text_paint_is_refused_without_a_change() {
     let (mut s, id) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let runs = paints(&s, id);
     for (src, want) in [
         ("r.fillColor = 'red';", "fillColor must be a color object"),
@@ -347,7 +344,7 @@ fn bad_text_paint_is_refused_without_a_change() {
         let e = failure(&mut s, &format!("var r = app.activeDocument.textFrames[0].textRange; {src}"));
         assert!(e.contains(want), "{src}: {e}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(paints(&s, id), runs);
 }
 
@@ -410,10 +407,10 @@ fn text_added_after_a_range_ending_inside_a_character_goes_after_that_character(
 #[test]
 fn a_leading_equal_to_the_auto_leading_turns_auto_leading_off() {
     let (mut s, id) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.leading = r.leading; vc.log([r.autoLeading, r.leading]);");
     assert_eq!(out, vec![json!([false, 14.4])]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => {
             assert_eq!(t.plain_text(), "abc");
@@ -424,7 +421,7 @@ fn a_leading_equal_to_the_auto_leading_turns_auto_leading_off() {
     // A fixed leading set to its own value is still no change.
     let out = log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.leading = 14.4; vc.log(r.autoLeading);");
     assert_eq!(out, vec![json!(false)]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -531,10 +528,10 @@ fn turning_auto_leading_off_keeps_each_characters_leading() {
     let (mut s, id) = doc_with("ab\ncd");
     s.execute("text.setFormat", &json!({"id": id.0, "start": 3, "end": 3, "autoLeading": 200})).unwrap();
     s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 2, "size": 24})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.autoLeading = false; vc.log(r.autoLeading);");
     assert_eq!(out, vec![json!(false)]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let leadings: Vec<(String, Option<i64>)> = match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => t.runs.iter().map(|r| (r.text.clone(), r.style.leading.map(|l| (l * 1000.0).round() as i64))).collect(),
         _ => panic!("not text"),
@@ -549,10 +546,10 @@ fn turning_auto_leading_off_keeps_each_characters_leading() {
     // Auto leading that a fixed leading cannot hold is refused before anything changes.
     let (mut s, id) = doc_with("ab\ncd");
     s.execute("text.setFormat", &json!({"id": id.0, "start": 3, "end": 3, "autoLeading": 0})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.autoLeading = false;");
     assert!(e.contains("autoLeading cannot be turned off"), "{e}");
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => {
             assert_eq!(t.plain_text(), "ab\ncd");
@@ -571,7 +568,7 @@ fn an_explicit_alignment_replaces_auto_alignment() {
     for (text, reads) in [("abc", "Justification.LEFT"), ("\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "Justification.RIGHT")] {
         let (mut s, id) = doc_with(text);
         assert_eq!(justify(&s, id), Justify::Auto);
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let out = log(
             &mut s,
             "var a = app.activeDocument.textFrames[0].textRange.paragraphAttributes; vc.log(a.justification);\
@@ -579,7 +576,7 @@ fn an_explicit_alignment_replaces_auto_alignment() {
         );
         assert_eq!(out, vec![json!(reads), json!("Justification.LEFT")], "{text}");
         assert_eq!(justify(&s, id), Justify::Left, "{text}");
-        assert_eq!(undo_steps(&s), before + 1, "{text}");
+        assert_eq!(undo_len(&s), before + 1, "{text}");
     }
     // Each paragraph on Auto reads by its own text.
     let (mut s, _) = doc_with("abc\n\u{5e9}\u{5dc}\u{5d5}\u{5dd}\nd");
@@ -635,7 +632,7 @@ fn members_not_built_yet_throw_after_the_stale_check() {
 #[test]
 fn change_case_to_changes_the_case_of_the_ranges_characters() {
     let (mut s, id) = doc_with("hello world. good DAY");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var r = app.activeDocument.textFrames[0].textRange, w = r.words[1], k = r.words[2];\
@@ -656,7 +653,7 @@ fn change_case_to_changes_the_case_of_the_ranges_characters() {
             json!(["world.", "Good", 13]),
         ]
     );
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(plain(&s, id), "hello world. good DAY");
 }
@@ -686,18 +683,18 @@ fn ranges_follow_a_case_change_that_changes_the_texts_length() {
 #[test]
 fn change_case_to_makes_no_undo_step_when_nothing_changes_and_refuses_other_types() {
     let (mut s, id) = doc_with("abc");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     log(
         &mut s,
         "var r = app.activeDocument.textFrames[0].textRange, none = r.characters[0]; none.length = 0;\
          r.changeCaseTo(CaseChangeType.LOWERCASE); none.changeCaseTo(CaseChangeType.UPPERCASE);",
     );
-    assert_eq!((plain(&s, id), undo_steps(&s)), ("abc".to_string(), before));
+    assert_eq!((plain(&s, id), undo_len(&s)), ("abc".to_string(), before));
     for bad in ["", "null", "'upper'", "'UPPERCASE'", "1", "Justification.LEFT"] {
         let e = failure(&mut s, &format!("app.activeDocument.textFrames[0].textRange.changeCaseTo({bad});"));
         assert!(e.contains("type must be a CaseChangeType value"), "{bad}: {e}");
     }
-    assert_eq!((plain(&s, id), undo_steps(&s)), ("abc".to_string(), before));
+    assert_eq!((plain(&s, id), undo_len(&s)), ("abc".to_string(), before));
 }
 
 /// The copy goes directly after the range, or before or after the relative object, and the range
@@ -705,7 +702,7 @@ fn change_case_to_makes_no_undo_step_when_nothing_changes_and_refuses_other_type
 #[test]
 fn duplicate_puts_a_copy_after_the_range_or_at_the_relative_object() {
     let (mut s, id) = doc_with("one two");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var t = app.activeDocument.textFrames[0], r = t.textRange, o = r.words[0];\
@@ -726,7 +723,7 @@ fn duplicate_puts_a_copy_after_the_range_or_at_the_relative_object() {
             json!(["one", 0, "one", 3, "one", 6]),
         ]
     );
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(plain(&s, id), "one two");
 }
@@ -762,13 +759,13 @@ fn move_puts_the_text_at_the_relative_object_in_one_step() {
          m.move(t); app.undo(); vc.log(t.contents);",
     );
     assert_eq!(out, [json!(" two threeone"), json!(["one", 10, "", 0, 5]), json!(["one two three", "one", 0]), json!("one two three")]);
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     // Moving a range to its own start or end changes nothing.
     log(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; if (w.move(w).contents !== 'two') throw 'moved';");
-    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    assert_eq!((plain(&s, id), undo_len(&s)), ("one two three".to_string(), before));
     let e = failure(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; w.move(w.characters[0]);");
     assert!(e.contains("cannot move into its own text"), "{e}");
-    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    assert_eq!((plain(&s, id), undo_len(&s)), ("one two three".to_string(), before));
     // A move that leaves the text reading the same is a step too.
     let out = log(
         &mut s,
@@ -842,7 +839,7 @@ fn move_takes_text_to_another_frame_and_leaves_both_when_the_first_is_locked() {
 #[test]
 fn duplicate_and_move_refuse_bad_arguments_and_other_documents() {
     let (mut s, id) = doc_with("one two");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for (call, want) in [
         ("w.move();", "move needs a relative object"),
         ("w.duplicate(undefined, ElementPlacement.PLACEBEFORE);", "duplicate needs a relative object"),
@@ -854,7 +851,7 @@ fn duplicate_and_move_refuse_bad_arguments_and_other_documents() {
         let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0], w = t.textRange.words[0]; {call}"));
         assert!(e.contains(want), "{call}: {e}");
     }
-    assert_eq!((plain(&s, id), undo_steps(&s)), ("one two".to_string(), before));
+    assert_eq!((plain(&s, id), undo_len(&s)), ("one two".to_string(), before));
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     s.execute("text.create", &json!({"x": 20, "y": 100, "text": "one two", "size": 12})).unwrap();
     for call in ["duplicate", "move"] {
@@ -922,7 +919,7 @@ fn text_fonts_list_and_assign_fonts_by_name() {
 #[test]
 fn setting_a_ranges_length_moves_its_end_and_leaves_the_text() {
     let (mut s, id) = doc_with("hello world");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var t = app.activeDocument.textFrames[0], r = t.textRange, w = t.words[1]; r.length = 2;\
@@ -932,7 +929,7 @@ fn setting_a_ranges_length_moves_its_end_and_leaves_the_text() {
     );
     assert_eq!(out, vec![json!([2, "he", 0, 2, 11]), json!(["wor", 6]), json!([0, ""]), json!("Jello")]);
     assert_eq!(plain(&s, id), "Jello world");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 /// A length that ends inside a surrogate pair moves the range's end out to the end of the character.
@@ -952,11 +949,11 @@ fn remove_all_type_refuses_type_on_a_locked_artboard() {
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
     assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", id.0)), "{e}");
     assert!(s.active().unwrap().doc.node(id).is_some());
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// The `textFrames` of a document, a layer and a group read with a name give what `getByName`
@@ -1040,16 +1037,16 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
     ];
     for (call, text, after, added) in cases {
         let (mut s, id) = doc_with(text);
-        let before = undo_steps(&s);
+        let before = undo_len(&s);
         let out = log(&mut s, &format!("var t = app.activeDocument.textFrames[0], n = {call}; vc.log([n.typename, n.contents]);"));
         assert_eq!(out, vec![json!(["TextRange", added])], "{call} on {text:?}");
         assert_eq!(plain(&s, id), after, "{call} on {text:?}");
-        assert_eq!(undo_steps(&s), before + 1, "{call} on {text:?}");
+        assert_eq!(undo_len(&s), before + 1, "{call} on {text:?}");
     }
     // Empty contents add nothing; bad arguments throw before anything changes.
     let (mut s, id) = doc_with("ab");
     let other = NodeId(s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap()["id"].as_u64().unwrap());
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     // `textFrames` lists the topmost first, so the newer "other" is [0].
     let out = log(&mut s, "var n = app.activeDocument.textFrames[0].words.add(''); vc.log([n.length, n.start]);");
     assert_eq!(out, vec![json!([0, 5])]);
@@ -1068,7 +1065,7 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0]; {call};"));
         assert!(e.contains(want), "{call}: {e}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     assert_eq!(plain(&s, other), "other");
     assert_eq!(plain(&s, id), "ab");
     // A range of a frame that was removed is stale, not of the wrong class.
@@ -1087,13 +1084,13 @@ fn protected_type_and_paths_are_not_converted_or_edited() {
         Ok(())
     })
     .unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for edit in ["t.contents = 'xyz';", "t.textRange.size = 30;", "t.createOutline();", "t.convertPointObjectToAreaObject();"] {
         let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0]; {edit}"));
         assert!(e.contains("Cannot edit TextFrame") && e.contains("locked artboard"), "{edit}: {e}");
     }
     assert_eq!(plain(&s, id), "abc");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 200}, {"x": 300, "y": 220}], "closed": false})).unwrap();
@@ -1117,11 +1114,11 @@ fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
         .unwrap();
     };
     lock(&mut s, true);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
     assert!(e.contains("cannot delete objects on a locked artboard") && e.contains(&id.0.to_string()), "{e}");
     assert_eq!(plain(&s, id), "ab");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     lock(&mut s, false);
     log(&mut s, "app.activeDocument.textFrames.removeAll();");
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.textFrames.length);"), vec![json!(0)]);
@@ -1154,7 +1151,7 @@ fn text_fonts_find_a_bundled_face_by_its_postscript_name() {
 #[test]
 fn a_text_range_sets_the_paragraph_attributes_of_the_paragraphs_it_touches() {
     let (mut s, id) = doc_with("first\nsecond\nthird");
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let out = log(
         &mut s,
         "var t = app.activeDocument.textFrames[0], r = t.textRange; r.justification = Justification.CENTER;\
@@ -1167,10 +1164,10 @@ fn a_text_range_sets_the_paragraph_attributes_of_the_paragraphs_it_touches() {
         _ => panic!("not text"),
     };
     assert_eq!(justify, vec![Justify::Center; 3]);
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.justification = 'CENTER';");
     assert!(e.contains("Justification value"), "{e}");
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]
@@ -1236,7 +1233,7 @@ fn text_frames_of_a_layer_or_group_put_new_type_in_it() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 100, "height": 50})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     // The rectangle is in the first layer, which becomes `base`; `other` is current while the
     // collections of `base` and `g` add type.
     let out = log(
@@ -1255,14 +1252,14 @@ fn text_frames_of_a_layer_or_group_put_new_type_in_it() {
     assert_eq!(out[2], json!(["g", "area", "TextType.AREATEXT"]));
     // removeAll takes the group's own type and leaves the type inside its group.
     assert_eq!(out[3], json!(["gg", "added,front,back"]));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
     // A locked layer and a hidden group take no new type, and the run changes nothing.
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     let e = failure(&mut s, &format!("{NESTED_TYPE} L0.locked = true; L0.textFrames.add();"));
     assert!(e.contains("hidden or locked"), "{e}");
     let e = failure(&mut s, &format!("{NESTED_TYPE} g.hidden = true; g.textFrames.pointText([5, 5]);"));
     assert!(e.contains("hidden or locked"), "{e}");
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
 }
 
 /// `textFrames.removeAll()` on type that clips a group releases the mask and leaves the art plain.
@@ -1278,14 +1275,14 @@ fn text_frames_remove_all_releases_a_mask_the_type_clips() {
     s.execute("select.none", &json!({})).unwrap();
     let path = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clipping_path().map(|c| c.id);
     assert_eq!(path(&s), Some(NodeId(t)), "the type is the clipping path");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(&mut s, "app.activeDocument.textFrames.removeAll(); vc.log(app.activeDocument.groupItems[0].clipped);");
     assert_eq!(out, [json!(false)]);
     let st = s.active().unwrap();
     assert!(!st.doc.node(g).unwrap().clips());
     assert_eq!(st.doc.node(g).unwrap().children().unwrap().len(), 2);
     // The run is one undo step, and undoing it puts back both the type and its mask.
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.active().unwrap().doc.node(g).unwrap().clips());
     assert_eq!(path(&s), Some(NodeId(t)));
@@ -1300,15 +1297,15 @@ fn text_create_puts_type_in_the_layer_or_group_it_names() {
     // A new layer is current, and a locked one takes no type.
     let locked = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().map(NodeId).unwrap();
     s.execute("layer.setProps", &json!({"id": locked.0, "locked": true})).unwrap();
-    let before = undo_steps(&s);
+    let before = undo_len(&s);
     for bad in [json!("1"), json!(rect), json!(9999), json!(locked.0)] {
         assert!(s.execute("text.create", &json!({"x": 5, "y": 5, "text": "a", "parent": bad})).is_err(), "{bad}");
     }
-    assert_eq!(undo_steps(&s), before);
+    assert_eq!(undo_len(&s), before);
     let id = s.execute("text.create", &json!({"x": 5, "y": 5, "text": "a", "parent": group})).unwrap()["id"].as_u64().unwrap();
     let d = &s.active().unwrap().doc;
     assert_eq!(d.parent_of(NodeId(id)), Some(NodeId(group)));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_len(&s), before + 1);
 }
 
 #[test]

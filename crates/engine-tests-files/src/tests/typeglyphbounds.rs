@@ -5,6 +5,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, OrientedBox, TextObject};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 
 use crate::*;
 
@@ -12,15 +13,11 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
 }
 
-fn id(v: Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 /// A new document holding point type made by `text.create` with `params`, selected.
 fn with_type(params: Value) -> (Session, NodeId) {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 800}));
-    let t = id(run(&mut s, "text.create", params));
+    let t = id_of(&run(&mut s, "text.create", params));
     run(&mut s, "select.set", json!({"ids": [t.0]}));
     (s, t)
 }
@@ -47,10 +44,6 @@ fn em(s: &Session, id: NodeId) -> Rect {
 
 fn near(a: Rect, b: Rect, tol: f64) -> bool {
     (a.x0 - b.x0).abs() <= tol && (a.y0 - b.y0).abs() <= tol && (a.x1 - b.x1).abs() <= tol && (a.y1 - b.y1).abs() <= tol
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// The glyph box of `c` in Inter Regular, in font units (x min, y min, x max, y max), and the
@@ -183,13 +176,13 @@ fn rotated_and_skewed_type_measure_their_outlines() {
     let (mut s, flat) = with_type(json!({"x": 100, "y": 300, "size": 100, "text": "Hg"}));
     glyphs(&mut s, true);
     let size = s.transform_box(&[flat]).unwrap().rect.size();
-    let t = id(run(&mut s, "text.create", json!({"x": 300, "y": 300, "size": 100, "text": "Hg", "rotation": 30})));
+    let t = id_of(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "size": 100, "text": "Hg", "rotation": 30})));
     let b = s.transform_box(&[t]).unwrap();
     assert_eq!(b.angle, s.doc().unwrap().doc.oriented_bounds(&[t], false).unwrap().angle);
     assert!(b.angle != 0.0);
     assert!((b.rect.width() - size.width).abs() < 1e-6 && (b.rect.height() - size.height).abs() < 1e-6, "{b:?} vs {size:?}");
 
-    let o = id(run(&mut s, "text.create", json!({"x": 100, "y": 600, "size": 100, "text": "o"})));
+    let o = id_of(&run(&mut s, "text.create", json!({"x": 100, "y": 600, "size": 100, "text": "o"})));
     run(&mut s, "select.set", json!({"ids": [o.0]}));
     run(&mut s, "object.transform", json!({"matrix": [1, 0, 0.6, 1, -360, 0]}));
     let b = s.transform_box(&[o]).unwrap();
@@ -217,9 +210,9 @@ fn empty_and_space_only_type_keep_the_em_box() {
 fn area_type_and_type_on_a_path_are_measured_as_before() {
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 800, "height": 800}));
-    let area = id(run(&mut s, "text.create", json!({"x": 100, "y": 100, "size": 24, "text": "ace", "area": {"width": 200, "height": 100}})));
-    let line = id(run(&mut s, "shape.line", json!({"x1": 100, "y1": 400, "x2": 500, "y2": 400})));
-    let path = id(run(&mut s, "text.createInPath", json!({"path": line.0, "mode": "onPath", "text": "ace", "size": 24})));
+    let area = id_of(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "size": 24, "text": "ace", "area": {"width": 200, "height": 100}})));
+    let line = id_of(&run(&mut s, "shape.line", json!({"x1": 100, "y1": 400, "x2": 500, "y2": 400})));
+    let path = id_of(&run(&mut s, "text.createInPath", json!({"path": line.0, "mode": "onPath", "text": "ace", "size": 24})));
     for t in [area, path] {
         let off = s.transform_box(&[t]).unwrap();
         glyphs(&mut s, true);
@@ -297,7 +290,7 @@ fn preview_bounds_add_the_raster_effects_of_type_without_ink() {
 #[test]
 fn a_group_holding_type_keeps_its_box() {
     let (mut s, _) = with_type(json!({"x": 100, "y": 300, "size": 100, "text": "Hg"}));
-    let g = id(run(&mut s, "object.group", json!({})));
+    let g = id_of(&run(&mut s, "object.group", json!({})));
     let off = s.transform_box(&[g]).unwrap();
     glyphs(&mut s, true);
     assert_eq!(s.transform_box(&[g]).unwrap(), off);
@@ -319,7 +312,7 @@ fn mixed_fonts_measure_the_ink_of_every_run() {
 #[test]
 fn a_mixed_selection_takes_the_ink_and_the_shapes_bounds() {
     let (mut s, t) = with_type(json!({"x": 100, "y": 300, "size": 100, "text": "Hg"}));
-    let r = id(run(&mut s, "shape.rectangle", json!({"x": 500, "y": 500, "width": 50, "height": 50})));
+    let r = id_of(&run(&mut s, "shape.rectangle", json!({"x": 500, "y": 500, "width": 50, "height": 50})));
     glyphs(&mut s, true);
     assert!(near(s.transform_bounds(&[t, r]).unwrap(), ink(&s, t).union(Rect::new(500.0, 500.0, 550.0, 550.0)), 1e-9));
 }

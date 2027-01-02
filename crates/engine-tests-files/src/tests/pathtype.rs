@@ -4,15 +4,10 @@
 use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, PathAlign, TextKind, TextObject};
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 /// 12 pt type on a path along `d` (SVG path data), starting where the path is nearest `at`.
 fn path_type(s: &mut Session, d: &str, at: [f64; 2], text: &str) -> NodeId {
@@ -59,10 +54,6 @@ fn ink(s: &Session, id: NodeId) -> Rect {
 fn origins(s: &Session, id: NodeId) -> Vec<Point> {
     let t = text(s, id);
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs.iter().map(|g| t.xf * g.origin).collect()
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn last_step(s: &Session) -> String {

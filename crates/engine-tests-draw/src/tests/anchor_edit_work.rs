@@ -10,6 +10,7 @@ use craft_geom::path::measured_segments;
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, Selection};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -36,10 +37,6 @@ fn long_path(n: usize) -> (Session, NodeId) {
 
 fn anchor(s: &Session, id: NodeId, ai: usize) -> Anchor {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[ai]
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// Runs `cmd` with `p` and returns how many segments it measured.
@@ -125,11 +122,11 @@ fn a_handle_past_the_canvas_is_measured() {
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": x, "y": 110})).unwrap();
     assert_eq!(anchor(&s, id, 5).h_out, Point::new(x, 110.0));
     let before = s.doc().unwrap().doc.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     let x = 3.0 * MAX_COORD;
     assert!(s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": x, "y": 110})).is_err());
     assert!(s.doc().unwrap().doc == before, "the refused edit changed the document");
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// `path.moveAnchor` to where the anchor is and `path.setHandle` to where the handle is change
@@ -139,16 +136,16 @@ fn an_anchor_edit_that_changes_nothing_records_no_undo_step() {
     let (mut s, id) = long_path(100);
     let a = anchor(&s, id, 5);
     s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 5, "x": a.p.x, "y": a.p.y})).unwrap();
-    assert_eq!(undo_steps(&s), 0, "path.moveAnchor recorded an undo step");
+    assert_eq!(undo_len(&s), 0, "path.moveAnchor recorded an undo step");
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": a.h_out.x, "y": a.h_out.y})).unwrap();
-    assert_eq!(undo_steps(&s), 0, "path.setHandle recorded an undo step");
+    assert_eq!(undo_len(&s), 0, "path.setHandle recorded an undo step");
     assert_eq!(anchor(&s, id, 5), a);
     // An anchor that is not there is still refused.
     assert!(s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 100, "x": 0, "y": 0})).is_err());
     assert!(s.execute("path.setHandle", &json!({"id": id.0, "anchor": 100, "which": "out", "x": 0, "y": 0})).is_err());
     // A change still records one.
     s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 5, "x": a.p.x + 1.0, "y": a.p.y})).unwrap();
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
 }
 
 /// `path.setHandle` to where the handle already is, on a smooth anchor whose other handle is not in
@@ -164,17 +161,17 @@ fn a_handle_already_in_place_on_a_smooth_anchor_records_no_undo_step() {
     for which in ["out", "in"] {
         let h = if which == "out" { smooth.h_out } else { smooth.h_in };
         s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": which, "x": h.x, "y": h.y})).unwrap();
-        assert_eq!(undo_steps(&s), 0, "path.setHandle on the {which} handle recorded an undo step");
+        assert_eq!(undo_len(&s), 0, "path.setHandle on the {which} handle recorded an undo step");
         assert_eq!(anchor(&s, id, 5), smooth, "path.setHandle on the {which} handle changed the anchor");
     }
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": smooth.h_out.x, "y": smooth.h_out.y, "independent": true}))
         .unwrap();
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
     assert_eq!(anchor(&s, id, 5).kind, AnchorKind::Corner);
     // On a corner, the same independent request changes nothing.
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": smooth.h_out.x, "y": smooth.h_out.y, "independent": true}))
         .unwrap();
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
 }
 
 /// `path.setHandle` with `link` makes a corner smooth: the other handle turns in line at its own
@@ -194,19 +191,19 @@ fn a_linked_handle_makes_the_anchor_smooth() {
 
     // The out handle stays where it is; the corner becomes smooth, the in handle turned opposite it.
     s.execute("path.setHandle", &link(corner.h_out.x, corner.h_out.y, 5)).unwrap();
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
     let a = anchor(&s, id, 5);
     assert_eq!((a.kind, a.h_out), (AnchorKind::Smooth, corner.h_out));
     assert!(near(a.h_in, p + Vec2::new(-10.0, 0.0)), "{a:?}");
     // Moved: the in handle keeps its length of 10.
     let to = p + Vec2::new(4.0, 3.0);
     s.execute("path.setHandle", &link(to.x, to.y, 5)).unwrap();
-    assert_eq!(undo_steps(&s), 2);
+    assert_eq!(undo_len(&s), 2);
     let a = anchor(&s, id, 5);
     assert!(a.kind == AnchorKind::Smooth && a.h_out == to && near(a.h_in, p + Vec2::new(-8.0, -6.0)), "{a:?}");
     // The same request again changes nothing.
     s.execute("path.setHandle", &link(to.x, to.y, 5)).unwrap();
-    assert_eq!(undo_steps(&s), 2);
+    assert_eq!(undo_len(&s), 2);
 
     // A retracted in handle on an inner anchor is pulled out; at the open start it stays retracted.
     let q = anchor(&s, id, 7).p;
@@ -219,7 +216,7 @@ fn a_linked_handle_makes_the_anchor_smooth() {
     assert!(a.kind == AnchorKind::Smooth && a.h_in == q && a.h_out == q + Vec2::new(0.0, 5.0), "{a:?}");
 
     let before = s.doc().unwrap().doc.clone();
-    let undo = undo_steps(&s);
+    let undo = undo_len(&s);
     for bad in [
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": "yes"}),
         json!({"id": id.0, "anchor": 5, "which": "out", "x": 0, "y": 0, "link": 1}),
@@ -233,7 +230,7 @@ fn a_linked_handle_makes_the_anchor_smooth() {
         assert!(s.execute("path.setHandle", &bad).is_err(), "{bad}");
     }
     assert!(s.doc().unwrap().doc == before, "a refused request changed the document");
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// `at` moves the anchor and both its handles before `path.setHandle` with `link` and
@@ -253,13 +250,13 @@ fn an_anchor_moves_to_at_before_its_handles_are_shaped() {
     let a = anchor(&s, id, 5);
     assert_eq!((a.p, a.h_out, a.kind), (at, out, AnchorKind::Smooth));
     assert!(near(a.h_in, at + Vec2::new(-8.0, -6.0)), "the other handle keeps its length of 10: {a:?}");
-    assert_eq!(undo_steps(&s), 1);
+    assert_eq!(undo_len(&s), 1);
     s.execute("path.setHandle", &link).unwrap();
-    assert_eq!((anchor(&s, id, 5), undo_steps(&s)), (a, 1), "the same request changes nothing");
+    assert_eq!((anchor(&s, id, 5), undo_len(&s)), (a, 1), "the same request changes nothing");
     let mut null_at = link.clone();
     null_at["at"] = Value::Null;
     s.execute("path.setHandle", &null_at).unwrap();
-    assert_eq!((anchor(&s, id, 5), undo_steps(&s)), (a, 1), "null at acts like omission");
+    assert_eq!((anchor(&s, id, 5), undo_len(&s)), (a, 1), "null at acts like omission");
 
     // Converted: mirrored handles round the new place, or none.
     let at = Point::new(20.0, 150.0);
@@ -269,7 +266,7 @@ fn an_anchor_moves_to_at_before_its_handles_are_shaped() {
     s.execute("path.convertAnchor", &convert("corner")).unwrap();
     assert_eq!(anchor(&s, id, 5), Anchor::corner(at));
 
-    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     // The path is not selected, so only the commands can refuse a point past the canvas.
     s.doc_mut().unwrap().selection = Selection::default();
     for bad in [json!("20, 150"), json!([20]), json!([20, "150"]), json!([20, 1e9]), json!([20, 5e6])] {
@@ -279,7 +276,7 @@ fn an_anchor_moves_to_at_before_its_handles_are_shaped() {
         }
     }
     assert!(s.doc().unwrap().doc == before, "a refused request changed the document");
-    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(undo_len(&s), undo);
 }
 
 /// A linked `path.setHandle` request repeated as it was changes nothing and records no undo step,
@@ -302,19 +299,19 @@ fn a_repeated_linked_handle_records_no_undo_step() {
             let to = p + Vec2::new(8.028549152229672 * t.cos() + 0.1 * f64::from(i), -9.388200339328929 * t.sin() - 0.03 * f64::from(i));
             let link = json!({"id": id.0, "anchor": 5, "which": "out", "x": to.x, "y": to.y, "link": true});
             s.execute("path.setHandle", &link).unwrap();
-            let (steps, a) = (undo_steps(&s), anchor(&s, id, 5));
+            let (steps, a) = (undo_len(&s), anchor(&s, id, 5));
             s.execute("path.setHandle", &link).unwrap();
-            assert_eq!(undo_steps(&s), steps, "request {i} at {p:?} repeated recorded an undo step");
+            assert_eq!(undo_len(&s), steps, "request {i} at {p:?} repeated recorded an undo step");
             assert_eq!(anchor(&s, id, 5), a, "request {i} at {p:?} repeated changed the anchor");
         }
 
         let skewed = Anchor { p, h_in: p + Vec2::new(-10.0, 1e-8), h_out: p + Vec2::new(10.0, 0.0), kind: AnchorKind::Smooth };
         let path = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().path_data_mut().unwrap();
         path.subpaths[0].anchors[5] = skewed;
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": skewed.h_out.x, "y": skewed.h_out.y, "link": true}))
             .unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "the off-line handle at {p:?} was left as it was");
+        assert_eq!(undo_len(&s), steps + 1, "the off-line handle at {p:?} was left as it was");
         let a = anchor(&s, id, 5);
         assert!(a.h_out == skewed.h_out && a.h_in.y == p.y, "{a:?}");
     }
@@ -326,9 +323,9 @@ fn a_repeated_linked_handle_records_no_undo_step() {
         let off = Anchor { p, h_in, h_out: p + Vec2::new(10.0, 0.0), kind: AnchorKind::Smooth };
         let path = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().path_data_mut().unwrap();
         path.subpaths[0].anchors[5] = off;
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": off.h_out.x, "y": off.h_out.y, "link": true})).unwrap();
-        assert_eq!(undo_steps(&s), steps + 1, "the handle at {h_in:?} was left as it was");
+        assert_eq!(undo_len(&s), steps + 1, "the handle at {h_in:?} was left as it was");
         let a = anchor(&s, id, 5);
         assert!(a.h_in.y == 0.0 && a.h_in.x < p.x, "{a:?}");
     }
@@ -338,8 +335,8 @@ fn a_repeated_linked_handle_records_no_undo_step() {
     let same = Anchor { p, h_in: p + Vec2::new(5.0, 0.0), h_out: p + Vec2::new(10.0, 0.0), kind: AnchorKind::Smooth };
     let path = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().path_data_mut().unwrap();
     path.subpaths[0].anchors[5] = same;
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 5, "which": "out", "x": same.h_out.x, "y": same.h_out.y, "link": true})).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1, "the handle on the same side was left as it was");
+    assert_eq!(undo_len(&s), steps + 1, "the handle on the same side was left as it was");
     assert!(anchor(&s, id, 5).h_in.distance(p + Vec2::new(-5.0, 0.0)) < 1e-9, "{:?}", anchor(&s, id, 5));
 }

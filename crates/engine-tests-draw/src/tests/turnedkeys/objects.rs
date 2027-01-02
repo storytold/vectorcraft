@@ -11,12 +11,12 @@ use super::*;
 #[track_caller]
 fn check(s: &mut Session, command: &str, params: &Value, moves: &[(NodeId, (f64, f64))]) {
     let before: Vec<(Vec<Point>, Node)> = moves.iter().map(|(id, _)| (drawn(s, *id), stored(s, *id))).collect();
-    let steps = undo_steps(s);
+    let steps = undo_len(s);
     s.execute(command, params).unwrap();
     for ((id, by), (at, _)) in moves.iter().zip(&before) {
         assert_at(&drawn(s, *id), &with_moved(at, &[0, 1, 2, 3], *by), &format!("{command} {params}: object {}", id.0));
     }
-    assert_eq!(undo_steps(s), steps + 1, "{command} {params}: undo steps");
+    assert_eq!(undo_len(s), steps + 1, "{command} {params}: undo steps");
     s.execute("edit.undo", &json!({})).unwrap();
     for ((id, _), (_, n)) in moves.iter().zip(&before) {
         assert_eq!(stored(s, *id), *n, "{command} {params}: object {} after undo", id.0);

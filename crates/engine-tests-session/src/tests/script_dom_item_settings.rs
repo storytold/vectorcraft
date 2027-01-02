@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Knockout, Node, SeriesPaint, TextWrap};
+use vectorcraft_engine_test_support::{calls::undo_len, clip::id_of};
 
 use crate::*;
 
@@ -21,10 +22,6 @@ fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
 }
 
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap())
 }
@@ -40,10 +37,6 @@ fn doc() -> (Session, NodeId, NodeId) {
 
 fn node(s: &Session, id: NodeId) -> &Node {
     s.active().unwrap().doc.node(id).unwrap()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 fn isolation(s: &Session) -> Option<NodeId> {
@@ -64,13 +57,13 @@ fn artwork_knockout_is_the_knockout_group_state() {
     let (mut s, a, b) = doc();
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pageItems[1].artworkKnockout);"), vec![json!("KnockoutState.INHERITED")]);
     for (name, state) in [("ENABLED", Knockout::On), ("DISABLED", Knockout::Off), ("INHERITED", Knockout::Neutral)] {
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let source = format!("var i = app.activeDocument.pageItems[1]; i.artworkKnockout = KnockoutState.{name}; vc.log(i.artworkKnockout);");
         assert_eq!(log(&mut s, &source), vec![json!(format!("KnockoutState.{name}"))]);
         assert_eq!((node(&s, a).knockout, node(&s, b).knockout), (state, Knockout::Neutral), "{name}");
-        assert_eq!(undo_steps(&s), steps + 1, "{name}");
+        assert_eq!(undo_len(&s), steps + 1, "{name}");
         log(&mut s, &source);
-        assert_eq!(undo_steps(&s), steps + 1, "{name}: the state the object has adds no step");
+        assert_eq!(undo_len(&s), steps + 1, "{name}: the state the object has adds no step");
     }
     for value in ["KnockoutState.Unknown", "'ENABLED'", "true", "undefined"] {
         let e = failure(&mut s, &format!("app.activeDocument.pageItems[1].artworkKnockout = {value};"));
@@ -89,13 +82,13 @@ fn artwork_knockout_of_a_series_group_replaces_the_state_the_graph_keeps() {
     let group = node(&s, graph).children().unwrap().iter().find(|c| c.extras().series_index == Some(0)).unwrap().id;
     let st = s.doc_mut().unwrap();
     std::sync::Arc::make_mut(&mut st.doc).node_mut(group).unwrap().knockout = Knockout::On;
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let source =
         format!("var g = app.activeDocument.getPageItemFromUuid('{}'); vc.log(g.artworkKnockout); g.artworkKnockout = g.artworkKnockout;", group.0);
     assert_eq!(log(&mut s, &source), vec![json!("KnockoutState.ENABLED")]);
-    assert_eq!(undo_steps(&s), steps + 1, "the graph takes the state");
+    assert_eq!(undo_len(&s), steps + 1, "the graph takes the state");
     assert_eq!(log(&mut s, &source), vec![json!("KnockoutState.ENABLED")]);
-    assert_eq!(undo_steps(&s), steps + 1, "the graph keeps the state already");
+    assert_eq!(undo_len(&s), steps + 1, "the graph keeps the state already");
 }
 
 /// A file's graph can keep an opacity above 100% for a series group, which reads as 100%. Assigning
@@ -116,23 +109,23 @@ fn artwork_knockout_of_a_series_group_replaces_an_opacity_the_graph_keeps() {
     let source = format!("{item} g.artworkKnockout = g.artworkKnockout; vc.log([g.artworkKnockout, g.opacity]);");
     for (on, off) in closed_layer(&s) {
         s.execute("object.setProps", &on).unwrap();
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let e = failure(&mut s, &source);
         assert!(e.contains("Cannot edit"), "{on}: {e}");
-        assert_eq!((kept(&s), undo_steps(&s)), (Some(2.0), steps), "{on}");
+        assert_eq!((kept(&s), undo_len(&s)), (Some(2.0), steps), "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     for run in ["the graph takes the opacity the group has", "the graph keeps that opacity already"] {
         assert_eq!(log(&mut s, &source), vec![json!(["KnockoutState.INHERITED", 100])], "{run}");
-        assert_eq!((kept(&s), undo_steps(&s)), (None, steps + 1), "{run}");
+        assert_eq!((kept(&s), undo_len(&s)), (None, steps + 1), "{run}");
     }
 }
 
 #[test]
 fn is_isolated_enters_and_leaves_isolation_mode() {
     let (mut s, a, b) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(
         &mut s,
         "var p = app.activeDocument.pageItems; vc.log([p[1].isIsolated, p[0].isIsolated]);\
@@ -147,7 +140,7 @@ fn is_isolated_enters_and_leaves_isolation_mode() {
     assert_eq!(isolation(&s), Some(b));
     assert_eq!(log(&mut s, "var i = app.activeDocument.pageItems[0]; i.isIsolated = false; vc.log(i.isIsolated);"), vec![json!(false)]);
     assert_eq!(isolation(&s), None);
-    assert_eq!(undo_steps(&s), steps, "isolation mode is not an edit");
+    assert_eq!(undo_len(&s), steps, "isolation mode is not an edit");
     for value in ["1", "'true'", "null", "undefined"] {
         let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].isIsolated = {value};"));
         assert!(e.contains("isIsolated must be true or false"), "{value}: {e}");
@@ -171,9 +164,9 @@ fn leaving_isolation_keeps_a_pattern_being_edited() {
     let (art, item) = first_item_in(&s, layer);
     log(&mut s, &format!("{item} i.isIsolated = true;"));
     assert_eq!(isolation(&s), Some(art));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert_eq!(log(&mut s, &format!("{item} i.isIsolated = false; vc.log(i.isIsolated);")), vec![json!(false)]);
-    assert_eq!((isolation(&s), undo_steps(&s)), (Some(layer), steps));
+    assert_eq!((isolation(&s), undo_len(&s)), (Some(layer), steps));
     assert_eq!(s.active().unwrap().doc.pattern_edit.as_ref().map(|e| e.layer), Some(layer));
 }
 
@@ -187,11 +180,11 @@ fn is_isolated_is_refused_while_an_opacity_mask_is_edited() {
     s.execute("transparency.editOpacityMask", &json!({})).unwrap();
     let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
     let (_, item) = first_item_in(&s, layer);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, &format!("{item} i.isIsolated = true;"));
     assert!(e.contains("stop editing the opacity mask first"), "{e}");
     assert_eq!(log(&mut s, &format!("{item} i.isIsolated = false; vc.log(i.isIsolated);")), vec![json!(false)]);
-    assert_eq!((isolation(&s), undo_steps(&s)), (Some(layer), steps));
+    assert_eq!((isolation(&s), undo_len(&s)), (Some(layer), steps));
     assert_eq!(s.active().unwrap().doc.mask_edit.map(|e| e.layer), Some(layer));
 }
 
@@ -212,10 +205,10 @@ fn a_value_only_a_file_can_hold_is_taken_back() {
     extras.wrap = Some(TextWrap { offset: 1500.0, invert: false });
     extras.attrs.get_or_insert_with(Default::default).url.clone_from(&long);
     drop(extras);
-    let (steps, before) = (undo_steps(&s), node(&s, a).clone());
+    let (steps, before) = (undo_len(&s), node(&s, a).clone());
     log(&mut s, "var i = app.activeDocument.pageItems[1]; i.wrapOffset = i.wrapOffset; i.uRL = i.uRL;");
     assert_eq!(node(&s, a), &before);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     assert!(failure(&mut s, "app.activeDocument.pageItems[1].wrapOffset = 1501;").contains("wrapOffset must be from -1000 to 1000"));
     // Another option keeps the offset the object holds.
     log(&mut s, "app.activeDocument.pageItems[1].wrapInside = true;");
@@ -243,24 +236,24 @@ fn a_shaper_group_reads_as_isolated_while_its_source_group_is() {
 fn pixel_aligned_is_align_to_pixel_grid() {
     let (mut s, _, _) = doc();
     let c = rect(&mut s, 200.4, 20.0, 30.0, 40.0);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let set = "var i = app.activeDocument.pageItems[0]; vc.log(i.pixelAligned); i.pixelAligned = true; vc.log(i.pixelAligned);";
     assert_eq!(log(&mut s, set), vec![json!(false), json!(true)]);
     assert!(node(&s, c).extras().pixel_aligned);
     let left = node(&s, c).geometric_bounds().unwrap().x0;
     assert!((left - 200.4).abs() > 1e-6, "the object snapped: {left}");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     assert_eq!(log(&mut s, set), vec![json!(true), json!(true)]);
-    assert_eq!(undo_steps(&s), steps + 1, "the value the object has adds no step");
+    assert_eq!(undo_len(&s), steps + 1, "the value the object has adds no step");
     log(&mut s, "app.activeDocument.pageItems[0].pixelAligned = false;");
     assert!(!node(&s, c).extras().pixel_aligned);
     assert!(failure(&mut s, "app.activeDocument.pageItems[0].pixelAligned = 1;").contains("pixelAligned must be true or false"));
     // An object that Align to Pixel Grid does not take reads false, and `false` changes nothing.
     s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     assert_eq!(log(&mut s, "var t = app.activeDocument.pageItems[0]; t.pixelAligned = false; vc.log(t.pixelAligned);"), vec![json!(false)]);
     assert!(failure(&mut s, "app.activeDocument.pageItems[0].pixelAligned = true;").contains("only paths and compound paths"));
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// A path made into a guide keeps Align to Pixel Grid as it was, and a guide takes no other value.
@@ -269,12 +262,12 @@ fn a_guide_keeps_its_pixel_alignment() {
     for on in [true, false] {
         let (mut s, _, b) = doc();
         log(&mut s, &format!("var i = app.activeDocument.pathItems[0]; i.pixelAligned = {on}; i.guides = true;"));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let same = "var i = app.activeDocument.pathItems[0]; vc.log([i.guides, i.pixelAligned]); i.pixelAligned = i.pixelAligned;";
         assert_eq!(log(&mut s, same), vec![json!([true, on])]);
         let e = failure(&mut s, &format!("app.activeDocument.pathItems[0].pixelAligned = {};", !on));
         assert!(e.contains("only paths and compound paths"), "{on}: {e}");
-        assert_eq!((node(&s, b).extras().pixel_aligned, undo_steps(&s)), (on, steps), "{on}");
+        assert_eq!((node(&s, b).extras().pixel_aligned, undo_len(&s)), (on, steps), "{on}");
         // A path again, it takes the value the guide refused.
         let released = format!("var i = app.activeDocument.pathItems[0]; i.guides = false; i.pixelAligned = {}; vc.log(i.pixelAligned);", !on);
         assert_eq!(log(&mut s, &released), vec![json!(!on)]);
@@ -301,13 +294,13 @@ fn a_path_in_a_compound_path_reads_the_compound_paths_pixel_alignment() {
 fn url_is_the_attributes_url() {
     let (mut s, a, _) = doc();
     let url = |s: &Session| node(s, a).extras().attrs.as_deref().map(|a| a.url.clone()).unwrap_or_default();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; vc.log(i.uRL); i.uRL = ' https://example.com/a '; vc.log(i.uRL);");
     assert_eq!(out, vec![json!(""), json!("https://example.com/a")]);
     assert_eq!(url(&s), "https://example.com/a");
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     log(&mut s, "app.activeDocument.pageItems[1].uRL = 'https://example.com/a';");
-    assert_eq!(undo_steps(&s), steps + 1, "the same URL adds no step");
+    assert_eq!(undo_len(&s), steps + 1, "the same URL adds no step");
     // The URL still changes in a hidden or locked layer, as the note does.
     for (k, (on, off)) in closed_layer(&s).into_iter().enumerate() {
         s.execute("object.setProps", &on).unwrap();
@@ -353,7 +346,7 @@ fn a_uuid_names_one_page_item_of_the_document() {
 fn wrapped_makes_and_releases_a_wrap_object() {
     let (mut s, a, _) = doc();
     let wrap = |s: &Session| node(s, a).extras().wrap;
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let out = log(
         &mut s,
         "var i = app.activeDocument.pageItems[1]; vc.log([i.wrapped, i.wrapOffset, i.wrapInside]);\
@@ -361,16 +354,16 @@ fn wrapped_makes_and_releases_a_wrap_object() {
     );
     assert_eq!(out, vec![json!([false, 6, false]), json!([true, 6, false])]);
     assert_eq!(wrap(&s), Some(TextWrap { offset: 6.0, invert: false }));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     // Each option keeps the other one, and `wrapped = true` keeps both.
     log(&mut s, "var i = app.activeDocument.pageItems[1]; i.wrapOffset = -12.5; i.wrapInside = true; i.wrapped = true;");
     assert_eq!(wrap(&s), Some(TextWrap { offset: -12.5, invert: true }));
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "var i = app.activeDocument.pageItems[1]; i.wrapped = true; i.wrapOffset = -12.5; i.wrapInside = true;");
-    assert_eq!(undo_steps(&s), steps, "the values the object has add no step");
+    assert_eq!(undo_len(&s), steps, "the values the object has add no step");
     log(&mut s, "app.activeDocument.pageItems[1].wrapped = false;");
     assert_eq!(wrap(&s), None);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 /// Text Wrap Options can be set before the text is wrapped, so another value makes the object a wrap
@@ -378,9 +371,9 @@ fn wrapped_makes_and_releases_a_wrap_object() {
 #[test]
 fn a_wrap_option_makes_an_object_a_wrap_object_only_when_it_changes() {
     let (mut s, a, b) = doc();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "var i = app.activeDocument.pageItems[1]; i.wrapOffset = i.wrapOffset; i.wrapInside = i.wrapInside; i.wrapped = false;");
-    assert_eq!((node(&s, a).extras().wrap, undo_steps(&s)), (None, steps));
+    assert_eq!((node(&s, a).extras().wrap, undo_len(&s)), (None, steps));
     log(&mut s, "var p = app.activeDocument.pageItems; p[1].wrapOffset = 10; p[0].wrapInside = true;");
     assert_eq!(node(&s, a).extras().wrap, Some(TextWrap { offset: 10.0, invert: false }));
     assert_eq!(node(&s, b).extras().wrap, Some(TextWrap { offset: 6.0, invert: true }));
@@ -407,7 +400,7 @@ fn settings_that_change_the_look_are_refused_in_a_hidden_or_locked_layer() {
     let (mut s, a, _) = doc();
     for (on, off) in closed_layer(&s) {
         s.execute("object.setProps", &on).unwrap();
-        let (steps, before) = (undo_steps(&s), node(&s, a).clone());
+        let (steps, before) = (undo_len(&s), node(&s, a).clone());
         for set in ["artworkKnockout = KnockoutState.ENABLED", "pixelAligned = true", "wrapped = true", "wrapOffset = 3", "wrapInside = true"] {
             let e = failure(&mut s, &format!("app.activeDocument.pageItems[1].{set};"));
             assert!(e.contains("Cannot edit"), "{on} {set}: {e}");
@@ -418,7 +411,7 @@ fn settings_that_change_the_look_are_refused_in_a_hidden_or_locked_layer() {
              i.wrapped = i.wrapped; i.wrapOffset = i.wrapOffset; i.wrapInside = i.wrapInside;",
         );
         assert_eq!(node(&s, a), &before, "{on}");
-        assert_eq!(undo_steps(&s), steps, "{on}");
+        assert_eq!(undo_len(&s), steps, "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
 }
@@ -430,10 +423,10 @@ fn pixel_aligned_is_refused_for_an_object_that_cannot_be_selected() {
     let before = node(&s, a).clone();
     // Outside the isolated object.
     log(&mut s, "app.activeDocument.pageItems[0].isIsolated = true;");
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let e = failure(&mut s, "app.activeDocument.pageItems[1].pixelAligned = true;");
     assert!(e.contains("Cannot select"), "{e}");
-    assert_eq!((node(&s, a), undo_steps(&s)), (&before, steps));
+    assert_eq!((node(&s, a), undo_len(&s)), (&before, steps));
     log(&mut s, "app.activeDocument.pageItems[0].isIsolated = false;");
     // Hidden or locked itself.
     for (on, off) in [
@@ -441,10 +434,10 @@ fn pixel_aligned_is_refused_for_an_object_that_cannot_be_selected() {
         (json!({"ids": [a.0], "locked": true}), json!({"ids": [a.0], "locked": false})),
     ] {
         s.execute("object.setProps", &on).unwrap();
-        let (steps, closed) = (undo_steps(&s), node(&s, a).clone());
+        let (steps, closed) = (undo_len(&s), node(&s, a).clone());
         let e = failure(&mut s, "app.activeDocument.pageItems[1].pixelAligned = true;");
         assert!(e.contains("Cannot select"), "{on}: {e}");
-        assert_eq!((node(&s, a), undo_steps(&s)), (&closed, steps), "{on}");
+        assert_eq!((node(&s, a), undo_len(&s)), (&closed, steps), "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
 }

@@ -316,6 +316,11 @@ pub fn control_reply(app: &mut crate::VectorcraftApp, method: &str, params: serd
     reply
 }
 
+/// How many steps the active document has to undo.
+pub fn undo_len(app: &crate::VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
 /// Panics unless `doc` (the text of the file `name`, with runs of whitespace read as one space) contains each of
 /// `texts`: the requests a test sends as the docs give them.
 pub fn assert_documented(name: &str, doc: &str, texts: &[&str]) {

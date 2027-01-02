@@ -4,14 +4,11 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::Session;
 
 include!("../../../../../../engine/src/tests/support/cmd/addons/color/random_fill/tests.rs");
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
 
 fn enabled(s: &Session, cmd: &str) -> bool {
     s.commands().into_iter().find(|c| c.id == cmd).unwrap().enabled
@@ -23,10 +20,10 @@ fn each_object_gets_its_own_color_from_the_seed() {
     let ids = rects(&mut s, 12);
     select(&mut s, &ids);
     let before = fills(&s, &ids);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute(C, &json!({"seed": 7})).unwrap();
     assert_eq!(r["count"], json!(12));
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     let first = fills(&s, &ids);
     assert_eq!(first.len(), 12);
     assert!(first.iter().all(|p| matches!(p, Paint::Solid { color: Color::Rgb { .. }, swatch: None, .. })), "{first:?}");
@@ -223,11 +220,11 @@ fn a_live_compound_shape_takes_one_color_and_keeps_its_members_fills() {
         };
         let before = fill(&s, shape);
         let members = fills(&s, &[a, b]);
-        let n = steps(&s);
+        let n = undo_len(&s);
         assert_eq!(s.execute(C, &json!({"ids": [id.0], "scheme": "gray", "min": 30, "max": 30})).unwrap()["count"], json!(1), "{target}");
         assert_eq!(fill(&s, shape), Paint::solid(Color::gray(0.3)), "{target}");
         assert_eq!(fills(&s, &[a, b]), members, "{target}");
-        assert_eq!(steps(&s), n + 1);
+        assert_eq!(undo_len(&s), n + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(fill(&s, shape), before);
         assert_eq!(fills(&s, &[a, b]), members);
@@ -467,11 +464,11 @@ fn hidden_or_locked_compound_members_given_by_id_keep_the_compounds_fill() {
         let parent = s.doc().unwrap().doc.node(compound).unwrap();
         assert!(parent.visible && !parent.locked);
         let before = s.doc().unwrap().doc.clone();
-        let n = steps(&s);
+        let n = undo_len(&s);
         assert_eq!(s.execute(C, &json!({"ids": [a.0], "scheme": "gray", "min": 30, "max": 30})).unwrap()["count"], json!(0), "hidden: {hide}");
         assert_eq!(fill(&s, compound), before.node(compound).unwrap().appearance.fill_paint());
         assert!(*s.doc().unwrap().doc == *before);
-        assert_eq!(steps(&s), n);
+        assert_eq!(undo_len(&s), n);
     }
 }
 
@@ -511,17 +508,17 @@ fn nested_members_color_the_outermost_compound_unless_an_ancestor_is_blocked() {
         }
         let before = s.doc().unwrap().doc.clone();
         let members = fills(&s, &[a, b, c, group, inner]);
-        let n = steps(&s);
+        let n = undo_len(&s);
         let r = s.execute(C, &json!({"ids": [a.0], "scheme": "gray", "min": 30, "max": 30})).unwrap();
         assert_eq!(fills(&s, &[a, b, c, group, inner]), members, "{blocked}");
         if blocked == "none" {
             assert_eq!(r["count"], json!(1));
             assert_eq!(fill(&s, outer), Paint::solid(Color::gray(0.3)));
-            assert_eq!(steps(&s), n + 1);
+            assert_eq!(undo_len(&s), n + 1);
             s.execute("edit.undo", &json!({})).unwrap();
         } else {
             assert_eq!(r["count"], json!(0), "{blocked}");
-            assert_eq!(steps(&s), n, "{blocked}");
+            assert_eq!(undo_len(&s), n, "{blocked}");
         }
         assert!(*s.doc().unwrap().doc == *before, "{blocked}");
     }
@@ -567,11 +564,11 @@ fn a_tint_swatch_with_a_deleted_base_is_refused_without_a_change() {
     assert!(d.swatch("Ink").is_none());
     assert_eq!(d.swatch_link(&tint), Some(("Ink".to_string(), 0.4)));
     let before = d.clone();
-    let n = steps(&s);
+    let n = undo_len(&s);
     let e = s.execute(C, &json!({"scheme": "tint", "swatch": tint, "min": 10, "max": 80})).unwrap_err().to_string();
     assert!(e.contains("base swatch `Ink`"), "{e}");
     assert!(*s.doc().unwrap().doc == *before);
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
 }
 
 #[test]
@@ -581,12 +578,12 @@ fn an_inverted_range_that_rounds_to_equal_f32_bounds_is_refused() {
     select(&mut s, &[a]);
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#e01020", "spot": true})).unwrap();
     let before = s.doc().unwrap().doc.clone();
-    let n = steps(&s);
+    let n = undo_len(&s);
     for p in [json!({"scheme": "gray", "min": 50.0000001, "max": 50}), json!({"scheme": "tint", "swatch": "Ink", "min": 50.0000001, "max": 50})] {
         let e = s.execute(C, &p).unwrap_err().to_string();
         assert!(e.contains("`min` is greater than `max`"), "{p}: {e}");
         assert!(*s.doc().unwrap().doc == *before);
-        assert_eq!(steps(&s), n);
+        assert_eq!(undo_len(&s), n);
     }
 }
 
@@ -596,14 +593,14 @@ fn no_undo_step_when_no_fill_changes() {
     let ids = rects(&mut s, 2);
     select(&mut s, &ids);
     s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40})).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40})).unwrap();
-    assert_eq!((r["count"].clone(), steps(&s)), (json!(0), n), "the same grays again");
+    assert_eq!((r["count"].clone(), undo_len(&s)), (json!(0), n), "the same grays again");
     // Only unfilled objects: nothing to color.
     s.execute("paint.setFill", &json!({"none": true})).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(C, &json!({})).unwrap()["count"], json!(0));
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
 }
 
 #[test]
@@ -613,7 +610,7 @@ fn bad_params_are_refused() {
     select(&mut s, &[a]);
     s.execute("swatch.new", &json!({"name": "Process", "color": "#336699"})).unwrap();
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#e01020", "spot": true})).unwrap();
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let bad: [(Value, &str); _] = [
         (json!({"scheme": "rainbow"}), "`scheme` must be color, tint or gray"),
         (json!({"scheme": 3}), "`scheme` must be a string"),
@@ -634,7 +631,7 @@ fn bad_params_are_refused() {
         let e = s.execute(C, &p).unwrap_err().to_string();
         assert!(e.contains(want), "{p}: {e}");
     }
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert!(*s.doc().unwrap().doc == *before, "the document is unchanged");
 }
 
@@ -644,8 +641,8 @@ fn art_on_a_locked_artboard_given_by_id_keeps_its_fill() {
     let a = rect(&mut s, 0.0);
     let before = fill(&s, a);
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
-    let n = steps(&s);
+    let n = undo_len(&s);
     assert_eq!(s.execute(C, &json!({"ids": [a.0], "seed": 3})).unwrap()["count"], json!(0));
     assert_eq!(fill(&s, a), before);
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
 }

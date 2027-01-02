@@ -3,14 +3,9 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine_test_support::session;
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
@@ -234,6 +229,7 @@ fn ring_path(s: &Session, id: NodeId) -> (craft_geom::PathData, craft_geom::Fill
 }
 
 mod tool {
+    use vectorcraft_engine_test_support::calls::undo_len;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
     use super::*;
@@ -245,10 +241,6 @@ mod tool {
 
     fn at(s: &mut Session, kind: PointerKind, x: f64, y: f64, mods: Mods) {
         s.pointer(&PointerEvent::new(kind, x, y).with_mods(mods), view()).unwrap();
-    }
-
-    fn undo_depth(s: &Session) -> usize {
-        s.doc().unwrap().history.undo.len()
     }
 
     /// A 50 x 40 rectangle at (100, 100), selected, with the Contour tool active.
@@ -267,14 +259,14 @@ mod tool {
     #[test]
     fn dragging_out_previews_live_and_commits_one_undo_step() {
         let (mut s, a) = ready();
-        let (before, nodes) = (undo_depth(&s), node_count(&s));
+        let (before, nodes) = (undo_len(&s), node_count(&s));
         // Press on the right edge and pull 10 pt away from the shape.
         at(&mut s, PointerKind::Down, 150.0, 120.0, Mods::default());
         at(&mut s, PointerKind::Drag, 160.0, 120.0, Mods::default());
         assert!(s.in_interaction(), "the Contour is previewed while the button is down");
         at(&mut s, PointerKind::Up, 160.0, 120.0, Mods::default());
         assert!(!s.in_interaction());
-        assert_eq!(undo_depth(&s), before + 1);
+        assert_eq!(undo_len(&s), before + 1);
         assert_eq!(node_count(&s), nodes + 1);
         assert_eq!(s.journal.last().map(|j| j.0.as_str()), Some("addon.contour.set"));
         let made = s.doc().unwrap().selection.objects.clone();
@@ -309,18 +301,18 @@ mod tool {
     #[test]
     fn escape_and_a_plain_click_change_nothing() {
         let (mut s, _) = ready();
-        let (before, nodes) = (undo_depth(&s), node_count(&s));
+        let (before, nodes) = (undo_len(&s), node_count(&s));
         at(&mut s, PointerKind::Down, 150.0, 120.0, Mods::default());
         at(&mut s, PointerKind::Drag, 170.0, 120.0, Mods::default());
         assert!(s.in_interaction());
         s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
         at(&mut s, PointerKind::Up, 170.0, 120.0, Mods::default());
         assert!(!s.in_interaction());
-        assert_eq!((undo_depth(&s), node_count(&s)), (before, nodes));
+        assert_eq!((undo_len(&s), node_count(&s)), (before, nodes));
         // A click with no movement.
         at(&mut s, PointerKind::Down, 150.0, 120.0, Mods::default());
         at(&mut s, PointerKind::Up, 150.0, 120.0, Mods::default());
-        assert_eq!((undo_depth(&s), node_count(&s)), (before, nodes));
+        assert_eq!((undo_len(&s), node_count(&s)), (before, nodes));
     }
 
     #[test]
@@ -359,13 +351,13 @@ mod tool {
     #[test]
     fn a_drag_along_the_edge_changes_nothing() {
         let (mut s, _) = ready();
-        let (before, nodes) = (undo_depth(&s), node_count(&s));
+        let (before, nodes) = (undo_len(&s), node_count(&s));
         let shift = Mods { shift: true, ..Mods::default() };
         for (mods, to) in [(Mods::default(), (150.0, 135.0)), (shift, (150.3, 120.0))] {
             at(&mut s, PointerKind::Down, 150.0, 120.0, mods);
             at(&mut s, PointerKind::Drag, to.0, to.1, mods);
             at(&mut s, PointerKind::Up, to.0, to.1, mods);
-            assert_eq!((undo_depth(&s), node_count(&s)), (before, nodes), "{to:?}");
+            assert_eq!((undo_len(&s), node_count(&s)), (before, nodes), "{to:?}");
             assert!(!s.in_interaction());
         }
     }
@@ -399,10 +391,10 @@ mod tool {
         rect(&mut s, 100.0, 100.0, 50.0, 40.0);
         s.execute("select.none", &json!({})).unwrap();
         s.select_tool("contour", view()).unwrap();
-        let before = undo_depth(&s);
+        let before = undo_len(&s);
         at(&mut s, PointerKind::Down, 150.0, 120.0, Mods::default());
         at(&mut s, PointerKind::Drag, 170.0, 120.0, Mods::default());
         at(&mut s, PointerKind::Up, 170.0, 120.0, Mods::default());
-        assert_eq!(undo_depth(&s), before);
+        assert_eq!(undo_len(&s), before);
     }
 }

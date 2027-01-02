@@ -1,14 +1,10 @@
 //! The limit that the 3D effects of one plug-in's output share on building their geometry.
 
-use vectorcraft_doc::Node;
 use vectorcraft_render::effects;
 
 use super::*;
 use crate::cmd::plugin::GeometryLimit;
-
-fn node(s: &Session, id: NodeId) -> Node {
-    s.doc().unwrap().doc.node(id).unwrap().clone()
-}
+use crate::tests::calls::node;
 
 /// Runs a new filter `name` on objects `ids` that gives each of them `value` for `key`.
 fn set_key(s: &mut Session, name: &str, ids: &[NodeId], key: &str, value: &Value) -> Result<Value> {

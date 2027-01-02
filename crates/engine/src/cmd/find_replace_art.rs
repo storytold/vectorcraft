@@ -1728,6 +1728,7 @@ mod tests {
     use crate::Session;
     use crate::cmd::typecmd::refresh_bounds;
     use crate::inspect::char_stroke_scale;
+    use crate::tests::{calls::undo_len, links::session};
 
     fn rect(s: &mut Session, x: f64, fill: &str, stroke: &str, sw: f64) -> u64 {
         let id = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
@@ -2106,12 +2107,6 @@ mod tests {
         assert_eq!(s.doc().unwrap().history.undo.len(), undo_before);
     }
 
-    fn new_doc() -> Session {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-        s
-    }
-
     /// Run `cmd` with `p` → its reply.
     fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap()
@@ -2124,10 +2119,6 @@ mod tests {
     fn type_of(s: &Session, id: u64) -> &TextObject {
         let NodeKind::Text(t) = &node(s, id).kind else { panic!("{id} is not type") };
         t
-    }
-
-    fn undo_steps(s: &Session) -> usize {
-        s.doc().unwrap().history.undo.len()
     }
 
     /// Type "One Two" whose "One " and "Two" are styled by `first` and `second`.
@@ -2157,22 +2148,22 @@ mod tests {
     /// `art.replace` always edits, so it takes no `mode`.
     #[test]
     fn a_replacement_in_preview_mode_is_an_error() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
-        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        let (before, steps) = (node(&s, art).clone(), undo_len(&s));
         for change in [json!({"mode": "preview", "remove": "objects"}), json!({"mode": "preview", "replaceColor": "#00ff00"})] {
             let error = s.execute("art.replace", &change).unwrap_err().to_string();
             assert!(error.contains("mode"), "{error}");
         }
-        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+        assert_eq!((node(&s, art), undo_len(&s)), (&before, steps));
     }
 
     /// A filter of the wrong type, an unknown one and an empty one are errors, so no more art is found than was asked for.
     #[test]
     fn a_filter_that_is_not_text_is_an_error() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "#000000", 2.0);
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let keys = [
             "scope",
             "match",
@@ -2213,7 +2204,7 @@ mod tests {
             assert!(s.execute("art.replace", &p).is_err(), "{p}");
         }
         assert!(s.doc().unwrap().doc.node(NodeId(art)).is_some());
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
     }
 
     /// Only the runs of type that match take the new color, wherever they are.
@@ -2222,7 +2213,7 @@ mod tests {
         let green = "#00ff00";
         for (color, after) in [("#ff0000", [green, "#0000ff"]), ("#0000ff", ["#ff0000", green])] {
             for change in [json!({"fillColor": color, "replaceFillColor": green}), json!({"anyColor": color, "replaceColor": green})] {
-                let mut s = new_doc();
+                let mut s = session();
                 let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
                 assert_eq!(run(&mut s, "art.replace", change.clone())["changed"], json!(1));
                 assert_eq!(runs(&s, id, |style| style.fill.color().unwrap().to_hex()), after, "{change}");
@@ -2245,7 +2236,7 @@ mod tests {
         };
         let families = ["Inter", "Source Sans 3"];
         for (at, family) in families.into_iter().enumerate() {
-            let mut s = new_doc();
+            let mut s = session();
             let id = two_runs(&mut s, styled(families[0]), styled(families[1]));
             let change = json!({
                 "fontFamily": family, "replaceFontFamily": "JetBrains Mono", "replaceFontSize": 20, "replaceStrokeWidth": 3,
@@ -2268,7 +2259,7 @@ mod tests {
     /// The overprint of a fill in the appearance of type is found, and `remove` clears it when every run matches.
     #[test]
     fn the_overprint_of_a_fill_added_to_type_is_found_and_removed() {
-        let mut s = new_doc();
+        let mut s = session();
         let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
         run(&mut s, "appearance.addFill", json!({"ids": [id]}));
         s.edit("Overprint", |d, _| {
@@ -2290,7 +2281,7 @@ mod tests {
     /// Under `all` one run has to meet every criterion, and under `any` one of them.
     #[test]
     fn criteria_hold_for_one_run_together() {
-        let mut s = new_doc();
+        let mut s = session();
         let of = |family: &'static str, hex: &'static str| {
             move |style: &mut CharStyle| {
                 style.font_family = family.into();
@@ -2309,7 +2300,7 @@ mod tests {
     /// A new font drops the settings of the old one and the type is measured again. Type already in the font keeps them.
     #[test]
     fn a_new_font_has_no_settings_of_the_old_one() {
-        let mut s = new_doc();
+        let mut s = session();
         let set = |style: &mut CharStyle| {
             style.font_family = "Inter".into();
             style.font_style = "Regular".into();
@@ -2321,9 +2312,9 @@ mod tests {
             set(style);
             style.size = 30.0;
         });
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert_eq!(run(&mut s, "art.replace", json!({"replaceFontFamily": "Inter"}))["changed"], json!(0));
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
 
         let before = type_of(&s, id).clone();
         run(&mut s, "art.replace", json!({"fontFamily": "inter", "replaceFontFamily": "JetBrains Mono"}));
@@ -2341,7 +2332,7 @@ mod tests {
     /// Selecting what is found is recorded for actions, and a preview is not.
     #[test]
     fn a_find_that_selects_is_journaled() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         rect(&mut s, 60.0, "#0000ff", "none", 0.0);
         run(&mut s, "select.none", json!({}));
@@ -2363,18 +2354,18 @@ mod tests {
     /// Art that is not selected is checked as selected art is: a scale that no document can hold is an error.
     #[test]
     fn a_huge_scale_of_art_that_is_not_selected_is_an_error() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         run(&mut s, "select.none", json!({}));
-        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        let (before, steps) = (node(&s, art).clone(), undo_len(&s));
         assert!(s.execute("art.replace", &json!({"scaleX": 1e100})).is_err());
-        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+        assert_eq!((node(&s, art), undo_len(&s)), (&before, steps));
     }
 
     /// Locked and hidden matches count, but are not selected.
     #[test]
     fn a_find_leaves_locked_and_hidden_art_unselected() {
-        let mut s = new_doc();
+        let mut s = session();
         let [free, locked, hidden] = [10.0, 60.0, 110.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         run(&mut s, "object.setProps", json!({"ids": [locked], "locked": true}));
         run(&mut s, "object.setProps", json!({"ids": [hidden], "visible": false}));
@@ -2389,7 +2380,7 @@ mod tests {
     /// A group and its members that all match select as the group, whether it was selected before or not.
     #[test]
     fn a_find_selects_a_matching_group_whole() {
-        let mut s = new_doc();
+        let mut s = session();
         let ids = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         let group = run(&mut s, "object.group", json!({"ids": ids}))["id"].clone();
         let r = run(&mut s, "art.find", json!({"mode": "replace"}));
@@ -2402,7 +2393,7 @@ mod tests {
     /// ones. A group without a match stays whole in Remove and leaves the selection in Intersect.
     #[test]
     fn remove_and_intersect_reach_the_members_of_a_selected_group() {
-        let mut s = new_doc();
+        let mut s = session();
         let [a, b, c] = [(10.0, "#ff0000"), (60.0, "#0000ff"), (110.0, "#ff0000")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
         let group = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
         let mut refined = |selected: &[u64], mut query: Value, mode: &str| {
@@ -2425,7 +2416,7 @@ mod tests {
     /// A match that holds another one leaves a selected group whole, with the members that do not match.
     #[test]
     fn remove_takes_a_matching_inner_group_out_whole() {
-        let mut s = new_doc();
+        let mut s = session();
         let [a, b, c] = [10.0, 60.0, 110.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         let inner = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
         run(&mut s, "object.setProps", json!({"ids": [inner, a], "name": "Badge"}));
@@ -2442,7 +2433,7 @@ mod tests {
             (json!({"locked": true}), json!({"lockedLayers": true}), json!({"locked": 1, "hidden": 0})),
             (json!({"visible": false}), json!({"hiddenLayers": true}), json!({"locked": 0, "hidden": 1})),
         ] {
-            let mut s = new_doc();
+            let mut s = session();
             let [a, b] = [(10.0, "#ff0000"), (60.0, "#0000ff")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
             let group = run(&mut s, "object.group", json!({"ids": [a, b]}))["id"].as_u64().unwrap();
             let mut set = props.clone();
@@ -2463,7 +2454,7 @@ mod tests {
     /// While guides are locked, a guide in a selected group that is the only match does not break the group up.
     #[test]
     fn remove_keeps_a_group_whole_when_only_a_locked_guide_matches() {
-        let mut s = new_doc();
+        let mut s = session();
         let [guide, b] = [(10.0, "#ff0000"), (60.0, "#0000ff")].map(|(x, fill)| rect(&mut s, x, fill, "none", 0.0));
         let group = run(&mut s, "object.group", json!({"ids": [guide, b]}))["id"].as_u64().unwrap();
         s.edit("Guide", |d, _| {
@@ -2481,7 +2472,7 @@ mod tests {
     /// An invisible key goes when the two keys of its blend are too close together for a step.
     #[test]
     fn an_invisible_key_of_a_blend_without_steps_goes() {
-        let mut s = new_doc();
+        let mut s = session();
         let ids = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         run(&mut s, "transparency.set", json!({"ids": [ids[0]], "opacity": 0}));
         let blend = run(&mut s, "object.blend.make", json!({"ids": ids}))["id"].as_u64().unwrap();
@@ -2505,7 +2496,7 @@ mod tests {
             ([(0, true), (0, true)], 2),
             ([(100, false), (100, false)], 2),
         ] {
-            let mut s = new_doc();
+            let mut s = session();
             let ids = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
             for (id, (opacity, filled)) in ids.into_iter().zip(keys) {
                 run(&mut s, "transparency.set", json!({"ids": [id], "opacity": opacity}));
@@ -2518,7 +2509,7 @@ mod tests {
             assert_eq!(r["changed"], json!(gone), "{keys:?}");
         }
 
-        let mut s = new_doc();
+        let mut s = session();
         let [bare, a, b] = [10.0, 60.0, 200.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         run(&mut s, "paint.setFill", json!({"ids": [bare], "none": true}));
         let key = run(&mut s, "object.group", json!({"ids": [bare, a]}))["id"].as_u64().unwrap();
@@ -2531,7 +2522,7 @@ mod tests {
     #[test]
     fn a_symbol_instance_scales_about_the_center_of_its_art() {
         for grouped in [false, true] {
-            let mut s = new_doc();
+            let mut s = session();
             let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
             let mut id = run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [art]}))["id"].as_u64().unwrap();
             s.edit("Move Symbol Art", |d, _| {
@@ -2565,7 +2556,7 @@ mod tests {
     /// The names of fonts, graphic styles and symbols are compared whole, in any letter case.
     #[test]
     fn a_name_does_not_find_a_longer_one() {
-        let mut s = new_doc();
+        let mut s = session();
         let font = |family: &'static str, face: &'static str| {
             move |style: &mut CharStyle| {
                 style.font_family = family.into();
@@ -2597,7 +2588,7 @@ mod tests {
     /// The stroke of scaled type is found and replaced at the width it is drawn with, and its size as shown.
     #[test]
     fn scaled_type_has_the_stroke_width_it_shows() {
-        let mut s = new_doc();
+        let mut s = session();
         let stroked = |style: &mut CharStyle| {
             style.size = 12.0;
             style.stroke = Paint::solid(Color::BLACK);
@@ -2626,13 +2617,13 @@ mod tests {
     /// While guides are locked, a path made into a guide counts as locked.
     #[test]
     fn a_locked_guide_path_does_not_change() {
-        let mut s = new_doc();
+        let mut s = session();
         let guide = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         run(&mut s, "object.setProps", json!({"ids": [guide], "name": "Edge"}));
         run(&mut s, "select.set", json!({"ids": [guide]}));
         run(&mut s, "view.guides.make", json!({}));
         run(&mut s, "view.guides.lock", json!({"locked": true}));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         assert_eq!(run(&mut s, "art.find", json!({"name": "Edge"}))["count"], json!(0));
         for change in
             [json!({"name": "Edge", "lockedLayers": true, "scaleX": 200}), json!({"name": "Edge", "lockedLayers": true, "remove": "objects"})]
@@ -2640,7 +2631,7 @@ mod tests {
             let r = run(&mut s, "art.replace", change);
             assert_eq!((&r["changed"], &r["notChanged"]["locked"]), (&json!(0), &json!(1)));
         }
-        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(undo_len(&s), steps);
         run(&mut s, "view.guides.lock", json!({"locked": false}));
         assert_eq!(run(&mut s, "art.replace", json!({"name": "Edge", "scaleX": 200}))["changed"], json!(1));
     }
@@ -2648,7 +2639,7 @@ mod tests {
     /// A group with a locked guide path stays in place and can change opacity.
     #[test]
     fn a_group_with_a_locked_guide_path_stays() {
-        let mut s = new_doc();
+        let mut s = session();
         let ids = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         run(&mut s, "select.set", json!({"ids": [ids[0]]}));
         run(&mut s, "view.guides.make", json!({}));
@@ -2679,7 +2670,7 @@ mod tests {
             (json!({"fillColor": red, "replaceColor": green, "colorTarget": "both"}), (green, green)),
             (json!({"replaceColor": green}), (green, green)),
         ] {
-            let mut s = new_doc();
+            let mut s = session();
             let art = rect(&mut s, 10.0, red, black, 2.0);
             run(&mut s, "art.replace", query.clone());
             assert_eq!(paints(&s, art), (after.0.to_string(), after.1.to_string()), "{query}");
@@ -2689,7 +2680,7 @@ mod tests {
     /// A group without paints of its own is not unpainted art, and a new fill goes to its members only.
     #[test]
     fn a_group_takes_no_paint_of_its_own() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let group = run(&mut s, "object.group", json!({"ids": [art]}))["id"].as_u64().unwrap();
         assert_eq!(run(&mut s, "art.find", json!({"fillType": "none"}))["ids"], json!([]));
@@ -2701,7 +2692,7 @@ mod tests {
 
     #[test]
     fn an_explicit_group_type_adds_a_missing_fill() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let group = run(&mut s, "object.group", json!({"ids": [art]}))["id"].as_u64().unwrap();
         let mut replacement = json!({"replaceFillColor": "#00ff00"});
@@ -2718,7 +2709,7 @@ mod tests {
     /// members of a group that clips.
     #[test]
     fn a_group_that_clips_is_a_clipping_mask() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let members = [10.0, 50.0].map(|x| rect(&mut s, x, "#0000ff", "none", 0.0));
         let clip = run(&mut s, "object.group", json!({"ids": members}))["id"].as_u64().unwrap();
@@ -2739,7 +2730,7 @@ mod tests {
     /// The selected part of an isolated compound path is found and changed alone.
     #[test]
     fn the_selection_holds_a_part_of_an_isolated_compound_path() {
-        let mut s = new_doc();
+        let mut s = session();
         let parts = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         run(&mut s, "select.set", json!({"ids": parts}));
         let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].clone();
@@ -2753,7 +2744,7 @@ mod tests {
     /// In isolation the art on a locked artboard is found and changed, with and without hidden art, as it can be edited there.
     #[test]
     fn isolated_art_on_a_locked_artboard_is_found() {
-        let mut s = new_doc();
+        let mut s = session();
         let parts = [10.0, 60.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         let group = run(&mut s, "object.group", json!({"ids": parts}))["id"].clone();
         run(&mut s, "object.isolate", json!({"id": group}));
@@ -2772,7 +2763,7 @@ mod tests {
     /// With two color filters, `replaceColor` recolors a paint that matches either.
     #[test]
     fn a_new_color_goes_to_the_paint_that_any_color_finds() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#0000ff", "none", 0.0);
         let change = json!({"match": "any", "fillColor": "#ff0000", "anyColor": "#0000ff", "replaceColor": "#00ff00"});
         assert_eq!(run(&mut s, "art.replace", change)["changed"], json!(1));
@@ -2782,7 +2773,7 @@ mod tests {
     /// Simplify leaves no selected points on a path whose anchors it numbers again, and keeps them on one that stays.
     #[test]
     fn simplify_drops_the_selected_points_of_the_paths_it_changes() {
-        let mut s = new_doc();
+        let mut s = session();
         let points: String = (1..20).map(|i| format!(" L {} 100", 10 + i * 10)).collect();
         let line = run(&mut s, "path.create", json!({"d": format!("M 10 100{points}")}))["id"].as_u64().unwrap();
         let square = rect(&mut s, 250.0, "#ff0000", "none", 0.0);
@@ -2802,7 +2793,7 @@ mod tests {
     /// The Blend Steps filter and its replacement change the blends with that number of steps only.
     #[test]
     fn new_blend_steps_go_to_the_blends_that_match() {
-        let mut s = new_doc();
+        let mut s = session();
         let [three, five] = [3, 5].map(|steps| {
             let keys = [10.0, 100.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
             let blend = run(&mut s, "object.blend.make", json!({"ids": keys}))["id"].as_u64().unwrap();
@@ -2820,7 +2811,7 @@ mod tests {
     /// Removing effects takes those of the object and of its fill and keeps the paints.
     #[test]
     fn removing_effects_keeps_the_paints() {
-        let mut s = new_doc();
+        let mut s = session();
         let ids = ["#ff0000", "#0000ff"].map(|color| {
             let id = rect(&mut s, 10.0, color, "none", 0.0);
             run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [id]}));
@@ -2846,7 +2837,7 @@ mod tests {
     /// The colors of a fill that type has besides those of its characters are listed.
     #[test]
     fn the_used_colors_have_those_of_a_fill_added_to_type() {
-        let mut s = new_doc();
+        let mut s = session();
         let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
         s.edit("Fill", |d, _| {
             d.node_mut(NodeId(id)).unwrap().appearance.set_fill(Paint::solid(Color::from_hex("#12ab34").unwrap()));
@@ -2862,7 +2853,7 @@ mod tests {
     /// each object once per color.
     #[test]
     fn the_used_colors_have_those_of_gradients_and_meshes() {
-        let mut s = new_doc();
+        let mut s = session();
         let stops = json!([{"offset": 0, "color": "#123456"}, {"offset": 0.5, "color": "#abcdef"}, {"offset": 1, "color": "#123456"}]);
         let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         run(&mut s, "paint.setFill", json!({"ids": [shape], "gradient": {"kind": "linear", "stops": stops}}));
@@ -2894,7 +2885,7 @@ mod tests {
     /// is among the used colors.
     #[test]
     fn the_used_colors_have_those_of_freeform_points_and_type_paths() {
-        let mut s = new_doc();
+        let mut s = session();
         let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let stops = json!([{"offset": 0, "color": "#123456"}, {"offset": 1, "color": "#abcdef"}]);
         let points = json!([{"at": [15, 15], "color": "#654321"}, {"at": [30, 30], "color": "#12ab34"}]);
@@ -2913,9 +2904,9 @@ mod tests {
     /// A number outside its range and a removal of objects with a replacement are errors that change nothing.
     #[test]
     fn a_number_out_of_range_is_an_error() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "#000000", 2.0);
-        let (before, steps) = (node(&s, art).clone(), undo_steps(&s));
+        let (before, steps) = (node(&s, art).clone(), undo_len(&s));
         let filters = [
             json!({"tolerance": 256}),
             json!({"strokeMin": -1}),
@@ -2936,13 +2927,13 @@ mod tests {
             let reply = s.execute(command, params);
             assert!(reply.is_err(), "{command} {params}: {reply:?}");
         }
-        assert_eq!((node(&s, art), undo_steps(&s)), (&before, steps));
+        assert_eq!((node(&s, art), undo_len(&s)), (&before, steps));
     }
 
     /// The last path of the compound path that bounds a Repeater stays with its reason, and other matches go.
     #[test]
     fn the_last_path_of_a_repeater_boundary_stays() {
-        let mut s = new_doc();
+        let mut s = session();
         let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let parts = [60.0, 100.0].map(|x| rect(&mut s, x, "#0000ff", "none", 0.0));
         run(&mut s, "select.set", json!({"ids": parts}));
@@ -2957,7 +2948,7 @@ mod tests {
     /// Removing the art of a clipping mask releases the mask, as Clear does.
     #[test]
     fn removing_clipped_art_releases_the_mask() {
-        let mut s = new_doc();
+        let mut s = session();
         let art = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let mask = rect(&mut s, 10.0, "#0000ff", "none", 0.0);
         run(&mut s, "object.setProps", json!({"ids": [mask], "name": "Edge"}));
@@ -2972,7 +2963,7 @@ mod tests {
     /// A new stroke width is the one shown after the scale, for type alone, type in a group that scales, and paths.
     #[test]
     fn a_new_stroke_width_is_not_scaled() {
-        let mut s = new_doc();
+        let mut s = session();
         let stroked = |hex: &'static str| {
             move |style: &mut CharStyle| {
                 colored(hex)(style);
@@ -2993,7 +2984,7 @@ mod tests {
     /// The boundary of a Repeater stays with a reason, and the other matches are removed.
     #[test]
     fn the_boundary_of_a_repeater_stays_while_other_art_goes() {
-        let mut s = new_doc();
+        let mut s = session();
         let shape = rect(&mut s, 10.0, "#ff0000", "none", 0.0);
         let siblings = [50.0, 90.0, 130.0].map(|x| rect(&mut s, x, "#ff0000", "none", 0.0));
         let frame = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 200, "height": 200}))["id"].clone();
@@ -3001,7 +2992,7 @@ mod tests {
         let [a, b, c] = siblings;
         run(&mut s, "object.repeater.make", json!({"ids": [shape, a, b, c, frame], "boundary": frame}));
         run(&mut s, "object.setProps", json!({"ids": [a, b, c, frame, other], "name": "Edge"}));
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         let r = run(&mut s, "art.replace", json!({"name": "Edge", "remove": "objects"}));
         assert_eq!((&r["count"], &r["changed"]), (&json!(5), &json!(4)));
         assert_eq!(r["notRemoved"], json!([{"id": frame, "reason": "release the Repeater before removing its boundary"}]));
@@ -3010,13 +3001,13 @@ mod tests {
             assert!(doc.node(NodeId(id)).is_none());
         }
         assert!(doc.node(NodeId(frame.as_u64().unwrap())).is_some());
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!(undo_len(&s), steps + 1);
     }
 
     /// A stroke width too large for the units of scaled type is an error only when the type has a stroke that takes it.
     #[test]
     fn a_stroke_width_for_other_art_passes_type_without_a_stroke() {
-        let mut s = new_doc();
+        let mut s = session();
         let stroked = rect(&mut s, 10.0, "#ff0000", "#000000", 1.0);
         let id = two_runs(&mut s, colored("#ff0000"), colored("#0000ff"));
         s.edit("Shrink", |d, _| {

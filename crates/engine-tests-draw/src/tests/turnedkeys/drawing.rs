@@ -57,12 +57,12 @@ fn art_drawn_in_a_turned_key_lands_where_it_is_drawn() {
         assert!(!want.is_empty(), "{command}");
         let mut s = session();
         let (key, small) = isolated_turned_key(&mut s);
-        let (rest, steps) = (drawn(&s, small), undo_steps(&s));
+        let (rest, steps) = (drawn(&s, small), undo_len(&s));
         let id = id_of(&s.execute(command, &params).unwrap());
         assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(key), "{command}");
         assert_at(&points(&shown(&s, id)), &want, command);
         assert_at(&drawn(&s, small), &rest, command);
-        assert_eq!(undo_steps(&s), steps + 1, "{command}");
+        assert_eq!(undo_len(&s), steps + 1, "{command}");
         if command.starts_with("addon.shapes.") {
             assert!(CustomShape::read(&stored(&s, id)).is_some(), "{command} keeps its numbers");
         }

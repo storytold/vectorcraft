@@ -2,22 +2,13 @@
 //! where the blend draws them, and the blend makes no steps between the pieces.
 
 use craft_geom::{Point, Rect};
-use serde_json::{Value, json};
+use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::{clip::id_of, session};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 fn path(s: &mut Session, d: &str) -> NodeId {
     id_of(&s.execute("path.create", &json!({"d": d})).unwrap())

@@ -7,15 +7,10 @@ use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, MAX_DE
 
 use super::super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
 use super::*;
+use crate::tests::links::session;
 
 /// What a test changes in a layer to give it a look of its own.
 type LayerLook = fn(&mut Node);
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    s
-}
 
 fn doc_mut(s: &mut Session) -> &mut Document {
     Arc::make_mut(&mut s.doc_mut().unwrap().doc)

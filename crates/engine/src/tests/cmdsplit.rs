@@ -4,13 +4,10 @@
 use serde_json::json;
 
 use crate::cmd::{leaf_targets, paint_targets, unique_name};
+use crate::tests::clip::id_of;
 use crate::*;
 
 include!("support/cmdsplit.rs");
-
-fn id_of(v: &serde_json::Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
 
 #[test]
 fn unique_name_appends_the_first_free_number() {

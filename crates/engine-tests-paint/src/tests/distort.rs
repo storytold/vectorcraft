@@ -2,16 +2,11 @@
 
 use craft_geom::{PathData, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{calls::undo_len, session};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
@@ -31,10 +26,6 @@ fn path(s: &Session, id: NodeId) -> PathData {
 
 fn profile(s: &Session, id: NodeId) -> Option<Vec<(f64, f64, f64)>> {
     s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile.as_ref().map(|p| p.points.clone())
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// How many steps there are to undo and to redo, and whether the document has unsaved changes.

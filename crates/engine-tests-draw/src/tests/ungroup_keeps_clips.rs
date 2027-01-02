@@ -3,33 +3,24 @@
 //! takes them apart as Release Clipping Mask does. `includeClipGroups` overrides the preference.
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::{clip::id_of, session};
 
 use super::history;
 use crate::*;
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
 
 fn keep_clips(s: &mut Session, on: bool) {
     s.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": on})).unwrap();
 }
 
-fn id(v: Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
-}
-
 fn rect(s: &mut Session, x: f64) -> NodeId {
-    id(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 80, "height": 80})).unwrap())
+    id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 80, "height": 80})).unwrap())
 }
 
 /// A clip group of a rectangle clipped by a smaller one in front of it.
 fn clip_group(s: &mut Session, x: f64) -> NodeId {
     let art = rect(s, x);
-    let mask = id(s.execute("shape.rectangle", &json!({"x": x + 10.0, "y": 110, "width": 40, "height": 40})).unwrap());
-    id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap())
+    let mask = id_of(&s.execute("shape.rectangle", &json!({"x": x + 10.0, "y": 110, "width": 40, "height": 40})).unwrap());
+    id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap())
 }
 
 /// A plain group of two rectangles.
@@ -169,12 +160,12 @@ fn with_the_preference_on_a_mixed_selection_ungroups_only_the_plain_group_in_one
 
 /// A clip group whose clipping path is a group of two small rectangles; returns the clip group and the mask group.
 fn clip_group_with_a_group_mask(s: &mut Session) -> (NodeId, NodeId) {
-    let art = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 80})).unwrap());
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 80})).unwrap());
     let (a, b) = (rect(s, 110.0), rect(s, 200.0));
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     let mask = s.doc().unwrap().doc.parent_of(a).unwrap();
-    let g = id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
     let doc = &s.doc().unwrap().doc;
     assert_eq!(doc.position(mask).map(|(parent, i, _)| (parent, i)), Some((Some(g), 1)), "the group is the clipping path");
     assert_eq!(doc.node(g).unwrap().clipping_path().map(|c| c.id), Some(mask));

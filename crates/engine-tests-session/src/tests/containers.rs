@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine_test_support::clip::id_of;
 
 use crate::*;
 
@@ -19,10 +20,6 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).unwrap().clone()
-}
-
-fn id_of(v: &Value) -> NodeId {
-    NodeId(v["id"].as_u64().unwrap())
 }
 
 /// A selected group of two 40×40 squares at (20, 20) and (100, 20) → (group, [members]).

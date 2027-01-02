@@ -8,6 +8,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::COMMAND;
 use crate::Session;
+use crate::tests::calls::undo_len;
 
 /// A new document whose new art has no stroke, so visual and geometric bounds agree.
 fn session() -> Session {
@@ -23,10 +24,6 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
 
 fn select(s: &mut Session, ids: &[NodeId]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn node(s: &Session, id: NodeId) -> Node {
@@ -77,9 +74,9 @@ fn each_object_gets_inward_corner_marks_above_it_in_one_step() {
     let b = rect(&mut s, 200.0, 100.0, 40.0, 40.0);
     let layer = parent(&s, a);
     select(&mut s, &[a, b]);
-    let n = steps(&s);
+    let n = undo_len(&s);
     let r = s.execute(COMMAND, &json!({})).unwrap();
-    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
     let marks = ids_of(&r);
     assert_eq!((marks.len(), r["count"].as_u64()), (2, Some(2)));
     // Directly above each object, not around the selection.
@@ -334,7 +331,7 @@ fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
             for style in ["corners", "rectangle"] {
                 for bounds in ["geometric", "visual"] {
                     select(&mut s, &selected);
-                    let n = steps(&s);
+                    let n = undo_len(&s);
                     let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
                     let marks = ids_of(&r);
                     assert_eq!(r["count"], 1, "one set of marks for the live object");
@@ -342,7 +339,7 @@ fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
                     assert_eq!(children(&s, layer), vec![outermost, marks[0]]);
                     assert_eq!(node(&s, outermost), before);
                     assert!(near(marks_bounds(&s, marks[0]), (drawn.x0, drawn.y0, drawn.x1, drawn.y1)), "{nested}, {style}, {bounds}");
-                    assert_eq!(steps(&s), n + 1);
+                    assert_eq!(undo_len(&s), n + 1);
                     assert_eq!(s.doc().unwrap().selection.objects.to_vec(), marks);
                     s.execute("edit.undo", &json!({})).unwrap();
                     assert_eq!(children(&s, layer), vec![outermost]);
@@ -406,10 +403,10 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     // With the compound shape isolated, the marks could only go outside the isolated art: refused.
     s.execute("object.isolate", &json!({"id": shape.0})).unwrap();
     select(&mut s, &[d]);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
     assert!(refused.contains("outside the isolated art"), "{refused}");
-    assert_eq!(steps(&s), n, "no undo step");
+    assert_eq!(undo_len(&s), n, "no undo step");
     assert!(*s.doc().unwrap().doc == *before);
 }
 
@@ -493,7 +490,7 @@ fn marks_measure_blend_keys_and_steps_placed_on_a_bent_spine() {
         for style in ["corners", "rectangle"] {
             for (bounds, expected) in [("geometric", geometry), ("visual", visual)] {
                 select(&mut s, &selected);
-                let n = steps(&s);
+                let n = undo_len(&s);
                 let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
                 let marks = ids_of(&r);
                 assert_eq!(r["count"], 1);
@@ -508,7 +505,7 @@ fn marks_measure_blend_keys_and_steps_placed_on_a_bent_spine() {
                     assert!(actual.x0 <= r.x0 + 1e-6 && actual.y0 <= r.y0 + 1e-6 && actual.x1 >= r.x1 - 1e-6 && actual.y1 >= r.y1 - 1e-6);
                 }
                 assert_eq!(node(&s, blend), before);
-                assert_eq!(steps(&s), n + 1);
+                assert_eq!(undo_len(&s), n + 1);
                 s.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(node(&s, blend), before);
             }
@@ -588,10 +585,10 @@ fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
         })
         .unwrap();
     select(&mut s, &[guide, empty]);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
     assert!(refused.contains("nothing to mark"), "{refused}");
-    assert_eq!(steps(&s), n, "no undo step");
+    assert_eq!(undo_len(&s), n, "no undo step");
     assert!(*s.doc().unwrap().doc == *before);
     // With a real object as well, only it gets marks.
     let a = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
@@ -607,10 +604,10 @@ fn an_object_too_small_for_corner_legs_gets_no_empty_group() {
     // Wider than the flat limit, but each leg (half the side at most) is shorter than it.
     let tiny = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 1.5e-9, "y2": 50})).unwrap()["id"].as_u64().unwrap());
     select(&mut s, &[tiny]);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     let refused = s.execute(COMMAND, &json!({})).unwrap_err().to_string();
     assert!(refused.contains("nothing to mark") && refused.contains("too small for corner marks"), "{refused}");
-    assert_eq!(steps(&s), n, "no undo step");
+    assert_eq!(undo_len(&s), n, "no undo step");
     assert!(*s.doc().unwrap().doc == *before);
     // The rectangle style still marks it, and a real object beside it gets its corner marks alone.
     let r = s.execute(COMMAND, &json!({"style": "rectangle"})).unwrap();
@@ -628,7 +625,7 @@ fn bad_params_are_refused_and_it_is_off_without_a_selection() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
     select(&mut s, &[a]);
-    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
     for p in [
         json!({"style": "cross"}),
         json!({"bounds": "preview"}),
@@ -643,7 +640,7 @@ fn bad_params_are_refused_and_it_is_off_without_a_selection() {
     ] {
         assert!(s.execute(COMMAND, &p).is_err(), "{p}");
     }
-    assert_eq!(steps(&s), n);
+    assert_eq!(undo_len(&s), n);
     assert!(*s.doc().unwrap().doc == *before);
     s.execute("select.none", &json!({})).unwrap();
     assert!(!s.commands().into_iter().find(|c| c.id == COMMAND).unwrap().enabled);

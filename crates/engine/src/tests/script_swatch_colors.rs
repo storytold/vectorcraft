@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::{TextObject, TextRun};
 
+use crate::tests::calls::undo_len;
 use crate::*;
 
 /// Where the script's document origin, the bottom of the 300 pt tall page, puts a pattern given
@@ -31,10 +32,6 @@ fn log(s: &mut Session, source: &str) -> Vec<Value> {
 /// The message of the run's failure.
 fn failure(s: &mut Session, source: &str) -> String {
     run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
 }
 
 /// A 400 × 300 pt document with the spot Ink, the gradient Dawn, the pattern Dots and no art.
@@ -121,7 +118,7 @@ fn text_takes_and_gives_spot_gradient_and_pattern_colors() {
                 (DOTS, json!(["PatternColor", "Pattern", "Dots"])),
             ] {
                 let (mut s, id) = doc_with("aa bb\ncc");
-                let steps = undo_steps(&s);
+                let steps = undo_len(&s);
                 let out = log(
                     &mut s,
                     &format!(
@@ -130,7 +127,7 @@ fn text_takes_and_gives_spot_gradient_and_pattern_colors() {
                     ),
                 );
                 assert_eq!(out, vec![names.clone()], "{range}.{member}");
-                assert_eq!(undo_steps(&s), steps + 1, "{range}.{member}: {names} is one undo step");
+                assert_eq!(undo_len(&s), steps + 1, "{range}.{member}: {names} is one undo step");
                 let t = type_of(&s, id);
                 let has = |r: &&TextRun| match names[0].as_str() {
                     Some("SpotColor") => is_ink(side(r, fill), 0.4),
@@ -146,7 +143,7 @@ fn text_takes_and_gives_spot_gradient_and_pattern_colors() {
                 // The color the range has changes nothing, read from it or made again.
                 let again = format!("var d = app.activeDocument, t = d.textFrames[0].textRange, r = {range}, c; r.{member} = r.{member};");
                 log(&mut s, &format!("{again} {color} r.{member} = c;"));
-                assert_eq!(undo_steps(&s), steps + 1, "{range}.{member}: no step for the {names} it has");
+                assert_eq!(undo_len(&s), steps + 1, "{range}.{member}: no step for the {names} it has");
                 s.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(runs(&s, id).len(), 1, "{range}.{member}: one Undo takes the {names} away");
             }
@@ -177,10 +174,10 @@ fn a_color_read_from_text_keeps_its_tint_and_placement() {
     assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
     let t = type_of(&s, id);
     assert!(dots_at(&t.runs[0].style.stroke, t.xf, PLACED), "{:?}", t.runs[0].style.stroke);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let again = "var d = app.activeDocument, r = d.textFrames[0].textRange, c; r.strokeColor = r.strokeColor; r.fillColor = r.fillColor;";
     log(&mut s, &format!("{again} {DOTS} r.strokeColor = c;"));
-    assert_eq!((undo_steps(&s), type_of(&s, id).runs), (steps, t.runs));
+    assert_eq!((undo_len(&s), type_of(&s, id).runs), (steps, t.runs));
 }
 
 #[test]
@@ -194,19 +191,19 @@ fn text_pattern_placement_keeps_a_quarter_point_shift_far_from_the_origin() {
 
     let setup = "var d = app.activeDocument, r = d.textFrames[0].textRange, c = new PatternColor();\
                  c.pattern = d.patterns.getByName('Dots'); c.matrix.mValueTX = 500000000;";
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, &format!("{setup} r.fillColor = c;"));
     let t = type_of(&s, id);
     assert!(dots_at(&t.runs[0].style.fill, t.xf, [1.0, 0.0, 0.0, 1.0, 500_000_000.0, 0.0]));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 
     log(&mut s, &format!("{setup} r.fillColor = c; r.fillColor = r.fillColor;"));
-    assert_eq!((undo_steps(&s), runs(&s, id)), (steps + 1, t.runs));
+    assert_eq!((undo_len(&s), runs(&s, id)), (steps + 1, t.runs));
 
     log(&mut s, &format!("{setup} c.matrix.mValueTX += 0.25; r.fillColor = c;"));
     let t = type_of(&s, id);
     assert!(dots_at(&t.runs[0].style.fill, t.xf, [1.0, 0.0, 0.0, 1.0, 500_000_000.25, 0.0]));
-    assert_eq!(undo_steps(&s), steps + 2);
+    assert_eq!(undo_len(&s), steps + 2);
 }
 
 /// A range with more than one paint reads as its first character, and a color its first character
@@ -257,14 +254,14 @@ fn a_gradient_put_on_a_range_keeps_the_angle_of_the_characters_that_have_it() {
         },
         _ => panic!("not text"),
     }
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, &format!("var d = app.activeDocument, c; {DAWN} d.textFrames[0].textRange.fillColor = c;"));
     let drawn: Vec<(String, bool, bool)> = runs(&s, id)
         .iter()
         .map(|r| (r.text.clone(), is_dawn(&r.style.fill), matches!(&r.style.fill, Paint::Gradient(g) if (g.angle - 45.0).abs() < 1e-9)))
         .collect();
     assert_eq!(drawn, vec![("a".to_string(), true, false), ("b".to_string(), true, true), ("cd".to_string(), true, false)]);
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
 }
 
 #[test]
@@ -338,11 +335,11 @@ fn range_style_with_keep_same_keeps_a_freeform_swatch_stroke_at_zero_weight() {
     let mut paint = json!({"id": id.0, "stroke": {"swatch": "Cloud"}});
     s.execute("text.setRangeStyle", &paint).unwrap();
     s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeWidth": 0})).unwrap();
-    let (before, steps) = (runs(&s, id), undo_steps(&s));
+    let (before, steps) = (runs(&s, id), undo_len(&s));
     assert_eq!(before[0].style.stroke_width, 0.0);
     paint["keepSame"] = json!(true);
     s.execute("text.setRangeStyle", &paint).unwrap();
-    assert_eq!((runs(&s, id), undo_steps(&s)), (before, steps));
+    assert_eq!((runs(&s, id), undo_len(&s)), (before, steps));
 
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let Paint::Gradient(swatch) = &doc.swatch("Cloud").unwrap().paint else { panic!("no gradient swatch") };
@@ -353,7 +350,7 @@ fn range_style_with_keep_same_keeps_a_freeform_swatch_stroke_at_zero_weight() {
     g.gradient.stops = stops;
     let before = runs(&s, id);
     s.execute("text.setRangeStyle", &paint).unwrap();
-    assert_eq!((runs(&s, id), undo_steps(&s)), (before, steps));
+    assert_eq!((runs(&s, id), undo_len(&s)), (before, steps));
 }
 
 /// A default already painted with a spot takes the color of another document's spot of that name.
@@ -382,9 +379,9 @@ fn a_gradient_color_without_a_gradient_gives_text_the_default_one() {
          vc.log([r.fillColor.typename, r.fillColor.gradient]);",
     );
     assert_eq!(out, vec![json!(["GradientColor", null])]);
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     log(&mut s, "app.activeDocument.textFrames[0].textRange.fillColor = new GradientColor();");
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
     let after = runs(&s, id);
     let Paint::Gradient(g) = &after[0].style.fill else { panic!("no gradient") };
     assert_eq!((g.swatch.as_deref(), g.gradient.kind), (None, GradientKind::Linear));
@@ -394,10 +391,10 @@ fn a_gradient_color_without_a_gradient_gives_text_the_default_one() {
 #[test]
 fn a_frame_of_a_threaded_story_takes_the_colors() {
     let (mut s, [first, second]) = threaded();
-    let (text, steps) = ([first, second].map(|id| type_of(&s, id).plain_text()), undo_steps(&s));
+    let (text, steps) = ([first, second].map(|id| type_of(&s, id).plain_text()), undo_len(&s));
     assert!(text.iter().filter(|t| !t.is_empty()).count() == 2, "the story fills both frames: {text:?}");
     log(&mut s, &format!("var d = app.activeDocument, r = d.textFrames[0].textRange, c; {DOTS} r.fillColor = c; {INK} r.strokeColor = c;"));
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     let t = type_of(&s, second);
     assert_eq!(t.runs.len(), 1);
     assert!(dots_at(&t.runs[0].style.fill, t.xf, PLACED) && is_ink(&t.runs[0].style.stroke, 0.4), "{:?}", t.runs[0].style.fill);
@@ -411,10 +408,10 @@ fn a_frame_of_a_threaded_story_takes_the_colors() {
 #[test]
 fn an_empty_range_and_locked_text_keep_their_paint() {
     let (mut s, id) = doc_with("abc");
-    let (before, steps) = (runs(&s, id), undo_steps(&s));
+    let (before, steps) = (runs(&s, id), undo_len(&s));
     let empty = "var d = app.activeDocument, r = d.textFrames[0].textRange, c; r.length = 0;";
     log(&mut s, &format!("{empty} {INK} r.fillColor = c; {DOTS} r.strokeColor = c;"));
-    assert_eq!((runs(&s, id), undo_steps(&s)), (before.clone(), steps));
+    assert_eq!((runs(&s, id), undo_len(&s)), (before.clone(), steps));
     s.execute("object.lock", &json!({"ids": [id.0]})).unwrap();
     let e = failure(&mut s, &format!("var d = app.activeDocument, c; {DAWN} d.textFrames[0].textRange.fillColor = c;"));
     assert!(e.contains("Cannot edit"), "{e}");
@@ -475,11 +472,11 @@ fn styles_take_and_give_spot_gradient_and_pattern_colors() {
             ] {
                 let (mut s, id) = doc_with("abc");
                 log(&mut s, &format!("var d = app.activeDocument; d.{list}.add('X').applyTo(d.textFrames[0].textRange);"));
-                let (plain, steps) = (runs(&s, id), undo_steps(&s));
+                let (plain, steps) = (runs(&s, id), undo_len(&s));
                 let set = format!("var d = app.activeDocument, a = d.{list}.getByName('X').characterAttributes, c; {color} a.{member} = c;");
                 let read = format!("var g = a.{member}, k = g.spot || g.gradient || g.pattern; vc.log([g.typename, k.typename, k.name]);");
                 assert_eq!(log(&mut s, &format!("{set} {read}")), vec![names.clone()], "{list}.{member}");
-                assert_eq!(undo_steps(&s), steps + 1, "{list}.{member}: {names} is one undo step");
+                assert_eq!(undo_len(&s), steps + 1, "{list}.{member}: {names} is one undo step");
                 let painted = runs(&s, id);
                 assert_eq!(painted.len(), 1, "{list}.{member}: {names}");
                 let paint = side(&painted[0], fill);
@@ -494,7 +491,7 @@ fn styles_take_and_give_spot_gradient_and_pattern_colors() {
                 }
                 // The color the style has changes nothing, made again or read from it.
                 log(&mut s, &format!("{set} a.{member} = a.{member};"));
-                assert_eq!(undo_steps(&s), steps + 1, "{list}.{member}: no step for the {names} it has");
+                assert_eq!(undo_len(&s), steps + 1, "{list}.{member}: no step for the {names} it has");
                 s.execute("edit.undo", &json!({})).unwrap();
                 assert_eq!(runs(&s, id), plain, "{list}.{member}: one Undo takes the {names} away");
                 s.execute("edit.redo", &json!({})).unwrap();
@@ -543,9 +540,9 @@ fn a_gradient_color_without_a_gradient_gives_a_style_the_default_one() {
         let after = runs(&s, id);
         let Paint::Gradient(g) = &after[0].style.fill else { panic!("{list}: no gradient") };
         assert_eq!((g.swatch.as_deref(), g.gradient.kind), (None, GradientKind::Linear), "{list}");
-        let steps = undo_steps(&s);
+        let steps = undo_len(&s);
         log(&mut s, &format!("app.activeDocument.{list}.getByName('X').characterAttributes.fillColor = new GradientColor();"));
-        assert_eq!(undo_steps(&s), steps, "{list}");
+        assert_eq!(undo_len(&s), steps, "{list}");
     }
 }
 
@@ -597,7 +594,7 @@ fn bad_colors_on_styles_throw_and_change_nothing() {
     log(&mut s, &format!("var d = app.activeDocument, x, c; {INK} {}", given.concat()));
     let now = |s: &Session| {
         let d = &s.active().unwrap().doc;
-        (d.char_styles.clone(), d.para_styles.clone(), runs(s, id), undo_steps(s))
+        (d.char_styles.clone(), d.para_styles.clone(), runs(s, id), undo_len(s))
     };
     let before = now(&s);
     let far = "c = new PatternColor(); c.pattern = d.patterns.getByName('Dots'); c.matrix.mValueA = 1e-305; c.matrix.mValueTX = 10000;";
@@ -689,14 +686,14 @@ fn styles_keep_a_gradient_swatch_stop_linked_to_a_deleted_swatch() {
         assert_eq!(g.gradient.stops, unlinked.gradient.stops, "{list}");
     }
 
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let params = json!({"name": "X", "attrs": {"fill": Paint::Gradient(unlinked)}});
     let error = s.execute("charStyle.setAttrs", &params).unwrap_err().to_string();
     assert!(error.contains("no swatch `Ink`"), "{error}");
     let after = &s.active().unwrap().doc;
     assert_eq!(after.char_styles, before.char_styles);
     assert_eq!(after.para_styles, before.para_styles);
-    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(undo_len(&s), steps);
 }
 
 /// The gradient of a swatch saved with an aspect ratio has it in a style too, on the box of each type
@@ -736,7 +733,7 @@ fn default_colors_take_and_give_spot_gradient_and_pattern_colors() {
             (DOTS, json!(["PatternColor", "Pattern", "Dots", true])),
         ] {
             let mut s = doc();
-            let steps = undo_steps(&s);
+            let steps = undo_len(&s);
             let out = log(
                 &mut s,
                 &format!(
@@ -745,7 +742,7 @@ fn default_colors_take_and_give_spot_gradient_and_pattern_colors() {
                 ),
             );
             assert_eq!(out, vec![names.clone()], "{member}");
-            assert_eq!(undo_steps(&s), steps, "{member}: a default alone is no undo step");
+            assert_eq!(undo_len(&s), steps, "{member}: a default alone is no undo step");
             let again = run(&mut s, &format!("var d = app.activeDocument, c; {color} d.{member} = c; d.{member} = d.{member};")).unwrap();
             assert_eq!(again["slowestCommands"], json!([]), "{member}: the {names} it is runs no command");
             let id = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
@@ -765,10 +762,10 @@ fn default_colors_take_and_give_spot_gradient_and_pattern_colors() {
 #[test]
 fn a_story_takes_a_pattern_at_one_place_on_the_page() {
     let (mut s, frames) = threaded();
-    let steps = undo_steps(&s);
+    let steps = undo_len(&s);
     let fill = json!({"pattern": "Dots", "patternMatrix": [1, 0, 0, 1, 7, 9]});
     s.execute("text.setRangeStyle", &json!({"id": frames[0].0, "story": true, "fill": fill, "stroke": {"swatch": "Ink", "tint": 25}})).unwrap();
-    assert_eq!(undo_steps(&s), steps + 1);
+    assert_eq!(undo_len(&s), steps + 1);
     for id in frames {
         let t = type_of(&s, id);
         assert_eq!(t.runs.len(), 1, "one paint in the frame");
@@ -790,7 +787,7 @@ fn a_stroke_weight_given_with_the_paint_is_kept() {
 #[test]
 fn a_bad_range_paint_is_refused_with_nothing_changed() {
     let (mut s, id) = doc_with("abc");
-    let (before, steps) = (runs(&s, id), undo_steps(&s));
+    let (before, steps) = (runs(&s, id), undo_len(&s));
     for (key, paint, want) in [
         ("fill", json!({"swatch": "Ink", "opacity": 50}), "unknown setting `opacity`"),
         ("fill", json!({"swatch": "Ink", "pattern": "Dots"}), "give one of `swatch`, `gradient` and `pattern`"),
@@ -805,7 +802,7 @@ fn a_bad_range_paint_is_refused_with_nothing_changed() {
     ] {
         let e = s.execute("text.setRangeStyle", &json!({"id": id.0, key: paint})).unwrap_err().to_string();
         assert!(e.contains(want), "{key} {paint}: {e}");
-        assert_eq!((runs(&s, id), undo_steps(&s)), (before.clone(), steps), "{key} {paint}");
+        assert_eq!((runs(&s, id), undo_len(&s)), (before.clone(), steps), "{key} {paint}");
     }
 }
 

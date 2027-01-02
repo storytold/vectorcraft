@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Knockout;
+use vectorcraft_engine_test_support::calls::undo_len;
 
 use crate::*;
 
@@ -18,10 +19,6 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 fn node(s: &Session, id: u64) -> vectorcraft_doc::Node {
     s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone()
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 /// A group of two overlapping 50% rectangles, selected. Returns the group id.
@@ -45,19 +42,19 @@ fn knockout_takes_three_states_names_and_bools() {
         (json!(true), Knockout::On),
         (json!(false), Knockout::Neutral),
     ] {
-        let before = steps(&s);
+        let before = undo_len(&s);
         run(&mut s, "transparency.set", json!({"knockout": param}));
-        assert_eq!((node(&s, g).knockout, steps(&s)), (want, before + 1), "{param}");
+        assert_eq!((node(&s, g).knockout, undo_len(&s)), (want, before + 1), "{param}");
     }
     run(&mut s, "transparency.set", json!({"knockout": "off"}));
     let info = run(&mut s, "transparency.info", json!({}));
     assert_eq!((info["knockout"].clone(), info["knockoutShape"].clone()), (json!("off"), json!(false)));
     // A bad state changes nothing, also next to an opacity (which would go to an appearance item).
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert!(s.execute("transparency.set", &json!({"knockout": "maybe"})).is_err());
     assert!(s.execute("transparency.set", &json!({"knockout": 3, "opacity": 20})).is_err());
     assert!(s.execute("object.setProps", &json!({"knockout": "maybe"})).is_err());
-    assert_eq!((node(&s, g).knockout, node(&s, g).opacity, steps(&s)), (Knockout::Off, 1.0, before));
+    assert_eq!((node(&s, g).knockout, node(&s, g).opacity, undo_len(&s)), (Knockout::Off, 1.0, before));
     // Undo is one step per change.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(node(&s, g).knockout, Knockout::Neutral);
@@ -84,13 +81,13 @@ fn knockout_shape_is_an_object_option() {
 fn page_group_toggles_are_undoable_document_settings() {
     let mut s = session();
     let doc = |s: &Session| (s.doc().unwrap().doc.page_isolate, s.doc().unwrap().doc.page_knockout);
-    let before = steps(&s);
+    let before = undo_len(&s);
     assert_eq!(run(&mut s, "transparency.togglePageIsolatedBlending", json!({})), json!({"value": true}));
     assert_eq!(run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true})), json!({"value": true}));
-    assert_eq!((doc(&s), steps(&s)), ((true, true), before + 2));
+    assert_eq!((doc(&s), undo_len(&s)), ((true, true), before + 2));
     // Setting the current value is not a change.
     run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
-    assert_eq!(steps(&s), before + 2);
+    assert_eq!(undo_len(&s), before + 2);
     let info = run(&mut s, "transparency.info", json!({}));
     assert_eq!((info["pageIsolatedBlending"].clone(), info["pageKnockoutGroup"].clone()), (json!(true), json!(true)));
     run(&mut s, "edit.undo", json!({}));

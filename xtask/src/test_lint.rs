@@ -266,6 +266,8 @@
 //! - `copied-message`: a test that looks for words copied from a message that has a constant, so a
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
 //!   ([`copied_message`]).
+//! - `copied-helper`: a helper in test code that does what a helper in a shared test module does
+//!   ([`copied_helper`]).
 //! - `shared-test`: a test in a file of helpers that two crates include, so it runs twice
 //!   ([`shared_test`]).
 //! - `plugin-time`: a test runs the events of a plug-in tool or an event handler in a crate that does not
@@ -520,6 +522,7 @@ pub mod command_reads;
 mod command_specs;
 mod complex_type;
 mod copied_file;
+mod copied_helper;
 mod copied_message;
 mod counted_rows;
 mod data_link;
@@ -625,6 +628,8 @@ mod subset;
 mod symbol_size;
 mod tag_count;
 mod test_only_fn;
+#[cfg(test)]
+mod testing;
 mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
@@ -777,6 +782,7 @@ pub enum Rule {
     PrivateGuides,
     CountedRows,
     CopiedMessage,
+    CopiedHelper,
     InexactTurn,
     MemberId,
     SilentCut,
@@ -934,6 +940,7 @@ impl Rule {
         Rule::PrivateGuides,
         Rule::CountedRows,
         Rule::CopiedMessage,
+        Rule::CopiedHelper,
         Rule::InexactTurn,
         Rule::MemberId,
         Rule::SilentCut,
@@ -1091,6 +1098,7 @@ impl Rule {
             Rule::PrivateGuides => "private-guides",
             Rule::CountedRows => "counted-rows",
             Rule::CopiedMessage => "copied-message",
+            Rule::CopiedHelper => "copied-helper",
             Rule::InexactTurn => "inexact-turn",
             Rule::MemberId => "member-id",
             Rule::SilentCut => "silent-cut",
@@ -1356,6 +1364,9 @@ impl Rule {
             }
             Rule::CopiedMessage => {
                 "compare with the constant: `w.contains(INKS_KEPT)`, with `pub(crate)` on it when the test is in another module, or `pub` when it is in `tests/`. When the result has only a part of the message, give that part a constant of its own. If the wording is what the test is about, say so in an allow comment"
+            }
+            Rule::CopiedHelper => {
+                "call the shared function and delete this one. `crates/engine-test-support` has the functions of `crates/engine/src/tests/support/shared` for the other test crates, and the engine's own tests reach them as `crate::tests::<module>`. If the two only look the same, say so in an allow comment"
             }
             Rule::InexactTurn => {
                 "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
@@ -1643,6 +1654,8 @@ pub struct Ctx {
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
+    /// The functions of the shared test modules.
+    shared: copied_helper::Shared,
     pub short_crates: HashSet<String>,
     pub manifests: undeclared_read::Manifests,
     pub limits: short_limit::Limits,
@@ -1695,6 +1708,8 @@ fn route_gate_changed(
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
 /// commands to one that needs them to succeed, or if the parameters of the command are others.
+/// A `copied-helper` hit also counts if a constant or a function that the helper uses got the meaning that it
+/// has in the shared module.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1747,6 +1762,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ShortLimit
             | Rule::UnlistedParam
             | Rule::MissingParam
+            | Rule::CopiedHelper
     )
 }
 
@@ -1822,8 +1838,23 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
         let (helpers, limits) = (asserting_helpers(&sources), short_limit::limits(&sources));
         let manifests = undeclared_read::Manifests::of(&files, &read_work);
-        let ctx =
-            Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+        let gone = copied_helper::gone(root, None, &files, &manifests);
+        let shared = copied_helper::Shared::read(root, &files, None)?;
+        let ctx = Ctx {
+            helpers,
+            ci_env,
+            module_cfgs,
+            alternate_modules,
+            sections,
+            params,
+            threads,
+            messages,
+            shared,
+            short_crates,
+            manifests,
+            limits,
+            lints_off,
+        };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
@@ -1831,7 +1862,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(stale_path::all(root, &repo)?);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
-        for problems in tree_problems(root, &repo, &files) {
+        for problems in tree_problems(root, &repo, &files).into_iter().chain(gone.err()) {
             println!("{problems}");
         }
         return Ok(());
@@ -1847,7 +1878,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         found.counted.extend(removed_message::since(root, &base, &files)?);
         found.counted.extend(unloaded);
         found.counted.sort();
-        finish(&found.counted, found.older, found.files, &base)
+        let manifests = undeclared_read::Manifests::of(&files, &|path| read_small(root, path));
+        let gone = copied_helper::gone(root, Some(&base), &files, &manifests);
+        let problems: Vec<String> = [finish(&found.counted, found.older, found.files, &base), gone].into_iter().filter_map(Result::err).collect();
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
     };
     let mut problems = tree_problems(root, &repo, &files);
     problems.extend(changes().err());
@@ -1947,8 +1981,22 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
     let manifests = undeclared_read::Manifests::of(files, &read_work);
     let limits = short_limit::limits(&beside);
-    let ctx =
-        Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
+    let shared = copied_helper::Shared::read(root, files, Some(base))?;
+    let ctx = Ctx {
+        helpers,
+        ci_env,
+        module_cfgs,
+        alternate_modules,
+        sections,
+        params,
+        threads,
+        messages,
+        shared,
+        short_crates,
+        manifests,
+        limits,
+        lints_off,
+    };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1964,6 +2012,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
         // As they are now, so a read that moved is not a new one.
         manifests: ctx.manifests.clone(),
+        // A copy that moved is not a new one, and its line in the list names the place that it left.
+        shared: ctx.shared.without_list(),
         lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
@@ -4529,6 +4579,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file, inherited_cfgs));
     hits.extend(copied_message::hits(&file, inherited_cfgs, &ctx.messages));
+    hits.extend(copied_helper::hits(&file, inherited_cfgs, &ctx.shared, &ctx.manifests));
     hits.extend(inexact_turn::hits(&file, inherited_cfgs));
     hits.extend(member_id::hits(&file, inherited_cfgs));
     hits.extend(silent_cut::hits(&file, inherited_cfgs));
