@@ -7823,7 +7823,8 @@ fn a_linear_gradient_with_every_stop_at_one_place_keeps_its_sides() {
 
 /// Gradients without stops or with more than 256, without a ramp's length or flattened to a line
 /// are written as their average color with a warning that says so, not the one for freeform
-/// gradients.
+/// gradients. So is a radial one so narrow that its written width rounds to 0. A narrow radial one
+/// that reflects is written with the bands it is drawn with.
 #[test]
 fn gradients_that_cant_be_placed_are_reported_as_such() {
     use vectorcraft_color::gradient::GradientGeom;
@@ -7834,7 +7835,8 @@ fn gradients_that_cant_be_placed_are_reported_as_such() {
     let many: Vec<(f32, Color, f32, f32)> = (0..257).map(|i| (i as f32 / 256.0, Color::gray(i as f32 / 256.0), 1.0, 0.5)).collect();
     for p in [
         gradient_paint(sunset(), Some(point), None),
-        gradient_paint(radial, Some(flat), None),
+        gradient_paint(radial.clone(), Some(flat), None),
+        gradient_paint(radial.clone(), Some(GradientGeom { aspect: 0.000002, ..flat }), None),
         gradient_paint(Gradient::new(GradientKind::Linear, vec![]), None, None),
         gradient_paint(ramp(GradientKind::Linear, &many), None, None),
     ] {
@@ -7843,6 +7845,19 @@ fn gradients_that_cant_be_placed_are_reported_as_such() {
         assert_eq!(out.warnings, [writer::GRADIENT_SHAPES], "{p:?}");
         let back = read_back(&doc);
         assert!(matches!(back.layers[0].children().unwrap()[0].appearance.items[0].paint(), Paint::Solid { .. }), "{p:?}");
+    }
+    let reflected = Gradient { spread: vectorcraft_color::GradientSpread::Reflect, ..radial };
+    let p = GradientPaint { geom: Some(GradientGeom { aspect: 0.0001, ..flat }), ..GradientPaint::new(reflected) };
+    let bounds = Rect::new(10.0, 19.97, 50.0, 20.03);
+    let back = read_back(&one_object(shapes::rectangle(bounds), vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(p.clone()))))]));
+    let Paint::Gradient(read) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("a gradient") };
+    // Along the vector and across it, where the drawn ellipse is 0.02 points wide.
+    let points = [(25.0, 20.0), (35.0, 20.0), (45.0, 20.0), (20.0, 20.005), (20.0, 20.015), (20.0, 20.025)].map(craft_geom::Point::from);
+    let (got, want) = (read.colors_at(bounds, &points).unwrap(), p.colors_at(bounds, &points).unwrap());
+    assert_eq!((got.len(), want.len()), (6, 6));
+    for ((at, (got, _)), (want, _)) in points.iter().zip(got).zip(want) {
+        let (got, want) = (got.to_rgb(), want.to_rgb());
+        assert!((0..3).all(|c| (got[c] - want[c]).abs() < 0.05), "{at:?}: {got:?} for {want:?}");
     }
 }
 
