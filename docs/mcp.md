@@ -29729,7 +29729,8 @@ document is not used in another, nor once the Find text or an option that decide
 starts again as it does without `from`. `ui.paramDialog` opens
 the dialog on the last search, with the fields its `params` give in its place: `find`, `replace`, `matchCase`,
 `wholeWord`, `backwards`, `hiddenLayers` and `lockedLayers`. A null field gives none. A field of the wrong type, or
-another key in an automation call, such as the `ids` of `edit.findReplace`, is an error that leaves the dialog closed.
+another key in an automation call, such as the `ids` of `edit.findReplace`, is an error: no dialog opens, and one that is
+open already stays as it is.
 
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
 that document is active. Confirming after a document switch closes the dialog without running its command. A dialog
