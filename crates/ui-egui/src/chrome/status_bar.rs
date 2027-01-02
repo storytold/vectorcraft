@@ -1169,11 +1169,16 @@ pub(crate) fn status_hover(app: &VectorcraftApp) -> Option<String> {
     if notices.len() > shown {
         lines.push(format!("… (+{})", notices.len() - shown));
     }
-    if !notes.contains(&app.ui.status) {
+    if !lists_message(notes, &app.ui.status) {
         lines.push(format!("• {}", own_message(app)));
     }
     lines.push(listed_notes(&app.ui, notes, MAX_LISTED_NOTES - shown));
     Some(lines.join("\n"))
+}
+
+/// Whether `message` is one of `notes`, or one with " (+N)" for the others, as background warnings are shown.
+fn lists_message(notes: &[String], message: &str) -> bool {
+    notes.iter().any(|note| message.strip_prefix(note.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(" (+")))
 }
 
 /// `notes` in the interface language, one to a line, with a count of any omitted notes.
@@ -1364,6 +1369,24 @@ mod tests {
                 assert_eq!(drawn(&panel), None);
             }
         });
+    }
+
+    /// A message is one of the notes also when the count of the others follows it. A longer message that begins with a
+    /// note, or ends with one, is another message.
+    #[test]
+    fn a_message_with_the_count_of_the_others_is_one_of_the_notes() {
+        let notes = ["First warning", "Second warning"].map(str::to_owned);
+        for (message, listed) in [
+            ("First warning", true),
+            ("First warning (+1)", true),
+            ("Second warning (+1)", true),
+            ("First warning of the file", false),
+            ("Saved drawing.svg; First warning (+1)", false),
+            ("", false),
+        ] {
+            assert_eq!(lists_message(&notes, message), listed, "{message}");
+        }
+        assert!(!lists_message(&[], "First warning"), "no notes");
     }
 
     /// A command's message that follows the crash log notice while a script runs has the progress beside it, so the

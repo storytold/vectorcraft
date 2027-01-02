@@ -785,7 +785,7 @@ fn is_dropped(m: &[u8], all: &[Callable], (from, to): Span) -> bool {
 }
 
 /// [`binding`] with the first value of the name, also when it gets another one before `pos`.
-fn binder(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
+pub(super) fn binder(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     // Only the outermost function around `pos` is read: a file can have thousands of others.
     let own = all.iter().filter(|c| c.span.0 <= pos && pos <= c.span.1).min_by_key(|c| c.span.0)?.span.0;
     let end = all.iter().filter(|c| c.span.0 == own).map(|c| c.span.1).max().unwrap_or(pos);

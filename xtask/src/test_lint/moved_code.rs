@@ -867,7 +867,7 @@ fn common(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{git, hits_since, is_scanned};
     use super::*;
 
@@ -879,8 +879,8 @@ mod tests {
     const OTHER: &str = "fn other() -> u8 {\n    let one = 1;\n    one + 1\n}\n";
 
     /// The hits that count when the files of `base` change to those of `work`.
-    fn since(base: &[(&str, &str)], work: &[(&str, &str)]) -> Vec<(String, usize, &'static str)> {
-        let repo = tempfile::Builder::new().prefix("test-lint-moved-").tempdir().unwrap();
+    pub(crate) fn since(base: &[(&str, &str)], work: &[(&str, &str)]) -> Vec<(String, usize, &'static str)> {
+        let repo = tempfile::Builder::new().prefix("test-lint-since-").tempdir().unwrap();
         let root = repo.path();
         let write = |files: &[(&str, &str)]| {
             for (path, src) in files {

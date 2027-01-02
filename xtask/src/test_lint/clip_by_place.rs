@@ -118,7 +118,7 @@ fn child_name(pattern: &str) -> String {
 }
 
 /// The first separator outside the value's delimiters, or the given end.
-fn value_end(m: &[u8], mut at: usize, end: usize, separator: impl Fn(usize) -> bool) -> usize {
+pub(super) fn value_end(m: &[u8], mut at: usize, end: usize, separator: impl Fn(usize) -> bool) -> usize {
     while at < end {
         if separator(at) {
             return at;
@@ -199,7 +199,7 @@ fn reads_owner(m: &[u8], value: Span, owner: &str) -> bool {
 }
 
 /// The scrutinee of the match containing this arm.
-fn match_value(m: &[u8], arm: &Arm) -> Option<Span> {
+pub(super) fn match_value(m: &[u8], arm: &Arm) -> Option<Span> {
     let (open, _) = arm.owner?;
     let start =
         words(m, b"match", 0, open).into_iter().rev().map(|at| at + "match".len()).find(|&start| checked_open(&m[..=open], start) == Some(open))?;

@@ -19,9 +19,26 @@ impl Shown {
     }
 }
 
+/// The first time the Control bar floats, its corner is at 60, 80 of the window, wherever the window's body starts. A drag
+/// that docks the bar from there gives it no position of its own.
+#[test]
+fn a_control_bar_that_was_never_moved_floats_at_the_first_place() {
+    use craft::ui::shell::OptionsBarPlace;
+
+    for (start, corner) in [(egui::Vec2::ZERO, [60.0, 80.0]), (egui::vec2(0.0, 32.0), [60.0, 48.0]), (egui::vec2(10.0, 38.0), [50.0, 42.0])] {
+        let mut ui = crate::state::UiState { control_bar_floating: true, ..Default::default() };
+        let drawn = super::control_bar_place(&ui, start);
+        assert_eq!(drawn, OptionsBarPlace::new(false, true, Some(corner)), "the body starts at {start:?}");
+        let docked = OptionsBarPlace::new(true, false, drawn.at);
+        super::keep_control_bar_place(&mut ui, &egui::Context::default(), start, drawn, docked);
+        assert_eq!((ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos), (true, false, None));
+        assert_eq!(super::control_bar_place(&ui, start), OptionsBarPlace::new(true, false, None), "docked, it has no corner");
+    }
+}
+
 /// After a pass, a place the shell moved the Control bar to is kept, a place that a command set during the pass stays, and
-/// either one asks for the frame that shows it. A bar that did not move asks for none. A floating corner that is not
-/// finite counts as unset.
+/// either one asks for the frame that shows it. A bar that did not move asks for none, unless it was never moved and the
+/// window's body starts elsewhere now. A floating corner that is not finite counts as unset.
 #[test]
 fn the_control_bar_keeps_the_place_set_during_a_pass() {
     use std::sync::Arc;
@@ -33,12 +50,16 @@ fn the_control_bar_keeps_the_place_set_during_a_pass() {
     let bottom = OptionsBarPlace::new(true, false, Some([40.0, 30.0]));
     let float = OptionsBarPlace::new(false, true, Some([240.0, 160.0]));
     let broken = OptionsBarPlace::new(false, true, Some([f32::NAN, 160.0]));
-    let unset = OptionsBarPlace::new(false, true, None);
-    for (case, set, shell, kept, repaints) in [
-        ("nothing moved", top, top, top, false),
-        ("a command docked it to the bottom", bottom, top, bottom, true),
-        ("a drag floated it", top, float, float, true),
-        ("a drag without a finite corner", top, broken, unset, true),
+    let first = OptionsBarPlace::new(false, true, Some([60.0, 80.0]));
+    let first_below_a_bar = OptionsBarPlace::new(false, true, Some([60.0, 48.0]));
+    let unmoved = OptionsBarPlace::new(false, true, None);
+    for (case, set, drawn, shell, kept, repaints) in [
+        ("nothing moved", top, top, top, top, false),
+        ("a command docked it to the bottom", bottom, top, top, bottom, true),
+        ("a drag floated it", top, top, float, float, true),
+        ("a drag without a finite corner", top, top, broken, first, true),
+        ("a bar that was never moved", unmoved, first, first, first, false),
+        ("the body started below the app bar", unmoved, first_below_a_bar, first_below_a_bar, first, true),
     ] {
         let ctx = egui::Context::default();
         let asked = Arc::new(AtomicBool::new(false));
@@ -50,8 +71,8 @@ fn the_control_bar_keeps_the_place_set_during_a_pass() {
             control_bar_float_pos: set.at,
             ..Default::default()
         };
-        super::keep_control_bar_place(&mut ui, &ctx, top, shell);
-        assert_eq!(super::control_bar_place(&ui), kept, "{case}");
+        super::keep_control_bar_place(&mut ui, &ctx, egui::Vec2::ZERO, drawn, shell);
+        assert_eq!(super::control_bar_place(&ui, egui::Vec2::ZERO), kept, "{case}");
         assert_eq!(asked.load(Ordering::Relaxed), repaints, "{case}: asks for a frame");
     }
 }

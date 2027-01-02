@@ -38,7 +38,7 @@ impl Export<'_> {
         let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, 256 << 20).map_err(failure)?.ok_or("Material image is too large")?;
         let color = matches!(role, Role::BaseColor | Role::Emissive);
         let image = if color && !map.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
-        let mut rgba = image.to_rgba8();
+        let mut rgba = image.into_rgba8();
         if color && map.linear {
             for pixel in rgba.pixels_mut() {
                 for value in &mut pixel.0[..3] {

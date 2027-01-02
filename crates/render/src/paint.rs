@@ -1116,7 +1116,7 @@ fn shrunk_tinted(
         let img = decode_as(drawn_format(bytes)?, bytes, allowance).ok()?;
         let (w, h) = (img.width(), img.height());
         for y in (0..h).step_by(BAND as usize) {
-            let band = img.crop_imm(0, y, w, BAND.min(h - y)).to_rgba8();
+            let band = img.crop_imm(0, y, w, BAND.min(h - y)).into_rgba8();
             band.as_raw().as_chunks::<4>().0.chunks_exact(w as usize).for_each(|row| shrink.row(row.iter().copied()));
         }
     }

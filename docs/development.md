@@ -941,6 +941,16 @@ Where the object has no such effect or cannot come from such a container, write 
 
 - `default-extras` reports `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or `Default::default()` in the code that ships. It also reports `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` unless it names both `port_frame` and `port_segment_delta`. The default has to stand on the right of the operator. Use `n.extras().only_ports()`, or give the compared value the `port_frame` and `port_segment_delta` of the object. The rule can exempt a comparison when a condition names a group, which has no such axes. It does not check that the group in the condition is the object being compared, and it does not follow a local that holds the default. Where the axes count, write `// test-lint: allow default-extras <reason>` on the line above.
 
+### Fields with a default of their own
+
+When the JSON lacks a field with `#[serde(default)]`, the field gets the `Default` of its type. One with `#[serde(default = "f")]` gets what `f` returns (<https://serde.rs/field-attrs.html#default>). The `Default` of the struct can give the field another value. A `#[serde(default)]` on the struct does not change that, because it applies only to the fields without such an attribute. One field with two defaults is `defaults_version` in `Prefs`: it is 0 in preferences that were saved without it, and the newest version in `Prefs::default()`.
+
+`own-default` reads tests. It reports an assertion that a value read from a JSON object equals `S::default()` or `S { a: 1, ..Default::default() }`, when `S` has such a field and neither the JSON nor the test names it. Name the field in the expected value, with what JSON without the field gives, such as `Prefs { defaults_version: 0, ..Default::default() }`. The rule also reads the code that ships. There it reports a field whose two defaults differ when the field has no comment. Say in a comment what JSON without the field gives.
+
+The rule can tell the defaults of numbers, `bool`, `String`, `Option`, the collections, and enums in the file of the struct. It follows constants and functions of that file. It skips a field when it cannot tell one of the two values, or when the field has a `cfg` or a `cfg_attr`. It also skips structs that share their name with another struct. In a test, it follows locals, constants, and functions and closures of the file whose body is one expression. It takes the keys of the outer object from JSON in a text, in bytes or in a `json!`. It follows a key of `json!` that comes from code, such as `json!({(KEY): 3})`, in the same way as other values, and also one that a `for` takes from the rows of a list. It reports nothing when it cannot tell a key. It does not follow a `mut` local or other values of such a list, and it does not read JSON from another file. When the value is right as it is, for example because the reader sets the field itself, write `// test-lint: allow own-default <reason>` on the line above.
+
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change to the `Default` of the struct that makes the two values differ. `cargo xtask test-lint --all` also lists the hits in other files.
+
 ### Messages with two values side by side
 
 A translation is found by the English message, and the words between two values tell where the first one ends. A catalog row can't have two placeholders side by side, so the app shows a message such as `format!("some stops were left out: {list}{more}")` in English in every language.
@@ -954,6 +964,18 @@ A translation is found by the English message, and the words between two values 
 The rule also reports a copy that `.into()` turns into a type that shares its bytes, such as `data: native.to_vec().into()`. It reads the `bytes` field of another value in the same way as a parameter, for example `blob.bytes.to_vec().into()`, also through a local such as `let bytes = blob.bytes.as_slice();`. An image holds its file in an `Arc`, so write `blob.bytes.clone().into()`.
 
 The rule does not report a copy of part of the bytes. It does not find a copy named by a `let` before it goes into the `Arc`. It also does not find `Arc::from(bytes)`. It does not check the type that `.into()` makes, or the type of a `bytes` field. When the bytes are few, no caller holds an `Arc`, or the copy is a buffer that the function changes, write `// test-lint: allow copied-file <reason>` on the line above the copy.
+
+### Images copied in memory
+
+`copied-image` also reads the code that ships. It reports a call such as `image.to_rgba8()` when no later code uses the image. `to_rgba8` copies all pixels, also of an image that has RGBA pixels already, so a large image is in memory twice. `into_rgba8` takes the pixels of such an image, and makes new ones only for another layout. The rule reads `to_rgb8`, `to_luma8` and the other methods of a `DynamicImage` that have an `into_` twin in the same way. It also reports the call when later code reads only the size or the color type of the image. Read these before the call.
+
+The rule finds an image that comes from a decoder of the `image` crate, from a function of the workspace or from a parameter. It follows the image through names, tuples, branches, `?` and methods of an `Option` or a `Result` such as `ok_or` and `map`. When the path of a call can lead to several functions of the workspace, each of them has to give an image. The rule also finds the new image that a method such as `resize` makes of another image, which can be behind a reference. The result of a method such as `crop_imm` or `rotate90` always counts as an image, because no other type of the workspace has a method with such a name.
+
+The rule does not report an image behind a reference, an `Arc` or an `Rc`, one that is made of pixels in a known layout, such as `DynamicImage::ImageRgba8(pixels).to_rgb8()`, or one that a loop or a closure can need again. In the guard of a match arm or of a `matches!`, it reports only an image that the guard makes. It does not find an image in a field or a collection, or one that a method of the workspace gives. It also does not find an `Image` of `craft_image_codecs`, which has a `to_rgba8` of its own.
+
+An `into_` method cannot take an image that is still borrowed. The rule finds a reference to the image in an earlier argument of the same call, such as `&image` or `Some(&image)`. It does not find another value that still borrows the image. In that case, write `// test-lint: allow copied-image <reason>` on the line above the call.
+
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change that takes the last use of the image away. `cargo xtask test-lint --all` also lists the hits in other files.
 
 ### Renderers that keep closed documents
 
@@ -1030,6 +1052,14 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Versions of the native file
+
+`craft_vectorcraft_format` reads the native file for several apps. It accepts each version up to its own `VERSION`, which can be later than the last version that VectorCraft opens, the `VERSION` of `crates/format`. Code that asks only the shared crate takes such a file for one that VectorCraft can open.
+
+`shared-version` reads the code that ships. It reports a function that uses the `check` or the `VERSION` of the shared crate. It also reports a function that reads a file with the `Contents` or the `File` of that crate and does not return the file. It does not report a function that calls `check_version` of `crates/format` or compares a value with the `VERSION` of that crate, also in a pattern such as `Some(VERSION)`. `check_version` is private, so code in another crate compares with `vectorcraft_format::VERSION`. Another function or constant with one of these names does not exempt it, and neither does a generic parameter such as `const VERSION: u32`. The rule does not follow a file that one function reads and gives to another one that compares the version. It does not tell which of several files a comparison is about, in which builds the comparison runs, or what the code does with the result. When nothing opens the file, write `// test-lint: allow shared-version <reason>` on the line above.
+
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change that takes the comparison away.
+
 ### Art that replaces an object in an envelope
 
 An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.
@@ -1090,6 +1120,7 @@ The rule does not report a list inside a `format!`, which is a part of one sente
 | `n.extras().clip_intersect` and `n.clips_by_overlap()` of a clipping path | `n.holds_clip_overlap()`, which also finds an overlap in a group inside the clipping path, or `n.clip_area(…)` for the area it clips to |
 | A read of `doc.page_knockout` | `doc.in_knockout_page(id)`, or `doc.layers_in_knockout_page()` to ask about each top-level layer. Both leave out the art of an opacity mask or a pattern that is being edited, since it is drawn apart from the page. A setting of the page itself, and a document that has no such layer, are in `keeps` |
 | `vectorcraft_render::encode::held_placed_keys` in the engine | `placed_links(part)`, which also gives the links of equal files placed from other folders. Their keys have a copy number |
+| `app.any_dialog_open()` in `ui-egui`, for code that waits while something else has the keys or the pointer | `app.dialog_has_keys()`, which does not count a panel in the flyout of its icon column. Such a flyout can stay open all the time. The functions for which a flyout counts too are in `keeps` |
 
 The two layout rows cover all shipped code in `crates/ui-egui/src/` and `crates/ui-dialogs/src/`.
 

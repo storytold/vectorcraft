@@ -700,6 +700,46 @@ const ROWS: &[Row] = &[
         keeps: OVERLAP_KEEPS,
         older: &[],
     },
+    Row {
+        calls: &[".any_dialog_open()", "vectorcraft_ui_egui::VectorcraftApp::any_dialog_open"],
+        within: &["crates/ui-egui/src/"],
+        tests: false,
+        instead: "`VectorcraftApp::dialog_has_keys()`",
+        reason: "`any_dialog_open()` is also true while a panel shows in the flyout of its icon column, which can stay open all the time, so code that waits for a dialog to close does not run",
+        keeps: &[
+            Keep {
+                file: "crates/ui-egui/src/canvas/tool_adapter.rs",
+                function: "SessionTool::release",
+                why: "it asks only in Presentation Mode, which shows no panels",
+            },
+            Keep {
+                file: "crates/ui-egui/src/menus/model.rs",
+                function: "rows_key",
+                why: "the key of the menu rows has the open panel too, and a flyout only makes the rows again",
+            },
+            Keep {
+                file: "crates/ui-egui/src/menus/model.rs",
+                function: "pressed_pass",
+                why: "a control of the panel in the flyout can have the keys, and the answer only makes the menu rows again",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/properties.rs",
+                function: "quick_actions_key",
+                why: "it is a part of the key of a list, and a flyout only makes the list again",
+            },
+            Keep {
+                file: "crates/ui-egui/src/shortcuts.rs",
+                function: "run_fired",
+                why: "it then asks whether the canvas takes the zoom, which it does beside a flyout",
+            },
+            Keep {
+                file: "crates/ui-egui/src/type_editing.rs",
+                function: "keep_keys",
+                why: "it asks for the flyout itself when `dialog_has_keys()` is false",
+            },
+        ],
+        older: &[],
+    },
 ];
 
 /// The functions that read the overlap mark of a group: each looks at one group, or adds the area of each member.
@@ -1440,22 +1480,22 @@ impl Names<'_> {
             let before = m[..own].trim_ascii_end();
             matches!(before.last(), Some(b'<' | b',' | b']' | b'#')) || ends_with_word(before, "const")
         });
-        let generic = in_a_list.then(|| self.generic_parameter(name, at, goes_on)).flatten().filter(|&(_, own)| self.module_at(own) == module);
+        let generic = in_a_list.then(|| generic_parameter(m, self.functions, name, at, !goes_on)).flatten();
+        let generic = generic.filter(|&(_, own)| self.module_at(own) == module);
         let own = places.into_iter().filter(|&own| is_declared(own) && self.module_at(own) == module);
         own.filter_map(|own| Some((block(own)?, own))).chain(generic).max()
     }
+}
 
-    /// The generic parameter `name` of a function, an `impl` or a trait around `at`, as [`Self::declared`]
-    /// gives it: a type when the path `goes_on` after the name, and a constant when it does not.
-    fn generic_parameter(&self, name: &str, at: usize, goes_on: bool) -> Option<(usize, usize)> {
-        let m = self.m;
-        let around = self.functions.iter().filter(|own| own.scope.is_none() && own.span.0 < at && at <= own.span.1);
-        let of_functions = around.filter_map(|own| generic_span(m, skip_ws(m, own.span.0 + "fn".len()) + own.name.len(), own.body.0));
-        let blocks = std::iter::successors(Some(at), |&inside| enclosing_block(m, inside).map(|(open, _)| open));
-        let of_types = blocks.filter_map(|inside| associated_generics(m, inside));
-        let place = |list: (usize, usize)| Some((start_of(Some(list.0)), generic_place(m, list, name.as_bytes(), !goes_on)?));
-        of_functions.chain(of_types).filter_map(place).max()
-    }
+/// The innermost generic parameter `name` of a function, an `impl` or a trait around `at`: where the code in its
+/// list starts, as [`start_of`] gives it, and where the name is. It is a `constant` or a type.
+pub(super) fn generic_parameter(m: &[u8], functions: &[Callable], name: &str, at: usize, constant: bool) -> Option<(usize, usize)> {
+    let around = functions.iter().filter(|own| own.scope.is_none() && own.span.0 < at && at <= own.span.1);
+    let of_functions = around.filter_map(|own| generic_span(m, skip_ws(m, own.span.0 + "fn".len()) + own.name.len(), own.body.0));
+    let blocks = std::iter::successors(Some(at), |&inside| enclosing_block(m, inside).map(|(open, _)| open));
+    let of_types = blocks.filter_map(|inside| associated_generics(m, inside));
+    let place = |list: (usize, usize)| Some((start_of(Some(list.0)), generic_place(m, list, name.as_bytes(), constant)?));
+    of_functions.chain(of_types).filter_map(place).max()
 }
 
 /// Where the code in the braces that open at `block` starts, or the code of the file for `None`.
@@ -1960,6 +2000,25 @@ mod tests {
         assert_eq!(told("crates/doc/src/pattern.rs", other), [(0, ""); 0]);
         let test = "#[cfg(test)]\nmod tests {\n    fn f(n: &Node) -> bool {\n        n.extras().clip_intersect\n    }\n}\n";
         assert_eq!(told("crates/doc/src/pattern.rs", test), [(0, ""); 0], "a test can read the mark");
+    }
+
+    #[test]
+    fn code_that_waits_for_a_dialog_leaves_out_the_flyouts() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let waits = "impl VectorcraftApp {\n    fn offers(&self) -> bool {\n        !self.any_dialog_open()\n    }\n}\nfn steps(app: &VectorcraftApp) -> bool {\n    app.dialog_has_keys()\n        || app\n            .any_dialog_open()\n}\n";
+        assert_eq!(told("crates/ui-egui/src/recovery.rs", waits), [(3, ".any_dialog_open()"), (9, ".any_dialog_open()")]);
+        let callback = "use crate::VectorcraftApp;\n\n\
+                        fn waits(app: Option<&VectorcraftApp>) -> bool {\n    app.is_some_and(VectorcraftApp::any_dialog_open)\n}\n";
+        assert_eq!(told("crates/ui-egui/src/recovery.rs", callback), [(4, "vectorcraft_ui_egui::VectorcraftApp::any_dialog_open")]);
+        let kept = "impl CanvasTool for SessionTool<'_> {\n    fn release(&mut self) {\n        let _ = self.app().any_dialog_open();\n    }\n    fn press(&mut self) {\n        let _ = self.app().any_dialog_open();\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/canvas/tool_adapter.rs", kept), [(6, ".any_dialog_open()")]);
+        let other = "impl VectorcraftApp {\n    pub(crate) fn any_dialog_open(&self) -> bool {\n        self.dialog_open(OpenFilter::Modal, true, false) || self.asking_dialog_open()\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/lib.rs", other), [(0, ""); 0], "the method itself");
+        let test = "#[cfg(test)]\nmod tests {\n    fn f(app: &VectorcraftApp) -> bool {\n        app.any_dialog_open()\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/recovery.rs", test), [(0, ""); 0], "a test can count a flyout");
     }
 
     #[test]

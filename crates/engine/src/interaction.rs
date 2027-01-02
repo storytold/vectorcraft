@@ -107,7 +107,8 @@ pub struct Interaction {
     pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
     pub(crate) screen_exports_written: BTreeSet<usize>,
-    /// A direct command changed the drawing preview's selection.
+    /// A direct command changed the drawing preview's selection, or selected or deselected in a dialog's preview, also
+    /// when what was selected stayed the same.
     pub(crate) preview_selection_changed: bool,
     /// The drawing preview has explicit new-art paints that automatic reselection should keep.
     pub(crate) preview_defaults_only: bool,

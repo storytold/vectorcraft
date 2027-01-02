@@ -303,7 +303,7 @@ fn has_text(m: &[u8], args: &[(usize, usize)]) -> bool {
 }
 
 /// The expression `m[from..to]` without the space around it.
-fn trimmed(m: &[u8], (from, to): (usize, usize)) -> (usize, usize) {
+pub(super) fn trimmed(m: &[u8], (from, to): (usize, usize)) -> (usize, usize) {
     let from = skip_ws(m, from).min(to);
     (from, from + m[from..to].trim_ascii_end().len())
 }

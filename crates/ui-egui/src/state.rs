@@ -806,8 +806,9 @@ pub struct UiState {
     /// docked to.
     #[serde(default)]
     pub control_bar_floating: bool,
-    /// The top-left corner of the floating Control bar in window points, kept while the bar is
-    /// docked; none: the bar's first floating place.
+    /// The top-left corner of the floating Control bar, in points from the top-left corner of the
+    /// window's body below the app bar, kept while the bar is docked; none until the bar is moved:
+    /// it floats at its first place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_bar_float_pos: Option<[f32; 2]>,
     /// The groups of the Control bar's options (`chrome::CONTROL_BAR_GROUPS`) that its panel menu

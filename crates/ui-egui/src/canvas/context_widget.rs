@@ -134,7 +134,7 @@ pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: P
         app.canvas.touch_hold.landed = None;
         let (of, held) = held?;
         let ended = matches!(press, PressPhase::Cancel { start, reason: PressCancel::Host, .. } if start == held);
-        return (ended && of == uid && !app.any_dialog_open()).then_some(held.origin);
+        return (ended && of == uid && !app.dialog_has_keys()).then_some(held.origin);
     }
     let (PressPhase::Held { start, pos, .. } | PressPhase::DragStart { start, pos, .. }) = press else { return None };
     let (touched, now) = ui.input(|i| (i.any_touches(), i.time));
@@ -143,7 +143,7 @@ pub(super) fn held(app: &mut VectorcraftApp, ui: &Ui, canvas: egui::Id, press: P
         || pos.distance(start.origin) > craft::ui::runtime::pointer::frame(ui.ctx()).slop.max(STILL)
         || !app.session.prefs.touch_gestures
         || crate::touch::finger_navigates_only()
-        || app.any_dialog_open()
+        || app.dialog_has_keys()
         || !ToolHost::in_gesture(ui.ctx(), canvas)
         || keeps_press(app)
     {

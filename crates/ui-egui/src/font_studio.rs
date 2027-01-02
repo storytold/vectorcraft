@@ -135,6 +135,8 @@ pub(crate) struct Studio {
     baseline: Option<u16>,
     #[serde(rename = "autoSpace")]
     auto_space: bool,
+    /// The space that `auto_space` leaves on each side of a glyph's outline, in thousandths of the em. Settings that lack it
+    /// read as 50, which [`Self::read`] also gives a drawing without settings. `Default` gives 0.
     #[serde(default = "default_margin")]
     margin: u16,
     #[serde(skip)]
