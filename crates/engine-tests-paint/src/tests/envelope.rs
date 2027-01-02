@@ -157,6 +157,13 @@ fn reset_and_options_record_a_step_only_for_changed_envelopes() {
     s.execute("object.envelope.resetWithMesh", &flat).unwrap();
     assert_eq!(steps(&s), before);
     assert!(matches!(kind(&s, b), EnvelopeKind::Mesh { rows: 2, cols: 3, .. }));
+
+    // The mesh of `a` stores handles now, and the one of `b` stores none.
+    s.execute("object.envelope.setMeshPoint", &json!({"id": a.0, "index": 0, "x": 180, "y": 60, "handle": live::H_RIGHT})).unwrap();
+    let (edited, before) = ([a, b].map(|e| kind(&s, e)), steps(&s));
+    s.execute("object.envelope.resetWithMesh", &json!({})).unwrap();
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 3, "maintainShape": true})).unwrap();
+    assert_eq!(([a, b].map(|e| kind(&s, e)), steps(&s)), (edited, before), "a mesh with the given counts keeps its handles");
 }
 
 /// `object.mesh.addLine` at a point a mesh envelope already has (one stored without handles) adds

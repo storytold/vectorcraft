@@ -199,6 +199,10 @@ pub(super) fn env_reset_mesh(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let (rows, cols) = rows_cols(p, C, own)?;
         let map = EnvelopeMap::of(env).ok_or_else(|| bad(C, "the envelope's content has no bounds"))?;
+        // A mesh with these counts has the shape to maintain already. Sampling its surface would change its handles.
+        if maintain && matches!(kind, EnvelopeKind::Mesh { .. }) && own == (rows, cols) {
+            return Ok(kind.clone());
+        }
         Ok(mesh_kind(&map, maintain, rows, cols))
     })?;
     set_kinds(s, "Reset with Mesh", kinds)

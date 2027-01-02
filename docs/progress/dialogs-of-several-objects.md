@@ -5,7 +5,8 @@ Quick Action and the Stroke panel go by every selected object that their command
 
 - **Envelope dialogs:** A field in which the selected envelopes differ opens without a value. OK sends only the fields that
   have one, so each envelope keeps its own value for the others. Envelope Options, Reset with Warp and Reset with Mesh record no
-  undo step when no envelope changes.
+  undo step when no envelope changes. Reset with Mesh with Maintain Envelope Shape leaves a mesh as it is when the number of
+  rows and columns stays the same.
 - **Blend Options:** The spacing, its count and the orientation open without a value where the selected blends differ. While the
   spacing is mixed, neither count shows. A mode picked there without a count leaves each blend in that mode its own count.
 - **Transparency:** Release, Disable and Unlink Opacity Mask are enabled while any selected object has a mask, and the panel's
@@ -22,4 +23,5 @@ Quick Action and the Stroke panel go by every selected object that their command
 Tests: `crates/ui-egui/src/dialogs/envelope.rs`, `crates/ui-egui-tests-dialogs/src/dialogs/blend_options.rs`,
 `crates/ui-egui/src/panels/transparency.rs`, `crates/ui-egui/src/panels/brushes/tests.rs`,
 `crates/ui-egui/src/panels/properties/quick_actions/tests.rs`, `crates/engine-tests-paint/src/tests/envelope.rs`,
-`crates/engine-tests-paint/src/tests/opacitymask.rs` and `crates/engine-tests-draw/src/cmd/graph/tests.rs`.
+`crates/engine-tests-paint/src/tests/envelope_edit.rs`, `crates/engine-tests-paint/src/tests/opacitymask.rs` and
+`crates/engine-tests-draw/src/cmd/graph/tests.rs`.

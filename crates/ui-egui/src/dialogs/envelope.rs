@@ -958,9 +958,17 @@ mod tests {
             app.run(RESET_MESH, json!({"rows": rows, "cols": 2})).unwrap();
         }
         app.run("select.set", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        let steps = undo_steps(&app);
         open(&mut app, RESET_MESH).unwrap();
         let id = dialog(&app);
         assert_eq!(without_value(&app, id, &["rows", "cols"]), ["rows"]);
+        pump(&mut app);
+        accept(&mut app, id);
+        assert!(open_ids(&app).is_empty());
+        assert_eq!(undo_steps(&app), steps, "OK keeps each envelope's mesh and records no step");
+
+        open(&mut app, RESET_MESH).unwrap();
+        let id = dialog(&app);
         set(&app, id, "cols", json!(5));
         pump(&mut app);
         accept(&mut app, id);
