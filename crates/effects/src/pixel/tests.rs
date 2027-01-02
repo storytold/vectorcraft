@@ -496,14 +496,72 @@ fn outsets_follow_the_object() {
     assert_eq!(fx("blur.smart", json!({"radius": 4})).outset(b), 0.0);
     // The edge modes also read the copy blurred over a wide radius's samples, and take colors from it.
     let edges = fx("blur.smart", json!({"radius": 4, "quality": "low", "blurMode": "edgeOnly"}));
-    assert_eq!((edges.reach(1.0), edges.carries(b)), (Some(5.0), 5.0));
+    assert_eq!((edges.reach(1.0), edges.carries(b, 1.0)), (Some(5.0), 5.0));
     // Two passes, each along the rows and the columns, look 2.5 standard deviations far.
     let low = fx("blur.smart", json!({"radius": 4, "quality": "low"}));
     let reach = 5.0 * 6f64.sqrt();
-    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
+    assert!((low.reach(1.0).unwrap() - reach).abs() < 1e-9 && (low.carries(b, 1.0) - reach).abs() < 1e-9, "{:?}", low.reach(1.0));
     assert_eq!(fx("sharpen.unsharpMask", json!({})).outset(b), 0.0);
     assert_eq!(spin.reach(1.0), None);
     assert_eq!(fx("sharpen.unsharpMask", json!({"radius": 2})).reach(1.0), Some(6.0));
+}
+
+/// A filter that mixes the colors of neighboring pixels says so, also when it keeps the object's
+/// coverage. Each one draws two fields of gray squares that differ in the left half alone: the pixels
+/// that change in the right half lie within the distance that the filter names.
+#[test]
+fn filters_carry_colors_as_far_as_the_art_beside_them_changes_them() {
+    let (w, h) = (96, 48);
+    let bounds = Rect::new(0.0, 0.0, w as f64, h as f64);
+    for (id, params) in [
+        ("artistic.smudgeStick", json!({"intensity": 0})),
+        ("artistic.sponge", json!({})),
+        ("artistic.paintDaubs", json!({})),
+        ("artistic.paletteKnife", json!({})),
+        ("artistic.dryBrush", json!({})),
+        ("artistic.cutout", json!({})),
+        ("artistic.fresco", json!({})),
+        ("artistic.watercolor", json!({})),
+        ("sketch.stamp", json!({})),
+        ("sketch.basRelief", json!({})),
+        ("sketch.chrome", json!({})),
+        ("sketch.notePaper", json!({})),
+        ("sketch.plaster", json!({})),
+        ("sketch.tornEdges", json!({})),
+        ("pixelate.colorHalftone", json!({})),
+        ("blur.radial", json!({"amount": 100})),
+    ] {
+        let effect = fx(id, params);
+        let drawn = |left: u64| {
+            let tone = |x: usize, y: usize| pixelate::rand(if x < w / 2 { left } else { 1 }, (x / 4) as i64, (y / 4) as i64, 0);
+            let mut out = image(w, h, |x, y| grey((255.0 * tone(x, y)) as u8));
+            effect.apply(&mut out, w, h, &space(w, h));
+            out
+        };
+        let (one, other) = (drawn(2), drawn(3));
+        let changed = (w / 2..w).filter(|x| (0..h).any(|y| at(&one, w, *x, y) != at(&other, w, *x, y))).max();
+        let far = changed.map_or(0, |x| x + 1 - w / 2);
+        let carries = effect.carries(bounds, 1.0);
+        assert!(far > 0, "{id}: the left half changes the right one");
+        assert!(far as f64 <= carries + 1.0, "{id} changes {far} pixels and says {carries}");
+    }
+}
+
+/// Filters that work in cells of the raster grid carry colors farther where its lines are farther apart,
+/// and those that decide each pixel by itself carry none.
+#[test]
+fn the_distance_of_carried_colors_follows_the_raster_grid() {
+    let b = Rect::new(0.0, 0.0, 100.0, 50.0);
+    let carries = |id: &str, line: f64| fx(id, json!({})).carries(b, line);
+    assert!((carries("pixelate.colorHalftone", 2.0) - 2.0 * carries("pixelate.colorHalftone", 1.0)).abs() < 1e-9);
+    assert_eq!((carries("video.deinterlace", 1.0), carries("video.deinterlace", 3.0)), (2.0, 6.0));
+    for id in ["pixelate.mezzotint", "artistic.filmGrain", "texture.grain", "texture.texturizer", "video.ntscColors"] {
+        assert_eq!(carries(id, 1.0), 0.0, "{id}");
+    }
+    // The whole object's pieces and tones decide these.
+    for id in ["artistic.cutout", "artistic.fresco", "artistic.watercolor", "sketch.chrome"] {
+        assert_eq!(carries(id, 1.0), 100.0, "{id}");
+    }
 }
 
 #[test]
@@ -3089,7 +3147,7 @@ fn brush_strokes_outsets() {
         assert_eq!(f.reach(1.0).is_none(), whole, "{id}");
         assert!(f.reach(1.0).is_none_or(|r| r > 0.0), "{id}");
         // Within the shape, the strokes and the spray carry colors along.
-        assert!(f.carries(b) > 1.0, "{id}: {}", f.carries(b));
+        assert!(f.carries(b, 1.0) > 1.0, "{id}: {}", f.carries(b, 1.0));
     }
 }
 

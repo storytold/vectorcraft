@@ -27,7 +27,7 @@ const SALT_TORN: u64 = 0x74_6f72_6e5f_6564;
 const LEVEL: f64 = 1.0 / 255.0;
 
 /// How far (points) from a pixel Note Paper and Plaster read the slope that shades it.
-const NEAR: f64 = 1.0;
+pub(super) const NEAR: f64 = 1.0;
 
 /// A gray `v` (0..1) at the coverage of `p`.
 pub(super) fn paint(p: &mut [u8; 4], v: f64) {
@@ -284,6 +284,12 @@ fn rounding(smoothness: f64) -> f64 {
     0.5 * (smoothness.clamp(1.0, 15.0) - 1.0)
 }
 
+/// How far (points) Bas Relief's rims lie from the tones that cast them: the two softenings, and the
+/// slope between them.
+pub(super) fn relief_carry(detail: f64, smoothness: f64) -> f64 {
+    3.0 * (carving(detail) + rounding(smoothness)) + NEAR
+}
+
 /// Bas Relief: the object carved in low relief and lit from `light`. Flat areas run from white on
 /// the side facing the light to black on the other. An edge that gets lighter towards the light is
 /// white, one that gets darker is black, even where the tones barely change. `detail` (1..15)
@@ -424,6 +430,12 @@ const BEVEL: f64 = 3.4;
 /// The σ (points) of the shapes' own sides.
 const SIDES: f64 = 2.1;
 
+/// How far (points) Plaster's slopes lie from the tones that raise them: the shapes' softening, that
+/// of the slopes, and the place beside a pixel that lights it.
+pub(super) fn plaster_carry(smoothness: f64) -> f64 {
+    3.0 * (molding(smoothness) + BEVEL) + 2.0 * NEAR
+}
+
 /// Plaster: the object molded in gray plaster and lit from `light`. Tones below `image_balance`
 /// (1..50, over 50) stand up as flat black shapes. The lighter ones are plaster that runs from
 /// white on the side facing the light to black on the other, with a bright slope on the side of
@@ -462,6 +474,16 @@ pub(super) fn plaster(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace
     });
 }
 
+/// The σ (points) of the ragged band between Torn Edges' pieces for Smoothness `smoothness` (0..15).
+fn torn_band(smoothness: f64) -> f64 {
+    6.6 - 0.42 * smoothness.clamp(0.0, 15.0)
+}
+
+/// How far (points) the tones lie that decide a pixel of Torn Edges.
+pub(super) fn torn_carry(smoothness: f64) -> f64 {
+    3.0 * torn_band(smoothness)
+}
+
 /// Torn Edges: the object in black and white pieces of torn paper. Tones from `image_balance`
 /// (0..50, over 50) up are white, darker ones black. `smoothness` (0..15) narrows the ragged band
 /// between them and keeps smaller pieces, and `contrast` (0..20) hardens the change from black to
@@ -471,8 +493,7 @@ pub(super) fn torn_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
         return;
     }
     let Some((place, _, tones)) = start(px, w, h, space) else { return };
-    let torn = 6.6 - 0.42 * smoothness.clamp(0.0, 15.0);
-    let pieces = tones.split(image_balance.clamp(0.0, 50.0) / 50.0).soften(torn / place.px);
+    let pieces = tones.split(image_balance.clamp(0.0, 50.0) / 50.0).soften(torn_band(smoothness) / place.px);
     // How white a place must be round about to be white, and how far the tear strays from it. The
     // tear stays short of 0 and 1, so at full contrast flat areas have no specks.
     const TEAR: f64 = 0.3;

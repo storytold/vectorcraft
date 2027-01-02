@@ -24,7 +24,7 @@ use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, band_work_fallbacks, content_changing, doc_raster_ppi,
     draws_from_whole_color, draws_in_bands, effect_paint, effect_rgb, grid_start, hard_edged, image_grid, image_size, inner_glows_look_around,
     linear_key, margin_view, note_band_work_fallback, pan_margin, reads_bounds, reads_whole_color, shade_filter, shadow_filter, shows_pixels,
-    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap,
+    silhouette, split_window, tile_raster_side, tile_scale, transparent_bitmap, whole_tile_side,
 };
 use super::row_images::{Rows, joined, row_images};
 use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
@@ -2334,18 +2334,15 @@ impl Renderer {
         let whole = device.area() <= pixel_content_budget() && device.width().max(device.height()) < f64::from(crate::MAX_RASTER_SIDE) - 2.0;
         let size = (f64::from(ctx.width()), f64::from(ctx.height()));
         let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
-        let around = inner_glows_look_around(painted || by_alpha, after, f.own_px());
+        let (grid, turned) = (effects::PixelGrid { px: f.own_px(), line }, f.turned());
+        let around = turned * inner_glows_look_around(painted || by_alpha, after, grid.px);
         let taken_from = |visible: Rect| {
             let visible = visible.inflate(around, around);
-            if whole { reach } else { split_window(visible, reach, after, line, f.own_px(), size, budget) }
+            if whole { reach } else { split_window(visible, reach, after, grid, turned, size, budget) }
         };
         let window = taken_from(f.visible);
         // A tile at the picture's edge can be smaller than the others.
-        let tile_side = self.tile_side.map(|side| {
-            let side = f64::from(side) * f.own_px();
-            let window = taken_from(Rect::new(0.0, 0.0, side, side));
-            (window.width().max(window.height()) / f.own_px()).ceil() as u32
-        });
+        let tile_side = self.tile_side.map(|side| whole_tile_side(side, grid.px, turned, taken_from));
         // A pass takes the cache slot of its first effect, and past these the slots are others'.
         let crowded = content.part.start + rfx.len() > ITEM_SLOTS;
         let part = StackPart { splits: content.part.splits + 1, cropped: content.part.cropped || crowded, ..content.part };
@@ -2469,20 +2466,17 @@ impl Renderer {
                 let size = (f64::from(ctx.width()), f64::from(ctx.height()));
                 let (size, budget) = margin_view(self.tile_side, size, crop_budget(f.opts.dragging));
                 let painted = effects::paints_silhouette(content.part.painted, before);
-                let around = inner_glows_look_around(painted, after, f.own_px());
+                let (raster, turned) = (effects::PixelGrid { px: f.own_px(), line }, f.turned());
+                let around = turned * inner_glows_look_around(painted, after, raster.px);
                 // Room for an effect that shows none of these pixels could take the image over the budget
                 // and draw it at a lower resolution.
                 let from_outline = !(painted || content.loose && image.is_none() || paints_image(content.node));
                 let reading: Vec<RasterFx> = after.iter().filter(|fx| shows_pixels(fx, from_outline)).cloned().collect();
-                let taken_from = |visible: Rect| split_window(visible.inflate(around, around), reach, &reading, line, f.own_px(), size, budget);
+                let taken_from = |visible: Rect| split_window(visible.inflate(around, around), reach, &reading, raster, turned, size, budget);
                 let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // A tile at the picture's edge can be smaller than the others.
-                let tile_side = self.tile_side.map(|side| {
-                    let side = f64::from(side) * f.own_px();
-                    let window = taken_from(Rect::new(0.0, 0.0, side, side));
-                    (window.width().max(window.height()) / f.own_px()).ceil() as u32
-                });
+                let tile_side = self.tile_side.map(|side| whole_tile_side(side, raster.px, turned, taken_from));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);

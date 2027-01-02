@@ -22,8 +22,15 @@ pub(super) fn center_reach(bounds: Rect, center: [f64; 2]) -> (f64, f64) {
     (0.5 * (far(center[0]) * w).hypot(far(center[1]) * h), 0.5 * near)
 }
 
+/// How far apart two points at the distance `far` from the Blur Center can lie whose colors a spin of
+/// `amount` degrees mixes: it turns the content by half of `amount` each way.
+pub(super) fn spin_chord(far: f64, amount: f64) -> f64 {
+    let turn = 0.5 * amount.abs().min(360.0);
+    2.0 * far * (0.5 * turn).to_radians().sin()
+}
+
 /// Where Radial Blur's Blur Center `center` (0..1 across and down the object's bounds) lies in the
-/// document: the object's centre at (0.5, 0.5).
+/// document:the object's centre at (0.5, 0.5).
 pub(super) fn blur_center(space: &PixelSpace, center: [f64; 2]) -> Point {
     let shift = Vec2::new((center[0] - 0.5) * space.size.x, (center[1] - 0.5) * space.size.y);
     if shift.x.is_finite() && shift.y.is_finite() { space.center + shift } else { space.center }

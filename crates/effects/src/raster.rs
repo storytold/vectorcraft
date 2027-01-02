@@ -125,12 +125,17 @@ impl RasterFx {
         }
     }
     /// How far (document units) this effect carries the colors of what covers `bounds`, past it or
-    /// within it ([`PixelFx::carries`]).
-    pub fn carries(&self, bounds: Rect) -> f64 {
+    /// within it, with lines of the raster grid `line` apart ([`PixelFx::carries`]).
+    pub fn carries(&self, bounds: Rect, line: f64) -> f64 {
         match self {
-            RasterFx::Pixel(p) => p.carries(bounds),
+            RasterFx::Pixel(p) => p.carries(bounds, line),
             fx => fx.outset(bounds),
         }
+    }
+    /// Whether content anywhere in the object can decide a pixel of this effect, with lines of the
+    /// raster grid `line` apart ([`PixelFx::reach`]).
+    pub fn reads_whole_object(&self, line: f64) -> bool {
+        matches!(self, RasterFx::Pixel(p) if p.reach(line).is_none())
     }
     /// How many pixels more this effect looks across, whatever their size
     /// ([`PixelFx::pixels_around`]).
@@ -191,13 +196,14 @@ impl RasterFx {
     /// colors. For effects that look across a fixed number of pixels, also adds those pixels and one
     /// more for partial coverage at the art's edge.
     pub fn carries_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
-        let (carries, pixels) = (self.carries(bounds), self.pixels_around());
+        let (carries, pixels) = (self.carries(bounds, grid.line), self.pixels_around());
         let narrow = if carries > 0.0 { self.narrow_step_extra(grid) } else { 0.0 };
         carries + narrow + if pixels > 0.0 { (pixels + 1.0) * grid.px } else { 0.0 }
     }
     /// How far (document units) from what it paints this effect reads on `grid`: as far as it
     /// carries colors ([`Self::carries_on`]), or farther when it reads content whose colors it does
-    /// not carry, as Feather and Inner Glow do.
+    /// not carry, as Feather and Inner Glow do. An effect that [reads the whole
+    /// object](Self::reads_whole_object) also reads what lies farther.
     pub fn reads_on(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let around = |reach: f64| reach + self.narrow_step_extra(grid) + self.pixels_around() * grid.px;
         // A growth by part of a pixel blends in the whole pixel past it (`pixel::dilate_plane`).

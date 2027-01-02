@@ -802,13 +802,29 @@ impl PixelFx {
         }
     }
 
-    /// How far (document units) the effect carries the colors of content that covers `bounds`:
-    /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
-    /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting, the Sketch filters that smear or
-    /// soften, Diffuse Glow, Glass, Ocean Ripple, Glowing Edges, Unsharp Mask, Smart Blur,
-    /// Crystallize, Pointillize, Patchwork, Stained Glass and Craquelure, within the object's shape.
-    pub fn carries(&self, bounds: Rect) -> f64 {
+    /// How far (document units) the effect carries the colors of content that covers `bounds`, with
+    /// lines of the raster grid `line` apart: past it, as the blurs and SVG filters do
+    /// ([`Self::outset`]), or within the object's shape. The filters that take their colors or tones
+    /// from all of the object carry them across it.
+    pub fn carries(&self, bounds: Rect, line: f64) -> f64 {
         match *self {
+            PixelFx::RadialBlur { amount, zoom: false, center, .. } => {
+                let (far, _) = blur::center_reach(bounds, center);
+                blur::spin_chord(far, amount).max(self.outset(bounds))
+            }
+            PixelFx::RadialBlur { zoom: true, .. } | PixelFx::Svg(_) => self.outset(bounds),
+            // The flat colors of Cutout's pieces, the tones that Fresco and Watercolor spread by how much
+            // of the object has them, and the places that Chrome mirrors.
+            PixelFx::Cutout { .. } | PixelFx::Fresco { .. } | PixelFx::Watercolor { .. } | PixelFx::Chrome { .. } => {
+                bounds.width().max(bounds.height()).max(0.0)
+            }
+            PixelFx::SmudgeStick { stroke, .. } => paint::smudge_reach(stroke),
+            PixelFx::BasRelief { detail, smoothness, .. } => sketch_relief::relief_carry(detail, smoothness),
+            PixelFx::NotePaper { .. } => sketch_relief::NEAR,
+            PixelFx::Plaster { smoothness, .. } => sketch_relief::plaster_carry(smoothness),
+            PixelFx::TornEdges { smoothness, .. } => sketch_relief::torn_carry(smoothness),
+            // These change each pixel by itself.
+            PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } | PixelFx::Grain { .. } | PixelFx::Texturizer { .. } | PixelFx::NtscColors => 0.0,
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
             PixelFx::HalftonePattern { size, .. } => 3.0 * sketch::halftone_soft(size),
             PixelFx::WaterPaper { fiber_length, .. } => sketch::water_carry(fiber_length),
@@ -844,8 +860,14 @@ impl PixelFx {
             | PixelFx::Pointillize { .. }
             | PixelFx::Patchwork { .. }
             | PixelFx::StainedGlass { .. }
-            | PixelFx::Craquelure { .. } => self.reach(1.0).unwrap_or(0.0),
-            _ => self.outset(bounds),
+            | PixelFx::Craquelure { .. }
+            | PixelFx::Sponge { .. }
+            | PixelFx::PaintDaubs { .. }
+            | PixelFx::PaletteKnife { .. }
+            | PixelFx::DryBrush { .. }
+            | PixelFx::ColorHalftone { .. }
+            | PixelFx::MosaicTiles { .. }
+            | PixelFx::DeInterlace { .. } => self.reach(line).unwrap_or(0.0),
         }
     }
 

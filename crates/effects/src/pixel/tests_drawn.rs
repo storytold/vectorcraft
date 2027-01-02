@@ -432,7 +432,7 @@ fn drawn_filters_carry_colors_within_the_object() {
     let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0);
     for id in FILTERS {
         let f = fx(id, json!({}));
-        assert!(f.outset(bounds) == 0.0 && f.carries(bounds) > 5.0, "{id}: {}", f.carries(bounds));
+        assert!(f.outset(bounds) == 0.0 && f.carries(bounds, 1.0) > 5.0, "{id}: {}", f.carries(bounds, 1.0));
     }
 }
 

@@ -122,7 +122,7 @@ fn reticulation_grain_runs_on_without_seams() {
 /// Art just past a view or a page still shows in it: the filters say how far they bring colors.
 #[test]
 fn the_smearing_filters_say_how_far_they_carry() {
-    let carries = |id: &str, p| fx(id, p).carries(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let carries = |id: &str, p| fx(id, p).carries(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
     assert!(carries("sketch.waterPaper", json!({"fiberLength": 50})) > 18.0);
     assert!(carries("sketch.photocopy", json!({"detail": 24})) > carries("sketch.photocopy", json!({"detail": 1})));
     assert!(carries("sketch.halftonePattern", json!({"size": 12})) > carries("sketch.halftonePattern", json!({"size": 1})));

@@ -3930,14 +3930,16 @@ pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, b
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
 /// `shown`. `bounds` is where `n` paints without its effects, and `whole` what its own effects run
 /// on ([`effects_bounds`]). A shadow is also cast by the effects before it in the list, and the
-/// effects of `n` apply to what its fills and strokes paint with theirs. `n` is drawn on `grid`.
+/// effects of `n` apply to what its fills and strokes paint with theirs. An effect whose pixels
+/// anything in the object can decide reads all of it. `n` is drawn on `grid`.
 pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect), grid: effects::PixelGrid) -> Rect {
     let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
     let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
         let reads = effects_reads(&fx, bounds, grid);
-        fx.iter().zip(reads).rev().fold(shown, |shown, (fx, reads)| {
-            shown.union(match fx {
+        fx.iter().zip(reads).enumerate().rev().fold(shown, |shown, (i, (one, reads))| {
+            shown.union(match one {
+                _ if one.reads_whole_object(grid.line) => effects_spread(&fx[..i], bounds),
                 effects::RasterFx::DropShadow { dx, dy, .. } => {
                     let reach = reads - dx.abs().max(dy.abs());
                     (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
@@ -4829,9 +4831,9 @@ mod tests {
             n.appearance.effects = vec![Effect { id: id.into(), params: serde_json::json!({"radius": radius}), visible: true }];
             let source = effects_source(&n, page, (page, page), grid);
             assert_eq!(source, page.inflate(reach, reach), "{id} with radius {radius} on {px} pt pixels");
-            // Only Unsharp Mask takes colors from there.
+            // Feather takes no colors from there.
             let carries = effects_carry(&effects::raster_effects(&n.appearance.effects), page, grid);
-            assert_eq!(carries, [if id == "sharpen.unsharpMask" { reach } else { 0.0 }], "{id} with radius {radius} on {px} pt pixels");
+            assert_eq!(carries, [if id == "stylize.feather" { 0.0 } else { reach }], "{id} with radius {radius} on {px} pt pixels");
         }
         // Inner Glow blurs the outline around the art, unless it is at zero opacity. Outer Glow also grows it by
         // a quarter of a grid pixel, which reads the whole pixels that this reaches into.
@@ -4848,6 +4850,32 @@ mod tests {
             let source = effects_source(&n, page, (page, page), effects::PixelGrid { px, line: 1.0 });
             assert_eq!(source, page.inflate(reach, reach), "{id} at {opacity}% with blur {blur} on {px} pt pixels");
         }
+    }
+
+    /// Filters that turn a share of the object's tones black, or cut it in flat pieces, read the art
+    /// that lies far past the page, with what a blur before them paints around it.
+    #[test]
+    fn the_source_of_an_effect_that_reads_the_whole_object_is_the_whole_object() {
+        let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let object = Rect::new(-50.0, -20.0, 900.0, 300.0);
+        let grid = effects::PixelGrid { px: 1.0, line: 1.0 };
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let source = |list: Vec<Effect>| {
+            let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+            n.appearance.effects = list;
+            effects_source(&n, page, (object, object), grid)
+        };
+        for id in ["brushStrokes.darkStrokes", "brushStrokes.sumiE", "artistic.cutout", "artistic.fresco", "artistic.smudgeStick", "sketch.chrome"] {
+            let filter = effect(id, serde_json::json!({}));
+            assert_eq!(source(vec![filter.clone()]), object, "{id}");
+            let blur = effect("blur.gaussian", serde_json::json!({"radius": 10}));
+            assert_eq!(source(vec![filter, blur.clone()]), object.union(page.inflate(15.0, 15.0)), "{id} before a blur");
+            let filter = effect(id, serde_json::json!({}));
+            assert_eq!(source(vec![blur, filter]), object.inflate(30.0, 30.0), "{id} after a blur");
+        }
+        // Without an intensity, Smudge Stick takes its tones from nearby.
+        let near = source(vec![effect("artistic.smudgeStick", serde_json::json!({"intensity": 0}))]);
+        assert!(near.x1 > page.x1 && near.x1 < 100.0, "{near:?}");
     }
 
     /// The renderer filters what a member's blurs and a fill's paint past the object too, so the
