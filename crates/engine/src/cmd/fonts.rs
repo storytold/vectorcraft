@@ -6920,8 +6920,10 @@ mod dirty_tests {
     /// wide and high is drawn in pixels 4 pt wide, so it also prints on a sheet 3 pt beside it.
     #[test]
     fn a_shadow_prints_only_on_the_side_it_falls() {
+        /// The corner of the group's shape, the offsets of its shadows, and whether the sheet prints it.
+        type Case = ((f64, f64), &'static [(i32, i32)], bool);
         let (small, large) = ((97.0, 75.0), (12_063.0, 12_005.0));
-        let cases: [((f64, f64), &[(i32, i32)], bool); 7] = [
+        let cases: [Case; 7] = [
             (small, &[(-20, 0)], true),
             (small, &[(20, 0)], false),
             (small, &[(-2, 2), (-2, -2)], true),

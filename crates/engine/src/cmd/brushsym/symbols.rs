@@ -2603,7 +2603,7 @@ mod tests {
             let mut costs = expanded_bound(&d, &inst);
             let beside = Arc::new(triangles(&mut d, 2));
             let mut around = Node::group(d.alloc_id(), vec![beside, inst]);
-            around.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            around.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, around).unwrap();
             if in_tile {
