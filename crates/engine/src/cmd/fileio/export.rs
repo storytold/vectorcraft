@@ -704,8 +704,16 @@ struct DrawnResources {
     /// The keys of the placed files.
     files: HashSet<String>,
     /// The art of the brushes: the art of each scatter and art brush and each tile of a pattern brush that a stroke
-    /// draws with, once and without the hidden objects in it.
+    /// draws with ([`piece_art`]), once and without the hidden objects in it.
     brushes: Vec<Arc<Node>>,
+}
+
+/// The art `tile` of a brush as the strokes of `doc` draw it: with plain strokes in place of brushed ones, and without
+/// the symbol instances and pattern paints whose own art has a brushed stroke. `None` when that leaves nothing.
+fn piece_art(doc: &Document, tile: &Node) -> Option<Node> {
+    let mut art = vectorcraft_brush::drawn_tile(doc, tile)?;
+    vectorcraft_brush::colorize(&mut art, vectorcraft_brush::Colorization::None, &vectorcraft_doc::color::Paint::None);
+    Some(art)
 }
 
 /// [`drawn_definitions`], with the art of the brushes that strokes draw with.
@@ -765,7 +773,7 @@ fn drawn_resources(art: &Document) -> DrawnResources {
                             tiles
                                 .into_iter()
                                 .filter(|(tile, _)| painting.insert((Arc::as_ptr(&brush), *tile)))
-                                .filter_map(|(_, n)| shown_node(&Arc::new(n.clone()), HiddenArtwork::Omitted)),
+                                .filter_map(|(_, tile)| shown_node(&Arc::new(piece_art(art, tile)?), HiddenArtwork::Omitted)),
                         );
                         held.extend_from_slice(&brush_art[first..]);
                     }

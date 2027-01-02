@@ -780,14 +780,54 @@ fn a_rendered_object_gives_the_warning_with_the_opacity_that_an_instance_gives_i
         ("an instance that shows it above one that does not", 0.0, vec![vec![(1, 0.0)], vec![(0, 1.0)]], true),
     ] {
         let art = vec![Arc::new(rendered(stored)), Arc::new(square_with(2, vec![]))];
-        let mut d = doc_with_symbols(vec![("two", Node::group(NodeId(21), art))]);
         let instances = changes.into_iter().zip(5..).map(|(changes, id)| {
             let mut n = instance_of(id, "two");
             let change = |(at, to)| vectorcraft_doc::SymbolOverride { path: vec![at], opacity: Some(to), ..Default::default() };
             n.extras_mut().symbol_overrides.extend(changes.into_iter().map(change));
             Arc::new(n)
         });
-        let group = Node::group(NodeId(10), instances.collect());
+        let instances: Vec<_> = instances.collect();
+        // The instances in the group, and in the art of a symbol that the group places.
+        let holder = Node::group(NodeId(22), instances.clone());
+        let d = doc_with_symbols(vec![("two", Node::group(NodeId(21), art)), ("holder", holder)]);
+        for (place, members) in [("in the group", instances), ("in a symbol", vec![Arc::new(instance_of(9, "holder"))])] {
+            let mut d = d.clone();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), members), offset_10())).unwrap();
+            let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
+            assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}, {place}");
+        }
+    }
+}
+
+/// An instance can take the paint of a rendered object in its art, which then has no faces, or give it one. Each instance
+/// in the art of another symbol counts for itself, in any order, also when all of them change the opacity of the object
+/// alike.
+#[test]
+fn a_rendered_object_gives_the_warning_with_the_paint_that_an_instance_gives_it() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let black = || Paint::solid(Color::BLACK);
+    for (what, stored, fills, warns) in [
+        ("the paint of the symbol", black(), vec![None], true),
+        ("another color", black(), vec![Some(Paint::solid(Color::WHITE))], true),
+        ("no paint", black(), vec![Some(Paint::None)], false),
+        ("a paint for an object without one", Paint::None, vec![Some(black())], true),
+        ("an object without a paint", Paint::None, vec![None], false),
+        ("one without a paint below one with it", black(), vec![Some(Paint::None), None], true),
+        ("one without a paint above one with it", black(), vec![None, Some(Paint::None)], true),
+    ] {
+        let mut solid = square_with(1, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        solid.appearance = vectorcraft_doc::Appearance::basic(stored, Paint::None, 0.0).into();
+        solid.appearance.effects = vec![effect(crate::solids::EXTRUDE, params.clone())];
+        let instances = fills.into_iter().zip(5..).map(|(fill, id)| {
+            let mut n = instance_of(id, "solid");
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), fill, ..Default::default() });
+            Arc::new(n)
+        });
+        let holder = Node::group(NodeId(21), instances.collect());
+        let mut d = doc_with_symbols(vec![("solid", solid), ("holder", holder)]);
+        let group = Node::group(NodeId(10), vec![Arc::new(instance_of(9, "holder"))]);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
         let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
