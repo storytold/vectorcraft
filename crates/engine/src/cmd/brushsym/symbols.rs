@@ -645,10 +645,11 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
         Some(parent) => Placement { parent: Some(parent), behind: false, anchor: None },
         None => Placement::of(s)?,
     };
+    let given_xy = crate::cmd::object::gives_xy(p);
     let id = s.edit("Place Symbol Instance", |d, sel| {
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: name.clone(), xf: place_xf(at, size, reg) }))?;
-        crate::cmd::object::ensure_given_xy_on_drawing_area(d, p, id)?;
+        crate::cmd::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

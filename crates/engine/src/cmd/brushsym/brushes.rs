@@ -1161,6 +1161,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let densities = b.art().into_iter().flat_map(|art| d.set_densities_for_brush(art)).collect();
     let parent = s.doc()?.target_parent()?;
     let tiles = matches!(b.kind, BrushKind::Pattern(_));
+    let given_xy = crate::cmd::object::gives_xy(p);
     let id = s.edit("Place Brush Art", |d, sel| {
         // The copied symbol sets take the densities of those in the brush.
         let copy = |d: &mut Document, art: &Node| {
@@ -1181,7 +1182,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         crate::cmd::intertwine::check_placed(d, &[id], C)?;
-        crate::cmd::object::ensure_given_xy_on_drawing_area(d, p, id)?;
+        crate::cmd::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;

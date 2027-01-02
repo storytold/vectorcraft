@@ -1326,6 +1326,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
     let spot = if place { Some(Placement::of(s)?) } else { None };
+    let given_xy = super::object::gives_xy(p);
     let mut out = json!({ "library": shown_library_id(s, &info.id) });
     if imported.added > 0 {
         Imported::warn(s.symbol_libraries.notes(&info.id), &mut out);
@@ -1347,7 +1348,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let xf = place_xf(at, natural_size(d, first), d.symbol_registration(first));
             let id = d.alloc_id();
             spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: first.clone(), xf }))?;
-            super::object::ensure_given_xy_on_drawing_area(d, p, id)?;
+            super::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
             sel.set([id]);
             Ok(Some(id))
         })?;
@@ -1375,6 +1376,7 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     let centre = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
     let at = Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?);
     let spot = Placement::of(s)?;
+    let given_xy = super::object::gives_xy(p);
     let same = uid == st.uid;
     let src = s.documents().iter().find(|d| d.uid == uid).map(|d| Arc::clone(&d.doc));
     let src = src.ok_or_else(|| bad(C, "the document the symbol came from is no longer open"))?;
@@ -1401,7 +1403,7 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
         let xf = place_xf(at, natural_size(d, &placed), d.symbol_registration(&placed));
         let id = d.alloc_id();
         spot.insert(d, Node::new(id, NodeKind::SymbolInstance { symbol: placed.clone(), xf }))?;
-        super::object::ensure_given_xy_on_drawing_area(d, p, id)?;
+        super::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok((id, placed))
     })?;

@@ -770,13 +770,14 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
+    let given_xy = super::object::gives_xy(p);
     let id = s.edit("Place Pattern Art", |d, sel| {
         let mut art = d.reid_with_connectors(&art);
         art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         super::intertwine::check_placed(d, &[id], C)?;
-        super::object::ensure_given_xy_on_drawing_area(d, p, id)?;
+        super::object::ensure_placed_on_drawing_area(d, given_xy.then_some(id).as_slice())?;
         sel.set([id]);
         Ok(id)
     })?;
