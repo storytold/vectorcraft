@@ -295,7 +295,16 @@ fn objects_go_on_sharing_an_opacity_mask() {
         masks.map(|mask| mask.art.clone()).collect()
     };
     let gradient = filled(5, LEFT, ramp(GradientKind::Linear));
+    // The object at `index` has an effect on its fill, and the other one has none.
+    let effect_on_one = |index: usize| {
+        let mut art = pair(with(gradient.clone(), vec![offset(15.0)]));
+        let object = Arc::make_mut(&mut art.children_mut().unwrap()[index]);
+        object.appearance.items[0].effects_mut().push(offset(15.0));
+        art
+    };
     let cases = [
+        ("an effect on the fill of the first object too", effect_on_one(0)),
+        ("an effect on the fill of the second object too", effect_on_one(1)),
         ("an effect on the art of the mask", pair(with(gradient.clone(), vec![offset(15.0)]))),
         ("an effect on the group", with(pair(gradient), vec![offset(15.0)])),
     ];
@@ -312,6 +321,19 @@ fn objects_go_on_sharing_an_opacity_mask() {
     let (before, after) = (mask_art(&art), mask_art(&pinned));
     assert_eq!(after.len(), 2);
     assert!(Arc::ptr_eq(&before[0], &after[0]) && Arc::ptr_eq(&before[0], &after[1]));
+}
+
+/// The gradients stay fitted in art with too many objects to look at. Here each of 40 levels has two objects with one
+/// mask, whose art is the level below, so the objects count more than 2^40 and only 120 are stored.
+#[test]
+fn masks_that_share_their_art_at_each_level_end_the_search() {
+    let mut art = left();
+    for _ in 0..40 {
+        let first = masked(left(), art);
+        let second = Node { id: NodeId(2), ..first.clone() };
+        art = group(vec![first, second]);
+    }
+    assert!(pinned_as_drawn(&Document::new(400.0, 200.0), &with(art, vec![offset(15.0)])).is_none());
 }
 
 /// A gradient stays fitted where effects leave it on the box of its object, and in an object whose effects are drawn with

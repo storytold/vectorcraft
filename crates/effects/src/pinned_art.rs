@@ -60,11 +60,21 @@ impl PinnedArt {
 struct MaskArt {
     /// What [`pinned_tree`] gives for the art, `None` where it stays as it is.
     alone: HashMap<usize, Option<Arc<Node>>>,
-    /// The last art that [`with_items`] made, which the next object takes when its own is equal.
+    /// The last art that was made, which the next object takes when its own is equal ([`shared`]).
     last: LastArt,
 }
 
 type LastArt = HashMap<usize, Arc<Node>>;
+
+/// `made`, which takes the place of the mask art `art`, or the last art made for it when that is equal.
+fn shared(last: &mut LastArt, art: &Arc<Node>, made: Node) -> Arc<Node> {
+    if let Some(known) = last.get(&address(art)).filter(|known| ***known == made) {
+        return known.clone();
+    }
+    let made = Arc::new(made);
+    last.insert(address(art), made.clone());
+    made
+}
 
 /// The address of `art`, which tells it from all other art for as long as it is held.
 fn address(art: &Arc<Node>) -> usize {
@@ -85,7 +95,7 @@ fn pinned_tree(doc: &Document, n: &Node, masks: &mut MaskArt) -> Option<Node> {
         if let Some(known) = masks.alone.get(&address(art)) {
             return known.clone();
         }
-        let pinned = pinned_tree(doc, art, masks).map(Arc::new);
+        let pinned = pinned_tree(doc, art, masks).map(|made| shared(&mut masks.last, art, made));
         masks.alone.insert(address(art), pinned.clone());
         pinned
     })
@@ -102,8 +112,8 @@ fn reshapes_paint(n: &Node) -> bool {
 
 /// [`pinned_as_drawn`] of `n`, which [`reshapes_paint`]. Its effects run on `n` and on a copy that has a probe in place
 /// of each fitted gradient. The map that took the probe to its place is the one that the effects take a placed gradient
-/// through, so its inverse gives the placement to store. `None` also when the probes can't be numbered
-/// ([`first_probe_angle`]).
+/// through, so its inverse gives the placement to store. `None` also when `n` has more than [`MAX_OBJECTS`] and when the
+/// probes can't be numbered ([`first_probe_angle`]).
 fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Node> {
     // The effects draw `n` and the art of a mask also when they are hidden, but not a hidden member of a group.
     fn has_unsupported_effects(n: &Node) -> bool {
@@ -114,6 +124,10 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
             || n.children().into_iter().flatten().filter(|c| c.visible).any(|c| has_unsupported_effects(c))
     }
 
+    let mut left = MAX_OBJECTS;
+    if !has_at_most(n, &mut left) {
+        return None;
+    }
     let sources = fitted_items(n);
     if sources.is_empty() || has_unsupported_effects(n) {
         return None;
@@ -135,6 +149,17 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
     let mut placements = found.into_iter().map(agreed);
     let pinned = with_items(n, masks, &mut |_, item, own| placements.next()?.filter(|pinned| lies_elsewhere(pinned, item, own)))?;
     (!joins_fills(n) || draw_alike(&drawn, &drawn_rows(doc, pinned.clone()))).then_some(pinned)
+}
+
+/// The most objects that the effects of one object run on to find where its gradients show. The art of an opacity mask
+/// counts once for each object that has the mask, because masks in the art of masks can share their art at each level.
+const MAX_OBJECTS: usize = 1 << 17;
+
+/// Are `n` and the objects in it at most `left`? Takes them from `left`, and stops when none is left.
+fn has_at_most(n: &Node, left: &mut usize) -> bool {
+    let Some(rest) = left.checked_sub(1) else { return false };
+    *left = rest;
+    n.extras().mask.as_deref().is_none_or(|mask| has_at_most(&mask.art, left)) && n.children().into_iter().flatten().all(|c| has_at_most(c, left))
 }
 
 /// Does a Pathfinder effect run on `n` or on a group in it? Merge joins the shapes of equal fills, and a pinned gradient
@@ -426,15 +451,8 @@ type ChangePart<'a> = dyn FnMut(&Arc<Node>, bool) -> Option<Arc<Node>> + 'a;
 fn with_items(n: &Node, masks: &mut LastArt, change: &mut ChangeItem<'_>) -> Option<Node> {
     let out = with_own_items(n, change);
     with_parts(n, out, &mut |art, is_mask| {
-        let made = Arc::new(with_items(art, masks, change)?);
-        if !is_mask {
-            return Some(made);
-        }
-        let last = masks.entry(address(art)).or_insert_with(|| made.clone());
-        if *last != made {
-            *last = made;
-        }
-        Some(last.clone())
+        let made = with_items(art, masks, change)?;
+        Some(if is_mask { shared(masks, art, made) } else { Arc::new(made) })
     })
 }
 
