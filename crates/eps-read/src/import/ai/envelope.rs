@@ -4117,6 +4117,7 @@ mod tests {
             let map = EnvelopeMap::new(&content, kind, Affine::IDENTITY, EnvelopeOptions::NEW).unwrap();
             let to_grid = Affine::scale_non_uniform(scale.0, scale.1);
             let m = GradientMesh::from_surface(4, 4, &|u, v| to_grid * map.at(u, v), &|_, _| Color::BLACK);
+            drop(map);
             let (points, handles) = m.points.iter().map(|q| (q.p, q.handles)).unzip();
             **grid = EnvelopeKind::Mesh { rows: 4, cols: 4, points, handles };
             assert!(onto_grid(&content, kind, EnvelopeOptions::NEW, grid).is_some(), "{style} {scale:?}");

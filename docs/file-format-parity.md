@@ -450,7 +450,9 @@ private editing data. VectorCraft:
   with y down. An envelope around a stroke that the data holds as a filled outline (one with a gradient before version 16,
   one outside its path or one with a brush, for example) is written as its art, with a warning, when that outline
   reaches past the box the envelope maps from. A scaled warp that keeps its stroke weight is written as its art too when
-  it holds such a stroke.
+  it holds such a stroke. With other strokes, along the edge of its contents or inside them, it is written live, with its
+  contents at the size at which the strokes reach as far past them as the warp's box does, or as its art when no size
+  between a thousandth and a thousand times theirs does that.
   Point type, area type (with its rows, columns,
   gutters, inset up to 10,000 pt and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
