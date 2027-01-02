@@ -44,6 +44,7 @@ fn extras_are_written_flat_in_order() {
         e.warp_piece = true;
         e.warp_outline = Some([[-0.125, 0.0], [0.5, 0.0], [0.5, 0.75]]);
         e.clip_pieces = true;
+        e.placement_clip = true;
     }
     /// The top-level keys of a JSON object, in the order written.
     struct Keys(Vec<String>);
@@ -98,6 +99,7 @@ fn extras_are_written_flat_in_order() {
         "warp_piece",
         "warp_outline",
         "clip_pieces",
+        "placement_clip",
     ];
     assert_eq!(keys, order);
     assert_eq!(v["filled_line"], false);

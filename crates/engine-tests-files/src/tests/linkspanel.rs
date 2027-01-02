@@ -641,7 +641,7 @@ fn a_relinked_file_follows_the_placement_options() {
     let (s, id, _d) = relinked("pl-bounds", json!({"preserve": "bounds"}));
     assert_eq!(b(&s, id), [-100.0, 0.0, 500.0, 300.0], "stretched into the bounds");
     let (s, id, _d) = relinked("pl-fit", json!({"preserve": "fit"}));
-    assert_eq!(b(&s, id), [-100.0, 50.0, 500.0, 250.0], "proportional, centred");
+    assert_eq!(b(&s, id), [-100.0, 50.0, 500.0, 250.0], "proportional, centered");
     let (s, id, _d) = relinked("pl-transforms", json!({"preserve": "transforms"}));
     assert_eq!(b(&s, id), [50.0, 100.0, 350.0, 200.0], "at the same 100%");
     let (s, id, _d) = relinked("pl-file", json!({"preserve": "fileDimensions", "align": "topLeft"}));
@@ -699,7 +699,8 @@ fn placement_options_read_set_and_round_trip() {
         json!({"ids": [id.0], "placement": {"preserve": "bounds", "align": "center", "clip": false}})
     );
     let r = run(&mut s, "links.placementOptions", json!({"preserve": "fill", "align": "topRight", "clip": true}));
-    assert_eq!(r, json!({"ids": [id.0], "placement": {"preserve": "fill", "align": "topRight", "clip": true}}));
+    let want = json!({"ids": [id.0], "placement": {"preserve": "fill", "align": "topRight", "clip": true}, "applied": []});
+    assert_eq!(r, want, "placed unstretched: nothing to apply");
     assert!(s.execute("links.placementOptions", &json!({"preserve": "stretch"})).is_err());
     assert!(s.execute("links.placementOptions", &json!({"align": "middle"})).is_err());
     // Saved and opened again.
@@ -739,4 +740,1541 @@ fn the_links_commands_are_reachable_headless() {
     // Without a document every one says why instead of failing silently.
     let mut s = Session::new();
     assert!(s.execute("links.list", &json!({})).is_err());
+}
+
+/// `r` rounded to a millionth, as `[x0, y0, x1, y1]`.
+fn corners(r: craft_geom::Rect) -> [f64; 4] {
+    [r.x0, r.y0, r.x1, r.y1].map(|v| (v * 1e6).round() / 1e6 + 0.0)
+}
+
+/// A 600×300 px file placed linked at the center of the artboard (-100, 0, 500, 300), then
+/// squeezed to half its width (50, 0, 350, 300: a 300×300 pt square) → session, id, its folder.
+fn squeezed(name: &str) -> (Session, NodeId, Folder) {
+    let dir = Folder::new(name);
+    let pic = dir.file("photo.png");
+    write(&pic, &png(600, 300, RED));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+    assert_eq!(corners(bounds(&s, id)), [50.0, 0.0, 350.0, 300.0]);
+    (s, id, dir)
+}
+
+/// Placement Options with `options` for image `id` → its answer and the image's bounds.
+fn apply(s: &mut Session, id: NodeId, options: Value) -> (Value, [f64; 4]) {
+    let mut p = options;
+    p["ids"] = json!([id.0]);
+    let r = run(s, "links.placementOptions", p);
+    (r, corners(bounds(s, id)))
+}
+
+/// The scale Link Info gives image `id` (% of its 100% size, across and down).
+fn scale_of(s: &mut Session, id: NodeId) -> [f64; 2] {
+    let i = run(s, "links.info", json!({"id": id.0}));
+    [0, 1].map(|k| (i["scale"][k].as_f64().unwrap() * 1e6).round() / 1e6)
+}
+
+/// Links panel › Placement Options applies the options at once: choosing Proportions (Fit or
+/// Fill) or File Dimensions resets a distorted placed image's proportions
+/// (https://community.adobe.com/questions-652/how-do-i-reset-a-placed-image-to-the-original-image-s-proportions-768645).
+#[test]
+fn placement_options_put_a_distorted_linked_image_back_in_proportion() {
+    let (mut s, id, _d) = squeezed("apply-fit");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!(b, [50.0, 75.0, 350.0, 225.0], "fitted inside the square, centered");
+    assert_eq!(r["applied"], json!([id.0]), "{r}");
+    assert_eq!(r.get("embedded"), None);
+    assert_eq!(scale_of(&mut s, id), [50.0, 50.0], "uniform");
+
+    let (mut s, id, _d) = squeezed("apply-fit-top");
+    assert_eq!(apply(&mut s, id, json!({"preserve": "fit", "align": "top"})).1, [50.0, 0.0, 350.0, 150.0]);
+    let (mut s, id, _d) = squeezed("apply-fit-bottom-right");
+    assert_eq!(apply(&mut s, id, json!({"preserve": "fit", "align": "bottomRight"})).1, [50.0, 150.0, 350.0, 300.0]);
+
+    let (mut s, id, _d) = squeezed("apply-fill");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fill"}));
+    assert_eq!(b, [-100.0, 0.0, 500.0, 300.0], "covers the square, centered");
+    assert_eq!(scale_of(&mut s, id), [100.0, 100.0]);
+    assert_eq!(r["applied"], json!([id.0]));
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "not clipped without Clip");
+    let (mut s, id, _d) = squeezed("apply-fill-left");
+    assert_eq!(apply(&mut s, id, json!({"preserve": "fill", "align": "left"})).1, [50.0, 0.0, 650.0, 300.0]);
+
+    let (mut s, id, _d) = squeezed("apply-file");
+    assert_eq!(apply(&mut s, id, json!({"preserve": "fileDimensions"})).1, [-100.0, 0.0, 500.0, 300.0], "the file's 100%, centered");
+    assert_eq!(scale_of(&mut s, id), [100.0, 100.0]);
+    let (mut s, id, _d) = squeezed("apply-file-top-left");
+    assert_eq!(apply(&mut s, id, json!({"preserve": "fileDimensions", "align": "topLeft"})).1, [50.0, 0.0, 650.0, 300.0]);
+}
+
+/// File Dimensions also takes the rotation off, at the art's top left; Fit keeps it and scales
+/// the image uniformly.
+#[test]
+fn placement_options_on_a_rotated_image() {
+    let (mut s, id, _d) = squeezed("apply-rotated-file");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    let before = bounds(&s, id);
+    let (_, b) = apply(&mut s, id, json!({"preserve": "fileDimensions", "align": "topLeft"}));
+    let o = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
+    assert_eq!(b, [o(before.x0), o(before.y0), o(before.x0 + 600.0), o(before.y0 + 300.0)]);
+    let i = run(&mut s, "links.info", json!({"id": id.0}));
+    assert!(close(i["rotation"].as_f64().unwrap(), 0.0), "{i}");
+    assert!(close(box_angle(&s, id), 0.0), "the selection box is upright too: {}", box_angle(&s, id));
+
+    let (mut s, id, _d) = squeezed("apply-rotated-fit");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    apply(&mut s, id, json!({"preserve": "fit"}));
+    let i = run(&mut s, "links.info", json!({"id": id.0}));
+    assert!(close(i["rotation"].as_f64().unwrap(), 30.0), "{i}");
+    let [sx, sy] = scale_of(&mut s, id);
+    assert!(close(sx, 50.0) && close(sy, 50.0), "{sx} {sy}");
+    assert!(close(box_angle(&s, id), 30.0), "the selection box stays turned with it: {}", box_angle(&s, id));
+}
+
+/// File Dimensions puts a rotated image upright, and its selection box with it, also when the box had been reset: with
+/// Placement Options, a relink and an update, with the clip group of the file's clipping path, and in a symbol. Fit
+/// keeps the rotation, and a box that was reset stays so.
+#[test]
+fn file_dimensions_puts_a_selection_box_that_was_reset_upright() {
+    let reset = |s: &mut Session| {
+        run(s, "object.rotate", json!({"angle": 30}));
+        run(s, "object.resetBoundingBox", json!({}));
+    };
+    for (how, preserve) in [("options", "fileDimensions"), ("relink", "fileDimensions"), ("options", "fit"), ("relink", "fit")] {
+        let (mut s, id, d) = squeezed("reset-box");
+        reset(&mut s);
+        assert!(close(box_angle(&s, id), 0.0));
+        write(&d.file("other.png"), &png(300, 300, BLUE));
+        if how == "relink" {
+            relink(&mut s, id, &d.file("other.png"), Some(preserve));
+        } else {
+            apply(&mut s, id, json!({"preserve": preserve}));
+        }
+        let turned = run(&mut s, "links.info", json!({"id": id.0}))["rotation"].as_f64().unwrap();
+        assert!(close(turned, if preserve == "fit" { 30.0 } else { 0.0 }), "{how}, {preserve}: {turned}");
+        assert!(close(box_angle(&s, id), 0.0), "{how}, {preserve}: {}", box_angle(&s, id));
+    }
+
+    let dir = Folder::new("reset-box-dcs");
+    write(&dir.file("pic.eps"), &dcs_file());
+    for how in ["options", "relink"] {
+        let mut s = session();
+        let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+        let id = placed_image(&s, &placed);
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        reset(&mut s);
+        if how == "relink" {
+            relink(&mut s, id, &dir.file("pic.eps"), Some("fileDimensions"));
+        } else {
+            apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+        }
+        let path = s.doc().unwrap().doc.node(group).unwrap().clipping_path().unwrap().id;
+        let boxes = [id, group, path].map(|n| box_angle(&s, n));
+        assert!(boxes.iter().all(|b| close(*b, 0.0)), "{how}: {boxes:?}");
+    }
+
+    let (mut s, _, d) = squeezed("reset-box-symbol");
+    reset(&mut s);
+    write(&d.file("other.png"), &png(300, 300, BLUE));
+    run(&mut s, "symbol.new", json!({"name": "Turned"}));
+    let inner = linked_in_symbol(&s);
+    relink(&mut s, inner, &d.file("other.png"), Some("fileDimensions"));
+    let doc = &s.doc().unwrap().doc;
+    let mut angle = None;
+    doc.symbols.iter().for_each(|sym| sym.art.walk(&mut |n| angle = if n.id == inner { Some(n.bbox_angle) } else { angle }));
+    assert!(close(angle.unwrap(), 0.0), "{angle:?}");
+}
+
+/// Transforms keeps a sheared image's axes, and so its slanted clip: each larger file it is relinked to is clipped by
+/// the one clip group, in the layers and in a symbol, also after a file with a clipping path of its own.
+#[test]
+fn relinks_of_a_sheared_image_keep_one_clip_group() {
+    for nested in [false, true] {
+        for files in [&["larger.png", "largest.png"][..], &["larger.png", "pic.eps", "largest.png"]] {
+            let case = format!("nested {nested}, {files:?}");
+            let (mut s, mut id, d) = squeezed("sheared-relinks");
+            write(&d.file("larger.png"), &png(900, 450, BLUE));
+            write(&d.file("largest.png"), &png(1200, 600, RED));
+            write(&d.file("pic.eps"), &dcs_file());
+            run(&mut s, "object.shear", json!({"angle": 20}));
+            apply(&mut s, id, json!({"preserve": "transforms", "clip": true}));
+            if nested {
+                run(&mut s, "select.set", json!({"ids": [id.0]}));
+                run(&mut s, "symbol.new", json!({"name": "Sheared"}));
+                id = linked_in_symbol(&s);
+            }
+            // The clipping paths of Clip to Bounding Box's clip groups around the image.
+            let clips = |s: &Session| -> Vec<craft_geom::PathData> {
+                if nested {
+                    return symbol_clips(s, "Sheared", id).into_iter().filter(|(_, ours)| *ours).map(|(path, _)| path).collect();
+                }
+                let doc = &s.doc().unwrap().doc;
+                let groups = std::iter::successors(doc.parent_of(id), |g| doc.parent_of(*g)).map(|g| doc.node(g).unwrap());
+                groups.filter(|g| g.extras().placement_clip).map(|g| g.clipping_path().unwrap().path_data().unwrap().clone()).collect()
+            };
+            let mut first = None;
+            for file in files {
+                relink(&mut s, id, &d.file(file), None);
+                let now = clips(&s);
+                assert_eq!(now.len(), 1, "{case}: {file}");
+                let first = first.get_or_insert_with(|| now[0].clone());
+                assert_eq!(&now[0], first, "{case}: {file} leaves the clip where it is");
+            }
+        }
+    }
+}
+
+/// The angle of the selection box of object `id` of `s`.
+fn box_angle(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().doc.node(id).unwrap().bbox_angle
+}
+
+/// An update and a relink that put a rotated image upright turn its selection box with it, and the clip group a file's
+/// clipping path draws it through.
+#[test]
+fn a_file_read_at_file_dimensions_turns_the_selection_box() {
+    let (mut s, id, d) = squeezed("update-rotated");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.placement.preserve = vectorcraft_doc::links::Preserve::FileDimensions;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(close(box_angle(&s, id), 30.0));
+    write(&d.file("photo.png"), &png(300, 300, BLUE));
+    run(&mut s, "links.update", json!({}));
+    assert!(close(box_angle(&s, id), 0.0), "{}", box_angle(&s, id));
+
+    let dir = Folder::new("rotated-dcs");
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+    let id = placed_image(&s, &placed);
+    let group = clip_group_of(&s, id);
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    assert!(close(box_angle(&s, group), 30.0));
+    apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert!(close(box_angle(&s, id), 0.0) && close(box_angle(&s, group), 0.0), "{} {}", box_angle(&s, id), box_angle(&s, group));
+}
+
+/// A file of other proportions read into the same bounds leaves the selection box as it was: the art doesn't turn,
+/// though its pixels are scaled another way. So it is for one that is fitted into them.
+#[test]
+fn a_file_of_other_proportions_leaves_the_selection_box() {
+    for preserve in [vectorcraft_doc::links::Preserve::Bounds, vectorcraft_doc::links::Preserve::Fit] {
+        for reset in [false, true] {
+            let (mut s, id, d) = squeezed("relink-proportions");
+            run(&mut s, "object.rotate", json!({"angle": 30}));
+            if reset {
+                run(&mut s, "object.resetBoundingBox", json!({}));
+            }
+            s.edit("t", |d, _| {
+                if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                    im.placement.preserve = preserve;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before = box_angle(&s, id);
+            assert!(close(before, if reset { 0.0 } else { 30.0 }), "{before}");
+            write(&d.file("tall.png"), &png(300, 900, BLUE));
+            run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("tall.png")}));
+            assert!(close(box_angle(&s, id), before), "{preserve:?}, reset {reset}: {}", box_angle(&s, id));
+        }
+    }
+}
+
+/// Bounds and Transforms move nothing: the file is the one shown, in the same bounds at the same
+/// scale. Nor does choosing Fit again once the image is in proportion.
+#[test]
+fn placement_options_that_keep_the_art_move_nothing() {
+    for preserve in ["bounds", "transforms"] {
+        let (mut s, id, _d) = squeezed(&format!("apply-{preserve}"));
+        let xf = image(&s, id).xf;
+        let (r, b) = apply(&mut s, id, json!({"preserve": preserve, "align": "topLeft", "clip": true}));
+        assert_eq!((b, r["applied"].clone()), ([50.0, 0.0, 350.0, 300.0], json!([])), "{preserve}");
+        assert_eq!(image(&s, id).xf, xf, "{preserve}: exactly where it was");
+        assert_eq!(image(&s, id).placement.preserve.id(), preserve, "but the option is set");
+    }
+    let (mut s, id, _d) = squeezed("apply-twice");
+    apply(&mut s, id, json!({"preserve": "fit"}));
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 75.0, 350.0, 225.0], json!([])));
+}
+
+/// Applying Placement Options is one undo step: the image's place and its options come back.
+#[test]
+fn applying_placement_options_is_one_undo_step() {
+    let (mut s, id, _d) = squeezed("apply-undo");
+    let before = image(&s, id);
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(image(&s, id), before);
+    assert_eq!(corners(bounds(&s, id)), [50.0, 0.0, 350.0, 300.0]);
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "the clip group goes too");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(corners(bounds(&s, id)), [-100.0, 0.0, 500.0, 300.0]);
+}
+
+/// Nothing is read: an image whose file is gone (showing its saved preview) is placed again from
+/// what it holds.
+#[test]
+fn placement_options_apply_with_the_file_missing() {
+    let (mut s, id, d) = squeezed("apply-missing");
+    let doc_path = d.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(d.file("photo.png")).unwrap();
+    let opened = open(&mut s, &doc_path);
+    assert_eq!(opened["missingLinks"].as_array().map(Vec::len), Some(1), "{opened}");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 75.0, 350.0, 225.0], json!([id.0])));
+    assert_eq!(run(&mut s, "links.info", json!({"id": id.0}))["status"], "missing");
+}
+
+/// A preview doesn't keep its file's resolution, so with the file missing File Dimensions leaves
+/// the image in place (answered as `previewing`) rather than size it at 72 ppi; Fit and Fill, which
+/// need only its proportions, still apply. With the file read, File Dimensions honors its 300 ppi.
+#[test]
+fn file_dimensions_waits_for_a_missing_file() {
+    // 600 × 300 px at 300 ppi: 144 × 72 pt at 100%, placed centered on (200, 150) and squeezed
+    // to a 72 pt square.
+    let squeezed_300 = |name: &str| {
+        let dir = Folder::new(name);
+        let pic = dir.file("photo.png");
+        write(&pic, &crate::cmd::fileio::ppi::with_png_resolution(&png(600, 300, RED), (300.0, 300.0)));
+        let mut s = session();
+        let id = place(&mut s, &pic);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+        assert_eq!(corners(bounds(&s, id)), [164.0, 114.0, 236.0, 186.0]);
+        (s, id, dir)
+    };
+    let (mut s, id, _d) = squeezed_300("apply-file-300");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert_eq!((b, r["applied"].clone(), r.get("previewing")), ([128.0, 114.0, 272.0, 186.0], json!([id.0]), None), "{r}");
+
+    let (mut s, id, d) = squeezed_300("apply-file-300-missing");
+    let doc_path = d.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(d.file("photo.png")).unwrap();
+    let opened = open(&mut s, &doc_path);
+    assert_eq!(opened["missingLinks"].as_array().map(Vec::len), Some(1), "{opened}");
+    let xf = image(&s, id).xf;
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert_eq!((b, r["applied"].clone(), r["previewing"].clone()), ([164.0, 114.0, 236.0, 186.0], json!([]), json!([id.0])), "{r}");
+    assert_eq!(r["warning"], "File Dimensions needs the linked file. Relink or update it first.");
+    assert_eq!(image(&s, id).xf, xf, "exactly where it was");
+    assert_eq!(image(&s, id).placement.preserve.id(), "fileDimensions", "but the option is set");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((b, r["applied"].clone(), r.get("previewing")), ([164.0, 132.0, 236.0, 168.0], json!([id.0]), None), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fill"}));
+    assert_eq!((b, r["applied"].clone()), ([128.0, 114.0, 272.0, 186.0], json!([id.0])), "{r}");
+}
+
+/// Placement Options are for linked files: an embedded image keeps its place, and its options are
+/// set for when it is relinked.
+#[test]
+fn an_embedded_image_keeps_its_place() {
+    let dir = Folder::new("apply-embedded");
+    let pic = dir.file("photo.png");
+    write(&pic, &png(600, 300, RED));
+    let mut s = session();
+    let id = place_embedded(&mut s, &pic);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+    let before = corners(bounds(&s, id));
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((b, r["applied"].clone(), r["embedded"].clone()), (before, json!([]), json!([id.0])));
+    assert_eq!(r["warning"], "Embedded images only keep their Placement Options for when they are relinked.");
+    assert_eq!(image(&s, id).placement.preserve, vectorcraft_doc::links::Preserve::Fit);
+}
+
+/// Clip to Bounding Box clips art that now overflows to its old bounds, in a clip group of its
+/// own; applied again it adds nothing.
+#[test]
+fn clip_to_bounding_box_clips_the_filled_image() {
+    let (mut s, id, _d) = squeezed("apply-clip");
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    assert_eq!((b, r["applied"].clone()), ([-100.0, 0.0, 500.0, 300.0], json!([id.0])));
+    let clip_group = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
+        (g.id, g.children().unwrap().len(), corners(g.clipping_path().expect("a clip group").geometric_bounds().unwrap()))
+    };
+    let (group, n, clip) = clip_group(&s);
+    assert_eq!((n, clip), (2, [50.0, 0.0, 350.0, 300.0]), "clipped to the square it was squeezed into");
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    assert_eq!((clip_group(&s).0, r["applied"].clone()), (group, json!([])), "no second clip group");
+}
+
+/// The rectangle of the clip group holding just image `id` of `s`, as [`corners`].
+fn own_clip(s: &Session, id: NodeId) -> [f64; 4] {
+    let doc = &s.doc().unwrap().doc;
+    let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
+    assert_eq!(g.children().unwrap().len(), 2);
+    corners(g.clipping_path().expect("a clip group").geometric_bounds().unwrap())
+}
+
+/// Once Clip to Bounding Box clips a filled image, its clip's rectangle is the bounds the options
+/// place it in: a new alignment moves the image within it, and Fit fits it inside.
+#[test]
+fn a_clipped_image_is_placed_in_its_clip() {
+    let (mut s, id, _d) = squeezed("apply-clip-align");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let (r, b) = apply(&mut s, id, json!({"align": "left"}));
+    assert_eq!((b, r["applied"].clone(), own_clip(&s, id)), ([50.0, 0.0, 650.0, 300.0], json!([id.0]), [50.0, 0.0, 350.0, 300.0]));
+    let (_, b) = apply(&mut s, id, json!({"align": "right"}));
+    assert_eq!((b, own_clip(&s, id)), ([-250.0, 0.0, 350.0, 300.0], [50.0, 0.0, 350.0, 300.0]));
+    let (_, b) = apply(&mut s, id, json!({"preserve": "fit", "align": "center"}));
+    assert_eq!((b, own_clip(&s, id)), ([50.0, 75.0, 350.0, 225.0], [50.0, 0.0, 350.0, 300.0]), "fitted inside the clip");
+}
+
+/// A clipped, filled image whose file changes fills its clip again: the clip keeps its rectangle.
+#[test]
+fn a_clipped_image_updates_in_its_clip() {
+    let (mut s, id, d) = squeezed("apply-clip-update");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    write(&d.file("photo.png"), &png(300, 600, RED));
+    assert_eq!(run(&mut s, "links.update", json!({})), json!({"updated": [id.0], "missing": []}));
+    assert_eq!((corners(bounds(&s, id)), own_clip(&s, id)), ([50.0, -150.0, 350.0, 450.0], [50.0, 0.0, 350.0, 300.0]));
+}
+
+/// Transforms keeps a clipped image where it is when its file changes, and its clip as it was.
+#[test]
+fn a_clipped_image_keeps_its_place_and_clip_with_transforms() {
+    let (mut s, id, d) = squeezed("apply-clip-transforms");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let (r, b) = apply(&mut s, id, json!({"align": "left"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 0.0, 650.0, 300.0], json!([id.0])));
+    let (r, b) = apply(&mut s, id, json!({"preserve": "transforms", "align": "center"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 0.0, 650.0, 300.0], json!([])));
+    write(&d.file("photo.png"), &png(600, 300, BLUE));
+    run(&mut s, "links.update", json!({}));
+    assert_eq!((corners(bounds(&s, id)), own_clip(&s, id)), ([50.0, 0.0, 650.0, 300.0], [50.0, 0.0, 350.0, 300.0]), "the same size: unmoved");
+    // A bigger file at the same scale, centered on the art's own bounds: the clip isn't widened.
+    write(&d.file("photo.png"), &png(1200, 600, RED));
+    run(&mut s, "links.update", json!({}));
+    assert_eq!((corners(bounds(&s, id)), own_clip(&s, id)), ([-250.0, -150.0, 950.0, 450.0], [50.0, 0.0, 350.0, 300.0]));
+}
+
+/// The clipping path of the clip group holding image `id` of `s` (with whether Clip to Bounding
+/// Box made it) and the clip groups between it and its layer.
+fn clips_around(s: &Session, id: NodeId) -> (craft_geom::PathData, bool, usize) {
+    let doc = &s.doc().unwrap().doc;
+    let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
+    let NodeKind::Path { path, .. } = &g.clipping_path().expect("a clip group").kind else { panic!("no clipping path") };
+    let mut depth = 0;
+    let mut at = id;
+    while let Some(p) = doc.parent_of(at) {
+        if matches!(doc.node(p).unwrap().kind, NodeKind::Group { clip: true, .. }) {
+            depth += 1;
+        }
+        at = p;
+    }
+    (path.clone(), g.extras().placement_clip, depth)
+}
+
+/// A rectangle the user clips a linked image with is the user's crop, not Clip to Bounding Box's
+/// clip, even with Clip on: Placement Options and an update place the image in its own bounds and
+/// never reshape the crop.
+#[test]
+fn a_rectangular_crop_the_user_made_is_left_alone() {
+    let (mut s, id, d) = squeezed("apply-user-crop");
+    apply(&mut s, id, json!({"preserve": "fit", "clip": true}));
+    assert_eq!(corners(bounds(&s, id)), [50.0, 75.0, 350.0, 225.0], "in proportion, nothing to clip");
+    let crop = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 75, "width": 100, "height": 100}));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [crop["id"], id.0]}));
+    let (path, ours, _) = clips_around(&s, id);
+    assert!(!ours);
+    let (r, b) = apply(&mut s, id, json!({"align": "topLeft"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 75.0, 350.0, 225.0], json!([])), "placed in its own bounds, not the crop");
+    write(&d.file("photo.png"), &png(600, 600, RED));
+    run(&mut s, "links.update", json!({}));
+    assert_eq!(corners(bounds(&s, id)), [50.0, 75.0, 200.0, 225.0], "fitted to its own bounds");
+    assert_eq!(clips_around(&s, id), (path, false, 1), "the crop as drawn");
+}
+
+/// An update that clips an image inside a mask the user drew gives it a clip group of its own, as
+/// OK does; the mask keeps its shape, and the next update reshapes only that clip group.
+#[test]
+fn an_update_never_reshapes_a_mask_the_user_drew() {
+    let (mut s, id, d) = squeezed("update-mask");
+    let mask = NodeId(run(&mut s, "shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200}))["id"].as_u64().unwrap());
+    run(&mut s, "object.clippingMask.make", json!({"ids": [mask.0, id.0]}));
+    let ellipse = |s: &Session| match &s.doc().unwrap().doc.node(mask).unwrap().kind {
+        NodeKind::Path { path, .. } => path.clone(),
+        k => panic!("not a path: {k:?}"),
+    };
+    let drawn = ellipse(&s);
+    // Fill and Clip set without applying them, then a wider file comes in.
+    let o = PlacementOptions { preserve: vectorcraft_doc::links::Preserve::Fill, clip: true, ..Default::default() };
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.placement = o;
+        }
+        Ok(())
+    })
+    .unwrap();
+    write(&d.file("photo.png"), &png(900, 300, RED));
+    run(&mut s, "links.update", json!({}));
+    let (clip, ours, depth) = clips_around(&s, id);
+    assert_eq!((corners(clip.bounds().unwrap()), ours, depth), ([50.0, 0.0, 350.0, 300.0], true, 2), "a clip group of its own inside the mask");
+    assert_eq!(ellipse(&s), drawn, "the mask keeps its shape");
+    write(&d.file("photo.png"), &png(1200, 300, BLUE));
+    run(&mut s, "links.update", json!({}));
+    let (clip, ours, depth) = clips_around(&s, id);
+    assert_eq!((corners(clip.bounds().unwrap()), ours, depth), ([50.0, 0.0, 350.0, 300.0], true, 2), "no third clip");
+    assert_eq!(ellipse(&s), drawn);
+}
+
+/// The clip groups around image `inner` in symbol `name`'s art, outermost first: each one's
+/// clipping path and whether it is Clip to Bounding Box's own.
+fn symbol_clips(s: &Session, name: &str, inner: NodeId) -> Vec<(craft_geom::PathData, bool)> {
+    fn walk(n: &vectorcraft_doc::Node, inner: NodeId, out: &mut Vec<(craft_geom::PathData, bool)>) -> bool {
+        if n.id == inner {
+            return true;
+        }
+        let Some(children) = n.children() else { return false };
+        for c in children {
+            let at = out.len();
+            if let Some(NodeKind::Path { path, clipping: true, .. }) = n.clipping_path().map(|c| &c.kind) {
+                out.push((path.clone(), n.extras().placement_clip));
+            }
+            if walk(c, inner, out) {
+                return true;
+            }
+            out.truncate(at);
+        }
+        false
+    }
+    let doc = &s.doc().unwrap().doc;
+    let sym = doc.symbols.iter().find(|y| y.name == name).unwrap();
+    let mut out = vec![];
+    assert!(walk(&sym.art, inner, &mut out), "the image is in the symbol");
+    out
+}
+
+/// Outside the layers too (a symbol's art), an update that clips an image inside a mask the user
+/// drew gives it a clip group of its own, marked as Clip to Bounding Box's, and never reshapes the
+/// mask; the next update reshapes only that clip group.
+#[test]
+fn an_update_in_a_symbol_never_reshapes_a_mask_the_user_drew() {
+    let (mut s, id, d) = squeezed("update-mask-symbol");
+    let mask = run(&mut s, "shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200}))["id"].clone();
+    run(&mut s, "object.clippingMask.make", json!({"ids": [mask, id.0]}));
+    // An ellipse: its anchors have handles, a rectangle's none.
+    let curved = |p: &craft_geom::PathData| p.anchors().any(|(_, _, a)| a.h_in != a.p);
+    let o = PlacementOptions { preserve: vectorcraft_doc::links::Preserve::Fill, clip: true, ..Default::default() };
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.placement = o;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let group = s.doc().unwrap().doc.parent_of(id).unwrap();
+    run(&mut s, "symbol.new", json!({"name": "Masked", "ids": [group.0]}));
+    let mut inner = None;
+    s.doc().unwrap().doc.symbols.iter().find(|y| y.name == "Masked").unwrap().art.walk(&mut |n: &vectorcraft_doc::Node| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            inner = Some(n.id);
+        }
+    });
+    let inner = inner.expect("the image in the symbol");
+    assert_eq!(symbol_clips(&s, "Masked", inner).len(), 1, "the mask alone");
+    write(&d.file("photo.png"), &png(900, 300, RED));
+    run(&mut s, "links.update", json!({}));
+    let clips = symbol_clips(&s, "Masked", inner);
+    assert_eq!(clips.len(), 2, "a clip group of its own inside the mask");
+    assert!(!clips[0].1 && clips[1].1, "the mask is the user's, the inner group Clip to Bounding Box's: {clips:?}");
+    assert!(curved(&clips[0].0) && !curved(&clips[1].0), "the mask keeps its shape: {clips:?}");
+    write(&d.file("photo.png"), &png(1200, 300, BLUE));
+    run(&mut s, "links.update", json!({}));
+    let again = symbol_clips(&s, "Masked", inner);
+    assert_eq!(again.len(), 2, "no third clip");
+    assert!(curved(&again[0].0) && again[1].1, "the mask keeps its shape: {again:?}");
+}
+
+/// Turning Clip off lets the art out of the clip group Clip to Bounding Box made, in one undo step.
+#[test]
+fn clip_off_lets_the_art_go() {
+    let (mut s, id, _d) = squeezed("apply-clip-off");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let (r, b) = apply(&mut s, id, json!({"clip": false}));
+    assert_eq!((b, r["applied"].clone()), ([-100.0, 0.0, 500.0, 300.0], json!([id.0])));
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "unclipped");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(clips_around(&s, id).1, "clipped again");
+}
+
+/// OK with the options as they were and nothing to move records no undo step.
+#[test]
+fn placement_options_that_change_nothing_leave_no_undo_step() {
+    let (mut s, id, _d) = squeezed("apply-no-op");
+    apply(&mut s, id, json!({"preserve": "fit"}));
+    let steps = s.doc().unwrap().history.undo.len();
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fit", "align": "center", "clip": false}));
+    assert_eq!(r["applied"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed");
+    apply(&mut s, id, json!({"align": "top"}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// File Dimensions on a rotated image Clip to Bounding Box has clipped: the art comes back at 100%,
+/// unrotated, and stays in the same clip group, its rectangle turned with the old bounds.
+#[test]
+fn file_dimensions_keeps_a_rotated_clip() {
+    let (mut s, id, _d) = squeezed("apply-rotated-clip");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let (clip, ours, depth) = clips_around(&s, id);
+    assert!(ours && depth == 1);
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert_eq!(r["applied"], json!([id.0]));
+    let i = run(&mut s, "links.info", json!({"id": id.0}));
+    assert!(close(i["rotation"].as_f64().unwrap(), 0.0), "{i}");
+    assert_eq!(scale_of(&mut s, id), [100.0, 100.0]);
+    assert_eq!(clips_around(&s, id), (clip, true, 1), "the same clip, not a second");
+}
+
+/// Fit takes a shear off as well as a stretch: the image comes back square-cornered, in
+/// proportion.
+#[test]
+fn fit_takes_a_shear_off() {
+    let (mut s, id, _d) = squeezed("apply-shear");
+    let xf = image(&s, id).xf * craft_geom::Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.xf = xf;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!(r["applied"], json!([id.0]));
+    let [a, b, c, d, ..] = image(&s, id).xf.as_coeffs();
+    assert!(close(a * c + b * d, 0.0), "square corners: {:?}", image(&s, id).xf);
+    assert!(close(a.hypot(b), c.hypot(d)), "in proportion: {:?}", image(&s, id).xf);
+}
+
+/// The clip group holding image `id` of `s`.
+fn clip_group_of(s: &Session, id: NodeId) -> NodeId {
+    s.doc().unwrap().doc.parent_of(id).unwrap()
+}
+
+/// Clip off keeps what the clip group carries besides the clip: one given an opacity stays, a
+/// plain group without its clipping path.
+#[test]
+fn clip_off_keeps_the_groups_opacity() {
+    let (mut s, id, _d) = squeezed("apply-clip-off-opacity");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let g = clip_group_of(&s, id);
+    s.edit("t", |d, _| {
+        d.node_mut(g).unwrap().opacity = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    let (r, _) = apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(r["applied"], json!([id.0]));
+    let doc = &s.doc().unwrap().doc;
+    let group = doc.node(g).unwrap();
+    assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{group:?}");
+    assert_eq!((group.opacity, group.extras().placement_clip), (0.5, false));
+}
+
+/// A clip group Clip to Bounding Box made is the user's once released: made a clipping mask again
+/// around a shape the user drew, Clip off and an update leave it.
+#[test]
+fn a_released_placement_clip_is_the_users() {
+    let (mut s, id, d) = squeezed("apply-released-clip");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let g = clip_group_of(&s, id);
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "object.clippingMask.release", json!({}));
+    assert!(!s.doc().unwrap().doc.node(g).unwrap().extras().placement_clip);
+    // Clipping again, with the user's ellipse for its path (as the Layers panel's clip toggle does).
+    let ellipse = craft_geom::shapes::ellipse(craft_geom::Rect::new(100.0, 50.0, 300.0, 250.0));
+    s.edit("t", |doc, _| {
+        let c = doc.node(g).unwrap().children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::Path { .. })).unwrap().id;
+        if let NodeKind::Path { path, clipping, .. } = &mut doc.node_mut(c).unwrap().kind {
+            (*path, *clipping) = (ellipse.clone(), true);
+        }
+        doc.node_mut(g).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(clip_group_of(&s, id), g, "the user's mask stays");
+    write(&d.file("photo.png"), &png(900, 300, RED));
+    run(&mut s, "links.update", json!({}));
+    let doc = &s.doc().unwrap().doc;
+    let NodeKind::Path { path, .. } = &doc.node(g).unwrap().clipping_path().unwrap().kind else { panic!() };
+    assert_eq!(*path, ellipse, "never reshaped");
+}
+
+/// After File Dimensions has unrotated a clipped image, its clip, still turned with the old bounds,
+/// is still its clip: a new alignment moves the art in it, and a bigger file is clipped by it.
+#[test]
+fn a_rotated_clip_stays_the_images_after_file_dimensions() {
+    let (mut s, id, d) = squeezed("apply-rotated-clip-later");
+    run(&mut s, "object.rotate", json!({"angle": 45}));
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    let (clip, _, _) = clips_around(&s, id);
+    let box_ = clip.bounds().unwrap();
+    let (r, b) = apply(&mut s, id, json!({"align": "topLeft"}));
+    assert_eq!(r["applied"], json!([id.0]));
+    assert_eq!([b[0], b[1]], corners(box_)[..2], "at the clip's bounding box's top left");
+    write(&d.file("photo.png"), &png(1200, 600, RED));
+    run(&mut s, "links.update", json!({}));
+    assert_eq!(clips_around(&s, id), (clip, true, 1), "the rotated clip, not the art's own rectangle");
+}
+
+/// File Dimensions centers a sheared image in the bounding box of the art as it was placed.
+#[test]
+fn file_dimensions_centers_a_sheared_image_in_its_bounding_box() {
+    let (mut s, id, _d) = squeezed("apply-shear-file");
+    let before = bounds(&s, id);
+    let xf = image(&s, id).xf * craft_geom::Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.xf = xf;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let sheared = bounds(&s, id);
+    assert!(sheared.width() > before.width());
+    let (_, b) = apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    let mid = |r: [f64; 4]| [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+    assert_eq!(mid(b), mid(corners(sheared)));
+}
+
+/// A clip group that an export asset, a saved selection or a variable names stays as a plain group with
+/// Clip off, so what names it goes on doing so, also with a relink. Without them the group goes. Either way, what was
+/// selected stays selected: the group, or the image in its place.
+#[test]
+fn clip_off_keeps_a_group_that_something_names() {
+    for named in ["nothing", "asset", "selection", "variable"] {
+        for relinked in [false, true] {
+            let case = format!("{named}, relinked {relinked}");
+            let (mut s, id, d) = squeezed("apply-clip-off-named");
+            write(&d.file("wide.png"), &png(900, 300, BLUE));
+            apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+            let g = clip_group_of(&s, id);
+            match named {
+                "asset" => drop(run(&mut s, "assets.add", json!({"ids": [g.0], "name": "Photo"}))),
+                _ => s
+                    .edit("t", |d, _| {
+                        if named == "selection" {
+                            d.saved_selections = vec![vectorcraft_doc::SavedSelection { name: "Photo".into(), objects: vec![g] }].into();
+                        }
+                        if named == "variable" {
+                            d.variables.variables.push(vectorcraft_doc::variables::Variable {
+                                name: "Shown".into(),
+                                kind: vectorcraft_doc::variables::VariableKind::Visibility,
+                            });
+                            d.variables.bindings.insert(g, ["Shown".to_string()].into());
+                        }
+                        Ok(())
+                    })
+                    .unwrap(),
+            }
+            run(&mut s, "select.set", json!({"ids": [g.0]}));
+            if relinked {
+                s.edit("t", |d, _| {
+                    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("an image") };
+                    im.placement.clip = false;
+                    Ok(())
+                })
+                .unwrap();
+                relink(&mut s, id, &d.file("wide.png"), None);
+            } else {
+                apply(&mut s, id, json!({"clip": false}));
+            }
+            let st = s.doc().unwrap();
+            let group = st.doc.node(g);
+            assert_eq!(group.is_some(), named != "nothing", "{case}");
+            if let Some(group) = group {
+                assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{case}: {group:?}");
+            }
+            assert_eq!(st.selection.objects, [if group.is_some() { g } else { id }], "{case}");
+            match named {
+                "asset" => assert_eq!(st.doc.assets[0].nodes, [g], "{case}"),
+                "selection" => assert_eq!(st.doc.saved_selections[0].objects, [g], "{case}"),
+                "variable" => assert!(st.doc.variables.bindings.contains_key(&g), "{case}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// After Clip off the image is the key object that its clip group was.
+#[test]
+fn clip_off_makes_the_image_the_key_object() {
+    let (mut s, id, _d) = squeezed("apply-clip-off-both-selected");
+    let other = run(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let g = clip_group_of(&s, id);
+    s.edit("t", |_, sel| {
+        sel.set([g, NodeId(other)]);
+        sel.key = Some(g);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "clip": false}));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!((&sel.objects[..], sel.key), (&[id, NodeId(other)][..], Some(id)));
+}
+
+/// Clip off on the clip group isolation mode is in ends isolation mode.
+#[test]
+fn clip_off_ends_isolating_its_group() {
+    let (mut s, id, _d) = squeezed("apply-clip-off-isolated");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let g = clip_group_of(&s, id);
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    run(&mut s, "object.isolate", json!({}));
+    assert_eq!(s.doc().unwrap().isolation, Some(g));
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+/// Far from the origin a clip a little wider than the bounds is still not the bounds' rectangle,
+/// and a thin image's overflow across its short side is still an overflow.
+#[test]
+fn clip_tolerances_follow_the_art_not_its_place() {
+    let (mut s, id, _d) = squeezed("apply-far");
+    run(&mut s, "object.move", json!({"dx": 8000, "dy": 0}));
+    let r = run(&mut s, "shape.rectangle", json!({"x": 8049.996, "y": 0, "width": 300.008, "height": 300}));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [r["id"], id.0]}));
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let (clip, ours, depth) = clips_around(&s, id);
+    assert_eq!((corners(clip.bounds().unwrap()), ours, depth), ([8050.0, 0.0, 8350.0, 300.0], true, 2), "a clip of its own inside");
+}
+
+/// An image changed by Free Distort keeps its corners: the options are kept for a relink, and it is
+/// not among the ids applied.
+#[test]
+fn a_distorted_image_keeps_its_corners() {
+    let (mut s, id, _d) = squeezed("apply-distorted");
+    run(&mut s, "object.distort", json!({"corners": [[150, 50], [250, 50], [300, 250], [100, 250]]}));
+    assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
+    let before = image(&s, id).xf;
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    assert_eq!((&r["applied"], &r["placement"]["preserve"]), (&json!([]), &json!("fill")));
+    assert_eq!(image(&s, id).xf, before);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
+}
+
+/// A clip group the image is already in isn't reshaped: a mask the user drew stays as drawn and
+/// the image gets a clip group of its own inside it; without Clip, the mask is left alone.
+#[test]
+fn an_existing_clip_group_is_not_reshaped() {
+    let (mut s, id, _d) = squeezed("apply-mask");
+    let mask = NodeId(run(&mut s, "shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200}))["id"].as_u64().unwrap());
+    let outer = run(&mut s, "object.clippingMask.make", json!({"ids": [mask.0, id.0]}))["id"].as_u64().unwrap();
+    let path_of = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Path { path, .. } => path.clone(),
+        k => panic!("not a path: {k:?}"),
+    };
+    let ellipse = path_of(&s, mask);
+    // Without Clip: only the image changes.
+    apply(&mut s, id, json!({"preserve": "fill"}));
+    assert_eq!(path_of(&s, mask), ellipse);
+    assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(NodeId(outer)));
+    run(&mut s, "edit.undo", json!({}));
+    // With Clip: the ellipse stays, the image clipped inside it by a rectangle of its own.
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    assert_eq!(r["applied"], json!([id.0]));
+    assert_eq!(path_of(&s, mask), ellipse, "the user's mask isn't reshaped");
+    let doc = &s.doc().unwrap().doc;
+    let inner = doc.parent_of(id).unwrap();
+    assert_ne!(inner, NodeId(outer));
+    assert_eq!(doc.parent_of(inner), Some(NodeId(outer)));
+    let clip = doc.node(inner).unwrap().clipping_path().expect("a clip group");
+    assert_eq!(corners(clip.geometric_bounds().unwrap()), [50.0, 0.0, 350.0, 300.0]);
+}
+
+/// A placed document takes its place again the same way, from the artboard it shows.
+#[test]
+fn placement_options_apply_to_a_placed_document() {
+    let dir = Folder::new("apply-placed");
+    let path = dir.file("card.vectorcraft");
+    let mut d = vectorcraft_doc::Document::new(200.0, 100.0);
+    let layer = d.layers[0].id;
+    let rect = vectorcraft_doc::Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0)),
+        vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0),
+    );
+    d.insert(Some(layer), 0, rect).unwrap();
+    write(&path, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let id = place(&mut s, &path);
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+    assert_eq!(corners(bounds(&s, id)), [150.0, 100.0, 250.0, 200.0]);
+    std::fs::remove_file(&path).unwrap();
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((b, r["applied"].clone()), ([150.0, 125.0, 250.0, 175.0], json!([id.0])));
+}
+
+/// A clip group of the user's whose clipping path is already the rectangle of the image's bounds is kept, and the
+/// image gets one of its own inside it, as in any other: a new alignment then moves the image in that rectangle.
+/// Clip off takes the image's own away again. So does a relink in a symbol.
+#[test]
+fn a_clip_to_the_images_own_bounds_is_kept() {
+    let (mut s, id, _d) = squeezed("apply-own-clip");
+    let r = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 300, "height": 300}));
+    let outer = NodeId(run(&mut s, "object.clippingMask.make", json!({"ids": [r["id"], id.0]}))["id"].as_u64().unwrap());
+    let (r, b) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    assert_eq!((b, r["applied"].clone()), ([-100.0, 0.0, 500.0, 300.0], json!([id.0])), "moved");
+    let inner = clip_group_of(&s, id);
+    assert_ne!(inner, outer, "a clip group of its own");
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(outer), "inside the user's");
+    let (r, b) = apply(&mut s, id, json!({"align": "topLeft"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 0.0, 650.0, 300.0], json!([id.0])), "aligned in the rectangle");
+    assert_eq!(clip_group_of(&s, id), inner);
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(outer), "the user's clip group stays");
+
+    // Filled by a relink in a symbol, then relinked with another alignment. A symbol holds its art scaled into a box
+    // of 20 pt.
+    let (mut s, id, d) = squeezed("nested-own-clip");
+    let r = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 300, "height": 300}));
+    let outer = run(&mut s, "object.clippingMask.make", json!({"ids": [r["id"], id.0]}))["id"].clone();
+    run(&mut s, "symbol.new", json!({"ids": [outer], "name": "Masked"}));
+    let inner = linked_in_symbol(&s);
+    let placed = |s: &Session| {
+        let (mut groups, mut at) = (0, None);
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+            groups += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+            if let NodeKind::Image(im) = &n.kind {
+                at = Some(im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height))));
+            }
+        });
+        (groups, corners(at.expect("an image")))
+    };
+    let (_, [x, y, ..]) = placed(&s);
+    for (name, align, left) in [("wide.png", "center", -10.0), ("wider.png", "topLeft", 0.0)] {
+        write(&d.file(name), &png(600, 300, BLUE));
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "preserve": "fill", "align": align, "clip": true}));
+        run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(name)}));
+        assert_eq!(placed(&s), (2, [x + left, y, x + left + 40.0, y + 20.0]), "{align}");
+    }
+}
+
+/// A small move counts far from the origin too: an image that overflows its clip by half a point moves by it there.
+#[test]
+fn a_new_alignment_moves_an_image_far_from_the_origin() {
+    const FAR: f64 = 900_000_000.0;
+    let (mut s, id, _d) = squeezed("apply-far-align");
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
+    s.edit("t", |d, _| {
+        if let Some(NodeKind::Image(im)) = d.node_mut(id).map(|n| &mut n.kind) {
+            im.xf = craft_geom::Affine::new([599.5 / 600.0, 0.0, 0.0, 1.0, FAR, 0.0]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (_, b) = apply(&mut s, id, json!({"preserve": "fill", "align": "left", "clip": true}));
+    assert_eq!(b, [FAR, 0.0, FAR + 600.0, 300.0]);
+    let (r, b) = apply(&mut s, id, json!({"align": "right"}));
+    assert_eq!((b, &r["applied"]), ([FAR - 0.5, 0.0, FAR + 599.5, 300.0], &json!([id.0])));
+    // Nothing moves once it is there.
+    let (r, _) = apply(&mut s, id, json!({"align": "right"}));
+    assert_eq!(r["applied"], json!([]));
+}
+
+/// Several warnings are joined in `warning` and listed one by one in `warningDetails`, which the status bar translates.
+#[test]
+fn placement_options_list_each_warning() {
+    let (mut s, id, d) = squeezed("apply-warnings");
+    write(&d.file("kept.png"), &png(40, 20, BLUE));
+    let embedded = place_embedded(&mut s, &d.file("kept.png"));
+    let doc_path = d.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(d.file("photo.png")).unwrap();
+    open(&mut s, &doc_path);
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [id.0, embedded.0], "preserve": "fileDimensions"}));
+    let details = [
+        "Embedded images only keep their Placement Options for when they are relinked.",
+        "File Dimensions needs the linked file. Relink or update it first.",
+    ];
+    assert_eq!((&r["warningDetails"], &r["warning"]), (&json!(details), &json!(details.join(" "))), "{r}");
+}
+
+/// A single-file DCS file whose composite is drawn through a clipping path, the left half of its
+/// 20 × 10 pt page.
+fn dcs_file() -> Vec<u8> {
+    let plate = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%EndComments\n20 10 scale\n2 2 8 [2 0 0 -2 0 2] <0000ffff> image\nshowpage\n%%Trailer\n%%EOF\n";
+    let header = |at: usize| {
+        format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%PlateFile: (Cyan) EPS #{at:010} {:010}\n%%EndComments\ngsave newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath clip newpath\n20 10 scale 2 2 8 [2 0 0 -2 0 2] <808080808080808080808080> false 3 colorimage grestore showpage\n%%EOF\n",
+            plate.len()
+        )
+    };
+    let at = header(0).len();
+    [header(at).into_bytes(), plate.as_bytes().to_vec()].concat()
+}
+
+/// The image of placed object `id` (itself, or inside the DCS file's clip group).
+fn placed_image(s: &Session, placed: &Value) -> NodeId {
+    let n = s.doc().unwrap().doc.node(NodeId(placed.as_u64().unwrap())).unwrap().clone();
+    let mut found = None;
+    n.walk(&mut |c: &vectorcraft_doc::Node| {
+        if found.is_none() && matches!(c.kind, NodeKind::Image(_)) {
+            found = Some(c.id);
+        }
+    });
+    found.expect("an image")
+}
+
+/// Relinked with Clip to Bounding Box from a DCS file to a file that overflows its bounds: the DCS
+/// file's clip group takes Clip to Bounding Box's rectangle (the old clipping path no longer
+/// applies), not a second clip group inside it.
+#[test]
+fn relinked_from_a_dcs_file_with_clip_the_files_clip_group_takes_the_rectangle() {
+    let dir = Folder::new("dcs-clip-relink");
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+    let id = placed_image(&s, &placed);
+    let old = bounds(&s, id);
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "preserve": "fill", "clip": true}));
+    write(&dir.file("wide.png"), &png(600, 100, BLUE));
+    run(&mut s, "links.relink", json!({"ids": [id.0], "path": dir.file("wide.png")}));
+    let (path, ours, depth) = clips_around(&s, id);
+    assert_eq!((ours, depth), (true, 1), "one clip group, Clip to Bounding Box's");
+    assert_eq!(path.bounds().map(corners), Some(corners(old)), "the image's old bounds");
+}
+
+/// A DCS file relinked inside Clip to Bounding Box's clip group gets its own clip group inside
+/// it; Clip off still lets go of Clip to Bounding Box's, leaving the file's.
+#[test]
+fn clip_off_lets_go_of_clip_to_bounding_boxs_group_around_a_dcs_files() {
+    let dir = Folder::new("dcs-nest-off");
+    write(&dir.file("photo.png"), &png(600, 300, RED));
+    write(&dir.file("wide.png"), &png(900, 300, RED));
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let id = place(&mut s, &dir.file("photo.png"));
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "preserve": "fill", "clip": true}));
+    run(&mut s, "links.relink", json!({"ids": [id.0], "path": dir.file("wide.png")}));
+    assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (true, 1));
+    run(&mut s, "links.relink", json!({"ids": [id.0], "path": dir.file("pic.eps")}));
+    assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (false, 2), "the file's clip group inside Clip to Bounding Box's");
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "clip": false}));
+    assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (false, 1), "only the file's is left");
+}
+
+/// A DCS file's clipping path taking Clip to Bounding Box's group, or going from it, leaves the
+/// group no longer Clip to Bounding Box's.
+#[test]
+fn a_dcs_files_clip_leaves_no_clip_to_bounding_box_mark() {
+    let dir = Folder::new("dcs-unmark");
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+    let id = placed_image(&s, &placed);
+    let group = clip_group_of(&s, id);
+    s.edit("t", |d, _| {
+        if let Some(g) = d.node_mut(group) {
+            g.extras_mut().placement_clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    write(&dir.file("plain.png"), &png(20, 10, BLUE));
+    run(&mut s, "links.relink", json!({"ids": [id.0], "path": dir.file("plain.png")}));
+    let doc = &s.doc().unwrap().doc;
+    let g = doc.node(doc.parent_of(id).unwrap()).unwrap();
+    assert!(matches!(g.kind, NodeKind::Group { clip: false, .. }) && !g.extras().placement_clip, "{g:?}");
+}
+
+/// An image in a symbol that Clip to Bounding Box clips fills the same frame each time its file
+/// changes, as one in the layers does.
+#[test]
+fn a_filled_image_in_a_symbol_keeps_its_frame_when_relinked() {
+    let dir = Folder::new("nested-fill-frame");
+    write(&dir.file("a.png"), &png(200, 100, RED));
+    write(&dir.file("b.png"), &png(600, 100, BLUE));
+    write(&dir.file("c.png"), &png(100, 600, RED));
+    let mut s = session();
+    let id = place(&mut s, &dir.file("a.png"));
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "preserve": "fill", "clip": true}));
+    run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [id.0]}));
+    // The image of the symbol's art, its bounds there and the clipping paths around it.
+    let nested = |s: &Session| {
+        let (mut image, mut clips) = (None, vec![]);
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| match &n.kind {
+            NodeKind::Image(_) => image = Some((n.id, corners(n.geometric_bounds().unwrap()))),
+            NodeKind::Path { path, clipping: true, .. } => clips.push(corners(path.bounds().unwrap())),
+            _ => {}
+        });
+        let (id, bounds) = image.unwrap();
+        (id, bounds, clips)
+    };
+    let (_, frame, _) = nested(&s);
+    for file in ["b.png", "c.png", "b.png"] {
+        let at = nested(&s).0;
+        run(&mut s, "links.relink", json!({"ids": [at.0], "path": dir.file(file)}));
+        assert_eq!(nested(&s).2, [frame], "{file}: one clip, the image's first frame");
+    }
+}
+
+/// A clip Clip to Bounding Box made whose path the user reshapes is the user's in a symbol too, as in the layers: a
+/// relink gives the image a clip group of its own inside it and leaves the shape.
+#[test]
+fn a_reshaped_clip_in_a_symbol_is_the_users() {
+    let (mut s, id, d) = squeezed("nested-reshaped");
+    write(&d.file("wide.png"), &png(900, 300, BLUE));
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let group = clip_group_of(&s, id);
+    run(&mut s, "symbol.new", json!({"name": "Reshaped", "ids": [group.0]}));
+    let inner = {
+        let mut inner = None;
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                inner = Some(n.id);
+            }
+        });
+        inner.unwrap()
+    };
+    fn cut_corner(n: &mut vectorcraft_doc::Node) {
+        if let NodeKind::Path { path, clipping: true, .. } = &mut n.kind {
+            path.subpaths[0].anchors.pop();
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            cut_corner(std::sync::Arc::make_mut(c));
+        }
+    }
+    s.edit("t", |d, _| {
+        cut_corner(std::sync::Arc::make_mut(&mut d.symbols[0].art));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+    let clips = symbol_clips(&s, "Reshaped", inner);
+    assert_eq!(clips[0].0.anchors().count(), 3, "the user's shape stays: {clips:?}");
+    assert_eq!(clips.len(), 2, "the image's own clip inside it: {clips:?}");
+}
+
+/// Clip off keeps a clipping path the user painted, as Release Clipping Mask does: only the plain rectangle Clip to
+/// Bounding Box made goes.
+#[test]
+fn clip_off_keeps_a_clipping_path_the_user_painted() {
+    let (mut s, id, _d) = squeezed("apply-clip-off-painted");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let doc = &s.doc().unwrap().doc;
+    let path = doc.node(doc.parent_of(id).unwrap()).unwrap().clipping_path().unwrap().id;
+    s.edit("t", |d, _| {
+        let (none, black) = (vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        d.node_mut(path).unwrap().appearance = vectorcraft_doc::Appearance::basic(none, black, 2.0).into();
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, json!({"clip": false}));
+    let doc = &s.doc().unwrap().doc;
+    let kept = doc.node(path).expect("the painted path stays");
+    assert!(!kept.is_clipping_path(), "it clips no more");
+    assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Group { clip: false, .. }), "a plain group of both");
+}
+
+/// Placement Options move an image together with the clipping path its own file draws it through.
+#[test]
+fn a_dcs_files_clip_follows_its_image_when_placement_options_move_it() {
+    let dir = Folder::new("dcs-clip-follows");
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+    let id = placed_image(&s, &placed);
+    let group = clip_group_of(&s, id);
+    // Squeezed to half its width, the file's clip with it.
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+    // The file's path is the left half of its picture.
+    let halves = |s: &Session| {
+        let (path, b) = (clips_around(s, id).0.bounds().unwrap(), bounds(s, id));
+        ((path.x0 - b.x0).abs() < 1e-6 && (path.width() - b.width() / 2.0).abs() < 1e-6, path, b)
+    };
+    assert!(halves(&s).0, "{:?}", halves(&s));
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!(r["applied"], json!([id.0]));
+    assert!(halves(&s).0, "fitted: {:?}", halves(&s));
+    apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert!(halves(&s).0, "at the file's size: {:?}", halves(&s));
+}
+
+/// Relinks `id` to the file at `path`, with a `preserve` choice when given.
+fn relink(s: &mut Session, id: NodeId, path: &str, preserve: Option<&str>) {
+    let mut params = json!({"ids": [id.0], "path": path});
+    if let Some(preserve) = preserve {
+        params["preserve"] = json!(preserve);
+    }
+    run(s, "links.relink", params);
+}
+
+/// An embedded image keeps Clip to Bounding Box's clip group when Clip is turned off, and a relink lets it out,
+/// also when the new file brings a clipping path of its own or the relink names a Preserve choice.
+#[test]
+fn a_relink_lets_an_embedded_image_out_of_a_clip_turned_off() {
+    for (dcs, preserve) in [(false, None), (true, None), (false, Some("fill")), (true, Some("fill")), (false, Some("bounds"))] {
+        let (mut s, id, d) = squeezed("embedded-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        run(&mut s, "links.embed", json!({"ids": [id.0]}));
+        apply(&mut s, id, json!({"clip": false}));
+        assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (true, 1), "embedded: it waits for a relink");
+        relink(&mut s, id, &d.file(if dcs { "pic.eps" } else { "wide.png" }), preserve);
+        let doc = &s.doc().unwrap().doc;
+        if dcs {
+            assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (false, 1), "only the file's clip group, {preserve:?}");
+        } else {
+            assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "unclipped, {preserve:?}");
+        }
+    }
+}
+
+/// The linked object in the art of the first symbol of `s`.
+fn linked_in_symbol(s: &Session) -> NodeId {
+    let mut inner = None;
+    s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+        if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+            inner = Some(n.id);
+        }
+    });
+    inner.expect("a linked object in the symbol")
+}
+
+/// A relink lets an image in a symbol out of Clip to Bounding Box's clip group once Clip is off, as in the layers:
+/// a file's own clipping path, a group's opacity and a mask the user drew stay. A Preserve choice of the relink
+/// changes none of it.
+#[test]
+fn a_relink_lets_an_image_in_a_symbol_out_of_a_clip_turned_off() {
+    for (dcs, faded, masked, preserve) in [
+        (false, false, false, None),
+        (true, false, false, None),
+        (false, true, false, None),
+        (false, false, true, None),
+        (false, false, false, Some("fill")),
+        (true, false, false, Some("fill")),
+        (false, false, true, Some("bounds")),
+    ] {
+        let case = format!("dcs {dcs}, faded {faded}, masked {masked}, {preserve:?}");
+        let (mut s, id, d) = squeezed("nested-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let mut group = clip_group_of(&s, id);
+        if faded {
+            s.edit("t", |d, _| {
+                d.node_mut(group).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+        }
+        if masked {
+            let mask = run(&mut s, "shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200}))["id"].clone();
+            run(&mut s, "object.clippingMask.make", json!({"ids": [mask, group.0]}));
+            group = s.doc().unwrap().doc.parent_of(group).unwrap();
+        }
+        run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+        let inner = linked_in_symbol(&s);
+        let before = symbol_clips(&s, "Clipped", inner).len();
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+        assert_eq!(symbol_clips(&s, "Clipped", inner).len(), before, "{case}: art in a symbol waits for a relink");
+        relink(&mut s, inner, &d.file(if dcs { "pic.eps" } else { "wide.png" }), preserve);
+        let clips = symbol_clips(&s, "Clipped", inner);
+        assert!(clips.iter().all(|(_, ours)| !ours), "{case}: {clips:?}");
+        assert_eq!(clips.len(), usize::from(dcs) + usize::from(masked), "{case}: {clips:?}");
+        let mut fades = false;
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| fades |= n.opacity == 0.5);
+        assert_eq!(fades, faded, "{case}: the group's opacity stays");
+    }
+}
+
+/// So does an image in a symbol whose file's own clip group is inside Clip to Bounding Box's: the file's stays when the
+/// new file has a clipping path too.
+#[test]
+fn a_relink_lets_an_image_in_a_symbol_and_its_files_clip_out_of_a_clip_turned_off() {
+    for (file, left) in [("other.eps", 1), ("wide.png", 0)] {
+        let (mut s, id, d) = squeezed("nested-dcs-clip-off");
+        write(&d.file("pic.eps"), &dcs_file());
+        write(&d.file("other.eps"), &dcs_file());
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("pic.eps")}));
+        run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+        let inner = linked_in_symbol(&s);
+        let marks = |s: &Session| symbol_clips(s, "Clipped", inner).iter().filter(|(_, ours)| *ours).count();
+        assert_eq!((symbol_clips(&s, "Clipped", inner).len(), marks(&s)), (2, 1), "the file's clip group inside Clip to Bounding Box's");
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+        run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(file)}));
+        assert_eq!((symbol_clips(&s, "Clipped", inner).len(), marks(&s)), (left, 0), "{file}");
+    }
+}
+
+/// So does a placed document in a symbol.
+#[test]
+fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
+    for preserve in [None, Some("fill")] {
+        let dir = Folder::new("nested-document-clip-off");
+        let path = dir.file("card.vectorcraft");
+        let mut d = vectorcraft_doc::Document::new(200.0, 100.0);
+        let layer = d.layers[0].id;
+        let rect = vectorcraft_doc::Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0)),
+            vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0),
+        );
+        d.insert(Some(layer), 0, rect).unwrap();
+        write(&path, &vectorcraft_format::save_file(&d));
+        let mut s = session();
+        let id = place(&mut s, &path);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "symbol.new", json!({"name": "Clipped", "ids": [group.0]}));
+        let inner = linked_in_symbol(&s);
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+        assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 1);
+        relink(&mut s, inner, &path, preserve);
+        assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 0, "in a symbol, {preserve:?}");
+    }
+}
+
+/// Puts object `id`, alone, into `groups` groups, one inside the other.
+fn group_alone(s: &mut Session, id: NodeId, groups: usize) {
+    let mut art = id;
+    for _ in 0..groups {
+        run(s, "select.set", json!({"ids": [art.0]}));
+        run(s, "object.group", json!({}));
+        art = s.doc().unwrap().doc.parent_of(art).unwrap();
+    }
+}
+
+/// Clip to Bounding Box's clip group holds the picture through any number of the user's groups that hold just it:
+/// Clip off lets it out, a Fill places it in the clip's rectangle, and a relink gives it no second clip. That holds
+/// in the layers and in a symbol, also when the file has a clipping path of its own, and the groups stay.
+#[test]
+fn a_clip_is_found_through_the_groups_around_its_picture() {
+    let plain_groups = |art: &vectorcraft_doc::Node| {
+        let mut plain = 0;
+        art.walk(&mut |n: &vectorcraft_doc::Node| plain += usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. })));
+        plain
+    };
+    for (groups, nested, dcs) in [1, 2, 3].into_iter().flat_map(|g| [(g, false, false), (g, true, false), (g, false, true), (g, true, true)]) {
+        let case = format!("{groups} groups, nested {nested}, a DCS file {dcs}");
+        let (mut s, id, d) = squeezed("clip-through-groups");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        write(&d.file("tall.png"), &png(300, 900, RED));
+        write(&d.file("pic.eps"), &dcs_file());
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let (outer, rect) = (clip_group_of(&s, id), corners(clips_around(&s, id).0.bounds().unwrap()));
+        // The file's own clip group, inside Clip to Bounding Box's, goes into the groups with the picture.
+        let mut held = id;
+        if dcs {
+            run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file("pic.eps")}));
+            held = clip_group_of(&s, id);
+            assert_ne!(held, outer, "{case}");
+        }
+        group_alone(&mut s, held, groups);
+        let files = usize::from(dcs);
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Grouped", "ids": [outer.0]}));
+            let inner = linked_in_symbol(&s);
+            let clips =
+                |s: &Session| symbol_clips(s, "Grouped", inner).into_iter().map(|(p, ours)| (corners(p.bounds().unwrap()), ours)).collect::<Vec<_>>();
+            let plain = |s: &Session| plain_groups(&s.doc().unwrap().doc.symbols.iter().find(|y| y.name == "Grouped").unwrap().art);
+            let (before, were) = (clips(&s), plain(&s));
+            assert_eq!(before.iter().filter(|(_, ours)| *ours).count(), 1, "{case}");
+            if !dcs {
+                for file in ["wide.png", "tall.png"] {
+                    run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(file)}));
+                    assert_eq!(clips(&s), before, "{case}: {file} fills the one clip");
+                }
+            }
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            let again = if dcs { "pic.eps" } else { "wide.png" };
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(again)}));
+            let left = clips(&s);
+            assert_eq!((left.len(), left.iter().any(|(_, ours)| *ours)), (files, false), "{case}: only the file's clip is left");
+            assert_eq!(plain(&s), were, "{case}: the user's groups stay");
+        } else {
+            if !dcs {
+                for file in ["wide.png", "tall.png"] {
+                    run(&mut s, "links.relink", json!({"ids": [id.0], "path": d.file(file)}));
+                    let doc = &s.doc().unwrap().doc;
+                    let clip = doc.node(outer).unwrap().clipping_path().unwrap();
+                    assert_eq!(corners(clip.path_data().unwrap().bounds().unwrap()), rect, "{case}: {file} fills the one clip");
+                    let b = bounds(&s, id);
+                    assert!(b.x0 <= rect[0] + 1e-6 && b.y0 <= rect[1] + 1e-6 && b.x1 >= rect[2] - 1e-6 && b.y1 >= rect[3] - 1e-6, "{case}: {b:?}");
+                    assert!((b.width() - (rect[2] - rect[0])).abs() < 1e-6 || (b.height() - (rect[3] - rect[1])).abs() < 1e-6, "{case}: {b:?}");
+                }
+            }
+            let (r, _) = apply(&mut s, id, json!({"clip": false}));
+            assert_eq!(r["applied"], json!([id.0]), "{case}");
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.node(outer).is_none(), "{case}: let out");
+            let (mut at, mut clips, mut plain) = (id, 0, 0);
+            while let Some(p) = doc.parent_of(at) {
+                match doc.node(p).unwrap().kind {
+                    NodeKind::Group { clip: true, .. } => clips += 1,
+                    NodeKind::Group { .. } => plain += 1,
+                    _ => {}
+                }
+                at = p;
+            }
+            assert_eq!((clips, plain), (files, groups), "{case}: the file's clip and the user's groups stay");
+        }
+    }
+}
+
+/// Options that clip a picture again once it and its clip group were sheared put a second clip group inside the
+/// slanted one. Turning Clip off lets the picture out of both, in the layers and in a symbol.
+#[test]
+fn clip_off_lets_go_of_every_clip_around_a_sheared_picture() {
+    for (preserve, nested, between) in [
+        ("fill", false, "nothing"),
+        ("fill", true, "nothing"),
+        ("fill", false, "group"),
+        ("fill", true, "group"),
+        ("fill", false, "two groups"),
+        ("fill", true, "two groups"),
+        ("fill", false, "mask"),
+        ("fill", true, "mask"),
+        ("fileDimensions", false, "nothing"),
+        ("fileDimensions", true, "nothing"),
+    ] {
+        let case = format!("{preserve}, nested {nested}, {between} between");
+        let (mut s, id, d) = squeezed("sheared-clips-off");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        run(&mut s, "object.scale", json!({"sx": 50, "sy": 50}));
+        run(&mut s, "object.shear", json!({"angle": 20}));
+        apply(&mut s, id, json!({"preserve": preserve}));
+        let stays = usize::from(between == "mask");
+        let groups = ["nothing", "group", "two groups"].iter().position(|b| *b == between).unwrap_or(1);
+        let inner = clip_group_of(&s, id);
+        group_alone(&mut s, inner, groups);
+        if between == "mask" {
+            // The user's group becomes a clip group of the user's ellipse.
+            let group = s.doc().unwrap().doc.parent_of(clip_group_of(&s, id)).unwrap();
+            let ellipse = NodeId(run(&mut s, "shape.ellipse", json!({"x": 60, "y": 60, "width": 90, "height": 90}))["id"].as_u64().unwrap());
+            s.edit("t", |d, _| {
+                let mut mask = std::sync::Arc::unwrap_or_clone(d.remove(ellipse)?);
+                mask.appearance = Default::default();
+                if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                    *clipping = true;
+                }
+                d.insert(Some(group), 1, mask)?;
+                if let NodeKind::Group { clip, .. } = &mut d.node_mut(group).unwrap().kind {
+                    *clip = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(clips_around(&s, id).2, 2 + stays, "{case}");
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
+            let inner = linked_in_symbol(&s);
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+            let clips: Vec<bool> = symbol_clips(&s, "Sheared", inner).into_iter().map(|(_, ours)| ours).collect();
+            assert_eq!(clips, vec![false; stays], "{case}: only the user's mask stays");
+        } else {
+            apply(&mut s, id, json!({"clip": false}));
+            let doc = &s.doc().unwrap().doc;
+            let mut around = doc.node(doc.parent_of(id).unwrap()).unwrap();
+            for _ in 0..groups {
+                let clips = matches!(around.kind, NodeKind::Group { clip: true, .. });
+                assert!(matches!(around.kind, NodeKind::Group { .. }) && clips == (between == "mask"), "{case}: the user's group stays");
+                around = doc.node(doc.parent_of(around.id).unwrap()).unwrap();
+            }
+            assert!(matches!(around.kind, NodeKind::Layer { .. }), "{case}: unclipped");
+        }
+    }
+}
+
+/// The reply names the linked pictures that stay in place: those outside the layers until they are relinked, and
+/// distorted ones, which keep their corners then too.
+#[test]
+fn placement_options_say_which_linked_art_stays_in_place() {
+    let (mut s, id, _d) = squeezed("apply-waiting");
+    let (r, _) = apply(&mut s, id, json!({"preserve": "fit"}));
+    assert_eq!((r.get("waiting"), r.get("distorted"), r.get("warning")), (None, None, None), "{r}");
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "symbol.new", json!({"name": "Waits"}));
+    let inner = linked_in_symbol(&s);
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "preserve": "fill"}));
+    assert_eq!((r["applied"].clone(), r["waiting"].clone(), r.get("distorted")), (json!([]), json!([inner.0]), None), "{r}");
+    assert_eq!(r["warning"], "Linked files in symbols, patterns and opacity masks take their Placement Options when they are relinked or updated.");
+
+    let (mut s, id, _d) = squeezed("apply-distorted-warning");
+    run(&mut s, "object.distort", json!({"corners": [[150, 50], [250, 50], [300, 250], [100, 250]]}));
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [id.0], "preserve": "fill"}));
+    assert_eq!((r["applied"].clone(), r.get("waiting"), r["distorted"].clone()), (json!([]), None, json!([id.0])), "{r}");
+    assert_eq!(r["warning"], "Placement Options don't move distorted images. They keep their corners.");
+}
+
+/// Turning Clip off also lets art out of its clip group once the two were sheared, in the layers and in a symbol. A
+/// shape that is no slanted rectangle is the user's.
+#[test]
+fn clip_off_lets_go_of_a_sheared_clip() {
+    for nested in [false, true] {
+        let (mut s, id, d) = squeezed("sheared-clip-off");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        run(&mut s, "object.shear", json!({"angle": 20}));
+        assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (true, 1));
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
+            let inner = linked_in_symbol(&s);
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+            assert_eq!(symbol_clips(&s, "Sheared", inner).len(), 0);
+        } else {
+            let (r, _) = apply(&mut s, id, json!({"clip": false}));
+            assert_eq!(r["applied"], json!([id.0]));
+            let doc = &s.doc().unwrap().doc;
+            assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "unclipped");
+        }
+    }
+    let (mut s, id, _d) = squeezed("reshaped-clip-off");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let clip = {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(clip_group_of(&s, id)).unwrap().clipping_path().unwrap().id
+    };
+    s.edit("t", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(clip).unwrap().kind {
+            let a = &mut path.subpaths[0].anchors[0];
+            let to = a.p + craft_geom::Vec2::new(10.0, 15.0);
+            (a.p, a.h_in, a.h_out) = (to, to, to);
+        }
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(clips_around(&s, id).2, 1, "the user's shape stays");
 }

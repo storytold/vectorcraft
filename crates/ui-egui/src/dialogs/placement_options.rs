@@ -1,6 +1,7 @@
 //! Links panel → Placement Options: how a file read again (Relink, Update Link) takes the place of
 //! the selected images: what it preserves, where it aligns in the old bounds, and whether it is
-//! clipped to them.
+//! clipped to them. OK also applies them at once to the linked images, from the file each already
+//! shows: Fit or Fill puts a stretched image back in proportion, File Dimensions at its 100% size.
 //!
 //! Fields: `preserve` (transforms|bounds|fileDimensions|fit|fill), `align` (0-8, row by row from
 //! the top left) and `clip`. OK runs `links.placementOptions` with them and the `ids` the dialog
@@ -75,7 +76,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let dialog = HostedParamDialog::new(&ctx, KEY, fields, |fields| {
         ParamDialog::new(KEY, tl!("Placement Options"), params())
             .values(Bind::bound(fields))
-            .footer_note(tl!("Applies when the linked file is relinked or updated."))
+            .footer_note(tl!("Applies now, and again when the linked file is relinked or updated."))
     })
     .held_ok();
     crate::dialogs::host::open_held(app, dialog, |app, result: &ParamResult| {
@@ -349,5 +350,125 @@ mod tests {
         assert_eq!(r["ok"], true, "OK takes the picked point: {r}");
         let placement = app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
         assert_eq!(placement["align"], "topLeft", "{placement}");
+    }
+
+    #[test]
+    fn seeded_placement_dialogs_only_commit_on_ok() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-history");
+        let paths = ["wide.png", "tall.png"].map(|name| dir.join(name));
+        for (path, (w, h)) in paths.iter().zip([(6, 2), (2, 6)]) {
+            let image = Image::from_raw(w, h, ChannelLayout::Rgba, SampleType::U8, vec![255; 48]).unwrap();
+            std::fs::write(path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        }
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        for seed in 0..4 {
+            app.run("file.new", json!({"width":400,"height":300})).unwrap();
+            let ids = [true, false]
+                .map(|link| app.run("file.place", json!({"path":paths[0],"at":[100,100],"link":link})).unwrap()["ids"][0].as_u64().unwrap());
+            let snapshot = |app: &VectorcraftApp| app.session.active().unwrap().doc.clone();
+            let depth = app.session.active().unwrap().history.undo.len();
+            let mut state = [(Some(0), "bounds", false), (None, "bounds", false)];
+            let (mut undo, mut redo) = (vec![], vec![]);
+            let mut rng = vectorcraft_color::recolor::Rng::new(seed);
+            for step in 0..24 {
+                let n = rng.next_u64() as usize;
+                let i = n % 2;
+                let id = ids[i];
+                let before = (state, snapshot(&app));
+                let op = n / 2 % 6;
+                match op {
+                    0 | 1 if (op == 0 && !undo.is_empty()) || (op == 1 && !redo.is_empty()) => {
+                        let (from, to, cmd) = if op == 0 { (&mut undo, &mut redo, "edit.undo") } else { (&mut redo, &mut undo, "edit.redo") };
+                        app.run(cmd, json!({})).unwrap();
+                        let (old, doc) = from.pop().unwrap();
+                        assert!(snapshot(&app) == doc, "{seed}/{step} {cmd}");
+                        state = old;
+                        to.push(before);
+                    }
+                    2 => {
+                        let file = usize::from(state[i].0 == Some(0));
+                        app.run("links.relink", json!({"ids":[id],"path":paths[file]})).unwrap();
+                        state[i].0 = Some(file);
+                        undo.push(before);
+                        redo.clear();
+                    }
+                    _ => {
+                        open(&mut app, &json!({"ids":[id]})).unwrap();
+                        let set = |app: &mut VectorcraftApp, field: &str, value: Value| {
+                            let r = crate::testing::control_reply(app, "ui.dialog.set", json!({"field":field,"value":value}));
+                            assert_eq!(r["ok"], true, "{r}");
+                        };
+                        let mode = ["fit", "fill", "fileDimensions", "transforms"][n / 12 % 4];
+                        let clip = !state[i].2;
+                        set(&mut app, "preserve", json!(mode));
+                        set(&mut app, "clip", json!(clip));
+                        assert!(snapshot(&app) == before.1);
+                        if op == 3 {
+                            let r = crate::testing::control_reply(&mut app, "ui.dialog.cancel", json!({}));
+                            assert_eq!(r["ok"], true, "{r}");
+                            assert!(snapshot(&app) == before.1);
+                        } else {
+                            assert!(crate::dialogs::tests::confirm(&mut app));
+                            state[i] = (state[i].0, mode, clip);
+                            undo.push(before);
+                            redo.clear();
+                        }
+                    }
+                }
+                let active = app.session.active().unwrap();
+                assert_eq!((active.history.undo.len(), active.history.redo.len()), (depth + undo.len(), redo.len()), "{seed}/{step}");
+                for (id, (file, mode, clip)) in ids.into_iter().zip(state) {
+                    let node = active.doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+                    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("lost image {id} at {seed}/{step}") };
+                    assert_eq!(im.link.as_ref().map(|l| std::path::Path::new(&l.path)), file.map(|j| paths[j].as_path()));
+                    assert_eq!((im.placement.preserve.id(), im.placement.clip), (mode, clip), "{seed}/{step}");
+                }
+            }
+            assert!(app.session.close_document(0));
+        }
+    }
+
+    /// OK says in the status bar when File Dimensions waits for a file, and that an embedded image, or one in a symbol,
+    /// only keeps the options for now.
+    #[test]
+    fn ok_says_what_waits_for_a_file() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-waits");
+        let path = dir.join("photo.png");
+        let image = Image::from_raw(600, 300, ChannelLayout::Rgba, SampleType::U8, vec![255; 720_000]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        // The linked one last: its file goes.
+        for link in [false, true] {
+            app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+            let id = app.run("file.place", json!({"path": path, "at": [400, 300], "link": link})).unwrap()["ids"][0].clone();
+            if link {
+                let saved = dir.join("card.vectorcraft");
+                app.run("document.save", json!({"path": saved})).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                app.run("document.open", json!({"path": saved})).unwrap();
+            }
+            open(&mut app, &json!({"ids": [id]})).unwrap();
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "fileDimensions"}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(crate::dialogs::tests::confirm(&mut app));
+            let want = if link { "File Dimensions needs the linked file" } else { "Embedded images only keep their Placement Options" };
+            let shown = app.status_parts();
+            assert!(shown.iter().any(|part| part.contains(want)), "link {link}: {shown:?}");
+        }
+        // One in a symbol waits for a relink.
+        app.run("select.all", json!({})).unwrap();
+        app.run("symbol.new", json!({"name": "Waits"})).unwrap();
+        let mut inner = None;
+        app.session.active().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                inner = Some(n.id.0);
+            }
+        });
+        open(&mut app, &json!({"ids": [inner.unwrap()]})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "fill"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(crate::dialogs::tests::confirm(&mut app));
+        let shown = app.status_parts();
+        assert!(shown.iter().any(|part| part.contains("Linked files in symbols")), "{shown:?}");
     }
 }

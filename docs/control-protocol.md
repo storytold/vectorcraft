@@ -1271,7 +1271,10 @@ Placement Options: the Links panel's flyout (or `ui.placementOptionsDialog {ids?
 `fileDimensions`/`fit`/`fill`, `align`: an index from 0 to 8, row by row from the top left, so 0 is the top left, 4 the
 center and 8 the bottom right, and `clip`; `align` and `clip` take input only while `preserve` is not `bounds`).
 `ui.dialog.confirm` runs `links.placementOptions` with them as
-one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
+one undo step (none when nothing changes), which also applies them at once to the linked images and placed documents, on the images the dialog
+opened on even when the selection has changed since. Embedded images and linked ones in symbols, patterns and
+opacity masks only keep them, for a later relink. Distorted images stay in place, and so does a linked image of which
+only the preview is loaded under `fileDimensions`, which needs the file. A warning in the status bar says so. After that document is
 reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
 `ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
 `bounds`, in which case OK omits `align` and `clip` from `links.placementOptions` and keeps the saved ones. A field the

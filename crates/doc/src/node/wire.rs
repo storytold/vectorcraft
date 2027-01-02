@@ -94,6 +94,7 @@ impl Serialize for Node {
             is_default(&e.copies_together),
             e.placed_around.is_none() || !matches!(self.kind, NodeKind::PlacedDocument(_)),
             generated.is_none(),
+            is_default(&e.placement_clip),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
         let mut skip = skips.into_iter();
@@ -176,6 +177,7 @@ impl Serialize for Node {
         field!("copies_together", &e.copies_together);
         field!("placed_around", &e.placed_around);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
+        field!("placement_clip", &e.placement_clip);
         st.end()
     }
 }
@@ -439,6 +441,8 @@ pub(super) struct NodeWire {
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
+    #[serde(default)]
+    placement_clip: bool,
 }
 
 /// A field's value as a file holds it, a null included: only an absent field is none.
@@ -788,6 +792,7 @@ impl From<NodeWire> for Node {
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
             // Non-path clipping marks are restored by the containing mask on read.
             clipping: false,
+            placement_clip: w.placement_clip,
         };
         if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
             // test-lint: allow clip-by-place a file keeps the clipping path first, and this sets its mark

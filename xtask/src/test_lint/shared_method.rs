@@ -735,7 +735,7 @@ const OVERLAP_KEEPS: &[Keep] = &[
     },
     Keep {
         file: "crates/engine/src/cmd/object/compound.rs",
-        function: "release_clip",
+        function: "release_clip_of",
         why: "it removes the mark of the clipping path that is released",
     },
     Keep {

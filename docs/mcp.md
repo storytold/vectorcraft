@@ -23100,7 +23100,7 @@ file's composite is drawn through clips the image (a clipping group, its path un
 clipping path kept as the same area), and `file.place` answers the image's id as
 `image`, since the Links commands take the image and not the group. `links.update` and `links.relink` clip the image
 by the file's clipping path again (a plain group holding just the image becomes its clipping group, a new clipping group holds it when no group does, and it goes inside a clipping mask made in the
-document, whose path is kept unless the mask holds just the image and its clipping path is a single path, not a compound path or text, that matches the old file's clipping path and fill rule, when it takes the new file's path), the same way for the images in symbols, graph designs, patterns and opacity masks. When Placement Options also clip the image, the file's clipping group goes inside a clipping group of the placement's clip (the clipping group holding just the file's one, or a clipping group holding just the image that is not the file's, takes that clip, else a new one does), and a later update or relink changes the same two groups; when the new file has no
+document, whose path is kept unless the mask holds just the image and its clipping path is a single path, not a compound path or text, that matches the old file's clipping path and fill rule, when it takes the new file's path), the same way for the images in symbols, graph designs, patterns and opacity masks. When Placement Options also clip the image, the file's clipping group goes inside a clipping group of the placement's clip (the one that Clip to Bounding Box made before takes that clip, else a new one does, inside any clipping group the user made, which is never reshaped), and a later update or relink changes the same two groups; when the new file has no
 clipping path, a clipping group holding just the image whose path is the old file's clipping path loses that path and
 stays as a plain group of the image, with its id, name, visibility and transparency (one whose path was given the
 even-odd fill rule stays as it is). The link shows as modified when a plate file of its own changes
@@ -25318,10 +25318,23 @@ no embedded image are errors. The Links
 panel menu's Unembed… with several embedded images selected asks for one folder and runs this form (on the web it
 downloads each image instead and links none).
 `links.placementOptions {ids?, preserve?: transforms|bounds|fileDimensions|fit|fill, align?: topLeft…bottomRight,
-clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into the old
-bounds; `clip` puts it in a clip group of the old bounds when it is larger). Without options it returns
-`{ids, placement, mixed?}`: the first image's options, and in `mixed` the names of the options that differ between the
-images.
+clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into
+the old bounds; `clip` puts it in a clip group of its own, clipped to the old bounds, when it is larger), and applies it
+at once to each linked image and placed document from the file it already shows, reading nothing: `fit` and `fill` put a
+stretched or sheared image back in proportion, `fileDimensions` puts it at its file's 100% size, unrotated, `bounds` and
+`transforms` move nothing. Embedded images and objects outside the layers (in symbols, patterns or opacity masks) keep
+their place and clip until they are relinked (also with `preserve`, which sets only the place) or updated, and images changed by Perspective Distort or Free Distort keep
+their corners then too. Art
+the clip group already holds, also through groups of the user's that hold just it, is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group, which goes (the art is selected in its place), or stays as a plain group when
+it has more than the clip (an opacity, a name…) or an export asset, saved selection or variable names it; a clip group the user made is
+never reshaped or taken away: the art gets its own inside it, also when the two have the same rectangle. So is one that `clip` made in a document
+saved by an earlier version, which didn't mark its clip groups: `clip: false` leaves the art cropped by it, and Release Clipping Mask takes it away. Options set as they were, with nothing to move, change nothing (no undo step). It returns
+`{ids, placement, applied, embedded?, previewing?, waiting?, distorted?}`: `applied` holds the ids that moved, changed size, or were clipped or
+let out of their clip, and `previewing` the linked images `fileDimensions` left in place because only their preview is
+loaded, which doesn't keep the file's resolution. `waiting` holds the linked objects outside the layers, and
+`distorted` the distorted linked images, in the layers or not (these aren't in `waiting`). `warning` tells of each, with one entry for each warning in `warningDetails`, and that embedded images only keep their options
+for when they are relinked. Without options it returns `{ids, placement, mixed?}`: the first
+image's options, and in `mixed` the names of the options that differ between the images.
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
 Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
 `ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
