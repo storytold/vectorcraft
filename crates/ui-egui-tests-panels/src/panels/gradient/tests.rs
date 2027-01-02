@@ -2638,7 +2638,8 @@ fn cmd_click_on_the_gradient_fill_box_resets_only_the_selected_characters() {
 }
 
 /// The slider of a CMYK document shows printable colors and edits the stored ones: dragging a stop over several frames
-/// and adding a stop leave the same stops as in an RGB document, one undo step each.
+/// and adding a stop leave the same stops as in an RGB document, one undo step each. Only the color of the added stop
+/// differs: it is the mix of the inks that the stops beside it separate into.
 #[test]
 fn slider_edits_in_a_cmyk_document_keep_the_stored_colors() {
     let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 0.3, "color": "#00ff00"}, {"offset": 1, "color": "#ff00ff"}]);
@@ -2670,11 +2671,29 @@ fn slider_edits_in_a_cmyk_document_keep_the_stored_colors() {
         assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 2, "the added stop is one undo step");
         (dragged, fill(&rig.app()).gradient.stops)
     };
-    let rgb = edited(app(json!({"gradient": {"stops": stops}})));
+    let mut rgb = edited(app(json!({"gradient": {"stops": stops}})));
     assert_eq!(rgb.0.iter().map(|s| s.color).collect::<Vec<_>>(), [Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0), Color::rgb8(255, 0, 255)]);
     assert!((rgb.0[1].offset - 0.6).abs() < 0.02, "the drag moved the stop to {}", rgb.0[1].offset);
     assert_eq!(rgb.1.len(), 4, "Insert added a stop");
-    assert_eq!(edited(cmyk_app_with_rgb_stops(&stops)), rgb);
+    let mut cmyk = edited(cmyk_app_with_rgb_stops(&stops));
+    let (added, in_rgb) = (cmyk.1.remove(1), rgb.1.remove(1));
+    assert_eq!(cmyk, rgb, "the dragged stops, and those beside the added one");
+    assert_eq!(in_rgb.color.to_hex(), "#008080", "half of each color beside the stop");
+    assert_eq!(GradientStop { color: in_rgb.color, ..added.clone() }, in_rgb, "only the color of the added stop differs");
+
+    // Without `keepModel`, the document stores the inks that the same colors separate into.
+    let mut separated = cmyk_app_with_rgb_stops(&stops);
+    separated.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let inks = |color: Color| {
+        let Color::Cmyk { c, m, y, k } = color else { panic!("the stop must have inks: {color:?}") };
+        [c, m, y, k]
+    };
+    let separated = fill(&separated).gradient.stops;
+    let [first, second, _] = separated.as_slice() else { panic!("the gradient must have three stops: {separated:?}") };
+    let mixed = inks(added.color);
+    for (i, (a, b)) in inks(first.color).into_iter().zip(inks(second.color)).enumerate() {
+        assert!((mixed[i] - f32::midpoint(a, b)).abs() < 0.005, "ink {i} is {}, between {a} and {b}", mixed[i]);
+    }
 }
 
 // ---------- the panel in the app window ----------
