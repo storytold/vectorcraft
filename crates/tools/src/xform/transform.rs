@@ -904,6 +904,13 @@ impl TransformTool {
         actions
     }
 
+    /// Forgets the kept post-release bounding box once the selection differs from it.
+    fn drop_stale_shown_box(&mut self, cx: &ToolContext) {
+        if self.shown_box.as_deref().is_some_and(|ids| ids != box_ids(cx).as_slice()) {
+            self.shown_box = None;
+        }
+    }
+
     /// Commits the drag when the button goes up, at `ev.pos`.
     fn pointer_up(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
@@ -1081,6 +1088,7 @@ impl Tool for TransformTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.drop_stale_shown_box(cx);
         let p = ev.pos;
         match ev.kind {
             PointerKind::Down => {
@@ -1295,7 +1303,7 @@ impl Tool for TransformTool {
             if !self.drag.is_some_and(|d| d.transforming())
                 && self.shown_box.as_deref().is_some_and(|ids| !ids.is_empty() && ids == box_ids(cx).as_slice())
             {
-                o.extend(turned_box(cx, 0.0).map(box_overlays).unwrap_or_default());
+                o.extend(crate::select::shown_box(cx).map(box_overlays).unwrap_or_default());
             }
         }
         o.extend(self.hover.iter().cloned());
@@ -1372,6 +1380,11 @@ impl Tool for TransformTool {
         }
         let point = value.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)));
         if point || value.is_null() { Ok(()) } else { Err("`origin` must be [x, y] with finite numbers, or null".into()) }
+    }
+
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.drop_stale_shown_box(cx);
+        vec![]
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
@@ -4209,10 +4222,13 @@ mod tests {
     }
 
     /// After releasing a `B`-toggle Rotate drag that turned the box, the Rotate tool keeps showing
-    /// the committed bounding box until the selection changes or the tool deactivates.
+    /// the selection's live bounding box (`select::shown_box`) from `cx.doc` — respecting
+    /// `cx.show_bbox` and ignoring any earlier `interaction_doc` — until the selection changes
+    /// (forgetting the stored IDs so re-selecting does not bring it back) or the tool deactivates.
     #[test]
     fn a_box_only_drag_keeps_showing_the_turned_box_after_release() {
         let (mut d, id) = doc_with_rect();
+        let before = d.clone();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();
@@ -4237,15 +4253,41 @@ mod tests {
                 _ => None,
             })
             .expect("the turned bounding box stays visible after release");
-        let expected = turned_box(&after_cx, 0.0).unwrap();
+        let expected = crate::select::shown_box(&after_cx).unwrap();
         assert!((expected.angle - craft_geom::normalize_deg(turned)).abs() < 1e-6);
         assert_eq!(outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
         assert_eq!(shown.iter().filter(|o| matches!(o, Overlay::Anchor { filled: false, .. })).count(), 8);
 
+        // An earlier interaction_doc (e.g. during a Rotate dialog preview) must not override cx.doc.
+        let mut preview_cx = cx(&d, &s, &p);
+        preview_cx.interaction_doc = Some(&before);
+        let preview_outline = t
+            .overlays(&preview_cx)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::Path { path, dashed: true, .. } => Some(path),
+                _ => None,
+            })
+            .expect("the box still shows while interaction_doc is set");
+        assert_eq!(preview_outline.elements()[0], craft_geom::PathEl::MoveTo(expected.corners()[0]));
+
+        // Respect View > Hide Bounding Box / Hide Edges (cx.show_bbox == false).
+        let mut hidden_cx = cx(&d, &s, &p);
+        hidden_cx.show_bbox = false;
+        assert!(t.overlays(&hidden_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "show_bbox=false hides the box");
+
+        // Changing selection forgets the stored IDs so re-selecting the same object does not bring the box back.
         let empty = Selection::default();
         let other_cx = cx(&d, &empty, &p);
+        t.after_command(&other_cx);
         assert!(t.overlays(&other_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "clearing selection hides the box");
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "re-selecting the object after a selection change does not bring the box back"
+        );
 
+        // Deactivate also clears it.
+        t.shown_box = Some(vec![id]);
         t.deactivate(&after_cx);
         assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
     }
