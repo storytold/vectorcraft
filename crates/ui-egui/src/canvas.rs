@@ -95,6 +95,14 @@ pub(crate) fn shows_current(app: &VectorcraftApp, win: Win) -> bool {
     app.session.active_index() == Some(win.0)
 }
 
+/// Notes where bars over the current window's canvas show in this pass, for `ui.inspect`. The pass starts with none of them
+/// ([`show_document_body`]). A measuring run shows no bar, so what the last run on screen noted stands.
+fn note_bars(app: &mut VectorcraftApp, ctx: &egui::Context, note: impl FnOnce(&mut crate::caches::ShownBars)) {
+    if !craft::ui::runtime::measure::active(ctx) {
+        note(&mut app.canvas.bars);
+    }
+}
+
 /// Performance › Animated Zoom, which needs GPU Performance.
 pub(crate) fn animated_zoom(p: &vectorcraft_engine::Prefs) -> bool {
     p.animated_zoom && p.gpu_performance
@@ -140,6 +148,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
+        app.canvas.bars = crate::caches::ShownBars::default();
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
@@ -242,6 +251,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     if kind == BodyKind::Live && !measuring {
         // Before the tool takes this pass's drag: a drag the system takes over ends the tool's press in this pass.
         drag_out::follow(app, ui.ctx());
+        // Each bar that shows in this pass notes its place ([`note_bars`]).
+        app.canvas.bars = crate::caches::ShownBars { window: doc_windows::views::key(app, win), ..Default::default() };
     }
     // Presentation Mode shows the active artboard on the whole screen: it fits again when the screen changes.
     let refits = |v: &crate::state::View| !v.fitted || (presenting && v.rect != area);
@@ -392,6 +403,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
                     bar_space.set_view(arc_view);
                 }
                 let bar = with_canvas_space(ui, bar_space, |ui| quick_pen_bar::quick_pen_bar(app, ui, &bar_space));
+                note_bars(app, ui.ctx(), |bars| bars.quick_pen = bar);
                 quick_pen_wheel::arc_size(app, ui.ctx(), &space, bar)
             } else {
                 false
@@ -667,6 +679,7 @@ fn show_body(
         let pass = ui.ctx().cumulative_pass_nr();
         let was_visible = ui.data(|data| data.get_temp::<u64>(bar_visibility)).is_some_and(|shown| shown + 1 >= pass);
         let mut task_bar_visible = false;
+        let (mut task_bar_at, mut free_transform_at) = (None, None);
         if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
@@ -682,17 +695,19 @@ fn show_body(
             let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging && !context_widget;
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
+            task_bar_at = task_bar;
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
             font_comparison::show(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
-            crate::free_transform::show(app, ui, space);
+            free_transform_at = crate::free_transform::show(app, ui, space);
             let area = clear_of_scroll_bars(app, ui, space.view.rect);
             if area.is_positive() {
                 crate::dialogs::dimension::floating(app, ui, area);
             }
         }
+        note_bars(app, ui.ctx(), |bars| (bars.task, bars.free_transform) = (task_bar_at, free_transform_at));
         if !task_bar_visible {
             crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         }

@@ -3272,6 +3272,392 @@ fn assigning_guides_refuses_compound_members_clipping_paths_and_paths_that_canno
     }
 }
 
+/// The members of group `id`, bottom to top, and the one that clips it.
+fn members_and_clip(s: &Session, id: NodeId) -> (Vec<NodeId>, Option<NodeId>) {
+    let g = node(s, id);
+    (g.children().unwrap().iter().map(|n| n.id).collect(), g.clipping_path().map(|n| n.id))
+}
+
+/// `clipping = true` clips the group a path is in by that path, which goes to the top of the group and loses its paint. It
+/// takes the mask over from another path, and `false` releases it.
+#[test]
+fn assigning_clipping_clips_the_group_by_the_path_and_releases_it() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(members_and_clip(&s, group), (vec![b, a, c], None));
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0], p = g.pathItems[2]; p.clipping = true;\
+         vc.log([g.clipped, p.clipping, p.filled, p.stroked, g.pathItems[0] === p]);",
+    );
+    assert_eq!(out, [json!([true, true, false, false, true])]);
+    assert_eq!(members_and_clip(&s, group), (vec![a, c, b], Some(b)));
+    assert_eq!(undo_steps(&s), steps + 1);
+
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0], p = g.pathItems; p[2].clipping = true;\
+         vc.log([p[0].clipping, p[1].clipping, p[2].clipping, g.clipped]);",
+    );
+    assert_eq!(out, [json!([true, false, false, true])]);
+    assert_eq!(members_and_clip(&s, group), (vec![c, b, a], Some(a)));
+    let r = run(&mut s, "app.activeDocument.groupItems[0].pathItems[0].clipping = true;").unwrap();
+    assert_eq!((undo_steps(&s), &r["slowestCommands"]), (steps + 2, &json!([])), "a value the path has runs no command");
+
+    let out = log(&mut s, "var g = app.activeDocument.groupItems[0], p = g.pathItems[0]; p.clipping = false; vc.log([g.clipped, p.clipping]);");
+    assert_eq!(out, [json!([false, false])]);
+    assert_eq!(members_and_clip(&s, group), (vec![c, b, a], None));
+    assert!(s.active().unwrap().selection.is_empty(), "the selection stays as it was");
+}
+
+/// One `app.undo()` takes back `clipping = true`, in a group without a mask and in one that another path clips: the old mask,
+/// the order of the paths and their paint are back. One `app.redo()` brings the new mask back.
+#[test]
+fn assigning_clipping_is_one_script_undo_step() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [a.0], "color": "#0000ff"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let first_mask = "app.activeDocument.groupItems[0].pathItems[2].clipping = true;";
+    run(&mut s, &format!("{first_mask} app.undo();")).unwrap();
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+
+    run(&mut s, first_mask).unwrap();
+    assert_eq!(members_and_clip(&s, group), (vec![a, c, b], Some(b)));
+    assert_eq!(undo_steps(&s), steps + 1);
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0], members = g.pathItems;\
+         var old = members[0], middle = members[1], p = members[2];\
+         function paint() { return [p.fillColor.red, p.fillColor.green, p.fillColor.blue,\
+                                    p.strokeColor.red, p.strokeColor.green, p.strokeColor.blue]; }\
+         vc.log(paint()); p.clipping = true; app.undo();\
+         var order = g.pathItems; vc.log([old.clipping, p.clipping, order[0] === old, order[1] === middle, order[2] === p]);\
+         vc.log(paint()); app.redo(); vc.log([old.clipping, p.clipping, p.filled, p.stroked]);",
+    );
+    let paint = json!([255, 0, 0, 0, 0, 255]);
+    assert_eq!(out, [paint.clone(), json!([true, false, true, true, true]), paint, json!([false, true, false, false])]);
+    assert_eq!(members_and_clip(&s, group), (vec![c, b, a], Some(a)));
+    assert_eq!(undo_steps(&s), steps + 2);
+}
+
+/// `clipping = true` on a path in no group changes no art. The run keeps the value, and the group the path is moved into
+/// clips by it, from wherever in the group it is, when `clipped` or `clipping` is set to true there.
+#[test]
+fn a_path_set_to_clip_before_it_is_in_a_group_clips_that_group() {
+    let (mut s, _, b) = doc();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[1], seen = []; p.clipping = true; seen.push(p.clipping);\
+         p.clipping = false; seen.push(p.clipping); p.clipping = true; vc.log(seen);",
+    );
+    assert_eq!(out, [json!([true, false])]);
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[1].clipping);"), [json!(false)], "the next run starts without it");
+
+    let moved = "var d = app.activeDocument, art = d.pathItems[0], mask = d.pathItems[1]; mask.clipping = true; var g = d.groupItems.add();\
+                 art.move(g, ElementPlacement.PLACEATBEGINNING); mask.move(g, ElementPlacement.PLACEATEND);";
+    for set in ["g.clipped = true;", "mask.clipping = true;"] {
+        let (mut s, a, b) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "{moved} vc.log([g.clipped, mask.clipping, g.pathItems[0] === art]); {set}\
+                 vc.log([g.clipped, mask.clipping, art.clipping, g.pathItems[0] === mask]);"
+            ),
+        );
+        assert_eq!(out, [json!([false, true, true]), json!([true, true, false, true])], "{set}");
+        let group = s.active().unwrap().doc.parent_of(b).unwrap();
+        assert_eq!(members_and_clip(&s, group), (vec![a, b], Some(b)), "{set}");
+        let out = log(&mut s, "var g = app.activeDocument.groupItems[0]; g.clipped = false; vc.log([g.clipped, g.pathItems[0].clipping]);");
+        assert_eq!(out, [json!([false, false])], "{set}");
+    }
+
+    let before = art(&s);
+    let e = failure(&mut s, &format!("{moved} mask.locked = true; g.clipped = true;"));
+    assert!(e.contains(&format!("its clipping path {} is hidden or locked", b.0)), "{e}");
+    assert_eq!(art(&s), before);
+
+    // Of two such paths in a group, the topmost one clips it, and a group that is clipped already keeps it.
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, art = d.pathItems[0], upper = d.pathItems[1], lower = d.pathItems[2], g = d.groupItems.add();\
+         lower.clipping = true; upper.clipping = true; art.move(g, ElementPlacement.PLACEATBEGINNING);\
+         upper.move(g, ElementPlacement.PLACEATEND); lower.move(g, ElementPlacement.PLACEATEND);\
+         for (var i = 0; i < 2; i++) { g.clipped = true; vc.log([g.clipped, g.pathItems[0] === upper, g.pathItems[2] === lower]); }",
+    );
+    assert_eq!(out, [json!([true, true, true]), json!([true, true, true])]);
+    let group = s.active().unwrap().doc.parent_of(a).unwrap();
+    assert_eq!(members_and_clip(&s, group), (vec![b, c, a], Some(a)));
+}
+
+/// A path whose `clipping` the run set before a command made it the clipping path of its group has `clipping` false once the
+/// mask is released, in whichever way, and `clipped = true` then clips the group by its topmost object.
+#[test]
+fn releasing_a_mask_that_a_command_made_clears_the_clipping_of_its_path() {
+    for release in [
+        "g.clipped = false;",
+        "p.clipping = false;",
+        "vc.run('layer.clippingMask.toggle', {id: id});",
+        "app.executeMenuCommand('releaseMask');",
+        "app.undo();",
+    ] {
+        let (mut s, a, b) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, p = d.pathItems[0]; p.clipping = true; d.selection = [p, d.pathItems[1]];\
+                 var id = vc.run('object.group').id, g = d.groupItems[0]; vc.run('layer.clippingMask.toggle', {{id: id}});\
+                 vc.log([g.clipped, p.clipping]); {release} vc.log([g.clipped, p.clipping]);\
+                 p.zOrder(ZOrderMethod.SENDTOBACK); g.clipped = true; vc.log([g.clipped, p.clipping]);"
+            ),
+        );
+        assert_eq!(out, [json!([true, true]), json!([false, false]), json!([true, false])], "{release}");
+        let group = s.active().unwrap().doc.parent_of(a).unwrap();
+        assert_eq!(members_and_clip(&s, group), (vec![a, b], Some(b)), "{release}");
+    }
+}
+
+/// The steps of one batch that clip a group and release it leave the path's `clipping` false, as the same commands on their
+/// own do. A batch that fails puts the value back with the document.
+#[test]
+fn a_batch_that_clips_and_releases_clears_the_clipping_of_its_path() {
+    for (last, want, mask) in [
+        ("{command: 'select.none'}", [json!([false, false]), json!([true, false])], true),
+        ("{command: 'layer.clippingMask.toggle', params: {id: 999}}", [json!([false, true]), json!([true, true])], false),
+    ] {
+        let (mut s, a, b) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, p = d.pathItems[0]; p.clipping = true; d.selection = [p, d.pathItems[1]];\
+                 var id = vc.run('object.group').id, g = d.groupItems[0], clip = {{command: 'layer.clippingMask.toggle', params: {{id: id}}}};\
+                 try {{ vc.run('command.batch', {{commands: [clip, clip, {last}]}}); }} catch (e) {{}}\
+                 vc.log([g.clipped, p.clipping]);\
+                 p.zOrder(ZOrderMethod.SENDTOBACK); g.clipped = true; vc.log([g.clipped, p.clipping]);"
+            ),
+        );
+        assert_eq!(out, want, "{last}");
+        let group = s.active().unwrap().doc.parent_of(a).unwrap();
+        let clipped_by_top = (vec![a, b], Some(b));
+        assert_eq!(members_and_clip(&s, group), if mask { clipped_by_top } else { (vec![b, a], Some(a)) }, "{last}");
+    }
+}
+
+/// A path that a batch makes after an undo is not the path that the undo took out: that one's object is stale, and the new
+/// path has no `clipping` from it. A redo in the batch brings the path back with the value it had.
+#[test]
+fn a_path_made_after_an_undo_in_a_batch_is_another_path() {
+    for (last, want) in [
+        ("{command: 'shape.rectangle', params: r}", [json!([3, false]), json!("Stale page item")]),
+        ("{command: 'edit.redo'}", [json!([3, true]), json!(true)]),
+    ] {
+        let (mut s, ..) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, r = {{x: 10, y: 10, width: 20, height: 20}}; vc.run('shape.rectangle', r);\
+                 var p = d.pathItems[0]; p.clipping = true;\
+                 vc.run('command.batch', {{commands: [{{command: 'edit.undo'}}, {last}]}});\
+                 vc.log([d.pathItems.length, d.pathItems[0].clipping]);\
+                 try {{ vc.log(p.clipping); }} catch (e) {{ vc.log(e.message); }}"
+            ),
+        );
+        assert_eq!(out, want, "{last}");
+    }
+}
+
+/// A path directly in a blend or live trace refuses clipping and keeps its value and the document.
+#[test]
+fn paths_in_blends_and_live_traces_refuse_clipping() {
+    for class in ["BlendItem", "PluginItem"] {
+        let (mut s, a, b) = doc();
+        let parent = if class == "BlendItem" {
+            s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 2})).unwrap()
+        } else {
+            let disc = vectorcraft_trace::Raster::from_fn(60, 60, |x, y| {
+                let (dx, dy) = (f64::from(x) + 0.5 - 30.0, f64::from(y) + 0.5 - 30.0);
+                if dx * dx + dy * dy <= 400.0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+            });
+            let png = vectorcraft_format::base64_encode(&disc.encode_png());
+            let image = s.execute("file.place", &json!({"name": "disc.png", "dataBase64": png, "link": false})).unwrap();
+            s.execute("imageTrace.make", &json!({"id": image["ids"][0]})).unwrap()
+        };
+        let parent = NodeId(parent["id"].as_u64().unwrap());
+        let parent = node(&s, parent);
+        let path = parent.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap().id;
+        s.execute("object.setProps", &json!({"ids": [path.0], "name": "clip candidate"})).unwrap();
+
+        let before = s.active().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = run(
+            &mut s,
+            "var p = app.activeDocument.pathItems.getByName('clip candidate'); vc.log(p.parent.typename);\
+             try { p.clipping = true; } catch (e) { vc.log(e.name); vc.log(e.message); } vc.log(p.clipping);",
+        )
+        .unwrap();
+        let message = format!("Cannot clip with PathItem {}: a path cannot clip the {class} it is in", path.0);
+        assert_eq!(result["log"], json!([class, "Error", message, false]));
+        assert_eq!(result["slowestCommands"], json!([]));
+        assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+/// A group that takes no new art, and a group inside one, refuses a clipping path, set through the path or through the
+/// group: both errors say what the group is, and the document stays as it was.
+#[test]
+fn groups_that_take_no_new_art_refuse_a_clipping_path() {
+    for (command, nested, what) in [
+        ("object.compoundShape.make", false, "is a compound shape"),
+        ("object.compoundShape.make", true, "is inside a compound shape"),
+        ("livePaint.make", false, "is a Live Paint group"),
+    ] {
+        let (mut s, a, b) = doc();
+        let member = if nested { s.execute("object.group", &json!({"ids": [a.0]})).unwrap()["id"].clone() } else { json!(a.0) };
+        s.execute("select.set", &json!({"ids": [member, b.0]})).unwrap();
+        let object = s.execute(command, &json!({})).unwrap()["id"].clone();
+        let (group, inner) = if nested { (member, ".groupItems[0]") } else { (object, "") };
+
+        let before = s.active().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        let result = run(
+            &mut s,
+            &format!(
+                "var g = app.activeDocument.pageItems[0]{inner}, p = g.pathItems[0];\
+                 try {{ p.clipping = true; }} catch (e) {{ vc.log(e.message); }}\
+                 try {{ g.clipped = true; }} catch (e) {{ vc.log(e.message); }} vc.log([g.typename, p.clipping, g.clipped]);"
+            ),
+        )
+        .unwrap();
+        let [by_path, by_group, after] = &result["log"].as_array().unwrap()[..] else { panic!("two errors: {result}") };
+        for message in [by_path, by_group] {
+            assert!(message.as_str().unwrap().contains(&format!("{group} {what}")), "{command}: {message}");
+        }
+        assert_eq!(*after, json!(["GroupItem", false, false]));
+        assert_eq!(result["slowestCommands"], json!([]));
+        assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+/// Paths set to clip before they are in a group add one call each, for the assignment: the paths made after them cost the
+/// run no more calls.
+#[test]
+fn pending_clip_marks_cost_only_their_assignments_during_path_creation() {
+    let marked_paths = 4;
+    let calls = |assign| {
+        let (mut s, _, _) = doc();
+        let source = format!(
+            "var paths = app.activeDocument.pathItems;\
+             for (var i = 0; i < {marked_paths}; i++) {{ var p = paths.add(); {assign} }}\
+             for (var i = 0; i < 6; i++) paths.add();"
+        );
+        run(&mut s, &source).unwrap()["hostCalls"].as_u64().unwrap()
+    };
+    assert_eq!(calls("p.clipping = true;"), calls("") + marked_paths);
+}
+
+/// The art that File > Revert loads has the ids it had, and none of its paths has the `clipping` the run gave a path
+/// before the revert: a group of them clips by its topmost object.
+#[test]
+fn a_revert_forgets_the_paths_set_to_clip() {
+    let (mut s, a, b) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-clipping");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems; p[1].clipping = true; p[0].name = 'changed'; vc.run('file.revert');\
+         var d = app.activeDocument, art = d.pathItems[0], mask = d.pathItems[1], g = d.groupItems.add(), loaded = mask.clipping;\
+         art.move(g, ElementPlacement.PLACEATBEGINNING); mask.move(g, ElementPlacement.PLACEATEND); g.clipped = true;\
+         vc.log([loaded, mask.clipping, art.clipping]);",
+    );
+    assert_eq!(out, [json!([false, false, true])]);
+    let group = s.active().unwrap().doc.parent_of(b).unwrap();
+    assert_eq!(members_and_clip(&s, group), (vec![b, a], Some(a)));
+}
+
+/// `clipping = false` on the path that clips a layer releases the layer's mask, also when the run had set `clipping` to
+/// true before the layer had one.
+#[test]
+fn clearing_clipping_releases_the_mask_of_a_layer() {
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert_eq!(members_and_clip(&s, layer), (vec![b, a], Some(a)));
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems, v = [p[0].clipping, p[1].clipping]; p[0].clipping = false; vc.log(v.concat(p[0].clipping));",
+    );
+    assert_eq!(out, [json!([true, false, false])]);
+    assert_eq!(members_and_clip(&s, layer), (vec![b, a], None));
+
+    let out = log(
+        &mut s,
+        &format!(
+            "var p = app.activeDocument.pathItems[0]; p.clipping = true; vc.run('layer.clippingMask.toggle', {{id: {}}});\
+             p.clipping = false; vc.log(p.clipping);",
+            layer.0
+        ),
+    );
+    assert_eq!(out, [json!(false)]);
+    assert_eq!(members_and_clip(&s, layer), (vec![b, a], None));
+}
+
+#[test]
+fn assigning_clipping_refuses_compound_members_guides_and_paths_that_cannot_be_edited() {
+    let clip = "app.activeDocument.pathItems[0].clipping = true;";
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let before = art(&s);
+    let e = failure(&mut s, clip);
+    assert!(e.contains("inside a compound path"), "{e}");
+    assert_eq!(art(&s), before);
+
+    for grouped in [false, true] {
+        let (mut s, a, b) = doc();
+        if grouped {
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        log(&mut s, "app.activeDocument.pathItems[0].guides = true;");
+        assert!(is_guide(&s, a));
+        let before = art(&s);
+        let e = failure(&mut s, clip);
+        assert!(e.contains("it is a guide"), "{e}");
+        assert_eq!(art(&s), before);
+    }
+
+    for cmd in ["object.lock", "object.hide"] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.execute(cmd, &json!({})).unwrap();
+        let before = art(&s);
+        let e = failure(&mut s, clip);
+        assert!(e.contains(&format!("Cannot edit PathItem {}", a.0)), "{cmd}: {e}");
+        assert_eq!(art(&s), before, "{cmd}");
+    }
+
+    let (mut s, ..) = doc();
+    let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; try { p.clipping = 1; } catch (e) { vc.log(e.name); } vc.log(p.clipping);");
+    assert_eq!(out, [json!("TypeError"), json!(false)]);
+}
+
 /// `selectedPathPoints` lists the direct-selected anchors of a path with several subpaths in the
 /// order of `pathPoints`, whatever order they were selected in.
 #[test]

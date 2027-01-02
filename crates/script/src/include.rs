@@ -434,8 +434,8 @@ fn has_parent(p: &str) -> bool {
 /// The paths `value` can name in a `File`'s URI notation, as `File.parent` and `File.fullName` give
 /// them, other than `value` as written: on a platform that reads drive letters (`windows`), `/c/…`
 /// is the drive path `C:/…`, and on every platform `%20` and the other escapes are decoded. Only a
-/// path that starts with one `/` has them; `$.evalFile` tries them after `value` as written
-/// misses. A `//host/share` path, and a form with a `..` name, is left out.
+/// path that starts with one `/` has them; `$.evalFile` tries them after the string `value` as
+/// written misses. A `//host/share` path, and a form with a `..` name, is left out.
 pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
     if !value.starts_with('/') || value.starts_with("//") {
         return Vec::new();
@@ -455,6 +455,18 @@ pub fn uri_forms(value: &str, windows: bool) -> Vec<String> {
         }
     }
     forms
+}
+
+/// What a script gave a path in, which says where [`Files::open`] looks when no file is at the path
+/// as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathFrom {
+    /// An `#include` line: in the `#includepath` and `JSINCLUDE` folders.
+    IncludeLine,
+    /// A string given to `$.evalFile`: at the forms of a path in URI notation ([`uri_forms`]).
+    Text,
+    /// A `File` given to `$.evalFile`: nowhere, since its path has the platform's form already.
+    File,
 }
 
 /// A real path as people read it.
@@ -617,14 +629,14 @@ impl Files {
         self.module_dir(self.entry_key.as_deref()?)
     }
 
-    /// The file `path` names for `$.evalFile`, relative to the file being run now, or to the folder
-    /// `module_dir` when a module's code calls it, read and with its preprocessor lines read. It
-    /// becomes the file being run until [`Files::end_eval`].
-    pub fn eval_file(&mut self, path: &str, module_dir: Option<PathBuf>) -> Result<Expanded, Failure> {
+    /// The file `path`, given `from` a string or a `File`, names for `$.evalFile`, relative to the
+    /// file being run now, or to the folder `module_dir` when a module's code calls it, read and with
+    /// its preprocessor lines read. It becomes the file being run until [`Files::end_eval`].
+    pub fn eval_file(&mut self, path: &str, from: PathFrom, module_dir: Option<PathBuf>) -> Result<Expanded, Failure> {
         let current = self.frames.last().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let fail = |kind, message: String| Failure { kind, message, index: 0, file: current.clone(), line: 0, column: 0 };
         let dir = module_dir.or_else(|| self.frames.last().and_then(|f| f.dir.clone()));
-        let (real, bytes) = self.open(path, dir.as_deref(), false).map_err(|(kind, message)| fail(kind, message))?;
+        let (real, bytes) = self.open(path, dir.as_deref(), from).map_err(|(kind, message)| fail(kind, message))?;
         let text = self.admit(&real, bytes, path).map_err(|(kind, message)| fail(kind, message))?;
         let shown = display(&real);
         self.chain.push(real.clone());
@@ -666,22 +678,23 @@ impl Files {
         decode(&bytes, value).map_err(|m| (FailKind::Error, m))
     }
 
-    /// Finds and reads the file `value` names, from the file in folder `dir`; with `search`, also in
-    /// the `#includepath` and `JSINCLUDE` folders.
-    fn open(&mut self, value: &str, dir: Option<&Path>, search: bool) -> Result<(PathBuf, Vec<u8>), (FailKind, String)> {
+    /// Finds and reads the file `value` names, from the file in folder `dir`, and then where `from`
+    /// says.
+    fn open(&mut self, value: &str, dir: Option<&Path>, from: PathFrom) -> Result<(PathBuf, Vec<u8>), (FailKind, String)> {
         let path = Path::new(value);
         let refused = || (FailKind::Error, format!("script file read refused: {value}"));
         // A script given as text has no folder, and so no file it may read.
         let Some(dir) = dir.filter(|_| !has_parent(value)) else { return Err(refused()) };
         // Each candidate, and whether the scope's refusal passes it over. The path as written comes
-        // first; for `$.evalFile` only, when it misses, fails or is refused, the forms of a path in
-        // URI notation are tried, and when none of them is read either, the error of the path as written stands.
-        let forms = if search { Vec::new() } else { uri_forms(value, cfg!(windows)) };
+        // first. For a string given to `$.evalFile` only, when that path misses, fails or is
+        // refused, the forms of a path in URI notation are tried, and when none of them is read
+        // either, the error of the path as written stands.
+        let forms = if from == PathFrom::Text { uri_forms(value, cfg!(windows)) } else { Vec::new() };
         let has_forms = !forms.is_empty();
         let mut literal_error = None;
         let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), has_forms)];
         candidates.extend(forms.into_iter().map(|f| (Some(dir.join(f)), true)));
-        if search && !path.is_absolute() {
+        if from == PathFrom::IncludeLine && !path.is_absolute() {
             candidates.extend(self.include_path.iter().map(|p| ((!has_parent(p)).then(|| dir.join(p).join(path)), false)));
             candidates.extend(self.jsinclude.iter().filter(|p| p.is_absolute()).map(|p| (Some(p.join(path)), true)));
         }
@@ -772,7 +785,7 @@ impl Files {
                         return Err(at(FailKind::Syntax, format!("{label} needs a file name")));
                     }
                     named.code_seen = true;
-                    let (real, bytes) = self.open(value, dir, true).map_err(|(kind, message)| at(kind, message))?;
+                    let (real, bytes) = self.open(value, dir, PathFrom::IncludeLine).map_err(|(kind, message)| at(kind, message))?;
                     let included = self.admit(&real, bytes, value).map_err(|(kind, message)| at(kind, message))?;
                     self.chain.push(real.clone());
                     self.levels += 1;

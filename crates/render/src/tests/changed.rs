@@ -172,6 +172,245 @@ fn moving_an_object_changes_where_it_was_and_is() {
     assert!(a.x1 < 35.0, "not the objects beside it: {a:?}");
 }
 
+/// An object that only moved is measured once, and its box counts where it was and where it is. One that changed its
+/// shape is measured before and after.
+#[test]
+fn an_object_that_only_moved_is_measured_once() {
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let mut ids = vec![];
+    for i in 0..50 {
+        let (x, y) = (f64::from(i % 10) * 11.0, f64::from(i / 10) * 16.0);
+        let n = rect(&mut old, Rect::new(x, y, x + 7.0, y + 9.0), Color::rgb(0.2, 0.4, 0.8));
+        ids.push(old.insert(Some(l), usize::MAX, n).unwrap());
+    }
+    let measured = |new: &Document| {
+        let mut r = Renderer::new();
+        (area(r.changed(&old, new, &RenderOptions::default())), r.stats.bounds_looked_up)
+    };
+    let moved = moved_by(&old, &ids, (3.25, -1.5));
+    let boxes = ids.iter().flat_map(|id| [&old, &moved].map(|d| painted_bounds(d, d.node(*id).unwrap()).unwrap()));
+    let painted = boxes.reduce(|a, b| a.union(b)).unwrap();
+    let (a, looked_up) = measured(&moved);
+    assert!(a.inflate(1e-9, 1e-9).contains_rect(painted) && painted.inflate(1e-3, 1e-3).contains_rect(a), "{a:?} instead of {painted:?}");
+    assert_eq!(looked_up, ids.len(), "one box for each object that moved");
+    let mut wider = old.clone();
+    for id in &ids {
+        wider.node_mut(*id).unwrap().transform(Affine::scale_non_uniform(1.5, 1.0), false);
+    }
+    assert_eq!(measured(&wider).1, 2 * ids.len(), "two boxes for each object that changed its shape");
+}
+
+/// Anchors that a move took less than a millionth of a point farther than the others count as the same move, and the area
+/// holds the object as it is.
+#[test]
+fn a_moved_object_has_room_for_anchors_that_went_a_little_farther() {
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let look = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.8)), Paint::None, 0.0);
+    let n = Node::path(old.alloc_id(), shapes::rectangle(Rect::new(20.0, 30.0, 50.0, 45.0)), look);
+    let id = old.insert(Some(l), 0, n).unwrap();
+    let mut new = moved_by(&old, &[id], (7.0, 3.0));
+    let NodeKind::Path { path, .. } = &mut new.node_mut(id).unwrap().kind else { panic!("a path") };
+    let anchors = &mut path.subpaths[0].anchors;
+    let right: Vec<usize> = (0..anchors.len()).filter(|i| anchors[*i].p.x > 50.0).collect();
+    assert_eq!(right, [1, 2], "the anchors of the right edge");
+    for i in right {
+        anchors[i].translate(Vec2::new(9e-7, 0.0));
+    }
+    let mut r = Renderer::new();
+    let a = area(r.changed(&old, &new, &RenderOptions::default()));
+    assert_eq!(r.stats.bounds_looked_up, 1, "measured once, as an object that moved");
+    let painted = painted_bounds(&new, new.node(id).unwrap()).unwrap();
+    assert!(painted.x1 > 57.0 && a.contains_rect(painted), "{a:?} without all of {painted:?}");
+}
+
+/// Two paths that do not quite meet can overlap after a move that takes one of them less than a millionth of a point
+/// farther. A clip group that shows only what is in both of them is measured after the move too.
+#[test]
+fn a_move_that_opens_an_overlap_clip_redraws_its_new_bounds() {
+    let mut old = Document::new(110.0, 80.0);
+    let layer = old.layers[0].id;
+    let unpainted = Appearance::basic(Paint::None, Paint::None, 0.0);
+    let left = Node::path(old.alloc_id(), shapes::rectangle(Rect::new(20.0, 30.0, 40.0, 50.0)), unpainted.clone());
+    let right = Node::path(old.alloc_id(), shapes::rectangle(Rect::new(40.0 + 4e-7, 30.0, 60.0, 50.0)), unpainted);
+    let right_id = right.id;
+    let mut mask = Node::group(old.alloc_id(), vec![Arc::new(left), Arc::new(right)]);
+    mask.set_clipping_path(true);
+    mask.extras_mut().clip_intersect = true;
+    let art = Node::path(
+        old.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 20.0, 70.0, 60.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let group = Node::new(old.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    let id = old.insert(Some(layer), 0, group).unwrap();
+    let mut new = moved_by(&old, &[id], (-7.0, 3.0));
+    let NodeKind::Path { path, .. } = &mut new.node_mut(right_id).unwrap().kind else { panic!("a path") };
+    for anchor in &mut path.subpaths[0].anchors {
+        anchor.translate(Vec2::new(-9e-7, 0.0));
+    }
+    let painted = |d: &Document| painted_bounds(d, d.node(id).unwrap());
+    assert_eq!(painted(&old), None, "the paths lie apart before the move");
+    let opened = painted(&new).expect("the paths overlap after the move");
+    assert!(opened.width() > 0.0 && opened.width() < 1e-6, "{opened:?}");
+    assert!(area(redraw(&old, &new)).contains_rect(opened), "{opened:?} is drawn again");
+    let mut r = Renderer::new();
+    assert!(area(r.changed(&old, &new, &RenderOptions::default())).contains_rect(opened));
+    assert_eq!(r.stats.bounds_looked_up, 2, "the clip group is measured at both places");
+}
+
+/// A clip group with one clipping path reaches as far as that path, so a moved one is measured once.
+#[test]
+fn a_moved_clip_group_with_one_clipping_path_is_measured_once() {
+    let mut old = Document::new(110.0, 80.0);
+    let layer = old.layers[0].id;
+    let boxes = [Rect::new(20.0, 30.0, 40.0, 50.0), Rect::new(10.0, 20.0, 70.0, 60.0)];
+    let members = boxes.map(|b| Arc::new(rect(&mut old, b, Color::rgb(0.2, 0.4, 0.8))));
+    let group = Node::new(old.alloc_id(), NodeKind::Group { children: members.into(), clip: true });
+    let id = old.insert(Some(layer), 0, group).unwrap();
+    let new = moved_by(&old, &[id], (-7.0, 3.0));
+    let mut r = Renderer::new();
+    let a = area(r.changed(&old, &new, &RenderOptions::default())).inflate(1e-9, 1e-9);
+    assert_eq!(r.stats.bounds_looked_up, 1, "the clip group is measured before the move");
+    for d in [&old, &new] {
+        assert!(a.contains_rect(painted_bounds(d, d.node(id).unwrap()).unwrap()), "{a:?}");
+    }
+    redraw(&old, &new);
+}
+
+/// A corner right at the miter limit has its miter in one place and is beveled in another, as its coordinates round. A
+/// move between two such places changes the miter that only one of them has.
+#[test]
+fn a_move_that_bevels_a_corner_at_the_miter_limit_changes_its_miter() {
+    let mut here = Document::new(110.0, 80.0);
+    let l = here.layers[0].id;
+    // The miter of a corner of 60 degrees is twice as long as the stroke is wide.
+    let corners = [Point::new(20.0, 60.0), Point::new(40.0, 60.0 - 20.0 * 3f64.sqrt()), Point::new(60.0, 60.0)];
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let st = look.stroke_mut().unwrap();
+    (st.join, st.miter_limit) = (vectorcraft_doc::LineJoin::Miter, 2.0);
+    let n = Node::path(here.alloc_id(), PathData::single(SubPath::polyline(&corners, true)), look);
+    let id = here.insert(Some(l), 0, n).unwrap();
+    let painted = |d: &Document| painted_bounds(d, d.node(id).unwrap()).unwrap();
+    let mut beveled = 0;
+    for k in 1..24 {
+        let there = moved_by(&here, &[id], (0.37 * f64::from(k), 0.11 * f64::from(k)));
+        beveled += usize::from(painted(&there).width() < painted(&here).width() - 1.0);
+        for (old, new) in [(&here, &there), (&there, &here)] {
+            let a = area(Renderer::new().changed(old, new, &RenderOptions::default())).inflate(1e-9, 1e-9);
+            assert!(a.contains_rect(painted(old)) && a.contains_rect(painted(new)), "move {k}: {a:?}");
+        }
+    }
+    assert!(beveled > 0, "some of the places bevel a corner that has its miter in the first one");
+}
+
+/// A turn that is barely a corner can be none in another place, as its coordinates round, so an object with such a turn is
+/// measured before and after a move. One that runs straight on or has a clear corner is measured once.
+#[test]
+fn a_moved_object_with_a_turn_that_is_barely_a_corner_is_measured_at_both_places() {
+    let barely = craft_geom::bez::CORNER_COS.acos();
+    for (what, turn, boxes) in [("straight on", 0.0, 1), ("barely a corner", barely, 2), ("a clear corner", 2.0 * barely, 1)] {
+        let mut old = Document::new(110.0, 80.0);
+        let l = old.layers[0].id;
+        let line = [Point::new(10.0, 40.0), Point::new(50.0, 40.0), Point::new(50.0 + 40.0 * turn.cos(), 40.0 + 40.0 * turn.sin())];
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        let n = Node::path(old.alloc_id(), PathData::single(SubPath::polyline(&line, false)), look);
+        let id = old.insert(Some(l), 0, n).unwrap();
+        let new = moved_by(&old, &[id], (3.25, -1.5));
+        let mut r = Renderer::new();
+        let a = area(r.changed(&old, &new, &RenderOptions::default())).inflate(1e-9, 1e-9);
+        assert_eq!(r.stats.bounds_looked_up, boxes, "{what}");
+        for d in [&old, &new] {
+            assert!(a.contains_rect(painted_bounds(d, d.node(id).unwrap()).unwrap()), "{what}: {a:?}");
+        }
+    }
+}
+
+/// A stationary interior tangent can change the stroke's reach after a tiny perturbation during a move.
+#[test]
+fn a_moved_stroke_with_an_unstable_interior_tangent_is_measured_at_both_places() {
+    for (handles, boxes) in [([49.0, 34.0], 2), ([46.0, 53.0], 1)] {
+        let mut old = Document::new(110.0, 80.0);
+        let layer = old.layers[0].id;
+        let mut path = SubPath::polyline(&[Point::new(40.0, 40.0), Point::new(59.0, 40.0)], false);
+        path.anchors[0].h_out = Point::new(handles[0], 40.0);
+        path.anchors[1].h_in = Point::new(handles[1], 40.0);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+        look.stroke_mut().unwrap().cap = vectorcraft_doc::LineCap::Butt;
+        let node = Node::path(old.alloc_id(), PathData::single(path), look);
+        let id = old.insert(Some(layer), 0, node).unwrap();
+        let mut new = moved_by(&old, &[id], (3.25, -1.5));
+        let NodeKind::Path { path, .. } = &mut new.node_mut(id).unwrap().kind else { panic!("a path") };
+        path.subpaths[0].anchors[1].h_in.y += 1e-11;
+
+        let mut r = Renderer::new();
+        let a = area(r.changed(&old, &new, &RenderOptions::default())).inflate(1e-9, 1e-9);
+        assert_eq!(r.stats.bounds_looked_up, boxes, "handles {handles:?}");
+        for d in [&old, &new] {
+            let painted = painted_bounds(d, d.node(id).unwrap()).unwrap();
+            assert!(a.contains_rect(painted), "handles {handles:?}: {a:?} without all of {painted:?}");
+        }
+    }
+}
+
+/// Objects that paint past their paths are drawn again as far as they paint where they were and where they are, also
+/// with a stroke that the view draws wider than its weight.
+#[test]
+fn a_moved_object_is_drawn_again_as_far_as_it_paints() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization};
+
+    let mut base = Document::new(110.0, 80.0);
+    base.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let bar =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let kind = BrushKind::Art(ArtBrush { art: bar, scale: ArtScale::Stretch, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut base, &[Brush { name: "Bar".into(), kind }]);
+    let l = base.layers[0].id;
+    let below = rect(&mut base, Rect::new(0.0, 30.0, 110.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    base.insert(Some(l), 0, below).unwrap();
+    // A corner that points right. Its miter is twenty times as long as the stroke is wide.
+    let corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 38.0), Point::new(50.0, 40.0), Point::new(10.0, 42.0)], false));
+    // The same corner 1 pt lower. In the place of `corner`, one pixel that a thin stroke barely touches is covered one
+    // level more when the part is drawn from its own corner, which is two levels of the color mixed with the cyan below.
+    let thin_corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 39.0), Point::new(50.0, 41.0), Point::new(10.0, 43.0)], false));
+    let wider_corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 40.0), Point::new(50.0, 40.0), Point::new(15.0, 55.0)], false));
+    let stroked = |width: f64| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        long_miters(look.stroke_mut().unwrap());
+        look
+    };
+    let mut brushed = stroked(1.0);
+    brushed.stroke_mut().unwrap().brush = Some("Bar".into());
+    let mut overprinting = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0);
+    overprinting.fill_mut().unwrap().overprint = true;
+    let art = Node::path(base.alloc_id(), corner.clone(), stroked(2.0));
+    base.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Corner".into(), art: Arc::new(art) });
+    let screen = RenderOptions::default();
+    let print = RenderOptions { overprint_preview: true, ..Default::default() };
+    let instance = NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::IDENTITY };
+    let cases = [
+        ("a thin stroke", Node::path(base.alloc_id(), thin_corner, stroked(0.2)), &screen),
+        ("a thick stroke", Node::path(base.alloc_id(), corner, stroked(2.0)), &screen),
+        ("a brush", Node::path(base.alloc_id(), wider_corner, brushed), &screen),
+        ("a symbol instance", Node::new(base.alloc_id(), instance), &screen),
+        ("an overprinting fill", Node::path(base.alloc_id(), shapes::rectangle(Rect::new(20.0, 42.0, 48.0, 56.0)), overprinting), &print),
+    ];
+    for (what, n, opts) in cases {
+        let mut old = base.clone();
+        let id = old.insert(Some(l), usize::MAX, n).unwrap();
+        let new = moved_by(&old, &[id], (-6.0, 7.0));
+        let after = Renderer::new().render(&new, W, H, view(), opts);
+        let mut r = Renderer::new();
+        let before = r.render(&old, W, H, view(), opts);
+        assert!(before.pixels != after.pixels, "{what}: the move shows");
+        let change = r.changed_at(&old, &new, opts, 1.0 / 1.37);
+        let a = area(change);
+        assert!(a.x1 > 45.0 && a.y1 > 49.0, "{what}: where it was and where it is, {a:?}");
+        patched(&mut r, &before, &new, change, &after, opts);
+    }
+}
+
 /// The point a tall Art brush runs to at a sharp corner is drawn whole, in a small view of it too,
 /// on the path itself, under an opacity mask and in a symbol, and moving any of them redraws it.
 #[test]

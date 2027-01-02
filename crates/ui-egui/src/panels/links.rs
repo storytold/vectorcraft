@@ -37,6 +37,7 @@ use craft::ui::sections::{FooterAction, FooterBar, Panel};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
+use vectorcraft_engine::cmd::ObjectKinds;
 
 use crate::VectorcraftApp;
 use crate::addons::select::link_status;
@@ -295,8 +296,13 @@ fn collect_stored(d: &vectorcraft_doc::Document, want: &mut std::collections::Ha
 
 /// The ids of the selected image objects and placed documents.
 fn selected_images(app: &VectorcraftApp) -> Vec<u64> {
-    let Some(st) = app.session.active() else { return vec![] };
+    let Some(st) = app.session.active().filter(|st| !selects_no_link(st)) else { return vec![] };
     st.selection.objects.iter().filter(|id| st.doc.node(**id).is_some_and(is_link)).map(|id| id.0).collect()
+}
+
+/// Whether no selected object of `st` is an image or a placed document.
+pub(crate) fn selects_no_link(st: &vectorcraft_engine::DocState) -> bool {
+    st.selects_none(ObjectKinds::IMAGE | ObjectKinds::PLACED)
 }
 
 /// Is `node` an object the panel lists: an image or a placed document?

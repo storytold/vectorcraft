@@ -14,6 +14,8 @@ pub struct Carried {
     inlines: reshape::InlineCounts,
     scopes: bake::Scopes,
     recolored: Option<adjust::RecoloredImage>,
+    /// What color adjustments lost of images.
+    adjusted_images: (u64, u64),
     allowance: Option<render_allowance::Allowance>,
 }
 
@@ -26,6 +28,7 @@ pub fn carried() -> Carried {
         inlines: reshape::inline_counts(),
         scopes: bake::scopes(),
         recolored: adjust::recolored_images(),
+        adjusted_images: adjust::adjusted_image_counts(),
         allowance: render_allowance::current(),
     }
 }
@@ -39,6 +42,7 @@ impl Carried {
         reshape::set_inline_counts(self.inlines);
         bake::set_scopes(self.scopes);
         adjust::set_recolored_images(self.recolored);
+        adjust::restore_adjusted_image_counts(self.adjusted_images);
         render_allowance::set_current(self.allowance);
     }
 }

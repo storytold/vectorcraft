@@ -2707,6 +2707,92 @@ mod tests {
         assert!(!row("select.all").is_disabled());
     }
 
+    /// The rows of Select All and Clear show the shortcut that `shortcuts.list` gives their command: the default, then each
+    /// one that `shortcuts.set` gives the command, and none while it has none.
+    #[test]
+    fn select_all_and_clear_show_their_shortcuts_in_the_list() {
+        let mut window = Window::new();
+        let names = names(Lang::EN);
+        for id in ["select.all", "edit.clear"] {
+            let name = names.iter().find(|(at, _)| at == id).and_then(|(_, name)| name.rsplit(" › ").next()).unwrap();
+            window.app.ui.recent_commands = vec![CommandRef::new(id)];
+            window.app.ui.palette_open = true;
+            for given in [None, Some(json!("Cmd+Alt+Shift+F10")), Some(json!("")), Some(json!(null))] {
+                if let Some(shortcut) = &given {
+                    window.app.run("shortcuts.set", json!({"id": id, "shortcut": shortcut})).unwrap();
+                }
+                let listed = window.app.run("shortcuts.list", json!({"query": id})).unwrap();
+                let listed = listed.as_array().unwrap().iter().find(|row| row["id"] == id).expect("a row in the list");
+                let key = listed["shortcut"].as_str().map(|text| craft::keymap::Chord::parse(text).unwrap().spoken(crate::keymap::platform()));
+                assert_eq!(key.is_none(), given == Some(json!("")), "{id} after {given:?}");
+                // The window's keymap takes the set from the next frame on.
+                window.frame(vec![]);
+                let nodes = window.frame(vec![]);
+                let row = nodes.iter().find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(name)));
+                let shown = row.expect("the command's row").keyboard_shortcut().and_then(|keys| keys.split(", ").next());
+                assert_eq!(shown, key.as_deref(), "{id} after {given:?}");
+            }
+        }
+    }
+
+    /// A saved key that Select All or Clear shares with the other or with another command of the framework appears only on
+    /// the command the keymap runs.
+    #[test]
+    fn a_shared_edit_shortcut_is_shown_only_for_the_command_it_runs() {
+        let panels = CommandRef::from(commands::ChromeCommand::TogglePanels).key();
+        let (free, other) = ("Cmd+Alt+Shift+F10", "Cmd+Alt+Shift+F11");
+        // Undo comes after Select All in the keymap and before Clear.
+        shows_only_where_it_runs(free, &[("select.all", free), ("edit.clear", free)], "edit.select_all");
+        shows_only_where_it_runs("Cmd+Z", &[("edit.clear", "Cmd+Z")], "edit.undo");
+        shows_only_where_it_runs("Cmd+Z", &[("select.all", "Cmd+Z")], "edit.select_all");
+        shows_only_where_it_runs("Cmd+Z", &[("edit.clear", "Cmd+Z"), ("edit.undo", other)], "edit.delete");
+        shows_only_where_it_runs(free, &[("edit.clear", free), ("edit.undo", free)], "edit.undo");
+        shows_only_where_it_runs(free, &[("select.all", free), (panels.as_str(), free)], &panels);
+        // Show or Hide Panels gives up Tab, its default, unless the set has an entry for it.
+        shows_only_where_it_runs("Tab", &[("select.all", "Tab")], "edit.select_all");
+        shows_only_where_it_runs("Tab", &[("select.all", "Tab"), (panels.as_str(), "no shortcut")], &panels);
+    }
+
+    /// With the shortcuts `given`, `shortcut` runs the framework's command `runs`. Each of Select All and Clear that
+    /// `given` names shows it in the menus, the window, `shortcuts.list` and the palette when `runs` is its copy, and no
+    /// shortcut otherwise.
+    fn shows_only_where_it_runs(shortcut: &str, given: &[(&str, &str)], runs: &str) {
+        let mut window = Window::new();
+        let mut overrides = craft::keymap::Overrides::new();
+        for (id, text) in given {
+            assert!(overrides.insert(*id, vec![(*text).into()]));
+        }
+        window.app.shortcut_overrides = Arc::new(overrides);
+        window.frame(vec![]);
+        window.frame(vec![]);
+        let chord = craft::keymap::Chord::parse(shortcut).unwrap();
+        let keymap = commands::keymap(&window.ctx).unwrap();
+        let craft::keymap::Lookup::Run(winner) = keymap.lookup(&chord, false, &craft::keymap::Active::NONE) else {
+            panic!("{shortcut} runs a command with {given:?}")
+        };
+        assert_eq!(winner.id, runs, "{given:?}");
+
+        let names = names(Lang::EN);
+        for (copy, id) in crate::shortcuts::FRAMEWORK_EDITS.into_iter().filter(|(_, id)| given.iter().any(|(named, _)| named == id)) {
+            let expected = (copy == runs).then_some(chord);
+            assert_eq!(menus::item_shortcut(&window.app, id, &json!(null)), expected, "{id} in the menus with {given:?}");
+            let command = CommandRef::new(id);
+            assert_eq!(commands::chord(&window.ctx, &command), expected, "{id} in the window");
+            let listed = window.app.run("shortcuts.list", json!({"query": id})).unwrap();
+            let listed = listed.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(listed["shortcut"].as_str().map(|text| craft::keymap::Chord::parse(text).unwrap()), expected, "{id} in shortcuts.list");
+
+            let name = names.iter().find(|(at, _)| at == id).and_then(|(_, name)| name.rsplit(" › ").next()).unwrap();
+            window.app.ui.recent_commands = vec![command];
+            window.app.ui.palette_open = true;
+            window.frame(vec![]);
+            let nodes = window.frame(vec![]);
+            let row = nodes.iter().find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(name)));
+            let shown = row.expect("the command's row").keyboard_shortcut().and_then(|keys| keys.split(", ").next());
+            assert_eq!(shown, expected.map(|key| key.spoken(keymap.platform())).as_deref(), "{id} in the command palette");
+        }
+    }
+
     /// Paste is dimmed while the clipboard is empty and nothing can be pasted from the system
     /// clipboard, and not while the system clipboard can be pasted.
     #[test]

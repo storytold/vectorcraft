@@ -99,26 +99,38 @@ pub(super) fn changed_pixels(
         0.5
     };
     let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
-    match app.canvas.renderer.changed_at(shown, doc, opts, px).and(placed) {
+    let (whole_frames, view_sized_bounds, most) = (app.canvas.whole_frames, app.canvas.view_sized_bounds, budget.min(0.5));
+    // A larger area covers as large a share of the frame, so the objects left to measure can't bring it back under `most`.
+    let needs_whole_frame =
+        |area: Rect| part_to_render(area, view, w, h).is_some_and(|(_, share)| share > most || whole_frames && view_sized_bounds.is_none());
+    match app.canvas.renderer.changed_until(shown, doc, opts, px, &needs_whole_frame).and(placed) {
         vectorcraft_render::Changed::Nothing => Some(None),
-        vectorcraft_render::Changed::Area(area) => match vectorcraft_render::view_pixels(area, view, w, h) {
+        vectorcraft_render::Changed::Area(area) => match part_to_render(area, view, w, h) {
             None => Some(None),
-            Some([x0, y0, x1, y1]) => {
-                let ((x0, x1), (y0, y1)) = (in_steps(x0, x1, w), in_steps(y0, y1, h));
+            Some(([x0, y0, x1, y1], share)) => {
                 let patch = Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
-                if app.canvas.whole_frames && app.canvas.view_sized_bounds.is_none_or(|bounds| !bounds.intersect(patch).is_zero_area()) {
+                if whole_frames && view_sized_bounds.is_none_or(|bounds| !bounds.intersect(patch).is_zero_area()) {
                     return None;
                 }
                 // A full draw can use 3D art measured here. Do not rebuild it in the scratch renderer.
-                if app.canvas.view_sized_bounds.is_some() && app.canvas.renderer.measured_bytes() > 0 {
+                if view_sized_bounds.is_some() && app.canvas.renderer.measured_bytes() > 0 {
                     return None;
                 }
-                let share = (f64::from(x1 - x0) * f64::from(y1 - y0)) / (f64::from(w) * f64::from(h));
-                (share <= budget.min(0.5)).then_some(Some([x0, y0, x1, y1]))
+                (share <= most).then_some(Some([x0, y0, x1, y1]))
             }
         },
         vectorcraft_render::Changed::Everything => None,
     }
+}
+
+/// The pixels of a `w`×`h` frame through `view` to render again for the changed `area`, in whole eighths of the frame
+/// ([`in_steps`]), and their share of the frame, which is at least as large for an area that contains `area`. `None` when
+/// the area covers no pixels.
+fn part_to_render(area: Rect, view: Affine, w: u32, h: u32) -> Option<([u32; 4], f64)> {
+    let [x0, y0, x1, y1] = vectorcraft_render::view_pixels(area, view, w, h)?;
+    let ((x0, x1), (y0, y1)) = (in_steps(x0, x1, w), in_steps(y0, y1, h));
+    let share = (f64::from(x1 - x0) * f64::from(y1 - y0)) / (f64::from(w) * f64::from(h));
+    Some(([x0, y0, x1, y1], share))
 }
 
 fn patch_renderer(slot: &mut Option<PatchCache>) -> &mut vectorcraft_render::Renderer {
@@ -2203,6 +2215,14 @@ mod tests {
     use vectorcraft_engine::Session;
 
     use super::*;
+
+    #[test]
+    fn one_more_pixel_rounds_the_patch_up_by_an_eighth() {
+        let one_eighth = Rect::new(4.0, 4.0, 8.0, 8.0);
+        assert_eq!(part_to_render(one_eighth, Affine::IDENTITY, 64, 64), Some(([2, 2, 10, 10], 1.0 / 64.0)));
+        let wider = Rect { x1: 9.0, ..one_eighth };
+        assert_eq!(part_to_render(wider, Affine::IDENTITY, 64, 64), Some(([2, 2, 18, 10], 2.0 / 64.0)));
+    }
 
     #[test]
     fn infinite_canvas_tiles_follow_integer_pans_and_discard_an_earlier_revision() {

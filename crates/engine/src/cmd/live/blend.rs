@@ -645,7 +645,7 @@ fn edit_blends(s: &mut Session, label: &str, f: impl Fn(&mut Vec<Arc<Node>>, &mu
 impl Session {
     /// Whether Blend Options would operate on selected artwork rather than new-blend defaults.
     pub fn has_selected_blend(&self) -> bool {
-        super::common::any_selected_of(self, is_blend, |_| true)
+        super::common::selection_has(self, crate::cmd::ObjectKinds::BLEND)
     }
 
     /// The blends Blend Options edits, in ID order regardless of their selection order.
@@ -1254,6 +1254,9 @@ const REPLACE_SPINE_NO_LENGTH: &str = "Replace Spine: the selected path has no l
 /// why it cannot run. That path is refused when it has no length for the keys to spread along, as
 /// one of a single anchor has none; a later selected path does not take its place.
 fn replace_spine_targets(s: &Session) -> std::result::Result<(NodeId, NodeId), &'static str> {
+    if !super::common::selection_has(s, crate::cmd::ObjectKinds::BLEND) {
+        return Err(REPLACE_SPINE_SELECTION);
+    }
     let blends = selected_of(s, is_blend);
     let (Some(&blend), Some(st)) = (blends.first(), s.active()) else { return Err(REPLACE_SPINE_SELECTION) };
     let (id, path) = st
@@ -1297,7 +1300,8 @@ pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Is any selected blend one made without a spine?
 pub(super) fn any_without_spine(s: &Session) -> bool {
-    super::common::any_selected_of(s, is_blend, |n| matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.no_spine))
+    let no_spine = |n: &Node| matches!(&n.kind, NodeKind::Blend { spec, .. } if spec.no_spine);
+    super::common::selection_has(s, crate::cmd::ObjectKinds::BLEND) && super::common::any_selected_of(s, is_blend, no_spine)
 }
 
 const NO_BLEND_SPINE: &str = "the blend has no spine";

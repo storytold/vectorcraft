@@ -1641,7 +1641,10 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
         engine("document.exportPdf", path.clone()),
         engine("file.exportAs", path.clone()),
         engine("document.exportForWeb", path.clone()),
-        engine("file.saveForWeb", path),
+        engine("file.saveForWeb", path.clone()),
+        engine("cut.export", path),
+        engine("css.export", json!({"path": own, "scope": "all"})),
+        engine("css.exportFile", json!({"path": own, "scope": "all"})),
     ];
     for background in [false, true] {
         app.session.prefs.background_save = background;
@@ -1833,7 +1836,7 @@ fn writes_through_a_hard_link_keep_another_programs_file_in_its_place() {
 
 /// Exports whose files are encoded before the host's writer runs leave the file that another program puts in the
 /// place of a hard link to the document's file while that writer runs. The link can also have a name that the
-/// export gives an artboard's file or a page's image. A person's export replaces the file.
+/// export gives an artboard's file or an image of a page or a style sheet. A person's export replaces the file.
 #[test]
 fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     const OTHER: &str = "another program's version";
@@ -1863,6 +1866,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("artboard.new", json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("shape.star", json!({"cx": 60, "cy": 25, "radius1": 15, "radius2": 8})).unwrap();
     app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
     later_frames(&mut app);
     let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "useArtboards": true, "range": "all"});
@@ -1884,6 +1888,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         ("file.export.pdf", json!({"path": at("link.pdf")}), at("link.pdf")),
         ("file.saveForWeb", json!({"path": at("link.gif")}), at("link.gif")),
         ("file.saveForWeb", json!({"path": at("page.html"), "output": "html"}), at("images/page.gif")),
+        ("css.exportFile", json!({"path": at("page.css"), "scope": "all", "rasterize": true}), at("star.png")),
     ]
     .map(|(id, mut params, link)| {
         params["acknowledgeLoss"] = json!(true);
@@ -2030,6 +2035,74 @@ fn an_engine_save_follows_the_background_write_of_its_file() {
         crate::background::wait_all(&mut app);
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// The CSS, cutter program and 3D exports wait for a save that still writes the document's file, and their own write follows
+/// it.
+#[test]
+fn css_cut_and_3d_exports_follow_the_background_write_of_the_documents_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, _tx, base) = confined_with("own-write-css-cut-3d", Some(shared));
+    let own = base.join("out/doc.svg");
+    changed_document(&mut app, &own);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("assets.add3D", json!({"format": "obj"})).unwrap();
+    app.session.prefs.background_save = true;
+    let uid = app.session.active().unwrap().uid;
+    let over_own = json!({"path": own});
+    for (id, params) in [("css.export", over_own.clone()), ("cut.export", over_own), ("assets.export3D", json!({"folder": base.join("out")}))] {
+        app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap();
+        let saving = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.save", json!({}))).unwrap();
+        assert_eq!(saving["background"], true, "{id}: {saving}");
+        assert!(app.background.writes_own_file(uid), "{id}: the save still writes the file");
+        let replaces = params.get("path").is_some();
+        app.run(id, params).unwrap();
+        assert!(!app.background.writes_own_file(uid), "{id}: the export waited for the save");
+        let written = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(written.contains("<svg"), !replaces, "{id}: {written}");
+        crate::background::wait_all(&mut app);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), written, "{id}: the save does not come after the export");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// The Asset Export panel's Export of a 3D asset that automation presses tells that another program changed the document's
+/// file, here at a hard link with the name of a mesh file. It writes none of its files then, also not the pictures that are
+/// exported with the meshes.
+#[test]
+fn a_panel_export_of_3d_assets_keeps_another_programs_version_of_the_documents_file() {
+    const OTHER: &str = "another program's version";
+
+    for (background, with_pictures) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("in the background: {background}, with pictures: {with_pictures}");
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        let (mut app, _tx, base) = confined_with("own-panel-3d", Some(shared));
+        let (own, folder) = (base.join("out/doc.svg"), s(base.join("out")));
+        changed_document(&mut app, &own);
+        let flat = app.run("assets.add", json!({"name": "Flat"})).unwrap()["assets"][0].clone();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        let solid = app.run("assets.add3D", json!({"format": "obj"})).unwrap()["assets"][0].clone();
+        let meshes = json!({"assets": [solid], "folder": folder});
+        let made = app.run("assets.export3D", meshes.clone()).unwrap();
+        let files: Vec<PathBuf> = made["files"].as_array().unwrap().iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+        let [link, _] = &files[..] else { panic!("a mesh and its materials: {made}") };
+        files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        std::fs::hard_link(&own, link).unwrap();
+        // Written in place, so the link leads to it too.
+        std::fs::write(&own, OTHER).unwrap();
+
+        app.session.prefs.background_export = background;
+        let pictures = with_pictures.then(|| ("assets.export", json!({"assets": [flat], "folder": folder})));
+        let export = |app: &mut VectorcraftApp| crate::panels::asset_export::write_assets(app, Some(meshes), pictures);
+        let exported = crate::file_asks::as_automated(&mut app, true, export);
+        crate::background::wait_all(&mut app);
+        let refused = exported.map_or_else(|refused| refused, |()| app.ui.status.clone());
+        assert!(refused.contains(vectorcraft_engine::CHANGED_ON_DISK), "{what}: {refused}");
+        assert_eq!(std::fs::read_to_string(link).unwrap(), OTHER, "{what}");
+        let there = std::fs::read_dir(base.join("out")).unwrap().count();
+        assert_eq!(there, 2, "{what}: the document's file and the link to it are all that is there");
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }
 
 /// An automated export to the file that a running Save As makes the document's own waits for that save and compares the
@@ -2606,6 +2679,89 @@ fn request_drawn(h: &mut super::plugins::Window, tx: &std::sync::mpsc::Sender<Co
         }
     }
     reply.try_recv().unwrap()
+}
+
+/// `ui.wheel` takes its unit in the singular and in the plural. Lines scroll the canvas further than as many points.
+#[test]
+fn a_wheel_turn_takes_its_unit_in_the_singular_and_the_plural() {
+    let scrolled = |unit: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        let mut h = super::plugins::window(app);
+        h.run_steps(2);
+        let before = h.state().canvas_view().expect("the canvas shows");
+        let at = before.rect.center();
+        let r = request_drawn(&mut h, &tx, "ui.wheel", json!({"x": at.x, "y": at.y, "dy": -2, "unit": unit}));
+        assert_eq!(r["ok"], true, "{unit}: {r}");
+        h.run_steps(12);
+        let after = h.state().canvas_view().expect("the canvas shows");
+        (after.to_doc(at).y - before.to_doc(at).y).abs()
+    };
+    let [line, lines, point, points] = ["line", "lines", "point", "points"].map(scrolled);
+    assert_eq!((line, point), (lines, points), "the singular turns as far as the plural");
+    assert!(points > 0.0 && lines > 2.0 * points, "two lines scroll {lines}, two points {points}");
+}
+
+/// The app answers each method that the table of docs/control-protocol.md names. `.confirm` after `ui.dialog.set` stands
+/// for `ui.dialog.confirm`. A row with other text in its first cell describes params of a method that has its own row.
+#[test]
+fn every_method_in_the_protocols_table_is_answered() {
+    let doc = include_str!("../../../../docs/control-protocol.md");
+    let rows = doc.lines().skip_while(|line| !line.starts_with("| Method |")).skip(2).take_while(|line| line.starts_with('|'));
+    let named = |name: &'static str| name.strip_prefix('`')?.strip_suffix('`').filter(|name| !name.contains('`'));
+    let mut names: Vec<String> = vec![];
+    for cell in rows.filter_map(|row| row.split('|').nth(1)) {
+        let Some(row) = cell.trim().split(" / ").map(named).collect::<Option<Vec<_>>>() else { continue };
+        for name in row {
+            let base = names.last().and_then(|last| last.rsplit_once('.')).map_or("", |(base, _)| base);
+            let name = if name.starts_with('.') { format!("{base}{name}") } else { name.to_string() };
+            names.push(name);
+        }
+    }
+    assert!(names.contains(&"ui.dialog.cancel".to_string()), "{names:?}");
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    let mut refusal = |name: &str| match crate::control::handle(&mut app, &ctx, &ControlRequest::new(name, json!({})).0) {
+        Reply::Done(reply) => reply["error"].as_str().map(str::to_string),
+        _ => None,
+    };
+    let unknown = refusal("ui.none").expect("a method the app does not have is refused");
+    for name in names {
+        assert_ne!(refusal(&name), Some(unknown.replace("ui.none", &name)), "{name}");
+    }
+}
+
+/// A key pressed between the `ui.pointer` requests of one drag leaves the press to the tool while the window's own
+/// pointer is over the canvas. The rectangle spans from the press to the release: the tool does not snap to the
+/// rectangle that the drag showed before.
+#[test]
+fn a_key_between_the_requests_of_a_drag_leaves_the_press_to_the_tool() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    let mut h = super::plugins::window(app);
+    h.run_steps(2);
+    let over = h.state().canvas_view().expect("the canvas shows").rect.center();
+    let send = |h: &mut super::plugins::Window, method: &str, params: Value| {
+        let r = request_drawn(h, &tx, method, params);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+    };
+    send(&mut h, "ui.move", json!({"x": over.x, "y": over.y}));
+    let drag = json!([{"kind": "down", "x": 400, "y": 330}, {"kind": "drag", "x": 430, "y": 350}, {"kind": "drag", "x": 470, "y": 390}]);
+    send(&mut h, "ui.pointer", json!({"events": drag}));
+    send(&mut h, "ui.key", json!({"key": "F13"}));
+    h.run_steps(2);
+    assert!(h.state().session.tool_holds_press(), "the key does not end the press");
+    let end = json!([{"kind": "drag", "x": 472, "y": 391}, {"kind": "up", "x": 472, "y": 391}]);
+    send(&mut h, "ui.pointer", json!({"events": end}));
+    assert!(!h.state().session.tool_holds_press(), "the release ends it");
+    let document = h.state().session.active().unwrap();
+    let drawn = *document.selection.objects.last().expect("the rectangle drawn on release");
+    let b = document.doc.node(drawn).unwrap().geometric_bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (400.0, 330.0, 472.0, 391.0), "from the press to the release");
 }
 
 /// Keys and pointer input sent through the control path approve nothing at the install approval a

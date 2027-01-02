@@ -345,6 +345,10 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::adjustments_left_out`].
+    adjustments: u64,
+    /// [`effects::spot_plates_recolored`].
+    spot_plates: u64,
     /// [`effects::incomplete_brush_art`].
     incomplete_brush_art: u64,
 }
@@ -357,8 +361,35 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            adjustments: effects::adjustments_left_out(),
+            spot_plates: effects::spot_plates_recolored(),
             incomplete_brush_art: effects::incomplete_brush_art(),
         }
+    }
+
+    /// The warnings for the color adjustments of images since then: one left out of a preview, and one
+    /// that took the spot channels of an image.
+    pub(crate) fn adjusted_image_warnings(self) -> impl Iterator<Item = &'static str> {
+        let left_out = effects::adjustments_left_out() != self.adjustments;
+        let recolored = effects::spot_plates_recolored() != self.spot_plates;
+        left_out.then_some(effects::ADJUSTMENTS_LEFT_OUT).into_iter().chain(recolored.then_some(effects::SPOT_PLATES_RECOLORED))
+    }
+
+    /// Whether there are [`Self::adjusted_image_warnings`].
+    pub(crate) fn lost_adjusted_images(self) -> bool {
+        effects::adjusted_image_counts() != (self.adjustments, self.spot_plates)
+    }
+
+    /// `self`, with the losses of adjusted images so far forgotten that the art of `doc` over `regions`, the
+    /// parts of it that a file shows, doesn't have ([`super::fileio::adjusted_image_losses`]). A file that shows
+    /// no part of `doc` has none.
+    pub(crate) fn adjusted_images_over(self, doc: &Document, regions: &[Rect], held: super::fileio::HeldArt) -> Self {
+        if !self.lost_adjusted_images() {
+            return self;
+        }
+        let (left_out, recolored) = if regions.is_empty() { (false, false) } else { super::fileio::adjusted_image_losses(doc, regions, held) };
+        let now = effects::adjusted_image_counts();
+        Self { adjustments: if left_out { self.adjustments } else { now.0 }, spot_plates: if recolored { self.spot_plates } else { now.1 }, ..self }
     }
 
     /// Whether [`effects::incomplete_bakes`] has changed since then.
@@ -414,9 +445,10 @@ impl LeftOut {
 /// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
 /// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit. And
 /// [`effects::INCOMPLETE_EFFECTS`] when an effect was left incomplete, also beside the others: which
-/// objects lost what isn't known here.
+/// objects lost what isn't known here. And those of [`LeftOut::adjusted_image_warnings`].
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
+    let mut adjusted: Vec<&'static str> = before.adjusted_image_warnings().collect();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
     let mut incomplete = now.incomplete != before.incomplete || now.incomplete_brush_art != before.incomplete_brush_art;
@@ -426,6 +458,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
         art &= w != effects::ART_LEFT_OUT;
         incomplete &= w != effects::INCOMPLETE_EFFECTS;
+        adjusted.retain(|a| *a != w);
     }
     let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
     let others = [
@@ -433,7 +466,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
         art.then_some(effects::ART_LEFT_OUT),
         incomplete.then_some(effects::INCOMPLETE_EFFECTS),
     ];
-    left_out.into_iter().chain(others.into_iter().flatten()).collect()
+    left_out.into_iter().chain(others.into_iter().flatten()).chain(adjusted).collect()
 }
 
 /// Add [`left_out_warnings`] to `warnings`.
@@ -3990,6 +4023,7 @@ impl Carried {
     }
 }
 
+// Not carried: it says whether this thread itself has the larger stack.
 thread_local! {
     /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
     /// export that the work starts runs where it is.
@@ -4371,8 +4405,10 @@ fn export_pdf_noting_here(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller checks which blends and document effects the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
+    // The caller checks which blends, document effects and adjusted images the pages show.
+    let (adjustments, spot_plates) = effects::adjusted_image_counts();
+    let blend_steps = effects::blend_steps_left_out();
+    let left_out = LeftOut { blend_steps, adjustments, spot_plates, ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }
@@ -4391,6 +4427,20 @@ mod tests {
             restore_strokes_cut(4);
         });
         assert_eq!(strokes_cut(), 4);
+    }
+
+    /// The color adjustments that images lack and the spot channels that adjustments took are counted on the
+    /// thread that started the export, and the work starts with the counts that thread had.
+    #[test]
+    fn an_export_on_a_deep_stack_counts_what_adjusted_images_lose_on_the_thread_that_started_it() {
+        use vectorcraft_render::effects::{adjusted_image_counts, restore_adjusted_image_counts};
+
+        restore_adjusted_image_counts((3, 5));
+        super::on_deep_stack_if(true, || {
+            assert_eq!(adjusted_image_counts(), (3, 5), "the work starts with the counts of the thread that asked for it");
+            restore_adjusted_image_counts((4, 7));
+        });
+        assert_eq!(adjusted_image_counts(), (4, 7));
     }
 
     /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.

@@ -33,7 +33,7 @@ use vectorcraft_tools::{Mods, SurroundingUnit, ToolKey};
 use crate::VectorcraftApp;
 // PLAN: assumed `toggle_face(app, Face) -> Result<Value, String>` and `Face` from `panels::character` (ty.S10).
 use crate::panels::character::{Face, copy_or_cut_text, text_copy, text_key, text_paste, toggle_face};
-use crate::shortcuts::{FirstText, RightAlt};
+use crate::shortcuts::{FRAMEWORK_EDITS, FirstText, RightAlt, engine_id};
 
 /// The part key of the editor part.
 const EDITOR: PartKey = PartKey::new("editor");
@@ -330,37 +330,40 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 65] = [
     (TypeEditorCommand::InsertTab, r#"type.insert {"char":"tab"}"#),
 ];
 
-/// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
-/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it. A chord the user gives
-/// to one of the editor's own commands is that command's while the tool types ([`own_keys`]).
-pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
+/// The chords that `overrides` gives the command with the key `id`, none when its entry is empty. `None` when the command
+/// keeps its defaults: it has no entry, or the keymap can use none of the entry's texts.
+pub(crate) fn given_keys(overrides: &Overrides, id: &str) -> Option<Vec<Binding>> {
     // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
-    let respelled = |id: &str| {
+    let respelled = || {
         let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
         overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
     };
-    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's copy has another.
     let without_app = |binding: Binding| match &binding.scope {
         Some(scope) if scope.is_app() => Binding::new(binding.trigger),
         _ => binding,
     };
+    let texts = overrides.get(id).or_else(respelled)?;
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let keys: Vec<Binding> = crate::keymap::usable_bindings(texts, crate::keymap::platform()).map(without_app).collect();
+    (!keys.is_empty() || texts.is_empty()).then_some(keys)
+}
+
+/// Each copy of an app command, the Type tool's ([`APP_COMMANDS`]) and the framework's ([`FRAMEWORK_EDITS`]), with the
+/// chords of its app command among `defs`, the user's own (`overrides`) included, for the catalog's `replace_defaults`: a
+/// chord moved or taken away moves with it. A chord the user gives to one of the editor's own commands is that command's
+/// while the tool types ([`own_keys`]).
+pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
     let platform = crate::keymap::platform();
     let own = own_keys(overrides);
-    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
-    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
     let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
-    APP_COMMANDS
-        .iter()
-        .map(|(command, id)| {
-            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
-            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
-                None => defaults(id),
-            };
-            keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
-            (command.id(), keys)
-        })
-        .collect()
+    let in_use = |id: &str| given_keys(overrides, id).unwrap_or_else(|| defaults(id));
+    let typed = APP_COMMANDS.iter().map(|(command, id)| {
+        let mut keys = in_use(id);
+        keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
+        (command.id(), keys)
+    });
+    typed.chain(FRAMEWORK_EDITS.iter().map(|(command, id)| (*command, in_use(id)))).collect()
 }
 
 /// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
@@ -393,10 +396,11 @@ pub(crate) fn keeps_own_keys(app: &VectorcraftApp) -> bool {
     app.session.tool_wants_text() && app.shortcut_overrides.iter().any(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) && !field()
 }
 
-/// The entry key of the app command that `command` is the Type tool's copy of ([`APP_COMMANDS`]), `None` for any other
-/// command. A copy has its app command's shortcut and none of its own, so Keyboard Shortcuts lists the app command alone.
+/// The entry key of the app command that `command` is a copy of, the Type tool's ([`APP_COMMANDS`]) or the framework's
+/// ([`FRAMEWORK_EDITS`]), `None` for any other command. A copy has its app command's shortcut and none of its own, so
+/// Keyboard Shortcuts lists the app command alone.
 pub(crate) fn copied_command(command: &CommandRef) -> Option<&'static str> {
-    TypeEditorCommand::from_ref(command)?.app_command()
+    TypeEditorCommand::from_ref(command).and_then(TypeEditorCommand::app_command).or_else(|| engine_id(&command.id))
 }
 
 // PLAN: `#[command(scope = ..)]` takes a string literal, so the scope is named here once and the set's own constant is

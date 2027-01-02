@@ -6,6 +6,7 @@ use crate::panels::action_studio;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 use std::sync::Arc;
+use vectorcraft_engine::cmd::ObjectKinds;
 
 /// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
 /// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
@@ -39,7 +40,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     // The first type object of a kind `kinds` takes among the selected objects and the objects
     // inside them, in the order the type commands act on them.
     let selected_text = |kinds: fn(&vectorcraft_engine::doc::TextKind) -> bool| {
-        let st = app.session.active()?;
+        let st = app.session.active().filter(|st| !st.selects_none(ObjectKinds::HOLDS_TEXT))?;
         let mut found = None;
         for n in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
             n.walk(&mut |c| {
@@ -245,10 +246,7 @@ pub(crate) fn shown_state_with(
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)
-            || app
-                .session
-                .active()
-                .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(vectorcraft_doc::pattern::is_repeat))))
+            || app.session.active().is_some_and(|st| !st.selects_none(ObjectKinds::REPEAT)))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -304,12 +302,12 @@ pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Ar
     let window = ctx.and_then(commands::keymap);
     // The window's keymap takes a change of the set (`shortcuts.set`) from its next frame; the set is read until then.
     let pending = window.as_ref().and_then(|window| {
-        let (now, built) = (&*app.shortcut_overrides, window.overrides());
+        let (now, built) = (crate::menus::model::window_overrides(app), window.overrides());
         if now.len() == built.len() && now.iter().all(|(k, texts)| built.get(k) == Some(texts)) {
             return None;
         }
         let mut keymap = (**window).clone();
-        keymap.set_overrides(now.clone());
+        keymap.set_overrides(craft::keymap::Overrides::clone(&now));
         Some(keymap)
     });
     move |command| {
@@ -731,15 +729,18 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
 
 /// Is a placed document selected?
 fn selected_placed(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| {
-        st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
-    })
+    app.session.active().is_some_and(|st| !st.selects_none(ObjectKinds::PLACED))
 }
 
 /// Is an image `keep` accepts selected?
 pub(super) fn selected_image(app: &VectorcraftApp, keep: impl Fn(&vectorcraft_doc::ImageObject) -> bool) -> bool {
     app.session.active().is_some_and(|st| {
-        st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if keep(im))))
+        !st.selects_none(ObjectKinds::IMAGE)
+            && st
+                .selection
+                .objects
+                .iter()
+                .any(|id| st.doc.node(*id).is_some_and(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if keep(im))))
     })
 }
 

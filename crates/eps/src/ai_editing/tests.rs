@@ -12852,7 +12852,8 @@ fn manual_kerning_comes_back() {
     let doc = one_text(t.clone());
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let back = only_text(&read_back(&doc));
+    let opened = read_back(&doc);
+    let back = only_text(&opened);
     let kernings = |t: &TextObject| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.kerning)).collect::<Vec<_>>()).collect::<Vec<_>>();
     assert_eq!(kernings(&back), kernings(&t));
     let origins = |t: &TextObject| {
@@ -13153,7 +13154,8 @@ fn tab_stops_come_back() {
     let doc = one_text(t.clone());
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let back = only_text(&read_back(&doc));
+    let opened = read_back(&doc);
+    let back = only_text(&opened);
     let read: Vec<Vec<TabStop>> = back.paragraph_styles().iter().map(|p| p.tabs.clone()).collect();
     assert_eq!(read, [tabs, vec![]]);
     let origins = |t: &TextObject| {
@@ -15911,7 +15913,8 @@ fn the_word_gap_of_block_type_comes_back_as_its_word_spacing() {
     (t.dynamic_text, t.area.word_gap) = (true, 250.0);
     let doc = one_text(t.clone());
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::DYNAMIC_TEXT]);
-    let back = only_text(&read_back(&doc));
+    let opened = read_back(&doc);
+    let back = only_text(&opened);
     assert!(!back.dynamic_text);
     let spacings: Vec<_> = back.paragraph_styles().into_iter().map(|p| p.justification).collect();
     assert_eq!(spacings, [spaced([80.0, 250.0, 250.0]), spaced([250.0, 250.0, 280.0])].map(|p| p.justification));
@@ -17268,7 +17271,8 @@ fn a_repeat_mark_in_a_vertical_frame_of_a_thread_keeps_its_place() {
     let doc = one_text(frame);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    let back = only_text(&read_back(&doc));
+    let opened = read_back(&doc);
+    let back = only_text(&opened);
     assert_eq!(back.plain_text(), "龘龘");
     assert_eq!(back.runs.iter().map(|r| r3(r.style.baseline_shift)).collect::<Vec<_>>(), ["-0.440", "0.000"]);
     // Each glyph, and where it is drawn from its pen.

@@ -865,7 +865,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "adjust.brightnessContrast",
             "Brightness/Contrast…",
             ADJUST,
-            "{brightness: -100..100 (0; bends the tones, black and white stay), contrast: -100..100 (0)} recolours the object's fills, strokes, type, meshes and embedded images (each colour keeps its model)",
+            "{brightness: -100..100 (0; bends the tones, black and white stay), contrast: -100..100 (0)} recolours the object's fills, strokes, type, meshes and images, embedded and linked (each colour keeps its model)",
             json!({"brightness": 0.0, "contrast": 0.0}),
         ),
         g(

@@ -32,6 +32,7 @@ pub(crate) const MAX_CELLS: f64 = 4096.0;
 /// ([`window`]), so a pan within them keeps the sampled part.
 const TILE: f64 = 256.0;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// Grids by [`key`], within [`lru::DITHER_BUDGET`], least recently used first out.
     static GRIDS: RefCell<FrameCache<u64, Arc<Pixmap>>> = RefCell::new(FrameCache::new(lru::DITHER_BUDGET, usize::MAX));

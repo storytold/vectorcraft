@@ -274,7 +274,9 @@ fn dedup(mut ids: Vec<NodeId>) -> Vec<NodeId> {
 
 fn slices_targeted(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if selected_slices(&st.doc, &st.selection).is_empty() { Err("no slice selected".into()) } else { Ok(()) }
+    let (d, sel) = (&st.doc, &st.selection);
+    let none = sel.slices.is_empty() && targeted_layer_slice(d, sel).is_none() && st.selects_none(super::ObjectKinds::SLICED);
+    if none || selected_slices(d, sel).is_empty() { Err("no slice selected".into()) } else { Ok(()) }
 }
 
 fn doc_has_slices(s: &Session) -> std::result::Result<(), String> {

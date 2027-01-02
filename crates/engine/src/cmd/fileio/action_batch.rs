@@ -2249,7 +2249,8 @@ fn image_map(step: &Value, doc: &vectorcraft_doc::Document, settled: bool) -> Op
     if kind == MapKind::None {
         return None;
     }
-    let regions = if settled { super::encode::raster_regions(doc, super::format("jpg")?, step.get("params")?) } else { None };
+    // Params that do not read count as an export of all visible art.
+    let regions = if settled { super::encode::raster_regions(doc, super::format("jpg")?, step.get("params")?).ok().flatten() } else { None };
     has_areas(doc, regions.as_deref()).then(|| kind.ext())
 }
 

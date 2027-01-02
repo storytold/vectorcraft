@@ -27,6 +27,7 @@ struct OutlinedSymbols {
     objects: u64,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static OUTLINED_SYMBOLS: RefCell<OutlinedSymbols> = RefCell::default();
 }

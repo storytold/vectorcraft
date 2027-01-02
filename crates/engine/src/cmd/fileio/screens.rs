@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
+use super::encode::{HELD_BYTES, RasterArtPages, add_note, check_raster_file, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
@@ -1134,6 +1134,7 @@ pub(crate) fn fold(name: &str) -> String {
         .collect()
 }
 
+// Not carried: files are written on the thread that asked for the export.
 thread_local! {
     /// The [`fold`]ed names the exports run by [`sharing_names`] on this thread have taken so far.
     static SHARED_NAMES: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
@@ -1962,17 +1963,13 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             }
         }
     }
+    let mut pages = RasterArtPages::default();
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in items.iter().filter(|item| !item.is_empty_in(row)) {
-            row.options_for(item.region, item.artboard)?;
-            // The writer checks each file's size too, but only once earlier files are written.
-            let scale = match row.size {
-                ScreenSize::Ppi(ppi) => clamped_ppi(ppi) / 72.0,
-                size => size.scale_for(C, item.region)?,
-            };
-            if let Ok((width, height)) = vectorcraft_render::raster_size(item.region, scale) {
-                check_jxl_size(row.format, width, height)?;
-            }
+            // Each raster file is checked before any output is written.
+            let (art, region) = item.for_row(row);
+            let options = row.options_for(region, item.artboard)?;
+            check_raster_file(art, row.format, &options, base, &mut pages).map_err(|e| crate::cmd::assets::of_cmd(C, e))?;
         }
     }
     // Before the folder is made or any row is written, with the artboards each file holds.
@@ -2385,8 +2382,16 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let base = crate::cmd::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
-    if let Some(dir) = folder {
-        create_dir(dir)?;
+    // The folder of a ZIP is made once the archive is ready, so an export that fails before then makes none.
+    match folder {
+        Some(dir) if o.zip => {
+            crate::file_access::check_write(dir).map_err(EngineError::Other)?;
+            if std::fs::metadata(dir).is_ok_and(|at| !at.is_dir()) {
+                return Err(bad(C, format!("`folder` {dir} is a file")));
+            }
+        }
+        Some(dir) => create_dir(dir)?,
+        None => {}
     }
     let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
@@ -2521,6 +2526,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
         let zip_name = zip_name(&naming);
         return match folder {
             Some(dir) => {
+                create_dir(dir)?;
                 let path = format!("{dir}/{zip_name}");
                 writer(&path, &zip)?;
                 Ok(json!({ "path": path, "bytes": zip.len(), "files": names, "warnings": warnings }))

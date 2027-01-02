@@ -620,6 +620,33 @@ fn an_adjusted_opaque_preview_tints_before_averaging() {
     assert_eq!(preview.sample(0, 0), want[0].sample(0, 0));
 }
 
+/// The art made to measure an object goes with the names of recolored images, as an image in it has no pixels
+/// without its name. Drawing the object makes the art again and names its image.
+#[test]
+fn dropping_the_names_of_recolored_images_lets_go_of_measured_art() {
+    let mut d = document_of(encoded(image::DynamicImage::new_rgb8(4, 4), image::ImageFormat::Png), (4, 4));
+    let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": [[0, 255], [255, 0]] }), visible: true };
+    let map = vectorcraft_effects::color_map(std::slice::from_ref(&effect)).unwrap();
+    let id = image_id(&d);
+    d.node_mut(id).unwrap().appearance.effects.push(effect);
+    let image = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    let key = |art: &Node| {
+        let NodeKind::Image(im) = &art.kind else { panic!("the image") };
+        im.key.clone()
+    };
+    let mut r = Renderer::new();
+    let name = key(&r.measured_fx_art(&symbols, &image));
+    assert!(r.measured.len() == 1 && r.measured_bytes > 0 && r.adjusts.contains_key(&name));
+    for i in 0..1024 {
+        r.adjusted_image("large", format!("other {i}"), i, &map);
+    }
+    r.trim_adjusted_names();
+    assert_eq!((r.adjusts.len(), r.measured.len(), r.measured_bytes), (0, 0, 0));
+    assert_eq!(key(&r.fx_art(&symbols, &image, true)), name);
+    assert!(r.adjusts.contains_key(&name));
+}
+
 /// At half its size, each pixel is the mean of the four it covers.
 #[test]
 fn an_image_past_the_limit_is_halved_from_its_own_pixels() {

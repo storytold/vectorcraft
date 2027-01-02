@@ -165,6 +165,16 @@ fn bound_command(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers, take
     takes(&command.id).then_some(command.id)
 }
 
+/// Whether a press of `key` with `modifiers` is the platform's own shortcut for selecting the text of a field and runs no
+/// command on the canvas. A text field takes that shortcut whatever shortcut Select All has, and so does the open box. A
+/// command that has the shortcut only in a focused part of the window leaves it to the box.
+fn selects_text(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> bool {
+    let platform = crate::keymap::platform();
+    let own = craft::keymap::Chord::new(craft::keymap::Mods::CMD, craft::keymap::Key::A).effective(platform);
+    crate::keymap::chord_of_press(key, modifiers, platform)
+        .is_some_and(|chord| chord.effective(platform) == own && !crate::shortcuts::is_shortcut(ctx, chord))
+}
+
 /// What a paste event brings: its text, or no text for a picture.
 fn delivered_paste(event: &Event) -> Option<PasteInput> {
     match event {
@@ -255,6 +265,10 @@ pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egu
             }
             Event::Key { key, pressed: true, modifiers, .. } if let Some(command) = edit_chord(ctx, *key, *modifiers) => {
                 note_edit(&mut app.canvas.value_keys, arrival, command, false);
+            }
+            Event::Key { key, pressed: true, modifiers, .. } if selects_text(ctx, *key, *modifiers) => {
+                let command = "select.all".to_owned();
+                app.canvas.value_keys.push(ValueKey::Edit { arrival, command, by_event: false, paired: true, fires: 0 });
             }
             _ => {}
         }

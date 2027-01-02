@@ -54,6 +54,7 @@ mod glyphbounds;
 mod inline;
 mod interactivity;
 mod legacy_ai;
+mod linkadjust;
 mod linkfiles;
 pub(super) mod links;
 mod linkspanel;

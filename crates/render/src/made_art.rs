@@ -112,6 +112,7 @@ const MADE_KEPT: usize = 4096;
 /// The side of the squares that a context holds a path's edges in, in pixels.
 const TILE: f64 = 4.0;
 
+// Not carried: the caller compares it before and after one drawing, on one thread.
 thread_local! {
     static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

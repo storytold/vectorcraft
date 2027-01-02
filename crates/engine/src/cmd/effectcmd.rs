@@ -30,7 +30,9 @@ use super::expand::has_seeded;
 use super::pathops::with_trim_param;
 use super::rasterfx;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
-use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
+use super::{
+    CommandSpec, EngineError, NodeId, ObjectKinds, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or,
+};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
 /// document's filter of that name, so `xml` that differs from the document's filter of the same
@@ -2014,21 +2016,28 @@ pub(super) fn clipping_expandable_at(drawn: &DrawnFills, id: NodeId) -> bool {
     clip_place(drawn.d, id).is_some() && expandable_in(drawn, id, &[])
 }
 
+/// Whether [`expandable_in`] surely holds for no selected object: each is plain, and none is in a clipping path, a
+/// compound path or a compound shape.
+pub(super) fn selects_plain_art(st: &crate::DocState) -> bool {
+    st.selects_none(ObjectKinds::MAY_EXPAND) && st.within_none(ObjectKinds::CLIPS | ObjectKinds::COMPOUND | ObjectKinds::COMPOUND_SHAPE)
+}
+
 fn can_expand(s: &Session) -> std::result::Result<(), String> {
+    const ALL_BASIC: &str = "select (or target) objects whose appearance isn't basic";
     has_doc(s)?;
     let ids = appearance_targets(s, &Value::Null).map_err(|e| e.to_string())?;
-    let d = &s.doc().map_err(|e| e.to_string())?.doc;
+    let st = s.doc().map_err(|e| e.to_string())?;
+    if st.selection.target.is_none() && selects_plain_art(st) {
+        return Err(ALL_BASIC.into());
+    }
+    let d = &st.doc;
     // The art of a graph design in a series, selected or inside a selected graph, is drawn again from the design.
     let ids = super::appearance::drop_design_art(d, ids);
     // A dimension selected with the art it measures is left as it is.
     let mut kept = super::dimension::with_their_art(d, &ids);
     kept.extend(super::appearance::design_art_in(d, &ids));
     let drawn = DrawnFills::of(d);
-    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) {
-        Ok(())
-    } else {
-        Err("select (or target) objects whose appearance isn't basic".into())
-    }
+    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) { Ok(()) } else { Err(ALL_BASIC.into()) }
 }
 
 fn is_container(n: &Node) -> bool {
@@ -3846,6 +3855,8 @@ struct Unexpanded {
     budget: (u32, u64, bool),
     random_blend_refused: bool,
     names_in_art: super::place::adopt::NamesInArt,
+    /// [`effects::adjusted_image_counts`]: nothing is lost of what stays.
+    adjusted_images: (u64, u64),
 }
 
 impl Unexpanded {
@@ -3856,6 +3867,7 @@ impl Unexpanded {
             document: joins.then(|| d.clone()),
             images: (images && !joins).then(|| d.images.keys().cloned().collect()),
             budget: (raster.images, raster.pixels, raster.blends_lost),
+            adjusted_images: effects::adjusted_image_counts(),
             random_blend_refused: raster.random_blend_refused,
             names_in_art: raster.names_in_art.clone(),
         }
@@ -3874,6 +3886,7 @@ impl Unexpanded {
             d.images.retain(|key, _| keys.contains(key));
         }
         (raster.images, raster.pixels, raster.blends_lost) = self.budget;
+        effects::restore_adjusted_image_counts(self.adjusted_images);
     }
 }
 
@@ -4717,13 +4730,16 @@ pub(super) struct EffectObjects {
     pub(super) left: usize,
     /// The objects that stay as they are because their effects made more than that, and what is in them.
     pub(super) whole: HashSet<NodeId>,
-    /// The objects that Expand Appearance leaves for surrounding 3D faces, and their descendants.
+    /// The objects that Expand Appearance leaves for surrounding 3D faces or for linked files that aren't
+    /// loaded, and their descendants.
     pub(super) held: HashSet<NodeId>,
+    /// Those of them left for linked files.
+    pub(super) unloaded: HashSet<NodeId>,
 }
 
 impl EffectObjects {
     pub(super) fn new() -> Self {
-        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), held: HashSet::new() }
+        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), held: HashSet::new(), unloaded: HashSet::new() }
     }
 }
 
@@ -4865,6 +4881,106 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
     EngineError::Other(reason.unwrap_or("Expand Appearance: the selection has a basic appearance").into())
 }
 
+/// The objects in `root` that Expand Appearance leaves as they are for a linked image whose file's pixels aren't
+/// loaded, each with the name of that file: a color adjustment in the object recolors the image, and what the image
+/// shows (the masked pixels, with a color mask) is its preview, whose colors output leaves be, or the missing-file
+/// placeholder. They are the outermost objects that are written out: those with an appearance, and the instances
+/// that expand and that `keep` doesn't list. `clean` holds the symbols, each with whether an adjustment and whether a
+/// raster effect is around them, that are known to hold no such image.
+fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool, bool)>) -> Vec<(NodeId, String)> {
+    let mut left = vec![];
+    let mut todo = vec![root];
+    while let Some(n) = todo.pop() {
+        if written_out(n, keep) {
+            left.extend(unloaded_adjusted_link(d, n, keep, clean).map(|name| (n.id, name)));
+        } else {
+            todo.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
+        }
+    }
+    left
+}
+
+/// Does Expand Appearance write out object `n` itself: has it an appearance, or is it an instance that expands and that
+/// `keep` doesn't list?
+fn written_out(n: &Node, keep: &HashSet<NodeId>) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => expandable(n) && !keep.contains(&n.id),
+        _ => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
+    }
+}
+
+/// The names of the symbols that object `n` of `d` itself shows: that of an instance, or those of the inline graphics
+/// of type that its layout places. A graphic in overset type is not placed.
+fn symbols_shown<'a>(d: &Document, n: &'a Node) -> Vec<&'a str> {
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => vec![symbol.as_str()],
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => {
+            let layout = vectorcraft_text::laid_out(&d.inline_resolved(t));
+            layout.inlines.iter().filter_map(|graphic| Some(t.runs.get(graphic.run)?.inline.as_ref()?.symbol.as_str())).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// The file name of the first image in `n` that [`left_for_links`] looks for, with the art of the symbols `n` shows.
+/// An adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint:
+/// neither touches pixels, and no more does an adjustment whose values leave every color as it is. A raster effect
+/// draws the opacity masks of the members into its image: they are looked at too, without the adjustments around
+/// them. Each symbol is looked at once for each way of being in adjustments and raster effects. The art of an
+/// instance counts when the expansion writes it out: when the instance itself expands and `keep` doesn't list it,
+/// and when an effect of an object around it makes other art of it. Any other instance in `n` stays an instance.
+/// The art of the inline graphics of type counts when the type has an appearance, and when an effect is around it.
+fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool, bool)>) -> Option<String> {
+    let mut seen = HashSet::new();
+    // Each object with whether an adjustment, a raster effect and any effect at all is around it.
+    let mut todo = vec![(n, false, false, false)];
+    while let Some((n, adjusted, drawn, inside)) = todo.pop() {
+        if drawn && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            todo.push((&mask.art, false, true, true));
+        }
+        let drawn = drawn || !rasterfx::raster_fx(n).is_empty();
+        let adjusted = adjusted || effects::color_map(&n.appearance.effects).is_some_and(|map| !map.changes_nothing());
+        let affected = inside || drawn || !n.appearance.effects.is_empty();
+        match &n.kind {
+            NodeKind::Image(_) if n.extras().colorize.is_some() => {}
+            NodeKind::Image(im) => {
+                if let Some(link) = im.link.as_ref().filter(|_| adjusted)
+                    && d.images.get(&d.shown_image(n, im).key).is_some_and(vectorcraft_doc::ImageBlob::is_proxy)
+                {
+                    return Some(link.name().to_string());
+                }
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::Text(_) if inside || written_out(n, keep) => {
+                let new = symbols_shown(d, n).into_iter().rev().filter(|name| {
+                    let shown = (*name, adjusted, drawn);
+                    !clean.contains(&shown) && seen.insert(shown)
+                });
+                // The instances in art that is written out are written out too.
+                todo.extend(new.filter_map(|name| d.symbol(name)).map(|symbol| (&*symbol.art, adjusted, drawn, true)));
+            }
+            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, drawn, affected))),
+        }
+    }
+    clean.extend(seen);
+    None
+}
+
+/// How the warning about objects left for the linked files `names` starts ([`links_left`]).
+pub(super) const LINKS_LEFT: &str = "Expand Appearance left some objects as they were because linked files that they recolor aren't loaded";
+
+/// Expand Appearance's warning when it left objects as they are for the linked files `names`, and its error when
+/// nothing else expands: [`LINKS_LEFT`] with up to four of the names. `None` without names.
+fn links_left<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    const MOST: usize = 4;
+    let names: std::collections::BTreeSet<&str> = names.collect();
+    let named = names.iter().take(MOST).copied().collect::<Vec<_>>().join(", ");
+    match names.len() {
+        0 => None,
+        n if n > MOST => Some(format!("{LINKS_LEFT} (update or relink them first): {named} and {} more", n - MOST)),
+        _ => Some(format!("{LINKS_LEFT} (update or relink them first): {named}")),
+    }
+}
+
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
 /// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
@@ -4911,6 +5027,15 @@ fn expand_appearance_of(
             return Err(EngineError::Other("Expand Appearance: a plug-in effect in the selection can't be expanded in Safe Mode".into()));
         }
     }
+    // A color adjustment on a linked image whose file's pixels aren't loaded (only its preview shows)
+    // would be dropped: the object that has it waits for them.
+    let (links_left, unloaded): (Option<String>, HashSet<NodeId>) = {
+        let d = &s.doc()?.doc;
+        let mut clean = HashSet::new();
+        let left: Vec<_> = roots.iter().filter_map(|id| d.node(*id)).flat_map(|n| left_for_links(d, n, &keep, &mut clean)).collect();
+        (links_left(left.iter().map(|(_, name)| name.as_str())), left.iter().map(|(id, _)| *id).collect())
+    };
+    let left_out = rasterfx::LeftOut::so_far();
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -4924,7 +5049,7 @@ fn expand_appearance_of(
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
         // art into that art, which draws it, so that art has no place to go back to.
         let mut skip = AppearanceSkip {
-            other: super::appearance::design_art_in(d, &roots).into_iter().chain(held.iter().copied()).collect(),
+            other: super::appearance::design_art_in(d, &roots).into_iter().chain(held.iter().chain(&unloaded).copied()).collect(),
             sampled: keep,
             sampled_in_clip,
             ..Default::default()
@@ -4940,7 +5065,7 @@ fn expand_appearance_of(
         let mut selected = sel.objects.clone();
         let placed_brushes = vectorcraft_flatten::outline::PlacedBrushes::name();
         let drawn = DrawnFills::of(&before);
-        for id in &roots {
+        for id in roots.iter().filter(|id| !unloaded.contains(*id)) {
             let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
             expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
@@ -4962,7 +5087,7 @@ fn expand_appearance_of(
         // stays type under a new id takes its frame's place.
         super::threads::leave_threads(d, &threaded);
         if out.is_empty() || (kept && d.layers == before.layers) {
-            return Err(nothing_expanded(&raster, !held.is_empty()));
+            return Err(links_left.clone().map_or_else(|| nothing_expanded(&raster, !held.is_empty()), EngineError::Other));
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
         let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, out.iter().copied()))?;
@@ -4983,12 +5108,18 @@ fn expand_appearance_of(
             objects.held.insert(c.id);
         });
     }
+    for n in unloaded.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            objects.held.insert(c.id);
+            objects.unloaded.insert(c.id);
+        });
+    }
     let ((ids, copies), peers_dropped) = expanded?;
     raster.wrap_dropped |= peers_dropped;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
     // Raster effects become images rendered from the art.
-    let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
+    let made: Vec<&'static str> = rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(rasterfx::rasterize_band_warning(band_fallbacks))
         .chain(rasterfx::contour_warnings(contours))
@@ -4998,10 +5129,12 @@ fn expand_appearance_of(
         .chain((raster.patterns_left > 0).then_some(PATTERNS_LEFT))
         .chain((raster.effects_left > 0).then_some(EFFECTS_LEFT))
         .chain((!held.is_empty()).then_some(FACES_LEFT))
+        .chain(left_out.adjusted_image_warnings())
         .chain(raster.wrap_dropped.then_some(WRAPS_DROPPED))
         .chain(raster.blends_lost.then_some(rasterfx::BLENDS_LOST))
         .chain(raster.random_blend_refused.then_some(vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED))
         .collect();
+    let warnings: Vec<&str> = made.into_iter().chain(links_left.as_deref()).collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);

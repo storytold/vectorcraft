@@ -227,6 +227,14 @@ pub fn all_commands(app: &VectorcraftApp) -> Value {
     Value::Array(v)
 }
 
+/// Where the bars over the current window's canvas show. The Home screen, Presentation Mode, a stopped canvas, a window without
+/// a document, and a window that no frame draws show none.
+fn shown_bars(app: &VectorcraftApp) -> crate::caches::ShownBars {
+    let window = crate::doc_windows::current_key(app);
+    let canvas_shows = window.is_some() && app.ui.screen_mode < 3 && !crate::menus::home_showing(app) && !crate::doc_windows::current_stopped(app);
+    if canvas_shows && app.canvas.bars.window == window { app.canvas.bars } else { Default::default() }
+}
+
 pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     let r = ctx.content_rect();
     let mut ui = serde_json::to_value(&app.ui).unwrap_or_default();
@@ -252,6 +260,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     // Until the first frame of a document is drawn, the canvas holds the last one of another.
     let active = app.session.active().map(|st| st.uid as usize);
     let own_frame = app.canvas.key.as_ref().is_some_and(|key| Some(key.doc) == active);
+    let bars = shown_bars(app);
+    let bar_rect = |at: Option<egui::Rect>| at.map(|r| json!([r.left(), r.top(), r.width(), r.height()]));
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -262,10 +272,12 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "dialogs": dialogs,
         // Not saved with the UI state, so not in `ui`: 0 normal … 3 Presentation Mode.
         "screenMode": app.ui.screen_mode,
-        // The Contextual Task Bar: pinned (not saved either); `ui.locate` finds where it shows.
-        "taskBar": {"pinned": app.ui.task_bar_place.place.pinned},
-        // The Quick Pen toolbar: pinned (not saved either); `ui.locate` finds where it shows.
-        "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
+        // The Contextual Task Bar: pinned (not saved either), and its rect while it shows.
+        "taskBar": {"pinned": app.ui.task_bar_place.place.pinned, "rect": bar_rect(bars.task)},
+        // The Quick Pen toolbar: pinned (not saved either), and its rect while it shows.
+        "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned, "rect": bar_rect(bars.quick_pen)},
+        // The Free Transform widget's rect while it shows.
+        "freeTransformWidget": bar_rect(bars.free_transform),
         // The checkboxes of the Asset Export panel and its menu, as they show for the active document (null without one).
         "assetExport": crate::panels::asset_export::inspected(app),
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
@@ -2215,7 +2227,8 @@ fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<eg
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is
-/// `command`, and a wheel turn without a `unit` turns in notches of lines, as a mouse wheel does.
+/// `command`, a wheel turn's `unit` of `line` or `point` is `lines` or `points`, and a turn without a
+/// `unit` turns in notches of lines, as a mouse wheel does.
 fn input_params(method: &str, p: &Value) -> Value {
     let mut p = p.clone();
     if let Some(fields) = p.as_object_mut() {
@@ -2223,7 +2236,12 @@ fn input_params(method: &str, p: &Value) -> Value {
             fields.entry("command").or_insert(cmd);
         }
         if method == "ui.wheel" {
-            fields.entry("unit").or_insert_with(|| json!("lines"));
+            let unit = fields.entry("unit").or_insert_with(|| json!("lines"));
+            for (one, many) in [("line", "lines"), ("point", "points")] {
+                if *unit == one {
+                    *unit = json!(many);
+                }
+            }
         }
     }
     p

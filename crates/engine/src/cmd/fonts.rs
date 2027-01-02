@@ -995,6 +995,7 @@ fn type_warnings<'a>(mut walk: Printed<'a>, layers: &[Arc<Node>], areas: Option<
     warnings
 }
 
+// Not carried: the type is checked on the thread that asked for the export.
 thread_local! {
     /// File Handling › Warn When Type Runs Over an Artboard's Edge for the command running on this
     /// thread ([`checking_type_edges`]). Off, as the preference is by default.

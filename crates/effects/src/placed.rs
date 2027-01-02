@@ -180,6 +180,28 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
+/// The art of placed document `p`, which `n` shows in `doc`, with its effects live and as large as the canvas
+/// draws them under the placement ([`live_art`]). The effects of `n` are left out. Empty when the file isn't read.
+/// The copies of the plain grids in the art come off `copies`; `None` when they are more than it has left.
+pub fn placed_art_as_drawn(doc: &Document, n: &Node, p: &PlacedDocument, copies: &Cell<usize>) -> Option<Vec<Node>> {
+    let refused = Cell::new(false);
+    let take = |count: usize| {
+        let taken = take_copies(copies, count);
+        refused.set(refused.get() || !taken);
+        taken
+    };
+    let art = p.art_placed_by(n, Some(doc), &|file| live_art(Some(doc), file), &take);
+    (!refused.get()).then_some(art)
+}
+
+/// Takes `count` copies off `left`, and returns whether it had that many. A grid asks for 0 before it is laid out,
+/// which an empty `left` refuses.
+fn take_copies(left: &Cell<usize>, count: usize) -> bool {
+    let rest = left.get().checked_sub(count).filter(|_| left.get() > 0);
+    left.set(rest.unwrap_or(0));
+    rest.is_some()
+}
+
 /// Places `n`, art read from a file, by `xf` as objects that a document keeps, with their effects as the
 /// canvas draws those of a placed document ([`live_art`]). `place` moves the art and scales the distances
 /// of its effects by the function it gets. `doc` has the resources that the art uses. `within` is the
@@ -2250,6 +2272,15 @@ mod mask_tests {
         let (mut short, mut left) = (source.clone(), made - 1);
         assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
         assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
+    }
+
+    /// A grid in a placed file asks for 0 copies before it is laid out: a limit that is used up refuses that too.
+    #[test]
+    fn a_used_up_limit_of_copies_refuses_a_grid_before_its_layout() {
+        for (left, asked, taken, rest) in [(5, 0, true, 5), (5, 5, true, 0), (5, 6, false, 0), (0, 0, false, 0), (0, 1, false, 0)] {
+            let copies = Cell::new(left);
+            assert_eq!((take_copies(&copies, asked), copies.get()), (taken, rest), "{asked} copies of {left}");
+        }
     }
 
     /// In bounded placement, an instance in a placed file is drawn only when its symbol's art and the

@@ -3,19 +3,20 @@
 //! when what the rows depend on changes ([`state_key`]), and the tree is built again only when what it lists
 //! changes ([`TreeInputs`]) or a row comes or goes ([`Build::restate`]).
 
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Keymap, ModalRule, Mods, Scope, TypingRule};
+use craft::keymap::{
+    Active, Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, Lookup, ModalRule, Mods, Overrides, Platform, Scope, Scopes, Trigger,
+    TypingRule,
+};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Alternate;
-use craft::ui::runtime::commands::{
-    AppCatalog, ChromeCommand, CommandGate, CommandInput, CommandSet as _, CommandState, CommandStates, EditCommands,
-};
+use craft::ui::runtime::commands::{AppCatalog, CommandGate, CommandInput, CommandSet as _, CommandState, CommandStates, EditCommands};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
@@ -88,6 +89,9 @@ pub(crate) struct Menus {
     /// The states of the catalogued commands and of every menu item's reference.
     pub(crate) states: Tracked<CommandStates>,
     catalog: Option<AppCatalog>,
+    /// The user's shortcuts that `catalog` was made with, and those the window's keymap takes for them
+    /// ([`window_overrides`]).
+    window_keys: Option<(Arc<Overrides>, Arc<Overrides>)>,
     /// The rows `catalog` was made from, kept while what they are made from stays the same.
     rows: Option<CatalogRows>,
     /// The answers the last rebuild got, for [`refreshed_checks`].
@@ -698,14 +702,21 @@ pub(crate) fn recording_shortcut(app: &VectorcraftApp) -> bool {
 /// leaving it.
 pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     let prefs = &app.session.prefs;
-    let mut input = CommandInput::new()
-        .states(&app.menus.states)
-        .overrides(app.shortcut_overrides.clone())
-        .holds(prefs.hold_shortcuts.then(|| prefs.key_hold_delay()));
+    let mut input =
+        CommandInput::new().states(&app.menus.states).overrides(window_overrides(app)).holds(prefs.hold_shortcuts.then(|| prefs.key_hold_delay()));
     if let Some(catalog) = &app.menus.catalog {
         input = input.catalog(catalog.clone());
     }
     input.gate(CommandGate::new(gate_state(app), gate_open))
+}
+
+/// The user's shortcuts as the window's keymap takes them, with Select All and Clear showing the keys their framework
+/// copies win ([`build_catalog`]).
+pub(crate) fn window_overrides(app: &VectorcraftApp) -> Arc<Overrides> {
+    match &app.menus.window_keys {
+        Some((set, window_keys)) if Arc::ptr_eq(set, &app.shortcut_overrides) => window_keys.clone(),
+        _ => app.shortcut_overrides.clone(),
+    }
 }
 
 /// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
@@ -744,25 +755,25 @@ pub(crate) fn role(title: &str) -> MenuRole {
 }
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
-/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take and `tools` the set the
+/// actions' function keys, a row each, `copy_keys` the chords the copies of app commands take and `tools` the set the
 /// tool rows' icons come from. The rows the scripts and the fonts add are compared as rows ([`CatalogInputs`]) and
 /// hashed into the catalog's generation as rows ([`rows_generation`]), so a new listing or font scan that leaves them
 /// as they were keeps the catalog and the window's keymap.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
+fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], copy_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision()).hash(&mut h);
-    (listed, plays, type_keys, tools).hash(&mut h);
+    (listed, plays, copy_keys, tools).hash(&mut h);
     h.finish()
 }
 
-/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths and the parts of them
-/// that are the user's own names, so it moves when a row comes, goes, is renamed or moves to another menu, and not when
-/// a menu shows or hides an item the rows already had.
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths, the parts of them
+/// that are the user's own names and who runs its shortcuts, so it moves when a row comes, goes, is renamed or moves to
+/// another menu, and not when a menu shows or hides an item the rows already had.
 fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
     let mut h = DefaultHasher::new();
     base.hash(&mut h);
     for def in defs {
-        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names).hash(&mut h);
+        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names, &def.dispatch).hash(&mut h);
     }
     h.finish()
 }
@@ -780,10 +791,10 @@ fn hash_listed_names(ui: &UiState, h: &mut DefaultHasher) {
 /// The prefixes of linked command sets made for other apps, which VectorCraft does not route: their keys (Shift+=
 /// and Alt+Shift+letters for blend modes, Cmd+[ and Cmd+] for layer order, Cmd+G and F3 for a find bar, Insert for
 /// warp pins, a rich text editor's Cmd+Enter and Cmd+Shift+B, which the Type tool's editor has, digits and Shift+digits
-/// for a painting tool's opacity, the shell's F and Shift+F screen-mode cycle, which `view.screenMode` is) are
-/// VectorCraft's own commands' keys, so the catalog drops them.
-const UNROUTED_SETS: [&str; 8] =
-    ["blendMode.", "layersPanel.", "find.", "pinWarp.", "perspectiveWarp.", "textEditor.", "toolOpacity.", "screenMode."];
+/// for a painting tool's opacity, the shell's F and Shift+F screen-mode cycle, which `view.screenMode` is, Cmd+A, Cmd+C
+/// and Cmd+V for a raw develop window) are VectorCraft's own commands' keys, so the catalog drops them.
+const UNROUTED_SETS: [&str; 9] =
+    ["blendMode.", "layersPanel.", "find.", "pinWarp.", "perspectiveWarp.", "textEditor.", "toolOpacity.", "screenMode.", "rawDevelop."];
 
 /// The commands of [`UNROUTED_SETS`] that come with default keys.
 static UNROUTED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
@@ -920,10 +931,11 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
         Some(rows) => CatalogRows { inputs, ..rows },
         None => {
             let (defs, known) = catalog_defs(&inputs);
-            let catalog = build_catalog(app, listed, &inputs.plays, defs.clone());
-            let accepted = catalog.is_some();
-            if catalog.is_some() {
-                app.menus.catalog = catalog;
+            let built = build_catalog(app, listed, &inputs.plays, defs.clone());
+            let accepted = built.is_some();
+            if let Some((catalog, window_keys)) = built {
+                app.menus.catalog = Some(catalog);
+                app.menus.window_keys = Some((inputs.overrides.clone(), window_keys));
             }
             CatalogRows { inputs, defs, known, accepted }
         }
@@ -1045,10 +1057,107 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
     (defs, known)
 }
 
-/// The catalog made from `defs`, or `None` when it refuses them.
-fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
-    let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+/// An action takes its application shortcut before either framework edit command.
+pub(crate) fn edit_keys_outside_actions(plays: &[(String, craft::keymap::Chord)], platform: Platform) -> impl Fn(&Binding) -> bool {
+    let action_keys: HashSet<_> = plays.iter().map(|(_, chord)| Trigger::single(*chord).effective(platform)).collect();
+    move |key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform))
+}
+
+/// The bindings that the framework's copies of Select All and Clear win among the application commands of the linked
+/// framework sets, in the order in which the window's keymap has those commands. `copy_keys` holds the keys of the copies
+/// ([`crate::type_editing::app_keys`]), of which those that `keep` takes count. The other commands have the keys that
+/// `overrides` gives them, or else their defaults, those in `defs` included. A command other than an edit command has its
+/// defaults only when it has an entry in `overrides` of which the keymap can use nothing: without an entry, the
+/// framework's window commands give up a default that another command has. Each binding is matched with its own scope
+/// active.
+pub(crate) fn shown_framework_edits(
+    (defs, overrides): (&[CommandDef], &Overrides),
+    copy_keys: &[(&'static str, Vec<Binding>)],
+    platform: Platform,
+    keep: impl Fn(&Binding) -> bool,
+) -> HashMap<&'static str, Vec<Binding>> {
+    let with_keys = |mut def: CommandDef| {
+        if let Some((_, keys)) = copy_keys.iter().find(|(id, _)| *id == def.command.id) {
+            def.defaults = keys.iter().filter(|b| keep(b)).cloned().collect();
+        } else if let Some(keys) = crate::type_editing::given_keys(overrides, &def.command.key_text()) {
+            def.defaults = keys;
+        } else if EditCommands::from_ref(&def.command).is_some() || overrides.get(&def.command.id).is_some() {
+            for key in defs.iter().filter(|own| own.command == def.command).flat_map(|own| &own.defaults) {
+                // test-lint: allow repeat-scan-in-loop the list holds the few default keys of one edit command
+                if !def.defaults.contains(key) {
+                    def.defaults.push(key.clone());
+                }
+            }
+        } else {
+            def.defaults.clear();
+        }
+        def
+    };
+    let linked: Vec<CommandDef> = craft::ui::runtime::commands::sets()
+        .into_iter()
+        .flat_map(|set| (set.defs)().unwrap_or_default())
+        .filter(|def| def.scope.is_app())
+        .map(with_keys)
+        .collect();
+    let scopes = linked
+        .iter()
+        .flat_map(|def| def.defaults.iter().filter_map(|b| b.scope.as_ref()))
+        .fold(Scopes::new(), |scopes, scope| scopes.with_context(scope.as_str()));
+    let mut keymap = Keymap::new(linked, scopes, platform);
+    keymap.set_holds(true);
+    crate::shortcuts::FRAMEWORK_EDITS
+        .into_iter()
+        .map(|(id, _)| {
+            let command = CommandRef::new(id);
+            let mut keys = keymap.bindings(&command);
+            keys.retain(|key| {
+                let Some(chord) = key.trigger.chord() else { return true };
+                let contexts = key.scope.as_ref().filter(|scope| !scope.is_app()).map(|scope| [scope.as_str()]);
+                let active = Active { contexts: contexts.as_ref().map_or(&[], |scope| &scope[..]), ..Active::NONE };
+                if key.trigger.is_hold() {
+                    keymap.hold_of(&chord, &active).as_ref() == Some(&command)
+                } else {
+                    matches!(keymap.lookup(&chord, key.trigger.is_double(), &active), Lookup::Run(winner) if winner == command)
+                }
+            });
+            (id, keys)
+        })
+        .collect()
+}
+
+/// The catalog made from `defs` and the shortcuts the window's keymap takes with it ([`window_overrides`]), or `None` when
+/// the catalog refuses them.
+fn build_catalog(
+    app: &VectorcraftApp,
+    listed: &Listed,
+    plays: &[(String, craft::keymap::Chord)],
+    defs: Vec<CommandDef>,
+) -> Option<(AppCatalog, Arc<Overrides>)> {
+    let platform = crate::keymap::platform();
+    let outside_actions = edit_keys_outside_actions(plays, platform);
+    let mut copy_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+    let shown = shown_framework_edits((&defs, &app.shortcut_overrides), &copy_keys, platform, &outside_actions);
     let mut defs = defs;
+    // The framework's Select All and Delete come before the actions in the keymap, so they get no key that plays an action.
+    // The app rows show the keys their framework copies win. When all keys play actions, the keymap hides them itself.
+    let mut window_keys = None;
+    for (id, keys) in &mut copy_keys {
+        let Some(command) = crate::shortcuts::engine_id(id) else { continue };
+        let given = keys.len();
+        keys.retain(&outside_actions);
+        if keys.is_empty() && given > 0 {
+            continue;
+        }
+        let display = shown.get(*id).map_or(keys.as_slice(), Vec::as_slice);
+        if display.len() < given {
+            let window_keys = window_keys.get_or_insert_with(|| Overrides::clone(&app.shortcut_overrides));
+            window_keys.insert(command, display.iter().map(Binding::to_string).collect());
+        }
+        if let Some(def) = defs.iter_mut().find(|def| def.command.id == command) {
+            def.dispatch = Dispatch::App;
+        }
+    }
+    let window_keys = window_keys.map_or_else(|| app.shortcut_overrides.clone(), Arc::new);
     // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
     // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
     // commands (`shortcuts::run_fired`).
@@ -1061,7 +1170,7 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
     // type selected and Zoom In otherwise. Both defaults live in the catalog (`keymap::default_aliases`), so Keyboard
     // Shortcuts shows them fixed.
     let (defs, linked_keys) = without_linked(defs);
-    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
+    let generation = rows_generation(generation(listed, plays, &copy_keys, ToolIcons::of(&app.session.prefs)), &defs);
     match AppCatalog::new(defs, generation) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
@@ -1077,7 +1186,7 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
             let catalog = canvas_zoom.into_iter().fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()));
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
-            Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))
+            Some((copy_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)), window_keys))
         }
         // A refused catalog is a bug in the rows; the last good one keeps the commands working.
         Err(e) => {
@@ -1185,9 +1294,9 @@ impl Checks {
     }
 }
 
-/// `defs` without the commands a linked framework set defines (Undo, Redo, Cut, Copy, Paste and Tab's panels toggles):
-/// the set's definition is the command's. With them, the keys each has beyond the set's, as the set's keys and those
-/// (Cut, Copy and Paste's F2, F3 and F4 outside macOS).
+/// `defs` without the commands a linked framework set defines (Undo, Redo, Cut, Copy, Paste, Tab's panels toggles and
+/// What's New): the set's definition is the command's. With them, the keys each has beyond the set's, as the set's keys
+/// and those (Cut, Copy and Paste's F2, F3 and F4 outside macOS).
 fn without_linked(defs: Vec<CommandDef>) -> (Vec<CommandDef>, Vec<(String, Vec<Binding>)>) {
     let mut own = Vec::with_capacity(defs.len());
     let mut keys = Vec::new();
@@ -1205,16 +1314,18 @@ fn without_linked(defs: Vec<CommandDef>) -> (Vec<CommandDef>, Vec<(String, Vec<B
     (own, keys)
 }
 
-/// The default keys of `command` when a linked framework set defines it.
+/// The default keys of every command that the linked framework sets define, by its binding key ([`CommandRef::key`]).
+static LINKED_DEFAULTS: std::sync::LazyLock<std::collections::HashMap<String, Vec<Binding>>> = std::sync::LazyLock::new(|| {
+    craft::ui::runtime::commands::sets()
+        .into_iter()
+        .flat_map(|set| (set.defs)().unwrap_or_default())
+        .map(|def| (def.command.key(), def.defaults))
+        .collect()
+});
+
+/// The default keys of `command`, with its params, when a linked framework set defines it.
 fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
-    let defs = if EditCommands::from_ref(command).is_some() {
-        EditCommands::defs()
-    } else if ChromeCommand::from_ref(command).is_some() {
-        ChromeCommand::defs()
-    } else {
-        return None;
-    };
-    defs.ok()?.into_iter().find(|def| def.command.id == command.id).map(|def| def.defaults)
+    LINKED_DEFAULTS.get(&*command.key_text()).cloned()
 }
 
 /// What's New's state, for its command `id`: marked with a dot while it has unread entries, with a description that gives
@@ -2221,6 +2332,211 @@ mod tests {
         row_states(&app, &[CommandDef { command: catalog, ..template }], &HashSet::new(), &mut states, &mut Checks::default());
 
         assert_eq!(states.states.get(&tree), Some(&by_tree));
+    }
+
+    /// The catalog holds no command that a linked framework set defines. What's New is one: its row, its icon and its
+    /// state stay. A command of a set with params of its own is another command.
+    #[test]
+    fn the_catalog_leaves_the_commands_of_the_linked_sets_to_them() {
+        let linked: Vec<CommandDef> = craft::ui::runtime::commands::sets().into_iter().flat_map(|set| (set.defs)().unwrap()).collect();
+        let ids: HashSet<&str> = linked.iter().map(|def| def.command.id.as_str()).collect();
+        let (app, _ctx) = app_with_document();
+        let catalog = app.menus.catalog.as_ref().unwrap().defs();
+        assert!(catalog.iter().any(|def| def.command.id == "object.group"), "the catalog has the menus' rows");
+        let twice: Vec<&str> = catalog.iter().map(|def| def.command.id.as_str()).filter(|id| ids.contains(id)).collect();
+        assert!(twice.is_empty(), "defined by the catalog and by a linked set: {twice:?}");
+
+        let news = CommandRef::new(crate::whats_new::COMMAND);
+        let set = linked.iter().find(|def| def.command == news).unwrap();
+        assert_eq!((set.label.as_str(), set.icon.as_deref()), ("What's New…", Some("bell")));
+        assert!(app.menus.bar.items().into_iter().any(|item| item.command == news), "the Help menu has the row");
+        assert!(on(&app, &news.id), "the row can run");
+
+        let kept = |params: Value| {
+            let paste = CommandDef::new(CommandRef::with_params("edit.paste", params), "Paste", Scope::app());
+            without_linked(vec![paste]).0.len()
+        };
+        assert_eq!([kept(json!({})), kept(json!({"times": 2}))], [0, 1]);
+    }
+
+    /// A check of the selection that the menus or the panel menus read, by what it looks for.
+    type Check = (&'static str, fn(&VectorcraftApp) -> bool);
+
+    /// What the `checks` find in the selection.
+    fn found(app: &VectorcraftApp, checks: &[Check]) -> Vec<&'static str> {
+        checks.iter().filter(|(_, check)| check(app)).map(|(what, _)| *what).collect()
+    }
+
+    /// Squares side by side, by their ids.
+    fn squares(app: &mut VectorcraftApp, count: u32) -> Vec<u64> {
+        let square = |i: u32| app.run("shape.rectangle", json!({"x": 3 * i, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        (0..count).map(square).collect()
+    }
+
+    /// Puts the object that `make` gives into the document, and gives its id.
+    fn put(app: &mut VectorcraftApp, make: impl FnOnce(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node) -> u64 {
+        let edited = app.session.edit("Put", |doc, _| {
+            let node = make(doc);
+            Ok(doc.insert(doc.default_layer(), 0, node)?.0)
+        });
+        edited.unwrap()
+    }
+
+    /// An image without pixels, linked to the file `link`.
+    fn picture(link: Option<&str>) -> vectorcraft_doc::NodeKind {
+        vectorcraft_doc::NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "picture".into(),
+            width: 4,
+            height: 4,
+            xf: craft_geom::Affine::IDENTITY,
+            link: link.map(vectorcraft_doc::LinkInfo::new),
+            placement: Default::default(),
+            pixels: None,
+        }))
+    }
+
+    /// An object of each kind that the checks of the menus and the panel menus look for, by what it is.
+    fn special_objects(app: &mut VectorcraftApp) -> [(&'static str, u64); 9] {
+        use vectorcraft_doc::{LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+        let image = put(app, |doc| Node::new(doc.alloc_id(), picture(None)));
+        let linked = put(app, |doc| Node::new(doc.alloc_id(), picture(Some("/art/photo.png"))));
+        let placed = put(app, |doc| {
+            let file = PlacedDocument {
+                link: LinkInfo::new("/art/plan.pdf"),
+                key: "plan".into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 20.0,
+                height: 20.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)))
+        });
+        let traced = put(app, |doc| {
+            let source = Node::new(doc.alloc_id(), picture(None));
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(source)]);
+            group.name = Some("Image Trace".into());
+            group
+        });
+        let mut made = |command: &str, params: Value| app.run(command, params).unwrap()["id"].as_u64().unwrap();
+        let [painted, repeated, warped] = [20, 60, 100].map(|x| made("shape.rectangle", json!({"x": x, "y": 40, "width": 30, "height": 30})));
+        let live_paint = made("livePaint.make", json!({"ids": [painted]}));
+        let repeat = made("object.repeat.grid", json!({"ids": [repeated], "rows": 2, "cols": 2}));
+        let envelope = made("object.envelope.makeWithWarp", json!({"ids": [warped], "style": "arc"}));
+        let point_type = made("text.create", json!({"x": 20, "y": 110, "text": "Type"}));
+        let area_type = made("text.create", json!({"x": 20, "y": 130, "area": {"width": 100, "height": 40}, "text": "a\tb"}));
+        app.run("text.tabs.set", json!({"id": area_type, "stops": [{"position": 36}]})).unwrap();
+        app.run("type.dynamicText", json!({"id": area_type, "on": true})).unwrap();
+        let edited = app.session.edit("Edit Contents", |doc, _| {
+            let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(NodeId(envelope)).unwrap().kind else { panic!("no envelope") };
+            *editing = true;
+            Ok(())
+        });
+        edited.unwrap();
+        [
+            ("image", image),
+            ("linked image", linked),
+            ("placed document", placed),
+            ("traced image", traced),
+            ("Live Paint group", live_paint),
+            ("repeat", repeat),
+            ("edited envelope", envelope),
+            ("point type", point_type),
+            ("area type", area_type),
+        ]
+    }
+
+    /// Each check of the menus and the panel menus finds the one object it looks for among many selected squares. None of
+    /// them looks up each of the squares again while they stay selected.
+    #[test]
+    fn the_checks_of_many_objects_look_them_up_once_and_find_the_object_they_look_for() {
+        use crate::panels::{align, character, image_trace, links, tabs};
+
+        let on = |app: &VectorcraftApp, id: &str, params: Value| crate::menus::shown_state(app, id, &params).is_some_and(|(enabled, _)| enabled);
+        let checks: [Check; _] = [
+            ("key object", |app| align::can_choose(app, align::AlignTo::Key)),
+            ("image", |app| super::super::state::selected_image(app, |_| true)),
+            ("image to clip", |app| app.session.active().is_some_and(|st| crate::canvas::task_bar::images_with_other_art(st, &mut None))),
+            ("row of the Links panel", |app| !links::selected_rows_of_app(app).is_empty()),
+            ("linked object", |app| !crate::dialogs::find_links::selected_linked(app).is_empty()),
+            ("original to edit", |app| app.session.active().is_some_and(|st| crate::place::selected_original_link(st).is_some())),
+            ("traced image", image_trace::any_trace_selected),
+            ("Live Paint group", |app| crate::dialogs::live_paint_gaps::can_open(app)),
+            ("edited envelope", |app| super::super::labels::action_state(app, "object.envelope.editContents") == Some(true)),
+            ("type", |app| character::first_selected_text(app).is_some()),
+            ("horizontal type", |app| crate::menus::checked(app, "type.orientation.horizontal", &json!({})) == Some(true)),
+            ("Dynamic Text", |app| crate::menus::checked(app, "type.dynamicText", &json!({})) == Some(true)),
+            ("tab stops", |app| {
+                let mut states = CommandStates::new();
+                tabs::menu_states(app, &mut states);
+                states.get(&CommandRef::new("ui.tabs.clearAll")).is_some_and(CommandState::is_enabled)
+            }),
+        ];
+        let (mut app, _) = app_with_document();
+        let plain = squares(&mut app, 50);
+        let select = |app: &mut VectorcraftApp, more: &[u64]| {
+            let ids = [&plain[..], more].concat();
+            app.run("select.set", json!({"ids": ids})).unwrap();
+        };
+        select(&mut app, &[]);
+        assert_eq!(found(&app, &checks), ["key object"], "squares");
+        let before = vectorcraft_doc::path_lookups();
+        assert_eq!(found(&app, &checks), ["key object"], "the same squares");
+        let looked_up = vectorcraft_doc::path_lookups() - before;
+        assert!(looked_up < 50, "{looked_up} lookups for 50 squares that were asked about before");
+
+        let special = special_objects(&mut app);
+        let rows: [(&str, &[&str]); _] = [
+            ("image", &["image", "image to clip", "row of the Links panel"]),
+            ("linked image", &["image", "image to clip", "row of the Links panel", "linked object", "original to edit"]),
+            ("placed document", &["row of the Links panel", "linked object", "original to edit"]),
+            ("traced image", &["traced image"]),
+            ("Live Paint group", &["Live Paint group"]),
+            ("repeat", &[]),
+            ("edited envelope", &["edited envelope"]),
+            ("point type", &["type", "horizontal type"]),
+            ("area type", &["type", "horizontal type", "Dynamic Text", "tab stops"]),
+        ];
+        for ((what, id), (named, kinds)) in special.into_iter().zip(rows) {
+            assert_eq!(what, named);
+            select(&mut app, &[id]);
+            assert_eq!(found(&app, &checks), [&["key object"][..], kinds].concat(), "{what} among the squares");
+            let linked = matches!(what, "linked image" | "placed document");
+            assert_eq!(on(&app, "links.reveal", json!({})), linked, "Show in Folder, {what} among the squares");
+            assert_eq!(on(&app, "object.repeat.grid", json!({"nest": true})), what == "repeat", "a repeat to nest, {what} among the squares");
+        }
+    }
+
+    #[test]
+    fn placed_document_and_nested_repeat_rows_reuse_a_late_match() {
+        let (mut app, _) = app_with_document();
+        let plain = squares(&mut app, 24);
+        let special = special_objects(&mut app);
+        for (kind, command, params) in [("placed document", "links.reveal", json!({})), ("repeat", "object.repeat.grid", json!({"nest": true}))] {
+            let (_, last) = special.iter().find(|(name, _)| *name == kind).unwrap();
+            let ids = [&plain[..], &[*last]].concat();
+            app.run("select.set", json!({"ids": ids})).unwrap();
+            let offered = || crate::menus::shown_state(&app, command, &params).map(|(enabled, _)| enabled);
+            assert_eq!(offered(), Some(true), "{command} finds the last object");
+            let before = vectorcraft_doc::path_lookups();
+            assert_eq!(offered(), Some(true));
+            assert_eq!(vectorcraft_doc::path_lookups() - before, 0, "{command} makes no more lookups");
+        }
+    }
+
+    /// A rebuild of the menus looks up each of many selected objects a few times, however many commands ask about them.
+    #[test]
+    fn a_rebuild_looks_up_each_of_many_selected_objects_a_few_times() {
+        let (mut app, ctx) = app_with_document();
+        let ids = squares(&mut app, 200);
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let before = vectorcraft_doc::path_lookups();
+        refresh(&mut app, &ctx);
+        let looked_up = vectorcraft_doc::path_lookups() - before;
+        assert_eq!(["object.group", "object.ungroup"].map(|id| on(&app, id)), [true, false], "the states of the squares");
+        assert!(looked_up < 30 * 200, "{looked_up} lookups for 200 selected squares");
     }
 
     /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.

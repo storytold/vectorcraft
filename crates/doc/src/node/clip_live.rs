@@ -36,6 +36,7 @@ const SHAPES_KEPT: usize = 256;
 /// How many of them share an id: an object on the page and the copy that a transform preview places.
 const SHAPES_KEPT_EACH: usize = 2;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The live objects [`Node::evaluated_clip`] keeps the shapes of, the last one read at the back,
     /// and the sum of their sizes.

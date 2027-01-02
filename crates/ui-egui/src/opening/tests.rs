@@ -471,6 +471,218 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// An app that reads files from the disk.
+fn reading_app() -> VectorcraftApp {
+    let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
+    VectorcraftApp::new(Session::new(), Services { read: Some(Box::new(read)), ..Services::default() })
+}
+
+/// A file asked for with parameters for its importer while it is being read without them opens as another document, as
+/// it does once the first one is open. Parameters without a value ask for the same document.
+#[test]
+fn a_file_asked_for_with_importer_params_while_it_is_read_opens_beside_it() {
+    use vectorcraft_plugins::wat::{self as tpl, Given};
+    let art = |x: i64| {
+        let anchors = json!([{"p": [x, 20]}, {"p": [110, 20]}, {"p": [110, 70]}]);
+        json!({"objects": [{"type": "path", "path": {"subpaths": [{"closed": true, "anchors": anchors}]}}]}).to_string()
+    };
+    let (_dir, file) = importer_file("params-meanwhile");
+    let mut app = reading_app();
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = tpl::importer("test.opening.meanwhile", r#"["tob"]"#, params);
+    install_importer(&mut app, &tpl::when_given_else(&manifest, Given::Params, r#""density":7"#, &art(60), &art(10)));
+
+    assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+    assert_eq!(app.run("file.open", json!({"path": file, "params": {}})).unwrap(), Value::Null);
+    assert_eq!(app.opening.pending.len(), 1, "the file is read once for the same document");
+    app.run("file.open", json!({"path": file, "params": {"density": 7}})).unwrap();
+    open_ready(&mut app);
+    let width = |st: &vectorcraft_engine::DocState| st.doc.layers.iter().find_map(|layer| layer.geometric_bounds()).map(|b| b.width());
+    let widths = |app: &VectorcraftApp| {
+        let mut opened: Vec<_> = app.session.documents().iter().filter_map(width).collect();
+        opened.sort_by(f64::total_cmp);
+        opened
+    };
+    assert_eq!(widths(&app), [50.0, 100.0]);
+
+    // The other way round, the file is read for the request without parameters too, and read again when it changes.
+    app.run("file.closeAll", json!({})).unwrap();
+    assert!(app.session.documents().is_empty());
+    let import = json!({"importer": "plugin.test.opening.meanwhile", "path": file, "params": {"density": 7}});
+    assert_eq!(crate::io::open_with_on(&mut app, &import, true).unwrap()["background"], true);
+    for reads in [2, 2] {
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        assert_eq!(app.opening.pending.len(), reads, "the import and one read of the file");
+        let longer = [std::fs::read(&file).unwrap(), b" ".to_vec()].concat();
+        std::fs::write(&file, longer).unwrap();
+    }
+    open_ready(&mut app);
+    assert_eq!(widths(&app), [50.0, 100.0]);
+    app.run("plugin.remove", json!({"id": "test.opening.meanwhile"})).unwrap();
+}
+
+/// A file that another program replaces while it is being read opens once, as it is when it is asked for again, also by
+/// another path to it. When the new file can't be read, is no whole document, or is gone, the document from before opens.
+#[test]
+fn a_file_replaced_while_it_is_read_opens_as_it_is_now() {
+    const BEFORE: &str = "The poster from before";
+    const NEW: &str = "The new poster";
+    #[cfg(unix)]
+    const SAME_SIZE: &str = "The poster from beyond";
+    for (change, way, title) in [
+        ("replaced", "", NEW),
+        ("replaced", "sub/../", NEW),
+        #[cfg(unix)]
+        ("replaced with the same size and time", "", SAME_SIZE),
+        ("replaced and in use", "", BEFORE),
+        ("replaced by a part of it", "", BEFORE),
+        ("removed", "", BEFORE),
+    ] {
+        let reads_new = matches!(change, "replaced" | "replaced with the same size and time" | "replaced by a part of it");
+        let dir = crate::tests_folder::Folder::new("ui-opening-replaced-meanwhile");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let file = dir.file("Poster.vectorcraft", &bytes(BEFORE));
+        #[cfg(unix)]
+        if title == SAME_SIZE {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        }
+        let again = dir.join(format!("{way}Poster.vectorcraft")).to_string_lossy().into_owned();
+        let mut app = reading_app();
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        match change {
+            "removed" => std::fs::remove_file(&file).unwrap(),
+            "replaced by a part of it" => std::fs::write(&file, &bytes(NEW)[..20]).unwrap(),
+            #[cfg(unix)]
+            "replaced with the same size and time" => {
+                let before = std::fs::metadata(&file).unwrap();
+                let replacement = dir.file("Replacement.vectorcraft", &bytes(SAME_SIZE));
+                let replacement = std::fs::File::options().write(true).open(&replacement).unwrap();
+                assert_eq!(replacement.metadata().unwrap().len(), before.len());
+                replacement.set_modified(before.modified().unwrap()).unwrap();
+                std::fs::rename(dir.join("Replacement.vectorcraft"), &file).unwrap();
+                assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), before.modified().unwrap());
+            }
+            _ => std::fs::write(&file, bytes(NEW)).unwrap(),
+        }
+        if change == "replaced and in use" {
+            app.services.read = Some(Box::new(|_: &str| Err("the file is in use".into())));
+        }
+        let asked = crate::io::open_file(&mut app, &again, true);
+        match change {
+            "removed" => assert_eq!(asked.unwrap(), Value::Null),
+            _ if reads_new => assert_eq!(asked.unwrap()["background"], true, "{change}"),
+            _ => assert!(asked.as_ref().is_err_and(|e| e.contains("the file is in use")), "{asked:?}"),
+        }
+        assert_eq!(app.opening.pending.len(), 1, "{change}: the file is read once");
+        if reads_new {
+            assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap(), Value::Null, "the new file is being read");
+        }
+        open_ready(&mut app);
+        if change == "replaced by a part of it" {
+            assert!(app.ui.status.starts_with("Couldn't open Poster.vectorcraft: "), "{}", app.ui.status);
+            open_ready(&mut app);
+        }
+        let opened: Vec<_> = app.session.documents().iter().map(|st| (st.doc.title.clone(), st.path.clone())).collect();
+        assert_eq!(opened, [(title.to_string(), Some(again))], "{change}");
+    }
+}
+
+/// A replacement read keeps the preceding read and cancels the oldest one.
+#[test]
+fn repeated_replacement_reads_keep_one_fallback() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-replaced-twice");
+    let file = dir.file("Poster.vectorcraft", &bytes("Old"));
+    let mut app = reading_app();
+    let mut read = || {
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        assert_eq!(app.opening.pending.len(), 1);
+        app.opening.pending[0].token.clone()
+    };
+    let oldest = read();
+    std::fs::write(&file, bytes("The intermediate poster")).unwrap();
+    let previous = read();
+    assert!(!oldest.is_cancelled(), "the first replacement keeps its predecessor");
+    std::fs::write(&file, bytes("The latest version of the poster")).unwrap();
+    read();
+
+    assert!(oldest.is_cancelled(), "the oldest read has stopped");
+    assert!(!previous.is_cancelled(), "the previous read can still finish");
+    let fallback = &app.opening.pending[0].replaces;
+    assert_eq!(fallback.pending.len(), 1);
+    assert!(fallback.pending[0].replaces.pending.is_empty());
+}
+
+/// A file that is asked for again by another path, and can't be opened by that path once it is decoded, opens as it was
+/// before, from the first path.
+#[cfg(unix)]
+#[test]
+fn a_replacement_read_that_cannot_open_leaves_the_previous_read() {
+    use vectorcraft_engine::file_access::{self, AutomationRoots};
+
+    let dir = crate::tests_folder::Folder::new("opening-replacement-path");
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = dir.file("Poster.vectorcraft", &bytes("Original poster"));
+    let again = dir.join("sub/../Poster.vectorcraft").to_string_lossy().into_owned();
+    let roots = AutomationRoots::new(&[dir.as_path()], &[]).unwrap();
+    let mut app = reading_app();
+    file_access::confine(roots.as_ref(), || {
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        wait_read(&mut app);
+        std::fs::write(&file, bytes("Replacement poster with a longer title")).unwrap();
+        assert_eq!(crate::io::open_file(&mut app, &again, true).unwrap()["background"], true);
+        assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&again]);
+        wait_read(&mut app);
+        std::fs::remove_dir(&sub).unwrap();
+        assert!(file_access::check_read(&again).is_err());
+    });
+
+    poll(&mut app);
+    assert!(app.ui.status.contains("parent traversal below a folder that doesn't exist"), "{}", app.ui.status);
+    assert!(app.session.documents().is_empty());
+    open_ready(&mut app);
+    let opened = app.session.doc().unwrap();
+    assert_eq!((opened.doc.title.as_str(), opened.path.as_deref()), ("Original poster", Some(file.as_str())));
+}
+
+/// `app.open` of a file that changed while it is read replies with what the new read gives: the document, or the error,
+/// after which the document from before opens.
+#[test]
+fn app_open_replies_with_the_result_of_rereading_a_changed_file() {
+    use craft::automation::{ControlRequest, Reply};
+
+    for readable in [true, false] {
+        let dir = crate::tests_folder::Folder::new("app-open-reread");
+        let file = dir.file("Poster.vectorcraft", &bytes("Original"));
+        let mut app = reading_app();
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        let ctx = crate::testing::ui_context();
+        let (request, _rx) = ControlRequest::new("app.open", json!({"path": file}));
+        let ask = |app: &mut VectorcraftApp| {
+            let Reply::Done(reply) = crate::control::handle(app, &ctx, &request) else { panic!("app.open replies at once") };
+            reply
+        };
+        let unchanged = ask(&mut app);
+        assert_eq!(unchanged["ok"], true, "{unchanged}");
+        assert_eq!(unchanged["result"], Value::Null);
+        std::fs::write(&file, bytes("Replacement")).unwrap();
+        if readable {
+            let reply = ask(&mut app);
+            assert_eq!(reply["result"]["index"], 0, "{reply}");
+            assert_eq!(app.session.documents().len(), 1);
+        } else {
+            app.services.read = Some(Box::new(|_| Err("the replacement cannot be read".into())));
+            let reply = ask(&mut app);
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("the replacement cannot be read")), "{reply}");
+            assert!(app.session.documents().is_empty());
+        }
+        open_ready(&mut app);
+        assert_eq!(app.session.documents().len(), 1);
+        assert_eq!(app.session.doc().unwrap().doc.title, if readable { "Replacement" } else { "Original" });
+    }
+}
+
 /// A document saved to a file while that file is read to open: the read one does not open as a second document of the
 /// file, and the saved one comes to the front.
 #[test]

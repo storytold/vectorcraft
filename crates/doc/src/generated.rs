@@ -145,6 +145,7 @@ pub fn valid_id(id: &str) -> bool {
     (1..=MAX_ID).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// Is a generated art object's art being written on this thread ([`Inside`])?
     static INSIDE: Cell<bool> = const { Cell::new(false) };

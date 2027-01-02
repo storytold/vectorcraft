@@ -72,7 +72,7 @@ const INCLUDE_LINKED: FormatOption = FormatOption {
     name: "includeLinked",
     ty: "boolean",
     default: "false",
-    description: "keep the linked files' own pixels in the file (they stay linked), not just a preview: the document shows them in full where the files can't be found",
+    description: "keep the linked files' own pixels in the file (they stay linked), not just a preview: the document shows them in full where the files can't be found. While a pattern is edited, a file that only the pattern's original art links keeps its own pixels either way",
 };
 const EMBED_PROFILES: FormatOption = FormatOption {
     name: "embedProfiles",

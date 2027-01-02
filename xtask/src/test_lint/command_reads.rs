@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use super::command_params::Known;
+use super::command_params::{CHECKS, Known};
 use super::command_specs::{self, Code, Spec, text_of};
 use super::flow::{Callable, Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
 use super::name_scopes::binders;
@@ -248,6 +248,9 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     if !known.has_app_ids() {
         return Err(format!("command-params: no commands of the app found in {}", crate::ui_commands::MIRROR));
+    }
+    if !known.has_checks() {
+        return Err(format!("command-params: no list `UNCHECKED` found in {CHECKS}"));
     }
     let (unread, found): (Vec<Hit>, Vec<Hit>) = in_files(&sources, &known).into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
     let (given, runs): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnlistedParam);

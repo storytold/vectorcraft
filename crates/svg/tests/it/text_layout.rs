@@ -681,7 +681,8 @@ fn source_layout_keeps_letters_apart_in_live_text() {
         assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{svg}");
         assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{svg}");
     }
-    let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    let back = vectorcraft_svg::import(&svg).unwrap();
+    let opened = the_text(&back);
     assert_eq!(opened.plain_text(), "fi");
     assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{svg}");
 }
@@ -1522,7 +1523,8 @@ fn rotated_characters_round_trip_at_their_drawn_pens() {
         let viewer = viewer_glyph_positions(&svg, &[]);
         assert_eq!(viewer.len(), expected.len(), "{svg}");
         assert!(viewer.iter().zip(&expected).all(|((_, p, _), q)| p.distance(*q) < 0.02), "{viewer:?} vs {expected:?}");
-        let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+        let opened = vectorcraft_svg::import(&svg).unwrap();
+        let back = the_text(&opened);
         assert_eq!(back.plain_text(), "ABVYZ");
         let actual = pens(&back);
         assert_eq!(expected.len(), actual.len());

@@ -403,6 +403,45 @@ fn script_eval_file_returns_last_value_and_shares_globals() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `$.evalFile` runs the file of a `File` as it runs the one a path names: its last value is the
+/// call's, its globals stay, and a file it cannot read gives the error of the path. A `File` holds
+/// its whole path, so the decoded form of that path is not tried.
+#[test]
+fn script_eval_file_takes_a_file() {
+    let base = folder("evalfile object");
+    write(&base.join("main/sub/e.jsx"), "function h(x) { return x * g; }\n#include \"f.jsxinc\"\ng + f;");
+    write(&base.join("main/sub/f.jsxinc"), "var f = 40;");
+    write(&base.join("main/a b.jsx"), "'spaced';");
+    write(&base.join("outside.jsx"), "1;");
+    let r = run(
+        &base,
+        "var g = 2, file = new File('sub/e.jsx');\n\
+         vc.log([$.evalFile(file), $.evalFile(file, 1000), h(3), $.evalFile(File('a%20b.jsx'))]);\n\
+         function error(f, ms) { try { $.evalFile(f, ms); return 'ran'; } catch (e) { return String(e); } }\n\
+         var missing = new File('nope.jsx'), outside = new File('../outside.jsx');\n\
+         vc.log([error(missing) === error(missing.fsName), error(outside) === error(outside.fsName), error(missing) === error(outside)]);\n\
+         vc.log(error(new File('a%2520b.jsx')) === 'ran');\n\
+         var others = [new Folder('sub'), [file], {path: 'sub/e.jsx'}, app, 5, null, undefined];\n\
+         vc.log(others.map(function (v) { return error(v).split(':')[0]; }));\n\
+         vc.log([error(file, -1).split(':')[0], error(file, file).split(':')[0]]);",
+    )
+    .unwrap();
+    assert_eq!(
+        r["log"],
+        json!([
+            [42, 42, 6, "spaced"],
+            [true, true, false],
+            false,
+            ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            ["RangeError", "TypeError"],
+        ])
+    );
+    // A script given as text has no folder to read from.
+    let text = "try { $.evalFile(new File('x.jsx')); vc.log('ran'); } catch (e) { vc.log(e.name); }";
+    assert_eq!(Session::new().execute("script.run", &json!({"source": text})).unwrap()["log"], json!(["Error"]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `$.fileName` names the file the code reading it is in: a function `$.evalFile` gave names its
 /// file after the file has returned, through nested files, and code an included file inserted names
 /// that file. Code that `eval` compiled names the file being run.

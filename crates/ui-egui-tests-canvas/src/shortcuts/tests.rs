@@ -78,8 +78,8 @@ fn assigned_object_opacity_keys_set_the_selection_and_undo() {
     assert!(node.get("opacityPct").is_none());
 }
 
-/// The digit keys belong to the raw develop dialog's ratings and labels. With the dialog closed they do nothing, while
-/// the key of one of the app's own commands that can't run still says why.
+/// The digit keys, which set ratings and labels in a raw develop dialog, do nothing while no such dialog is open. The key
+/// of one of the app's own commands that can't run still says why.
 #[test]
 fn the_raw_develop_rating_keys_do_nothing_while_its_dialog_is_closed() {
     let mut app = new_app();
@@ -432,6 +432,28 @@ fn two_rectangles(app: &mut VectorcraftApp) {
     app.session.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap();
     let first = ids(app)[0];
     app.session.execute("select.set", &json!({"ids": [first]})).unwrap();
+}
+
+/// A shortcut given to Select All or Clear takes the place of the command's default: the old key does nothing, and the
+/// new one acts.
+#[test]
+fn a_new_shortcut_of_select_all_or_clear_replaces_its_default() {
+    let (all, none) = (cmd() | Modifiers::ALT | Modifiers::SHIFT, Modifiers::NONE);
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    bind(&mut app, "select.all", "Cmd+Alt+Shift+F10");
+    bind(&mut app, "edit.clear", "Cmd+Alt+Shift+F11");
+    app.session.execute("select.none", &json!({})).unwrap();
+    // The window's keymap takes the set from the next frame on.
+    idle(&mut app, &ctx, 2);
+    for (key, mods, selected, left) in
+        [(Key::A, cmd(), 0, 1), (Key::F10, all, 1, 1), (Key::Delete, none, 1, 1), (Key::Backspace, none, 1, 1), (Key::F11, all, 0, 0)]
+    {
+        key_frame(&mut app, &ctx, tap(key, mods));
+        key_frame(&mut app, &ctx, vec![]);
+        let now = (app.session.active().unwrap().selection.objects.len(), ids(&app).len());
+        assert_eq!(now, (selected, left), "selected and left after {key:?}: {}", app.ui.status);
+    }
 }
 
 #[test]

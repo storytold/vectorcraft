@@ -38,8 +38,8 @@ use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
 use super::{
-    CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, ids_param, index, leaf_targets, object_param, ok,
-    paint_targets, switch_or, targets, u64_req,
+    CommandSpec, NodeId, ObjectKinds, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, ids_param, index, leaf_targets,
+    object_param, ok, paint_targets, switch_or, targets, u64_req,
 };
 use crate::{DocState, EngineError};
 
@@ -221,7 +221,11 @@ impl DocState {
     /// and layers selected by id keep theirs.
     pub(crate) fn appearance_selection(&self) -> impl Iterator<Item = &Node> {
         let subjects = self.selection.subjects();
-        let mut targets = (subjects.len() > 1 && !self.selection.is_type_paths()).then(|| {
+        let type_paths = self.selection.is_type_paths();
+        let own_stacks = !type_paths && self.draws_own_stacks();
+        // With as many roots as subjects, no subject is a layer or inside another one, and each lists its own stack.
+        let list_all = subjects.len() < 2 || type_paths || (own_stacks && selection_roots(self).len() == subjects.len());
+        let mut targets = (!list_all).then(|| {
             let owners = appearance_owners(self, &selection_roots(self));
             let member_targets = if owners.len() < subjects.len() { rowless_series_marks(&self.doc, &owners) } else { vec![] };
             // The selection's roots leave out layers; a sublayer selected with its parent is left out too.
@@ -229,7 +233,8 @@ impl DocState {
             let layers = if layers.is_empty() { layers } else { outermost(&self.doc, layers) };
             owners.into_iter().chain(member_targets).chain(layers).collect::<HashSet<_>>()
         });
-        subjects.iter().filter_map(|id| self.appearance_subject(*id)).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
+        let stack = move |id: &NodeId| if own_stacks { self.doc.node(*id) } else { self.appearance_subject(*id) };
+        subjects.iter().filter_map(stack).filter(move |node| targets.as_mut().is_none_or(|ids| ids.remove(&node.id)))
     }
 
     /// The first stack of [`Self::appearance_selection`]. A first subject that draws with its own stack
@@ -857,7 +862,7 @@ pub(super) fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> 
         } else {
             subject_roots(s)?
         };
-        if resolve_owners { Ok(appearance_owners(s.doc()?, &roots)) } else { Ok(roots) }
+        if resolve_owners && !st.draws_own_stacks() { Ok(appearance_owners(st, &roots)) } else { Ok(roots) }
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
@@ -915,7 +920,13 @@ const DESIGN_ART: &str = "the art of a graph design in a graph series is drawn a
 /// are all such art is refused as an error of `cmd`.
 pub(crate) fn edit_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let ids = appearance_targets(s, p)?;
-    without_design_art(&s.doc()?.doc, ids, cmd)
+    if takes_no_graph_part(s, p) { Ok(ids) } else { without_design_art(&s.doc()?.doc, ids, cmd) }
+}
+
+/// Whether the [`appearance_targets`] of `p` are the selected objects, and none of them is a graph or in one.
+fn takes_no_graph_part(s: &Session, p: &Value) -> bool {
+    let selected = !names_objects(p) && targets_contents(p).is_ok_and(|contents| !contents);
+    selected && s.active().is_some_and(|st| st.selection.target.is_none() && st.touches_none(ObjectKinds::GRAPH))
 }
 
 /// `ids` without the art of graph designs drawn in graph series; `cmd` is refused when `ids` held nothing else.
@@ -1004,22 +1015,30 @@ pub(crate) fn look_holder<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
 /// Objects whose fill and stroke rows a command edits: the [`edit_targets`], with a graph series group standing for the
 /// paths directly inside it ([`rowless_series_marks`]), so the graph can store the edit.
 pub(crate) fn row_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
-    let ids = edit_targets(s, p, cmd)?;
-    Ok(rowless_series_marks(&s.doc()?.doc, &ids))
+    let own = edit_targets(s, p, cmd)?;
+    with_series_marks(s, p, &own)
 }
 
 /// Objects whose whole appearance a command edits: the [`row_targets`], then each graph series group they stand for,
 /// which can hold effects and a graphic style link of its own.
 pub(crate) fn whole_targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let own = edit_targets(s, p, cmd)?;
-    let mut ids = rowless_series_marks(&s.doc()?.doc, &own);
+    let mut ids = with_series_marks(s, p, &own)?;
     let groups = stood_for(&own, &ids);
     ids.extend(groups);
     Ok(ids)
 }
 
+/// The [`rowless_series_marks`] of `own`, the [`edit_targets`] of `p`.
+pub(crate) fn with_series_marks(s: &Session, p: &Value, own: &[NodeId]) -> Result<Vec<NodeId>> {
+    if takes_no_graph_part(s, p) { Ok(own.to_vec()) } else { Ok(rowless_series_marks(&s.doc()?.doc, own)) }
+}
+
 /// The series groups among `own` that `ids` ([`rowless_series_marks`] of `own`) replaced with their paths.
 pub(crate) fn stood_for(own: &[NodeId], ids: &[NodeId]) -> Vec<NodeId> {
+    if own == ids {
+        return vec![];
+    }
     let kept: HashSet<NodeId> = ids.iter().copied().collect();
     own.iter().copied().filter(|id| !kept.contains(id)).collect()
 }

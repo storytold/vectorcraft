@@ -36,7 +36,7 @@ use vectorcraft_text::thread::{StoryPlace, distribute_fragment, joins_later};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
-    Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, arg, command, edit_item_with, handle_of, item_of, method, named, returns, with_doc,
+    Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, arg, command, handle_of, item_of, method, named, one_step, returns, with_doc,
 };
 use super::lists::{LAYOUT_CHARGE, this_point, this_story_point};
 use super::threads::{self, charged_frames, spans_of, story_text};
@@ -187,16 +187,6 @@ fn frame_at<'a>(spans: &'a [(NodeId, usize, usize)], text: &str, at: usize) -> O
     let after_break = at.checked_sub(1).is_some_and(|i| text.as_bytes().get(i) == Some(&b'\n'));
     let before = spans.iter().find(|(_, x, y)| *x < at && at <= *y).or(spans.first());
     if after_break { next().or(before) } else { before }
-}
-
-/// Runs `f`, whose commands edit `item`'s document, as one change and one undo step.
-pub(super) fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
-    edit_item_with(h, item, |h| {
-        h.session.borrow_mut().begin_undo_group();
-        let r = f(h);
-        h.session.borrow_mut().end_undo_group(false);
-        r
-    })
 }
 
 /// Records for the ranges of `w`, its text as it was before the edit, that `removed` bytes at byte

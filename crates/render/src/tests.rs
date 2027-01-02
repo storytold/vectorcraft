@@ -162,6 +162,20 @@ fn a_raster_that_does_not_fit_the_memory_is_refused() {
     assert_ne!(limit(long, Some(1024)), limit(long, None));
 }
 
+/// The size of a PSD is checked with the memory that its writer needs, more for a pixel than other formats need. The
+/// memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn the_size_of_a_psd_is_checked_with_the_memory_it_needs() {
+    use crate::encode::{RasterExportOptions, RasterFormat};
+    let (w, h) = (25_106, 18_000);
+    let options = RasterExportOptions { ppi: 72.0, ..RasterExportOptions::default() };
+    let size = |format, gib: u64| options.pixel_size_in(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), format, 0, Some(gib << 30));
+    assert_eq!(size(RasterFormat::Png, 16), Ok((w, h)));
+    assert!(size(RasterFormat::Psd, 16).unwrap_err().contains("megapixels"));
+    assert_eq!(size(RasterFormat::Psd, 32), Ok((w, h)));
+}
+
 /// An image drawn in tiles is limited by its file, beside the export's other files, and not by its
 /// sides. The memory is given, so the outcome doesn't depend on the computer that runs the test.
 #[test]

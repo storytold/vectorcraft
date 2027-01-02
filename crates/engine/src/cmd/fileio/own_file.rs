@@ -227,16 +227,17 @@ impl OwnFile {
                 return true;
             }
         }
-        // The contents are not known: another file has another device or inode, the first two numbers of its id.
-        let other_id = |(now, was): ([u64; 4], [u64; 4])| if self.by_change_time { now != was } else { now[..2] != was[..2] };
-        now != stamp || now.id.zip(stamp.id).is_some_and(other_id)
+        // The contents are not known. The identity holds the change time too.
+        stamp.differs_from(now) || self.by_change_time && now.id.zip(stamp.id).is_some_and(|(now, was)| now != was)
     }
 }
 
-/// Whether the paths have the same text or their entries have the same identity.
-/// A symbolic link at either path is compared as an entry itself.
+/// Whether the paths are the same, however their separators are written, or their entries have the same
+/// identity. A symbolic link at either path is compared as an entry itself.
 pub fn one_file(a: &str, b: &str) -> bool {
-    a == b || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
+    // No entry has to be there for the paths to be compared.
+    let same_path = std::path::Path::new(a) == std::path::Path::new(b);
+    same_path || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
 }
 
 /// The version of a document's own file: the one the document was read from, or the one written since.
@@ -365,6 +366,7 @@ impl Writing {
     }
 }
 
+// Not carried: files are written on the thread that asked for the export.
 thread_local! {
     static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
 }
@@ -576,6 +578,15 @@ mod tests {
         let a = a.to_str().unwrap();
         assert!(one_file(a, a));
         assert!(!one_file(a, b.to_str().unwrap()));
+
+        // No file is at these paths, so only the paths tell.
+        let parent = folder.to_str().unwrap();
+        let gone = folder.join("gone");
+        let gone = gone.to_str().unwrap();
+        assert!(one_file(&format!("{parent}//gone"), gone));
+        #[cfg(windows)]
+        assert!(one_file(&format!("{parent}/gone"), gone));
+        assert!(!one_file(&format!("{parent}//other"), gone));
 
         #[cfg(any(unix, windows))]
         {
@@ -880,6 +891,69 @@ mod tests {
         s.replace_check = Some(Arc::new(|_| true));
         let r = s.execute("document.exportForWeb", &json!({"path": own, "format": "gif"}));
         assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+    }
+
+    /// The CSS and cutter program exports write over the document's file as the app wrote it, and leave a version
+    /// of it that another program wrote.
+    #[test]
+    fn css_and_cut_exports_keep_another_programs_version() {
+        const OTHER: &str = "another program's version";
+        let folder = vectorcraft_testkit::TempDir::new("own-file-css-cut");
+        let (mut s, own) = saved(&folder).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let exports = [("css.export", json!({"path": own, "scope": "all"})), ("cut.export", json!({"path": own}))];
+        for (id, params) in &exports {
+            s.execute(id, params).unwrap();
+            let written = std::fs::read_to_string(&own).unwrap();
+            assert_eq!(written.contains("px;"), *id == "css.export", "{id}: {written}");
+        }
+        std::fs::write(&own, OTHER).unwrap();
+        for (id, params) in &exports {
+            let r = s.execute(id, params);
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{id}: {r:?}");
+            assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{id}: {r:?}");
+        }
+    }
+
+    /// Another program puts its file in the place of a hard link to the document's file while an export makes the
+    /// file it writes under that name, a picture of a CSS file or a 3D asset. Its file stays, and the export writes
+    /// none of its files.
+    #[test]
+    fn a_file_put_in_the_place_of_a_picture_or_a_3d_asset_is_kept() {
+        const OTHER: &str = "another program's version";
+        let folder = vectorcraft_testkit::TempDir::new("own-file-picture-asset");
+        let (mut s, own) = saved(&folder).unwrap();
+        s.execute("shape.star", &json!({"cx": 15, "cy": 15, "radius1": 10, "radius2": 5})).unwrap();
+        let solid = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 10, "height": 8})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [solid]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        s.execute("assets.add3D", &json!({"ids": [solid], "format": "obj"})).unwrap();
+        let saved = std::fs::read(&own).unwrap();
+        for (id, folder_of_files, files) in [("css.export", "css", "images"), ("assets.export3D", "meshes", "files")] {
+            let out = folder.join(folder_of_files);
+            std::fs::create_dir(&out).unwrap();
+            let params = match id {
+                "css.export" => json!({"path": out.join("page.css").to_string_lossy(), "scope": "all", "rasterize": true}),
+                _ => json!({"folder": out.to_string_lossy()}),
+            };
+            let written = s.execute(id, &params).unwrap()[files].clone();
+            let link = std::path::PathBuf::from(written[0].as_str().expect("a file under a name that the export gives it"));
+            for file in std::fs::read_dir(&out).unwrap() {
+                std::fs::remove_file(file.unwrap().path()).unwrap();
+            }
+            std::fs::hard_link(&own, &link).unwrap();
+            let late = link.clone();
+            let making = std::rc::Rc::new(move |_, _, _: &str| {
+                std::fs::remove_file(&late).and_then(|()| std::fs::write(&late, OTHER)).unwrap();
+            });
+            let r = crate::cancel::scope(&crate::cancel::CancelToken::new(), Some(making), || s.execute(id, &params));
+            assert!(std::fs::read(&link).unwrap() == OTHER.as_bytes(), "{id} replaced the file: {r:?}");
+            assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{id}: {r:?}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{id}: the export writes no other file");
+            assert_eq!(std::fs::read(&own).unwrap(), saved, "{id}: the document's file stays");
+            std::fs::remove_file(&link).unwrap();
+            s.execute(id, &params).unwrap();
+        }
     }
 
     /// Hard links and symbolic links to the file are found in the folders of the paths, other files are not.

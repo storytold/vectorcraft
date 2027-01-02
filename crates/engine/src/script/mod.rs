@@ -25,7 +25,7 @@
 //!
 //! Before a run starts, its preprocessor lines are read ([`include`]): included files take the
 //! place of their lines, and an error in one is reported at its own file, line and column.
-//! `$.evalFile(path)` runs another file in the same global environment and gives its last value,
+//! `$.evalFile(file)` runs another file in the same global environment and gives its last value,
 //! `$.fileName` is the file of the code that reads it (the file being run for code that `eval` or
 //! `Function` compiled) and `$.includePath` the `#includepath` list.
 //!
@@ -129,6 +129,7 @@ pub(crate) fn refused_call(id: &str, params: &Value) -> bool {
         }
 }
 
+// Not carried: a script runs on the thread of its session.
 thread_local! {
     /// The running jobs of this thread's sessions. A job is held here, and not in its session,
     /// because it holds the interpreter, which stays on the thread that started it.
@@ -204,6 +205,7 @@ impl Drop for ThreadEngines {
     }
 }
 
+// Not carried: a script runs on the thread of its session.
 thread_local! {
     /// The named engines of this thread's sessions. They are held here, and not in their session,
     /// because they hold interpreters, which stay on this thread.
@@ -873,6 +875,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // The passes of an `action.batch` are batches too.
     if matches!(id, "command.batch" | "action.batch") {
         s.script_style_trail.text_selection = dom::held_text_selection(host);
+        s.script_style_trail.clip_marks = dom::held_clip_marks(host);
     }
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
@@ -955,7 +958,11 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
     // The point changes that wait may move the selected text to another frame.
-    let r = dom::flush(host).and_then(|()| dom::settle_text_selection(host)).and_then(|()| command(host, &id, &params));
+    let r = dom::flush(host)
+        .and_then(|()| dom::settle_text_selection(host))
+        .and_then(|()| dom::settle_clip_marks(host))
+        .and_then(|()| command(host, &id, &params));
+    dom::settle_clip_marks(host)?;
     dom::forget_removed(host)?;
     r
 }
@@ -1083,7 +1090,8 @@ pub(crate) struct StyleTrail {
     /// [`note_resources`].
     pub(crate) relinked: bool,
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
-    /// The resource names the steps compared, charged to the run with the check that follows.
+    /// The resource names the steps compared and the clipping marks they checked, charged to the run
+    /// with the check that follows.
     pub(crate) resources_scanned: u64,
     /// For a batch: the uid of the document the run has text selected in, that document's selection,
     /// and its selections while the text was in other frames ([`dom::held_text_selection`]).
@@ -1093,6 +1101,9 @@ pub(crate) struct StyleTrail {
     /// The uids of the documents a step of the batch chose the selected objects of
     /// ([`dom::selects_objects`]).
     objects_chosen: std::collections::HashSet<u64>,
+    /// For a batch: the paths the run set to clip that no step gave a group or layer to clip
+    /// ([`note_clipping_step`]). `None` without one.
+    clip_marks: Option<std::collections::HashSet<dom::ClipMark>>,
 }
 
 impl StyleTrail {
@@ -1179,6 +1190,29 @@ pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, rep
         std::mem::swap(objects, then);
     }
     s.script_style_trail.ends_text_selection = st.is_none_or(|st| st.selection != *objects);
+}
+
+/// Before a step of a batch that a script runs: gives no id a second time, as before each command of the script
+/// ([`raise_ids`]). A step that goes back in the history frees the ids of the art it takes out, and the script's objects
+/// and clipping marks for that art would otherwise stand for the art that a later step makes. A preview is canceled.
+pub(crate) fn keep_batch_ids(s: &mut Session) {
+    if s.script_in_run && !s.previewing {
+        note_ids(s);
+        raise_ids(s);
+    }
+}
+
+/// After a step of a batch: drops the clipping marks of the paths the step gave a group or layer to
+/// clip, as the same command on its own does, also when a later step releases the mask
+/// ([`dom::after_kept_command`]). The steps of a preview, which is canceled, drop none.
+pub(crate) fn note_clipping_step(s: &mut Session) {
+    if s.previewing {
+        return;
+    }
+    let trail = &mut s.script_style_trail;
+    if let Some(marks) = &mut trail.clip_marks {
+        trail.resources_scanned = trail.resources_scanned.saturating_add(dom::settle_batch_marks(&s.docs, marks));
+    }
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,

@@ -1382,7 +1382,12 @@ pub(crate) fn selection_can_edit_original(app: &VectorcraftApp) -> bool {
     crate::addons::select::link_status::selection_original_available(app)
 }
 
+/// The link to the file of the selected linked image or placed document that is drawn on top of the others. Embedded
+/// images and other objects count for nothing. The file itself is not looked for.
 pub(crate) fn selected_original_link(st: &vectorcraft_engine::DocState) -> Option<&vectorcraft_doc::LinkInfo> {
+    if crate::panels::links::selects_no_link(st) {
+        return None;
+    }
     let mut links = st.selection.objects.iter().copied().filter_map(|id| Some((id, object_link(st.doc.node(id)?)?)));
     let first = links.next()?;
     let Some(second) = links.next() else { return Some(first.1) };

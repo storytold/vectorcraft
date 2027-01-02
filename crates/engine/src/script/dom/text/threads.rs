@@ -36,9 +36,9 @@ use vectorcraft_text::FontDb;
 
 use super::super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, arg, boolean, class, current, doc_of, doc_ref, edit_item, find_doc, float, function, get,
-    handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, property, returns, text, typed, whole, with_doc,
+    handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, one_step, property, returns, text, typed, whole, with_doc,
 };
-use super::edits::{Whole, one_step};
+use super::edits::Whole;
 use super::{
     ATTRS, How, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
     to_script, touched, usize_of, whole_span, words,

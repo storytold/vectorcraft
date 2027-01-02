@@ -915,6 +915,7 @@ pub(crate) struct SharedArt {
 /// clicks can alternate between two open documents.
 const KEPT_SETS: usize = 2;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The measurements [`Document::kept_symbol_boxes`] keeps, the latest first.
     static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };

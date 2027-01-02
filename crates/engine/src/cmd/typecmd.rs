@@ -640,6 +640,10 @@ fn create_outlines_enabled(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let roots = selected_roots(s).map_err(|err| err.to_string())?;
     let st = s.doc().map_err(|err| err.to_string())?;
+    // A selected member of a compound path stands for the whole, which can hold type beside it.
+    if st.selects_none(super::ObjectKinds::HOLDS_TEXT) && st.touches_none(super::ObjectKinds::COMPOUND) {
+        return Err(NO_TEXT_TO_OUTLINE.into());
+    }
     let mut faces = KeptFaces::default();
     match outline_texts(&st.doc, &roots, &mut |d, n| faces.keeps_type(d, n, n.id)) {
         // The command tells why all the type stays.
@@ -721,7 +725,7 @@ fn text_ids_where(d: &Document, ids: &[NodeId], keep: impl Fn(&TextObject) -> bo
 fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    let ids = text_ids(&st.doc, &st.selection.objects);
+    let ids = super::typemenu::selected_text_ids(st);
     if ids.iter().any(|id| {
         st.doc.node(*id).is_some_and(|n| {
             let NodeKind::Text(t) = &n.kind else { return false };

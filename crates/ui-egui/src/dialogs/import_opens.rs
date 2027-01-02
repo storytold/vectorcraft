@@ -48,10 +48,10 @@ impl ImportOpens {
             .is_some_and(|total| total <= limit)
     }
 
-    /// Drops the files that wait for their dialog and returns the path of each, `None` for one without.
-    /// The file the open dialog asks about is left to its answer.
+    /// Drops the files that wait for their dialog and returns the path of each, `None` for one without and for one that
+    /// opens as a document of its own. The file the open dialog asks about is left to its answer.
     pub(crate) fn cancel_waiting(&mut self) -> Vec<Option<String>> {
-        std::mem::take(&mut self.waiting).into_iter().map(|w| w.path).collect()
+        std::mem::take(&mut self.waiting).into_iter().map(|w| w.path.filter(|_| !w.apart)).collect()
     }
 
     /// How many files wait for their dialog.
@@ -75,6 +75,8 @@ struct Waiting {
     automated: bool,
     /// Its read stays in the background ([`crate::opening::hide_all`]).
     background: bool,
+    /// It opens as a document of its own ([`crate::closed_docs::opening_apart`]).
+    apart: bool,
 }
 
 /// What is kept of a file that waits for its dialog, or that an open dialog asks about.
@@ -119,6 +121,8 @@ struct Asked {
     context: u64,
     dialog: DialogId,
     serial: u64,
+    /// [`Waiting::apart`].
+    apart: bool,
 }
 
 /// File › Open of the file `name` holding `file` (read from `path`) with `document.open`'s params
@@ -197,6 +201,7 @@ fn wait(app: &mut VectorcraftApp, name: &str, file: Held, path: Option<&str>, p:
         scope: ScopeHandle::capture(),
         automated: app.automation_asked(),
         background: app.opening.queued_in_background,
+        apart: crate::closed_docs::is_apart(app),
     };
     app.import_opens.waiting.push(waiting);
 }
@@ -206,9 +211,9 @@ fn wait(app: &mut VectorcraftApp, name: &str, file: Held, path: Option<&str>, p:
 /// reported, and the next one comes.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     while !app.import_opens.is_empty() && !app.dialog_has_keys() {
-        let Waiting { name, file, path, params, scope, automated, background } = app.import_opens.waiting.remove(0);
+        let Waiting { name, file, path, params, scope, automated, background, apart } = app.import_opens.waiting.remove(0);
         let previous = std::mem::replace(&mut app.opening.queued_in_background, background);
-        scope.run(|| {
+        let open = |app: &mut VectorcraftApp| {
             file_asks::as_automated(app, automated, |app| {
                 let asks = match &file {
                     Held::Bytes(bytes) => ask(app, &name, bytes.into(), path.as_deref(), &params),
@@ -225,16 +230,19 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
                     io::report_open_error(app, &fileio::file_name(&name), &e);
                 }
             });
-        });
+        };
+        scope.run(|| crate::closed_docs::opening_apart(app, apart, open));
         app.opening.queued_in_background = previous;
     }
 }
 
 /// Whether a file read from a path that `same` matches waits for its dialog, or is the one the open
-/// dialog asks about.
-pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
-    let asked = asked_now(app).and_then(|a| a.path.as_deref());
-    app.import_opens.waiting.iter().filter_map(|w| w.path.as_deref()).chain(asked).any(same)
+/// dialog asks about. With `apart`, only files that open as documents of their own count, and without it only the
+/// others.
+pub(crate) fn waits_for(app: &VectorcraftApp, apart: bool, same: impl Fn(&str) -> bool) -> bool {
+    let asked = asked_now(app).filter(|a| a.apart == apart).and_then(|a| a.path.as_deref());
+    let waiting = app.import_opens.waiting.iter().filter(|w| w.apart == apart);
+    waiting.filter_map(|w| w.path.as_deref()).chain(asked).any(same)
 }
 
 /// The file whose dialog is open.
@@ -259,7 +267,8 @@ pub(crate) fn asks_about(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> b
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
     let asked = host::top_dialog(app).and_then(|dialog| {
         let serial = app.dialogs()?.with(|h| h.open_serial(dialog))?;
-        Some(Asked { path: path.map(str::to_string), context: context_tag(app.ui_ctx.as_ref()?), dialog, serial })
+        let (context, apart) = (context_tag(app.ui_ctx.as_ref()?), crate::closed_docs::is_apart(app));
+        Some(Asked { path: path.map(str::to_string), context, dialog, serial, apart })
     });
     app.import_opens.asked = asked;
 }

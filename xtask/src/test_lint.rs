@@ -185,7 +185,8 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses, or to an effect that does not take it ([`command_params`]).
+//!   every command refuses, or to an effect that does not take it, also when the test drops the refusal
+//!   ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
 //! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
@@ -224,6 +225,8 @@
 //!   the test panics or hangs ([`double_borrow`]).
 //! - `dropped-frame`: an egui frame whose output or textures a test throws away, which panics when the
 //!   frame changed a texture ([`dropped_frame`]).
+//! - `dropped-document`: type that a test lays out after the document it comes from is gone, and with it the
+//!   fonts that only the document kept ([`dropped_document`]).
 //! - `hidden-error`: an assertion that a result is `Ok`, which fails without showing the error
 //!   ([`hidden_error`]).
 //! - `either-outcome`: an assertion that passes when the call succeeds and when it fails
@@ -374,6 +377,9 @@
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
 //!
+//! `inherited-access` reads the tests that run on Windows too: one that compares the whole access list of a
+//! file, which can hold entries of the folder that the file is in ([`inherited_access`]).
+//!
 //! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
 //! without an error ([`hex_alpha`]).
 //!
@@ -459,11 +465,13 @@
 //! - `stale-path`: a page that names a file or a crate which the repository does not have
 //!   ([`stale_path`]).
 //!
-//! Two rules read all the code at every run, and fail on every hit:
+//! Three rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
 //! - `unloaded-file`: a source file that no `mod` and no target of a package loads, so nothing builds it
 //!   ([`loaded`]).
+//! - `never-fetched`: a test that skips when its files are missing, and no workflow runs the command that its
+//!   message names ([`never_fetched`]).
 //!
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
@@ -471,6 +479,9 @@
 //! Every run also compares the files that the engine, the text crate and the interface read and write
 //! directly with a list, whichever lines a change has ([`direct_files`]). It does the same with the engine
 //! functions that write a file without looking at the open drawings ([`drawing_write`]).
+//!
+//! Every run also looks for state of one thread that an export on the thread with the larger stack does not
+//! get, in the crates that an export runs through ([`carried_state`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
@@ -509,6 +520,7 @@ mod brush_reach;
 mod build_folder;
 mod builtin_workspace;
 mod cache_key;
+mod carried_state;
 pub mod catalog_rows;
 mod clamped_param;
 mod cleared_cache;
@@ -532,6 +544,7 @@ mod direct_files;
 mod document_date;
 mod double_borrow;
 mod drawing_write;
+mod dropped_document;
 mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
@@ -565,6 +578,7 @@ pub mod icons;
 mod idle_frame;
 mod ignored_type;
 mod inexact_turn;
+mod inherited_access;
 mod inverted_rect;
 mod joined_values;
 mod joined_warning;
@@ -589,6 +603,7 @@ mod name_clash;
 mod name_scan;
 mod name_scopes;
 mod nested_mask;
+mod never_fetched;
 mod next_version;
 mod os_paths;
 mod paired_search;
@@ -740,6 +755,7 @@ pub enum Rule {
     ExactRounding,
     UnseenMove,
     CacheKey,
+    InheritedAccess,
     UnlistedParam,
     UnreadParams,
     UnknownCommand,
@@ -852,6 +868,8 @@ pub enum Rule {
     InvertedRect,
     BuildFolder,
     UndeclaredRead,
+    NeverFetched,
+    DroppedDocument,
 }
 
 impl Rule {
@@ -897,6 +915,7 @@ impl Rule {
         Rule::ExactRounding,
         Rule::UnseenMove,
         Rule::CacheKey,
+        Rule::InheritedAccess,
         Rule::UnlistedParam,
         Rule::UnreadParams,
         Rule::UnknownCommand,
@@ -1009,6 +1028,8 @@ impl Rule {
         Rule::InvertedRect,
         Rule::BuildFolder,
         Rule::UndeclaredRead,
+        Rule::NeverFetched,
+        Rule::DroppedDocument,
     ];
 
     pub fn id(self) -> &'static str {
@@ -1054,6 +1075,7 @@ impl Rule {
             Rule::ExactRounding => "exact-rounding",
             Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
+            Rule::InheritedAccess => "inherited-access",
             Rule::UnlistedParam => "unlisted-param",
             Rule::UnreadParams => "unread-params",
             Rule::UnknownCommand => "unknown-command",
@@ -1166,6 +1188,8 @@ impl Rule {
             Rule::InvertedRect => "inverted-rect",
             Rule::BuildFolder => "build-folder",
             Rule::UndeclaredRead => "undeclared-read",
+            Rule::NeverFetched => "never-fetched",
+            Rule::DroppedDocument => "dropped-document",
         }
     }
 
@@ -1256,6 +1280,9 @@ impl Rule {
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
             }
+            Rule::InheritedAccess => {
+                "protect the file first (`icacls <file> /inheritance:r /grant:r \"<user>:(F)\"`, or `D:P` in SDDL), or compare only the entries that the test sets: the other entries come from the folder and differ between computers"
+            }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
@@ -1304,6 +1331,9 @@ impl Rule {
             }
             Rule::DoubleBorrow => {
                 "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
+            }
+            Rule::DroppedDocument => {
+                "keep the document in a local, `let doc = import(&bytes).unwrap();`, and take the type from it, `let t = texts(&doc);`: the fonts of the file go with the document"
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`, or keep the output as `let mut out = …` and call `out.textures_delta.clear()`: dropping the output panics when the frame changed a texture"
@@ -1570,6 +1600,9 @@ impl Rule {
             Rule::UndeclaredRead => {
                 "add the file or its folder to `reads` under `[package.metadata.craft]` in the `Cargo.toml` of the crate that reads it"
             }
+            Rule::NeverFetched => {
+                "run the command in a workflow before the test, as `.github/workflows/affinity-corpus.yml` does for `cargo xtask corpus --affinity`: without its files the test passes and checks nothing"
+            }
         }
     }
 
@@ -1689,7 +1722,8 @@ fn route_gate_changed(
 /// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
-/// An `unmade-folder` hit also counts if the test lost the line that made the folder.
+/// An `unmade-folder` hit also counts if the test lost the line that made the folder, and an
+/// `inherited-access` hit if it lost the line that protected the file.
 /// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
@@ -1747,6 +1781,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ShortLimit
             | Rule::UnlistedParam
             | Rule::MissingParam
+            | Rule::InheritedAccess
     )
 }
 
@@ -1829,6 +1864,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.extend(stale_path::all(root, &repo)?);
+        hits.extend(never_fetched::all(root, &repo)?);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         for problems in tree_problems(root, &repo, &files) {
@@ -1845,6 +1881,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         found.counted.extend(missing_field::since(root, &base)?);
         found.counted.extend(stale_path::since(root, &base, &repo)?);
         found.counted.extend(removed_message::since(root, &base, &files)?);
+        found.counted.extend(never_fetched::all(root, &repo)?);
         found.counted.extend(unloaded);
         found.counted.sort();
         finish(&found.counted, found.older, found.files, &base)
@@ -1862,6 +1899,7 @@ fn tree_problems(root: &Path, repo: &[String], files: &[String]) -> Vec<String> 
         whole_file::check(root, repo),
         direct_files::check(root, repo),
         drawing_write::check(root, repo),
+        carried_state::check(root, repo),
         shared_method::check(root, files),
     ];
     checks.into_iter().filter_map(Result::err).collect()
@@ -2817,23 +2855,12 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         let start = code.trim_start().strip_prefix("- ").unwrap_or(code.trim_start()).trim_start();
         // `start` is a suffix of `code`, which is a prefix of `line`, so this is the key's column.
         let key = code.len() - start.len();
-        let block = start.strip_prefix("run:").filter(|rest| rest.starts_with(char::is_whitespace)).and_then(|rest| {
-            let rest = rest.trim();
-            let folded = rest.starts_with('>');
-            let marks = rest.strip_prefix(['|', '>'])?;
-            // An indentation indicator gives the content's indentation past the `run` key's column.
-            let indent = marks.bytes().find(u8::is_ascii_digit).map(|d| key + usize::from(d - b'0'));
-            marks.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit()).then_some((folded, indent))
-        });
-        let Some((folded, indent)) = block else {
+        let value = start.strip_prefix("run:").filter(|rest| rest.starts_with(char::is_whitespace));
+        let Some((folded, indent)) = value.and_then(|value| block_marks(value, key)) else {
             units.push((line.to_owned(), false));
             continue;
         };
-        let mut body: Vec<&str> = vec![];
-        while let Some(&next) = lines.peek().filter(|l| l.trim().is_empty() || l.len() - l.trim_start().len() > key) {
-            body.push(next);
-            lines.next();
-        }
+        let body = deeper_lines(&mut lines, key);
         let script = if folded { fold_block(&body, indent) } else { body.iter().map(|l| format!("{}\n", l.trim_start())).collect() };
         units.push((script, true));
     }
@@ -2875,6 +2902,22 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
         });
         mapping.into_iter().chain(assignments).collect::<Vec<_>>()
     })
+}
+
+/// What the `value` of a workflow key at column `key` says about the block of text under it: whether the block
+/// is folded (`>`), and its indentation when an indicator gives it. `None` when the value is no such mark.
+fn block_marks(value: &str, key: usize) -> Option<(bool, Option<usize>)> {
+    let value = value.trim();
+    let marks = value.strip_prefix(['|', '>'])?;
+    // An indentation indicator gives the content's indentation past the key's column.
+    let indent = marks.bytes().find(u8::is_ascii_digit).map(|d| key + usize::from(d - b'0'));
+    marks.bytes().all(|c| matches!(c, b'-' | b'+') || c.is_ascii_digit()).then_some((value.starts_with('>'), indent))
+}
+
+/// Takes the lines that belong to the value of a workflow key at column `key`: the next ones, up to one that is
+/// not blank and not indented deeper than the key.
+fn deeper_lines<'a>(lines: &mut std::iter::Peekable<std::str::Lines<'a>>, key: usize) -> Vec<&'a str> {
+    std::iter::from_fn(|| lines.next_if(|l| l.trim().is_empty() || l.len() - l.trim_start().len() > key)).collect()
 }
 
 /// The text of a folded (`>`) YAML block scalar from its content lines. A line break between two
@@ -3050,6 +3093,11 @@ fn workflow_scalar(line: &str) -> Option<String> {
     if key != "run" || !value.starts_with(char::is_whitespace) {
         return None;
     }
+    quoted_scalar(value)
+}
+
+/// The text of a quoted YAML value. `None` for a value without quotes.
+fn quoted_scalar(value: &str) -> Option<String> {
     let value = value.trim();
     if let Some(value) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
         return Some(value.replace("''", "'"));
@@ -4493,6 +4541,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(exact_rounding::hits(&file));
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(inherited_access::hits(&file, inherited_cfgs));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));
@@ -4512,6 +4561,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(dropped_document::hits(&file));
     hits.extend(hidden_error::hits(&file, &hits));
     hits.extend(either_outcome::hits(&file));
     hits.extend(held_wait::hits(&file));
@@ -10659,6 +10709,53 @@ fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize], m
         return false;
     }
     in_sibling_arm(m, open, a, b, may_repeat) || in_opposite_if_branch(m, open, a, b, may_repeat)
+}
+
+/// Whether a function runs only one of the places `a` and `b`: they are in two branches of an `if` or a `match`, or
+/// the block of the first one leaves before the second one. It leaves with a `return`, or with a `break` or a
+/// `continue` of a loop that has the second place in it too. An exit that some builds with the first place do not
+/// have, as in `#[cfg(unix)] return;`, does not count, and neither does a `return` of a closure that does not have
+/// the second place in it. With `may_repeat`, a loop around the two places can run both. `all` are the
+/// [`flow::callables`] of the file. The function's body opens at `open`, for a closure the `|` after its parameters.
+fn runs_instead(file: &File, all: &[flow::Callable], open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
+    let m = &file.m;
+    let (first, second) = (a.min(b), a.max(b));
+    if first <= open || first == second || second >= m.len() {
+        return false;
+    }
+    let body = if m[open] == b'|' { closure_body_start(m, open, m.len()) } else { open };
+    if exclusive_execution(m, body, &[first], &[second], may_repeat) {
+        return true;
+    }
+    let found = OnceCell::new();
+    let skips_second = |exit| loops::left_by(m, exit, found.get_or_init(|| loops::loops(m))).is_some_and(|left| second < left.close);
+    // The body of a closure needs no braces, as in `let done = || return;`.
+    let ends_closure = |exit| {
+        let mut around = std::iter::successors(flow::closure_around(m, all, exit), |(span, _)| flow::closure_around(m, all, span.0));
+        around.any(|(span, _)| second < span.0 || span.1 < second)
+    };
+    let leaves = |block: usize, close: usize| {
+        [b"return".as_slice(), b"break", b"continue"].into_iter().any(|word| {
+            words(m, word, block + 1, close).into_iter().any(|exit| {
+                enclosing_open(m, exit) == Some(block)
+                    && !m[..exit].ends_with(b"r#")
+                    && counted_rows::is_there(file, exit, first)
+                    && !exclusive_execution(m, body, &[first], &[exit], false)
+                    && if word == b"return" { !ends_closure(exit) } else { skips_second(exit) }
+            })
+        })
+    };
+    let (mut at, mut left) = (first, false);
+    while let Some(block) = enclosing_open(m, at).filter(|&block| block > body)
+        && let Some(close) = matching(m, block).filter(|&close| close < second)
+    {
+        if m[block] == b'{' {
+            // A `return` in a closure leaves only the closure.
+            left = !opens_closure_or_fn(m, body, block) && (left || leaves(block, close));
+        }
+        at = block;
+    }
+    left && !(may_repeat && in_shared_loop(m, body, first, second))
 }
 
 type StampSiteReaches<'a> = dyn Fn(&[usize], usize, &[usize], bool) -> bool + 'a;
@@ -23601,17 +23698,22 @@ mod tests {
         }
     }
 
-    /// A problem of the whole tree does not hide the others, nor the hits in the changed lines.
+    /// A problem of the whole tree does not hide the others, nor the hits in the changed lines and in a test that did
+    /// not change.
     #[test]
     fn one_run_reports_what_every_rule_finds() {
-        let (tests, reader) = ("crates/x/src/tests.rs", "crates/import/src/new.rs");
+        let (tests, reader, suite) = ("crates/x/src/tests.rs", "crates/import/src/new.rs", "crates/js/tests/test262.rs");
         let test = |compared: &str| format!("#[test]\nfn t() {{\n    let x = f();\n    assert_eq!({compared});\n}}\n");
+        // No workflow runs the command that the message names.
+        let skips = "#[test]\nfn suite() {\n    let Some(root) = suite_root() else {\n        println!(\"SKIPPED (run cargo xtask test262)\");\n        \
+                     return;\n    };\n    assert!(root.exists());\n}\n";
         let repo = TempRepo::new("every-rule");
         // There is no configuration with the fixed seed.
         for (path, text) in [
             ("xtask/src/test_lint/whole_file.rs", String::new()),
             (reader, "fn f(p: &Path) {\n    std::fs::read(p);\n}\n".to_owned()),
             (tests, test("x, 1")),
+            (suite, skips.to_owned()),
         ] {
             let path = repo.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -23625,7 +23727,12 @@ mod tests {
 
         let problems = run(&repo, &["--base", "HEAD"]).unwrap_err();
 
-        for expected in [".cargo/config.toml: `[env]` has no line", &format!("{reader}: 1 calls of"), &format!("{tests}:4: ")] {
+        for expected in [
+            ".cargo/config.toml: `[env]` has no line",
+            &format!("{reader}: 1 calls of"),
+            &format!("{tests}:4: "),
+            &format!("{suite}:4: [never-fetched] "),
+        ] {
             assert!(problems.contains(expected), "{expected} is not in {problems}");
         }
     }

@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::bez::{has_length, tangent};
-use craft_geom::{Affine, ParamCurve, PathSeg, Point, Rect, Vec2};
+use craft_geom::bez::{CORNER_COS, has_length, tangent};
+use craft_geom::{Affine, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeAlign,
@@ -89,7 +89,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
 /// art also draws in the copies round it). Objects that an edit doesn't touch
 /// keep their identity, so this costs what changed, not the size of the document.
 pub fn changed(old: &Document, new: &Document) -> Changed {
-    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0, &mut None)
+    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0, &mut None, &|_| false)
 }
 
 impl crate::Renderer {
@@ -109,6 +109,13 @@ impl crate::Renderer {
     /// than their weight: the area takes in what their miters and caps paint there. Arrowheads are
     /// drawn at the stroke's own weight in every view.
     pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
+        self.changed_until(old, new, opts, px, &|_| false)
+    }
+
+    /// [`Self::changed_at`] that gives [`Changed::Everything`] as soon as `whole` holds for the area that the
+    /// objects compared so far changed, and measures no more objects then. `whole` must hold for every area
+    /// that contains one it holds for.
+    pub fn changed_until(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64, whole: &dyn Fn(Rect) -> bool) -> Changed {
         // What is measured here is held to be drawn with `opts`.
         let _reads = crate::placed_document::CanvasReads::of(opts);
         self.draft_three_d(opts.three_d_draft);
@@ -138,7 +145,7 @@ impl crate::Renderer {
         self.measure_reaches_in(&[old, new]);
         let mut inks = self.placed_inks.take();
         let renderer = (!crate::proof::overprints(opts)).then_some(&mut *self);
-        let changed = changed_with(old, new, renderer, opts, px, &mut inks);
+        let changed = changed_with(old, new, renderer, opts, px, &mut inks, whole);
         self.placed_inks = inks;
         self.measure_reaches_in(&[]);
         changed
@@ -176,6 +183,7 @@ fn changed_with(
     opts: &crate::RenderOptions,
     px: f64,
     inks: &mut Option<crate::proof::PlacedInks>,
+    whole: &dyn Fn(Rect) -> bool,
 ) -> Changed {
     if new.pattern_edit.is_some()
         || !old.same_outside_layers(new)
@@ -185,10 +193,13 @@ fn changed_with(
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));
-    let mut diff = Diff { old: old.symbol_boxes(), new: new.symbol_boxes(), area: None, renderer, opts, px, reach, sources };
+    let mut diff = Diff { old: old.symbol_boxes(), new: new.symbol_boxes(), area: None, whole, done: false, renderer, opts, px, reach, sources };
     // Measured as the frames with `opts` draw ([`crate::Renderer::cross_placed`]).
     let _mode = LayerMode { options: opts.dim_templates && !opts.skip_templates, outline: opts.outline, images: new.setup.outline_images }.enter();
     diff.children(&old.layers, &new.layers);
+    if diff.done {
+        return Changed::Everything;
+    }
     diff.area.map_or(Changed::Nothing, Changed::Area)
 }
 
@@ -1001,8 +1012,9 @@ fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64, widened_only: bool) ->
     reach
 }
 
-/// [`changed`] in progress: the symbols' boxes of both versions, the area so far, the renderer
-/// that measures, if any (else each object is measured afresh), the options of the frames it
+/// [`changed`] in progress: the symbols' boxes of both versions, the area so far, whether an area
+/// counts as the whole view ([`crate::Renderer::changed_until`]) and whether the area so far does,
+/// the renderer that measures, if any (else each object is measured afresh), the options of the frames it
 /// measures for, their points per output pixel (0 measures strokes at their own weight), the reach
 /// of widened strokes at that zoom (both versions have the same symbols and brushes), and the hidden
 /// source image, in each version, of the Image Trace object whose members it compares.
@@ -1010,6 +1022,8 @@ struct Diff<'a, 'r> {
     old: SymbolBoxes<'a>,
     new: SymbolBoxes<'a>,
     area: Option<Rect>,
+    whole: &'r dyn Fn(Rect) -> bool,
+    done: bool,
     renderer: Option<&'r mut crate::Renderer>,
     opts: &'r crate::RenderOptions,
     px: f64,
@@ -1019,7 +1033,8 @@ struct Diff<'a, 'r> {
 
 impl Diff<'_, '_> {
     /// Members in the same order compare one by one. Members added, removed or restacked count
-    /// before and after, except those that kept their place unchanged.
+    /// before and after, except those that kept their place unchanged. Some from all over the list
+    /// come first ([`spread`]), and no more are compared once the area counts as the whole view.
     fn children(&mut self, mut old: &[Arc<Node>], mut new: &[Arc<Node>]) {
         if old.len() >= 1024 && old.len() == new.len() {
             // On wide layers the unchanged ends already agree in order and draw identically.
@@ -1029,15 +1044,14 @@ impl Diff<'_, '_> {
             let end = old.len() - suffix;
             (old, new) = (&old[first..end], &new[first..end]);
         }
-        if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id) {
-            for (a, b) in old.iter().zip(new) {
-                self.node(a, b);
+        let same_members = old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id);
+        for i in spread(old.len().max(new.len())) {
+            if self.done {
+                return;
             }
-            return;
-        }
-        for i in 0..old.len().max(new.len()) {
             match (old.get(i), new.get(i)) {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+                (Some(a), Some(b)) if same_members => self.node(a, b),
                 (a, b) => {
                     self.add_old(a);
                     self.add_new(b);
@@ -1056,7 +1070,9 @@ impl Diff<'_, '_> {
     }
 
     /// A group or layer that only its members changed in, without a clipping mask or effects of
-    /// its own that draw from all of them, changed where they did. A path or compound path that
+    /// its own that draw from all of them, changed where they did. An object whose painted bounds
+    /// move with it is measured before the move and counts there and that far along
+    /// ([`moved_with_its_box`]). A path or compound path that
     /// only had anchors moved, and not many that span most of it, changed around those
     /// ([`moved_anchors`]). Any other object that changed counts whole, before and after, and so does a group whose
     /// members make the previews of overprints draw it apart or not ([`Self::drawn_apart_otherwise`]).
@@ -1074,6 +1090,13 @@ impl Diff<'_, '_> {
             let outer = std::mem::replace(&mut self.sources, (first(old, a), first(new, b)));
             self.children(a, b);
             self.sources = outer;
+        } else if let Some(by) = moved_with_its_box(old, new)
+            && !self.unseen(Side::Old, old)
+            && !self.unseen(Side::New, new)
+        {
+            let before = self.bounds(Side::Old, old);
+            self.add(before);
+            self.add(before.map(|b| moved_box(b, by)));
         } else if let Some(m) = moved_anchors(old, new, self.stroke_px())
             // One moved anchor can decide whether an object this small is drawn at all.
             && !within_a_pixel(old, self.px)
@@ -1190,18 +1213,38 @@ impl Diff<'_, '_> {
     }
 
     fn add_old(&mut self, n: Option<&Arc<Node>>) {
-        let b = n.and_then(|n| self.bounds(Side::Old, n));
-        self.add(b);
+        self.add_bounds(Side::Old, n);
     }
 
     fn add_new(&mut self, n: Option<&Arc<Node>>) {
-        let b = n.and_then(|n| self.bounds(Side::New, n));
-        self.add(b);
+        self.add_bounds(Side::New, n);
     }
 
-    fn add(&mut self, r: Option<Rect>) {
-        self.area = craft_geom::union_opt(self.area, r);
+    /// Takes the [`Self::bounds`] of `n` into the area. Nothing is measured once the area counts as the whole view.
+    fn add_bounds(&mut self, side: Side, n: Option<&Arc<Node>>) {
+        if !self.done {
+            let b = n.and_then(|n| self.bounds(side, n));
+            self.add(b);
+        }
     }
+
+    /// Takes `r` into the area, and asks whether the area counts as the whole view now if it grew.
+    fn add(&mut self, r: Option<Rect>) {
+        let area = craft_geom::union_opt(self.area, r);
+        if !self.done && area != self.area {
+            self.done = area.is_some_and(self.whole);
+        }
+        self.area = area;
+    }
+}
+
+/// The most places that [`spread`] gives before the others.
+const SPREAD: usize = 64;
+
+/// The places `0..len`, [`SPREAD`] of them at most from all over the range first, then the others in order.
+fn spread(len: usize) -> impl Iterator<Item = usize> {
+    let step = len.div_ceil(SPREAD).max(1);
+    (0..len).step_by(step).chain((0..len).filter(move |i| !i.is_multiple_of(step)))
 }
 
 /// Which version of the document [`Diff`] measures an object of.
@@ -1743,6 +1786,116 @@ fn moved_whole(a: &Node, b: &Node, by: &mut Distance) -> bool {
 /// Did each of `old` move as a whole to become the member of `new` in its place ([`moved_whole`])?
 fn members_moved(old: &[Arc<Node>], new: &[Arc<Node>], by: &mut Distance) -> bool {
     old.len() == new.len() && old.iter().zip(new).all(|(a, b)| moved_whole(a, b, by))
+}
+
+/// How far `old` moved to become `new`, when all of it moved by that distance, nothing else that draws
+/// changed ([`moved_whole`]), its strokes turn the same corners in both ([`same_corners`]) and nothing in it
+/// is clipped to where several paths overlap ([`clips_to_an_overlap`]). The [`moved_box`] of what `old` paints
+/// then holds what `new` paints.
+fn moved_with_its_box(old: &Node, new: &Node) -> Option<Vec2> {
+    let mut by = Distance::default();
+    if moved_whole(old, new, &mut by) && !clips_to_an_overlap(old) && same_corners(old, new) { by.0 } else { None }
+}
+
+/// Is `n`, or an object in it at any depth, a clip group whose region is the overlap of several paths or holds one
+/// ([`Node::holds_clip_overlap`])? Paths that meet at an edge can overlap there in one place and lie apart in
+/// another, as their coordinates round.
+fn clips_to_an_overlap(n: &Node) -> bool {
+    let overlap = n.clipping_path().is_some_and(|clip| clip.holds_clip_overlap());
+    overlap || n.children().is_some_and(|members| members.iter().any(|m| clips_to_an_overlap(m)))
+}
+
+/// The box `b` of an object after a move by `by` ([`moved_with_its_box`]). It has room for points that went up to
+/// [`SAME_MOVE`] farther, and for the tip of a miter, which [`same_corners`] lets move by a millionth of its length.
+fn moved_box(b: Rect, by: Vec2) -> Rect {
+    let room = 2.0 * SAME_MOVE * (1.0 + b.width().max(b.height()));
+    (b + by).inflate(room, room)
+}
+
+/// The most, in points, that the way from one point of a segment to another may differ after a move for
+/// [`same_corners`] to take it as the same, and the shortest way it takes a direction from.
+const SAME_LEG: f64 = 1e-10;
+const SHORTEST_LEG: f64 = 1e-2;
+
+/// The highest miter limit that [`same_corners`] compares corners with, and how close to a limit, as a
+/// share of it, the miter of a corner counts as at the limit.
+const HIGHEST_LIMIT: f64 = 100.0;
+const AT_LIMIT: f64 = 1e-3;
+
+/// The cosine of half a turn up to which [`same_corners`] takes the path as turning back on itself.
+const TURNED_BACK: f64 = 1e-3;
+
+/// How close the cosine of a turn is to [`CORNER_COS`], past which a turn is a corner, where
+/// [`same_corners`] takes the turn as one that is a corner in one place and none in another.
+const BARELY_A_CORNER: f64 = 1e-7;
+
+/// Do the strokes of `a` and `b`, an object before and after a move ([`moved_whole`]), draw the same joins
+/// and caps? The coordinates of the two round differently, which turns each segment by a tiny angle. False
+/// where that can change a join: at a corner whose miter is at the miter limit or where the path turns back on
+/// itself, at a turn that is barely a corner or barely none ([`BARELY_A_CORNER`]), with a miter limit above
+/// [`HIGHEST_LIMIT`], and where a segment has no length or two of its points almost meet. Also false where
+/// a segment's interior tangent can become unstable and change the stroke's reach ([`has_forward_tangent`]).
+fn same_corners(a: &Node, b: &Node) -> bool {
+    let unstroked = a.appearance.painted_strokes().next().is_none();
+    let at_limit = |half: f64, limit: f64| limit > HIGHEST_LIMIT || (half * limit - 1.0).abs() <= AT_LIMIT;
+    let steady =
+        |half: f64| half > TURNED_BACK && !a.appearance.painted_strokes().any(|st| st.join == LineJoin::Miter && at_limit(half, st.miter_limit));
+    let same = |p: &PathData, q: &PathData| unstroked || p.subpaths.iter().zip(&q.subpaths).all(|(x, y)| same_joints(x, y, &steady));
+    match (&a.kind, &b.kind) {
+        (NodeKind::Path { path: p, .. }, NodeKind::Path { path: q, .. }) => same(p, q),
+        (NodeKind::Compound { children: c, .. }, NodeKind::Compound { children: d, .. }) => {
+            c.iter().zip(d).all(|(x, y)| x.path_data().zip(y.path_data()).is_some_and(|(p, q)| same(p, q)))
+        }
+        (NodeKind::Group { children: c, .. }, NodeKind::Group { children: d, .. }) => unstroked && c.iter().zip(d).all(|(x, y)| same_corners(x, y)),
+        _ => false,
+    }
+}
+
+/// Do the segments of `x` and `y`, a subpath before and after a move, keep their directions
+/// ([`directions`]), is each joint clearly a corner or clearly none ([`BARELY_A_CORNER`]), and does `steady`
+/// hold at each for the cosine of half the turn there?
+fn same_joints(x: &SubPath, y: &SubPath, steady: &dyn Fn(f64) -> bool) -> bool {
+    let joins = |a: Vec2, b: Vec2| {
+        let turn = a.dot(b);
+        (turn - CORNER_COS).abs() > BARELY_A_CORNER && steady(((1.0 + turn) / 2.0).max(0.0).sqrt())
+    };
+    let (mut first, mut last) = (None, None);
+    for k in 0..x.segment_count() {
+        let Some((leaves, arrives)) = directions(&x.segment(k), &y.segment(k)) else { return false };
+        if last.is_some_and(|last| !joins(last, leaves)) {
+            return false;
+        }
+        first = first.or(Some(leaves));
+        last = Some(arrives);
+    }
+    !x.closed || last.zip(first).is_none_or(|(last, first)| joins(last, first))
+}
+
+/// Does the cubic have a forward tangent throughout its interior? Each control polygon edge must project
+/// nonnegatively onto the nonzero chord. At least one projection is positive, and the derivative weights
+/// all three edges positively between the endpoints.
+fn has_forward_tangent(c: &CubicBez) -> bool {
+    let chord = c.p3 - c.p0;
+    chord != Vec2::ZERO && [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2].into_iter().all(|leg| leg.dot(chord) >= 0.0)
+}
+
+/// The directions in which segment `a` leaves its start and arrives at its end, as unit vectors. `None`
+/// when either version can have an unstable interior tangent, or when one of the ways between its points
+/// that give the directions is shorter than [`SHORTEST_LEG`] without being zero, or changes after the move
+/// by more than [`SAME_LEG`].
+fn directions(a: &CubicBez, b: &CubicBez) -> Option<(Vec2, Vec2)> {
+    let legs = |c: &CubicBez| [c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0, c.p3 - c.p2, c.p3 - c.p1];
+    let (ways, moved) = (legs(a), legs(b));
+    let same = |(u, v): (&Vec2, &Vec2)| {
+        let long = u.hypot2() >= SHORTEST_LEG * SHORTEST_LEG && (*u - *v).hypot2() <= SAME_LEG * SAME_LEG;
+        long || *u == Vec2::ZERO && *v == Vec2::ZERO
+    };
+    if !ways.iter().zip(&moved).all(same) || !has_forward_tangent(a) || !has_forward_tangent(b) {
+        return None;
+    }
+    let first = |ways: [Vec2; 3]| ways.into_iter().find(|v| *v != Vec2::ZERO).map(Vec2::normalize);
+    let [to_p1, to_p2, across, from_p2, from_p1] = ways;
+    first([to_p1, to_p2, across]).zip(first([from_p2, from_p1, across]))
 }
 
 /// Does `n` draw the same wherever it is, and over what is below it as it draws on its own: in

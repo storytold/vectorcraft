@@ -29,6 +29,9 @@
 //!   throws `Cannot edit`; the value the layer has changes nothing.
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
+//!   A path whose `clipping` the run set to true before the path was in a group goes to the top of
+//!   the group and is the clipping path. Of several such paths, the topmost one is. A group that is
+//!   clipped already keeps its clipping path.
 //! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
 //! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
@@ -55,9 +58,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of, item_ref,
-    method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns, slice_command, text,
-    typed, typename, whole, with_doc,
+    arg, boolean, clip_mark, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of,
+    item_ref, item_z_order, method, named, named_text, num, number, on_doc, on_doc_layer, one_step, page_items, placement_of, property,
+    reported_opacity, returns, slice_command, text, typed, typename, whole, with_doc,
 };
 use crate::doc::Knockout;
 use crate::script::{Host, Link};
@@ -1339,17 +1342,14 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(crate::doc::Node::clips))))
 }
 
-/// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way. A hidden or locked topmost object is refused
-/// before it loses its paint.
+/// `clipped = true`: the group's topmost object becomes its clipping path, or, with members whose
+/// `clipping` the run set before they were in a group, the topmost of those; `false` releases the
+/// clipping mask. The group keeps its id either way. A hidden or locked object is refused before it
+/// loses its paint, and so is a group that takes no new art ([`crate::cmd::create::refuses_art`]).
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok, top) = with_doc(h, item.doc, |_, st| {
-        let d = &st.doc;
-        let top = d.node(item.id).and_then(|n| n.children()).and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide())).map(|c| c.id);
-        (d.node(item.id).is_some_and(crate::doc::Node::clips), editable(d, item.id), top.filter(|t| !editable(d, *t)))
-    });
+    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
     if now == on {
         return Ok(Data::Undefined);
     }
@@ -1357,11 +1357,68 @@ fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
     }
-    if let Some(t) = top.filter(|_| on) {
-        return Err(HostError::Error(format!("Cannot clip GroupItem {}: its topmost object {} is hidden or locked", item.id.0, t.0)));
+    if !on {
+        let mask = with_doc(h, item.doc, |_, st| st.doc.node(item.id).and_then(crate::doc::Node::clipping_path).map(|path| clip_mark(st, path.id)));
+        toggle_clip(h, item)?;
+        if let Some(mark) = mask {
+            h.dom.clip_marks.borrow_mut().remove(&mark);
+        }
+        return Ok(Data::Undefined);
     }
-    on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
+    if let Some(why) = with_doc(h, item.doc, |_, st| crate::cmd::create::refuses_art(&st.doc, item.id, false)) {
+        return Err(HostError::Error(format!("Cannot clip GroupItem {}: {why}", item.id.0)));
+    }
+    // The topmost member the run set to clip and the topmost object, each with whether it can be edited.
+    let (marked, top) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let marks = h.dom.clip_marks.borrow();
+        let topmost = |test: &dyn Fn(&crate::doc::Node) -> bool| {
+            let members = d.node(item.id).and_then(|n| n.children()).into_iter().flatten();
+            members.rev().find(|c| test(c)).map(|c| (c.id, editable(d, c.id)))
+        };
+        let marked = if marks.is_empty() { None } else { topmost(&|c| !c.is_guide() && marks.contains(&clip_mark(st, c.id))) };
+        (marked, topmost(&|c| !c.is_ruler_guide()))
+    });
+    match (marked, top) {
+        (Some((path, true)), _) => clip_group_by(h, item, path)?,
+        (Some((path, false)), _) => {
+            return Err(HostError::Error(format!("Cannot clip GroupItem {}: its clipping path {} is hidden or locked", item.id.0, path.0)));
+        }
+        (None, Some((t, false))) => {
+            return Err(HostError::Error(format!("Cannot clip GroupItem {}: its topmost object {} is hidden or locked", item.id.0, t.0)));
+        }
+        (None, _) => toggle_clip(h, item)?,
+    }
     Ok(Data::Undefined)
+}
+
+/// Clips the group or layer `item` by its topmost object, or releases its clipping mask.
+pub(super) fn toggle_clip(h: &Host, item: Item) -> Result<()> {
+    on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
+    Ok(())
+}
+
+/// Clips the group `group` by its member `path` in one change: a path that clips the group already
+/// stops clipping it, and `path` goes to the top of the group and clips it.
+pub(super) fn clip_group_by(h: &Host, group: Item, path: NodeId) -> Result<()> {
+    let (clips, previous, member, mark) = with_doc(h, group.doc, |_, st| {
+        let node = st.doc.node(group.id);
+        let previous = node.and_then(crate::doc::Node::clipping_path).map(|mask| clip_mark(st, mask.id));
+        (node.is_some_and(crate::doc::Node::clips), previous, item_ref(h, st, path), clip_mark(st, path))
+    });
+    one_step(h, group, |h| {
+        if clips {
+            toggle_clip(h, group)?;
+        }
+        item_z_order(h, &[member, text("ZOrderMethod.BRINGTOFRONT")])?;
+        toggle_clip(h, group)
+    })?;
+    let mut marks = h.dom.clip_marks.borrow_mut();
+    marks.remove(&mark);
+    if let Some(previous) = previous {
+        marks.remove(&previous);
+    }
+    Ok(())
 }
 
 /// The members `layers.rs` adds to `PageItem`'s.

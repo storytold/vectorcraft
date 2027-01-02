@@ -186,17 +186,18 @@ fn prefix(path: &Path, n: usize) -> PathBuf {
 /// separators and `.` names stand between them. On Windows the comparison ignores the letter case
 /// of UTF-8 paths, and a `\\?\` prefix that [`plain`] removes. Links and `..` are not resolved.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    a == b || (cfg!(windows) && path_key(a) == path_key(b))
+}
+
+/// Folds Windows letter case and removable verbatim prefixes for path comparison.
+pub(in crate::cmd) fn path_key(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if cfg!(windows)
+        && let Some(text) = path.to_str()
+    {
+        let plain = vectorcraft_engine_base::paths::without_verbatim(text);
+        return std::borrow::Cow::Owned(PathBuf::from(windows_upper(plain.as_deref().unwrap_or(text))));
     }
-    if !cfg!(windows) {
-        return false;
-    }
-    let (a, b) = (plain(a.to_path_buf()), plain(b.to_path_buf()));
-    match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => Path::new(&windows_upper(a)) == Path::new(&windows_upper(b)),
-        _ => false,
-    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// `path` with each character in upper case, except those whose upper case is several characters

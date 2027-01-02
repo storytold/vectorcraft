@@ -2299,6 +2299,7 @@ struct CopyWork {
     refused: bool,
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// The limit on copies in paths, `None` when none runs. Placement limits inside the one that it
     /// belongs to share it.
@@ -2771,6 +2772,7 @@ pub fn charge_generated_only(n: usize) -> bool {
     Generating::charge_unplaced(n)
 }
 
+// Not carried: one call sets them and reads them, on one thread.
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
@@ -2894,6 +2896,7 @@ pub fn restore_generation(left: Option<usize>) {
     GENERATED_LEFT.set(left);
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// The symbols whose art envelopes are bending on this thread, the outermost first, each with
     /// the address of its document: a live object in that art starts an evaluation of its own, whose
@@ -2945,6 +2948,7 @@ impl Drop for OutsideBendingSymbol {
     }
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
 }
@@ -3047,6 +3051,7 @@ pub(crate) fn placement_size(n: &Node) -> usize {
     n.count_with_masks().saturating_add(anchors)
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     /// What the distorted Repeaters that live evaluation expands on this thread may still generate
     /// ([`with_distorted_repeater_work`]); `None` outside such a run and while it expands one of them.

@@ -3,24 +3,30 @@
 //! `s.execute("document.close", &json!({})).unwrap()` fails, because the engine has `file.close`. With
 //! `.ok();` or `let _ =` the test passes and goes on without the step it is about.
 //!
-//! The rule reads the runs that [`super::command_params`] finds in test code, whose failure fails the
-//! test, also through the functions of the file. To these it adds the ones whose error the code drops
-//! ([`drops_error`]). The id has to be one that the engine declares ([`super::command_specs::ids`]). It
+//! The rule reads the runs that [`super::command_params`] finds in test code: the ones whose failure fails
+//! the test, also through the functions of the file, and the ones whose error the code drops
+//! ([`drops_refusal`]). The id has to be one that the engine declares ([`super::command_specs::ids`]). It
 //! reports an id that a literal holds, or a local with one, and that has the form of a command's id.
 //!
 //! In the desktop app's tests it also reads `app.run("file.save", …)`. That id can be one of the
 //! engine's or of the app's. The app's are the ones in `crates/mcp/src/ui_catalog.rs`, which
 //! `cargo xtask ui-commands` writes from the app's table, with the ones in [`UNLISTED`].
 //!
-//! It does not report a run that the test expects to be refused, or one whose result it reads. It leaves
-//! out the ids of the plug-ins that tests install (`plugin.<plugin>.<command>`), and in `app.run` the ids
-//! that panels put together from parts (`ui.<panel>.<command>`, less the ones in [`LISTED`]).
+//! It does not report a run that the test expects to be refused, or one whose result it reads. A test can
+//! also expect the refusal as the `None` of a function that has the run with an `.ok()?`: then an
+//! assertion needs the `None` of every call of the function ([`expects_none`]). The rule leaves out the
+//! ids of the plug-ins that tests install (`plugin.<plugin>.<command>`), and in `app.run` the ids that
+//! panels put together from parts (`ui.<panel>.<command>`, less the ones in [`LISTED`]).
 
 use std::collections::HashSet;
 
 use super::command_params::after;
-use super::flow::{Callable, path_start, receiver, std_drop};
-use super::{File, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws};
+use super::counted_rows::is_there;
+use super::flow::{Callable, binding, holder, path_start, plain_let, receiver, std_drop, unnamed};
+use super::loops::{left_by, loops};
+use super::types::after_attributes;
+use super::unheld_answer::needs_none;
+use super::{File, block_close, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws, words};
 use crate::ui_commands::MIRROR;
 
 /// The commands that the app runs and its list leaves out.
@@ -30,6 +36,9 @@ const UNLISTED: &[&str] = &["ui.dock", "window.panel.minimize"];
 /// together from parts.
 const LISTED: &[&str] =
     &["ui.action.", "ui.actionSet.", "ui.charStyleOptions.", "ui.conceptVector.", "ui.paraStyleOptions.", "ui.pdfSummary.", "ui.quickActions."];
+
+/// The functions of tests that give back the answer of the run that they get.
+const GIVING_BACK: &[&str] = &["no_panic"];
 
 /// The ids that a run can name.
 #[derive(Default)]
@@ -101,28 +110,100 @@ pub(super) fn note(id: &str, drops: bool) -> String {
     if drops { format!("no command has the id `{id}`, and the refusal is dropped") } else { format!("no command has the id `{id}`") }
 }
 
+/// Whether the code drops an error of the run at `at`: its statement does ([`drops_error`]), or the caller
+/// gets `None` in its place ([`gives_none`]). The answer can go through a function in [`GIVING_BACK`] first.
+pub(super) fn drops_refusal(file: &File, all: &[Callable], at: usize) -> bool {
+    gives_none(&file.m, at) || drops_error(file, all, answer_at(&file.m, at))
+}
+
+/// Whether an `.ok()?` after the run at `at` gives the caller of the function `None` in place of an error.
+pub(super) fn gives_none(m: &[u8], at: usize) -> bool {
+    let next = after(m, answer_at(m, at)).and_then(|next| after_ok(m, next));
+    next.is_some_and(|next| m.get(next) == Some(&b'?'))
+}
+
+/// Whether an assertion needs the call at `at` to give `None` ([`needs_none`]), directly or through a local. The
+/// assertion on a local has to run whenever the call does ([`runs_with`]). Only the first use of a mutable local can
+/// show what the call gave it.
+pub(super) fn expects_none(file: &File, all: &[Callable], at: usize) -> bool {
+    let m = &file.m;
+    let Some(next) = after(m, at) else { return false };
+    let (value, start) = ((receiver(m, at).0, next), after_attributes(m, statement(m, at), at));
+    let local = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten().filter(|&(_, given)| given == value);
+    needs_none(m, value)
+        || local.is_some_and(|(name, _)| {
+            let mutable = m[skip_ws(m, start + "let".len())..].starts_with(b"mut ");
+            let mut uses = words(m, name.as_bytes(), next, block_close(m, start)).into_iter().filter_map(|at| {
+                let (of, source) = binding(m, all, &name, at)?;
+                (of == start).then_some((at, source.is_some()))
+            });
+            let needs_it = |(at, has_source): (usize, bool)| has_source && runs_with(file, all, next, at) && needs_none(m, (at, at + name.len()));
+            if mutable { uses.next().is_some_and(needs_it) } else { uses.any(needs_it) }
+        })
+}
+
+/// Whether the code at `at` runs whenever the call that ends at `from` before it does: both are in the same block and the
+/// same closure, no `cfg` covers only the code at `at`, and nothing between them skips it. A `return` or `?` of an inner
+/// function or closure does not skip it, and neither does a `break` or `continue` of an inner loop.
+fn runs_with(file: &File, all: &[Callable], from: usize, at: usize) -> bool {
+    let m = &file.m;
+    // The function and the closure that a `return` at `at` can leave.
+    let place = |at: usize| (holder(all, at), unnamed(m, all, at));
+    let own = place(from);
+    let mut returns = (from..at).filter(|&i| m[i] == b'?').chain(words(m, b"return", from, at));
+    let breaks = [words(m, b"break", from, at), words(m, b"continue", from, at)].concat();
+    let loops = if breaks.is_empty() { vec![] } else { loops(m) };
+    block_close(m, from) == block_close(m, at)
+        && place(at) == own
+        && is_there(file, at, from)
+        && returns.all(|at| place(at) != own)
+        && breaks.into_iter().all(|at| left_by(m, at, &loops).is_some_and(|left| left.start > from))
+}
+
+/// Where the code has the answer of the run at `at`: that call, or the outermost call of a function in
+/// [`GIVING_BACK`] around it.
+pub(super) fn answer_at(m: &[u8], mut at: usize) -> usize {
+    while let Some(outer) = giving_back(m, at) {
+        at = outer;
+    }
+    at
+}
+
+/// The call of a function in [`GIVING_BACK`] whose argument is the call at `at`.
+fn giving_back(m: &[u8], at: usize) -> Option<usize> {
+    let next = past_comma(m, after(m, at)?);
+    let head = m[..receiver(m, at).0].trim_ascii_end().strip_suffix(b"(")?.trim_ascii_end();
+    let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+    (m.get(next) == Some(&b')') && GIVING_BACK.iter().any(|known| known.as_bytes() == &head[name..])).then_some(name)
+}
+
+/// Where the code after the `.ok()` or the `.unwrap_or_default()` at `at` starts.
+fn after_ok(m: &[u8], at: usize) -> Option<usize> {
+    let name = skip_ws(m, at + 1);
+    let word = m.get(name..)?.split(|&c| !is_ident(c)).next();
+    if m.get(at) == Some(&b'.') && matches!(word, Some(b"ok" | b"unwrap_or_default")) { after(m, name) } else { None }
+}
+
+/// `at`, or where the `)` is when only a `,` at `at` comes before it.
+fn past_comma(m: &[u8], at: usize) -> usize {
+    let next = skip_ws(m, at + 1);
+    if m.get(at) == Some(&b',') && m.get(next) == Some(&b')') { next } else { at }
+}
+
 /// Whether the statement of the call at `at` drops an error of it: `let _ = call;`, `_ = call;`,
 /// `drop(call);`, and each with an `.ok()` or an `.unwrap_or_default()` after the call, or `call.ok();`
 /// and `call.unwrap_or_default();` alone.
 pub(super) fn drops_error(file: &File, all: &[Callable], at: usize) -> bool {
     let m = &file.m;
-    let Some(mut next) = after(m, at) else { return false };
-    let name = skip_ws(m, next + 1);
-    let word = m[name.min(m.len())..].split(|&c| !is_ident(c)).next();
-    let ok = m.get(next) == Some(&b'.') && matches!(word, Some(b"ok" | b"unwrap_or_default"));
-    if ok {
-        let Some(end) = after(m, name) else { return false };
-        next = end;
-    }
-    if m.get(next) == Some(&b',') && m.get(skip_ws(m, next + 1)) == Some(&b')') {
-        next = skip_ws(m, next + 1);
-    }
+    let Some(next) = after(m, at) else { return false };
+    let ok = after_ok(m, next);
+    let next = past_comma(m, ok.unwrap_or(next));
     let before = m[..receiver(m, at).0].trim_ascii_end();
     // A `]` ends an attribute of the statement.
     let starts = |code: &[u8]| matches!(code.trim_ascii_end().last(), Some(b';' | b'{' | b'}' | b']'));
     let unnamed = |code: &[u8]| code.strip_suffix(b"=").and_then(|code| code.trim_ascii_end().strip_suffix(b"_")).is_some_and(starts);
     match m.get(next) {
-        Some(b';') => ok && starts(before) || unnamed(before) || !before.ends_with(b"(") && dropped_frame::thrown_away(before).is_some(),
+        Some(b';') => ok.is_some() && starts(before) || unnamed(before) || !before.ends_with(b"(") && dropped_frame::thrown_away(before).is_some(),
         // The last expression of a block.
         Some(b'}') => unnamed(before),
         Some(b')') => before.strip_suffix(b"(").is_some_and(|head| {
@@ -229,6 +310,11 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "let close = |s: &mut Session| s.execute(\"document.close\", &json!({}));\nclose(&mut s).ok();",
             "std::mem::drop(s.execute(\"document.close\", &json!({})));",
             "drop(\n    s.execute(\"document.close\", &json!({})),\n);",
+            "let _ = no_panic(s.execute(\"document.close\", &json!({})));",
+            "no_panic(s.execute(\"document.close\", &json!({}))).ok();",
+            // Only the other call expects the `None`.
+            "let close = |s: &mut Session, id: &str| s.execute(id, &json!({})).ok()?[\"id\"].as_u64();\n\
+                assert!(close(&mut s, \"document.close\").is_none());\nlet _ = close(&mut s, \"document.close\");",
         ] {
             assert_eq!(notes(body), [DROPPED], "{body}");
         }
@@ -246,10 +332,79 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     }
 
     #[test]
+    fn a_none_in_place_of_a_refusal_is_reported_unless_the_test_expects_it() {
+        let close = "let close = |s: &mut Session| s.execute(\"document.close\", &json!({})).ok()?[\"id\"].as_u64();\n\
+                     let next = |s: &mut Session| Some(close(s)? + 1);\n";
+        for dropped in [
+            "close(&mut s);",
+            "next(&mut s);",
+            "assert!(close(&mut s).is_some());",
+            "let id = close(&mut s);\nassert_eq!(id, Some(3));",
+            "if let Some(id) = close(&mut s) {\n    check(id);\n}",
+            "if close(&mut s).is_none() {\n    return;\n}",
+            "let id = close(&mut s);\nlet none = id.is_none();",
+            "assert_ne!(close(&mut s), None);",
+            "assert!(!close(&mut s).is_none());",
+            "assert!(open || close(&mut s).is_none());",
+            "assert!(close(&mut s).is_none());\nlet _ = close(&mut s);",
+            "let id = close(&mut s);\nlet id = id.or(other);\nassert!(id.is_none());",
+            "let mut id = close(&mut s);\nid = None;\nassert!(id.is_none());",
+            "let mut id = close(&mut s);\nid.take();\nassert!(id.is_none());",
+            // The assertion can be left out.
+            "let id = close(&mut s);\nif id.is_none() {\n    assert!(id.is_none());\n}",
+            "let id = close(&mut s);\nif id.is_some() {\n    return;\n}\nassert!(id.is_none());",
+            "let id = close(&mut s);\nlet check = || assert!(id.is_none());",
+            "let id = close(&mut s);\nother(&mut s)?;\nassert!(id.is_none());",
+            "let id = close(&mut s);\n#[cfg(unix)]\nassert!(id.is_none());",
+            "#[cfg(unix)]\nlet id = close(&mut s);\n#[cfg(windows)]\nlet id = None::<u64>;\n#[cfg(windows)]\nassert!(id.is_none());",
+            "let mut id = close(&mut s);\nif open {\n    assert!(id.is_none());\n}\nid = Some(3);",
+            "for row in rows {\n    let id = close(&mut s);\n    if row.open {\n        continue;\n    }\n    assert!(id.is_none());\n}",
+            "'all: for row in rows {\n    let id = close(&mut s);\n    for cell in row {\n        if cell.open {\n            break 'all;\n        }\n    }\n    \
+                assert!(id.is_none());\n}",
+        ] {
+            assert_eq!(notes(&format!("{close}{dropped}")), [DROPPED], "{dropped}");
+        }
+        for expected in [
+            "assert!(close(&mut s).is_none());",
+            "assert!(open && close(&mut s).is_none(), \"closes nothing\");",
+            "assert!(next(&mut s).is_none());",
+            "assert!(matches!(close(&mut s), None));",
+            "assert_eq!(close(&mut s), None);",
+            "assert_eq!(None, close(&mut s));",
+            "assert_eq!(None, close(&mut s), \"closes nothing\");",
+            "let id = close(&mut s);\nassert!(id.is_none());",
+            "let id = close(&mut s);\nassert_eq!(None, id);",
+            "let id = close(session()?);\nassert!(id.is_none());",
+            "let mut id = close(&mut s);\nassert!(id.is_none());\nid = Some(3);",
+            "let id = close(&mut s);\nif open {\n    check(&s);\n}\nassert!(id.is_none());",
+            "if open {\n    let id = close(&mut s);\n    assert!(id.is_none());\n}",
+            "#[cfg(unix)]\nlet id = close(&mut s);\n#[cfg(unix)]\nassert!(id.is_none());",
+            // What leaves an inner loop or closure goes on at the assertion.
+            "let id = close(&mut s);\nfor row in &rows {\n    if row.open {\n        continue;\n    }\n    check(row);\n    break;\n}\nassert!(id.is_none());",
+            "let id = close(&mut s);\n'all: for row in &rows {\n    for cell in row {\n        break 'all;\n    }\n}\nassert!(id.is_none());",
+            "let id = close(&mut s);\nlet first = || {\n    if rows.is_empty() {\n        return None;\n    }\n    rows.first()?.cell()\n};\n\
+                assert!(id.is_none());",
+        ] {
+            assert_eq!(notes(&format!("{close}{expected}")), [""; 0], "{expected}");
+        }
+
+        let note = "no command has the id `no.such`, and the refusal is dropped";
+        let made = "let made = |s: &mut Session, id: &str| {\n    let _ = s.execute(id, &json!({}));\n    None::<u64>\n};\n";
+        assert_eq!(notes(&format!("{made}assert!(made(&mut s, \"no.such\").is_none());")), [note]);
+        let made = "let made = |s: &mut Session, id: &str| s.execute(id, &json!({})).ok()?[\"id\"].as_u64();\n";
+        assert_eq!(notes(&format!("{made}assert!(made(&mut s, \"no.such\").is_none());")), [""; 0]);
+        let next = "let next = |s: &mut Session, id: &str| Some(made(s, id)?);\n";
+        assert_eq!(notes(&format!("{made}{next}assert!(next(&mut s, \"no.such\").is_none());")), [""; 0]);
+        let next = "let next = |s: &mut Session, id: &str| {\n    let _ = made(s, id);\n    None::<u64>\n};\n";
+        assert_eq!(notes(&format!("{made}{next}assert!(next(&mut s, \"no.such\").is_none());")), [note]);
+    }
+
+    #[test]
     fn an_id_given_to_a_function_of_an_included_file_is_reported() {
         let call = "include!(\"tests/support.rs\");\n#[test]\nfn t() {\n    go(&mut s, \"document.close\", json!({}));\n}\n";
         let known = call.replace("document.close", "file.close");
         let one = call.replace(", json!({})", "");
+        let expecting = call.replace("    go(", "    assert!(go(").replace(");\n}", ").is_none());\n}");
         for (support, src, note) in [
             ("fn go(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).unwrap();\n}\n", call, Some(UNKNOWN)),
             ("fn go(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).ok();\n}\n", call, Some(DROPPED)),
@@ -268,6 +423,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
                 Some(UNKNOWN),
             ),
             ("fn go(s: &mut Session, id: &str, p: Value) -> R {\n    s.execute(id, &p)\n}\n", &call.replace(");\n}", ").unwrap_err();\n}"), None),
+            ("fn go(s: &mut Session, id: &str, p: Value) -> Option<Value> {\n    Some(s.execute(id, &p).ok()?)\n}\n", call, Some(DROPPED)),
+            ("fn go(s: &mut Session, id: &str, p: Value) -> Option<Value> {\n    Some(s.execute(id, &p).ok()?)\n}\n", &expecting, None),
+            (
+                "fn go(s: &mut Session, id: &str, p: Value) -> Option<Value> {\n    let _ = s.execute(id, &p);\n    None\n}\n",
+                &expecting,
+                Some(DROPPED),
+            ),
             ("fn go(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).unwrap_err();\n}\n", call, None),
             ("fn go(s: &mut Session, id: &str, p: Value) {\n    s.execute(id, &p).ok();\n}\n", &known, None),
         ] {
@@ -291,6 +453,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "let r = s.execute(\"document.close\", &json!({})).ok();\nassert!(r.is_none());",
             "assert_eq!(s.execute(\"document.close\", &json!({})).ok(), None);",
             "let _ = shown(s.execute(\"document.close\", &json!({})));",
+            "assert!(no_panic(s.execute(\"document.close\", &json!({}))).is_err());",
             "let drop = |r: Result<Value, EngineError>| assert!(r.is_err());\ndrop(s.execute(\"document.close\", &json!({})));",
             "let _ = s.execute(\"document.close\", &json!({})).unwrap_err();",
             "let refused = |s: &mut Session, id: &str| s.execute(id, &json!({})).unwrap_err();\nrefused(&mut s, \"document.close\");",

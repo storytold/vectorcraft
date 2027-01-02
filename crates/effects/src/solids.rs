@@ -3577,6 +3577,7 @@ pub fn shown_graphic_symbols(doc: &Document, n: &Node) -> Vec<String> {
 /// keeps its own limits. A call made while another one resolves the art of `n` looks only at the names, so
 /// a symbol that holds itself ends.
 pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
+    // Not carried: one effect sets it and reads it, on one thread.
     thread_local! {
         static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }

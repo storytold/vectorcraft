@@ -131,6 +131,8 @@ pub(crate) mod relative_point;
 pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
+mod selection_kinds;
+pub use selection_kinds::ObjectKinds;
 pub(crate) mod shaper;
 pub mod shortcutset;
 pub(crate) mod slices;
@@ -338,11 +340,7 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
 pub fn has_selected_path(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    // Stops at the first path: menus ask this every frame, and a selected group can hold many.
-    fn holds_path(n: &vectorcraft_doc::Node) -> bool {
-        matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_path(c)))
-    }
-    if st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(holds_path) { Ok(()) } else { Err("select a path".into()) }
+    if st.selects_none(ObjectKinds::HOLDS_PATH) { Err("select a path".into()) } else { Ok(()) }
 }
 /// Objects or ruler guides are selected, or the Artboard tool is chosen (what Copy and Cut take).
 pub fn has_selection_guides_or_artboard_tool(s: &Session) -> std::result::Result<(), String> {

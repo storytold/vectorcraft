@@ -2311,14 +2311,20 @@ pub fn can_join_selection(s: &Session) -> std::result::Result<(), String> {
         [_, _, _, ..] => return Err("select exactly two path ends to join".into()),
         _ => {}
     }
+    if st.selects_none(super::ObjectKinds::OPEN_PATH | super::ObjectKinds::COMPOUND) {
+        return Err(NO_OPEN_PATH.into());
+    }
     let paths = selected_paths(s).map_err(|error| error.to_string())?;
     let subpaths = paths.iter().filter_map(|id| st.doc.node(*id).and_then(Node::path_data)).flat_map(|path| &path.subpaths);
     match subpaths.filter(|sp| joinable_subpath(sp)).take(MAX_JOINED_SUBPATHS + 1).count() {
-        0 => Err("select paths to join".into()),
+        0 => Err(NO_OPEN_PATH.into()),
         1..=MAX_JOINED_SUBPATHS => Ok(()),
         _ => Err(too_many_to_join()),
     }
 }
+
+/// Why Join is off for a selection without an open path.
+const NO_OPEN_PATH: &str = "select paths to join";
 
 /// Caps the number of open subpaths in the quadratic nearest-end search.
 const MAX_JOINED_SUBPATHS: usize = 20_000;
@@ -2327,7 +2333,8 @@ fn too_many_to_join() -> String {
     format!("can join at most {MAX_JOINED_SUBPATHS} open subpaths at once")
 }
 
-fn joinable_subpath(sp: &SubPath) -> bool {
+/// Is `sp` open, with an anchor, as Join takes it?
+pub(super) fn joinable_subpath(sp: &SubPath) -> bool {
     !sp.closed && !sp.anchors.is_empty()
 }
 

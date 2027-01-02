@@ -339,7 +339,7 @@ pub(super) fn from_missing_links(
 
 /// The selected linked images and placed documents of the active document.
 pub(crate) fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
-    let Some(st) = app.session.active() else { return vec![] };
+    let Some(st) = app.session.active().filter(|st| !crate::panels::links::selects_no_link(st)) else { return vec![] };
     let linked = |id: &vectorcraft_doc::NodeId| {
         st.doc.node(*id).is_some_and(|n| match &n.kind {
             vectorcraft_doc::NodeKind::Image(im) => im.link.is_some(),

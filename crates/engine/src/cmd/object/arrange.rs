@@ -338,13 +338,18 @@ pub fn selection_has_ungroup_target(s: &Session) -> bool {
 /// [`selection_has_ungroup_target`], with the reason when there is none: the message of an Ungroup that keeps the
 /// selected clipping masks whole, else that no group is selected.
 pub(crate) fn can_ungroup_selection(s: &Session) -> std::result::Result<(), String> {
+    const NO_GROUP: &str = "select a group";
     let ids = selected_roots(s).map_err(|error| error.to_string())?;
-    let d = &s.doc().map_err(|error| error.to_string())?.doc;
+    let st = s.doc().map_err(|error| error.to_string())?;
+    if st.touches_none(crate::cmd::ObjectKinds::GROUP) {
+        return Err(NO_GROUP.into());
+    }
+    let d = &st.doc;
     let clips = !s.prefs.ungroup_keeps_clipping_masks;
     if ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
         return Ok(());
     }
-    Err(kept_masks_message(d, &ids).unwrap_or("select a group").into())
+    Err(kept_masks_message(d, &ids).unwrap_or(NO_GROUP).into())
 }
 
 /// The status message of an Ungroup that finds only clip groups and groups used as clipping paths among `ids` and

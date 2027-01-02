@@ -376,10 +376,15 @@ pub(super) fn art_over_any(doc: &Document, regions: &[craft_geom::Rect]) -> Docu
 /// The source artwork whose prepared raster effects can reach any selected region.
 /// An empty region list includes the whole document.
 pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    raster_art_cropped(doc, regions, false)
+}
+
+/// [`raster_art_over_any`], with `clip_members` without the members of clip groups that miss the regions.
+fn raster_art_cropped<'a>(doc: &'a Document, regions: &[craft_geom::Rect], clip_members: bool) -> Cow<'a, Document> {
     if regions.is_empty() {
         return Cow::Borrowed(doc);
     }
-    let crop = ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc) };
+    let crop = ArtboardCrop::BeforeRasterEffects { raster_symbols: crate::cmd::rasterfx::has_raster_symbols(doc), clip_members };
     Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
 }
 
@@ -1124,12 +1129,62 @@ fn is_plain_container(n: &Node) -> bool {
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    let over = raster_art_over_any(&scoped, regions);
+    loses_effect_in(&scoped, &held_art_over(&scoped, regions, held, false), held)
+}
+
+/// The art of `doc` over `regions`, or all of it without regions, that `held` lets a file hold. `clip_members` is as
+/// for [`raster_art_cropped`].
+fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, clip_members: bool) -> Document {
+    let over = raster_art_cropped(doc, regions, clip_members);
     let mut shown = shown_art(&over, &[], held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
-    loses_effect_in(&scoped, &shown, held)
+    shown
+}
+
+/// Whether the art of `doc` over `regions` that `held` lets a file hold has an image shown as its preview that
+/// lacks a color adjustment, and whether it has an image that one takes the spot channels of. That art is baked
+/// by itself to tell, with the adjustments of a group on its members, as only some of them can be over `regions`. The
+/// members of a clip group that miss `regions` don't count either, as the pages leave them out.
+pub(crate) fn adjusted_image_losses(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> (bool, bool) {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::WrittenLayers;
+
+    let mut scoped = vectorcraft_brush::with_placed_brushes(doc).into_owned();
+    scoped.layers.iter_mut().for_each(adjust_members);
+    let shown = held_art_over(&scoped, regions, held, true);
+    // As in `loses_effect_in`: `shown` has only the art to check.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let count = uncut_strokes();
+    let lost = vectorcraft_render::without_rasterize_band_fallbacks(|| vectorcraft_render::effects::adjusted_image_losses(&shown, all));
+    restore_uncut_strokes(count);
+    lost
+}
+
+/// Move the color adjustments of each group and layer in `n`, itself included, that has no other look of its own
+/// to its members, which they recolor one by one. A clipping path holds no images, and stays as it is.
+fn adjust_members(n: &mut Arc<Node>) {
+    use vectorcraft_render::effects::{holds_adjustment, is_adjustment};
+
+    let holder = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    let only_adjusts = n.appearance.items.is_empty() && n.appearance.effects.iter().all(|e| is_adjustment(&e.id));
+    if !(holder && only_adjusts && holds_adjustment(n)) {
+        return;
+    }
+    let clip = n.clipping_path_index();
+    let n = Arc::make_mut(n);
+    let mut effects = std::mem::take(&mut n.appearance.effects);
+    effects.retain(|e| e.visible);
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        if clip == Some(i) {
+            continue;
+        }
+        if !effects.is_empty() {
+            Arc::make_mut(c).appearance.effects.extend_from_slice(&effects);
+        }
+        adjust_members(c);
+    }
 }
 
 /// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.
@@ -1885,7 +1940,12 @@ pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_
 enum ArtboardCrop {
     Artwork,
     Shown,
-    BeforeRasterEffects { raster_symbols: bool },
+    /// With `clip_members`, the members of a clip group without an appearance are looked at one by one, as the
+    /// page writers do. Otherwise a clip group that reaches the regions stays whole.
+    BeforeRasterEffects {
+        raster_symbols: bool,
+        clip_members: bool,
+    },
 }
 
 fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_raster_effects: bool) -> Cow<'a, Document> {
@@ -1942,7 +2002,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             past > 0.0 && n.visual_bounds_with(symbols).is_some_and(|b| over(b.inflate(reach + past, reach + past)))
         };
         let prepared = || match crop {
-            ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
+            ArtboardCrop::BeforeRasterEffects { raster_symbols, .. } => {
                 crate::cmd::rasterfx::raster_export_reaches(symbols.document(), n, raster_symbols, &over)
             }
             ArtboardCrop::Artwork | ArtboardCrop::Shown => false,
@@ -1973,6 +2033,12 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     ) -> Option<Arc<Node>> {
         if matches!(crop, ArtboardCrop::Shown) && regions.is_empty() {
             return None;
+        }
+        if matches!(crop, ArtboardCrop::BeforeRasterEffects { clip_members: true, .. })
+            && is_plain_container(n)
+            && let Some(at) = n.clipping_path_index()
+        {
+            return clip_group_kept(n, at, symbols, regions, renderer, crop);
         }
         // Preserve the members that feed a container's own paint or effects, even if a member
         // alone would miss the artboard. A layer without its own paint keeps its name when empty.
@@ -2010,6 +2076,25 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             return shows.then(|| mask_kept(Arc::new(container), symbols, masked, renderer, crop));
         }
         reaches(n, symbols, regions, renderer, crop).then(|| mask_kept(n.clone(), symbols, regions, renderer, crop))
+    }
+    /// Clip group or clipping layer `n`, whose clipping path is its member `at`, with that path and the other
+    /// members that reach `regions`. `None` when `n` doesn't reach them.
+    fn clip_group_kept(
+        n: &Arc<Node>,
+        at: usize,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> Option<Arc<Node>> {
+        if !reaches(n, symbols, regions, renderer, crop) {
+            return None;
+        }
+        let mut group = Node::clone(n);
+        let children = group.children_mut()?;
+        let members = children.iter().enumerate();
+        *children = members.filter_map(|(i, c)| if i == at { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) }).collect();
+        Some(Arc::new(group))
     }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
     /// [`ArtboardCrop::Shown`]. The mask of an object whose effects move or reshape it, which move its

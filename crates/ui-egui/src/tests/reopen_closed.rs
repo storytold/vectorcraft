@@ -214,6 +214,263 @@ fn a_document_being_read_keeps_its_place_when_the_list_is_cleared() {
     }
 }
 
+/// A closed document whose file changes while it is read, and is asked for by another path to it, still opens in its tab
+/// place with its view. The first read opens if the second fails. After Cancel Opening, the file opens as any other.
+#[test]
+fn a_document_being_read_keeps_its_place_when_its_file_is_read_again_by_another_path() {
+    for (cancel, decodes) in [(false, true), (true, true), (false, false)] {
+        let folder = TempDir::new("reopen-other-path");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let mut app = app();
+        let path = saved(&mut app, &folder, "a.vectorcraft");
+        new_doc(&mut app, "B");
+        app.sync_views();
+        (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+        close(&mut app, 0);
+        change_on_disk(&path);
+        let other = folder.join("sub").join("..").join("a.vectorcraft").to_string_lossy().into_owned();
+        crate::opening::tests::with_threads(|| {
+            run(&mut app, LAST, json!({}));
+            answer_changed(&mut app, PromptChoice::Alternate);
+            if decodes {
+                change_on_disk(&path);
+            } else {
+                std::fs::write(&path, b"not a VectorCraft document").unwrap();
+            }
+            io::open_file(&mut app, &other, true).unwrap();
+            assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&other]);
+            if cancel {
+                run(&mut app, "file.cancelOpen", json!({}));
+            } else {
+                crate::opening::tests::open_ready(&mut app);
+                if !decodes {
+                    assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&path]);
+                    let message = crate::tests::picks::open_dialogs(&app).pop().expect("the failed open is reported").id;
+                    crate::tests::picks::cancel_dialog(&mut app, message);
+                    crate::opening::tests::open_ready(&mut app);
+                }
+            }
+        });
+        if cancel {
+            io::open_path(&mut app, &other).unwrap();
+            assert_eq!((titles(&app), listed(&app).len()), (vec!["B".to_owned(), "a.vectorcraft".into()], 1));
+        } else {
+            assert_eq!((titles(&app), app.views[0].zoom), (vec!["a.vectorcraft".to_owned(), "B".into()], 3.0));
+            assert!(listed(&app).is_empty(), "the closed document is open again");
+        }
+    }
+}
+
+/// An import that finishes while a closed document is being read opens at the end of the tab strip.
+#[test]
+fn an_import_of_a_file_being_reopened_leaves_the_closed_tab_for_its_read() {
+    for spelling in ["a.ai", "sub/../a.ai"] {
+        let folder = TempDir::new("reopen-beside-import");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let mut app = app();
+        let path = saved(&mut app, &folder, "a.ai");
+        let pdf = folder.join("other.pdf");
+        run(&mut app, "document.export", json!({"path": pdf.to_string_lossy(), "format": "pdf", "preserveEditing": false}));
+        new_doc(&mut app, "B");
+        app.sync_views();
+        (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+        close(&mut app, 0);
+        std::fs::copy(&pdf, &path).unwrap();
+        let import_path = folder.join(spelling);
+
+        crate::opening::tests::with_threads(|| {
+            run(&mut app, LAST, json!({}));
+            answer_changed(&mut app, PromptChoice::Alternate);
+            assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&path]);
+            let imported = io::open_path_with(&mut app, &import_path.to_string_lossy(), &json!({"textAs": "outlines"})).unwrap();
+            assert_eq!(imported["index"], 1);
+            assert_eq!(app.session.active_index(), Some(1));
+            assert_eq!(listed(&app), ["a.ai"]);
+            assert_ne!(app.views[1].zoom, 3.0);
+            let imported = app.session.active().unwrap().uid;
+
+            crate::opening::tests::open_ready(&mut app);
+            assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 3, 0));
+            assert_eq!(app.views[0].zoom, 3.0);
+            assert_eq!(app.session.documents()[2].uid, imported);
+        });
+    }
+}
+
+/// Presses OK in each open dialog, which closes once the app has accepted the answer.
+fn confirm_dialogs(app: &mut VectorcraftApp) {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+
+    let asked = open_dialogs(app);
+    assert!(!asked.is_empty(), "a dialog asks");
+    for dialog in asked {
+        answer_dialog(app, dialog.id, &[], true);
+        assert!(open_dialogs(app).iter().all(|open| open.id != dialog.id), "{:?} closes: {}", dialog.key, app.ui.status);
+    }
+}
+
+/// A PDF with two pages, which asks for the pages to open.
+fn two_pages() -> Vec<u8> {
+    let page = || vectorcraft_testkit::pdf::PdfPage::new(50.0, 50.0, "");
+    vectorcraft_testkit::pdf::pdf(&[page(), page()], None)
+}
+
+/// Closes a document of `app` that was first in the tab strip, at a zoom of 3, and reopens it from its file, which is now
+/// [`two_pages`]. The import options are confirmed, and the file is being read with them → its path.
+fn reopening_with_import_options(app: &mut VectorcraftApp, folder: &Path) -> String {
+    let path = saved(app, folder, "a.ai");
+    new_doc(app, "B");
+    app.sync_views();
+    (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+    close(app, 0);
+    std::fs::write(&path, two_pages()).unwrap();
+    crate::opening::tests::with_threads(|| {
+        run(app, LAST, json!({}));
+        answer_changed(app, PromptChoice::Alternate);
+        confirm_dialogs(app);
+    });
+    assert_eq!(app.opening.pending.iter().map(|p| &p.path).collect::<Vec<_>>(), [&path]);
+    path
+}
+
+/// The import that just opened is the last tab, and the closed document still takes its place and view once it is read.
+fn assert_import_opened_beside(app: &mut VectorcraftApp) {
+    assert_eq!((app.session.active_index(), titles(app).len()), (Some(1), 2));
+    assert_eq!(listed(app), ["a.ai"]);
+    assert_ne!(app.views[1].zoom, 3.0);
+    let imported = app.session.active().unwrap().uid;
+    crate::opening::tests::open_ready(app);
+    assert_eq!((app.session.active_index(), titles(app).len(), listed(app).len()), (Some(0), 3, 0));
+    assert_eq!(app.views[0].zoom, 3.0);
+    assert_eq!(app.session.documents()[2].uid, imported);
+}
+
+/// An import of a file that a closed document is read from asks for its own import options, at once or after another
+/// file's, and then opens at the end of the tab strip.
+#[test]
+fn an_import_that_asks_for_its_options_leaves_the_closed_tab_for_its_read() {
+    for waits in [false, true] {
+        let folder = TempDir::new("reopen-beside-options");
+        let mut app = app();
+        let path = reopening_with_import_options(&mut app, &folder);
+        if waits {
+            assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &two_pages(), None, &json!({})).unwrap());
+        }
+        assert_eq!(io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap(), Value::Null);
+        assert_eq!(app.import_opens.is_empty(), !waits);
+        if waits {
+            let other = crate::tests::picks::open_dialogs(&app).pop().expect("the other file asks").id;
+            crate::tests::picks::cancel_dialog(&mut app, other);
+            let ctx = app.ui_ctx.clone().unwrap();
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert!(app.import_opens.is_empty(), "the import asks now");
+        }
+        confirm_dialogs(&mut app);
+        assert_import_opened_beside(&mut app);
+    }
+}
+
+/// A file that changed while an import of it asks for its options opens as it is now, and counts as unchanged since then.
+#[test]
+fn a_file_opened_beside_an_import_that_asks_has_its_own_version() {
+    let folder = TempDir::new("open-beside-asking");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.ai");
+    close(&mut app, 0);
+    let document = std::fs::read(&path).unwrap();
+    std::fs::write(&path, two_pages()).unwrap();
+    io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap();
+    assert!(crate::dialogs::import_opens::one_asks(&app), "the import asks for its pages");
+    std::fs::write(&path, document).unwrap();
+    assert_eq!(io::open_path(&mut app, &path).unwrap()["index"], 0);
+    let uid = app.session.active().unwrap().uid;
+    assert!(!app.saves.changed_on_disk(uid, Path::new(&path)));
+}
+
+/// An import that is dropped while it waits for its options leaves the closed document its place, and the file is being read
+/// for that document alone.
+#[test]
+fn a_dropped_import_leaves_the_closed_tab_for_its_read() {
+    let folder = TempDir::new("reopen-beside-dropped");
+    let mut app = app();
+    let path = reopening_with_import_options(&mut app, &folder);
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &two_pages(), None, &json!({})).unwrap());
+    io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap();
+    assert_eq!(app.import_opens.len(), 1, "the import waits");
+    assert_eq!(crate::opening::cancel_unanswered(&mut app), 1);
+    let other = crate::tests::picks::open_dialogs(&app).pop().expect("the other file asks").id;
+    crate::tests::picks::cancel_dialog(&mut app, other);
+    crate::opening::tests::open_ready(&mut app);
+    assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 2, 0));
+    assert_eq!(app.views[0].zoom, 3.0);
+}
+
+/// A reopen in a profile question keeps its tab and view while another import of the path opens, and a reopen that is read
+/// keeps them when an import opens after its own profile question.
+#[test]
+fn a_reopen_waiting_for_its_profile_keeps_its_tab_and_view() {
+    use craft::color_ui::ui::ProfileMismatchDialog;
+
+    const CHILD: &str = "VECTORCRAFT_TEST_REOPEN_PROFILE";
+    if std::env::var_os(CHILD).is_none() {
+        // Color settings apply to the whole process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::reopen_closed::a_reopen_waiting_for_its_profile_keeps_its_tab_and_view", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed; 0 failed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let folder = TempDir::new("reopen-profile");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    new_doc(&mut app, "B");
+    app.sync_views();
+    (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+    close(&mut app, 0);
+
+    let mut tagged = Session::new();
+    tagged.execute("file.new", &json!({"width": 80, "height": 60})).unwrap();
+    tagged.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    tagged.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB})).unwrap();
+    let tagged = vectorcraft_format::save_file(&tagged.doc().unwrap().doc);
+    std::fs::write(&path, &tagged).unwrap();
+    run(&mut app, "edit.colorSettings", json!({"askMismatchOpen": true, "askMissingOpen": false, "rgbPolicy": "convert"}));
+
+    assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+    answer_changed(&mut app, PromptChoice::Alternate);
+    assert!(app.pending_profile_open.is_some());
+    assert!(!crate::opening::reading_to_open(&app, &path));
+    assert_eq!(titles(&app), ["B"]);
+
+    std::fs::write(&path, crate::testing::clipboard::blue_png()).unwrap();
+    let imported = io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap();
+    assert_eq!(imported["index"], 1);
+    assert_eq!(app.session.active_index(), Some(1));
+    assert_eq!(listed(&app), ["a.vectorcraft"]);
+    assert_ne!(app.views[1].zoom, 3.0);
+    let imported = app.session.active().unwrap().uid;
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.confirm::<ProfileMismatchDialog>(&ctx)));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 3, 0));
+    assert_eq!(app.views[0].zoom, 3.0);
+    assert_eq!(app.session.documents()[2].uid, imported);
+
+    let folder = TempDir::new("reopen-beside-profile");
+    let mut app = self::app();
+    let path = reopening_with_import_options(&mut app, &folder);
+    std::fs::write(&path, &tagged).unwrap();
+    io::open_path_with(&mut app, &path, &json!({"textAs": "outlines"})).unwrap();
+    assert!(app.pending_profile_open.is_some(), "the import asks: {}", app.ui.status);
+    confirm_dialogs(&mut app);
+    assert_import_opened_beside(&mut app);
+}
+
 /// The records of a closed document's saves stay while it can be reopened, and go once it can't.
 #[test]
 fn save_records_go_when_the_closed_document_can_no_longer_reopen() {

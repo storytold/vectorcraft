@@ -178,6 +178,7 @@ pub(super) struct TextKinds {
 /// edit in place moves it.
 type KeptTextKinds = Option<(std::sync::Weak<Document>, Vec<NodeId>, TextKinds)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static TEXT_KINDS: std::cell::RefCell<KeptTextKinds> = const { std::cell::RefCell::new(None) };
 }
@@ -191,6 +192,9 @@ thread_local! {
 /// The kinds of type the selection holds, found once for each document version and set of selected
 /// objects and kept on this thread: the enabled checks of the type commands all read it.
 fn selected_text_kinds(st: &crate::DocState) -> TextKinds {
+    if st.selects_none(super::ObjectKinds::HOLDS_TEXT) {
+        return TextKinds::default();
+    }
     let at = std::sync::Arc::as_ptr(&st.doc);
     TEXT_KINDS.with_borrow_mut(|kept| {
         if let Some((doc, objects, kinds)) = kept.as_ref()
@@ -254,6 +258,35 @@ fn has_text_to_insert_in(s: &Session) -> std::result::Result<(), String> {
         let edited = s.tool_options().get("editing").and_then(Value::as_u64).map(NodeId);
         let edits_type = edited.and_then(|id| s.active()?.doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
         if edits_type { Ok(()) } else { Err(why) }
+    })
+}
+
+/// The selected objects and [`selected_text_ids`] of the last call, with the document version they belong to, held as
+/// [`KeptTextKinds`] holds it.
+type KeptTextIds = Option<(std::sync::Weak<Document>, Vec<NodeId>, Vec<NodeId>)>;
+
+// Not carried: a cache, which costs only time where it is empty.
+thread_local! {
+    static TEXT_IDS: std::cell::RefCell<KeptTextIds> = const { std::cell::RefCell::new(None) };
+}
+
+/// The [`text_ids`] of the selected objects, found once for each document version and set of selected objects and kept
+/// on this thread: the enabled checks of several type commands read them.
+pub(super) fn selected_text_ids(st: &crate::DocState) -> Vec<NodeId> {
+    if st.selects_none(super::ObjectKinds::HOLDS_TEXT) {
+        return vec![];
+    }
+    let at = std::sync::Arc::as_ptr(&st.doc);
+    TEXT_IDS.with_borrow_mut(|kept| {
+        if let Some((doc, objects, ids)) = kept.as_ref()
+            && doc.as_ptr() == at
+            && *objects == st.selection.objects
+        {
+            return ids.clone();
+        }
+        let ids = text_ids(&st.doc, &st.selection.objects);
+        *kept = Some((std::sync::Arc::downgrade(&st.doc), st.selection.objects.clone(), ids.clone()));
+        ids
     })
 }
 
@@ -1535,8 +1568,7 @@ fn has_closed_path_type(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
     let d = &st.doc;
-    let selected: Vec<NodeId> = st.selection.objects.to_vec();
-    let paths: Vec<NodeId> = text_ids(d, &selected).into_iter().filter(|id| path_text(d.node(*id)).is_some()).collect();
+    let paths: Vec<NodeId> = selected_text_ids(st).into_iter().filter(|id| path_text(d.node(*id)).is_some()).collect();
     if paths.is_empty() {
         return Err("select type on a closed path".into());
     }
@@ -1781,8 +1813,7 @@ fn has_dynamic_type(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
     let d = &st.doc;
-    let selected: Vec<NodeId> = st.selection.objects.to_vec();
-    let types: Vec<NodeId> = text_ids(d, &selected).into_iter().filter(|id| dynamic_target(d.node(*id)).is_some()).collect();
+    let types: Vec<NodeId> = selected_text_ids(st).into_iter().filter(|id| dynamic_target(d.node(*id)).is_some()).collect();
     if types.is_empty() {
         return Err("select type on a path or area type".into());
     }
@@ -1931,10 +1962,11 @@ const PRESETS: [&str; 3] = ["circle", "arch", "bow"];
 /// Point type and type on a path among `ids` and their descendants: the type
 /// `type.dynamicTextPreset` puts on a path.
 fn preset_ids(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    text_ids(d, ids)
-        .into_iter()
-        .filter(|id| matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point | TextKind::OnPath { .. })))
-        .collect()
+    text_ids(d, ids).into_iter().filter(|id| takes_preset(d, *id)).collect()
+}
+
+fn takes_preset(d: &Document, id: NodeId) -> bool {
+    matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, TextKind::Point | TextKind::OnPath { .. }))
 }
 
 /// `type.dynamicTextPreset` is enabled for a selection holding point type or type on a path, and
@@ -1943,7 +1975,7 @@ fn has_preset_type(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
     let d = &st.doc;
-    let ids = preset_ids(d, &st.selection.objects);
+    let ids: Vec<NodeId> = selected_text_ids(st).into_iter().filter(|id| takes_preset(d, *id)).collect();
     if ids.is_empty() {
         return Err("select point type or type on a path".into());
     }
@@ -2743,8 +2775,9 @@ mod tests {
 
     use super::{TEXT_KINDS_FOUND, find_command, unicode_char};
 
-    /// The type commands' enabled checks walk the selection once between them, and again after the
-    /// selection changes and after an edit that keeps the selection.
+    /// The type commands' enabled checks look for the kinds of the selected type once between them, and again
+    /// after the selection changes and after an edit that keeps the selection. They do not look for them in a
+    /// selection without type.
     #[test]
     fn the_kinds_of_selected_type_are_found_once_for_each_document_and_selection() {
         let mut s = crate::Session::new();
@@ -2759,8 +2792,12 @@ mod tests {
         s.execute("select.set", &json!({"ids": [rect]})).unwrap();
         found();
         assert_eq!(on(&s), [false; 5]);
-        assert_eq!(found(), 1, "five checks of one selection");
+        assert_eq!(found(), 0, "no type in the selection");
         s.execute("select.set", &json!({"ids": [point]})).unwrap();
+        found();
+        assert_eq!(on(&s), [false, false, true, false, true]);
+        assert_eq!(found(), 1, "five checks of one selection");
+        s.execute("select.set", &json!({"ids": [rect, point]})).unwrap();
         found();
         assert_eq!(on(&s), [false, false, true, false, true]);
         assert_eq!(found(), 1, "another selection");

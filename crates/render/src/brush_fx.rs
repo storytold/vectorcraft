@@ -478,6 +478,7 @@ pub(crate) fn holds_brushed(symbols: &SymbolBoxes, n: &Node) -> bool {
     n.try_walk(&mut |c| if draws_brushed(symbols, c) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break()
 }
 
+// Not carried: one drawing sets them and reads them, on one thread.
 thread_local! {
     /// Set while [`without_brush_art`] measures.
     static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };

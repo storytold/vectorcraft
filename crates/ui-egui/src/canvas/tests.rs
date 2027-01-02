@@ -21,6 +21,62 @@ use crate::tests::taskbar::{click, offer, on_canvas};
 include!("../tests/support/canvas/tests.rs");
 
 #[test]
+fn canvas_stops_measuring_only_for_visible_damage_that_needs_a_whole_frame() {
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _view = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 64, "height": 64})).unwrap();
+    app.run("shape.rectangle", json!({"x": 52, "y": 30, "width": 4, "height": 4})).unwrap();
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    shapes(&mut app, &ctx);
+    shapes(&mut app, &ctx);
+    let (old, opts) = app.canvas.shown.clone().unwrap();
+    let key = CacheKey { revision: app.canvas.key.as_ref().unwrap().revision + 1, ..app.canvas.key.clone().unwrap() };
+    let edited = |boxes: &[Rect]| {
+        let mut doc = (*old).clone();
+        let layer = doc.layers[0].id;
+        for (i, &b) in boxes.iter().enumerate() {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(b), look);
+            // A solid at the end lets the renderer's stats show whether measurement reached it.
+            if i > 0 && i + 1 == boxes.len() {
+                node.appearance.effects.push(Effect {
+                    id: "threeD.extrude".into(),
+                    params: json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}),
+                    visible: true,
+                });
+            }
+            doc.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        doc
+    };
+    let damage = |app: &mut VectorcraftApp, boxes: &[Rect]| {
+        let before = app.canvas.renderer.stats.three_d_built;
+        let pixels = super::raster::changed_pixels(app, &key, &edited(boxes), &opts, Affine::IDENTITY, 64, 64);
+        (pixels, app.canvas.renderer.stats.three_d_built - before)
+    };
+
+    app.canvas.whole_frames = true;
+    app.canvas.view_sized_bounds = None;
+    let one = [Rect::new(80.0, 10.0, 90.0, 20.0)];
+    assert_eq!(damage(&mut app, &one).0, Some(None), "offscreen art changes no pixels");
+    let visible = [Rect::new(10.0, 10.0, 20.0, 20.0); 12];
+    assert_eq!(damage(&mut app, &visible), (None, 0), "visible art needs the whole frame and stops measurement");
+
+    app.canvas.whole_frames = false;
+    let mut boxes = visible;
+    boxes[0] = Rect::new(-8.0, -8.0, 31.0, 72.0);
+    assert_eq!(damage(&mut app, &boxes), (None, 0), "rounding up one more eighth exceeds half and stops measurement");
+    boxes[0] = Rect::new(-8.0, -8.0, 30.0, 72.0);
+    let (pixels, solids_built) = damage(&mut app, &boxes);
+    assert_eq!(pixels, Some(Some([0, 0, 32, 64])), "half of the frame is allowed");
+    assert!(solids_built > 0, "measurement reached the solid at the end");
+}
+
+#[test]
 fn held_canvas_modifiers_follow_the_window_platform() {
     use craft::keymap::{Mods as ShortcutMods, Platform};
 
@@ -6694,6 +6750,37 @@ fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canv
     app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
     assert!(app.hover_doc.is_none());
     assert!(!marked(&mut app), "leaving the canvas clears the ring");
+}
+
+/// The window's pointer leaves the canvas while a press that `ui.pointer` sent holds the tool. The press goes on, and the
+/// tool hears that the pointer left once the press is over: its brush then shows no circle. A move sent after the release,
+/// or in place of one, is a hover of its own, whose circle stays.
+#[test]
+fn a_pointer_that_leaves_during_a_sent_press_ends_the_hover_after_the_release() {
+    let (mut app, ctx, view) = rectangle_tool();
+    app.select_tool("anchorEraserBrush");
+    let at = Point::new(300.0, 250.0);
+    let circle = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.tool_pointer_circle(view).is_some()
+    };
+    let send = |app: &mut VectorcraftApp, kinds: &[&str]| {
+        let events: Vec<_> = kinds.iter().map(|kind| json!({"kind": kind, "x": at.x, "y": at.y})).collect();
+        let reply = crate::testing::control_reply(app, "ui.pointer", json!({"events": events}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    for (release, shown) in [(&["up"][..], false), (&["up", "move"][..], true), (&["move"][..], true)] {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(view.to_screen(at))]);
+        assert!(circle(&mut app), "the pointer is over the canvas");
+        send(&mut app, &["down"]);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        app_step(&mut app, &ctx, vec![]);
+        assert!(app.hover_doc.is_none() && app.session.tool_holds_press(), "the press goes on without the window's pointer");
+        assert!(circle(&mut app), "the tool is not told during the press");
+        send(&mut app, release);
+        app_step(&mut app, &ctx, vec![]);
+        assert_eq!(circle(&mut app), shown, "after {release:?}");
+    }
 }
 
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the

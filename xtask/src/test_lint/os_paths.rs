@@ -5,12 +5,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, assignment_reaches, async_move_copy_end, blank, block_close,
-    block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites, closure_params_end,
-    conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions, inner_binding,
-    is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, move_closure_copy_end, name_at,
-    norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish, skip_ws, split_args,
-    strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
+    BindingFlow, File, Hit, Rule, Target, TupleBinding, WINDOWS_TARGET, after_let, angle_end, annotation_start, assignment_reaches,
+    async_move_copy_end, blank, block_close, block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start,
+    closure_call_sites, closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count,
+    ident_char, in_regions, inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end,
+    macro_calls, matching, move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names,
+    runs_with_assertion_within, skip_turbofish, skip_ws, split_args, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -87,7 +87,7 @@ const COMPARED_CALLS: &[&[u8]] = &[b"contains", b"ends_with", b"eq", b"json!", b
 struct Value {
     /// A known path.
     path: bool,
-    /// A path that a `join` of several names separated by `/` built.
+    /// A path that a `join` or a `push` of several names separated by `/` built.
     slash: bool,
     /// A path straight from `canonicalize`.
     raw: bool,
@@ -95,6 +95,8 @@ struct Value {
     text: bool,
     /// One name of a path.
     name: bool,
+    /// An `OsString` or an `OsStr`. The `push` of an `OsString` adds the text as it is, without a separator.
+    os: bool,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
 }
@@ -107,6 +109,7 @@ impl Value {
         self.raw |= other.raw;
         self.text |= other.text;
         self.name &= other.name;
+        self.os &= other.os;
         self.bound.extend(other.bound);
         self.bound.sort_unstable();
         self.bound.dedup();
@@ -119,9 +122,26 @@ impl Value {
 struct Local {
     name: String,
     body: (usize, usize),
+    /// Where the local is declared, also for the value that a later assignment gives it. The parameters of a
+    /// function have the `{` of its body.
+    decl: usize,
     from: usize,
     to: usize,
     value: Value,
+}
+
+/// A `push` of several names separated by `/` to the path in the local `name`.
+struct Push<'a> {
+    name: &'a str,
+    /// From the name through the call.
+    span: (usize, usize),
+    /// Where the `push` runs: the call of the closure it is in, or the `push` itself.
+    call: usize,
+    /// The calls of the closures it is in, and the conditions around them.
+    calls: Vec<(usize, usize)>,
+    /// From here on the path has the names, up to `scope`.
+    done: usize,
+    scope: usize,
 }
 
 /// An expression: a name, a path or a call, and the methods called on it.
@@ -373,7 +393,7 @@ impl Source<'_> {
     /// name too.
     fn local(&self, name: &[u8], at: usize, locals: &[Local]) -> Value {
         let Some(l) = locals.iter().rev().find(|l| l.name.as_bytes() == name && l.from <= at && at < l.to) else { return Value::default() };
-        if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name) {
+        if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name || l.value.os) {
             return Value::default();
         }
         let body = &self.m[l.body.0..=l.body.1];
@@ -432,7 +452,7 @@ impl Source<'_> {
                     if name == b"canonicalize" {
                         value.raw = true;
                     } else if built {
-                        value = Value { path: true, text: false, name: false, ..argument() };
+                        value = Value { path: true, text: false, name: false, os: false, ..argument() };
                     } else if [b"OsStr::new".as_slice(), b"OsString::from"]
                         .iter()
                         .any(|&ctor| m[start..i].strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::")))
@@ -440,6 +460,7 @@ impl Source<'_> {
                     {
                         value = argument();
                     }
+                    value.os |= [b"OsString::".as_slice(), b"OsStr::"].iter().any(|ty| m[start..last].ends_with(ty));
                     i = close + 1;
                 }
                 Some(b'!') if matches!(m.get(i + 1), Some(b'(' | b'[' | b'{')) => i = matching(m, i + 1).map_or(m.len(), |close| close + 1),
@@ -511,6 +532,7 @@ impl Source<'_> {
                         _ if KEPT.contains(&name) => {}
                         _ => value = Value::default(),
                     }
+                    value.os = is_os_text(name, value.os);
                     i = matching(m, open).map_or(m.len(), |close| close + 1);
                 }
                 _ => break,
@@ -535,7 +557,7 @@ impl Source<'_> {
         }
         let mut locals = outer.to_vec();
         if !name.is_empty() {
-            locals.push(Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value });
+            locals.push(Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), decl: end, from: end, to: close, value });
         }
         let body = skip_ws(m, end + 1);
         let locals = if m.get(body) == Some(&b'{') { self.binding_values(body, matching(m, body)?, locals) } else { locals };
@@ -550,7 +572,7 @@ impl Source<'_> {
         if skip_ws(&self.m[..to], chain.end) >= to { chain.value } else { Value::default() }
     }
 
-    /// The path parameters of the function at `at` whose body is `open..=close`.
+    /// The parameters of the function at `at` with a path or an `OsString`. Its body is `open..=close`.
     fn path_parameters(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
         let signature = &self.m[..open];
         let name = skip_ws(signature, at + "fn".len());
@@ -567,12 +589,14 @@ impl Source<'_> {
                 let colon = find(&signature[..to], b":", start)?;
                 let name = norm_words(&signature[start..colon]);
                 let name = name.strip_prefix("mut ").unwrap_or(&name);
-                if name.is_empty() || !name.bytes().all(|c| is_ident(c) || c >= 0x80) || !path_parameter_type(&signature[colon + 1..to]) {
+                let ty = &signature[colon + 1..to];
+                let (path, os) = (path_parameter_type(ty), os_text_type(ty));
+                if name.is_empty() || !name.bytes().all(|c| is_ident(c) || c >= 0x80) || !(path || os) {
                     return None;
                 }
                 let last = start + signature[start..to].trim_ascii_end().len() - 1;
-                let value = Value { path: true, bound: vec![(start, last)], ..Value::default() };
-                Some(Local { name: name.to_owned(), body: (open, close), from: open, to: close, value })
+                let value = Value { path, os, bound: vec![(start, last)], ..Value::default() };
+                Some(Local { name: name.to_owned(), body: (open, close), decl: open, from: open, to: close, value })
             })
             .collect()
     }
@@ -627,6 +651,20 @@ impl Source<'_> {
                 .min_by_key(|&(_, completion)| completion);
         }
         assignment_reaches(m, at, to, known).then_some((at, at))
+    }
+
+    /// What the write at `at` in a closure depends on to run: the call `completion` and the conditions around it,
+    /// and the same for the calls of the closures between the two.
+    fn calls_to(&self, at: usize, completion: (usize, usize), known: &[usize], deferred: (&[(usize, usize, usize)], &[u8])) -> Vec<(usize, usize)> {
+        let between = deferred.0.iter().filter(|&&(_, body, until)| body <= at && at < until && until < completion.0);
+        let inner =
+            between.filter_map(|&(_, body, until)| self.assignment_completion(at, body, until, known, deferred)).filter(|&(call, _)| at < call);
+        let mut bound = vec![];
+        for (call, end) in std::iter::once(completion).chain(inner) {
+            bound.push((call, end - 1));
+            bound.extend(self.branch_gates(call));
+        }
+        bound
     }
 
     /// Extend parameter values with active declarations and assignments in the body.
@@ -726,13 +764,36 @@ impl Source<'_> {
         let dependencies: Vec<_> = dependencies.collect();
         bindings.extend(dependencies);
         bindings.sort_by_key(|(_, _, completion)| completion.1);
+        let mut pushes: Vec<Push> = vec![];
+        for (name, (at, end)) in self.pushes(open, close).into_iter().filter(|&(_, (at, _))| active(at)) {
+            for &scope in scopes.iter().filter(|&&scope| scope > at) {
+                // A `push` under a condition can have run when the block is over. One in a closure counts when
+                // the closure is sure to run, as an assignment there does.
+                let deferred = closures.iter().any(|&(_, body, until)| body <= at && at < until && until < scope);
+                let completion =
+                    if deferred { self.assignment_completion(at, open, scope, &known, (&closures, &execution)) } else { Some((at, end)) };
+                let Some((call, done)) = completion else { continue };
+                if !pushes.iter().any(|other| other.span.0 == at && other.done == done) {
+                    let calls = if deferred { self.calls_to(at, (call, done), &known, (&closures, &execution)) } else { vec![] };
+                    pushes.push(Push { name, span: (at, end), call, calls, done, scope });
+                }
+            }
+        }
+        pushes.sort_by_key(|push| (push.done, push.span.0));
+        let mut pushes = pushes.into_iter().peekable();
         for (((at, names, from, end), decl, _), scope, completion) in bindings {
+            while let Some(push) = pushes.next_if(|push| (push.done, push.span.0) < (completion.1, at)) {
+                self.push_names(&push, &mut out);
+            }
             let scope_end = (open + block_close(body, decl - open)).min(scope);
             let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
             for (name, pos) in names {
                 let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
                 let previous = out.iter().rev().find(|l| l.name == name && l.from <= at && at < l.to);
                 let mut value = if active(at) { self.value(from, to, &out) } else { previous.map(|l| l.value.clone()).unwrap_or_default() };
+                // An assignment does not change the type of the local.
+                let assigned = at != decl && previous.is_some_and(|l| l.decl == decl && l.value.os);
+                value.os = self.annotated_os_text(decl, pos).unwrap_or(value.os || assigned);
                 // An enclosing gated block cannot leave an older declaration visible inside
                 // its shadow's scope. Only a gate on the declaration itself can omit that shadow.
                 // Without a prior binding, omission supplies no alternative value.
@@ -752,26 +813,68 @@ impl Source<'_> {
                 }
                 value.bound.extend(self.branch_gates(at));
                 if end < completion.0 {
-                    value.bound.push((completion.0, completion.1 - 1));
-                    value.bound.extend(self.branch_gates(completion.0));
-                    // Nested calls inside an outer callback also contribute to the write.
-                    for &(_, body, until) in &closures {
-                        if body <= at
-                            && at < until
-                            && until < completion.0
-                            && let Some((call, end)) = self.assignment_completion(at, body, until, &known, (&closures, &execution))
-                            && at < call
-                        {
-                            value.bound.push((call, end - 1));
-                            value.bound.extend(self.branch_gates(call));
-                        }
-                    }
+                    value.bound.extend(self.calls_to(at, completion, &known, (&closures, &execution)));
                 }
                 let to = if active(at) { scope_end } else { previous.map_or(scope_end, |l| l.to.min(scope)) };
-                out.push(Local { name, body: (open, close), from: completion.1, to, value });
+                out.push(Local { name, body: (open, close), decl, from: completion.1, to, value });
             }
         }
+        for push in pushes {
+            self.push_names(&push, &mut out);
+        }
         out
+    }
+
+    /// The calls `name.push("a/b")` in the body, in their order: the name, and the span from it through the call.
+    fn pushes(&self, open: usize, close: usize) -> Vec<(&str, (usize, usize))> {
+        let m = &self.m;
+        let calls = calls_at(m, open + 1, close).into_iter().filter(|(_, name, method)| *method && name == "push");
+        let pushes = calls.filter_map(|(at, ..)| {
+            let args = skip_ws(m, at + "push".len());
+            let end = matching(m, args).filter(|_| self.slash_argument(args))? + 1;
+            let before = m[..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
+            let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
+            // `self.path.push` changes a field, which has no local.
+            let whole = start < before.len() && !before[..start].trim_ascii_end().ends_with(b".");
+            Some((std::str::from_utf8(&before[start..]).ok().filter(|_| whole)?, (start, end)))
+        });
+        pushes.collect()
+    }
+
+    /// Adds to `locals` what the path in a local is after `push`.
+    fn push_names(&self, push: &Push, locals: &mut Vec<Local>) {
+        let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.from <= at && at < own.to);
+        let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
+        // At the call of a closure, the name can be that of another local.
+        if locals[pushed].decl != locals[own].decl || locals[pushed].value.os {
+            return;
+        }
+        let (mut value, own) = (locals[pushed].value.clone(), locals[own].clone());
+        (value.slash, value.name) = (true, false);
+        value.bound.push(push.span);
+        value.bound.extend(self.branch_gates(push.span.0));
+        value.bound.extend(&push.calls);
+        locals.push(Local { from: push.done, to: own.to.min(push.scope), value, ..own });
+    }
+
+    /// Whether the type that the `let` at `decl` writes for a name is an `OsString`. In a tuple pattern the name is the
+    /// one at `pos`. `None` when it writes no type for it.
+    fn annotated_os_text(&self, decl: usize, pos: Option<TupleBinding>) -> Option<bool> {
+        let m = &self.m;
+        // A parameter has the `{` of the body.
+        if !m[decl..].starts_with(b"let") {
+            return None;
+        }
+        let pattern = decl + "let".len();
+        let eq = let_pattern_end(m, pattern);
+        let colon = annotation_start(m, pattern, eq);
+        if colon >= eq {
+            return None;
+        }
+        let types = if pos.is_some() { tuple_elements(m, colon + 1, eq) } else { vec![] };
+        let (from, to) = pos.and_then(|pos| pos.element(types.len())).and_then(|i| types.get(i).copied()).unwrap_or((colon + 1, eq));
+        let ty = &m[from..to];
+        (norm(ty) != "_").then(|| os_text_type(ty))
     }
 
     /// The innermost function that holds `at`.
@@ -1032,6 +1135,24 @@ fn closure_spans(m: &[u8], mut from: usize) -> Vec<(usize, usize, usize)> {
     out
 }
 
+/// Whether the type is an `OsString` or an `OsStr`, or a reference to one.
+fn os_text_type(ty: &[u8]) -> bool {
+    let ty = norm(ty);
+    ty.ends_with("OsString") || ty.ends_with("OsStr")
+}
+
+/// Whether the method `name` gives an `OsString` or an `OsStr`. `kept` is the answer for a method that keeps the type
+/// of what it is called on.
+fn is_os_text(name: &[u8], kept: bool) -> bool {
+    match name {
+        b"as_os_str" | b"into_os_string" | b"to_os_string" => true,
+        // `into` gives the type that its place asks for.
+        b"into" | b"join" => false,
+        _ if ONE_NAME.contains(&name) => true,
+        _ => kept && !TO_TEXT.contains(&name),
+    }
+}
+
 /// Whether the type names a path or uses `impl AsRef<Path>`.
 fn path_parameter_type(ty: &[u8]) -> bool {
     let ty = norm_words(ty);
@@ -1218,6 +1339,125 @@ mod tests {
             ),
             [(4, "path-text")]
         );
+    }
+
+    #[test]
+    fn path_text_reports_the_text_of_a_path_one_push_built() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    {text}")), [(5, "path-text")]);
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    p.push(format!(\"main/{{n}}.png\"));\n    {text}")), [(5, "path-text")]);
+        let later =
+            "let mut p = root.clone();\n    p.push(\"main/b.png\");\n    let shown = p.display().to_string();\n    assert_eq!(link(&s), shown);";
+        assert_eq!(in_test(later), [(6, "path-text")], "a local that holds the text");
+        assert_eq!(in_test(&format!("let mut p = root.clone();\n    {text}\n    p.push(\"main/b.png\");")), [], "read before the push");
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main\");\n    p.push(\"b.png\");\n    {text}")),
+            [],
+            "one name at a time"
+        );
+        assert_eq!(
+            in_test(&format!("let mut p = root.clone();\n    p.push(\"main/b.png\");\n    p = root.join(\"b.png\");\n    {text}")),
+            [],
+            "set again"
+        );
+        assert_eq!(in_test(&format!("let p = root.clone();\n    s.p.push(\"main/b.png\");\n    {text}")), [], "the field of another value");
+        let inner = "let p = root.clone();\n    {\n        let mut p = root.clone();\n        p.push(\"main/b.png\");\n    }\n    ";
+        assert_eq!(in_test(&format!("{inner}{text}")), [], "another path of that name");
+        assert_eq!(in_test("let mut names = vec![];\n    names.push(\"main/b.png\");\n    assert_eq!(names, [\"main/b.png\"]);"), [], "a list");
+    }
+
+    /// The `push` of an `OsString` adds the text as it is, with the same slash on every system.
+    #[test]
+    fn path_text_leaves_out_a_push_to_an_os_string() {
+        let pushed = |made: &str| in_test(&format!("let mut p{made};\n    p.push(\"main/b.png\");\n    assert_eq!(link(&s), p.to_string_lossy());"));
+        for made in [
+            " = OsString::new()",
+            " = std::ffi::OsString::from(\"card\")",
+            ": OsString = start()",
+            " = root.clone().into_os_string()",
+            " = name.to_os_string()",
+            " = root.as_os_str().to_owned()",
+        ] {
+            assert_eq!(pushed(made), [], "{made}");
+        }
+        for made in [
+            " = PathBuf::from(OsString::from(\"card\"))",
+            ": PathBuf = start()",
+            ": PathBuf = \"card\".into()",
+            ": PathBuf = OsString::from(\"card\").into()",
+            " = root.join(name.to_os_string())",
+        ] {
+            assert_eq!(pushed(made), [(5, "path-text")], "{made}");
+        }
+        // The value comes through other bindings.
+        let text = "q.push(\"main/b.png\");\n    assert_eq!(link(&s), q.to_string_lossy());";
+        for made in [
+            "let p = OsString::new();\n    let mut q = p;",
+            "let p: OsString = start();\n    let mut q = p.clone();",
+            "let (p, n) = (OsString::new(), 1);\n    let mut q = p;",
+            "let p = OsString::new();\n    let (n, mut q) = (1, p);",
+            "let (n, mut q): (u8, OsString) = start();",
+            "let p = root.as_os_str();\n    let mut q = p.to_owned();",
+            "let mut q = root.file_name().unwrap().to_owned();",
+            "let mut p = OsString::new();\n    let q = &mut p;",
+            "let p = OsString::new();\n    let mut q;\n    q = p;",
+            "let p = OsString::new();\n    let mut q = p;\n    q = start();",
+        ] {
+            assert_eq!(in_test(&format!("{made}\n    {text}")), [], "{made}");
+        }
+        for made in [
+            "let p = OsString::new();\n    let mut q = PathBuf::from(p);",
+            "let p = OsString::new();\n    let mut q: PathBuf = p.into();",
+            "let p = OsString::new();\n    let mut q = root.join(p);",
+            "let (p, mut q) = (OsString::new(), root.clone());",
+            "let (p, mut q): (OsString, PathBuf) = start();",
+            "let p = OsString::new();\n    let p = root.clone();\n    let mut q = p;",
+        ] {
+            let found = in_test(&format!("{made}\n    {text}"));
+            assert_eq!(found.iter().map(|(_, rule)| *rule).collect::<Vec<_>>(), ["path-text"], "{made}");
+        }
+        let given = |ty: &str| {
+            hits_in(
+                "crates/x/src/tests.rs",
+                &format!("fn check(p: {ty}) {{\n    let mut q = p;\n    {text}\n}}\n#[test]\nfn t() {{\n    check(start());\n}}\n"),
+            )
+        };
+        assert_eq!(given("OsString"), []);
+        assert_eq!(given("PathBuf"), [(4, "path-text")]);
+    }
+
+    #[test]
+    fn path_text_follows_a_push_in_a_closure_that_runs() {
+        let text = "assert_eq!(link(&s), p.to_string_lossy());";
+        let after = |code: &str| in_test(&format!("let mut p = root.clone();\n    {code}\n    {text}"));
+        assert_eq!(after("let mut add = || p.push(\"main/b.png\");\n    add();"), [(6, "path-text")], "the closure runs");
+        assert_eq!(after("let _later = || p.push(\"main/b.png\");"), [], "the closure does not run");
+        assert_eq!(after("let _later = || { p.push(\"main/b.png\"); };"), [], "nor does one with braces");
+        assert_eq!(after("if deep { p.push(\"main/b.png\"); }"), [(5, "path-text")], "a push that can have run");
+        let set = "p = root.join(\"c.png\");";
+        let in_order = |first: &str, second: &str| after(&format!("let mut change = || {{ {first} {second} }};\n    change();"));
+        assert_eq!(in_order(set, "p.push(\"main/b.png\");"), [(6, "path-text")], "set, then pushed");
+        assert_eq!(in_order("p.push(\"main/b.png\");", set), [], "pushed, then set");
+        assert_eq!(in_order("let mut p = root.clone();", "p.push(\"main/b.png\");"), [], "a path of the closure");
+    }
+
+    /// A change of the `push` or of any call that runs it counts as a change of the hit.
+    #[test]
+    fn a_hit_depends_on_each_call_that_runs_the_push() {
+        let src = "#[test]\nfn t() {\n    let mut p = root.clone();\n    let mut outer = || {\n        let mut inner = ||\n            p.push(\"main/b.png\");\n        inner();\n    };\n    outer();\n    keep();\n    assert_eq!(link(&s), p.to_string_lossy());\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        let counted: Vec<usize> = (4..12).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(counted, [6, 7, 9, 11]);
+    }
+
+    /// Two paths of one `let`, and the text of the one with two names inside a longer condition.
+    #[test]
+    fn path_text_reports_a_path_of_a_tuple_in_a_status() {
+        let body = "let (document, image) = (root.join(\"card.vectorcraft\"), root.join(\"Links/pic.png\"));\n    \
+                    assert!(status.contains(refusal) && status.contains(&*image.to_string_lossy()), \"{status}\");\n    \
+                    assert!(status.contains(&*document.to_string_lossy()), \"{status}\");";
+        assert_eq!(in_test(body), [(4, "path-text")]);
     }
 
     #[test]

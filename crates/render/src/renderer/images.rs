@@ -632,8 +632,8 @@ impl Renderer {
 
     /// Name image `key` recoloured by `map` (its hash `hash`) as `derived` (the key the adjusted
     /// art's image takes): drawing `derived` draws the recoloured pixels, made when first drawn and
-    /// kept with the decoded images. Names past a limit drop the art made with them too, so it is
-    /// made again.
+    /// kept with the decoded images. Names stay for the whole frame, whose art uses them
+    /// ([`Self::trim_adjusted_names`]).
     pub(crate) fn adjusted_image(&mut self, key: &str, derived: String, hash: u64, map: &vectorcraft_effects::ColorMap) {
         if self.adjusts.contains_key(&derived) {
             return;
@@ -644,11 +644,35 @@ impl Renderer {
             (source_hash, hash).hash(&mut hasher);
             hasher.finish()
         });
-        if self.adjusts.len() >= 1024 {
+        self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
+    }
+
+    /// At the start of a frame, drop the names of recolored images when there are more than 1024, and
+    /// more than twice as many as the first frame after the last drop used. The art made with them goes
+    /// too, also the art made to measure objects for this frame, so what is still drawn is made again
+    /// with its names.
+    pub(crate) fn trim_adjusted_names(&mut self) {
+        const MOST: usize = 1024;
+        let names = self.adjusts.len();
+        let limit = *self.adjusts_limit.get_or_insert(names.saturating_mul(2));
+        if names > limit.max(MOST) {
             self.adjusts.clear();
             self.fx_arts.clear();
+            // `measured_bytes` counts the measured geometry of paths too, which holds no images and stays.
+            let freed: usize = self.measured.drain().map(|(_, m)| crate::lru::node_bytes(&m.1)).sum();
+            self.measured_bytes = self.measured_bytes.saturating_sub(freed);
+            self.adjusts_limit = None;
         }
-        self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
+    }
+
+    /// Whether `src`, the image a recolored one is made from, shows the missing-file placeholder: a
+    /// broken link looks broken whatever adjusts it. Asked when its pixels are drawn, and not when the
+    /// adjusted art is made, which is kept when the file loads under the same key.
+    fn stays_placeholder<'a>(&'a self, doc: &Document, mut src: &'a str) -> bool {
+        while let Some((inner, ..)) = self.adjusts.get(src) {
+            src = inner;
+        }
+        doc.images.get(src).is_some_and(|b| b.is_missing_placeholder())
     }
 
     /// The pixels of image `key` (`own`, the pixels an image holds itself, a blob of `doc`, or a
@@ -673,6 +697,9 @@ impl Renderer {
                     crate::paint::add_decode_failures(1);
                     return None;
                 };
+                if self.stays_placeholder(doc, &src) {
+                    return self.image_pixmap(doc, &src, None, embedded, grey, touch);
+                }
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;
                 let key = images::ImageKey { adjust: Some(hash), ..src_key };
                 match lookup(&key, touch) {
@@ -714,6 +741,9 @@ impl Renderer {
             }
             None => {
                 let (src, hash, _) = self.adjusts.get(key)?;
+                if self.stays_placeholder(doc, src) {
+                    return self.image_key(doc, src, None, embedded, grey);
+                }
                 let (src_key, size) = self.image_key(doc, src, None, embedded, false)?;
                 (images::ImageKey { adjust: Some(*hash), ..src_key }, size)
             }

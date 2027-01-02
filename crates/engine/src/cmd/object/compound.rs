@@ -1,4 +1,5 @@
 use super::{Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, PathData, Result, Session, Value, json, ok, selected_roots};
+use crate::cmd::ObjectKinds;
 use crate::cmd::intertwine::{fit_freed_wraps, joining_with_wraps_fitted};
 use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use craft_geom::SubPath;
@@ -639,8 +640,9 @@ pub fn selection_has_clipping_release_target(s: &Session) -> bool {
 /// [`selection_has_clipping_release_target`], with the reason when there is none.
 pub(crate) fn can_release_clipping_selection(s: &Session) -> std::result::Result<(), String> {
     let ids = selected_roots(s).map_err(|error| error.to_string())?;
-    let d = &s.doc().map_err(|error| error.to_string())?.doc;
-    if ids.iter().any(|id| releases_clipping_mask(d, *id)) { Ok(()) } else { Err("select a clip group".into()) }
+    let st = s.doc().map_err(|error| error.to_string())?;
+    let found = !st.touches_none(ObjectKinds::CLIPS | ObjectKinds::CLIPPING_PATH) && ids.iter().any(|id| releases_clipping_mask(&st.doc, *id));
+    if found { Ok(()) } else { Err("select a clip group".into()) }
 }
 
 fn releases_clipping_mask(d: &Document, id: NodeId) -> bool {
@@ -753,7 +755,8 @@ const NO_CLIP_EDIT_TARGETS: &str = "select a clip group with selectable targets"
 /// Checks whether the selection has a selectable clip target.
 pub(super) fn can_edit_clip(s: &Session, mask: bool) -> std::result::Result<(), String> {
     let st = s.doc().map_err(|err| err.to_string())?;
-    if s.any_selectable_given_id(clip_edit_candidates(&st.doc, &st.selection.objects, mask)) { Ok(()) } else { Err(NO_CLIP_EDIT_TARGETS.into()) }
+    let found = !st.touches_none(ObjectKinds::CLIP_GROUP) && s.any_selectable_given_id(clip_edit_candidates(&st.doc, &st.selection.objects, mask));
+    if found { Ok(()) } else { Err(NO_CLIP_EDIT_TARGETS.into()) }
 }
 
 /// Selects the clipping path (`mask`) or clipped contents of the nearest clip group for each selected object.

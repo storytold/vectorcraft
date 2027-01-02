@@ -343,8 +343,7 @@ pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
 /// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
 /// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
-/// The key of a framework component's own command, such as the raw develop dialog's rating keys 0 to 5, does nothing
-/// while that component is not shown or can't take it.
+/// The key of a framework component's own command does nothing while that component is not shown or can't take it.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     if app.menus.states.get(&fired.command).is_none() && engine_id(&fired.command.id).is_none() {
         return;
@@ -360,14 +359,22 @@ pub(crate) fn text_has_keys(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     WindowHost::of(ctx).typing() || app.session.tool_wants_text()
 }
 
-/// The engine's id of a framework edit command that no focused part took: Select All and Delete. Cut, Copy, Paste,
-/// Undo and Redo have the same id in both.
+/// The framework's edit commands whose app command has another id, each with that id. A press of their shortcut fires the
+/// framework's command, which the focused part takes, or else the app's command runs ([`run_fired`]). The framework's
+/// command has the app command's shortcuts ([`crate::type_editing::app_keys`]) and comes first in the window's keymap,
+/// which shows them for the app's command too ([`craft::keymap::Dispatch::App`]). Cut, Copy, Paste, Undo and Redo have the
+/// same id in both.
+pub(crate) const FRAMEWORK_EDITS: [(&str, &str); 2] = [("edit.select_all", "select.all"), ("edit.delete", "edit.clear")];
+
+/// The app's id of a framework edit command that no focused part took ([`FRAMEWORK_EDITS`]).
 pub(crate) fn engine_id(id: &str) -> Option<&'static str> {
-    match id {
-        "edit.select_all" => Some("select.all"),
-        "edit.delete" => Some("edit.clear"),
-        _ => None,
-    }
+    FRAMEWORK_EDITS.iter().find(|(framework, _)| *framework == id).map(|(_, app)| *app)
+}
+
+/// The framework's edit command that a press of the app command `id`'s shortcut fires in the window's keymap
+/// ([`FRAMEWORK_EDITS`]), `None` when the press fires the app command itself.
+pub(crate) fn framework_edit(id: &str) -> Option<&'static str> {
+    FRAMEWORK_EDITS.iter().find(|(_, app)| *app == id).map(|(framework, _)| *framework)
 }
 
 /// Once per pass: the returns of held tools that a gesture or a dialog deferred, and those of the settings that held

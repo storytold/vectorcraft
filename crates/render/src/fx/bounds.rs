@@ -71,6 +71,10 @@ struct SymbolExtent {
 
 struct OutputWork {
     remaining: std::cell::Cell<usize>,
+    /// How many copies the plain grids in placed files can still make to be measured.
+    copies: std::cell::Cell<usize>,
+    /// Measure the placements in the fallback for a placed file by the extents of their art, as when none remain.
+    by_extent: std::cell::Cell<bool>,
     depth: std::cell::Cell<usize>,
     placed_prefix: std::cell::RefCell<String>,
     placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
@@ -91,6 +95,8 @@ impl OutputWork {
     fn new(remaining: usize) -> Self {
         Self {
             remaining: std::cell::Cell::new(remaining),
+            copies: std::cell::Cell::new(vectorcraft_doc::live::max_generated()),
+            by_extent: std::cell::Cell::new(false),
             depth: std::cell::Cell::new(0),
             placed_prefix: Default::default(),
             placed: Default::default(),
@@ -115,6 +121,11 @@ impl OutputWork {
         let out = measure();
         self.letters.set(letters);
         out
+    }
+
+    /// Whether a placement counts by the extent of its art instead of by its frame.
+    fn counts_by_extent(&self) -> bool {
+        self.by_extent.get() || self.remaining.get() == 0
     }
 
     /// How many of the first members of group `n` are left out as the original shapes of a Shaper group.
@@ -1993,6 +2004,7 @@ pub(crate) fn export_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect
     sharing_live_brushes(|| output_bounds(symbols, n, &work))
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// How many objects the measure under way can still make to find the brush art in live objects, or
     /// `None` outside one. It starts at [`PLACEMENTS`]. A copy in a repeat takes a group and the objects
@@ -2790,7 +2802,14 @@ fn measured_cull_bounds_in(
             // Placed files can repeat nested placements as symbol definitions can.
             let Some(left) = work.remaining.get().checked_sub(1) else { return cull_bounds_in(symbols, n, after_reshape, brush, false, work) };
             work.remaining.set(left);
-            let source = p.art_in(n, Some(symbols.document()));
+            // The effects in the file's art reach as far as the placement scales them. Past the limit for the
+            // copies of its grids, the extent of the file's art stands for them.
+            let Some(source) = effects::placed_art_as_drawn(symbols.document(), n, p, &work.copies) else {
+                let outer = work.by_extent.replace(true);
+                let bounds = placed_fallback_bounds(symbols, n, p, after_reshape, brush, work);
+                work.by_extent.set(outer);
+                return bounds;
+            };
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {
@@ -2816,8 +2835,8 @@ fn measured_cull_bounds_in(
                 source.iter().fold(None, |acc, c| craft_geom::union_opt(acc, inner(c)))
             }
         }
-        NodeKind::PlacedDocument(p) if work.remaining.get() == 0 => placed_fallback_bounds(symbols, n, p, after_reshape, brush, work),
-        NodeKind::SymbolInstance { .. } if work.remaining.get() == 0 => symbol_fallback_bounds(symbols, n, after_reshape, brush, work),
+        NodeKind::PlacedDocument(p) if work.counts_by_extent() => placed_fallback_bounds(symbols, n, p, after_reshape, brush, work),
+        NodeKind::SymbolInstance { .. } if work.counts_by_extent() => symbol_fallback_bounds(symbols, n, after_reshape, brush, work),
         _ if has_fx(n) => visual_bounds_in(symbols, n, work.drawn),
         _ if stages_art(n)
             && let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
@@ -4082,6 +4101,7 @@ const ALL_ART: Rect = {
     Rect::new(-far, -far, far, far)
 };
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// How many objects the measure under way can still make ([`MAX_MEASURED_ART`]), or `None`
     /// outside one.
@@ -5969,12 +5989,9 @@ mod tests {
         }
     }
 
-    /// The type in the art of an inline graphic places its Rasterize image within the limits with the
-    /// images around the type that shows the graphic. With eight around it, a Transform effect enlarges
-    /// the image and the room in it. With nine, it enlarges the art, and the room keeps its size.
-    #[test]
-    fn the_bounds_of_an_inline_graphics_image_count_the_images_around_its_type() {
-        let mut doc = Document::new(400.0, 400.0);
+    /// Type that shows a new symbol of `doc` as an inline graphic: a letter with a Rasterize image and room in it, which a
+    /// Transform effect enlarges.
+    fn badge_in_type(doc: &mut Document) -> Node {
         let mut badge = plain_type(1, "A");
         badge.appearance.effects = vec![
             Effect { id: "rasterize".into(), params: json!({"addAround": 100}), visible: true },
@@ -5986,7 +6003,16 @@ mod tests {
         let style = t.runs[0].style.clone();
         t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Badge"), style)];
         t.cached_bounds = None;
+        shown
+    }
 
+    /// The type in the art of an inline graphic places its Rasterize image within the limits with the
+    /// images around the type that shows the graphic. With eight around it, a Transform effect enlarges
+    /// the image and the room in it. With nine, it enlarges the art, and the room keeps its size.
+    #[test]
+    fn the_bounds_of_an_inline_graphics_image_count_the_images_around_its_type() {
+        let mut doc = Document::new(400.0, 400.0);
+        let shown = badge_in_type(&mut doc);
         let symbols = doc.symbol_boxes();
         let measured = |images: usize| {
             let mut n = shown.clone();
@@ -6035,6 +6061,108 @@ mod tests {
         assert_eq!([eight, again], [none, none]);
         assert!(eight.width() > nine.width() + 1.0, "the room is enlarged with the image: {eight:?}, {nine:?}");
         assert_eq!(work.placed.borrow().len(), 3);
+    }
+
+    /// A page of `width` by `height` points, placed by `xf` under `key`.
+    fn placed_page(key: &str, (width, height): (f64, f64), xf: Affine) -> vectorcraft_doc::PlacedDocument {
+        vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new(format!("{key}.vectorcraft")),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width,
+            height,
+            xf,
+            placement: Default::default(),
+        }
+    }
+
+    /// A reflected placed file of 120 by 100 points, kept with `doc`, whose art is a grid of four copies and `more`. `file`
+    /// has the resources of `more`.
+    fn placed_grid(doc: &mut Document, file: Document, more: Option<Node>) -> Node {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        let tile = Node::path(NodeId(1), shapes::rectangle(Rect::new(25.0, 25.0, 47.0, 34.0)), look);
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(tile)], 12.0, 8.0);
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (2, 2);
+        let placed = placed_page("grid-copies", (120.0, 100.0), Affine::translate((160.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0));
+        let grid = Node::new(NodeId(11), NodeKind::Repeat(grid));
+        let art = Node::group(NodeId(12), std::iter::once(grid).chain(more).map(Arc::new).collect());
+        doc.keep_placed_read(&placed, Arc::new(b"grid copies".to_vec()), (file, art, Rect::new(0.0, 0.0, 120.0, 100.0)));
+        Node::new(NodeId(13), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+
+    /// The plain grids of placed files share one limit for the copies that measuring makes of them. A placement
+    /// past it is measured by the box and the extent of its file, which hold what it draws.
+    #[test]
+    fn the_copies_of_placed_grids_are_measured_within_one_limit() {
+        let mut doc = Document::new(400.0, 400.0);
+        let n = placed_grid(&mut doc, Document::new(120.0, 100.0), None);
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let measured = |work: &OutputWork| cull_bounds_in(&symbols, &n, true, false, true, work).expect("the grid is drawn");
+
+        // Reflected, the copies lie at x 79 to 135.
+        let work = OutputWork::new(OUTPUT_PLACEMENTS);
+        let room = work.copies.get();
+        let drawn = measured(&work);
+        assert!((drawn.x0 - 79.0).abs() < 1.0 && (drawn.x1 - 135.0).abs() < 1.0, "{drawn:?}");
+        let taken = room - work.copies.get();
+        assert!(taken > 0, "the copies come off the limit");
+
+        work.copies.set(2 * taken - 1);
+        assert_eq!(measured(&work), drawn, "the first placement has room");
+        let past = measured(&work);
+        assert_eq!((past.union(drawn), work.copies.get()), (past, 0), "the second has none: {past:?}");
+        assert!(past.width() > 110.0, "its box is measured: {past:?}");
+    }
+
+    /// The extent of a placed file past the limit for copies holds what a file placed in it paints past its page, also while
+    /// there is room for placements.
+    #[test]
+    fn a_placed_file_past_the_limit_for_copies_keeps_the_paint_of_the_file_in_it() {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        let tall = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 300.0)), look);
+        let inner = placed_page("inner", (40.0, 20.0), Affine::IDENTITY);
+        // The key that the file has as a part of the other one.
+        let nested = placed_page(&format!("{}grid-copies/inner", vectorcraft_doc::placed_document::RESOURCE_PREFIX), (40.0, 20.0), Affine::IDENTITY);
+
+        let mut doc = Document::new(400.0, 400.0);
+        doc.keep_placed_read(&nested, Arc::new(b"tall".to_vec()), (Document::new(40.0, 20.0), tall, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let shown = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
+        let n = placed_grid(&mut doc, Document::new(120.0, 100.0), Some(shown));
+        let _reads = doc.use_prepared_placed_reads();
+        for placements in [1, 2, OUTPUT_PLACEMENTS] {
+            let work = OutputWork::new(placements);
+            work.copies.set(0);
+            let bounds = cull_bounds_in(&doc.symbol_boxes(), &n, true, false, true, &work).expect("the file is drawn");
+            assert!((bounds.y1 - 300.0).abs() < 1e-6, "room for {placements} placements: {bounds:?}");
+        }
+    }
+
+    /// The extent of a placed file past the limit for copies holds the Rasterize image of an inline graphic in it, which
+    /// reaches past the type and the page, while there is room for placements.
+    #[test]
+    fn a_placed_file_past_the_limit_for_copies_keeps_the_images_of_its_inline_graphics() {
+        let mut file = Document::new(120.0, 100.0);
+        let shown = badge_in_type(&mut file);
+        let NodeKind::Text(t) = &shown.kind else { panic!("type") };
+        let image = inline_image_bounds(&file.symbol_boxes(), &shown, t, true, &OutputWork::measuring(false)).expect("the graphic is drawn");
+
+        let mut doc = Document::new(400.0, 400.0);
+        let n = placed_grid(&mut doc, file, Some(shown));
+        let NodeKind::PlacedDocument(p) = &n.kind else { panic!("a placed document") };
+        let image = p.xf.transform_rect_bbox(image);
+        assert!(image.height() > 200.0, "premise: the image reaches past the page: {image:?}");
+
+        let _reads = doc.use_prepared_placed_reads();
+        let work = OutputWork::new(OUTPUT_PLACEMENTS);
+        work.letters.set(true);
+        work.copies.set(0);
+        let bounds = cull_bounds_in(&doc.symbol_boxes(), &n, true, false, true, &work).expect("the file is drawn");
+        assert!(bounds.inflate(1e-6, 1e-6).contains_rect(image), "{bounds:?}, {image:?}");
     }
 
     /// The box of what a live object draws takes in the art that a layer in it whose Preview is off

@@ -329,6 +329,14 @@ impl ImageBlob {
         self.proxy.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.bytes))
     }
 
+    /// Are the bytes the preview, and that preview [`missing_placeholder`] or
+    /// [`see_through_placeholder`] (an importer had no pixels for the linked file)?
+    pub fn is_missing_placeholder(&self) -> bool {
+        static PLACEHOLDERS: std::sync::LazyLock<[Option<Vec<u8>>; 2]> =
+            std::sync::LazyLock::new(|| [missing_placeholder(), see_through_placeholder()]);
+        self.is_proxy() && PLACEHOLDERS.iter().flatten().any(|p| p == self.bytes.as_slice())
+    }
+
     /// Does a colorize paint ([`crate::NodeExtras::colorize`]) show on these bytes? Not while
     /// they are a preview whose pixels aren't grayscale, such as [`missing_placeholder`]: until
     /// the file is relinked the image shows the preview as it is, and keeps the paint.
@@ -408,17 +416,10 @@ fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
 }
 
 impl Document {
-    /// Visit every image object: in the layers, then in symbol definitions and pattern swatches,
-    /// then in [`Document::mounted_art`], opacity-mask art included.
+    /// Visit every image object in the art of the document ([`Self::art_roots`]), opacity-mask art
+    /// included.
     pub fn visit_images<'a>(&'a self, mut f: impl FnMut(&'a Node, &'a ImageObject)) {
-        let roots = self
-            .layers
-            .iter()
-            .chain(self.symbols.iter().map(|s| &s.art))
-            .chain(self.graph_designs.iter().map(|g| &g.art))
-            .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .chain(self.mounted_art.iter().map(|(n, _)| n));
-        for root in roots {
+        for root in self.art_roots() {
             walk_all(root, &mut |n| {
                 if let NodeKind::Image(im) = &n.kind {
                     f(n, im);
@@ -427,23 +428,27 @@ impl Document {
         }
     }
 
-    /// The keys of image blobs only linked images (or placed documents, always linked) show: what a save writes as their preview.
+    /// The keys of image blobs only linked images (or placed documents, always linked) show: what a save writes as
+    /// their preview. An image whose only links are in the original of the pattern being edited is not among them:
+    /// opening a file reads the links of the stored art ([`Self::visit_stored`]), which that original is not in, so
+    /// a save keeps the image whole.
     pub fn linked_only_images(&self) -> BTreeSet<String> {
         if self.images.values().all(|b| b.proxy.is_none()) {
             return BTreeSet::new();
         }
-        // Per key: (shown linked, shown embedded).
+        // Per key: (shown linked in the stored art, shown embedded anywhere).
         let mut uses: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+        self.visit_stored(|n, _| match &n.kind {
+            NodeKind::Image(im) if im.link.is_some() => uses.entry(im.key.as_str()).or_default().0 = true,
+            // A placed document saves its file's preview the same way.
+            NodeKind::PlacedDocument(p) => uses.entry(p.key.as_str()).or_default().0 = true,
+            _ => {}
+        });
         self.visit_images(|_, im| {
-            let u = uses.entry(im.key.as_str()).or_default();
-            if im.link.is_some() {
-                u.0 = true;
-            } else {
-                u.1 = true;
+            if im.link.is_none() {
+                uses.entry(im.key.as_str()).or_default().1 = true;
             }
         });
-        // A placed document saves its file's preview the same way.
-        self.visit_placed(|_, p| uses.entry(p.key.as_str()).or_default().0 = true);
         uses.into_iter().filter(|(_, (linked, embedded))| *linked && !embedded).map(|(k, _)| k.to_string()).collect()
     }
 }
@@ -545,9 +550,8 @@ impl Align {
 }
 
 impl Document {
-    /// Rewrite linked file locations in both raster images and placed VectorCraft documents,
-    /// including those inside symbols, patterns, opacity masks and [`Document::mounted_art`]. Used to
-    /// make packages portable.
+    /// Rewrite linked file locations in both raster images and placed VectorCraft documents, in all the
+    /// art of the document ([`Self::art_roots`]) and its opacity masks. Used to make packages portable.
     pub fn update_links(&mut self, mut f: impl FnMut(&mut LinkInfo)) {
         self.update_links_with_keys(|_, link| f(link));
     }
@@ -573,14 +577,7 @@ impl Document {
                 walk(child, f);
             }
         }
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
-            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
-        for root in roots {
+        for root in self.art_roots_mut() {
             walk(root, &mut f);
         }
     }
@@ -636,14 +633,7 @@ impl Document {
                 }
             }
         }
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
-            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
-        for root in roots {
+        for root in self.art_roots_mut() {
             update(root, &pick, &mut f);
         }
     }
@@ -674,15 +664,7 @@ impl Document {
                 update(c, pick, f);
             }
         }
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
-            .chain(self.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art))
-            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
-        for root in roots {
+        for root in self.art_roots_mut() {
             update(root, &pick, &mut f);
         }
     }
@@ -753,6 +735,40 @@ mod tests {
         let mut same = d.clone();
         same.update_links_where(|_| false, |_| {});
         assert!(Arc::ptr_eq(&same.layers[0], &d.layers[0]));
+    }
+
+    /// A save keeps the original of a pattern that is being edited. A save leaves out the file of an image that other
+    /// art links and the original links too, but not that of an image that the original embeds or that only the
+    /// original links. The links in the original are rewritten with the others.
+    #[test]
+    fn images_and_links_in_the_original_of_an_edited_pattern_count() {
+        let mut tile = Document::new(10.0, 10.0);
+        image(&mut tile, "photo", None);
+        image(&mut tile, "grain", Some(LinkInfo::new("/art/grain.png")));
+        image(&mut tile, "paper", Some(LinkInfo::new("/art/paper.png")));
+        let original = Some(crate::PatternDef::new("Tile", tile.layers[0].children().unwrap().to_vec()));
+        let mut d = Document::new(10.0, 10.0);
+        image(&mut d, "photo", Some(LinkInfo::new("/art/photo.png")));
+        image(&mut d, "paper", Some(LinkInfo::new("/art/paper.png")));
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original });
+        for key in ["photo", "grain", "paper"] {
+            let blob = ImageBlob { proxy: Some(Arc::new(vec![0])), ..ImageBlob::new("image/png", vec![1, 2]) };
+            d.images.insert(key.into(), blob);
+        }
+        assert_eq!(d.linked_only_images(), ["paper".to_owned()].into());
+
+        let paths = |d: &Document| {
+            let mut paths = vec![];
+            d.visit_images(|_, im| paths.extend(im.link.as_ref().map(|l| l.path.clone())));
+            paths
+        };
+        let moved = |l: &mut LinkInfo| l.path = l.path.replace("/art/", "/new/");
+        let [mut all, mut picked] = [d.clone(), d.clone()];
+        all.update_links(moved);
+        picked.update_links_where(|l| l.path.starts_with("/art/"), moved);
+        for (d, folder) in [(&d, "/art"), (&all, "/new"), (&picked, "/new")] {
+            assert_eq!(paths(d), ["paper", "photo", "paper", "grain"].map(|name| format!("{folder}/{name}.png")));
+        }
     }
 
     #[test]

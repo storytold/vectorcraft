@@ -529,6 +529,7 @@ impl ImageBlob {
     }
 
     fn read_separated(&self, cancellable: bool) -> Result<Option<Arc<Separated>>, TooLarge> {
+        // Not carried: a cache, which costs only time where it is empty.
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }

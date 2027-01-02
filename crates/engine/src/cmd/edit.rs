@@ -1287,6 +1287,7 @@ pub(crate) fn selection_roots(st: &crate::DocState) -> Vec<NodeId> {
 /// held weakly, so its address is not reused while it is kept, and an edit in place moves it.
 type KeptRoots = Option<(std::sync::Weak<Document>, Vec<NodeId>, Vec<NodeId>)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static ROOTS: std::cell::RefCell<KeptRoots> = const { std::cell::RefCell::new(None) };
 }

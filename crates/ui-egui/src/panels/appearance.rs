@@ -793,7 +793,8 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
 
 /// Whether a selected object, or the compound path holding it, has more than a basic appearance to reduce.
 fn any_subject_needs_reduction(app: &VectorcraftApp) -> bool {
-    app.session.appearance_selection().any(|n| !n.appearance.is_basic())
+    let all_basic = app.session.active().is_some_and(|st| st.draws_own_stacks() && st.selects_none(vectorcraft_engine::cmd::ObjectKinds::NOT_BASIC));
+    !all_basic && app.session.appearance_selection().any(|n| !n.appearance.is_basic())
 }
 
 /// Applies what the rows' parts did: links, swatches, weights and inline editor edits.

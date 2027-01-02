@@ -167,10 +167,11 @@ fn length_is_asserted(m: &[u8], (from, to): (usize, usize), count: i128, is_leng
     })
 }
 
-/// Whether each build with the code at `pos` has the declaration at `at`: no `cfg` covers only the declaration.
-fn is_there(file: &File, at: usize, pos: usize) -> bool {
+/// Whether each build with the code at `pos` also has the code at `at`: every `cfg` of the code at `at` has the predicate
+/// of one that covers the code at `pos`. Two statements with a `#[cfg(unix)]` each are in the same builds.
+pub(super) fn is_there(file: &File, at: usize, pos: usize) -> bool {
     let here = cfgs_at(&file.cfgs, pos);
-    cfgs_at(&file.cfgs, at).iter().all(|gate| here.contains(gate))
+    cfgs_at(&file.cfgs, at).iter().all(|(gate, ..)| here.iter().any(|(own, ..)| own == gate))
 }
 
 /// Whether no build has both the declaration at `at` and the code at `pos`, because one of them has a `cfg` of `x`
@@ -272,7 +273,7 @@ fn qualifies(file: &File, pos: usize, own: &str) -> bool {
 }
 
 /// Whether `path` before the name at `pos` (`super`, `Kind`, `crate::names`) leads to the item declared at `at`.
-fn leads_to(file: &File, path: &str, at: usize, pos: usize) -> bool {
+pub(super) fn leads_to(file: &File, path: &str, at: usize, pos: usize) -> bool {
     let m = &file.m;
     let names = |at| inline_module_blocks(m, at).into_iter().map(|(_, name)| String::from_utf8_lossy(name).into_owned()).collect::<Vec<_>>();
     let modules = names(at);

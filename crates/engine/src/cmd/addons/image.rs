@@ -18,7 +18,7 @@ pub(crate) use mask::{
 use std::collections::{HashMap, HashSet};
 
 use super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process};
-use super::super::{CommandSpec, Result, Session, bad, checked_ids_param, cmd};
+use super::super::{CommandSpec, ObjectKinds, Result, Session, bad, checked_ids_param, cmd};
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageBlob, ImageObject, NodeId, NodeKind};
@@ -149,6 +149,8 @@ fn targets(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
             return Err(bad(cmd, format!("object {} is not an image", id.0)));
         }
         ids
+    } else if st.selects_none(ObjectKinds::IMAGE) {
+        vec![]
     } else {
         st.selection.objects.iter().copied().filter(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_)))).collect()
     };
