@@ -181,11 +181,19 @@ impl Brushes {
 
     /// Compare document brush `kept` with library brush `name` by definition when both exist,
     /// or by name when either is missing. A document brush that can't be read matches no brush
-    /// that the library has.
+    /// that the library has. One whose strokes vary differently matches only when no brush of the
+    /// document varies as the library's does ([`Self::varies_best`]).
     fn matches_name(&self, kept: &str, name: &str) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
         let ours = self.ours.iter().position(|b| b.name == kept);
-        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def))
+        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def) && self.varies_best(i, def))
+    }
+
+    /// Whether the random variation of document brush `i`, which matches library brush `def`, starts from the
+    /// same name as that of `def`, or that of no other matching brush does.
+    fn varies_best(&self, i: usize, def: &Brush) -> bool {
+        let seed = self.seed_of(&def.name);
+        !def.varies_by_name() || self.seeds[i] == seed || !(0..self.ours.len()).any(|j| self.seeds[j] == seed && self.is_at(j, def))
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same

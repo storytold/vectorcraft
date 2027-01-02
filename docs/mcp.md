@@ -14739,7 +14739,8 @@ use (a tile that comes in names each brush as the document does). If a matching 
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
 document already has under any name is used as it is, with the random placement it has in the document. When the document
 has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the
-same name when none has it. An incoming brush gets a number when its name belongs to a different brush or is referenced
+same name when none has it. A style or pattern of the document that uses another of these brushes is then a different
+one, so the library's comes in beside it. An incoming brush gets a number when its name belongs to a different brush or is referenced
 by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
 unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.

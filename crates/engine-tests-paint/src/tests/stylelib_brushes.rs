@@ -238,6 +238,43 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     }
 }
 
+/// A style or a pattern tile of the document whose brush has another random variation than the library's is another one
+/// while the document has a brush with the same variation. Without such a brush it is used again.
+#[test]
+fn a_library_style_is_not_an_own_style_with_another_random_variation() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+    let data = saved(&mut source, &["Inked", "Hatched"]);
+
+    for (quill_seed, existing, added) in [("Nib", json!([]), json!(["Inked 2", "Hatched 2"])), ("Other", json!(["Inked", "Hatched"]), json!([]))] {
+        let mut target = session();
+        nib(&mut target, "Nib", 28.0);
+        nib(&mut target, "Quill", 28.0);
+        brushed_style(&mut target, "Inked", "Nib");
+        tiled_style(&mut target, "Hatched", "Hatch", "Nib");
+        let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
+        vectorcraft_brush::set_seed_name(d, "Nib", "Pen");
+        vectorcraft_brush::set_seed_name(d, "Quill", quill_seed);
+        let brushes = vectorcraft_brush::library(doc(&target));
+        let library = loaded(&mut target, &data);
+        let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+        assert_eq!((&r["existing"], &r["added"]), (&existing, &added), "Quill varies from {quill_seed}");
+        assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib"));
+        assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Nib".to_string())));
+        assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);
+        if quill_seed == "Nib" {
+            assert_eq!(style_brush(&target, "Inked 2").as_deref(), Some("Quill"));
+            assert_eq!(tile_brush(&target, "Hatched 2"), ("Hatch 2".to_string(), Some("Quill".to_string())));
+            let steps = undo_len(&target);
+            let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+            assert_eq!((&again["existing"], &again["added"]), (&json!(["Inked 2", "Hatched 2"]), &json!([])));
+            assert_eq!(undo_len(&target), steps);
+        }
+    }
+}
+
 /// A style library file records the name that a brush's random variation starts from, and only for the brushes that
 /// its styles use. A style that is added from it gets the brush with that name, or the document's own brush with the
 /// same definition and the same start.

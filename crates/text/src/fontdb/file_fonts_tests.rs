@@ -119,6 +119,39 @@ fn metadata_and_forged_internal_family_do_not_authorize_global_faces() {
     assert!(db.file_faces(first_text(&invalid)).is_empty());
 }
 
+/// Text gets its font below 40 levels of opacity masks that two objects share at each level, and the objects go on
+/// sharing the masks. Art without such text stays the same art.
+#[test]
+fn text_in_deeply_shared_opacity_masks_gets_its_font() {
+    const LEVELS: u64 = 40;
+    let db = FontDb::with_font_dirs(vec![]);
+    let deep = |mut art: Node| {
+        for id in (0..LEVELS).map(|level| 200 + 3 * level) {
+            let mask = vectorcraft_doc::OpacityMask::new(art, true);
+            let owners = [id + 1, id + 2].map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())))));
+            art = Node::group(NodeId(id), owners.into());
+        }
+        Arc::new(art)
+    };
+    let mut doc = document("carried", blob(500.0));
+    let text = doc.layers.pop().unwrap();
+    doc.layers.push(deep(Node::group(NodeId(101), vec![])));
+    let plain = doc.layers.last().unwrap().clone();
+    doc.layers.push(deep((*text).clone()));
+    assert_eq!(db.bind_document_file_fonts(&mut doc), Vec::<String>::new());
+
+    assert!(Arc::ptr_eq(&doc.layers[doc.layers.len() - 2], &plain));
+    let mut art = doc.layers.last().unwrap();
+    for level in 0..LEVELS {
+        let [first, second] = [0, 1].map(|i| &art.children().unwrap()[i].extras().mask.as_ref().unwrap().art);
+        assert!(Arc::ptr_eq(first, second), "level {level}");
+        art = first;
+    }
+    let NodeKind::Text(bound) = &art.kind else { panic!("the text at the bottom") };
+    let face = db.file_faces(bound)[0].clone().unwrap();
+    assert_eq!(face.file_data(), doc.images["carried"].bytes.as_slice());
+}
+
 #[test]
 fn only_fonts_referenced_by_active_runs_consume_allowance() {
     let db = FontDb::with_font_dirs(vec![]);
