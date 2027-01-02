@@ -517,9 +517,10 @@ fn new_pixels_in_stored_brush_art_that_a_mask_cannot_hide_give_a_warning() {
     }
 }
 
-/// Unembed to a file of other pixels makes the mask again. An image cropped to hidden pixels alone
-/// then shows them, as a mask can't hide every pixel, and the reply says so. Unembed to a folder says
-/// so too: the file of an image with an EXIF orientation has none, and the image is too large to mask.
+/// Unembed to a WebP file makes the mask again, as the image then has that file's bytes. An image
+/// cropped to hidden pixels alone shows them, as a mask can't hide every pixel, and the reply says so.
+/// Unembed to a folder says so too: the file of an image with an EXIF orientation has none, and the
+/// image is too large to mask.
 #[test]
 fn unembedding_pixels_that_a_mask_cannot_hide_again_gives_a_warning() {
     let (mut s, id) = open(&png(on_color([0, 255, 0])));
@@ -527,7 +528,7 @@ fn unembedding_pixels_that_a_mask_cannot_hide_again_gives_a_warning() {
     s.execute("object.cropImage", &json!({"rect": [0, 0, 2, 2]})).unwrap();
     assert_eq!(drawn(doc(&s), id, 1, 1)[3], 0, "only hidden pixels are left");
     let dir = crate::tests_links::Folder::new("color-mask-unembed");
-    let r = s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("green.bmp")})).unwrap();
+    let r = s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("green.webp")})).unwrap();
     assert_eq!(r["warnings"], json!([MASK_NOT_MADE]), "{r}");
     assert_eq!(drawn(doc(&s), id, 1, 1), [0, 255, 0, 255]);
 

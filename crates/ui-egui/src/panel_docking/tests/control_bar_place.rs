@@ -47,7 +47,7 @@ fn bounds(h: &Harness, role: egui::accesskit::Role, name: &str) -> Rect {
 }
 
 fn bar(h: &Harness) -> Rect {
-    bounds(h, egui::accesskit::Role::Toolbar, "Control")
+    bounds(h, egui::accesskit::Role::Group, "Control")
 }
 
 /// Clicks `row` in the bar's panel menu. Panels have a button of the same name; the bar's is level with its grip.

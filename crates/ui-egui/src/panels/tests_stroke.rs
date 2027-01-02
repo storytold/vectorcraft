@@ -116,10 +116,10 @@ fn a_number_typed_in_a_stroke_field_is_one_undo_step() {
     }
 }
 
-/// Escape in a number field takes the typed number back from new art's stroke. An option that a command sets on that
-/// stroke while the number is typed stays.
+/// A command that sets an option of new art's stroke while a number is typed ends the edit: the number and the option
+/// both stay, and Escape takes neither back. The next number typed starts from that stroke, and Escape puts it back.
 #[test]
-fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
+fn an_option_set_on_new_art_ends_the_edit_of_a_stroke_field() {
     for (name, read) in NUMBER_FIELDS {
         let (mut app, ..) = two_lines();
         run(&mut app, "select.none", json!({}));
@@ -127,15 +127,22 @@ fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
         run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
         let before = app.session.new_art_stroke();
         let mut p = Panel::new(app, stroke::show);
-        p.click_role(name, Role::SPIN_BUTTON);
-        p.key(Key::A, Modifiers::COMMAND);
-        p.type_text("25");
-        assert_eq!(read(&p.app().session.new_art_stroke()), Some(25.0), "{name}: typed");
+        let type_number = |p: &mut Panel, number: &str| {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(Key::A, Modifiers::COMMAND);
+            p.type_text(number);
+            read(&p.app().session.new_art_stroke())
+        };
+        assert_eq!(type_number(&mut p, "25"), Some(25.0), "{name}: typed");
         p.app().run("stroke.set", json!({"cap": "round"})).unwrap();
+        let with_cap = p.app().session.new_art_stroke();
+        assert_ne!(with_cap.cap, before.cap, "{name}: the cap set while the number was typed");
         p.key(Key::Escape, Modifiers::NONE);
-        let after = p.app().session.new_art_stroke();
-        assert_eq!(read(&after), read(&before), "{name}: Escape");
-        assert_ne!(after.cap, before.cap, "{name}: the cap set while the number was typed");
+        assert_eq!(p.app().session.new_art_stroke(), with_cap, "{name}: Escape after the command");
+
+        assert_eq!(type_number(&mut p, "40"), Some(40.0), "{name}: typed again");
+        p.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(p.app().session.new_art_stroke(), with_cap, "{name}: Escape after the second number");
     }
 }
 
