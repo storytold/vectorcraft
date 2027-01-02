@@ -555,7 +555,8 @@ thread_local! {
 
 /// Until it is dropped, each image of raster effects made on this thread starts on a whole pixel, counted from the
 /// document's origin at the resolution of the image. The images of copies then share one pixel grid. At 72 ppi it is
-/// the grid of the canvas at 100 %, so a hard edge covers as much of each pixel as it does there.
+/// the grid of the page at 100 %, so a hard edge covers as much of each pixel as in an export at that size. Both draw
+/// edges at several times the size, which rounds them to parts of a pixel.
 #[must_use = "it counts only while it is held"]
 pub(super) struct OnWholePixels(bool);
 

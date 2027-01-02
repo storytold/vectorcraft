@@ -6,7 +6,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, PatternDef, St
 use vectorcraft_render::Rendered;
 use vectorcraft_render::effects::new_effect;
 
-use super::expand_knockout::{cast_shadow, differing, made, node, render, run, select, session, square};
+use super::expand_knockout::{cast_shadow, differing, expand, made, node, render, run, select, session, square};
 use crate::*;
 
 /// The commands that make plain art of an object with effects.
@@ -97,10 +97,19 @@ fn each_copy_of_an_object_keeps_its_shadow_on_the_copies_under_it() {
     }
 }
 
+/// The artboard on white with its edges drawn at four times the size, as in an export at 72 ppi. An image shows each of
+/// its pixels as it is, without smoothing between them.
+fn exported(s: &Session) -> Rendered {
+    let white = Some([255, 255, 255, 255]);
+    let opts = vectorcraft_render::RenderOptions { background: white, supersample: true, smooth_images: false, ..Default::default() };
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
+}
+
 /// The copy is scaled and moved by parts of a point, so the edges of its hard shadow cover parts of pixels. The
-/// image of each shadow starts on a whole pixel, and at 72 ppi it covers the same part of each as the canvas.
+/// image of each shadow starts on a whole pixel, and at 72 ppi it covers the same part of each as the live shadow does
+/// in an export.
 #[test]
-fn shadows_of_copies_cover_the_same_parts_of_pixels_as_on_the_canvas() {
+fn shadows_of_copies_cover_the_same_parts_of_pixels_as_in_an_export() {
     for (kind, on_fill) in [("path", false), ("path", true), ("compound path", false), ("compound path", true), ("type", false)] {
         let what = format!("{kind}, shadow of the fill {on_fill}");
         let mut s = session();
@@ -109,7 +118,7 @@ fn shadows_of_copies_cover_the_same_parts_of_pixels_as_on_the_canvas() {
         apply_effect(&mut s, id, item, "stylize.dropShadow", hard_shadow());
         let parts = json!({"scaleH": 151, "scaleV": 151, "moveH": 20.3, "moveV": 5.3, "copies": 1});
         apply_effect(&mut s, id, None, "distort.transform", parts);
-        let before = render(&s);
+        let before = exported(&s);
         for command in EXPAND {
             select(&mut s, &[id]);
             run(&mut s, command, json!({}));
@@ -121,8 +130,8 @@ fn shadows_of_copies_cover_the_same_parts_of_pixels_as_on_the_canvas() {
             });
             assert_eq!(starts.len(), 2, "{what}: {command} makes an image for each shadow");
             assert!(starts.iter().all(|at| at.x.fract() == 0.0 && at.y.fract() == 0.0), "{what}: {command}: the images start at {starts:?}");
-            let off = differing(&before, &render(&s));
-            assert_eq!(off, 0, "{what}: {command}: {off} pixels off the canvas");
+            let off = differing(&before, &exported(&s));
+            assert_eq!(off, 0, "{what}: {command}: {off} pixels off the export");
             undo(&mut s);
         }
     }
@@ -275,7 +284,7 @@ fn an_object_of_any_kind_keeps_one_image_below_its_copies_on_a_white_background(
             let live = render(&s);
             let fallen = changed_paint(&plain, &live);
             assert!(fallen > 100, "{what}: the canvas draws a shadow on the copy under it: {fallen} pixels");
-            run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+            expand(&mut s, id);
             let (art, shown) = (node(&s, id), render(&s));
             if mode == "multiply" {
                 let off = far_apart(&live, &shown);
@@ -325,7 +334,7 @@ fn the_shadow_of_an_upper_stroke_hides_no_paint_of_its_object_on_a_white_backgro
         }
         let fallen = changed_paint(&plain, &render(&s));
         assert!(fallen > 100, "{what}: the canvas draws the shadow on the paint under the stroke: {fallen} pixels");
-        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        expand(&mut s, id);
         let (art, shown) = (node(&s, id), render(&s));
         assert_eq!(images_in(&art), 1, "{what}: one image");
         assert!(matches!(lowest(&art).kind, NodeKind::Image(_)), "{what}: the image lies below the object");
@@ -407,7 +416,7 @@ fn blurred_copies_share_one_image_on_a_white_background() {
         apply_effect(&mut s, id, None, "blur.gaussian", json!({"radius": 4}));
         copy(&mut s, id, 20, 5);
         let live = render(&s);
-        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        expand(&mut s, id);
         assert_eq!(images_in(&node(&s, id)), 1, "{kind}: one image for both copies");
         let off = far_apart(&live, &render(&s));
         assert!(off < 20, "{kind}: {off} pixels off the canvas");
