@@ -985,8 +985,8 @@ fn varied_profile(st: &StrokeLayer) -> Option<&WidthProfile> {
     st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform"))
 }
 
-/// Which values `strokes` do not share and whether any of them has an arrowhead, with `can_align` for whether Align
-/// Stroke applies to them.
+/// Which values `strokes` do not share and at which ends any of them has an arrowhead, with `can_align` for whether
+/// Align Stroke applies to them.
 fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
     let Some((first, rest)) = strokes.split_first() else { return StrokeMixed { can_align, ..Default::default() } };
     let differs = |same: fn(&StrokeLayer, &StrokeLayer) -> bool| rest.iter().any(|s| !same(first, s));
@@ -999,7 +999,7 @@ fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
         dash: differs(|a, b| a.dash == b.dash),
         start_arrow: differs(|a, b| a.start_arrow == b.start_arrow),
         end_arrow: differs(|a, b| a.end_arrow == b.end_arrow),
-        any_arrowhead: strokes.iter().any(|s| s.start_arrow.is_some() || s.end_arrow.is_some()),
+        has_arrowhead: (strokes.iter().any(|s| s.start_arrow.is_some()), strokes.iter().any(|s| s.end_arrow.is_some())),
         arrow_scale: (differs(|a, b| a.arrow_scale.0 == b.arrow_scale.0), differs(|a, b| a.arrow_scale.1 == b.arrow_scale.1)),
         arrow_align: differs(|a, b| a.arrow_align == b.arrow_align),
         profile: differs(|a, b| varied_profile(a) == varied_profile(b)),

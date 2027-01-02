@@ -1265,7 +1265,8 @@ fn an_arrowhead_menu_of_different_strokes_is_mixed_and_sets_its_end_of_each() {
 
 /// The arrowhead Scale fields and the Align buttons are on while any selected stroke has an arrowhead. No Align button
 /// is lit while the strokes differ in the alignment, and a click on either one aligns every stroke in one undo step. The
-/// same controls and Swap are on when the line selected first has no stroke at all.
+/// same controls and Swap are on when the line selected first has no stroke at all, and the menu of the end where the
+/// other line has a head reads Mixed.
 #[test]
 fn arrowhead_scale_and_align_count_every_selected_stroke() {
     let (mut app, a, b) = two_lines();
@@ -1309,6 +1310,12 @@ fn arrowhead_scale_and_align_count_every_selected_stroke() {
         assert_eq!(stroke(&p), None);
         assert_eq!((enabled(&p), swap(&p), lit(&p)), (([true; 2], [true; 2]), true, on), "{ids:?}");
     }
+    let mixed_heads = |p: &Panel| ["Start arrowhead", "End arrowhead"].map(|name| p.value_role(name, Role::COMBO_BOX).as_deref() == Some("Mixed"));
+    assert_eq!(mixed_heads(&p), [true, false], "the second line has a head at its start");
+    p.click("Swap start and end arrowheads");
+    assert_eq!((stroke(&p), mixed_heads(&p)), (None, [false, true]), "Swap puts it at the end");
+    p.app().run("edit.undo", json!({})).unwrap();
+    p.frame();
     let count = undo_steps(&p.app());
     p.click_role(extend, Role::RADIO_BUTTON);
     assert_eq!((state(&p), lit(&p)), (([ArrowAlign::Extend; 2], count + 1), [true, false]), "a click aligns both lines");
