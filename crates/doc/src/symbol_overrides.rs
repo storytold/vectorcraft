@@ -149,6 +149,20 @@ impl SymbolOverride {
             let stroke = ordered.find_map(|o| o.stroke.as_ref());
             return [fill, stroke].into_iter().flatten().any(|p| !p.is_none());
         }
+        Self::paints_members_with(n, overrides)
+    }
+
+    /// Returns whether the ordered overrides take away the paint that group or layer `n` paints its
+    /// members with.
+    pub(crate) fn clears_members_paint(n: &Node, overrides: &[&Self]) -> bool {
+        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && n.appearance.paints_members()
+            && overrides.iter().any(|o| o.paints())
+            && !Self::paints_members_with(n, overrides)
+    }
+
+    /// [`Appearance::paints_members`] of `n`, an object other than type, with the ordered overrides.
+    fn paints_members_with(n: &Node, overrides: &[&Self]) -> bool {
         let mut shell = Node::group(n.id, vec![]);
         shell.appearance = n.appearance.clone();
         shell.opacity = n.opacity;

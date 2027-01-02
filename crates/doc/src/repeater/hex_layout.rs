@@ -1,6 +1,6 @@
 //! The Repeater's hex grid: Space and Shift worked out from the cell's size and one gap.
 
-use craft_geom::{CubicBez, PathData, Point, Rect, Size, Vec2, rotate_deg};
+use craft_geom::{CubicBez, PathData, Point, Rect, Shape, Size, Vec2, rotate_deg};
 use serde::{Deserialize, Serialize};
 
 use super::{RepeaterGeometry, RepeaterGrid};
@@ -122,17 +122,23 @@ fn on_hexagon(points: &[Point], center: Vec2, corner: Vec2) -> bool {
     })
 }
 
-/// Whether both handles project between the anchors and lie within a thousandth of the chord's length from it.
+/// Whether both handles lie within a thousandth of the chord's length from it, and the curve runs along the
+/// chord without passing an anchor.
 fn straight_edge(segment: CubicBez) -> bool {
     if segment.p0 == segment.p3 {
         return segment.p1 == segment.p0 && segment.p2 == segment.p0;
     }
     let chord = segment.p3 - segment.p0;
     let length_squared = chord.dot(chord);
-    [segment.p1, segment.p2].into_iter().all(|handle| {
-        let offset = handle - segment.p0;
-        (0.0..=length_squared).contains(&chord.dot(offset)) && chord.cross(offset).abs() <= 0.001 * length_squared
-    })
+    let offsets = [segment.p1 - segment.p0, segment.p2 - segment.p0];
+    if !offsets.iter().all(|offset| chord.cross(*offset).abs() <= 0.001 * length_squared) {
+        return false;
+    }
+    // Where the handles project, as shares of the chord. A handle can lie past an anchor that the curve does
+    // not pass.
+    let [first, second] = offsets.map(|offset| Point::new(chord.dot(offset) / length_squared, 0.0));
+    let along = CubicBez::new(Point::ZERO, first, second, Point::new(1.0, 0.0)).bounding_box();
+    along.x0 >= -1e-9 && along.x1 <= 1.0 + 1e-9
 }
 
 /// The direction of an edge of `path` in degrees clockwise, from 0 up to 60, when `path` is one closed
@@ -315,7 +321,6 @@ impl RepeaterGrid {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::kurbo::Shape as _;
     use craft_geom::{Affine, BezPath, FillRule, SubPath, shapes};
 
     use super::*;
@@ -427,6 +432,16 @@ mod tests {
                 anchor.h_out = points[i].lerp(points[(i + 1) % 6], 1.0 / 3.0);
             }
             assert_eq!(regular_hexagon_angle(&PathData::single(cubic)), Some(angle), "{turn} with handles along each edge");
+            // With handles at 1.1 and 0.7 of each edge the curve still ends at the corner. With ones at 1.5 and
+            // 1.2 it passes the corner and comes back.
+            for (out, back, expected) in [(1.1, 0.7, Some(angle)), (1.5, 1.2, None)] {
+                let mut past = SubPath::polyline(&points, true);
+                for (i, anchor) in past.anchors.iter_mut().enumerate() {
+                    anchor.h_in = points[(i + 5) % 6].lerp(points[i], back);
+                    anchor.h_out = points[i].lerp(points[(i + 1) % 6], out);
+                }
+                assert_eq!(regular_hexagon_angle(&PathData::single(past)), expected, "{turn} with handles at {out} and {back}");
+            }
         }
     }
 

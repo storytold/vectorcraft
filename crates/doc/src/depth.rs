@@ -466,11 +466,16 @@ type Heights<'a> = HashMap<Def<'a>, Option<usize>>;
 
 /// What `n` itself draws by name: the symbol it is an instance of, the patterns that paint it.
 pub(crate) fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
+    uses_of_rows(n, false)
+}
+
+/// [`uses`], without the patterns of hidden fills and strokes for `visible_only`.
+pub(crate) fn uses_of_rows(n: &Node, visible_only: bool) -> impl Iterator<Item = Def<'_>> {
     let symbol = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
         _ => None,
     };
-    symbol.into_iter().chain(crate::swatches::node_paints(n).filter_map(pattern_used))
+    symbol.into_iter().chain(crate::swatches::node_paints_of_rows(n, visible_only).filter_map(pattern_used))
 }
 
 /// The pattern `p` paints with.

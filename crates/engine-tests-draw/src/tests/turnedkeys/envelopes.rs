@@ -264,18 +264,23 @@ fn refusing_a_perspective_move_keeps_an_older_envelope_in_a_turned_key_unchanged
     assert_eq!((s.doc().unwrap().doc.clone(), undo_steps(&s)), (before, steps));
 }
 
-/// Resizing only a Repeater's boundary leaves its source envelope without axes.
+/// Resizing only a Repeater's boundary leaves its source envelope without axes, and starts axes in the
+/// linked mask of the boundary.
 #[test]
 fn resizing_a_repeaters_boundary_keeps_its_source_envelope_without_axes() {
     let mut s = session();
     let (e, _) = older_key(&mut s);
     let boundary = rect(&mut s, (250.0, 250.0), (200.0, 200.0));
-    let spec = RepeatSpec::repeater(vec![Arc::new(stored(&s, e))], Arc::new(stored(&s, boundary)));
+    let mut boundary = stored(&s, boundary);
+    boundary.extras_mut().mask = Some(Box::new(OpacityMask::new(stored(&s, e), true)));
+    let spec = RepeatSpec::repeater(vec![Arc::new(stored(&s, e))], Arc::new(boundary));
     let mut repeat = Node::new(NodeId(100), NodeKind::Repeat(spec));
     let placement = Affine::rotate(std::f64::consts::FRAC_PI_2);
     let stretch = Affine::new([2.0, 0.5, 0.5, 1.0, 0.0, 0.0]);
     repeat.start_corner_axes(placement, Some((stretch, RepeaterExtent::All)));
-    assert!(!has_corner_axes(&repeat.children().unwrap()[0]));
+    let [source, boundary] = repeat.children().unwrap().as_slice() else { panic!("a source and a boundary") };
+    assert!(!has_corner_axes(source));
+    assert!(has_corner_axes(&boundary.extras().mask.as_ref().unwrap().art));
 }
 
 /// An unturned Repeat starts axes in the turned keys of its linked mask.
