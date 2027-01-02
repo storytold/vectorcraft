@@ -749,7 +749,8 @@ impl<'a> Walk<'a> {
     }
 }
 
-pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
+/// The hits of a file. `module_cfgs` are the `cfg` predicates that its module inherits.
+pub(super) fn hits(file: &File, module_cfgs: &[String], known: &Known) -> Vec<Hit> {
     let nothing = Brought::default();
     let brought = known.brought.get(file.path).unwrap_or(&nothing);
     let runs = runs_commands(&file.m) || unknown_command::concerns(file.path, &file.m);
@@ -806,7 +807,7 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
             hits.push((what, hit));
         }
     }
-    hits.into_iter().map(|(_, hit)| hit).chain(unknown_command::shipped(file, &known.ids)).collect()
+    hits.into_iter().map(|(_, hit)| hit).chain(unknown_command::shipped(file, module_cfgs, &known.ids)).collect()
 }
 
 /// The lines of the call at `at`, up to the `.` or the `?` after it.

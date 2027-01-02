@@ -936,6 +936,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - `.ai` and EPS files open with groups that have their own fill or stroke live where that paint can be rebuilt over the group's members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type and on paths and compound paths ([#16726](https://github.com/storytold/vectorcraft/pull/16726), [conditions](progress/ai-gradient-strokes-of-styles.md));
 
+- `.ai` and EPS files keep these when they open ([conditions](progress/ai-import-hidden-wrap-shared-names-and-order.md)): the text wrap options of the steps of a hidden blend, the swatch of a tint whose spot ink shares its name with a global process color, the tags of brushed paths of version 8 files, the stroke weight of character and paragraph styles, and the painting order of hidden layers;
+
 - faults reported in the issue tracker, such as a wrong layer structure in some `.ai` files (#951), do not lower the score;
 
 - Include Editing Data for Other Apps writes an editing copy into the saved `.ai` file. VectorCraft reopens the

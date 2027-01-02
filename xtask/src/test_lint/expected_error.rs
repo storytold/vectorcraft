@@ -17,6 +17,10 @@
 //! as one that expects the error, unless the code takes the value without one ([`ACCEPTED`]), as in
 //! `install(text).unwrap(); assert!(other().is_err());`. Code that writes the value to a file does not take it, and then
 //! each error that the function names later leaves a doubt.
+//!
+//! What an installation gives exists only when it accepted the value. An error of a method on that, as in
+//! `install(text).unwrap().run().unwrap_err()`, and one of the local that gets it are errors of other code. Code that
+//! takes the value out of a result by another name, such as `parse(text).unwrap()`, can give it to an installation later.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -28,8 +32,8 @@ use super::flow::{
 };
 use super::name_scopes::binders;
 use super::{
-    File, block_like_close, conditional_body, enclosing_open, is_ident, matching, name_at, pattern_names, should_panic_attr, skip_turbofish, skip_ws,
-    split_args, words,
+    File, block_like_close, conditional_body, contains, enclosing_open, is_ident, matching, name_at, pattern_names, should_panic_attr,
+    skip_turbofish, skip_ws, split_args, words,
 };
 
 /// The methods that take the error of a result, or tell that it has one.
@@ -37,6 +41,12 @@ const REFUSALS: &[&[u8]] = &[b"err", b"expect_err", b"is_err", b"is_err_and", b"
 
 /// The `?` and the methods that take the value of a result, or tell that it has one.
 const ACCEPTED: &[&[u8]] = &[b"?", b"expect", b"is_ok", b"is_ok_and", b"unwrap"];
+
+/// Those of the [`ACCEPTED`] that give the value of a result.
+const TAKES: &[&[u8]] = &[b"?", b"expect", b"unwrap"];
+
+/// What the name of a call that installs the value has in it, as in `install` and `try_install`.
+const INSTALLS: &[u8] = b"install";
 
 /// A place that the value reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,7 +109,9 @@ pub(super) fn taken_by(file: &File, value: Span) -> Option<Vec<Span>> {
         in_doubt |= [(code.statement.0, at), (end, code.statement.1)].into_iter().chain(bodies).any(|part| names_error(m, part));
         places.extend(search.around(&code, place));
         places.extend(search.passed(takers, place));
-        places.extend(search.named(&code, place));
+        if place.is_beside || !search.is_installed(&code, at) {
+            places.extend(search.named(&code, place));
+        }
     }
     let expects_error = (in_doubt || is_written && fails_later) && !is_taken;
     (!expects_error).then_some(statements)
@@ -133,16 +145,45 @@ impl Search<'_> {
     /// says that it is true, and an `is_err` does not count when the code says that it is false.
     fn is_refused(&self, code: &Code, at: usize) -> bool {
         let test = self.file.tests.iter().find(|t| t.open < at && at < t.close);
-        let refuses = |(index, call): (usize, &Call)| REFUSALS.contains(&call.name) && !self.is_denied(code, index, b"is_err");
+        // The calls on what the installation gave come after the value was accepted.
+        let later = self.after_install(code, at);
+        let refuses =
+            |(index, call): (usize, &Call)| REFUSALS.contains(&call.name) && !later.contains(&index) && !self.is_denied(code, index, b"is_err");
         let first = code.calls.iter().position(|call| ACCEPTED.contains(&call.name));
         let asks = |&index: &usize| [&b"is_ok"[..], b"is_ok_and"].contains(&code.calls[index].name);
         let matched = self.matched(code);
+        // A variant beside them, or in the macro right around them, is one of theirs.
+        let is_theirs = !later.is_empty() && code.calls.get(later.end).is_none_or(|around| is_macro(&self.file.m, around.args.0));
+        let has_variant = |variant: &[u8], fails: bool| !is_theirs && self.has_variant(code, at, variant, fails);
         code.calls.iter().enumerate().any(refuses)
             || first.filter(asks).is_some_and(|index| self.says(code, index) != Some(true))
-            || self.has_variant(code, at, b"Err", false) && matched != Some(Some(false))
-            || self.has_variant(code, at, b"Ok", false) && matched.is_some_and(|says| says != Some(true))
-            || self.has_variant(code, at, b"Ok", true)
+            || has_variant(b"Err", false) && matched != Some(Some(false))
+            || has_variant(b"Ok", false) && matched.is_some_and(|says| says != Some(true))
+            || has_variant(b"Ok", true)
             || test.is_some_and(|t| should_panic_attr(&self.file.m, t.attr, t.fn_at))
+    }
+
+    /// The calls in the statement that come right after an installation of the value at `at` and the `unwrap` of its
+    /// result, and that are made on what it gave: `run` and `unwrap_err` in `install(text).unwrap().run().unwrap_err()`.
+    fn after_install(&self, code: &Code, at: usize) -> Range<usize> {
+        let taken = code.calls.iter().position(|call| TAKES.contains(&call.name));
+        let installs = |&taken: &usize| {
+            let maker = code.calls[..taken].iter().rev().find(|call| !call.name.is_empty());
+            maker.is_some_and(|call| contains(call.name, INSTALLS))
+        };
+        let Some(taken) = taken.filter(installs) else { return 0..0 };
+        // A call around the expression has its bracket in front of the value.
+        let on_it = code.calls[taken..].iter().take_while(|call| call.args.0 > at).count();
+        taken + 1..taken + on_it
+    }
+
+    /// Whether the statement gives its names what an installation of the value at `at` gave, and not a closure that
+    /// installs the value later or the result of other code around the installation.
+    fn is_installed(&self, code: &Code, at: usize) -> bool {
+        let (m, from) = (&self.file.m[..], code.statement.0);
+        let later = self.after_install(code, at);
+        let in_closure = holder(&self.all, at) != holder(&self.all, from) || unnamed(m, &self.all, at).is_some_and(|(start, _)| start >= from);
+        later.end > 0 && later.end == code.calls.len() && !in_closure
     }
 
     /// Whether the code, which does not expect an error, takes the value at `at` without one. A call does not tell it when

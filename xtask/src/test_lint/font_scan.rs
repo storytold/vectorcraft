@@ -20,7 +20,7 @@
 //! test that sends the event of a pointer move ([`MOVES`]) and then asks a tool for that object
 //! ([`ASKS`]), itself or through functions of its file, when nothing waits for the scan before the
 //! first move. A move that the test compares with something, as in `matches!(kind, PointerKind::Move)`, is none that it
-//! sends.
+//! sends. One that a local holds, as in `let events = [PointerKind::Move];`, counts where the test uses the local.
 //!
 //! A test that calls a function of another file with `settle` or `steady` in its name
 //! (`settled_app()`) is not reported.
@@ -29,7 +29,7 @@ use std::collections::HashSet;
 
 use super::document_date::{Code, Source, Span};
 use super::double_borrow::last_word;
-use super::flow::{Callable, callables, is_declared, path_start};
+use super::flow::{Callable, binding, callables, is_declared, path_start, plain_let};
 use super::name_scopes::binders;
 use super::{
     File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws,
@@ -64,7 +64,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
         if asked {
             let note = "asks for the object under the pointer after a move, which the end of the installed-font scan makes the tool forget";
-            hits.extend(unwaited(file, &source, t, moves, |after| asks(&source, &all, after), note));
+            let sent = |source: &Source, code: Code| moves(source, &all, code);
+            hits.extend(unwaited(file, &source, t, sent, |after| asks(&source, &all, after), note));
         }
     }
     hits
@@ -172,9 +173,7 @@ fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> Option<Vec<u
 fn is_compared(m: &[u8], from: usize, at: usize) -> bool {
     let is_operator = |code: &[u8]| code.starts_with(b"==") || code.starts_with(b"!=");
     let head = m[..path_start(m, at)].trim_ascii_end();
-    let name = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
-    let end = matching(m, name).filter(|_| m[name] == b'(').map_or(name, |close| close + 1);
-    if is_operator(&m[head.len().saturating_sub(2)..head.len()]) || is_operator(&m[skip_ws(m, end)..]) {
+    if is_operator(&m[head.len().saturating_sub(2)..head.len()]) || is_operator(&m[skip_ws(m, event_end(m, at))..]) {
         return true;
     }
     let in_let = words(m, b"let", from, at).into_iter().any(|own| at < let_pattern_end(m, own + "let".len()));
@@ -196,8 +195,34 @@ fn is_compared(m: &[u8], from: usize, at: usize) -> bool {
     false
 }
 
-/// The first place where `code` names the event of a pointer move to send it, by its path or after a `use`.
-fn moves(source: &Source, code: Code) -> Option<usize> {
+/// The end of the event whose name is at `at`, with its values: `PointerMoved(to)`.
+fn event_end(m: &[u8], at: usize) -> usize {
+    let name = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    matching(m, name).filter(|_| m[name] == b'(').map_or(name, |close| close + 1)
+}
+
+/// The local that a `let` after `from` gives the event at `at`, alone or in a list, a tuple or a type of its own, and
+/// where that `let` ends. `None` when a function gets the event, which can send it.
+fn stored(m: &[u8], from: usize, at: usize) -> Option<(String, usize)> {
+    let mut lets = words(m, b"let", from, at).into_iter().rev().filter_map(|own| plain_let(m, own));
+    let (name, (start, end)) = lets.find(|&(_, (start, end))| start <= at && at < end)?;
+    let mut last = event_end(m, at);
+    for open in std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= start) {
+        let head = m[..open].trim_ascii_end();
+        // `send::<T>(…)` and `(app.send)(…)` are calls too.
+        let is_call = last_word(head).first().is_some_and(|c| !c.is_ascii_uppercase()) || matches!(head.last(), Some(b'>' | b')'));
+        if is_call {
+            return None;
+        }
+        last = matching(m, open)? + 1;
+    }
+    // A method on the list can send what it holds.
+    m.get(last..end)?.trim_ascii().is_empty().then_some((name, end))
+}
+
+/// The first place where `code` sends the event of a pointer move, which it names by its path or after a `use`, or
+/// where it uses a local that holds one.
+fn moves(source: &Source, all: &[Callable], code: Code) -> Option<usize> {
     let m = source.m;
     let (from, to) = code.body;
     let imports: Vec<Span> = words(m, b"use", from, to).into_iter().map(|at| (at, statement_end(m, at))).collect();
@@ -205,7 +230,22 @@ fn moves(source: &Source, code: Code) -> Option<usize> {
         let paths = words(m, name.as_bytes(), from, to).into_iter().map(|at| (at, &m[path_start(m, at)..at]));
         paths.filter(|(_, path)| path.is_empty() || path.ends_with(of.as_bytes())).map(|(at, _)| at)
     });
-    named.filter(|&at| !in_regions(&imports, at) && !in_stringify(m, from, to, at) && !is_compared(m, from, at)).min()
+    let mut places: Vec<usize> = named.filter(|&at| !in_regions(&imports, at) && !in_stringify(m, from, to, at)).collect();
+    let (mut seen, mut sent) = (HashSet::new(), vec![]);
+    while let Some(at) = places.pop() {
+        if !seen.insert(at) || is_compared(m, from, at) {
+            continue;
+        }
+        let Some((name, end)) = stored(m, from, at) else {
+            sent.push(at);
+            continue;
+        };
+        let bound = |at: usize| binding(m, all, &name, at).map(|(by, _)| by);
+        let own = bound(end + 1);
+        let is_field = |at: usize| m[..at].trim_ascii_end().ends_with(b".") && !m[..at].trim_ascii_end().ends_with(b"..");
+        places.extend(words(m, name.as_bytes(), end.min(to), to).into_iter().filter(|&at| !is_field(at) && bound(at) == own));
+    }
+    sent.into_iter().min()
 }
 
 /// The counters: a field of the menus, or a function without arguments.
@@ -491,6 +531,14 @@ mod tests {
             ("assert!(matches!(sent(&mut app, PointerKind::Move), Some(_)));\nassert!(outline_box(&mut app, at).is_some());", 4),
             ("assert_eq!(sent(&mut app, PointerKind::Move), 1);\nassert!(outline_box(&mut app, at).is_some());", 4),
             ("match kind {\nKind::Mouse => send(&mut app, &[PointerKind::Move], at),\n_ => {}\n}\nassert!(outline_box(&mut app, at).is_some());", 5),
+            // A local holds the event, or what a function gives that gets it.
+            ("let events = [PointerKind::Move];\nsend(&mut app, &events, at);\nassert!(outline_box(&mut app, at).is_some());", 5),
+            (
+                "let events = [PointerKind::Move];\nsend(&mut app, &events, at);\nFontDb::global().wait_for_installed();\nassert!(outline_box(&mut app, at).is_some());",
+                5,
+            ),
+            ("let done = send(&mut app, &[PointerKind::Move], at);\nassert!(outline_box(&mut app, at).is_some());", 4),
+            ("let done = [PointerKind::Move].map(|kind| send(&mut app, &[kind], at));\nassert!(outline_box(&mut app, at).is_some());", 4),
         ] {
             assert_eq!(hovered(CANVAS, body, ""), [line], "{body}");
         }
@@ -541,6 +589,11 @@ mod tests {
             "assert_eq!(kinds.last(), Some(&PointerKind::Move));\nassert!(outline_box(&mut app, at).is_some());",
             "if let Some(Event::PointerMoved(to)) = events.last() {\nassert!(outline_box(&mut app, *to).is_some());\n}",
             "match event.kind {\nPointerKind::Down | PointerKind::Move => {}\n_ => panic!(),\n}\nassert!(outline_box(&mut app, at).is_some());",
+            // The wait stands between the event and the code that sends it.
+            "let events = [PointerKind::Move];\nFontDb::global().wait_for_installed();\nsend(&mut app, &events, at);\nassert!(outline_box(&mut app, at).is_some());",
+            "let moved = Event::PointerMoved(at);\nlet events = vec![moved];\nFontDb::global().wait_for_installed();\ncanvas_frame(&mut app, events);\nassert!(outline_box(&mut app, at).is_some());",
+            // Nothing sends the event, and another local has its name later.
+            "let events = [PointerKind::Move];\nlet events = [PointerKind::Down];\nsend(&mut app, &events, at);\nassert!(outline_box(&mut app, at).is_some());",
         ] {
             assert!(hovered(CANVAS, body, "").is_empty(), "{body}");
         }

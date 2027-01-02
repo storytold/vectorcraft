@@ -26,7 +26,7 @@ use std::collections::HashSet;
 
 use super::command_params::after;
 use super::flow::{Callable, path_start, receiver, std_drop};
-use super::{File, Hit, Rule, command_specs, contains, dropped_frame, in_regions, is_ident, literals_in, mask, matching, skip_ws};
+use super::{File, Hit, Rule, command_specs, contains, dropped_frame, is_ident, literals_in, loops, mask, matching, skip_ws};
 use crate::ui_commands::MIRROR;
 
 /// The commands that the app runs and its list leaves out.
@@ -95,11 +95,13 @@ pub(super) fn concerns(path: &str, src: &[u8]) -> bool {
 }
 
 /// The ids with parameters in the app's code that ships which no command has: `("document.close", json!({…}))`.
-pub(super) fn shipped(file: &File, ids: &Ids) -> Vec<Hit> {
+/// `module_cfgs` are the `cfg` predicates that the module of the file inherits.
+pub(super) fn shipped(file: &File, module_cfgs: &[String], ids: &Ids) -> Vec<Hit> {
     if !in_app(file.path) {
         return vec![];
     }
-    let opens = (0..file.m.len()).filter(|&at| file.m[at] == b'(' && !in_regions(&file.regions, at));
+    let Some(m) = loops::shipped(file, module_cfgs) else { return vec![] };
+    let opens = (0..m.len()).filter(|&at| m[at] == b'(');
     let named = opens.filter_map(|open| before_json(file, open)).filter(|(_, id)| ids.app_lacks(id) && ids.has_family(id));
     named.map(|(at, id)| file.hit(at, Rule::UnknownCommand, "", note(&id, false))).collect()
 }
@@ -177,6 +179,8 @@ pub(super) fn statement(m: &[u8], at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::command_params::Known;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
     use super::{MIRROR, is_id};
@@ -206,10 +210,17 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
 
     /// The hits in a file that can include `tests/support.rs`, which holds `support`.
     fn hits_beside(path: &str, src: &str, support: &str) -> Vec<Hit> {
+        hits_under(path, src, support, &[])
+    }
+
+    /// The hits in a file of a module that inherits the `cfg` predicates `preds`.
+    fn hits_under(path: &str, src: &str, support: &str, preds: &[&str]) -> Vec<Hit> {
         let own = |(path, src): (&str, &str)| (path.to_owned(), src.to_owned());
         let declaring = [("crates/engine/src/cmd/file.rs", COMMANDS), (MIRROR, CATALOG)].map(own);
         let known = Known::of(&declaring, &[own((path, src))], &|path| path.ends_with("/support.rs").then(|| support.to_owned()));
-        let ctx = Ctx { params: known, ..Ctx::default() };
+        let preds: Vec<String> = preds.iter().map(|pred| (*pred).to_owned()).collect();
+        let module_cfgs = HashMap::from([(path.to_owned(), preds)]);
+        let ctx = Ctx { params: known, module_cfgs, ..Ctx::default() };
         lint_file(path, src, &ctx).into_iter().filter(|h| h.rule.id() == "unknown-command").collect()
     }
 
@@ -419,6 +430,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         }
         let refused = in_test("assert!(app.run(\"file.shut\", json!({})).is_err());");
         assert_eq!(notes(&format!("}}\n#[cfg(test)]\nmod tests {{\n{refused}")), [""; 0], "a test that expects the refusal");
+        // A helper in a file of its own, whose `mod` can have a `cfg`.
+        let helper = "pub fn refuses(app: &mut App) {\n    assert!(app.run(\"file.shut\", json!({})).is_err());\n}\n";
+        let under = |preds: &[&str]| hits_under("crates/ui-egui/src/refusals.rs", helper, "", preds).len();
+        assert_eq!([under(&[]), under(&["windows"]), under(&["test"]), under(&["all(test, windows)"])], [1, 1, 0, 0]);
         assert_eq!(notes_in("crates/mcp/src/x.rs", &shipped(chosen)), [""; 0], "another crate's ids are not commands of the app");
     }
 

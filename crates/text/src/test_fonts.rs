@@ -2734,6 +2734,8 @@ pub fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Opti
 pub enum Substitution<'a> {
     /// The first letter of each pair becomes the second one.
     Single(&'a [(char, char)]),
+    /// As `Single`, with a subtable of its own for each pair, in this order.
+    SingleInParts(&'a [(char, char)]),
     /// The letter becomes one of these glyphs, by their ids.
     Alternates(char, &'a [u16]),
     /// These letters in a row become one.
@@ -2767,6 +2769,10 @@ pub fn with_features(font: &[u8], names: CopyNames<'_>, features: &[(&[u8; 4], &
                 let (from, to) = pairs.into_iter().unzip();
                 let table = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(from).into(), to));
                 SubstitutionLookup::Single(Lookup::new(Default::default(), vec![table]))
+            }
+            Substitution::SingleInParts(pairs) => {
+                let table = |&(from, to): &(char, char)| Some(SingleSubst::from(SingleSubstFormat2::new(cover(gid(from)?), vec![gid(to)?])));
+                SubstitutionLookup::Single(Lookup::new(Default::default(), pairs.iter().map(table).collect::<Option<Vec<_>>>()?))
             }
             Substitution::Alternates(letter, glyphs) => {
                 let set = AlternateSet::new(glyphs.iter().map(|&glyph| GlyphId16::new(glyph)).collect());

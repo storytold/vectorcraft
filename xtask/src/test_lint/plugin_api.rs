@@ -459,6 +459,12 @@ mod tests {
             ("", "assert_eq! { install(OLD), Err(\"level 8\") }"),
             ("", "[OLD].into_iter().map(install).collect::<Result<Vec<_>, _>>().unwrap_err();"),
             ("", "let caught = catch_unwind(|| { install(OLD).unwrap(); }); assert!(caught.is_err());"),
+            ("", "let caught = catch_unwind(|| install(OLD).unwrap()); assert!(caught.is_err());"),
+            ("", "catch_unwind(|| install(OLD).unwrap().run()).unwrap_err();"),
+            ("", "let load = || install(OLD).unwrap(); assert!(catch_unwind(load).is_err());"),
+            // Code that only reads it does not install it.
+            ("", "let manifest = parse(OLD).unwrap(); install(manifest).unwrap_err();"),
+            ("", "parse(OLD).unwrap().install().unwrap_err();"),
             // It is said not to be taken.
             ("", "assert!(!install(OLD).is_ok());"),
             ("", "assert!(!(install(OLD).is_ok()));"),
@@ -513,6 +519,12 @@ mod tests {
             ("", "assert!(!matches!(install(OLD), Err(_)));"),
             ("", "let done = install(OLD); assert!(!done.is_err());"),
             ("", "assert!([OLD].iter().all(|old| install(old).is_ok()));"),
+            // The plug-in is installed before its own code fails.
+            ("", "install(OLD).unwrap().run().unwrap_err();"),
+            ("", "let plugin = install(OLD).unwrap(); plugin.run().unwrap_err();"),
+            ("", "let plugin: Plugin = kit.try_install(OLD).expect(\"level 7\"); assert!(plugin.run().is_err());"),
+            ("", "assert!(matches!(install(OLD).unwrap().run(), Err(_)));"),
+            ("fn installs(old: &str) { let plugin = install(old).unwrap(); plugin.run().unwrap_err(); }", "installs(OLD);"),
         ] {
             assert_eq!(hits_of_old(before, body), 1, "{before}\n{body}");
         }

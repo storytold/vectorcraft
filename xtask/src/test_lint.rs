@@ -4553,7 +4553,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(exact_rounding::hits(&file));
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
-    hits.extend(command_params::hits(&file, &ctx.params));
+    hits.extend(command_params::hits(&file, inherited_cfgs, &ctx.params));
     hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));

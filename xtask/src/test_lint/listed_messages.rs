@@ -9,7 +9,8 @@
 //! The step reads the texts that an `assert!` looks for in what a function of [`SCANS`] gives: a whole message
 //! (`messages.contains(text)`) or a part of one (`messages.iter().any(|m| m.contains(part))`). The scan, its crate and
 //! the text can each be written there or come through a local or a list that a loop goes through, and a name stands for
-//! what binds it at that place. The step looks for each text among the strings in the code of its crate that ships. A
+//! what binds it at that place. A scan that the test keeps by its crate, as in
+//! `scans.entry(krate).or_insert_with(|| message_literals_in(&[krate]))`, counts as that scan. The step looks for each text among the strings in the code of its crate that ships. A
 //! string gives the text of its catalog row: a placeholder without its format, or doubled braces when it is no
 //! format string, and the text of a constant for its name in braces. The strings of a `concat!` count as one.
 //!
@@ -121,18 +122,21 @@ fn asked(m: &[u8], all: &[Callable], part: Span) -> Option<(usize, Vec<Span>, bo
     }
     // `engine.iter().any(|m| m.contains(part))`
     let scan = scan(m, all, iterated(m, of).filter(|_| name == "any")?)?;
-    let from = skip_ws(m, argument.0);
-    let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
-    let params = closure_params_end(m, pipe, argument.1).filter(|_| m[pipe] == b'|')?;
-    let body = closure_body_start(m, params, argument.1);
-    // The last expression of a block does not tell what a `return` before it gives.
-    if !words(m, b"return", body, argument.1).is_empty() {
-        return None;
-    }
+    let (pipe, value) = closure_value(m, argument)?;
     let is_message = |span: Span| bound(m, all, span).is_some_and(|(by, _)| by == pipe);
-    let called = parts(m, block_tail(m, body, argument.1)).into_iter().filter_map(|part| whole_method(m, part));
+    let called = parts(m, value).into_iter().filter_map(|part| whole_method(m, part));
     let asked = called.filter(|(name, of, _)| name == "contains" && is_message(*of));
     Some((scan, asked.map(|(_, _, text)| text).collect(), false))
+}
+
+/// The `|` in front of the parameters of the closure that is all of `span`, and the value that the closure gives.
+/// `None` for a closure with a `return`: its last expression does not tell what that gives.
+fn closure_value(m: &[u8], (from, to): Span) -> Option<(usize, Span)> {
+    let from = skip_ws(m, from);
+    let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
+    let params = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|')?;
+    let body = closure_body_start(m, params, to);
+    words(m, b"return", body, to).is_empty().then(|| (pipe, block_tail(m, body, to)))
 }
 
 /// The name of the method whose call is all of `span`, what it is called on and its only argument.
@@ -156,7 +160,22 @@ fn scan(m: &[u8], all: &[Callable], span: Span) -> Option<usize> {
     if let Some(value) = local(m, all, span) {
         return scan(m, all, value);
     }
-    whole_call(m, bare(m, span)).filter(|(_, name)| SCANS.contains(&name.as_str())).map(|(at, _)| at)
+    kept_scan(m, span).or_else(|| whole_call(m, bare(m, span)).filter(|(_, name)| SCANS.contains(&name.as_str())).map(|(at, _)| at))
+}
+
+/// Where the call of a function of [`SCANS`] is when the expression keeps what it gives in a map, by the crate that it
+/// reads: `scans.entry(krate).or_insert_with(|| message_literals_in(&[krate]))`.
+fn kept_scan(m: &[u8], span: Span) -> Option<usize> {
+    let (_, entry, made) = whole_method(m, bare(m, span)).filter(|(name, ..)| name == "or_insert_with")?;
+    let (_, _, key) = whole_method(m, entry).filter(|(name, ..)| name == "entry")?;
+    let (_, value) = closure_value(m, made)?;
+    let (at, _) = whole_call(m, value).filter(|(_, name)| SCANS.contains(&name.as_str()))?;
+    let [krate] = items(m, *arguments(m, at).first()?)[..] else { return None };
+    let code = |span: Span| {
+        let (from, to) = bare(m, span);
+        m[from..to].trim_ascii()
+    };
+    (code(krate) == code(key) && !code(key).is_empty()).then_some(at)
 }
 
 /// The value that the `let` of a local gives it, when the expression is that local. `None` for a `let mut`, which the
@@ -461,6 +480,12 @@ fn messages_of_two_crates() {
             let src = real(path);
             assert!(expected(&Source::new(path, &src)).iter().any(|e| e.krate == krate), "{path}: {krate}");
         }
+        // The longest list keeps the scan of each crate in a map.
+        let src = real(&warnings);
+        let found = expected(&Source::new(&warnings, &src));
+        let of_list = found.iter().filter(|e| e.test.1 == "untranslated_report_checks_import_and_export_warnings");
+        let last = of_list.last().map(|e| (e.krate.as_str(), e.text.as_str()));
+        assert_eq!(last, Some(("text-import", "the Word document's drawn shapes were left out")));
     }
 
     /// The crate and the text of each message that a test with this `body` expects.
@@ -550,6 +575,18 @@ fn messages_of_two_crates() {
         assert!(message_literals_in(&[krate]).contains(text));
     }"#,
                 vec!["svg: first", "pdf: second", "eps: third"],
+            ),
+            // A map keeps the scan of each crate, and a scan that it keeps by something else can be one of another crate.
+            (
+                r#"
+    let mut scans = BTreeMap::new();
+    for (krate, text) in [("svg", "first"), ("pdf", "second")] {
+        let own = scans.entry(krate).or_insert_with(|| warning_literals_in(&[krate]));
+        assert!(own.contains(text), "{krate}: {text}");
+        let any = scans.entry(0).or_insert_with(|| warning_literals_in(&[krate]));
+        assert!(any.contains("third"));
+    }"#,
+                vec!["svg: first", "pdf: second"],
             ),
             // A list has braces of its own before those of the loop.
             (

@@ -72,7 +72,8 @@ impl FontFace {
     /// A glyph supplied entirely by default features such as `liga`, `calt`, `ccmp`, or `locl`
     /// has an empty feature list.
     ///
-    /// Up to three lookups of those features are followed one after the other. They are read without
+    /// Up to three lookups of those features are followed one after the other, and `cut_short` tells
+    /// when a fourth one gives something else. They are read without
     /// checking their order or the context of the rules that call them, so a text may not draw a glyph
     /// listed here: lay it out to tell. `glyphs` themselves, `.notdef` and ids past the face's glyph
     /// count are left out. Empty when the face has no `GSUB` table or the table cannot be read.
@@ -87,7 +88,8 @@ impl FontFace {
         let mut seen = HashSet::new();
         // What the next lookup takes: glyphs in a row, with the features that gave them.
         let mut rows: Vec<(Vec<u32>, Features)> = vec![(glyphs.to_vec(), vec![])];
-        for _ in 0..MAX_STEPS {
+        // The step after the last one only tells whether the limit leaves something out.
+        for step in 0..=MAX_STEPS {
             let mut next = vec![];
             for (row, on) in &rows {
                 for &(lookup, tag) in roots.lookups.iter().filter(|(_, tag)| follows(on, *tag)) {
@@ -101,6 +103,10 @@ impl FontFace {
                         let Some(features) = with_feature(on, tag, value) else { continue };
                         if !seen.insert((row.clone(), features.clone())) {
                             continue;
+                        }
+                        if step == MAX_STEPS {
+                            found.cut_short = true;
+                            return found;
                         }
                         if let [gid] = row.as_slice() {
                             found.glyphs.push(FeatureGlyph { gid: *gid, features: features.clone() });
@@ -185,11 +191,14 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
         }
         let Ok(subtables) = lookup.subtables() else { continue };
         found.lookups.push((index, tag));
-        if depth == MAX_CONTEXT_DEPTH {
-            continue;
-        }
+        found.cut_short |= subtable_count(&subtables) > MAX_SUBTABLES;
         let mut calls = vec![];
         reads -= read_called_lookups(&subtables, MAX_SUBTABLES.min(reads), &mut rule_reads, &mut calls);
+        if depth == MAX_CONTEXT_DEPTH {
+            // Every lookup that a shorter way leads to is in `seen` by now.
+            found.cut_short |= calls.into_iter().any(|called| !seen.contains(&(called, tag)) && all.get(usize::from(called)).is_ok());
+            continue;
+        }
         for called in calls {
             if seen.len() < MAX_LOOKUPS && seen.insert((called, tag)) {
                 pending.push_back((called, tag, depth + 1));
@@ -198,6 +207,20 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
     }
     found.cut_short |= seen.len() == MAX_LOOKUPS || reads == 0 || rule_reads == 0;
     found
+}
+
+/// How many subtables a lookup has for the search to read. A reverse chaining lookup, which the search does not read,
+/// has none.
+fn subtable_count(subtables: &SubstitutionSubtables<'_>) -> usize {
+    match subtables {
+        SubstitutionSubtables::Single(s) => s.len(),
+        SubstitutionSubtables::Multiple(s) => s.len(),
+        SubstitutionSubtables::Alternate(s) => s.len(),
+        SubstitutionSubtables::Ligature(s) => s.len(),
+        SubstitutionSubtables::Contextual(s) => s.len(),
+        SubstitutionSubtables::ChainContextual(s) => s.len(),
+        SubstitutionSubtables::Reverse(_) | SubstitutionSubtables::EmptyExtension => 0,
+    }
 }
 
 /// Returns the rows a lookup substitutes, each with its feature value. A ligature replaces the
@@ -363,6 +386,40 @@ mod tests {
         assert_eq!(db.add_font(typed_ligatures_font(TYPED_LIGATURES_FAMILY).expect("the test font builds")), 1);
         assert_eq!(given(&db, TYPED_LIGATURES_FAMILY, "bb"), pairs(&[("C", "dlig=1 smcp=1")]));
         assert_eq!(given(&db, TYPED_LIGATURES_FAMILY, "gg"), pairs(&[("three", "dlig=1 sups=2")]));
+    }
+
+    /// A search is cut short when a fourth lookup in a row, a rule called from too many others, or a subtable past
+    /// the most that are read can give another glyph, and not when its last step, call or subtable is the last one.
+    #[test]
+    fn a_search_that_a_limit_ends_is_cut_short() {
+        use crate::test_fonts::{SOURCE_SANS, Substitution, with_features};
+        let chain = [[('a', 'b')], [('b', 'c')], [('c', 'd')], [('d', 'e')]];
+        let chain = chain.each_ref().map(|pair| Substitution::Single(pair));
+        // Each rule calls the lookup after it, and the last one calls the lookup that gives the glyph.
+        let rules = (1..).take(MAX_CONTEXT_DEPTH + 1).map(|next| Substitution::After('x', "m", next));
+        let calls: Vec<_> = rules.chain([Substitution::Single(&[('m', 'n')])]).collect();
+        let mut pairs = vec![('x', 'y'); MAX_SUBTABLES];
+        pairs.push(('a', 'b'));
+        let (most, more) = ([Substitution::SingleInParts(&pairs[1..])], [Substitution::SingleInParts(&pairs)]);
+        let all: &[u16] = &[0, 1, 2, 3];
+        for (case, lookups, on, letter, listed, cut_short) in [
+            ("four steps", &chain[..], all, 'a', "bcd", true),
+            ("three steps", &chain[..], all, 'b', "cde", false),
+            ("one call too many", &calls[..], &all[..1], 'm', "", true),
+            ("the most calls", &calls[..], &all[1..2], 'm', "n", false),
+            ("one subtable too many", &more[..], &all[..1], 'a', "", true),
+            ("the most subtables", &most[..], &all[..1], 'a', "b", false),
+        ] {
+            let names = ("Limittest Sans", "Regular", "Version 1.000", "LimittestSans-Regular");
+            let db = FontDb::with_font_dirs(vec![]);
+            let font = with_features(SOURCE_SANS, names, &[(b"smcp", on)], lookups);
+            assert_eq!(db.add_font(font.expect("the test font builds")), 1, "{case}");
+            let face = db.face(names.0, names.1).expect("the face");
+            let found = face.feature_glyphs(&[face.glyph_for(letter)]);
+            let glyphs: Vec<u32> = found.glyphs.iter().map(|glyph| glyph.gid).collect();
+            let wanted: Vec<u32> = listed.chars().map(|c| face.glyph_for(c)).collect();
+            assert_eq!((glyphs, found.cut_short), (wanted, cut_short), "{case}");
+        }
     }
 
     /// Two features are on together at most, each at one value, and none with `aalt`.

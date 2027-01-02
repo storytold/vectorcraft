@@ -1214,6 +1214,41 @@ fn a_frame_after_a_cut_keeps_its_numbers_when_the_patch_takes_a_shared_paragraph
     }
 }
 
+/// When a patch puts a paragraph that several frames hold in another paragraph style in one of them, the characters of
+/// the next frame follow that style. The same patch takes the third frame out of the thread, or makes point type of it,
+/// and the frame after that one keeps its style.
+#[test]
+fn characters_follow_the_style_that_a_patch_gives_a_shared_paragraph_while_a_frame_leaves() {
+    for as_point_type in [false, true] {
+        let (mut s, frames) = threaded_through(&["word"; 44].join(" "), &[60, 40, 40, 100]);
+        s.execute("paraStyle.new", &json!({"name": "Marked", "attrs": {}, "charAttrs": {"underline": true}})).unwrap();
+        // The style and the underline of the characters in each frame.
+        let looks = |s: &Session| {
+            let look = |id: &u64| {
+                let t = type_object(s, *id);
+                let words = t.runs.iter().filter(|run| !run.text.trim().is_empty());
+                (t.para.style_name.clone(), words.map(|run| run.style.underline).collect::<Vec<_>>())
+            };
+            frames.iter().map(look).collect::<Vec<_>>()
+        };
+        let plain = (None, vec![false]);
+        assert_eq!(looks(&s), vec![plain.clone(); 4], "point type {as_point_type}");
+        let mut replace = vec![changed_type(&s, frames[0], |t| {
+            t.edit_paras(None, |para| para.style_name = Some("Marked".into()));
+            t.runs.iter_mut().for_each(|run| run.style.underline = true);
+        })];
+        if as_point_type {
+            replace.push(changed_type(&s, frames[2], |t| t.kind = TextKind::Point));
+        }
+        let lists = if as_point_type { vec![] } else { vec![[frames[2]]] };
+        let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+        s.execute("document.patch", &patch).unwrap();
+        assert_eq!(threads(&s), [[frames[0], frames[1], frames[3]]], "point type {as_point_type}");
+        let marked = (Some("Marked".to_owned()), vec![true]);
+        assert_eq!(looks(&s), [marked.clone(), marked, plain.clone(), plain], "point type {as_point_type}");
+    }
+}
+
 /// A frame that starts its own paragraph keeps it when the frame between it and an open paragraph leaves.
 #[test]
 fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves() {

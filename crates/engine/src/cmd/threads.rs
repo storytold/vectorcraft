@@ -374,21 +374,36 @@ fn story_runs(frames: &[TextObject], paras: &[ParaStyle], styles: TypeStyles) ->
     let mut changes = TypeChanges::new(styles.clone(), styles);
     let (mut story, mut first) = (vec![], 0);
     for t in frames {
-        let mut runs = t.runs.clone();
-        let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(first + i).and_then(|p| p.style_name.as_deref()));
-        vectorcraft_text::edit::restyle_paragraphs(
-            &mut runs,
-            0,
-            usize::MAX,
-            names,
-            |_, &(from, to), st| {
-                if from == to { None } else { changes.follow(from, to, st) }
-            },
-        );
+        story.extend(runs_in_paras(t, paras.get(first..).unwrap_or_default(), &mut changes));
         first += t.paragraph_count() - 1;
-        story.extend(runs);
     }
     story
+}
+
+/// The runs of the frame `t` when its paragraphs take the attributes `paras`: the characters of a paragraph that goes
+/// to another style take the character attributes of that style. `changes` has the document's type styles.
+fn runs_in_paras(t: &TextObject, paras: &[ParaStyle], changes: &mut TypeChanges) -> Vec<TextRun> {
+    let mut runs = t.runs.clone();
+    let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(i).and_then(|p| p.style_name.as_deref()));
+    vectorcraft_text::edit::restyle_paragraphs(
+        &mut runs,
+        0,
+        usize::MAX,
+        names,
+        |_, &(from, to), st| {
+            if from == to { None } else { changes.follow(from, to, st) }
+        },
+    );
+    runs
+}
+
+/// Gives the paragraphs of the frame `t` the attributes `paras`, and its characters what the styles of these give them
+/// ([`runs_in_paras`]).
+fn take_paras(t: &mut TextObject, paras: Vec<ParaStyle>, changes: &mut TypeChanges) {
+    if changes.holds_chars() {
+        t.runs = runs_in_paras(t, &paras, changes);
+    }
+    t.set_paragraph_styles(paras);
 }
 
 /// The parts that other frames of a thread hold of the first or the last paragraph of the frames in
@@ -766,11 +781,16 @@ fn keep_look(before: Option<&Document>, d: &mut Document, was: &[NodeId], story:
     if let Some(before) = before {
         let frame = |(id, cut): (&NodeId, &bool)| text_of(d, *id).map(|t| (*id, (t, Restyled::since(before, *id, t), *cut)));
         let (ids, frames): (Vec<NodeId>, Vec<_>) = story.iter().zip(&cuts).filter_map(frame).unzip();
-        for (id, paras) in ids.into_iter().zip(settled_paras(&frames)) {
+        let settled = settled_paras(&frames);
+        let styles = TypeStyles::of(d);
+        let mut changes = TypeChanges::new(styles.clone(), styles);
+        for (id, paras) in ids.into_iter().zip(settled) {
             if let Some(paras) = paras
                 && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
             {
-                t.set_paragraph_styles(paras);
+                take_paras(t, paras, &mut changes);
+                // The flow measures a frame only when it gives the frame something else.
+                refresh_bounds(t);
             }
         }
     }
@@ -822,9 +842,11 @@ fn settled_paras(frames: &[(&TextObject, Restyled, bool)]) -> Vec<Option<Vec<Par
 fn keep_sources_look(doc: &mut Document, ids: &[NodeId], sources: &mut [TextObject], restyled: &[Restyled], cuts: &[bool]) {
     let frames: Vec<_> = sources.iter().zip(restyled).zip(cuts).map(|((t, restyled), cut)| (t, *restyled, *cut)).collect();
     let settled = settled_paras(&frames);
+    let styles = TypeStyles::of(doc);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
     for (source, paras) in sources.iter_mut().zip(settled) {
         if let Some(paras) = paras {
-            source.set_paragraph_styles(paras);
+            take_paras(source, paras, &mut changes);
         }
     }
     let mut end = StoryEnd::default();

@@ -43,9 +43,10 @@ use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
-    File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
-    command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel,
-    read_all, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in, unread_params, words,
+    File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, cached_read, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
+    command_params, contains, discover_path_overrides, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask,
+    matching, module_cfgs, parallel, read_all, read_small, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in,
+    unknown_command, unread_params, with_root_routes, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -249,7 +250,8 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !known.has_app_ids() {
         return Err(format!("command-params: no commands of the app found in {}", crate::ui_commands::MIRROR));
     }
-    let (unread, found): (Vec<Hit>, Vec<Hit>) = in_files(&sources, &known).into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
+    let cfgs = inherited_cfgs(root, &files, &sources)?;
+    let (unread, found): (Vec<Hit>, Vec<Hit>) = in_files(&sources, &known, &cfgs).into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
     let (given, runs): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnlistedParam);
     let (missing, unknown): (Vec<Hit>, Vec<Hit>) = runs.into_iter().partition(|hit| hit.rule == Rule::MissingParam);
     if unlisted.is_empty() && given.is_empty() && missing.is_empty() && unknown.is_empty() && unread.is_empty() {
@@ -288,15 +290,26 @@ pub(super) fn source_of(sources: &[(String, String)], path: &str) -> Option<Stri
     sources.iter().find(|(own, _)| own == path).map(|(_, src)| src.clone())
 }
 
-/// The hits of `unlisted-param`, `missing-param`, `unknown-command` and `unread-params` in all of `sources`.
-fn in_files(sources: &[(String, String)], known: &Known) -> Vec<Hit> {
+/// The `cfg` predicates that the modules of the app's code in `sources` inherit, by their files. `files` are the
+/// scanned files of the tree at `root`.
+fn inherited_cfgs(root: &Path, files: &[String], sources: &[(String, String)]) -> Result<HashMap<String, Vec<String>>, String> {
+    let of_app = sources.iter().filter(|(path, src)| unknown_command::concerns(path, src.as_bytes()) && !is_test_file(path));
+    let paths: Vec<String> = of_app.map(|(path, _)| path.clone()).collect();
+    let read = cached_read(|path| read_small(root, path));
+    Ok(module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files)))
+}
+
+/// The hits of `unlisted-param`, `missing-param`, `unknown-command` and `unread-params` in all of `sources`. `cfgs` are
+/// the `cfg` predicates that the module of a file inherits, by its path.
+fn in_files(sources: &[(String, String)], known: &Known, cfgs: &HashMap<String, Vec<String>>) -> Vec<Hit> {
     let hits = parallel::map(sources, |(path, src)| {
         let (runs, declares) = (known.concerns(path, src), unread_params::concerns(path, src));
         if !runs && !declares {
             return vec![];
         }
         let file = File::new(path, src);
-        let mut hits = if runs { command_params::hits(&file, known) } else { vec![] };
+        let inherited = cfgs.get(path).map(Vec::as_slice).unwrap_or_default();
+        let mut hits = if runs { command_params::hits(&file, inherited, known) } else { vec![] };
         hits.extend(unread_params::hits(&file));
         if !hits.is_empty() {
             let allows = allows(src, &file.m);
@@ -1354,6 +1367,8 @@ fn names_in(m: &[u8]) -> Vec<(usize, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::{Known, Unlisted, source_of, unlisted_reads};
 
     fn found(files: &[(&str, &str)]) -> Vec<Unlisted> {
@@ -1966,7 +1981,7 @@ mod tests {
             |src: String| [("crates/engine/src/cmd/textstyles.rs".to_owned(), made.clone()), ("crates/ui-egui/src/x_tests.rs".to_owned(), src)];
         let unlisted_in_tests = |sources: &[(String, String)]| {
             let known = Known::of(sources, sources, &|path| source_of(sources, path));
-            super::in_files(sources, &known).iter().map(super::Hit::show).collect::<Vec<String>>()
+            super::in_files(sources, &known, &HashMap::new()).iter().map(super::Hit::show).collect::<Vec<String>>()
         };
         let shown = unlisted_in_tests(&files(test("")));
         assert_eq!(shown.len(), 1, "{shown:?}");
@@ -1994,10 +2009,29 @@ mod tests {
             );
             let sources = [("crates/engine/src/cmd/a.rs".to_owned(), src)];
             let known = Known::of(&sources, &sources, &|path| source_of(&sources, path));
-            super::in_files(&sources, &known).iter().map(super::Hit::show).collect::<Vec<String>>()
+            super::in_files(&sources, &known, &HashMap::new()).iter().map(super::Hit::show).collect::<Vec<String>>()
         };
         let found = shown("");
         assert!(matches!(&found[..], [one] if one.starts_with("crates/engine/src/cmd/a.rs:3: [unread-params]")), "{found:?}");
         assert_eq!(shown("        // test-lint: allow unread-params the text is a sample\n"), [""; 0]);
+    }
+
+    #[test]
+    fn a_file_whose_module_only_tests_load_can_name_an_unknown_command() {
+        let path = "crates/ui-egui/src/refusals.rs";
+        let sources = [
+            (
+                "crates/engine/src/cmd/file.rs",
+                "pub fn specs() -> Vec<CommandSpec> {\n    vec![cmd!(\"file.close\", \"Close\", [], None, \"{}\", ok, run)]\n}\n",
+            ),
+            (crate::ui_commands::MIRROR, "pub const UI_COMMANDS: &[(&str, &str)] = &[(\"window.next\", \"Next\")];\n"),
+            (path, "pub fn refuses(app: &mut App) {\n    assert!(app.run(\"file.shut\", json!({})).is_err());\n}\n"),
+        ]
+        .map(|(path, src)| (path.to_owned(), src.to_owned()));
+        let known = Known::of(&sources, &sources, &|path| source_of(&sources, path));
+        let shown =
+            |cfgs: &HashMap<String, Vec<String>>| super::in_files(&sources, &known, cfgs).iter().map(|hit| hit.note.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&HashMap::new()), ["no command has the id `file.shut`"]);
+        assert_eq!(shown(&HashMap::from([(path.to_owned(), vec!["test".to_owned()])])), [""; 0]);
     }
 }
