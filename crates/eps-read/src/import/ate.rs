@@ -935,6 +935,9 @@ pub fn record_version(v: &str) -> Option<&str> {
 /// keeps ([`super::text::document_font_kept`]).
 type Font = super::text::KeptFont;
 
+/// [`DocFont::resolved`]'s answer, which the font records of one name and version share.
+type SharedFont = Arc<std::sync::OnceLock<(Font, bool)>>;
+
 /// A font of a text document's font list, as its record (a `CoolTypeFont`) names it.
 #[derive(Debug, Default)]
 struct DocFont {
@@ -951,7 +954,7 @@ struct DocFont {
     widths: Option<Arc<vectorcraft_pdf::FontWidths>>,
     /// [`Self::resolved`]'s answer, found once for every run that names the record, and shared by the
     /// records of the same name and version, which give the same answer.
-    font: Arc<std::sync::OnceLock<(Font, bool)>>,
+    font: SharedFont,
 }
 
 impl DocFont {
@@ -1432,7 +1435,7 @@ impl Texts {
         }
         let doc = names::numbered(read(&bytes)?);
         // Records of one name and version share their answer.
-        let mut answers: HashMap<(&str, Option<&str>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
+        let mut answers: HashMap<(&str, Option<&str>), SharedFont> = HashMap::new();
         let fonts = doc
             .get("0")?
             .get("1")?
