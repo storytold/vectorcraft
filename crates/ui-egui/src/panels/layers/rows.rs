@@ -375,6 +375,12 @@ fn apply_toggle(app: &mut VectorcraftApp, toggle: &LayerToggle<RowId>) {
         }
         return;
     }
+    // Modifier presses (Cmd/Ctrl on an eye, Alt on a lock) are claimed by the host as a `CellClick`
+    // and flip nothing, but the sweep still closes with a Commit. With no cell flipped there is
+    // nothing to commit: applying it would toggle the clicked row's visibility/lock as well.
+    if matches!(toggle.edit, EditEvent::Commit { .. }) && sweep.as_ref().is_some_and(|sweep| sweep.visited.is_empty()) {
+        return;
+    }
     let (on, phase) = match &toggle.edit {
         EditEvent::Update { value, .. } => (*value, Live::Dragging),
         EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => (*after, Live::Released),
