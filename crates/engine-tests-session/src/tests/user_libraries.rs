@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::library_roots::{BRUSHES, Kind, STYLES, SWATCHES, SYMBOLS, folder, run, text};
-use crate::cmd::swatchlib::{CHANGED_OUTSIDE, CHANGED_SINCE_LOADED, CONTROL_CHARACTER, FILE_GONE, READ_ONLY, UserLibraries};
+use crate::cmd::swatchlib::{CHANGED_OUTSIDE, CHANGED_SINCE_LOADED, CONTROL_CHARACTER, FILE_GONE, LibraryChange, READ_ONLY, UserLibraries};
 use crate::*;
 
 /// A kind of library with the commands that change its User Defined ones.
@@ -106,6 +106,29 @@ fn each_kind_renames_and_deletes_a_user_defined_library() {
         assert_eq!(user(&mut s, kind), [pair(&one, "One")]);
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+/// The renames and deletions are listed in order with the ids of that time, also an id that another library
+/// has now.
+#[test]
+fn renames_and_deletions_are_listed_in_the_order_they_were_made() {
+    let (mut s, base, _) = one_and_two(&KINDS[0], "order");
+    let id = |name: &str| format!("user/{name}.vcswatches");
+    let renamed = |from: &str, to: &str| LibraryChange::Renamed { from: id(from), to: id(to) };
+    let deleted = |name: &str| LibraryChange::Deleted { id: id(name) };
+    let swap = [("One", "Temp"), ("Two", "One"), ("Temp", "Two")];
+    for (from, to) in swap {
+        run(&mut s, "swatch.library.rename", json!({"library": id(from), "name": to}));
+    }
+    assert_eq!(s.swatch_libraries.changes_since(0), swap.map(|(from, to)| renamed(from, to)));
+    let count = s.swatch_libraries.changes();
+    assert_eq!(s.swatch_libraries.changes_since(count), []);
+
+    // Temp still found the library that is deleted, and One is another one's id.
+    run(&mut s, "swatch.library.delete", json!({"library": id("Two")}));
+    assert_eq!(s.swatch_libraries.changes_since(count), [deleted("Temp"), deleted("Two")]);
+    assert_eq!(s.swatch_libraries.changes_since(u64::MAX), []);
+    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]

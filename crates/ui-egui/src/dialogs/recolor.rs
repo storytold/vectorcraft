@@ -1601,7 +1601,7 @@ impl Work {
     /// Reads the art for fields set since the last frame, as the next frame would; the first time,
     /// the steps start ([`seed`]).
     fn begin(&mut self, app: &mut VectorcraftApp) {
-        // The limit follows its library when that is renamed or deleted.
+        // A step taken back can name a library by the id it had before it was renamed or deleted.
         if let Some(limit) = crate::panels::library_panel::manage::limit_now(app, &self.fields.str("limitTo")) {
             self.fields.fields.insert("limitTo".into(), limit.into());
         }
@@ -1720,6 +1720,27 @@ fn preview_params(d: &Fields) -> Option<(bool, &'static str, Value)> {
 /// dialog that limits to a library: the library a Color Picker over it shows in its swatches view.
 pub(super) fn limit_to(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId) -> Option<String> {
     dialogs.with(|host| host.get_by_id::<RecolorDialog>(parent).map(|d| d.fields.str("limitTo"))).filter(|limit| !limit.is_empty())
+}
+
+/// Gives the open dialog the limit `now` when it limits to library `id`, which was renamed (its new id) or
+/// deleted (empty, for none). A rename is no step of the dialog's history and leaves the rows as they are.
+pub(crate) fn follow_limit(app: &VectorcraftApp, id: &str, now: &str) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let follow = |limit: Option<&mut Value>| {
+        if let Some(limit) = limit.filter(|limit| limit.as_str() == Some(id)) {
+            *limit = now.into();
+        }
+    };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut_by_id::<RecolorDialog>(dialog_id(KIND)) else { return };
+        for fields in [&mut d.fields.fields, &mut d.steps.settled].into_iter().chain(&mut d.steps.opened) {
+            follow(fields.get_mut("limitTo"));
+            // Without a limit the art's colors are reduced again.
+            if !now.is_empty() {
+                follow(fields.get_mut(REDUCED).and_then(|reduced| reduced.get_mut("limitTo")));
+            }
+        }
+    });
 }
 
 /// Runs the open dialog's live preview with `(on, command, params)`.
@@ -4152,6 +4173,43 @@ mod tests {
         let selected = rc.fields().str("limitTo");
         assert!(!selected.is_empty(), "Other Library selects the imported library");
         assert!(swatchlib::limit_palette(&rc.app().session, &selected).is_some());
+    }
+
+    /// Limit to Library stays on its library when a batch gives the id to another one, and the edited
+    /// rows and the dialog's steps stay as they are. Deleting the library leaves no limit.
+    #[test]
+    fn the_limit_stays_with_its_library_when_a_batch_reuses_its_id() {
+        let mut app = app(120);
+        let dir = vectorcraft_testkit::temp_dir("recolor-limit-swap");
+        std::fs::create_dir_all(&dir).unwrap();
+        app.session.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+        for name in ["One", "Two"] {
+            app.run("swatch.library.save", json!({"user": true, "name": name})).unwrap();
+        }
+        square(&mut app, 10.0, "#ff0000");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"library": "One"}));
+        rc.set("preview", json!(false)).unwrap();
+        rc.settled();
+        assert_eq!(rc.fields().str("limitTo"), "user/One.vcswatches");
+        rc.set("rows", json!([{"from": ["rgb 255 0 0"], "to": "rgb 0 255 0"}])).unwrap();
+        rc.settled();
+        let (rows, steps) = (rc.rows(), internal_history(&rc).0);
+        assert_eq!((rows.len(), &rows[0]["to"]), (1, &json!("rgb 0 255 0")));
+
+        let rename = |from: &str, to: &str| {
+            let library = format!("user/{from}.vcswatches");
+            json!({"command": "swatch.library.rename", "params": {"library": library, "name": to}})
+        };
+        let commands = [rename("One", "Temp"), rename("Two", "One"), rename("Temp", "Two")];
+        rc.app().run("command.batch", json!({"commands": commands})).unwrap();
+        rc.settled();
+        assert_eq!(rc.fields().str("limitTo"), "user/Two.vcswatches");
+        assert_eq!((rc.rows(), internal_history(&rc).0), (rows, steps));
+
+        rc.app().run("swatch.library.delete", json!({"library": "user/Two.vcswatches"})).unwrap();
+        assert_eq!(rc.fields().str("limitTo"), "");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

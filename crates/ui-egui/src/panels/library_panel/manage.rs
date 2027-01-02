@@ -12,11 +12,14 @@ use craft::behavior::dock::{Permissions, Workspace};
 use craft::ui::dialog::{DialogResult, dialog_id};
 use craft::ui::patterns::form_dialogs::{ActionEnabled, HostedListManager, ListManagerAction, ListManagerChoice, ListManagerEntry, ListManagerWords};
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::swatchlib::UserLibraries;
+use vectorcraft_engine::cmd::swatchlib::{LibraryChange, UserLibraries};
 
 use super::{Kind, close, is_open, kinds, library_pick_filters, panel_id, parse, pick_library_file, show_load_notes};
 use crate::VectorcraftApp;
 use crate::edit_toolbar::rename_strip;
+
+/// The kind of the swatch libraries, which the limits name.
+const SWATCHES: &str = "swatches";
 
 /// The kind of every row: all of them rename in place.
 const LIBRARY: u32 = 0;
@@ -209,51 +212,77 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<V
     Ok(Value::Null)
 }
 
-/// Whether engine command `id` renames or deletes a User Defined library.
-pub(crate) fn changes_libraries(id: &str) -> bool {
-    kinds().iter().any(|k| id == k.rename || id == k.delete)
-}
-
 /// Brings what names a library by its id up to date with the libraries renamed and deleted in this
-/// session. A renamed library's panel, its settings, its place in every workspace and the Color
-/// Guide's limit take the new id. A deleted library's panel closes, its settings and its place in every
-/// workspace go, also when it was persistent, and the limit is none. Nothing is done while there is no
-/// rename or deletion that [`crate::state::UiState::library_changes_followed`] doesn't count.
+/// session. A renamed library's panel, its settings, its place in every workspace and the limits of the
+/// Color Guide and Recolor Artwork take the new id. A deleted library's panel closes, its settings and
+/// its place in every workspace go, also when it was persistent, and the limits are none. Each rename
+/// and deletion that [`crate::state::UiState::library_changes_followed`] doesn't count is followed once,
+/// in order, so that libraries which swap their names keep what is theirs. When it counts none (`None`),
+/// the ids that no library has any more are followed.
 pub(crate) fn follow(app: &mut VectorcraftApp) {
     let changes = kinds().map(|k| (k.user)(app).changes());
-    if app.ui.library_changes_followed == changes {
+    let followed = app.ui.library_changes_followed.replace(changes);
+    if followed == Some(changes) {
         return;
     }
-    app.ui.library_changes_followed = changes;
-    for k in kinds() {
-        let renames: Vec<(String, String)> = (k.user)(app).renames().into_iter().map(|(from, to)| (from.to_string(), to.to_string())).collect();
-        for (from, to) in &renames {
-            follow_rename(app, k, from, to);
-        }
-        let gone: Vec<String> = (k.user)(app).deletions().into_iter().map(str::to_string).collect();
-        for id in gone {
-            app.ui.library_panels.retain(|p| !(p.kind == k.kind && p.id == id));
-            let panel = panel_id(k.kind, &id);
-            app.ui.library_selection.remove(&panel);
-            if is_open(&app.ui, &panel) {
-                close(app, &panel);
-            }
-            if knows(&app.ui.dock_workspace, &panel) {
-                forget(Arc::make_mut(&mut app.ui.dock_workspace), &panel);
-            }
-            let set = &mut app.ui.workspaces.set;
-            for layout in set.saved.iter_mut().map(|w| &mut w.layout).chain(set.edited.values_mut()).filter(|layout| knows(layout, &panel)) {
-                forget(layout, &panel);
+    let counts = followed.map_or([None; 4], |counts| counts.map(Some));
+    for (k, count) in kinds().into_iter().zip(counts) {
+        let libraries = (k.user)(app);
+        let changes = count.map_or_else(|| former_ids(libraries), |count| libraries.changes_since(count).to_vec());
+        for change in &changes {
+            let (id, now) = match change {
+                LibraryChange::Renamed { from, to } => {
+                    follow_rename(app, k, from, to);
+                    (from, to.as_str())
+                }
+                LibraryChange::Deleted { id } => {
+                    follow_deletion(app, k, id);
+                    (id, "")
+                }
+            };
+            if k.kind == SWATCHES {
+                follow_limits(app, id, now);
             }
         }
-    }
-    if let Some(now) = limit_now(app, &app.ui.color_guide_limit) {
-        app.ui.color_guide_limit = now;
     }
 }
 
-/// What the limit `limit` of the Color Guide or Recolor Artwork, the id of a swatch library, is after
-/// the library was renamed (its new id) or deleted (empty, for none). `None` when it stays.
+/// The renames and deletions of `libraries` whose ids no library is listed under again.
+fn former_ids(libraries: &dyn UserLibraries) -> Vec<LibraryChange> {
+    let renames = libraries.renames().into_iter().map(|(from, to)| LibraryChange::Renamed { from: from.to_string(), to: to.to_string() });
+    renames.chain(libraries.deletions().into_iter().map(|id| LibraryChange::Deleted { id: id.to_string() })).collect()
+}
+
+/// Gives the limit of the Color Guide and of an open Recolor Artwork that is swatch library `id` the
+/// value `now`: another id, or empty for none.
+fn follow_limits(app: &mut VectorcraftApp, id: &str, now: &str) {
+    if app.ui.color_guide_limit == id {
+        app.ui.color_guide_limit = now.to_string();
+    }
+    crate::dialogs::recolor::follow_limit(app, id, now);
+}
+
+/// Closes the panel of deleted library `id` of `k` and drops its settings and its place in every
+/// workspace.
+fn follow_deletion(app: &mut VectorcraftApp, k: Kind, id: &str) {
+    app.ui.library_panels.retain(|p| !(p.kind == k.kind && p.id == id));
+    let panel = panel_id(k.kind, id);
+    app.ui.library_selection.remove(&panel);
+    if is_open(&app.ui, &panel) {
+        close(app, &panel);
+    }
+    if knows(&app.ui.dock_workspace, &panel) {
+        forget(Arc::make_mut(&mut app.ui.dock_workspace), &panel);
+    }
+    let set = &mut app.ui.workspaces.set;
+    for layout in set.saved.iter_mut().map(|w| &mut w.layout).chain(set.edited.values_mut()).filter(|layout| knows(layout, &panel)) {
+        forget(layout, &panel);
+    }
+}
+
+/// What the limit `limit` of Recolor Artwork, the id of a swatch library, is after the library was
+/// renamed (its new id) or deleted (empty, for none). `None` when it stays, also when another library
+/// has the id now.
 pub(crate) fn limit_now(app: &VectorcraftApp, limit: &str) -> Option<String> {
     let libraries = &app.session.swatch_libraries;
     libraries.renamed_to(limit).map(str::to_string).or_else(|| libraries.was_deleted(limit).then(String::new))
@@ -271,8 +300,10 @@ fn follow_rename(app: &mut VectorcraftApp, k: Kind, from: &str, to: &str) {
     }
     let (from, to) = (panel_id(k.kind, from), panel_id(k.kind, to));
     ui.library_selection.remove(&from);
-    if ui.transient_panel.as_ref() == Some(&from) {
-        ui.transient_panel = Some(to.clone());
+    // The popover, the flyout of an icon column and the groups hidden together name panels too.
+    let shown = [&mut ui.transient_panel, &mut ui.open_panel].into_iter().flatten();
+    for panel in shown.chain(ui.docking_hidden_groups.iter_mut().flatten()).filter(|panel| **panel == from) {
+        panel.clone_from(&to);
     }
     if knows(&ui.dock_workspace, &from) {
         rename_strip(Arc::make_mut(&mut ui.dock_workspace), &from, &to);

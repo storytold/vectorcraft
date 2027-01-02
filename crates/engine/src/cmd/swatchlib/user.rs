@@ -41,6 +41,15 @@ pub const CONTROL_CHARACTER: &str = "`name` can't have line breaks or other cont
 /// be added.
 const MAX_FILE_NAME: usize = 240;
 
+/// One rename or deletion of a User Defined library ([`UserLibraries::changes_since`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryChange {
+    /// The library with the id `from` has the id `to`.
+    Renamed { from: String, to: String },
+    /// The library with the id `id` is deleted.
+    Deleted { id: String },
+}
+
 /// The User Defined libraries of one kind, whatever the kind is.
 pub trait UserLibraries {
     /// The user library folder; `None` where there is none.
@@ -59,6 +68,9 @@ pub trait UserLibraries {
     /// How many renames and deletions there were. While it stays the same, [`Self::renames`] and
     /// [`Self::deletions`] name nothing new.
     fn changes(&self) -> u64;
+    /// The renames and deletions after the first `count`, in the order they were made. Each names the
+    /// library by the id it had then, which another library can have now.
+    fn changes_since(&self, count: u64) -> &[LibraryChange];
     /// The SHA-256 of the file of User Defined library `id` as last listed, in hexadecimal: the
     /// `sha256` with which the delete command deletes only that version.
     fn version(&self, id: &str) -> Option<String>;
@@ -84,7 +96,10 @@ impl<L: LibraryFile> UserLibraries for Libraries<L> {
         self.deleted.iter().filter(|id| !self.lists(id)).map(String::as_str).collect()
     }
     fn changes(&self) -> u64 {
-        self.changes
+        self.changes.len() as u64
+    }
+    fn changes_since(&self, count: u64) -> &[LibraryChange] {
+        usize::try_from(count).ok().and_then(|count| self.changes.get(count..)).unwrap_or_default()
     }
     fn version(&self, id: &str) -> Option<String> {
         let hash = self.user_entry(id)?.file_hash?;
@@ -259,14 +274,18 @@ impl<L: LibraryFile> Libraries<L> {
         // Every id that found the library is one of a deleted library now.
         let (gone, kept) = std::mem::take(&mut self.renamed).into_iter().partition::<Vec<_>, _>(|(_, now)| now == id);
         self.renamed = kept;
-        self.deleted.extend(gone.into_iter().map(|(old, _)| old));
         let copies = self.copied.extract_if(.., |(_, user)| user == id);
-        self.deleted.extend(copies.map(|(loaded, _)| loaded));
+        let ids: Vec<String> = gone.into_iter().chain(copies).map(|(other, _)| other).chain([id.to_string()]).collect();
         self.saved_as.remove(&id.to_lowercase());
         self.pattern_docs.remove(id);
         self.extra.retain(|e| e.info.id != id);
-        self.deleted.insert(id.to_string());
-        self.changes += 1;
+        for id in ids {
+            // A library loaded again after it was copied is listed itself, and stays.
+            if !self.lists(&id) {
+                self.changes.push(LibraryChange::Deleted { id: id.clone() });
+            }
+            self.deleted.insert(id);
+        }
         self.rescan();
         Ok(file.is_some())
     }
@@ -341,7 +360,7 @@ impl<L: LibraryFile> Libraries<L> {
         self.renamed.retain(|(was, _)| was != new);
         self.renamed.push((old.to_string(), new.to_string()));
         self.deleted.remove(new);
-        self.changes += 1;
+        self.changes.push(LibraryChange::Renamed { from: old.to_string(), to: new.to_string() });
         if let Some(doc) = self.pattern_docs.remove(old) {
             self.pattern_docs.insert(new.to_string(), doc);
         }

@@ -37,7 +37,7 @@ use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, swit
 
 mod user;
 
-pub use user::{CHANGED_OUTSIDE, CHANGED_SINCE_LOADED, CONTROL_CHARACTER, FILE_GONE, READ_ONLY, UserLibraries};
+pub use user::{CHANGED_OUTSIDE, CHANGED_SINCE_LOADED, CONTROL_CHARACTER, FILE_GONE, LibraryChange, READ_ONLY, UserLibraries};
 pub(crate) use user::{Commands, has_folder, json_renamed};
 
 /// The commands for User Defined swatch libraries.
@@ -207,8 +207,8 @@ pub struct Libraries<L = SwatchLibrary> {
     renamed: Vec<(String, String)>,
     /// The ids of the libraries deleted in this session ([`UserLibraries::was_deleted`]).
     deleted: HashSet<String>,
-    /// The renames and deletions so far ([`UserLibraries::changes`]).
-    changes: u64,
+    /// The renames and deletions so far, in order ([`UserLibraries::changes_since`]).
+    changes: Vec<LibraryChange>,
 }
 
 /// A User Defined file this session wrote: the library's name, and the SHA-256

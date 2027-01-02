@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
 use super::super::{MenuEntry, is_open, kind, menu_entries, panel_id, restore, settings};
-use super::{changes_libraries, entries, knows};
+use super::{entries, knows};
 use crate::VectorcraftApp;
 use crate::testing::draw_dialogs as draw;
 use crate::tests::panel_harness::Panel;
@@ -104,6 +104,93 @@ fn panels_settings_and_workspaces_follow_a_rename_and_a_deletion() {
         assert!(is_open(&app.ui, &again), "{}", row.kind);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Runs `steps` in one batch.
+fn batch(app: &mut VectorcraftApp, steps: &[(&str, Value)]) {
+    let commands: Vec<Value> = steps.iter().map(|(command, params)| json!({"command": command, "params": params})).collect();
+    app.run("command.batch", json!({"commands": commands})).unwrap();
+}
+
+/// Libraries One and Two of `row`'s kind swap their names in one batch.
+fn swap(app: &mut VectorcraftApp, row: &Row) {
+    let rename = kind(row.kind).unwrap().rename;
+    let step = |from: &str, to: &str| (rename, json!({"library": format!("user/{from}.{}", row.ext), "name": to}));
+    batch(app, &[step("One", "Temp"), step("Two", "One"), step("Temp", "Two")]);
+}
+
+/// After a batch gives the id of a library to another one, what referred to the first library still does.
+#[test]
+fn panels_stay_with_their_library_when_a_batch_reuses_its_id() {
+    for row in &ROWS {
+        let (mut app, dir) = one_and_two(row, "swap");
+        let k = kind(row.kind).unwrap();
+        let [one, two] = ["One", "Two"].map(|name| format!("user/{name}.{}", row.ext));
+        let [first, second] = [&one, &two].map(|id| panel_id(row.kind, id));
+        assert_eq!(open_panel(&mut app, row.kind, &one), first);
+        app.run("ui.libraryPanel", json!({"panel": first, "persistent": true})).unwrap();
+        app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+        let places = |app: &VectorcraftApp| {
+            let saved = |panel: &String| app.ui.workspaces.set.saved.iter().any(|w| knows(&w.layout, panel));
+            [&first, &second].map(|panel| (is_open(&app.ui, panel), saved(panel)))
+        };
+        let persistent = |app: &VectorcraftApp| [&one, &two].map(|id| settings(&app.ui, row.kind, id).map(|s| s.persistent));
+        assert_eq!(places(&app), [(true, true), (false, false)], "{}", row.kind);
+
+        swap(&mut app, row);
+        assert_eq!(places(&app), [(false, false), (true, true)], "{}", row.kind);
+        assert_eq!(persistent(&app), [None, Some(true)], "{}", row.kind);
+
+        // An imported workspace has only the ids followed that no library has now.
+        app.ui.library_changes_followed = None;
+        super::follow(&mut app);
+        assert_eq!(places(&app), [(false, false), (true, true)], "{}: nothing moves back", row.kind);
+
+        // A library renamed to the name of a deleted one doesn't take over its panel.
+        batch(&mut app, &[(k.delete, json!({"library": two})), (k.rename, json!({"library": one, "name": "Two"}))]);
+        assert_eq!(places(&app), [(false, false), (false, false)], "{}", row.kind);
+        assert_eq!(persistent(&app), [None, None], "{}", row.kind);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The flyout of a column collapsed to icons shows a library panel under its new id, and a panel hidden with its
+/// group stays in the group.
+#[test]
+fn an_open_flyout_and_a_hidden_group_follow_a_rename() {
+    let (mut app, dir) = one_and_two(&ROWS[0], "flyout");
+    let first = open_panel(&mut app, "swatches", "user/One.vcswatches");
+    app.run("window.panel.dock", json!({"panel": first, "anchor": "layers"})).unwrap();
+    app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    app.ui.open_panel = Some(first.clone());
+    assert!(crate::panel_docking::showing(&app.ui, &first));
+    let second = open_panel(&mut app, "swatches", "user/Two.vcswatches");
+    crate::panel_docking::hide_group(&mut app, &second).unwrap();
+    assert_eq!(app.ui.docking_hidden_groups, [[second]]);
+    // Opening the second panel put the flyout away.
+    app.ui.open_panel = Some(first.clone());
+
+    app.run("swatch.library.rename", json!({"library": "One", "name": "Brand"})).unwrap();
+    app.run("swatch.library.rename", json!({"library": "Two", "name": "Kit"})).unwrap();
+    let [brand, kit] = ["Brand", "Kit"].map(|name| panel_id("swatches", &format!("user/{name}.vcswatches")));
+    assert!(crate::panel_docking::showing(&app.ui, &brand), "the flyout is {:?}", app.ui.open_panel);
+    assert_eq!(app.ui.docking_hidden_groups, [[kit]]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_color_guide_limit_stays_with_its_library_when_a_batch_reuses_its_id() {
+    let (mut app, dir) = one_and_two(&ROWS[0], "limit-swap");
+    app.run("ui.colorGuideLimit", json!({"library": "One"})).unwrap();
+    swap(&mut app, &ROWS[0]);
+    assert_eq!(app.ui.color_guide_limit, "user/Two.vcswatches");
+    let steps = [
+        ("swatch.library.delete", json!({"library": "user/Two.vcswatches"})),
+        ("swatch.library.rename", json!({"library": "user/One.vcswatches", "name": "Two"})),
+    ];
+    batch(&mut app, &steps);
+    assert_eq!(app.ui.color_guide_limit, "", "the library is deleted, and another one has its id");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -264,7 +351,6 @@ fn managing_libraries_needs_a_user_library_folder() {
         assert!(!under(&app), "{}", row.kind);
         assert_eq!(app.run(k.manage, json!({})), Err::<Value, _>("no user library folder here".to_string()), "{}", row.kind);
         assert!(open_dialogs(&app).is_empty(), "{}", row.kind);
-        assert!(changes_libraries(k.rename) && changes_libraries(k.delete) && !changes_libraries(k.load), "{}", row.kind);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
