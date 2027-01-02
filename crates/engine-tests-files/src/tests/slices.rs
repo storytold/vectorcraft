@@ -964,6 +964,25 @@ fn releasing_the_slice_of_a_protected_object_does_not_select_its_group() {
         let selected = &s.doc().unwrap().selection.objects;
         let expected: &[NodeId] = if protect == "nothing" { &[NodeId(group)] } else { &[] };
         assert_eq!(selected, expected, "{protect}");
+
+        // Released together with the slice of its layer, whose art is selected.
+        let plain = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let layer = s.doc().unwrap().doc.default_layer().unwrap();
+        s.edit("Slices", |d, _| {
+            for id in [layer, object] {
+                d.node_mut(id).unwrap().extras_mut().slice = Some(Box::default());
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "object.slice.select", json!({"slices": [layer.0, object.0]}));
+        run(&mut s, "object.slice.release", json!({}));
+        assert!(!sliced(&s, layer.0) && !sliced(&s, object.0), "{protect}: both are released");
+        let mut selected = s.doc().unwrap().selection.objects.clone();
+        selected.sort_unstable();
+        let mut expected = if protect == "nothing" { vec![NodeId(group), NodeId(plain)] } else { vec![NodeId(plain)] };
+        expected.sort_unstable();
+        assert_eq!(selected, expected, "{protect}: with the layer");
     }
 }
 

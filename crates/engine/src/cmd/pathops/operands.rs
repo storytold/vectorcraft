@@ -593,16 +593,21 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             // The symbols in which this type found no shape, which have none in its other graphics either.
             let mut blank = HashSet::new();
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                // Each name is looked up among all the symbols.
                 if out.total >= 2 || out.cut_short {
                     break;
                 }
-                let before = out.total;
-                if !blank.contains(graphic.symbol.as_str()) {
-                    count_symbol(&graphic.symbol, around, out);
-                    if out.total == before {
-                        blank.insert(graphic.symbol.as_str());
-                    }
+                let (name, before) = (graphic.symbol.as_str(), out.total);
+                if blank.contains(name) {
+                    continue;
+                }
+                // Each name is looked up among all the symbols, a missing one too.
+                if blank.len() >= MAX_COUNTED_GRAPHICS {
+                    out.cut_short = true;
+                    break;
+                }
+                count_symbol(name, around, out);
+                if out.total == before {
+                    blank.insert(name);
                 }
             }
             out.total += usize::from(out.total < 2 && draws_letters(t));
@@ -783,8 +788,8 @@ mod tests {
             d.symbols.push(Symbol { name: format!("Empty {i}"), art: Arc::new(Node::group(NodeId(1000 + i as u64), vec![])), dynamic: false });
         }
         // The first effect takes the shapes of the graphics, and the second combines each graphic into one shape
-        // with the type. For the second the blank graphics have no symbol.
-        for (effect, blank, alone) in [("distort.transform", "Empty", 0), ("pathfinder.divide", "Missing", 1)] {
+        // with the type. The graphics named Missing have no symbol.
+        for (effect, blank, alone) in [("distort.transform", "Empty", 0), ("distort.transform", "Missing", 0), ("pathfinder.divide", "Missing", 1)] {
             let limit = MAX_COUNTED_GRAPHICS;
             // How many graphics are blank, of how many names, before how many squares, and the count.
             for (blanks, names, squares, expected) in [
@@ -800,7 +805,7 @@ mod tests {
                 text.runs.extend(graphics.map(|name| TextRun::inline(InlineArt::new(name), CharStyle::default())));
                 let mut group = Node::group(NodeId(930), vec![Arc::new(Node::new(NodeId(920), NodeKind::Text(Box::new(text))))]);
                 group.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
-                let case = format!("{effect}: {blanks} of {names} names and {squares}");
+                let case = format!("{effect}: {blanks} {blank} of {names} names and {squares}");
                 assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), expected, "{case}");
             }
         }

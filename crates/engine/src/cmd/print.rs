@@ -524,8 +524,10 @@ pub struct PreparedPrintArt {
 
 /// The warnings of `notes` for the images among `objects`, those that print.
 fn printed_color_warnings(notes: &ImageNotes, objects: &PrintedObjects) -> Vec<String> {
+    // The key of a file placed in another one follows the prefix of the names of that one, which ends with a slash.
+    let of_file = |key: &str, file: &str| key.strip_suffix(file).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'));
     notes.warnings(|file, id| match file {
-        Some(file) => objects.in_files.get(file).is_some_and(|ids| ids.contains(&id)),
+        Some(file) => objects.in_files.iter().any(|(key, ids)| of_file(key, file) && ids.contains(&id)),
         None => objects.ids.contains(&id),
     })
 }

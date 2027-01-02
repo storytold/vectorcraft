@@ -419,8 +419,8 @@ fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation
         }
         _ => {
             let released = |id: &NodeId| if is_layer(*id) { layer_art(d, *id) } else { vec![*id] };
-            let free = ids.iter().filter(|id| !protected.contains(id));
-            sel.set(free.flat_map(released).filter(|id| super::select::is_selectable_on_any_artboard(d, isolation, *id)));
+            let free = |id: &NodeId| !protected.contains(id) && super::select::is_selectable_on_any_artboard(d, isolation, *id);
+            sel.set(ids.iter().flat_map(released).filter(free));
         }
     }
 }

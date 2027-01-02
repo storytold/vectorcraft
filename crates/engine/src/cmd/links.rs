@@ -1917,7 +1917,8 @@ struct ImageNote {
     /// The image's id in the document or in the placed file that holds it. It is `None` for an image without
     /// one of its own and for one in the art of a brush, whose strokes draw it under other ids.
     image: Option<NodeId>,
-    /// The key of the placed file that holds the image, whose objects have ids of its own.
+    /// The key of the placed file that holds the image, whose objects have ids of its own. For a file placed in
+    /// another one it is the key that it has there.
     placed_in: Option<String>,
     path: String,
     note: String,
