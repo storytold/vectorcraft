@@ -113,8 +113,8 @@ pub(crate) struct PreparedNotes {
     /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
     /// notes for those that print.
     pub(crate) flattened_contours: (usize, usize),
-    /// Placement refusal during Print as Bitmap that affects the sheets actually selected.
-    pub(crate) bitmap_placement_refusal: bool,
+    /// Placement refusals during bitmap or transparency preparation that affect selected sheets.
+    pub(crate) placement_refusal: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -145,8 +145,8 @@ pub(crate) fn prepare_noting(
     if bitmap {
         effects::count_effects_left_incomplete(&printed);
         let failed = vectorcraft_render::decode_failures();
-        let (out, resolutions, refused) = bitmap_document(cmd, &printed, set, rich_black)?;
-        output.bitmap_placement_refusal = refused;
+        let BitmapDocument { document: out, resolutions, placement_refusal } = bitmap_document(cmd, &printed, set, rich_black)?;
+        output.placement_refusal = placement_refusal;
         let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
         if vectorcraft_render::decode_failures() > failed {
             // The areas come from the bitmap document that prints.
@@ -191,6 +191,7 @@ pub(crate) fn prepare_noting(
     let follows_art = set.skip_blank || matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
     let mut art = (postscript && follows_art).then(FlattenedArt::default);
     let contours = contour_counts();
+    let refused = vectorcraft_render::refused_placed_expansions();
     let (mut flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref(), art.as_mut())?;
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
@@ -215,6 +216,7 @@ pub(crate) fn prepare_noting(
     // See-through images over bare paper are not flattened, and neither is a pattern fill that
     // PostScript writes in one paint when nothing else is flattened.
     output.transparency_flattened = postscript && notes.flattened_on_pages;
+    note_flattened_placements(&printed, &o, pages.as_deref(), refused, output);
     note_flattened_contours(&printed, &o, pages.as_deref(), contours, output);
     if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
@@ -230,6 +232,27 @@ pub(crate) fn prepare_noting(
     }
     output.losses.extend(notes.nested);
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
+}
+
+/// Scope whole-document Advanced flattener refusals to the selected sheets,
+/// using the same flattener options on the artwork feeding those sheets.
+fn note_flattened_placements(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>, before: u64, output: &mut PreparedNotes) {
+    if super::rasterfx::nested_placement_warning(before).is_none() {
+        return;
+    }
+    let Some(pages) = pages else {
+        // If layout failed, preserve the warning rather than silently lose art.
+        output.placement_refusal = true;
+        return;
+    };
+    if pages.is_empty() {
+        return;
+    }
+    let areas = super::print::shown_areas(pages, false);
+    output.placement_refusal |= super::fileio::nested_placement_warning_over(before, doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+        let _ = flatten_document_noting_undecoded(art, o, Some(pages), None);
+    })
+    .is_some();
 }
 
 /// Count in `output` the contour gradients drawn with their first stop or at a lower resolution since
@@ -340,7 +363,9 @@ pub(crate) fn flatten_plate(
     let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
     o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
     let contours = contour_counts();
+    let refused = vectorcraft_render::refused_placed_expansions();
     let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    note_flattened_placements(plate, &o, Some(pages), refused, output);
     output.transparency_flattened |= notes.flattened_on_pages;
     note_flattened_contours(plate, &o, Some(pages), contours, output);
     output.live_text |= notes.live_text;
@@ -1850,10 +1875,16 @@ fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_b
     Ok(false)
 }
 
+struct BitmapDocument {
+    document: Document,
+    resolutions: Vec<(Rect, f64)>,
+    placement_refusal: bool,
+}
+
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
 /// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
 /// where nothing is drawn get none. Also the region and resolution of each image (ppi).
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>, bool)> {
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<BitmapDocument> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let ppi = bitmap_ppi(doc, set);
@@ -1906,7 +1937,7 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let actual = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
         printed_refusal |= selected.is_none() || actual != selected;
     }
-    Ok((out, resolutions, printed_refusal))
+    Ok(BitmapDocument { document: out, resolutions, placement_refusal: printed_refusal })
 }
 
 #[cfg(test)]

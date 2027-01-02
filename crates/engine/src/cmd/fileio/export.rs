@@ -1202,7 +1202,7 @@ pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geo
 /// source art over the written regions reproduces the refusal. Keep groups with
 /// effects and their used resources whole, including their raster padding.
 /// An empty region list means the whole document. Diagnostic draws do not add counts.
-pub(super) fn nested_placement_warning_over(
+pub(crate) fn nested_placement_warning_over(
     before: u64,
     doc: &Document,
     regions: &[craft_geom::Rect],

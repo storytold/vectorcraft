@@ -3095,6 +3095,49 @@ fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
 }
 
 #[test]
+fn advanced_print_flattener_warns_only_on_the_artboard_with_refused_placements() {
+    let dir = Folder::new("nested-placement-advanced-print-scope");
+    let mut host = nested_placements_on_second_artboard(&dir);
+    {
+        let d = std::sync::Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap()[1].id;
+        let group = d.node_mut(id).unwrap();
+        // No raster effect: it is the Advanced transparency flattener, not
+        // the earlier raster-effects pass, that will render this group.
+        group.appearance.effects.clear();
+        group.opacity = 0.5;
+        // Give the translucent group an overlapping backdrop on sheet two.
+        let backdrop = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1000.0, 0.0, 1400.0, 300.0)), look(BLUE));
+        d.insert(Some(d.layers[0].id), 1, backdrop).unwrap();
+    }
+    host.execute(
+        "flattener.presets.save",
+        &json!({
+            "name": "Placement raster proof", "preset": "low", "balance": 0, "lineArtPpi": 72, "gradientPpi": 72
+        }),
+    )
+    .unwrap();
+    let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+    for (range, expected) in [("1", 0), ("2", 1)] {
+        let before = vectorcraft_render::refused_placed_expansions();
+        let result = host
+            .execute(
+                "file.print",
+                &json!({
+                    "format": "pdf",
+                    "settings": {"artboards": "range", "range": range, "advanced": {"flattenerPreset": "Placement raster proof"}}
+                }),
+            )
+            .unwrap();
+        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the whole-document flattener reached the drawing limit");
+        assert_eq!(result["pages"], 1);
+        assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
+        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+        assert_eq!(count, expected, "only the second sheet includes the affected transparency raster: {}", result["warnings"]);
+    }
+}
+
+#[test]
 fn vector_exports_warn_of_placement_refusals_only_on_the_selected_artboard() {
     let dir = Folder::new("nested-placement-vector-scope");
     let mut host = nested_placements_on_second_artboard(&dir);
