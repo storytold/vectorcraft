@@ -69,9 +69,18 @@ struct WrittenSymbol {
     copies: usize,
     /// The masks written with the def ([`MaskLog`]).
     masks: Vec<Arc<WrittenMasks>>,
+    /// Where the def lacks art that was nested too deep ([`Writer::art_cut`]): how many symbols and
+    /// inline graphics it was written in.
+    cut_at: Option<(u32, u32)>,
 }
 
 impl WrittenSymbol {
+    /// Whether an instance in `symbols` symbols and `inlines` inline graphics could not show more of the
+    /// symbol's art than the definition holds.
+    fn holds_art(&self, symbols: u32, inlines: u32) -> bool {
+        self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
+    }
+
     /// Returns whether the definition serves the instance's pattern nesting, link context, and mask context.
     fn serves(&self, nest: u32, in_link: bool, in_mask: bool) -> bool {
         self.nesting.serves(nest) && (self.links.is_none() || self.in_link == in_link) && self.in_mask.is_none_or(|m| m == in_mask)
@@ -341,6 +350,10 @@ pub(super) const MAX_INLINE_NEST: u32 = 8;
 /// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
 /// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
 const MAX_PLACED_SYMBOLS: u32 = 256;
+
+/// How many symbol defs without their most deeply nested art an export writes before instances that are
+/// less deep share them ([`WrittenSymbol::holds_art`]).
+const MAX_CUT_SYMBOLS: u32 = 256;
 
 /// How much text (in bytes) copies of symbol art add to one file before no more are started, as
 /// much as an EPS file may hold: each instance that can't share a definition writes its symbol's
@@ -4347,6 +4360,7 @@ impl Writer<'_> {
                 let Some(sym) = self.symbol_lookup.symbol(symbol) else { return };
                 if self.symbol_nest > self.max_symbol_nest {
                     self.warn(NESTED_SYMBOLS);
+                    self.art_cut = true;
                     return;
                 }
                 self.deep_symbols |= self.symbol_nest > SHALLOW_SYMBOL_NEST;
@@ -4613,9 +4627,13 @@ impl Writer<'_> {
         let nest = self.pattern_nest;
         let in_link = self.links.open.is_some();
         let in_mask = self.canvas_space.in_mask;
+        let (symbols, inlines) = (self.symbol_nest, self.inline_nest);
+        let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS;
+        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || w.holds_art(symbols, inlines));
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = written_symbol(defs, variant, &sizes, text_left, |w| w.serves(nest, in_link, in_mask)) {
+        if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
+            self.art_cut |= written.cut_at.is_some();
             self.canvas_space.images.count(&written.sampled);
             let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
@@ -4694,7 +4712,11 @@ impl Writer<'_> {
         let base = vectorcraft_doc::symbol_overrides::root_shown(&sym.art);
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let enclosing_links = self.links.found.take();
+        let enclosing_cut = std::mem::take(&mut self.art_cut);
         let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
+        let cut_at = self.art_cut.then_some((symbols, inlines));
+        self.cut_symbols += u32::from(self.art_cut);
+        self.art_cut |= enclosing_cut;
         let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         let links = std::mem::replace(&mut self.links.found, enclosing_links);
@@ -4732,7 +4754,8 @@ impl Writer<'_> {
         if let Some(defs) = self.symbols.get_mut(&key).and_then(|def| def.written.get_mut(&placement)) {
             let in_mask = (self.canvas_space.mask_images > mask_images).then_some(in_mask);
             let sampled = self.canvas_space.images.sampled_since(images, &sizes);
-            defs[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting, in_link, links, sampled, in_mask, copies, masks });
+            let id = id.clone();
+            defs[variant].push(WrittenSymbol { id, filter_dependent, nodes, nesting, in_link, links, sampled, in_mask, copies, masks, cut_at });
         }
         Some((id, own_placement))
     }
@@ -5082,6 +5105,56 @@ mod path_format_tests {
             assert_eq!(warnings.iter().any(|w| w == NESTED_SYMBOLS), !written, "{blurs} blurs: {warnings:?}");
             let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
             assert_eq!(opened, Ok(()), "{blurs} blurs: the file opens");
+        }
+    }
+
+    /// Twenty-one nested symbols with two instances of the next one each draw over a million squares, more
+    /// than import reads. The file is then written with fewer symbols inside one another, and opens.
+    #[test]
+    fn nested_symbols_with_too_many_objects_are_written_as_deep_as_import_reads() {
+        let mut doc = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        for level in 0..21 {
+            let symbol = format!("Level {level}");
+            doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+            let two = [0.0, 20.0].map(|x| {
+                let kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: Affine::translate((x, 0.0)) };
+                std::sync::Arc::new(Node::new(doc.alloc_id(), kind))
+            });
+            art = Node::group(doc.alloc_id(), two.to_vec());
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+        let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+        assert_eq!(warnings, [NESTED_SYMBOLS]);
+        let opened = crate::import_with_report(&svg).map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(opened, Ok(()));
+    }
+
+    /// A symbol whose art is cut off in the innermost of too many nested symbols is written whole for an
+    /// instance that stands on the page.
+    #[test]
+    fn a_symbol_cut_off_in_nested_symbols_is_whole_on_the_page() {
+        for on_page in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..MAX_SYMBOL_NEST + 2 {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            if on_page {
+                let second = NodeKind::SymbolInstance { symbol: "Level 1".into(), xf: Affine::IDENTITY };
+                let second = Node::new(doc.alloc_id(), second);
+                doc.insert(Some(layer), usize::MAX, second).unwrap();
+            }
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            assert_eq!(svg.contains("#12ab34"), on_page, "{svg}");
+            assert_eq!(warnings, [NESTED_SYMBOLS]);
         }
     }
 

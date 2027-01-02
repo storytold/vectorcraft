@@ -131,12 +131,6 @@ pub(crate) fn xml_too_deep(svg: &str) -> bool {
     prescan(svg).too_deep
 }
 
-/// Whether import refuses `svg`, an exported file, because its elements nest too deep, references
-/// followed.
-pub(crate) fn refused_as_too_deep(svg: &str) -> bool {
-    xml_too_deep(svg) || super::parse(svg).is_ok_and(|xml| height(&xml, MAX_ELEMENT_DEPTH).is_none())
-}
-
 /// Do the elements of the XML text `svg` nest deeper than `most`? See [`prescan_with`].
 pub(super) fn xml_deeper_than(svg: &str, most: usize) -> bool {
     prescan_with(svg, most).too_deep

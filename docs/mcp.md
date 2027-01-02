@@ -17883,8 +17883,9 @@ An instance whose stroke needs this correction is written as its own art so SVG 
 So is a scaled, turned or mirrored instance whose symbol holds a placed document, so that the document's effects and
 stroke weights have the size that they have on the canvas.
 SVG and SVGZ export write symbols nested up to 49 deep in one another, with a warning when deeper ones are left out. The
-limit is 9 in the web app, which opens less deeply nested files. It is also 9 where the filters, masks and groups in the
-symbols would nest the file too deep to be opened again.
+limit is 9 in the web app, which opens less deeply nested files. It is also 9 where the file could otherwise not be
+opened again, because the filters, masks and groups in the symbols nest it too deep or the symbols add up to too many
+objects.
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs

@@ -123,12 +123,29 @@ fn export_scoped(
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
     let id_prefix = if unique { UNIQUE_PLACEHOLDER } else { "" };
-    let written = |symbols| write(doc, source, opts, native, id_prefix, images, Limits { bytes: limit, symbols });
-    let (mut out, mut ids, mut end) = written(MAX_SYMBOL_NEST);
-    // Filters, masks and groups in every one of many nested symbols can take a file past the depth that
-    // import reads. Fewer symbols are then written inside one another.
-    if end.deep_symbols && !end.stopped && crate::import::refused_as_too_deep(&out.svg) {
-        (out, ids, end) = written(SHALLOW_SYMBOL_NEST);
+    let (observe, verified) = images;
+    // Each with the images in it, which are reported once the file is known to be the one to keep.
+    let written = |symbols| {
+        let seen = std::cell::RefCell::new(vec![]);
+        let note = |_: &Document, key: &str, image: ImageSource<'_>| seen.borrow_mut().push(SeenImage::of(key, image));
+        let noted = observe.map(|_| &note as &ImageSourceObserver<'_>);
+        let (out, ids, end) = write(doc, source, opts, native, id_prefix, (noted, verified), Limits { bytes: limit, symbols });
+        (out, ids, end, seen.take())
+    };
+    let (mut out, mut ids, mut end, mut seen) = written(MAX_SYMBOL_NEST);
+    // Many nested symbols can take a file past the depth or the number of elements that import reads, with
+    // filters, masks and groups in each or several instances in each. Fewer symbols are then written inside
+    // one another, if import reads that file.
+    if end.deep_symbols && !end.stopped && crate::import::refused(&out.svg) {
+        let shallow = written(SHALLOW_SYMBOL_NEST);
+        if !crate::import::refused(&shallow.0.svg) {
+            (out, ids, end, seen) = shallow;
+        }
+    }
+    if let Some(observe) = observe {
+        for image in &seen {
+            image.report(doc, observe);
+        }
     }
     if end.stopped {
         return (out, ids, true);
@@ -232,6 +249,32 @@ fn physical_num(v: f64) -> String {
     let leading_zeros = (-v.log10().floor() as i32).max(0);
     let decimals = (leading_zeros + 3).max(3);
     if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
+}
+
+/// An image that [`write`] put in a file, for the [`ImageSourceObserver`].
+struct SeenImage {
+    key: String,
+    /// The link of an [`ImageSource::External`].
+    link: Option<LinkInfo>,
+    blob: Option<ImageBlob>,
+}
+
+impl SeenImage {
+    fn of(key: &str, image: ImageSource<'_>) -> Self {
+        let (link, blob) = match image {
+            ImageSource::Pixels(blob) => (None, Some(blob)),
+            ImageSource::External { link, blob } => (Some(link), blob),
+        };
+        Self { key: key.to_string(), link: link.cloned(), blob: blob.cloned() }
+    }
+
+    fn report(&self, doc: &Document, observe: &ImageSourceObserver<'_>) {
+        match (&self.link, &self.blob) {
+            (Some(link), blob) => observe(doc, &self.key, ImageSource::External { link, blob: blob.as_ref() }),
+            (None, Some(blob)) => observe(doc, &self.key, ImageSource::Pixels(blob)),
+            (None, None) => {}
+        }
+    }
 }
 
 /// How much [`write`] puts in a file.
@@ -355,6 +398,8 @@ fn write(
         symbol_nest: 0,
         max_symbol_nest: limits.symbols,
         deep_symbols: false,
+        art_cut: false,
+        cut_symbols: 0,
         symbol_nodes: 0,
         symbol_text: 0,
         symbol_objects: 0,
@@ -984,6 +1029,11 @@ struct Writer<'a> {
     max_symbol_nest: u32,
     /// Whether an instance was written past [`SHALLOW_SYMBOL_NEST`].
     deep_symbols: bool,
+    /// Whether art in the symbol definition being written was left out because symbols or inline graphics
+    /// were nested too deep there.
+    art_cut: bool,
+    /// How many symbol definitions were written without such art.
+    cut_symbols: u32,
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,

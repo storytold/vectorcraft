@@ -394,6 +394,7 @@ impl Writer<'_> {
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
         let inlines = if self.inline_nest < MAX_INLINE_NEST { &lay.inlines[..] } else { &[] };
+        self.art_cut |= inlines.len() < lay.inlines.len();
         self.inline_nest += 1;
         for ig in inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
