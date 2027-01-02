@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::gate_groups::{GATE_GROUPS, Selection};
 use crate::shards::{self, Group, Member};
 use crate::test_report::{self, Report};
+use crate::test_times::{self, NewFunction};
 use crate::time_limit::{self, Limit, Seen, Stop};
 
 /// The profile of .config/nextest.toml that runs every test.
@@ -206,14 +207,37 @@ fn counted(n: usize, noun: &str) -> String {
 /// `base` at: what a pull request changes, when HEAD is its merge with `base` or its own head. Files
 /// that git does not track are not among them.
 fn changed_files(root: &Path, base: &str) -> Result<Vec<String>, String> {
+    let out = git_diff(root, base, &["--name-only", "-z"], &[])?;
+    Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+}
+
+/// What `git diff` prints with `options` for the changes of `paths`, or of every file without them,
+/// since the commit where the working tree of `root` left `base`.
+fn git_diff(root: &Path, base: &str, options: &[&str], paths: &[&str]) -> Result<Vec<u8>, String> {
     let what = format!("git diff --merge-base {base}");
     let mut c = Command::new("git");
-    c.current_dir(root).args(["diff", "--name-only", "-z", "--no-renames", "--merge-base", "--end-of-options", base, "--"]);
+    c.current_dir(root).args(["-c", "core.quotePath=false", "diff", "--no-renames"]).args(options);
+    c.args(["--merge-base", "--end-of-options", base, "--"]).args(paths);
     let out = c.output().map_err(|e| format!("{what}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+    Ok(out.stdout)
+}
+
+/// The functions that the changes of [`changed_files`] add to Rust files, with the packages of `meta`,
+/// `cargo metadata`'s output, that own or read the file.
+fn new_functions(root: &Path, base: &str, meta: &Value) -> Result<Vec<NewFunction>, String> {
+    let options = ["--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+    let diff = git_diff(root, base, &options, &["*.rs"])?;
+    let places = places(meta)?;
+    let packages = |file: &str| {
+        let uses = |p: &&Place| within(file, &p.folder) || p.reads.iter().any(|r| within(file, r));
+        places.iter().filter(uses).map(|p| p.member.name.clone()).collect()
+    };
+    let diff = String::from_utf8_lossy(&diff);
+    let added = test_times::added_functions(&diff).into_iter();
+    Ok(added.map(|(file, name)| NewFunction { name: name.to_owned(), file: file.to_owned(), packages: packages(file) }).collect())
 }
 
 /// The result of the tests of `crates` crates in a few words, with the number `left` of those that
@@ -240,6 +264,20 @@ fn result_text(tests: &Report, tests_ok: bool, doctests_ok: bool, crates: usize,
 /// The words for the `count` tests that ended early, when there is one.
 fn early_text(count: usize) -> Option<String> {
     (count > 0).then(|| format!("{} ended early", counted(count, "test")))
+}
+
+/// The words for the tests of `new` that took long in the run of `tests`, when there is one.
+fn long_text(tests: &Report, new: &[NewFunction]) -> Option<String> {
+    let long = test_times::long_new_tests(&tests.times, new);
+    let named: Vec<String> = long.iter().map(|t| format!("{} ({:.1} s)", t.name(), t.taken.as_secs_f64())).collect();
+    let take = if long.len() == 1 { "takes" } else { "take" };
+    let limit = test_times::LONG.as_secs();
+    (!long.is_empty()).then(|| format!("{} {take} over {limit} seconds: {}", counted(long.len(), "new test"), named.join(", ")))
+}
+
+/// The result `text` with the parts `more` behind it.
+fn joined(text: String, more: impl IntoIterator<Item = String>) -> String {
+    std::iter::once(text).chain(more).collect::<Vec<_>>().join("; ")
 }
 
 /// Prints the result `text`, and writes it to the file that [`RESULT_ENV`] names.
@@ -270,45 +308,48 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if !left.is_empty() {
         eprintln!("ci changed: left to the full CI, because they only read a changed file and do not fit: {}", shards::names(&left));
     }
-    if list { Ok(()) } else { test(crates, left.len(), &meta, limit) }
+    if list {
+        return Ok(());
+    }
+    let new = new_functions(&crate::root(), base, &meta)?;
+    test(crates, left.len(), &new, &meta, limit)
 }
 
 /// Tells the result of a build or a test run that reached `limit`, `seen` in its output. It fails
-/// only when something failed before, or when `early`, the result of [`early_of_stopped`], did.
-fn stopped(seen: &Seen, limit: Limit, early: Result<usize, String>) -> Result<(), String> {
-    let result = stopped_result(seen.result(limit.minutes), early);
+/// only when something failed before, or when `more`, the result of [`more_of_stopped`], did.
+fn stopped(seen: &Seen, limit: Limit, more: Result<Vec<String>, String>) -> Result<(), String> {
+    let result = stopped_result(seen.result(limit.minutes), more);
     let (Ok(text) | Err(text)) = &result;
     tell(text)?;
     result.map(|_| ())
 }
 
-/// The `result` of [`Seen::result`] with the number of tests that ended early behind it.
-fn stopped_result(result: Result<String, String>, early: Result<usize, String>) -> Result<String, String> {
-    let mut text = result?;
-    if let Some(early) = early_text(early?) {
-        text.push_str("; ");
-        text.push_str(&early);
-    }
-    Ok(text)
+/// The `result` of [`Seen::result`] with the parts `more` behind it.
+fn stopped_result(result: Result<String, String>, more: Result<Vec<String>, String>) -> Result<String, String> {
+    Ok(joined(result?, more?))
 }
 
-/// Lists the tests that ended early in `report`, the report of a test run that reached the limit.
-/// nextest writes it when it ends within the time it has left then.
-fn early_of_stopped(report: Result<Option<Report>, String>) -> Result<usize, String> {
+/// What `report`, the report of a test run that reached the limit, adds to its result: the number of
+/// tests that ended early, which it lists, and those of `new` that took long. nextest writes the report
+/// when it ends within the time it has left then.
+fn more_of_stopped(report: Result<Option<Report>, String>, new: &[NewFunction]) -> Result<Vec<String>, String> {
     let why = match report {
-        Ok(Some(tests)) => return tests.tell_early().map(|()| tests.early_tests()),
+        Ok(Some(tests)) => {
+            tests.tell_early()?;
+            return Ok(early_text(tests.early_tests()).into_iter().chain(long_text(&tests, new)).collect());
+        }
         Ok(None) => "nextest wrote no report".to_owned(),
         Err(e) => e,
     };
-    eprintln!("ci changed: the tests that skip something are not known, because the run was stopped: {why}");
-    Ok(0)
+    eprintln!("ci changed: the tests that skip something or take long are not known, because the run was stopped: {why}");
+    Ok(Vec::new())
 }
 
 /// Builds and runs the tests and the doctests of `crates`, as the groups of the full CI do. The
 /// build and the tests end at `limit`; the doctests take seconds. The result, which also has the
-/// number `left` of crates that did not fit, is written before each step too, for a step that is
-/// stopped from outside.
-fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) -> Result<(), String> {
+/// number `left` of crates that did not fit and the tests of `new` that took long, is written before
+/// each step too, for a step that is stopped from outside.
+fn test(crates: Vec<Member>, left: usize, new: &[NewFunction], meta: &Value, limit: Option<Limit>) -> Result<(), String> {
     if !crate::has_nextest() {
         return Err("ci changed: cargo-nextest is not installed".into());
     }
@@ -319,7 +360,7 @@ fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) ->
     let built = crate::group_build(&selection, lock.path()).and_then(|(c, what)| time_limit::run(c, &what, limit, Stop::Group));
     drop(lock);
     if let (Some(seen), Some(limit)) = (built?, limit) {
-        return stopped(&seen, limit, Ok(0));
+        return stopped(&seen, limit, Ok(Vec::new()));
     }
     tell(&format!("The tests in {} did not finish; their log says why", counted(count, "crate")))?;
     let report = test_report::File::new()?;
@@ -327,13 +368,13 @@ fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) ->
     nextest.args(report.args());
     let ran = time_limit::run(nextest, &format!("cargo nextest run {}", selection.shown()), limit, Stop::Command);
     if let (Ok(Some(seen)), Some(limit)) = (&ran, limit) {
-        return stopped(seen, limit, early_of_stopped(report.read()));
+        return stopped(seen, limit, more_of_stopped(report.read(), new));
     }
     // The crates can have no test.
     let tests = report.read()?.unwrap_or_default();
     let ran = ran.map(|_| ()).and(tests.tell_early());
     let doctests = crate::group_doctests(&selection, &crate::members_without_library(meta)).map_or(Ok(()), |(c, what)| crate::run(c, &what));
-    tell(&result_text(&tests, ran.is_ok(), doctests.is_ok(), count, left))?;
+    tell(&joined(result_text(&tests, ran.is_ok(), doctests.is_ok(), count, left), long_text(&tests, new)))?;
     ran.and(doctests)
 }
 
@@ -347,7 +388,7 @@ fn nextest(selection: &Selection) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_report::Early;
+    use crate::test_report::{Early, Time};
     use serde_json::json;
 
     /// A `cargo metadata` output whose packages are `(name, folder, reads)`.
@@ -511,6 +552,22 @@ mod tests {
         assert_eq!(result_text(&some, true, true, 1, 2), "7 passed in 1 crate; 2 tests ended early; the full CI tests 2 more");
     }
 
+    /// The function `name` that a change adds to the crate `shape`.
+    fn new_function(name: &str) -> NewFunction {
+        NewFunction { name: name.into(), file: "crates/shape/src/a.rs".into(), packages: vec!["shape".into()] }
+    }
+
+    #[test]
+    fn the_result_names_the_new_tests_that_take_long() {
+        let times = [("shape a::draws", 5001), ("shape a::old", 90_000), ("shape a::reads", 61_500), ("shape a::quick", 10)];
+        let times = times.map(|(test, millis)| Time::of(test, millis)).into();
+        let tests = Report { ran: 4, times, ..Report::default() };
+        let text = |names: &[&str]| long_text(&tests, &names.iter().map(|name| new_function(name)).collect::<Vec<_>>());
+        assert_eq!(text(&["draws", "reads", "quick"]).unwrap(), "2 new tests take over 5 seconds: a::reads (61.5 s), a::draws (5.0 s)");
+        assert_eq!(text(&["draws"]).unwrap(), "1 new test takes over 5 seconds: a::draws (5.0 s)");
+        assert_eq!(text(&["quick"]), None);
+    }
+
     #[test]
     fn large_numbers_have_separators() {
         assert_eq!([0, 999, 1000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
@@ -550,6 +607,16 @@ mod tests {
         assert_eq!(changed_files(root, "base").unwrap(), ["edited", "moved", "new name"]);
         assert!(changed_files(root, "--output=x").unwrap_err().starts_with("git diff --merge-base --output=x: "));
         assert!(!root.join("x").exists());
+        // A function in a new file, in a crate that another one reads. Only Rust files count.
+        std::fs::create_dir_all(root.join("crates/shape/src")).unwrap();
+        write("crates/shape/src/a.rs", "#[test]\nfn draws() {\n}\n");
+        write("crates/shape/notes.md", "fn in_a_page() {\n");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "test"]);
+        let shape: (&str, &str, &[&str]) = ("shape", "crates/shape", &[]);
+        let ws = workspace(&[shape, ("reader", "crates/reader", &["crates/shape/src"]), ("other", "crates/other", &[])]);
+        let packages = vec!["shape".into(), "reader".into()];
+        assert_eq!(new_functions(root, "base", &ws).unwrap(), [NewFunction { packages, ..new_function("draws") }]);
     }
 
     #[test]
@@ -565,11 +632,13 @@ mod tests {
         let text = "Not finished in 45 minutes: 3 of 4 tests passed, none failed; the full CI tests it";
         let tests = Report { ran: 3, ..Report::default() };
         for report in [Ok(Some(tests)), Ok(None), Err("the report is cut".to_owned())] {
-            assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(report)), Ok(text.to_owned()));
+            assert_eq!(stopped_result(Ok(text.to_owned()), more_of_stopped(report, &[])), Ok(text.to_owned()));
         }
         let early = ["a", "a", "b"].map(|test| Early { test: test.into(), why: "SKIPPED: x".into() });
-        let tests = Report { ran: 3, early: early.into(), ..Report::default() };
-        assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(Ok(Some(tests)))), Ok(format!("{text}; 2 tests ended early")));
+        let tests = Report { ran: 3, early: early.into(), times: vec![Time::of("shape a::draws", 7240)], ..Report::default() };
+        let more = more_of_stopped(Ok(Some(tests)), &[new_function("draws")]);
+        let expected = format!("{text}; 2 tests ended early; 1 new test takes over 5 seconds: a::draws (7.2 s)");
+        assert_eq!(stopped_result(Ok(text.to_owned()), more), Ok(expected));
         let error = "The build misses a font".to_owned();
         assert_eq!(stopped_result(Ok(text.to_owned()), Err(error.clone())), Err(error));
     }

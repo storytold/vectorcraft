@@ -1317,6 +1317,9 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
 - The result also counts the tests that ended early because something was missing, such as a font. The log names them.
+- The result names each new test that takes over 5 seconds, with its time, and the check still passes. A test is new
+  when the change adds a function with its name to a Rust file. A test that moved without other changes, or that was
+  edited in its file, is not new. A test whose name a macro makes is not found.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1349,6 +1352,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   reach, and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
   passed. On main, once `gate / build` has passed, `gate / cache replace` shows a warning when
   the branch has no gate cache entry from after that job's start.
+- `windows-tests.yml` runs the tests in the shards of `xtask/src/shards.rs`. Its last job, `test times`, writes the
+  minutes of test time of each shard and every test over 60 seconds into the summary of the run. It shows a warning
+  when the largest shard has over 1.5 times the minutes of the smallest, and names a shard whose times are missing or
+  incomplete, which it does not compare. The warnings do not fail the run.
 - The test helpers that do not need `vectorcraft-engine` are in `crates/testkit-core`, and those that
   work on a session are in `crates/testkit`, which exports the first ones too. The `-eps`, `-eps-read`,
   `-format`, `-pdf`, `-render` and `-svg` crates take `vectorcraft-testkit-core` under the name

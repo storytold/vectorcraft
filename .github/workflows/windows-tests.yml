@@ -37,6 +37,7 @@ concurrency:
 #   libraries, more-libraries  These jobs build the dependencies and libraries that every shard needs.
 #   build                      Each job builds a shard's tests on top of those libraries.
 #   test                       Each job runs its archive on Windows and does not build the workspace.
+#   times                      This job writes the test time of each shard into the summary of the run.
 #
 # `cargo xtask shards` compares the `build` and `test` jobs with the shards. Formatting, clippy, the
 # doctests and the other checks run in ci.yml on Linux.
@@ -334,6 +335,15 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: audit
+      # `ci shard` writes the time of each test to this file, which the job `times` reads. The file is
+      # empty until then, so a shard that runs again and ends early replaces the times of its last run.
+      - name: Test times path
+        shell: bash
+        env:
+          FILE: ${{ runner.temp }}/test-times-${{ matrix.shard }}.tsv
+        run: |
+          : > "$FILE"
+          echo "GATE_TEST_TIMES=$FILE" >> "$GITHUB_ENV"
       # Some tests compare a file of the checkout with its text compiled in on Linux. By default Git
       # writes CRLF line endings on Windows.
       - name: Keep LF line endings
@@ -387,3 +397,49 @@ jobs:
       - name: Lockfile unchanged
         shell: bash
         run: git diff --exit-code -- Cargo.lock
+      # After failed tests and at the time limit too. The report names a shard that did not run all tests.
+      - name: Upload the test times
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-times-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-times-${{ matrix.shard }}.tsv
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
+  # Shows which shard takes longest and which tests are slow (.github/scripts/shard_times.py). It warns
+  # about shards that are far apart, and does not fail for them.
+  times:
+    name: test times
+    needs: [start, test]
+    if: >-
+      ${{ !cancelled() && needs.test.result != 'skipped'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GATE_SHARDS: 7
+    steps:
+      - name: Harden runner
+        # v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # v8.0.2
+      - name: Download the test times
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: test-times-*
+          path: ${{ runner.temp }}/test-times
+          merge-multiple: true
+      - name: Report the test times
+        shell: bash
+        env:
+          TIMES: ${{ runner.temp }}/test-times
+        run: python3 .github/scripts/shard_times.py
