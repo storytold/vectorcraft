@@ -393,11 +393,12 @@ pub(crate) fn covered_document(app: &VectorcraftApp) -> Option<(u64, std::sync::
 /// Closes the Home screen when the document it covered ([`covered_document`], taken before) has changed since, so an
 /// edit made by a panel's control, the toolbar, a script or an agent shows instead of being made out of sight. A run
 /// that changed nothing leaves the Home screen up, and so does one that made only changes that are not edits, such as
-/// the date a save stamps ([`vectorcraft_engine::DocState::same_content`]).
+/// the date a save stamps ([`vectorcraft_engine::DocState::same_content`]). Entering or leaving opacity mask editing
+/// closes it too: there is nothing to save, but the canvas shows other art to edit.
 pub(crate) fn reveal_changed(app: &mut VectorcraftApp, covered: Option<(u64, std::sync::Arc<vectorcraft_doc::Document>)>) {
     if let Some((uid, doc)) = covered
         && app.ui.home.is_some()
-        && app.session.active().is_some_and(|d| d.uid == uid && !d.same_content(&doc))
+        && app.session.active().is_some_and(|d| d.uid == uid && (d.doc.mask_edit != doc.mask_edit || !d.same_content(&doc)))
     {
         app.ui.home = None;
     }

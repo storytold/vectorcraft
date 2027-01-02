@@ -141,38 +141,17 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         super::distortcmds::finish_edit_text(s.doc_mut()?, i);
     }
     s.end_text_edit();
-    let st = s.doc_mut()?;
-    // The return of an earlier entry whose step is among the redo steps this entry moves aside: Redo
-    // can still enter through that step, and leaving it again without an edit gives its redo steps back.
-    let saved = &st.history.symbol_edit_return;
-    let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
-    let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
-    // The oldest return kept lets its redo steps go: they hold the entering step of the return that goes.
-    if back.chain().nth(MAX_RETURNS).is_some()
-        && let Some(oldest) = back.link_mut(MAX_RETURNS - 1)
-    {
-        oldest.redo = Arc::default();
-        oldest.outer = None;
-    }
-    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
-    let (isolation, active_layer) = (st.isolation, st.active_layer);
-    let layer = s.edit(ENTER, |d, sel| {
-        let layer = begin(d, sel, &name, xf, instance)?;
-        if let Some(e) = d.symbol_edit.as_mut() {
-            e.back_isolation = isolation;
-            e.back_layer = active_layer;
-        }
-        Ok(layer)
-    });
-    let st = s.doc_mut()?;
-    let layer = match layer {
-        Ok(layer) => layer,
-        Err(err) => {
-            st.history.symbol_edit_return = previous;
-            return Err(err);
-        }
-    };
-    remember_entry(st);
+    let (isolation, active_layer) = s.doc().map(|st| (st.isolation, st.active_layer))?;
+    let layer = enter_with_return(s, |s| {
+        s.edit(ENTER, |d, sel| {
+            let layer = begin(d, sel, &name, xf, instance)?;
+            if let Some(e) = d.symbol_edit.as_mut() {
+                e.back_isolation = isolation;
+                e.back_layer = active_layer;
+            }
+            Ok(layer)
+        })
+    })?;
     show_editing(s, layer)?;
     let mut out = json!({ "name": name, "layer": layer.0 });
     if let Some(i) = instance {
@@ -239,43 +218,13 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
     let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
     let clean = !st.is_dirty();
-    // Not after edits that were undone (their redo steps hold the editing layer), nor after a save
-    // (taking the entering step back would undo what the save changed). The last step is the
-    // entering step only when it starts from the document entering started from: a batch step
-    // that entered after other edits starts from before them. Palette identity edits joined to
-    // that step must stay even when the symbol's art did not change, and so must other edits made
-    // after entering that the step holds, such as those of the undo group or batch that entered.
+    // Not after a save, since taking the entering step back would undo what the save changed.
     let mut outer = Return::default();
     if unchanged
         && !saved_here
-        && st.history.redo.is_empty()
-        && let Some(entry) = st.history.undo.last()
-        && !entry.edited_after_entry
-        && entry.swatch_edits.is_empty()
-        && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
-        && let Some(entry) = st.history.undo.pop()
+        && let Some(back) = take_entering_back(st)
     {
-        let now = std::mem::replace(&mut st.doc, entry.doc);
-        st.take_freed_svg_source_targets(now.peek_next_id());
-        // What changed outside the undo history while editing (the current symbol and brush, the
-        // perspective grid's view, export settings, the grid preferences) stays as it is now.
-        if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
-            let back = Arc::as_ptr(&st.doc);
-            let d = Arc::make_mut(&mut st.doc);
-            d.unknown = now.unknown.clone();
-            d.export_settings = now.export_settings.clone();
-            d.grid = now.grid.clone();
-            // A bookmark on the restored state stays on it.
-            st.history.rebind_bookmarks(back, &st.doc);
-        }
-        st.selection = Arc::unwrap_or_clone(entry.selection);
-        st.selection.prune(&st.doc);
-        let back = std::mem::take(&mut st.history.symbol_edit_return);
-        st.history.redo = Arc::unwrap_or_clone(back.redo);
-        outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
-        st.revision += 1;
-        st.rollbacks += 1;
-        st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
+        outer = back;
     } else {
         edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
@@ -291,8 +240,90 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "name": se.symbol }))
 }
 
-/// [`Session::edit`] with a step that leaves symbol editing when `leaving`. The redo steps saved on
-/// entry go before the step is counted against the history's memory budget; a failed edit keeps them.
+/// Enter symbol or opacity mask editing with `enter`, which records the entering step, and save the
+/// redo steps that step clears and the state it starts from ([`Return`]) for [`take_entering_back`].
+/// The one saved before stays when `enter` fails.
+pub(crate) fn enter_with_return<T>(s: &mut Session, enter: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let st = s.doc_mut()?;
+    // The return of an earlier entry whose step is among the redo steps this entry moves aside: Redo
+    // can still enter through that step, and leaving it again without an edit gives its redo steps back.
+    let saved = &st.history.symbol_edit_return;
+    let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
+    let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
+    // The oldest return kept lets its redo steps go: they hold the entering step of the return that goes.
+    if back.chain().nth(MAX_RETURNS).is_some()
+        && let Some(oldest) = back.link_mut(MAX_RETURNS - 1)
+    {
+        oldest.redo = Arc::default();
+        oldest.outer = None;
+    }
+    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
+    let entered = enter(s);
+    let st = s.doc_mut()?;
+    if entered.is_ok() {
+        remember_entry(st);
+    } else {
+        st.history.symbol_edit_return = previous;
+    }
+    entered
+}
+
+/// Leave symbol or opacity mask editing by taking its entering step back, so the document, its
+/// selection and its redo steps are as they were before it → the return saved around it
+/// ([`Return::outer`]). `None`, with nothing changed, after edits that were undone (their redo steps
+/// hold the editing layer) and when the last step is not the entering step. It is only when it starts
+/// from the document entering started from: a batch step that entered after other edits starts from
+/// before them. Palette identity edits joined to that step must stay too, and so must other edits made
+/// after entering that the step holds, such as those of the undo group or batch that entered.
+pub(crate) fn take_entering_back(st: &mut crate::DocState) -> Option<Return> {
+    let before = st.history.symbol_edit_return.before.as_ref()?;
+    if !st.history.redo.is_empty() {
+        return None;
+    }
+    let entry = st.history.undo.pop_if(|entry| !entry.edited_after_entry && entry.swatch_edits.is_empty() && Arc::ptr_eq(before, &entry.doc))?;
+    let now = std::mem::replace(&mut st.doc, entry.doc);
+    st.take_freed_svg_source_targets(now.peek_next_id());
+    // What changed outside the undo history while editing (the current symbol and brush, the
+    // perspective grid's view, export settings, the grid preferences) stays as it is now.
+    let unknown = unknown_after_visit(&st.doc, &now);
+    if unknown.is_some() || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
+        let back = Arc::as_ptr(&st.doc);
+        let d = Arc::make_mut(&mut st.doc);
+        if let Some(unknown) = unknown {
+            *d.unknown = unknown;
+        }
+        d.export_settings = now.export_settings.clone();
+        d.grid = now.grid.clone();
+        // A bookmark on the restored state stays on it.
+        st.history.rebind_bookmarks(back, &st.doc);
+    }
+    st.selection = Arc::unwrap_or_clone(entry.selection);
+    st.selection.prune(&st.doc);
+    let back = std::mem::take(&mut st.history.symbol_edit_return);
+    st.history.redo = Arc::unwrap_or_clone(back.redo);
+    st.revision += 1;
+    st.rollbacks += 1;
+    st.symbol_entries_taken_back.push(st.doc.peek_next_id()..now.peek_next_id());
+    Some(back.outer.map(Arc::unwrap_or_clone).unwrap_or_default())
+}
+
+/// The `unknown` entries of `now`, left without an edit for `back`, when they differ from those of `back`. The
+/// Symbol Set Densities stay those of `back`: the others are of the copies on the editing layer, which goes.
+fn unknown_after_visit(back: &Document, now: &Document) -> Option<serde_json::Map<String, Value>> {
+    if back.unknown == now.unknown {
+        return None;
+    }
+    let mut unknown = (*now.unknown).clone();
+    match back.unknown.get(Document::SYMBOL_SET_DENSITY_KEY) {
+        Some(densities) => unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities.clone()),
+        None => unknown.remove(Document::SYMBOL_SET_DENSITY_KEY),
+    };
+    (unknown != *back.unknown).then_some(unknown)
+}
+
+/// [`Session::edit`] with a step that leaves symbol or opacity mask editing when `leaving`. The redo
+/// steps saved on entry go before the step is counted against the history's memory budget; a failed
+/// edit keeps them.
 pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
     if !leaving {
         return s.edit(label, f);
@@ -316,11 +347,11 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
     }
 }
 
-/// The redo steps entering symbol editing mode cleared, which leaving without an edit gives back,
-/// and the state and step that entered the mode. Copies of the document's state share the redo steps.
+/// The redo steps entering symbol or opacity mask editing cleared, which leaving without an edit gives
+/// back, and the state and step that entered the mode. Copies of the document's state share the redo steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
-    /// The redo steps displaced by entering symbol editing.
+    /// The redo steps displaced by entering the mode.
     pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
     /// The state that the entering step started from.
     pub(crate) before: Option<Arc<Document>>,
@@ -333,6 +364,15 @@ pub(crate) struct Return {
 }
 
 impl Return {
+    /// Whether this is `other` itself, held twice, and not only an equal one.
+    pub(crate) fn is(&self, other: &Return) -> bool {
+        let same = |a: &Option<Arc<Document>>, b: &Option<Arc<Document>>| a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr);
+        self.entry == other.entry
+            && Arc::ptr_eq(&self.redo, &other.redo)
+            && same(&self.before, &other.before)
+            && self.outer.as_ref().map(Arc::as_ptr) == other.outer.as_ref().map(Arc::as_ptr)
+    }
+
     /// This return and the returns it holds ([`Return::outer`]), innermost first.
     pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
         std::iter::successors(Some(self), |r| r.outer.as_deref())

@@ -2002,14 +2002,15 @@ impl SaveJob {
                     st.stamp_dates(|doc| *doc = self.snapshot.clone());
                 } else if from_preview_base {
                     stamp_save_dates(st, at);
-                } else if st.same_content(&self.source) {
+                } else if st.doc.mask_edit == self.source.mask_edit && st.same_content(&self.source) {
                     // Changed while the save ran only by changes that are not edits to save
                     // (Puppet Warp pins dropped, Edit Text ended, type laid out again after a font
                     // scan): with the dates, the document counts as saved.
                     stamp_save_dates(st, at);
                     return st.mark_saved();
                 } else {
-                    // Edited while the save ran: the dates still go on, the edits stay unsaved. The
+                    // Edited or crossed a mask boundary while the save ran. Keep the marker
+                    // on the source so a later mask visit can still restore parked Redo. The
                     // undo history holds the document as it was before the dates, so that is the
                     // saved state: undoing back to it leaves the document unmodified.
                     stamp_save_dates(st, at);
@@ -2025,19 +2026,20 @@ impl SaveJob {
     /// stays on the baseline that replaces it.
     fn stamp_preview_base(st: &mut DocState, source: &Arc<Document>, snapshot: &Arc<Document>, stamped: Option<i64>) -> bool {
         let Some(it) = st.interaction.as_mut().filter(|it| it.dialog_preview) else { return false };
-        let before = Arc::as_ptr(&it.doc);
-        if Arc::ptr_eq(&it.doc, source) {
+        let same = Arc::ptr_eq(&it.doc, source);
+        let before = Arc::downgrade(&it.doc);
+        if same {
             it.doc = snapshot.clone();
-            st.history.rebind_bookmarks(before, &it.doc);
-            return true;
-        }
-        if let Some(at) = stamped
+        } else if let Some(at) = stamped
             && !Arc::ptr_eq(&it.doc, &st.doc)
         {
             stamp_doc_dates(Arc::make_mut(&mut it.doc), at);
-            st.history.rebind_bookmarks(before, &it.doc);
         }
-        false
+        if before.as_ptr() != Arc::as_ptr(&it.doc) && before.as_ptr() != Arc::as_ptr(&st.doc) {
+            st.history.rebind_bookmarks(before.as_ptr(), &it.doc);
+            st.note_stamped_preview(before);
+        }
+        same
     }
 
     /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once

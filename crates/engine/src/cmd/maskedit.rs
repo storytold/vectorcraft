@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stop Editing Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{} leave mask editing (the object thumbnail) → {id}",
+            "{} leave mask editing (the object thumbnail). Looking at a mask without editing or saving it restores the previous Undo and Redo steps. A save started before entering can finish during the visit → {id}",
             has_doc,
             leave
         ),
@@ -180,9 +180,31 @@ fn first_masked(st: &crate::DocState) -> Option<NodeId> {
     st.selection.subjects().iter().copied().find(|i| st.doc.node(*i).is_some_and(|n| n.extras().mask.is_some()))
 }
 
-/// Enter mask editing for `id` (one undo step) and isolate the editing layer. Returns the layer.
+/// Enter mask editing for `id` (one undo step) and isolate the editing layer. Returns the layer. A
+/// saved document stays saved unless entering changed the mask's art: no save writes the editing layer.
 fn start(s: &mut Session, id: NodeId) -> Result<NodeId> {
-    let layer = s.edit("Edit Opacity Mask", |d, sel| begin(d, sel, id))?;
+    if !s.previewing && super::typing_in_progress(s) {
+        // The typing is an edit of its own, from before the state that leaving goes back to.
+        super::settle_interaction(s)?;
+    }
+    let before = s.doc()?.doc.clone();
+    let mut entered = None;
+    let layer = super::symboledit::enter_with_return(s, |s| {
+        s.edit("Edit Opacity Mask", |d, sel| {
+            let layer = begin(d, sel, id)?;
+            entered = Some(d.clone());
+            Ok(layer)
+        })
+    })?;
+    // The edit can change the copied art after `begin` (pixel-aligned art goes back on the pixel
+    // grid), and the mask takes that art: a change to save.
+    let st = s.doc_mut()?;
+    if let Some(mut entered) = entered {
+        sync(&mut entered);
+        if entered == *st.doc {
+            st.note_same_content(&before);
+        }
+    }
     show_editing(s, Some(layer))?;
     Ok(layer)
 }
@@ -239,15 +261,51 @@ pub(crate) fn begin(d: &mut Document, sel: &mut Selection, id: NodeId) -> Result
     Ok(layer)
 }
 
-/// Leave mask editing in one undo step (`transparency.stopEditingOpacityMask`). `object.exitIsolation` runs it too
-/// while a mask is edited.
+/// Leave mask editing (`transparency.stopEditingOpacityMask`). `object.exitIsolation` runs it too
+/// while a mask is edited. When nothing changed since editing was entered, the entering step is taken
+/// back, as leaving symbol editing takes its step back ([`super::symboledit::leave`]), so the document
+/// and its undo and redo steps are as they were. Otherwise leaving is one undo step.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(me) = s.doc()?.doc.mask_edit else { return Err(bad("transparency.stopEditingOpacityMask", "not editing an opacity mask")) };
+    if !s.previewing && super::typing_in_progress(s) {
+        super::settle_interaction(s)?;
+    }
     s.end_text_edit();
-    s.edit("Stop Editing Opacity Mask", |d, sel| {
-        finish(d, sel);
-        Ok(())
-    })?;
+    let st = s.doc_mut()?;
+    let unchanged = st.history.symbol_edit_return.before.as_ref().is_some_and(|before| st.same_art(before));
+    // Saved while editing: taking the entering step back would undo what the save changed.
+    // A layer saved before Undo can have the id of this one without being it.
+    let saved_here = st.saved_doc.mask_edit == Some(me) && st.same_content(&st.saved_doc);
+    let modified = st.doc.metadata.modified;
+    // Inside an interaction (a preview, a discarded batch) the entering step stays: canceling the
+    // interaction puts the document back, not the steps. An open undo group can put back only its
+    // own step, so an entering step from before the group stays too.
+    let can_take_back = st.interaction.is_none() && st.undo_group.as_ref().is_none_or(|g| g.has_undo_step(&st.history));
+    let back = if unchanged && !saved_here && can_take_back { super::symboledit::take_entering_back(st) } else { None };
+    if let Some(outer) = back {
+        st.history.symbol_edit_return = outer;
+        // We restored the exact document we entered from. Keep any date
+        // stamped during the visit, even by a save from an earlier visit.
+        if let Some(at) = modified
+            && st.doc.metadata.modified != modified
+        {
+            super::fileio::stamp_save_dates(st, at);
+        }
+        st.prune_bookmarks();
+    } else {
+        let before = st.doc.clone();
+        super::symboledit::edit_out(s, true, "Stop Editing Opacity Mask", |d, sel| {
+            finish(d, sel);
+            Ok(())
+        })?;
+        // The mask has the layer's art since the last edit. What was written on the layer after it
+        // (an add-on shape's own data) goes into the mask now, which is a change to save.
+        let art = |d: &Document| d.node(me.object).and_then(|n| n.extras().mask.as_ref()).map(|m| m.art.clone());
+        let st = s.doc_mut()?;
+        if art(&before).zip(art(&st.doc)).is_some_and(|(was, now)| Arc::ptr_eq(&was, &now)) {
+            st.note_same_content(&before);
+        }
+    }
     show_editing(s, None)?;
     Ok(json!({ "id": me.object.0 }))
 }

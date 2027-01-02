@@ -1683,6 +1683,8 @@ impl Session {
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
+        let shown_return = st.history.symbol_edit_return.clone();
+        st.history.put_back_symbol_edit_return(&interaction.symbol_edit_return);
         let mut svg_source_targets = Vec::new();
         if previewed {
             let previous_next_id = st.doc.peek_next_id();
@@ -1746,6 +1748,7 @@ impl Session {
             interaction,
             field_editing,
             shown,
+            shown_return,
             rollbacks,
             svg_source_targets,
             state,
@@ -1886,6 +1889,7 @@ impl Session {
             interaction: mut it,
             field_editing,
             shown,
+            shown_return,
             rollbacks,
             svg_source_targets,
             state,
@@ -1936,6 +1940,7 @@ impl Session {
             let back = (journaled && active).then(|| selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows()));
             if let Some((doc, selection)) = shown {
                 st.doc = doc;
+                it.symbol_edit_return = std::mem::replace(&mut st.history.symbol_edit_return, shown_return);
                 it.resumed_rollbacks += st.rollbacks.saturating_sub(rollbacks);
                 st.svg_source_targets.extend(svg_source_targets);
                 st.selection = selection;
@@ -2000,6 +2005,7 @@ impl Session {
         self.ended_gesture |= drag_ends_alone;
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        it.symbol_edit_return = st.history.symbol_edit_return.clone();
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
         it.new_art_weight = None;
@@ -2431,6 +2437,7 @@ impl Session {
             new_type_attrs: st.new_type_attrs.clone(),
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
+            symbol_edit_return: st.history.symbol_edit_return.clone(),
             perspective_again: None,
             artboards_again: None,
             plane_placed: None,
@@ -2554,6 +2561,7 @@ impl Session {
             if !Arc::ptr_eq(&st.doc, &it.doc) || selection_changed {
                 st.revision += 1;
             }
+            st.history.put_back_symbol_edit_return(&it.symbol_edit_return);
             let undone = std::mem::replace(&mut st.doc, it.doc.clone());
             let freed_ids = undone.peek_next_id() > it.doc.peek_next_id();
             let discarded = !Arc::ptr_eq(&undone, &it.doc);
