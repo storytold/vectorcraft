@@ -1971,8 +1971,25 @@ fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
 
 /// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`].
 fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> bool {
+    let opened;
+    let now = if then.keys().eq(now.keys()) {
+        now
+    } else {
+        opened = with_flags_of(then, now);
+        &opened
+    };
     let kept = then.iter().filter(|(start, before)| now.contains_key(*start) || !merged_by_color(before, run_at(now, **start)));
     runs_replaced(&kept.map(|(start, before)| (*start, before.clone())).collect(), now, stop_replaced)
+}
+
+/// The runs `now` with the flag of each run on the stop at the index that has it in `then`. Runs that start at other places
+/// are matched anew, which can give a run a stop that goes with the picker's although it had none.
+fn with_flags_of(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> RunSnapshots<StopLook> {
+    let flagged = |start, stops: &[StopLook]| {
+        let index = run_at(then, start).iter().position(|stop| stop.recolors);
+        stops.iter().enumerate().map(|(i, stop)| StopLook { recolors: index == Some(i), ..stop.clone() }).collect()
+    };
+    now.iter().map(|(start, stops)| (*start, flagged(*start, stops))).collect()
 }
 
 /// Whether a run with the stops `then` looks like `now`, the run that it is now part of, once its flagged stop takes the color

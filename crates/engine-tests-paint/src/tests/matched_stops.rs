@@ -1252,10 +1252,19 @@ fn a_sample_recolors_freeform_art_as_its_params_say() {
 /// one and that one has another number of stops.
 #[test]
 fn a_saved_sample_without_a_count_checks_the_stop_in_the_first_gradient() {
-    for (ramps, want) in [([short(), grays()], None), ([grays(), short()], Some([vec![3_usize], vec![]]))] {
+    for (kind, ramps, want) in [
+        ("contour", [short(), grays()], None),
+        ("freeform", [short(), grays()], None),
+        ("contour", [grays(), short()], Some([vec![3_usize], vec![]])),
+    ] {
         let mut two = Two::new(Place::Fills, ramps);
         two.select(Some(0));
-        two.edit(json!({"kind": "contour"}));
+        two.edit(json!({"kind": kind}));
+        if kind == "freeform" {
+            for _ in 2..colored_points(&two.gradients(true)[0]).len() {
+                run(&mut two.s, "paint.freeform.deletePoint", json!({"stroke": false, "index": 0}));
+            }
+        }
         two.select(None);
         two.s.select_tool("gradient", ViewInfo::default()).unwrap();
         let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
@@ -1265,7 +1274,7 @@ fn a_saved_sample_without_a_count_checks_the_stop_in_the_first_gradient() {
             assert_eq!(two.stops_of("#aa0000"), want);
         } else {
             let error = result.unwrap_err().to_string();
-            assert!(error.contains("no stop 3 (the gradient has 2)"), "{error}");
+            assert!(error.contains("no stop 3 (the gradient has 2)"), "{kind}: {error}");
             assert_eq!(two.s.doc().unwrap().doc, doc);
             assert_eq!(two.steps(), steps);
         }

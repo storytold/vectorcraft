@@ -869,16 +869,18 @@ fn add_sampled_stop(s: &mut Session, p: &Value, edit: &mut Value, i: usize, colo
     if count_in.is_some() && recolor_freeform == Some(true) {
         return Err(bad(C, "`countIn` cannot be combined with `recolorFreeform: true`"));
     }
-    let reads_proxy = edit.get("defaultsOnly").is_none() && p.get("ids").and_then(Value::as_array).is_none();
-    let known = match recolor_freeform.or(count_in.map(|_| false)) {
-        None if reads_proxy && s.replaying() => edited_gradients_freeform(s, edit)?.first().copied(),
-        known => known,
-    };
-    let freeform = match known {
-        Some(freeform) => freeform,
-        None => {
+    let reads_proxy = edit.get("defaultsOnly").is_none() && super::given(p, "ids").is_none();
+    let said = recolor_freeform.or(count_in.map(|_| false));
+    let replayed = if said.is_none() && reads_proxy && s.replaying() { edited_gradients(s, edit)?.first().copied() } else { None };
+    let freeform = match (said, replayed) {
+        (Some(freeform), _) => freeform,
+        (None, Some((freeform, stops))) => {
+            check_sampled_stop(i, stops)?;
+            freeform
+        }
+        (None, None) => {
             let freeform = source_is_freeform(s, p, edit, i)?;
-            if reads_proxy && edited_gradients_freeform(s, edit)?.contains(&!freeform) {
+            if reads_proxy && edited_gradients(s, edit)?.iter().any(|(other, _)| *other != freeform) {
                 s.note_journal("recolorFreeform", json!(freeform));
             }
             freeform
@@ -894,32 +896,31 @@ fn add_sampled_stop(s: &mut Session, p: &Value, edit: &mut Value, i: usize, colo
     if let Some(place) = count_in {
         edit["countIn"] = json!(place);
     }
-    if known.is_some() { check_edited_stop(s, edit, freeform, i) } else { Ok(()) }
+    if said.is_some() { check_edited_stop(s, edit, freeform, i) } else { Ok(()) }
 }
 
-/// Whether each gradient that `edit`, a `paint.editGradient`, changes is a freeform one, in edit order.
-fn edited_gradients_freeform(s: &Session, edit: &Value) -> Result<Vec<bool>> {
-    let is_freeform = |paint: &Paint| match paint {
-        Paint::Gradient(g) => Some(g.gradient.kind == GradientKind::Freeform),
-        _ => None,
-    };
-    Ok(super::gradient::edited_paints(s, edit)?.into_iter().filter_map(is_freeform).collect())
+/// Whether `paint` is a freeform gradient.
+fn is_freeform(paint: &Paint) -> bool {
+    matches!(paint, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform)
+}
+
+/// The gradients that `edit`, a `paint.editGradient`, changes, in edit order: whether each is a freeform one, and how many of
+/// its stops a sample can recolor.
+fn edited_gradients(s: &Session, edit: &Value) -> Result<Vec<(bool, usize)>> {
+    let gradient = |paint: &Paint| Some((is_freeform(paint), sampled_stop_count(paint)?));
+    Ok(super::gradient::edited_paints(s, edit)?.into_iter().filter_map(gradient).collect())
+}
+
+/// Refuses stop `i` for a gradient with `n` stops that a sample can recolor when it does not have that stop.
+fn check_sampled_stop(i: usize, n: usize) -> Result<()> {
+    if i < n { Ok(()) } else { Err(bad("paint.sampleColor", format!("no stop {i} (the gradient has {n})"))) }
 }
 
 /// Refuses `edit`, which samples into stop `i`, when no gradient has that stop: none of those that it changes when `i` counts
 /// in `each` of them, else the one that `i` counts in.
 fn check_edited_stop(s: &Session, edit: &Value, each: bool, i: usize) -> Result<()> {
-    const C: &str = "paint.sampleColor";
-    let most = if each {
-        super::gradient::edited_paints(s, edit)?.into_iter().filter_map(sampled_stop_count).max()
-    } else {
-        super::gradient::counted_stop_count(s, edit)?
-    };
-    match most {
-        Some(n) if i < n => Ok(()),
-        Some(n) => Err(bad(C, format!("no stop {i} (the gradient has {n})"))),
-        None => Err(bad(C, "no gradient with stops to sample into")),
-    }
+    let most = if each { edited_gradients(s, edit)?.into_iter().map(|(_, n)| n).max() } else { super::gradient::counted_stop_count(s, edit)? };
+    check_sampled_stop(i, most.ok_or_else(|| bad("paint.sampleColor", "no gradient with stops to sample into"))?)
 }
 
 /// How many stops of the gradient `paint` a sample can recolor.
@@ -951,10 +952,8 @@ fn source_is_freeform(s: &Session, p: &Value, edit: &Value, i: usize) -> Result<
     let Some(n) = sampled_stop_count(&paint) else {
         return Err(bad(C, format!("{source} is not a gradient")));
     };
-    if i >= n {
-        return Err(bad(C, format!("no stop {i} (the gradient has {n})")));
-    }
-    Ok(matches!(&paint, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform))
+    check_sampled_stop(i, n)?;
+    Ok(is_freeform(&paint))
 }
 
 /// The topmost paint of the chosen kind on the first object that `paint.editGradient` targets
