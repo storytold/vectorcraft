@@ -1915,6 +1915,10 @@ fn a_begin_with_the_number_of_a_step_says_whether_that_step_is_open() {
     s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
     let preview = joined(&mut s);
     assert!(open(&mut s, preview), "the preview goes on");
+    s.active_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let revision = s.doc().unwrap().revision;
+    assert!(open(&mut s, preview), "the preview of a dialog goes on");
+    assert_eq!(s.doc().unwrap().revision, revision, "the question does not set the dialog's preview aside");
     s.commit_interaction().unwrap();
     assert!(!open(&mut s, preview), "the preview is over");
 
