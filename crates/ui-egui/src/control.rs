@@ -477,19 +477,15 @@ impl Hiding {
         reply["error"].as_str().map_or_else(|| error.to_owned(), str::to_owned)
     }
 
-    /// Adds the hidden and readable ids and the documents' files of `other` that this one does not hold, and takes how its
-    /// request's field names are read unless it reads them as the app's own.
+    /// Adds the hidden and readable ids of `other` that this one does not hold and the files of its documents, and takes
+    /// how its request's field names are read unless it reads them as the app's own.
     fn merge(&mut self, other: Hiding) {
         self.add_hidden(other.hidden);
         self.readable.extend(other.readable);
         if other.field_names != FieldNames::Own {
             self.field_names = other.field_names;
         }
-        for document in other.documents {
-            if !self.documents.contains(&document) {
-                self.documents.push(document);
-            }
-        }
+        self.documents.extend(other.documents);
     }
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
