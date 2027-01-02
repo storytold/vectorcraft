@@ -147,7 +147,8 @@ fn params(kind: &str, fields: &DialogFields) -> Vec<Param> {
 }
 
 /// The settings that the dialog `kind` shows for an envelope, by their keys. An envelope of another kind has the values
-/// that Reset with Warp and Reset with Mesh give it where they are left out.
+/// that Reset with Warp and Reset with Mesh give it where they are left out, and a warp percentage outside -100..100 has
+/// the nearest value in that range, as Reset with Warp takes it.
 fn settings(kind: &str, shape: &EnvelopeKind, options: &EnvelopeOptions, fidelity: f64) -> Vec<(&'static str, Value)> {
     match kind {
         WARP => {
@@ -184,23 +185,19 @@ fn settings(kind: &str, shape: &EnvelopeKind, options: &EnvelopeOptions, fidelit
 fn differing(app: &VectorcraftApp, kind: &str) -> Vec<&'static str> {
     let Some(st) = app.session.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut find = st.doc.nearest_finder();
-    let mut first: Option<Vec<(&'static str, Value)>> = None;
-    let mut keys = vec![];
-    for id in &st.selection.objects {
-        let envelope = find.nearest(*id, |n| matches!(n.kind, NodeKind::Envelope { .. }));
-        let Some(NodeKind::Envelope { kind: shape, options, fidelity, .. }) = envelope.map(|n| &n.kind) else { continue };
-        let own = settings(kind, shape, options, *fidelity);
-        let Some(first) = &first else {
-            first = Some(own);
-            continue;
-        };
-        for ((key, value), (_, other)) in first.iter().zip(&own) {
-            if value != other && !keys.contains(key) {
-                keys.push(*key);
-            }
+    let mut envelopes =
+        st.selection.objects.iter().filter_map(|id| match &find.nearest(*id, |n| matches!(n.kind, NodeKind::Envelope { .. }))?.kind {
+            NodeKind::Envelope { kind: shape, options, fidelity, .. } => Some(settings(kind, shape, options, *fidelity)),
+            _ => None,
+        });
+    let Some(first) = envelopes.next() else { return vec![] };
+    let mut differs = vec![false; first.len()];
+    for own in envelopes {
+        for ((differs, (_, value)), (_, other)) in differs.iter_mut().zip(&first).zip(&own) {
+            *differs |= value != other;
         }
     }
-    keys
+    first.into_iter().zip(differs).filter(|(_, differs)| *differs).map(|((key, _), _)| key).collect()
 }
 
 /// Does the menu item of command `id` open one of these dialogs?

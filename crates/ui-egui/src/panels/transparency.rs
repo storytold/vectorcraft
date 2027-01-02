@@ -436,9 +436,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The menu's opacity-mask rows (label, command, enabled) for the objects of `info`; Make needs an
-/// object without a mask, outside mask editing (`can_make`). The others act on every mask of the objects: they turn
-/// the masks on or link them once all of them are off or unlinked.
+/// The menu's opacity-mask rows (label, command, enabled) for the objects of `info`; `can_make` enables Make
+/// ([`menu_context`]). The others act on every mask of the objects: they turn the masks on or link them once all of them
+/// are off or unlinked.
 fn mask_items(info: &TransparencyInfo, can_make: bool) -> [(&'static str, &'static str, bool); 4] {
     [
         (tl!("Make Opacity Mask"), "transparency.makeOpacityMask", can_make),
@@ -457,12 +457,13 @@ fn mask_items(info: &TransparencyInfo, can_make: bool) -> [(&'static str, &'stat
 }
 
 /// The values of the selected objects or, while a mask is edited (the selection then is its art), of the masked
-/// object, whether the object controls apply, and whether Make is possible. Make's check runs only with an object
-/// without a mask, the one case whose rows read it ([`mask_items`]).
+/// object, whether the object controls apply, and whether Make is possible outside mask editing. Make's check decides
+/// that, and it does not run for a single object that has a mask, which Make always refuses.
 fn menu_context(app: &VectorcraftApp) -> (TransparencyInfo, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
     let info = app.session.transparency_info();
-    let can_make = info.unmasked && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    let may_make = info.unmasked || selection_len(app) > 1;
+    let can_make = may_make && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
     (info, object_controls(app, editing), can_make)
 }
 
@@ -572,10 +573,10 @@ mod tests {
         assert_eq!(mask_items(&menu_context(&app).0, false).map(|(_, _, on)| on), [false, true, true, true], "the member's mask");
     }
 
-    /// The menu's states check Make Opacity Mask only with an object without a mask: with masked ones alone it shows
-    /// Release, Disable and Unlink enabled, and Make dimmed without its check.
+    /// The menu dims Make Opacity Mask for one masked object without running its check. For any other selection the
+    /// check decides: of two objects the lower one must have no mask, and three can all have one.
     #[test]
-    fn the_menu_checks_make_only_for_an_object_without_a_mask() {
+    fn the_menu_enables_make_when_its_check_passes() {
         let mut app = new_app();
         let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
         let below = rectangle(&mut app, 80)["id"].clone();
@@ -599,6 +600,17 @@ mod tests {
         assert_eq!(asked(&app), (1, true), "a masked object selected first: it becomes the mask of the one below it");
         run_cmd(&mut app, "select.set", json!({"ids": [plain, masked]}));
         assert_eq!(asked(&app), (1, false), "the object below has a mask: Make is dimmed by its check");
+
+        for (object, x) in [(&below, 82), (&plain, 52)] {
+            let art = rectangle(&mut app, x)["id"].clone();
+            run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
+        }
+        run_cmd(&mut app, "select.set", json!({"ids": [below, masked]}));
+        assert_eq!(asked(&app), (1, false), "two masked objects");
+        run_cmd(&mut app, "select.set", json!({"ids": [below, masked, plain]}));
+        assert!(!app.session.transparency_info().unmasked);
+        assert_eq!(asked(&app), (1, true), "three masked objects: the two lower ones go into a group without a mask");
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
     }
 
     /// The mask commands of the menu and the panel's button go by every mask of the selection, in either order of the

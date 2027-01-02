@@ -10,8 +10,8 @@ Quick Action and the Stroke panel go by every selected object that their command
   spacing is mixed, neither count shows. A mode picked there without a count leaves each blend in that mode its own count.
 - **Transparency:** Release, Disable and Unlink Opacity Mask are enabled while any selected object has a mask, and the panel's
   button reads Release then. The menu shows Enable once every selected mask is disabled and Link once every one is unlinked. Make
-  Opacity Mask is offered for a selected object without a mask, also when another one was selected first. Of two selected objects
-  the lower one gets the mask, so it must have none.
+  Opacity Mask is disabled for one object that has a mask, and for two objects when the lower one has a mask. Three or more
+  objects can all have masks, because the ones below the topmost go into a group that takes the new mask.
 - **Brushes:** The panel highlights the brush that the top strokes of all the selected objects draw with. It highlights none when
   they differ, and the current brush when none of them draws with a brush. Brush Options, Duplicate Brush and Delete Brush act on
   the highlighted brush, also when it was picked with a Cmd/Ctrl-click or a secondary click.

@@ -10015,9 +10015,10 @@ Opacity field of the Transparency panel, the Properties panel and the Control ba
 transparency or mask option in which they differ shows a dash. Clip and Invert Mask show and set the options of every
 selected mask, also when the first selected object has none. So do Release, Disable and Unlink Opacity Mask in the panel's
 menu and the panel's Release button. The menu shows Enable once every selected mask is disabled, and Link once every one
-is unlinked. Make Opacity Mask needs a selected object without a mask, and of two selected objects the lower one must have none.
-The Transparency and Stroke panels leave out the
-art of a graph design in a graph series, as `transparency.set` and `stroke.set` do, unless nothing else is selected. Making a mask from one object gives it an
+is unlinked. Make Opacity Mask is disabled for one selected object that has a mask, and for two selected objects when the
+lower one has a mask. With three or more, the objects below the topmost one go into a group, which takes the mask, so
+their own masks do not matter. The Transparency and Stroke panels leave out the art of a graph design in a graph series,
+as `transparency.set` and `stroke.set` do, unless nothing else is selected. Making a mask from one object gives it an
 empty mask and enters mask editing: art drawn then becomes the mask, and the mask commands act on the masked object
 until `transparency.stopEditingOpacityMask`. While a mask is edited, `object.exitIsolation` (Esc, the isolation bar's
 back arrow, Exit Isolation Mode) leaves mask editing the same way, in one undo step. Saves and exports never include
@@ -11893,9 +11894,10 @@ already walks Image Trace. Short agent entry points:
   box, or black when the current stroke is none.
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
-  The panel highlights the brush that the top strokes of all the selected objects draw with, or the current brush when none of
-  them draws with one. When they differ, no brush is highlighted, and Brush Options is disabled until one is clicked. A single
-  brush picked with a Cmd/Ctrl-click, Shift-click or secondary click is the one that Brush Options opens, whatever the objects draw with.
+  The panel highlights the brush that the top strokes of all the selected objects draw with, or the current brush when
+  none of them draws with one. When they differ, no brush is highlighted, and Brush Options is disabled until one is
+  clicked. A single brush picked with a Cmd/Ctrl-click, Shift-click or secondary click is the one that Brush Options
+  opens, whatever the objects draw with.
   Each group takes the text wrap options of the object it replaces, unless its outline has more than 20,000 anchors and
   subpaths and is larger than the object's, or type below would take too much work to wrap around it. A negative offset and an
   inverted wrap also need pieces with at most 800 anchors and subpaths together, or one piece alone. The reply has the Text Wrap warning in

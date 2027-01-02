@@ -350,8 +350,9 @@ pub(crate) fn art_page(resources: &Document, art: &Node) -> Option<Document> {
     Some(doc)
 }
 
-/// The brush the panel shows selected without a multi-selection: the one that the top strokes ([`vectorcraft_engine::cmd::drawn_brush`]) of all the selected objects that take a brush draw with, the
-/// `current` one when none of them draws with a brush, and none when they differ.
+/// The brush the panel shows selected without a multi-selection: the one that the top strokes
+/// ([`vectorcraft_engine::cmd::drawn_brush`]) of all the selected objects that take a brush draw with, the `current` one
+/// when none of them draws with a brush, and none when they differ.
 pub(crate) fn selected_brush(app: &VectorcraftApp, current: Option<&str>) -> Option<String> {
     let st = app.session.active()?;
     let targets = vectorcraft_engine::cmd::brush_targets(&st.doc, &st.selection.objects);
