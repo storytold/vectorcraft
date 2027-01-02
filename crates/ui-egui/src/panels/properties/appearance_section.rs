@@ -87,7 +87,7 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
     IconButton::command(IconId::new(icon), CommandRef::with_params("window.panel.activate", json!({ "panel": panel }))).label(label)
 }
 
-/// The Opacity field, and the icon that shows the Transparency panel.
+/// The Opacity field with its slider, and the icon that shows the Transparency panel.
 fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
         let shown = Some(n.opacity as f64 * 100.0);
@@ -95,7 +95,13 @@ fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
-                NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).edit_target(&target).show(ui)
+                NumberField::new(tl!("Opacity"), Bind::given(shown))
+                    .range(0.0..=100.0)
+                    .unit("%")
+                    .fixed_decimals(0)
+                    .popup_slider(0.0..=100.0)
+                    .edit_target(&target)
+                    .show(ui)
             })
             .inner;
         if let Some(out) = out {

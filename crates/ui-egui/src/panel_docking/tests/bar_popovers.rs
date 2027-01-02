@@ -89,6 +89,34 @@ fn a_bar_popover_closes_when_the_selection_takes_its_control_away() {
     }
 }
 
+/// The arrow in the Opacity field opens the field's slider and closes the Transparency popover of its link, and a click
+/// on the link closes the slider and opens the popover.
+#[test]
+fn the_opacity_slider_and_the_transparency_popover_are_not_open_together() {
+    let (label, _, _, popover_open) = OPACITY;
+    let shown = |h: &Harness| (control(h, label, Role::Slider).is_some(), popover_open(h));
+    let mut h = wide_window();
+    assert_eq!(shown(&h), (false, false), "both start closed");
+    open(&mut h, OPACITY);
+    assert_eq!(shown(&h), (false, true));
+
+    let fields = h.nodes.iter().filter(|(_, node)| node.role() == Role::SpinButton && node.label() == Some(label));
+    let field = fields.filter_map(|(_, node)| node.bounds()).min_by(|a, b| a.y0.total_cmp(&b.y0)).expect("the bar shows the field");
+    let buttons = h.nodes.iter().filter(|(_, node)| node.role() == Role::Button).filter_map(|(_, node)| node.bounds());
+    let (x, y) = buttons
+        .map(|b| ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0))
+        .find(|(x, y)| (field.x0..field.x1).contains(x) && (field.y0..field.y1).contains(y))
+        .expect("the field shows its arrow");
+    h.click(pos2(x as f32, y as f32));
+    settle(&mut h);
+    assert_eq!(shown(&h), (true, false), "the slider closes the popover");
+
+    let link = control(&h, label, Role::Link).expect("the bar shows the link");
+    h.click(link);
+    settle(&mut h);
+    assert_eq!(shown(&h), (false, true), "the link closes the slider");
+}
+
 /// A window made too narrow for Global Edit Options leaves the control out of the bar and closes its popover.
 #[test]
 fn a_bar_popover_closes_when_the_bar_is_too_narrow_for_its_control() {

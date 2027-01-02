@@ -997,6 +997,41 @@ fn a_stops_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The Opacity of the selected stop, or of the selected freeform point, has a slider: the gradient follows its drag, and
+/// the whole drag is one undo step.
+#[test]
+fn a_drag_on_the_opacity_slider_of_a_stop_or_point_is_one_undo_step() {
+    use craft::ui::contract::Role;
+    for point in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff", "opacity": 0.5}, {"offset": 1, "color": "#000000"}]}}));
+        if point {
+            app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+            app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5})).unwrap();
+        } else {
+            app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+        }
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        let state = |panel: &crate::tests::panel_harness::Panel| {
+            let app = panel.app();
+            let paint = fill(&app);
+            let opacity = if point { paint.freeform.unwrap().points[0].opacity } else { paint.gradient.stops[0].opacity };
+            (opacity, app.session.active().unwrap().history.undo.len())
+        };
+        let (start, depth) = state(&panel);
+        assert_eq!(start, 0.5, "point: {point}");
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::ArrowDown, Modifiers::ALT);
+        let track = panel.rect_role("Opacity", Role::SLIDER);
+        panel.drag_hold_between(track.center(), pos2(track.right() + 40.0, track.center().y));
+        assert_eq!(state(&panel), (1.0, depth), "point: {point}: the gradient follows the drag");
+        panel.release();
+        assert_eq!(state(&panel), (1.0, depth + 1), "point: {point}: the drag is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&panel), (0.5, depth), "point: {point}");
+    }
+}
+
 /// The selected freeform point follows a wheel run over its Opacity or Spread before the run ends, and the run is one
 /// undo step that leaves the other points alone.
 #[test]

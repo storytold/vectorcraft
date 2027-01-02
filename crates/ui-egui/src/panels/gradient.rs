@@ -1960,9 +1960,11 @@ fn point_fields(app: &mut VectorcraftApp, ui: &mut Ui, f: &Freeform, sel: Option
     let target = (field_target(app), sel);
     let number = |app: &mut VectorcraftApp, ui: &mut Ui, key: &str, name: &'static str, value: Option<f32>| {
         Field::new(name).sizing(Sizing::Content).enabled(sel.is_some()).show(ui, |ui, _| {
-            // Blank while no point is selected.
-            let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
-            let field = NumberField::new(name, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
+            // Blank while no point is selected. The field gets the value unrounded: a rounded one differs from the value
+            // that a drag or typing proposed, which ends the edit.
+            let shown = value.map(|v| f64::from(v) * 100.0);
+            let field = NumberField::new(name, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target);
+            let field = if key == "opacity" { field.popup_slider(0.0..=100.0) } else { field }.show(ui);
             // An edit that clearing the point canceled still ends its preview.
             apply_number(app, &field.edit, |app, v, phase| {
                 let Some(i) = sel else { return };
@@ -2091,6 +2093,7 @@ fn stop_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
             let opacity = NumberField::new(name, Bind::given(Some(shown)))
                 .range(0.0..=100.0)
                 .unit("%")
+                .popup_slider(0.0..=100.0)
                 .enabled(shown_at.is_some())
                 .edit_target((target, selected))
                 .show(ui);

@@ -4047,6 +4047,44 @@ fn typing_in_the_control_bar_opacity_shows_on_the_art() {
     assert_eq!(opacities(&bar, ids), ([25, 80], depth + 1));
 }
 
+/// The slider of the Control bar's Opacity changes every selected object, shapes and type alike, and the art follows
+/// its drag. The release is one undo step, and Escape during the drag puts the old values back.
+#[test]
+fn a_drag_on_the_control_bar_opacity_slider_is_one_undo_step_for_every_selected_object() {
+    use egui::{Key, Modifiers};
+    for (with_text, escape) in [(false, false), (false, true), (true, false)] {
+        let case = format!("with text {with_text}, escape {escape}");
+        let (mut bar, mut ids) = opacity_bar();
+        if with_text {
+            let text = bar.app().run("text.create", json!({"x": 200, "y": 200, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+            bar.app().run("transparency.set", json!({"ids": [text], "opacity": 80})).unwrap();
+            ids[1] = vectorcraft_doc::NodeId(text);
+        }
+        bar.app().run("select.set", json!({"ids": ids.map(|id| id.0)})).unwrap();
+        bar.room(egui::vec2(3000.0, 300.0)).frame();
+        let depth = opacities(&bar, ids).1;
+
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        assert!(!bar.shows_role("Opacity:", Role::SLIDER), "{case}: the slider starts closed");
+        bar.key(Key::ArrowDown, Modifiers::ALT);
+        let track = bar.rect_role("Opacity:", Role::SLIDER);
+        assert_eq!(opacities(&bar, ids), ([50, 80], depth), "{case}: opening the slider changes nothing");
+        bar.drag_hold_between(track.center(), egui::pos2(track.right() + 40.0, track.center().y));
+        assert_eq!(opacities(&bar, ids), ([100, 100], depth), "{case}: the art follows the drag");
+        if escape {
+            bar.key(Key::Escape, Modifiers::NONE);
+            bar.release();
+            assert_eq!(opacities(&bar, ids), ([50, 80], depth), "{case}: Escape puts the old values back");
+        } else {
+            bar.release();
+            assert_eq!(opacities(&bar, ids), ([100, 100], depth + 1), "{case}: the drag is one undo step");
+            bar.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(opacities(&bar, ids), ([50, 80], depth), "{case}: one Undo takes it back");
+        }
+        assert!(!bar.app().session.in_interaction(), "{case}: no preview is open");
+    }
+}
+
 /// A wheel run over the Control bar's Opacity that another document interrupts stays with its own document.
 #[test]
 fn a_wheel_run_on_the_control_bar_opacity_stays_in_its_document() {

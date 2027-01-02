@@ -686,8 +686,9 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
-/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
-/// dock column wide, as the docked panel is.
+/// and scrubs the field, and the field, showing `opacity`, whose arrow opens a slider. Only a selection takes the edit.
+/// The popover's body is a dock column wide, as the docked panel is. The slider takes the focus, which closes the
+/// popover, and a press on the link is outside the slider, which closes it.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
     let (mut link, mut edit) = (false, None);
@@ -699,6 +700,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()
+                .popup_slider(0.0..=100.0)
                 .edit_target(&target)
                 .show(ui);
             link |= number.link;
