@@ -112,6 +112,11 @@ fn export_with_crop(
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     app.session.finish_fonts().map_err(|e| e.to_string())?;
+    // The files of several artboards have other names than `path`, so the checks of the written files don't see it.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path.as_deref().filter(|_| !is_web(app)) {
+        fileio::refuse_folder(path).map_err(|e| e.to_string())?;
+    }
     let f = fileio::writable_format(format, path.as_deref())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
@@ -2426,6 +2431,30 @@ mod staging_tests {
 
         assert_eq!(files.stream_over(0, &stream, &rules, None, &own_file), Err(EngineError::ChangedOnDisk.to_string()));
         assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    }
+
+    /// An export of several artboards to the path of a folder is refused, and no file is written in it or beside it.
+    #[test]
+    fn an_export_of_artboards_refuses_the_path_of_a_folder() {
+        use super::*;
+
+        let dir = vectorcraft_testkit::TempDir::new("export-to-folder");
+        let there = dir.join("there.png");
+        std::fs::create_dir(&there).unwrap();
+        let services =
+            crate::Services { write_shared: Some(Arc::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string()))), ..crate::Services::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let there_path = there.to_string_lossy().into_owned();
+        for target in [there_path.clone(), format!("{there_path}/"), format!("{}/", dir.join("missing").to_string_lossy())] {
+            let result = export(&mut app, Some("png"), Some(target.clone()), &json!({"useArtboards": true}));
+            background::wait_all(&mut app);
+            assert_eq!(result.unwrap_err(), format!("{target}: {}", fileio::NAMES_A_FOLDER));
+            let names: Vec<_> = std::fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["there.png"], "{target}");
+            assert_eq!(std::fs::read_dir(&there).unwrap().count(), 0, "{target}");
+        }
     }
 
     /// A picked file's replacement approval also applies when staged bytes are committed.

@@ -70,7 +70,7 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
         ("document.exportForWeb", json!({"format": "png"})),
         ("file.saveAsTemplate", json!({})),
         // Each file has an artboard's name after the path's.
-        ("document.export", json!({"format": "png", "range": "1-2"})),
+        ("document.export", json!({"format": "png", "useArtboards": true, "range": "1-2"})),
     ];
     for (command, options) in &commands {
         for target in written.iter().chain([&there]) {
@@ -109,7 +109,7 @@ fn a_confined_artboard_export_writes_beside_a_link_to_an_outside_file() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
     rect(&mut s);
-    let p = json!({"path": target, "format": "png", "range": "1-2"});
+    let p = json!({"path": target, "format": "png", "useArtboards": true, "range": "1-2"});
     confine(roots.as_ref(), || s.execute("document.export", &p)).unwrap();
     let mut names: Vec<_> = std::fs::read_dir(&inside).unwrap().map(|e| e.unwrap().file_name()).collect();
     names.sort();
