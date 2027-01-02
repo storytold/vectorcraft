@@ -179,6 +179,19 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
     let show = format!("{swapped} {{pop pop currentfont /Encoding get 65 /registerserif put}} (AD) kshow (A) show");
     assert_eq!(drawn_in("Symbol,Signs", &show), ("®©®".to_string(), gids("SCR")));
 
+    // A CMap asks for glyphs by names that the encoding of the font has no code for, then for a glyph by its
+    // code. The name at code 0 is that of another form.
+    let show = format!(
+        "{} currentfont /Encoding get 0 /registerserif put \
+         /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Signs-H def /CMapType 1 def /WMode 0 def \
+         1 begincodespacerange <00> <ff> endcodespacerange 0 usefont 1 beginbfchar <04> <D2> endbfchar \
+         1 beginbfrange <01> <03> [/registersans /copyrightsans /trademarksans] endbfrange \
+         endcmap CMapName currentdict /CMap defineresource pop end end \
+         /SignsByName /Signs-H [currentfont] composefont setfont <01020304> show",
+        encoded(["registerserif", "a", "b", "c", "d", "e"])
+    );
+    assert_eq!(drawn_in("Symbol,Signs", &show), ("®©™®".to_string(), gids("SGWR")));
+
     // A Symbol font with a Unicode character map has the forms of a sign at characters for private use.
     let forms = [('®', 'r'), ('\u{F6DA}', 'R'), ('\u{F8E8}', 'S'), ('™', 't'), ('\u{F6DB}', 'T'), ('©', 'c'), ('µ', 'M')];
     assert_eq!(db.add_font(remapped_source_sans("Symbol Forms", "Symbol,Forms", &forms).unwrap()), 1);

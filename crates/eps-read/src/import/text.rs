@@ -1219,8 +1219,8 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// The form, serif or sans serif, in which the glyph of `code` in the current font, or the one that
-    /// `glyphshow` shows, has registered, copyright or trademark sign `c`, as the character for private use
+    /// The form, serif or sans serif, in which the glyph of `code` in the current font, or the one that is
+    /// shown by its name, has registered, copyright or trademark sign `c`, as the character for private use
     /// that the Adobe Glyph List gives the glyph's name. `None` when the name tells no form of `c`.
     fn sign_form(&self, c: char, code: Option<u32>) -> Option<char> {
         let name = match (&self.glyph_shown, &self.g.font) {
@@ -3221,7 +3221,12 @@ impl Interp<'_> {
         let held = font_bytes(&g.font);
         let saved = self.g.font.replace(sized);
         let r = match said.flatten() {
-            Some(text) => self.holding_glyph_chars(Some(&text), |it| it.named_glyph(&text, at, paint)),
+            Some(text) => {
+                let outer = std::mem::replace(&mut self.glyph_shown, g.name.clone());
+                let drawn = self.holding_glyph_chars(Some(&text), |it| it.named_glyph(&text, at, paint));
+                self.glyph_shown = outer;
+                drawn
+            }
             None => self.coded_glyph(g.code, at, paint),
         };
         self.g.font = saved;

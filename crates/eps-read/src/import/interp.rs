@@ -200,7 +200,8 @@ pub(crate) struct Interp<'a> {
     pub fault: Option<Fault>,
     /// The width a Type 3 glyph procedure gave (`setcachedevice`, `setcharwidth`).
     pub glyph_width: Option<[f64; 2]>,
-    /// The name of the glyph that `glyphshow` shows, outside Type 3 fonts.
+    /// The name of the glyph that is shown by its name, outside Type 3 fonts: by `glyphshow`, or by a CMap
+    /// for a glyph that the encoding of its font has no code for.
     pub glyph_shown: Option<Rc<str>>,
     /// The TrueType data of the Type 42 fonts drawn so far, by their `sfnts` array (see
     /// `type42`; `None` when it can't be read), the most recently used last.
