@@ -347,13 +347,62 @@ impl HaloProfile {
 }
 
 /// Persisted configuration stored on [`crate::state::UiState::shortcut_halo`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutHaloConfig {
     #[serde(default)]
     pub active_profile: usize,
     #[serde(default)]
     pub profiles: Vec<HaloProfile>,
+}
+
+fn parse_slot(v: &Value, fallback_color: usize) -> Option<HaloSlot> {
+    let obj = v.as_object()?;
+    let label = obj.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Empty").to_owned();
+    let command = obj.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let color_index = obj.get("colorIndex").and_then(Value::as_u64).map_or(fallback_color, |n| n as usize % WHEEL_COLORS.len());
+    let folder = obj.get("folder").and_then(Value::as_object).map(|fobj| {
+        let name = fobj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&label).to_owned();
+        let icon = fobj.get("icon").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let items = fobj
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().enumerate().filter_map(|(i, item)| parse_slot(item, i % WHEEL_COLORS.len())).collect())
+            .unwrap_or_default();
+        HaloFolder { name, icon, items }
+    });
+    Some(HaloSlot { label, command, color_index, folder })
+}
+
+fn parse_profile(v: &Value) -> Option<HaloProfile> {
+    let obj = v.as_object()?;
+    let name = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Halo Profile").to_owned();
+    let size = obj.get("size").and_then(|s| serde_json::from_value::<HaloSize>(s.clone()).ok()).unwrap_or_default();
+    let icon_opacity = obj.get("iconOpacity").and_then(Value::as_u64).map_or_else(default_opacity, |n| n.clamp(45, 100) as u8);
+    let flick_to_fire = obj.get("flickToFire").and_then(Value::as_bool).unwrap_or(true);
+    let always_show_labels = obj.get("alwaysShowLabels").and_then(Value::as_bool).unwrap_or(false);
+    let visible_slots = obj.get("visibleSlots").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let slots = obj
+        .get("slots")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().enumerate().filter_map(|(i, s)| parse_slot(s, i % WHEEL_COLORS.len())).collect())
+        .unwrap_or_default();
+    Some(HaloProfile { name, size, icon_opacity, flick_to_fire, always_show_labels, visible_slots, slots })
+}
+
+impl<'de> Deserialize<'de> for ShortcutHaloConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Value::deserialize(deserializer)?;
+        let Some(obj) = raw.as_object() else {
+            return Ok(Self::default());
+        };
+        let active_profile = obj.get("activeProfile").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let profiles =
+            obj.get("profiles").and_then(Value::as_array).map(|arr| arr.iter().filter_map(parse_profile).collect::<Vec<_>>()).unwrap_or_default();
+        let mut cfg = Self { active_profile, profiles };
+        cfg.sanitize();
+        Ok(cfg)
+    }
 }
 
 impl Default for ShortcutHaloConfig {
@@ -425,6 +474,10 @@ pub(crate) struct Runtime {
     pub center: Pos2,
     /// Pointer position when the Halo opened, used to avoid firing a sector on a stationary edge release.
     pub open_pointer: Option<Pos2>,
+    /// Active document uid when the Halo opened, used to close on document switch.
+    pub open_doc_uid: Option<u64>,
+    /// Folder suppressed from hover auto-open after Escape closed it until the pointer leaves its icon.
+    pub escape_suppressed_folder: Option<usize>,
     pub anim: f32,
     pub anim_target: f32,
     pub conn_angle_deg: Option<f32>,
@@ -457,10 +510,12 @@ impl Runtime {
         self.hold_keys.clear();
     }
 
-    fn start_open(&mut self, center: Pos2, pointer: Option<Pos2>) {
+    fn start_open(&mut self, center: Pos2, pointer: Option<Pos2>, doc_uid: Option<u64>) {
         self.open = true;
         self.center = center;
         self.open_pointer = pointer;
+        self.open_doc_uid = doc_uid;
+        self.escape_suppressed_folder = None;
         self.anim = 0.0;
         self.anim_target = 1.0;
         self.hovered_slot = None;
@@ -567,8 +622,9 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             if next {
                 let pointer =
                     app.ui_ctx.as_ref().and_then(|ctx| ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()).or(i.pointer.latest_pos())));
+                let doc_uid = app.session.active().map(|s| s.uid);
                 let center = cursor_or_center(app);
-                app.shortcut_halo.start_open(center, pointer);
+                app.shortcut_halo.start_open(center, pointer, doc_uid);
             } else {
                 app.shortcut_halo.start_close();
             }
@@ -706,6 +762,7 @@ pub(crate) fn escape(app: &mut VectorcraftApp) -> bool {
         return true;
     }
     if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
+        app.shortcut_halo.escape_suppressed_folder = app.shortcut_halo.open_folder;
         app.shortcut_halo.start_folder_close();
         return true;
     }
@@ -811,8 +868,29 @@ fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, d
     }
 }
 
+fn slot_availability(app: &VectorcraftApp, command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Ok(());
+    }
+    if command.starts_with("tool:") || command.starts_with("panel:") {
+        return Ok(());
+    }
+    let cmd_ref = CommandRef::parse_key(command).unwrap_or_else(|| CommandRef::new(command));
+    if crate::menus::hidden_by_home(app, &cmd_ref.id) {
+        return Err(tl!("Unavailable while the Home screen is open").to_owned());
+    }
+    if let Some(reason) = crate::palette::refusal(app, &cmd_ref) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
 fn run_slot_command(app: &mut VectorcraftApp, command: &str, label: &str) {
     if command.trim().is_empty() {
+        return;
+    }
+    if let Err(reason) = slot_availability(app, command) {
+        app.status(i18n_fmt(tl!("Shortcut Halo ({label}): {error}"), &[("label", label), ("error", &reason)]));
         return;
     }
     if let Some(tool) = command.strip_prefix("tool:") {
@@ -861,6 +939,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             app.shortcut_halo.open_folder = None;
             app.shortcut_halo.closing_folder = false;
             app.shortcut_halo.hovered_sub = None;
+        }
+    }
+
+    // Close a tap-opened ring on focus loss, modal dialog open, or active document change.
+    if app.shortcut_halo.open {
+        let focused = ctx.input(|i| i.focused);
+        let cur_doc_uid = app.session.active().map(|s| s.uid);
+        if !focused || app.any_dialog_open() || cur_doc_uid != app.shortcut_halo.open_doc_uid {
+            app.shortcut_halo.start_close();
         }
     }
 
@@ -1004,7 +1091,11 @@ fn resolve_flick_target(app: &VectorcraftApp, ctx: &egui::Context, profile: &Hal
     }
     let sector = (((deg + step * 0.5) % 360.0) / step).floor() as usize % n;
     let slot = profile.slots.get(sector)?;
-    if slot.folder.is_none() && !slot.is_empty() { Some((slot.command.clone(), slot.label.clone())) } else { None }
+    if slot.folder.is_none() && !slot.is_empty() && slot_availability(app, &slot.command).is_ok() {
+        Some((slot.command.clone(), slot.label.clone()))
+    } else {
+        None
+    }
 }
 
 fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &HaloProfile) {
@@ -1012,6 +1103,10 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
         return;
     }
     let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
+        app.shortcut_halo.hovered_slot = None;
+        app.shortcut_halo.hovered_sub = None;
+        app.shortcut_halo.hub_hovered = false;
+        app.shortcut_halo.gear_hovered = false;
         return;
     };
     let m = profile.size.metrics();
@@ -1068,11 +1163,19 @@ fn update_halo_hover(app: &mut VectorcraftApp, ctx: &egui::Context, profile: &Ha
         }
     }
 
+    if let Some(sup) = app.shortcut_halo.escape_suppressed_folder
+        && direct_root_hit != Some(sup)
+    {
+        app.shortcut_halo.escape_suppressed_folder = None;
+    }
+
     if let Some(ri) = direct_root_hit
         && let Some(slot) = profile.slots.get(ri)
     {
         if slot.folder.is_some() {
-            app.shortcut_halo.start_folder_open(ri);
+            if app.shortcut_halo.escape_suppressed_folder != Some(ri) {
+                app.shortcut_halo.start_folder_open(ri);
+            }
             app.shortcut_halo.hovered_slot = Some(ri);
         } else if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
             app.shortcut_halo.start_folder_close();
@@ -1242,7 +1345,8 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
                 let pos = center.lerp(target_pos, d_fac);
                 let is_active = highlight_idx == Some(i);
                 let is_this_open = app.shortcut_halo.open_folder == Some(i);
-                let dim = if folder_active && !is_this_open { 0.52 } else { 1.0 };
+                let available = slot.folder.is_some() || slot_availability(app, &slot.command).is_ok();
+                let dim = (if folder_active && !is_this_open { 0.52 } else { 1.0 }) * if available { 1.0 } else { 0.45 };
                 let r = (if is_active { m.node_r + 3.0 } else { m.node_r }) * scale;
                 let accent = slot.color();
 
@@ -1276,6 +1380,7 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
 
                 // Click interaction (empty slot launches click-to-pick mode immediately).
                 let resp = ui.interact(Rect::from_center_size(pos, Vec2::splat(r * 2.0)), ui.scope_id().with(("halo_slot", i)), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, available, slot.label.clone()));
                 if resp.clicked() {
                     if slot.folder.is_some() {
                         app.shortcut_halo.start_folder_open(i);
@@ -1663,6 +1768,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                         f.items.insert(target, moved);
                         items = f.items.clone();
                         app.shortcut_halo.hovered_sub = None;
+                        app.shortcut_halo.pick_target = None;
                         *changed = true;
                     }
                 }
@@ -2043,6 +2149,7 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
                 for (icon_id, label) in FOLDER_ICON_CHOICES {
                     let is_cur = cur_icon == icon_id;
                     let (tile_rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                     let fill = if is_cur {
                         Color32::from_rgb(0xf4, 0xfa, 0xfd)
                     } else if resp.hovered() {
@@ -2110,10 +2217,6 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
         }
     }
 }
-
-/// Bind helper unused placeholder check avoided — kept clean.
-#[allow(dead_code)]
-fn _unused_bind_check(_: Bind<'_, bool>) {}
 
 #[cfg(test)]
 mod tests {
@@ -2185,5 +2288,66 @@ mod tests {
         assert_eq!(unique.len(), 100, "folder icon IDs must be unique");
         let missing: Vec<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).filter(|id| !has_icon(&IconId::new(id))).collect();
         assert!(missing.is_empty(), "missing registered icons: {missing:?}");
+    }
+
+    #[test]
+    fn damaged_profile_deserializes_without_losing_valid_profiles_or_slots() {
+        let raw = json!({
+            "activeProfile": 0,
+            "profiles": [
+                {
+                    "name": "Good",
+                    "size": "compact",
+                    "iconOpacity": 70,
+                    "slots": [
+                        { "label": "Pen", "command": "tool:pen", "colorIndex": 0 }
+                    ]
+                },
+                {
+                    "name": "Partial",
+                    "size": "gigantic",
+                    "iconOpacity": 300,
+                    "slots": [
+                        { "command": "object.group", "colorIndex": 5 },
+                        { "label": "Valid", "command": "edit.undo", "colorIndex": 2 }
+                    ]
+                }
+            ]
+        });
+        let cfg: ShortcutHaloConfig = serde_json::from_value(raw).expect("resilient deserialize");
+        assert_eq!(cfg.profiles.len(), 2);
+        assert_eq!(cfg.profiles[0].name, "Good");
+        assert_eq!(cfg.profiles[0].slots[0].label, "Pen");
+        assert_eq!(cfg.profiles[1].size, HaloSize::Standard);
+        assert_eq!(cfg.profiles[1].icon_opacity, 100);
+        assert_eq!(cfg.profiles[1].slots[0].label, "Empty");
+        assert_eq!(cfg.profiles[1].slots[1].label, "Valid");
+    }
+
+    #[test]
+    fn pointer_moved_guard_ignores_stationary_edge_release() {
+        let mut rt = Runtime::default();
+        rt.start_open(pos2(120.0, 200.0), Some(pos2(10.0, 200.0)), None);
+        assert!(!pointer_moved_since_open(&rt, pos2(10.0, 200.0)));
+        assert!(!pointer_moved_since_open(&rt, pos2(14.0, 200.0)));
+        assert!(pointer_moved_since_open(&rt, pos2(30.0, 200.0)));
+    }
+
+    #[test]
+    fn focus_loss_clears_hold_state() {
+        let mut rt = Runtime::default();
+        rt.start_open(pos2(200.0, 200.0), Some(pos2(200.0, 200.0)), None);
+        rt.hold_active = true;
+        rt.hold_keys.push(egui::Key::Q);
+        rt.clear_hold();
+        assert!(!rt.hold_active);
+        assert!(rt.hold_keys.is_empty());
+    }
+
+    #[test]
+    fn parse_trigger_handles_plus_hold_and_double_press() {
+        assert_eq!(keymap_key_to_egui(crate::shortcut_editor::parse_trigger("+").unwrap().chord().unwrap().key), Some(egui::Key::Plus));
+        assert_eq!(keymap_key_to_egui(crate::shortcut_editor::parse_trigger("Hold Q").unwrap().chord().unwrap().key), Some(egui::Key::Q));
+        assert_eq!(keymap_key_to_egui(crate::shortcut_editor::parse_trigger("Q Q").unwrap().chord().unwrap().key), Some(egui::Key::Q));
     }
 }
