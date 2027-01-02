@@ -57,18 +57,20 @@ impl Session {
 
     /// [`Session::begin_undo_group`] with the undo step named `label` (else after its first edit).
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
+        self.keep_paints_outside_groups();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
-        if let Some(new_type) = new_type
-            && let Some(st) = self.active_mut()
-            && st.undo_group.is_none()
-        {
+        let (Some(new_type), Some(st)) = (new_type, self.active_mut()) else { return };
+        if let Some(g) = &mut st.undo_group {
+            g.own_step = false;
+        } else {
             let isolation = st.isolation;
             let isolation_changes = st.isolation_changes;
             let transform_again = RepeatBaseline::capture(st);
             st.undo_group = Some(UndoGroup {
                 id: Arc::new(()),
+                own_step: false,
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
@@ -109,6 +111,7 @@ impl Session {
                 let new_type = NewTypeStart::of(st, self.held_interaction.as_deref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
+                    own_step: false,
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
@@ -217,6 +220,7 @@ impl Session {
         let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
         st.undo_group = Some(UndoGroup {
             id: Arc::new(()),
+            own_step: true,
             first: Some(newest.doc.clone()),
             redo: vec![],
             earlier_redo: vec![],
@@ -284,6 +288,8 @@ impl Session {
         let mut restored_item = None;
         let held = self.held_interaction.as_ref().map(|h| h.uid);
         let mut held_first = None;
+        let mut edits_dropped = false;
+        let mut preview_discarded = false;
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
@@ -299,9 +305,9 @@ impl Session {
                     }
                     journal.extend(g.journal);
                     steps.extend(g.steps);
+                    edits_dropped |= !g.own_step;
                     if let Some(stash) = &mut self.batch_stash {
                         stash.canceled_groups.push((g.id.clone(), group_step));
-                        self.pending_paint.clone_from(&stash.paint_outside_groups);
                     }
                 }
                 st.history.redo.retain(|e| !e.group_redo);
@@ -364,8 +370,7 @@ impl Session {
                 }
                 if let Some(it) = st.discard_interaction() {
                     self.caps_lock = it.caps_lock.unwrap_or(self.caps_lock);
-                    // In a batch, it is already the one from before the group.
-                    self.pending_paint = self.pending_paint.take().filter(|_| self.batch_stash.is_some());
+                    preview_discarded = true;
                     st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);
@@ -391,6 +396,10 @@ impl Session {
             // What only the group could give back is out of reach now.
             st.prune_bookmarks();
         }
+        if preview_discarded {
+            self.set_pending_paint(None);
+        }
+        self.end_paints_outside_groups(edits_dropped);
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
@@ -614,7 +623,8 @@ impl Session {
         });
         if joined.is_none() {
             self.begin_named_undo_group(label);
-            if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
+            if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
+                g.own_step = true;
                 id = g.id.clone();
             }
         }
@@ -785,7 +795,7 @@ impl Session {
         let journal = self.journal.clone();
         let paint = self.paint.clone();
         let remembered = (self.fill_active, self.last_solid, self.last_gradient.clone(), self.recent_colors.clone());
-        let pending_paint = self.pending_paint.clone();
+        let waiting = self.waiting_paint();
         let item = self.active_appearance_item.clone();
         let marks = self.gradient_marks();
         let repeater_last = self.repeater_last.clone();
@@ -813,7 +823,7 @@ impl Session {
             self.sync_front_profiles();
         }
         self.paint = paint;
-        self.pending_paint = pending_paint;
+        self.put_back_waiting_paint(waiting);
         (self.fill_active, self.last_solid, self.last_gradient, self.recent_colors) = remembered;
         success
     }
@@ -1044,7 +1054,7 @@ impl Session {
         }
         st.revision += 1;
         if discarded_preview {
-            self.pending_paint = None;
+            self.set_pending_paint(None);
             self.caps_lock = caps_lock.unwrap_or(self.caps_lock);
         }
         if active == Some(scope.uid) {

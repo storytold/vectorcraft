@@ -196,17 +196,6 @@ fn keep_steps_apart(s: &mut Session) {
     }
 }
 
-/// After a step of a batch: notes the paint that waits for the recent colors, for a later cancel of an undo group.
-/// `group` is the document that the step started in, when an undo group was open there: its paints go with the group.
-/// When no group is open after the step, no cancel can take the waiting paint back.
-fn note_paint_outside_groups(s: &mut Session, group: Option<u64>) {
-    if let Some(stash) = &mut s.batch_stash
-        && ((stash.painted && group.is_none()) || s.docs.iter().all(|st| st.undo_group.is_none()))
-    {
-        stash.paint_outside_groups.clone_from(&s.pending_paint);
-    }
-}
-
 /// Before a step of a batch: holds the undo histories of the open documents, also of one that the step before it opened.
 /// No undo step is let go until the batch joins its steps at its end ([`join_steps`]). A preview records no undo step.
 fn hold_histories(s: &mut Session) {
@@ -494,8 +483,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
     // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
-    let paint_outside_groups = s.batch_stash.as_ref().and_then(|outer| outer.paint_outside_groups.clone());
-    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, paint_outside_groups, ..BatchStash::of(&start) });
+    let paints_outside_groups = match &s.batch_stash {
+        Some(outer) => outer.paints_outside_groups.clone(),
+        None => (!s.previewing && start.iter().any(super::super::paint::groups_paints)).then(|| s.paint_memory()),
+    };
+    let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, paints_outside_groups, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
     // Recording can be on again when a preview is committed.
     let mut live_steps = (!keep_shape_selection && (s.previewing || s.action_studio_recording())).then(LiveSteps::default);
@@ -1119,9 +1111,10 @@ fn run_steps(
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
         // Keep the preceding edit's marker in this step's stack frame. A shape trail can
         // run its own steps using the same stash.
+        let step_in_group = s.active().is_some_and(super::super::paint::groups_paints);
         let kept = s.batch_stash.as_mut().is_some_and(|stash| {
             stash.noted = false;
-            stash.painted = false;
+            stash.step_in_group = step_in_group;
             std::mem::take(&mut stash.characters_edited)
         });
         // Record restoration before a tab switch when the step can run after the departing
@@ -1199,7 +1192,6 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        note_paint_outside_groups(s, selection_group);
         groups_open.follow(s, &mut resolved);
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);

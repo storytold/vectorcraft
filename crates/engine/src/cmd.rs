@@ -98,7 +98,7 @@ mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod packs;
-mod paint;
+pub(crate) mod paint;
 mod panelcmds;
 pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
 pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};

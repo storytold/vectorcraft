@@ -2620,7 +2620,7 @@ impl Session {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
         let base = self.start_preview_paint(restore_paint.then_some(&paint).or(inherited.as_ref()), last_preview_paint, reorders_stops);
-        self.pending_paint = None;
+        self.set_pending_paint(None);
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
@@ -2870,13 +2870,7 @@ impl Session {
         {
             self.paint = paint;
         }
-        // A cancel in a batch can still take back the paint that an open undo group applied.
-        let in_group = !self.previewing
-            && self.docs.iter().any(|st| st.undo_group.is_some())
-            && self.batch_stash.as_ref().is_some_and(|stash| stash.paint_outside_groups != self.pending_paint);
-        if !in_group {
-            self.remember_pending_paint();
-        }
+        self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
         // The weight steps previewed give new art their weight now, before what it takes from the selection.
@@ -3035,22 +3029,25 @@ impl Session {
 
     /// Remember the paint a live preview applied (as its interaction is kept).
     pub(crate) fn remember_pending_paint(&mut self) {
+        if let Some(outside) = self.paints_outside_groups() {
+            outside.remember_pending();
+        }
         if let Some(p) = self.pending_paint.take() {
             self.remember_paint_now(&p);
         }
     }
 
-    /// The paint that waits for the recent colors, and whether the current step of a batch applied it, for
+    /// The paint that waits for the recent colors, and what the paints outside the open undo groups of a batch left, for
     /// [`Session::put_back_waiting_paint`].
-    pub(crate) fn waiting_paint(&self) -> (Option<crate::Paint>, bool) {
-        (self.pending_paint.clone(), self.batch_stash.as_ref().is_some_and(|stash| stash.painted))
+    pub(crate) fn waiting_paint(&self) -> (Option<crate::Paint>, Option<cmd::paint::PaintMemory>) {
+        (self.pending_paint.clone(), self.batch_stash.as_ref().and_then(|stash| stash.paints_outside_groups.clone()))
     }
 
     /// Puts back what [`Session::waiting_paint`] gave, after commands whose paints are not remembered.
-    pub(crate) fn put_back_waiting_paint(&mut self, (paint, painted): (Option<crate::Paint>, bool)) {
+    pub(crate) fn put_back_waiting_paint(&mut self, (paint, outside_groups): (Option<crate::Paint>, Option<cmd::paint::PaintMemory>)) {
         self.pending_paint = paint;
         if let Some(stash) = &mut self.batch_stash {
-            stash.painted = painted;
+            stash.paints_outside_groups = outside_groups;
         }
     }
 
@@ -3199,7 +3196,7 @@ impl Session {
         self.restore_preview_removed_point();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
-        self.pending_paint = None;
+        self.set_pending_paint(None);
         // A color previewed while the active tool painted with the chosen fill or stroke is the
         // tool's color, which the cancel puts back as well, also after another tool was chosen, as
         // it does a color previewed with an explicit request to change only defaults.

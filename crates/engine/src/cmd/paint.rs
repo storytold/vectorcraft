@@ -206,12 +206,69 @@ impl Session {
     /// colour, a gradient the last gradient. During a live preview this waits for the commit.
     pub(crate) fn remember_paint(&mut self, p: &Paint) {
         if self.in_interaction() {
-            self.pending_paint = Some(p.clone());
-            if let Some(stash) = &mut self.batch_stash {
-                stash.painted = true;
-            }
+            self.set_pending_paint(Some(p.clone()));
         } else {
+            if let Some(outside) = self.paints_outside_groups() {
+                outside.remember(p);
+            }
             self.remember_paint_now(p);
+        }
+    }
+
+    /// Sets the paint that waits for the recent colors, also in the copy without the paints of the open undo groups when
+    /// the current step is outside them.
+    pub(crate) fn set_pending_paint(&mut self, paint: Option<Paint>) {
+        if let Some(outside) = self.paints_outside_groups() {
+            outside.pending.clone_from(&paint);
+        }
+        self.pending_paint = paint;
+    }
+
+    /// A copy of the last color, the last gradient, the recent colors and the paint that waits for them.
+    pub(crate) fn paint_memory(&self) -> PaintMemory {
+        PaintMemory {
+            last_solid: self.last_solid,
+            last_gradient: self.last_gradient.clone(),
+            recent_colors: self.recent_colors.clone(),
+            pending: self.pending_paint.clone(),
+        }
+    }
+
+    /// Before an undo group opens in a batch: copies what a cancel puts back ([`PaintMemory`]). The copy made for a group
+    /// that is still open stays.
+    pub(crate) fn keep_paints_outside_groups(&mut self) {
+        if self.previewing || self.batch_stash.is_none() {
+            return;
+        }
+        let group_open = self.docs.iter().any(groups_paints);
+        let now = self.paint_memory();
+        if let Some(stash) = &mut self.batch_stash
+            && (stash.paints_outside_groups.is_none() || !group_open)
+        {
+            stash.paints_outside_groups = Some(now);
+        }
+    }
+
+    /// The copy without the paints of the open undo groups, when the current step of the batch is outside them.
+    pub(crate) fn paints_outside_groups(&mut self) -> Option<&mut PaintMemory> {
+        let in_group = self.active().is_some_and(groups_paints);
+        self.batch_stash.as_mut().filter(|stash| !in_group && !stash.step_in_group)?.paints_outside_groups.as_mut()
+    }
+
+    /// After undo groups closed in a batch: a cancel that took back edits (`canceled`) puts back the copy without the
+    /// paints of the groups. The copy goes once no group is open.
+    pub(crate) fn end_paints_outside_groups(&mut self, canceled: bool) {
+        let group_open = self.docs.iter().any(groups_paints);
+        let Some(stash) = &mut self.batch_stash else { return };
+        if canceled && let Some(outside) = stash.paints_outside_groups.clone() {
+            self.last_solid = outside.last_solid;
+            self.last_gradient = outside.last_gradient;
+            self.recent_colors = outside.recent_colors;
+            self.pending_paint = outside.pending;
+        }
+        if !group_open {
+            stash.paints_outside_groups = None;
+            stash.step_in_group = false;
         }
     }
 
@@ -468,17 +525,52 @@ impl Session {
     }
 
     pub(crate) fn remember_paint_now(&mut self, p: &Paint) {
-        match p {
-            Paint::Solid { color, .. } => {
-                self.last_solid = *color;
-                self.recent_colors.retain(|c| c != color);
-                self.recent_colors.insert(0, *color);
-                self.recent_colors.truncate(Self::RECENT_MAX);
-            }
-            Paint::Gradient(g) => self.last_gradient = (**g).clone(),
-            Paint::None | Paint::Pattern { .. } => {}
+        remember(p, &mut self.last_solid, &mut self.last_gradient, &mut self.recent_colors);
+    }
+}
+
+/// The last color, the last gradient, the recent colors and the paint that waits for them. While an undo group is open in
+/// a batch, a copy holds them without the paints that the group applied
+/// ([`crate::interaction::BatchStash::paints_outside_groups`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PaintMemory {
+    last_solid: Color,
+    last_gradient: GradientPaint,
+    recent_colors: Vec<Color>,
+    pending: Option<Paint>,
+}
+
+impl PaintMemory {
+    fn remember(&mut self, p: &Paint) {
+        remember(p, &mut self.last_solid, &mut self.last_gradient, &mut self.recent_colors);
+    }
+
+    /// Remembers the paint that waits, as [`Session::remember_pending_paint`] does.
+    pub(crate) fn remember_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.remember(&p);
         }
     }
+}
+
+/// Makes a solid color the last color and the newest recent color, and a gradient the last gradient.
+fn remember(p: &Paint, last_solid: &mut Color, last_gradient: &mut GradientPaint, recent_colors: &mut Vec<Color>) {
+    match p {
+        Paint::Solid { color, .. } => {
+            *last_solid = *color;
+            recent_colors.retain(|c| c != color);
+            recent_colors.insert(0, *color);
+            recent_colors.truncate(Session::RECENT_MAX);
+        }
+        Paint::Gradient(g) => *last_gradient = (**g).clone(),
+        Paint::None | Paint::Pattern { .. } => {}
+    }
+}
+
+/// Whether `st` has an undo group open whose cancel takes back the paints applied in it. The group that a scope or a
+/// command opened for its own edits ([`crate::UndoGroup::own_step`]) is not one.
+pub(crate) fn groups_paints(st: &DocState) -> bool {
+    st.undo_group.as_ref().is_some_and(|g| !g.own_step)
 }
 
 /// The character styles in a byte range, with both ends rounded down as in a paint edit.

@@ -350,7 +350,10 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
     let none = step("select.none", json!({}));
     let last = step("paint.lastColor", json!({}));
     let undone = batch(&[fill(red), begin(), fill(blue), activate(1), fill(green), undo(), last, cancel()]);
+    let mut remembered = fill(blue);
+    remembered["standalonePaints"] = json!(true);
     let rows = [
+        ("a color that a step of the group remembered", vec![rect_step(10), batch(&[fill(red), begin(), remembered, cancel()])], red, blue),
         ("an object in the group", vec![rect_step(10), batch(&[fill(red), begin(), rect_step(50), cancel()])], red, blue),
         ("a color in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), cancel()])], red, blue),
         ("a color undone in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), undo(), cancel()])], red, blue),
@@ -374,6 +377,29 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
             let recent: Vec<String> = s.recent_colors.iter().map(|color| color.to_hex()).collect();
             assert_eq!((s.last_solid.to_hex().as_str(), recent[0].as_str()), (newest, newest), "{name}, {when}");
             assert!(!recent.iter().any(|color| color == absent), "{name}, {when}: {recent:?}");
+        }
+    }
+}
+
+/// Apply Last Color in a batch gives the newest remembered color, also with an undo group that began in the batch and ends
+/// without a cancel. A playback of the journal gives the same one.
+#[test]
+fn apply_last_color_in_a_batch_follows_a_group_that_is_kept() {
+    let [red, blue, green] = ["#ff0000", "#0000ff", "#00ff00"];
+    let activate = |index: usize| step("document.activate", json!({"index": index}));
+    let new = step("file.new", json!({"width": 200, "height": 100}));
+    let last = step("paint.lastColor", json!({}));
+    let mut remembered = fill(blue);
+    remembered["standalonePaints"] = json!(true);
+    let after = batch(&[fill(red), begin(), move_by(5), undo(), end(), last.clone()]);
+    let other = batch(&[fill(red), begin(), remembered, activate(1), move_by(5), undo(), last, end()]);
+    for (name, commands, newest) in [
+        ("an Undo in the group", vec![rect_step(10), fill(green), after], red),
+        ("a color that a step of the group remembered", vec![rect_step(10), new, rect_step(20), activate(0), fill(green), other], blue),
+    ] {
+        let s = played(&commands);
+        for (s, when) in [(&s, "run"), (&replayed(&s), "played back")] {
+            assert_eq!((s.last_solid.to_hex().as_str(), s.recent_colors[0].to_hex().as_str()), (newest, newest), "{name}, {when}");
         }
     }
 }
