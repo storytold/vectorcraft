@@ -16,6 +16,19 @@
 # OpenType, the built-in workspace names and the bracketed perspective grid preset names. Keep
 # placeholders, ellipses and the leading/trailing spaces of fragments when editing.
 # Rows from main without Georgian (2026-11-25)
+	Art marks	ნახატის ნიშნულები
+	Bounding box	შემომსაზღვრელი ჩარჩო
+	Corner highlight	კუთხის გამოკვეთა
+	Find match highlight	ნაპოვნის გამოკვეთა
+	Gradient stop	გრადიენტის გადასვლის წერტილი
+	Hidden characters	დამალული სიმბოლოები
+	Live Corners	კუთხის ვიჯეტები
+	Live Corners not picked	კუთხის მოუნიშნავი ვიჯეტები
+	Object highlight	ობიექტის გამოკვეთა
+	Pixel grid	პიქსელური ბადე
+	Ruler guides	სახაზავის დამხმარე ხაზები
+	Selection dots	მონიშვნის წერტილები
+	Type side	ტექსტის მხარე
 text-item-loss	attributes (such as a URL or note)	ატრიბუტები (მაგალითად, URL ან შენიშვნა)
 text-item-loss	effects	ეფექტები
 text-item-loss	fills	შევსებები
