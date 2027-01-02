@@ -32,7 +32,7 @@ use crate::group::{cuts_members, is_pathfinder, reaches_instances, replaces_memb
 /// the symbol holds it.
 pub fn type_outlined_by_effects(doc: &Document) -> usize {
     let (found, symbols, placing_matters) = Default::default();
-    let mut search = Search { doc, found, symbols, placing_matters, room: crate::SYMBOL_ART_MAX_NODES, depth: 0, beveled: false };
+    let mut search = Search { doc, found, symbols, placing_matters, room: crate::SYMBOL_ART_MAX_NODES, depth: 0, beveled: None };
     for layer in &doc.layers {
         search.node(layer, &Around::Plain);
     }
@@ -49,14 +49,14 @@ enum Around {
     Reshapes,
 }
 
-/// What becomes of the symbol instances in a group or layer with a Vector Bevel on it or around it.
-enum Instances {
-    /// They stay instances.
-    Kept,
-    /// Effects before the bevel make paths of them, which the bevel turns into facets.
-    Faceted,
-    /// A Pathfinder effect after the bevel combines their outlines with the facets.
-    Combined,
+/// Which symbol instances in a group or layer with a Vector Bevel, on it or around it, become facets: those that the
+/// effects before the bevel make paths of. The others stay instances.
+#[derive(Clone, Copy, PartialEq)]
+enum Faceted {
+    Nothing,
+    /// Those with geometry effects of their own.
+    Reshaped,
+    All,
 }
 
 struct Search<'a> {
@@ -73,8 +73,9 @@ struct Search<'a> {
     room: u64,
     /// How many instances are around the art that is looked at.
     depth: usize,
-    /// Whether a group or layer around the object that is looked at has a Vector Bevel, with no instance between them.
-    beveled: bool,
+    /// What becomes facets when a group or layer around the object that is looked at has a Vector Bevel, with no
+    /// instance between them.
+    beveled: Option<Faceted>,
 }
 
 /// The bits of the coefficients that scale and turn in a transform.
@@ -95,7 +96,7 @@ impl<'a> Search<'a> {
         match &n.kind {
             NodeKind::Text(t) => {
                 // A bevel draws facets in place of the characters.
-                let shaded = self.beveled || crate::has_vector_bevel(n);
+                let shaded = self.beveled.is_some() || crate::has_vector_bevel(n);
                 if !shaded && self.reshapes_type(n, around) && shows(t) {
                     self.found.insert(n.id);
                 }
@@ -110,6 +111,9 @@ impl<'a> Search<'a> {
     fn instance(&mut self, n: &Node, name: &str, xf: Affine, around: &Around) {
         let doc: &'a Document = self.doc;
         let Some(symbol) = doc.symbol(name) else { return };
+        if self.beveled == Some(Faceted::Reshaped) && (has_geometry(&n.appearance.effects) || has_item_geometry(n)) {
+            return;
+        }
         let reshapes = has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n);
         // An instance moves as one object, with its type in it.
         let around = if reshapes || matches!(around, Around::Reshapes) { &Around::Reshapes } else { &Around::Plain };
@@ -150,15 +154,14 @@ impl<'a> Search<'a> {
 
     /// Look through the members of group or layer `n` but its clipping path.
     fn members(&mut self, n: &Node, around: &Around) {
-        let beveled = self.beveled || crate::has_vector_bevel(n);
+        let beveled = self.faceted_in(n);
+        if beveled == Some(Faceted::All) {
+            return;
+        }
         let inside = match around {
-            _ if beveled => match self.bevels_instances(n) {
-                Instances::Faceted => return,
-                Instances::Combined => Around::Reshapes,
-                Instances::Kept if matches!(around, Around::Reshapes) => Around::Reshapes,
-                Instances::Kept => Around::Plain,
-            },
             Around::Reshapes => Around::Reshapes,
+            // The instances that do not become facets stay as they are.
+            _ if beveled.is_some() => Around::Plain,
             _ if cuts_members(n) => Around::Reshapes,
             _ if !geometry_effects(n).is_empty() => match (around, transform_moves(&geometry_effects(n))) {
                 (Around::Plain, Some(moves)) if !has_own_paint(n) && !has_pathfinder(n) && self.copies_keep_type(n) => Around::Moves(moves),
@@ -177,25 +180,29 @@ impl<'a> Search<'a> {
         self.beveled = outer;
     }
 
-    /// What a Vector Bevel on group or layer `n`, or around it, and the other effects of `n` make of the symbol
-    /// instances in `n`. Before the bevel, a Pathfinder effect that replaces the members makes paths of them, and so
-    /// do effects that reach instances ([`reaches_instances`]) when a Pathfinder effect or a fill or stroke of `n`
-    /// makes art of the members too. Without one, those effects leave instances as they are.
-    fn bevels_instances(&self, n: &Node) -> Instances {
+    /// Which instances in group or layer `n` a Vector Bevel on `n`, or around it, makes facets of. `None` without a
+    /// bevel. Before the bevel, a Pathfinder effect that replaces the members makes paths of them all. Where a
+    /// Pathfinder effect or a fill or stroke of `n` makes art of the members, geometry effects do so with the instances
+    /// that have such effects of their own, and with all when they reach instances ([`reaches_instances`]). Without
+    /// such art, geometry effects leave instances as they are.
+    fn faceted_in(&self, n: &Node) -> Option<Faceted> {
         let effects = &n.appearance.effects[..];
         // The bevel of a group around `n` comes after all effects of `n`.
-        let own = effects.iter().rposition(|e| e.visible && e.id == crate::VECTOR_BEVEL).filter(|_| !self.beveled);
-        let (before, after) = effects.split_at(own.unwrap_or(effects.len()));
+        let before = match effects.iter().rposition(|e| e.visible && e.id == crate::VECTOR_BEVEL) {
+            Some(at) if self.beveled.is_none() => effects.get(..at)?,
+            None if self.beveled.is_none() => return None,
+            _ => effects,
+        };
         // A clip group has none that runs.
         let combines = has_pathfinder(n);
         let made_art = has_own_paint(n) || (combines && before.iter().any(|e| e.visible && is_pathfinder(&e.id)));
-        if (combines && before.iter().any(replaces_members)) || (made_art && reaches_instances(before)) {
-            Instances::Faceted
-        } else if combines && after.iter().any(replaces_members) {
-            Instances::Combined
+        Some(if (combines && before.iter().any(replaces_members)) || (made_art && reaches_instances(before)) {
+            Faceted::All
+        } else if made_art && has_geometry(before) {
+            Faceted::Reshaped
         } else {
-            Instances::Kept
-        }
+            self.beveled.unwrap_or(Faceted::Nothing)
+        })
     }
 
     /// Can the type in group or layer `n` stay type in copies of `n` that carry the raster effects and Crop Marks
