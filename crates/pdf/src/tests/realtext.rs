@@ -881,25 +881,18 @@ fn a_ligature_keeps_its_own_tracking() {
     assert_same_glyphs(&d, &back, "tracking after a discretionary ligature");
 }
 
-/// A discretionary ligature opens with its feature in the version of its font that draws it, where the family
-/// and style alone give a version without the ligature.
-#[test]
-fn a_ligature_of_another_version_of_the_font_comes_back() {
+/// Type `text` with `feature`, in `version` of `family`, comes back from a PDF with that feature in that version of
+/// the font, where the family and style alone give version `named`.
+fn assert_version_comes_back(family: &str, [version, named]: [&str; 2], text: &str, feature: &str) {
     use crate::import_forms::LOST_FORMS_NOTE;
-    use vectorcraft_text::test_fonts::{named_copy, typed_ligatures_font};
-    const FAMILY: &str = "Ligature Versiontest Sans";
-    let db = FontDb::global();
-    // The family and style give the version that is added first.
-    db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "LigatureVersiontestSans-Regular")).unwrap());
-    db.add_font(typed_ligatures_font(FAMILY).unwrap());
-    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 2.000", "the version of the family and style");
-    let version = Some("Version 1.000".to_string());
-    let st = CharStyle { font_family: FAMILY.into(), font_version: version.clone(), features: vec!["dlig".into()], ..style(24.0) };
-    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), "qxa", st)]);
-    assert_eq!(drawn_glyphs(&d).len(), 2, "the ligature and a letter");
+    assert_eq!(FontDb::global().face(family, "Regular").unwrap().version, named, "the version of the family and style");
+    let version = Some(version.to_string());
+    let st = CharStyle { font_family: family.into(), font_version: version.clone(), features: vec![feature.into()], ..style(24.0) };
+    let d = doc(vec![TextObject::point(Point::new(20.0, 80.0), text, st)]);
+    assert_eq!(drawn_glyphs(&d).len(), text.len() - 1, "{text}: one ligature of two letters");
     let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
     let back = report.document;
-    assert_eq!(featured(&back), [("qxa".to_string(), "dlig".to_string())]);
+    assert_eq!(featured(&back), [(text.to_string(), feature.to_string())]);
     let mut versions = vec![];
     back.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -907,8 +900,119 @@ fn a_ligature_of_another_version_of_the_font_comes_back() {
         }
     });
     versions.dedup();
-    assert_eq!(versions, [version]);
-    assert_same_glyphs(&d, &back, "a ligature of another version");
+    assert_eq!(versions, [version], "{text}");
+    assert_same_glyphs(&d, &back, text);
+    assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{text}: {:?}", report.warnings);
+}
+
+/// A discretionary ligature opens with its feature in the version of its font that draws it, where the family
+/// and style alone give a version without the ligature. It tells the version also on a line without other glyphs.
+#[test]
+fn a_ligature_of_another_version_of_the_font_comes_back() {
+    use vectorcraft_text::test_fonts::{named_copy, typed_ligatures_font};
+    const FAMILY: &str = "Ligature Versiontest Sans";
+    let db = FontDb::global();
+    // The family and style give the version that is added first.
+    db.add_font(named_copy(true, (FAMILY, "Regular", "Version 2.000", "LigatureVersiontestSans-Regular")).unwrap());
+    db.add_font(typed_ligatures_font(FAMILY).unwrap());
+    for text in ["qxa", "qx"] {
+        assert_version_comes_back(FAMILY, ["Version 1.000", "Version 2.000"], text, "dlig");
+    }
+}
+
+/// A ligature that two versions of a font give with different features opens with that of the version which a
+/// later glyph tells.
+#[test]
+fn a_ligature_takes_the_feature_of_the_version_that_a_later_glyph_tells() {
+    use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, typed_ligatures_font, with_features};
+    const FAMILY: &str = "Ligature Featuretest Sans";
+    let names = (FAMILY, "Regular", "Version 2.000", "LigatureFeaturetestSans-Regular");
+    // Only this version draws an `a` as an `o`.
+    let lookups = [Substitution::Ligature("qx", 'Q'), Substitution::Single(&[('a', 'o')])];
+    let newer = with_features(SOURCE_SANS, names, &[(b"calt", &[1]), (b"ss01", &[0])], &lookups);
+    let db = FontDb::global();
+    db.add_font(typed_ligatures_font(FAMILY).unwrap());
+    db.add_font(newer.unwrap());
+    assert_version_comes_back(FAMILY, ["Version 2.000", "Version 1.000"], "qxa", "ss01");
+}
+
+/// Where two versions of a font give a ligature that the version of the family and style lacks, a later glyph tells
+/// which of them the type is in, also after a letter that all three draw alike. Without such a glyph it is the
+/// first of the two.
+#[test]
+fn a_later_glyph_tells_which_of_two_versions_has_drawn_a_ligature() {
+    use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, named_copy, with_features};
+    const FAMILY: &str = "Ligature Choicetest Sans";
+    let names = |version: &'static str| (FAMILY, "Regular", version, "LigatureChoicetestSans-Regular");
+    let lookups = [Substitution::Ligature("qx", 'Q'), Substitution::Single(&[('a', 'o')])];
+    let db = FontDb::global();
+    db.add_font(named_copy(false, names("Version 1.000")).unwrap());
+    db.add_font(with_features(SOURCE_SANS, names("Version 2.000"), &[(b"ss02", &[0])], &lookups).unwrap());
+    // Only this version draws an `a` as an `o`.
+    db.add_font(with_features(SOURCE_SANS, names("Version 3.000"), &[(b"calt", &[1]), (b"ss01", &[0])], &lookups).unwrap());
+    for (version, text, feature) in [("Version 3.000", "qxea", "ss01"), ("Version 3.000", "qxa", "ss01"), ("Version 2.000", "qxe", "ss02")] {
+        assert_version_comes_back(FAMILY, [version, "Version 1.000"], text, feature);
+    }
+}
+
+/// The marks of a column are placed by the cells of the version of their font that a later mark tells, where the
+/// version of the family and style has the form of the first mark in a shorter cell.
+#[test]
+fn a_column_takes_the_cells_of_the_version_that_a_later_mark_tells() {
+    use vectorcraft_text::test_fonts::{Substitution, tall_punctuation_font, vertical_punctuation_font, with_features};
+    const FAMILY: &str = "Cell Versiontest Sans";
+    let db = FontDb::global();
+    // The form of the question mark is another one in each version.
+    for (version, base, form) in [("Version 1.000", vertical_punctuation_font(false), 'J'), ("Version 2.000", tall_punctuation_font(), 'L')] {
+        let names = (FAMILY, "Regular", version, "CellVersiontestSans-Regular");
+        let forms = Substitution::Single(&[('!', 'I'), ('?', form)]);
+        db.add_font(with_features(&base.unwrap(), names, &[(b"vert", &[0])], &[forms]).unwrap());
+    }
+    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
+    for (version, readings) in [("Version 1.000", 1), ("Version 2.000", 2)] {
+        let st = CharStyle { font_family: FAMILY.into(), font_version: Some(version.into()), ..style(24.0) };
+        let d = doc(vec![TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "！？", st) }]);
+        let bytes = pdf(&d, false).bytes;
+        let before = imports_of(&bytes);
+        let back = import_as(&bytes, TextAs::Text);
+        assert_eq!(imports_of(&bytes) - before, readings, "{version}: how often the pages are read");
+        assert_eq!(texts(&back), ["！？"], "{version}");
+        assert_same_glyphs(&d, &back, version);
+    }
+}
+
+/// A vertical form chosen in level type opens in the version of its font that a later glyph tells, as the glyph that
+/// has its outline there, where the version of the family and style gives another glyph with that outline.
+#[test]
+fn a_chosen_vertical_form_opens_in_the_version_that_a_later_glyph_tells() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use vectorcraft_text::test_fonts::{Substitution, source_sans_gid, vertical_punctuation_font, with_features};
+    const FAMILY: &str = "Mark Versiontest Sans";
+    // The Latin and the Cyrillic o are two glyphs with one outline.
+    const FORMS: [char; 2] = ['o', '\u{43E}'];
+    let base = vertical_punctuation_font(false).unwrap();
+    let db = FontDb::global();
+    // Only the second version draws an L as a C.
+    let features: [&[(&[u8; 4], &[u16])]; 2] = [&[(b"vert", &[0])], &[(b"calt", &[1]), (b"vert", &[0])]];
+    for ((version, form), features) in ["Version 1.000", "Version 2.000"].into_iter().zip(FORMS).zip(features) {
+        let names = (FAMILY, "Regular", version, "MarkVersiontestSans-Regular");
+        let lookups = [Substitution::Single(&[('!', form)]), Substitution::Single(&[('L', 'C')])];
+        db.add_font(with_features(&base, names, features, &lookups).unwrap());
+    }
+    let named = db.face(FAMILY, "Regular").unwrap();
+    assert_eq!(named.version, "Version 1.000", "the version of the family and style");
+    let face = db.versions(&named).into_iter().find(|face| face.version == "Version 2.000").unwrap();
+    let [mark, letter] = [FORMS[1], 'C'].map(|c| u32::from(source_sans_gid(c).unwrap()));
+    let plain = CharStyle { font_family: FAMILY.into(), font_version: Some(face.version.clone()), ..style(24.0) };
+    let chosen = CharStyle { glyph_alternate: Some(face.choice('！', mark)), ..plain.clone() };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
+    t.runs = vec![TextRun::new("！", chosen), TextRun::new("L", plain)];
+    let d = doc(vec![t]);
+    let drawn: Vec<(u32, u32)> = drawn_glyphs(&d).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(drawn, [mark, letter].map(|glyph| (face.id(), glyph)));
+    let report = import_with_report(&pdf(&d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(texts(&report.document), ["！L"]);
+    assert_same_glyphs(&d, &report.document, "a chosen vertical form of another version");
     assert!(!report.warnings.iter().any(|note| note == LOST_FORMS_NOTE), "{:?}", report.warnings);
 }
 
@@ -918,7 +1022,7 @@ fn a_ligature_of_another_version_of_the_font_comes_back() {
 fn a_form_without_a_style_feature_comes_back_as_the_glyph_of_its_character() {
     let plain = CharStyle { font_family: "Source Sans 3".into(), ..style(24.0) };
     let face = FontDb::global().face(&plain.font_family, &plain.font_style).unwrap();
-    let small = face.feature_glyphs(&[face.glyph_for('H')]).into_iter().find(|g| g.features == [(*b"c2sc", 1)]).unwrap();
+    let small = face.feature_glyphs(&[face.glyph_for('H')]).glyphs.into_iter().find(|g| g.features == [(*b"c2sc", 1)]).unwrap();
     let chosen = CharStyle { glyph_alternate: Some(face.choice('H', small.gid)), ..plain.clone() };
     let mut t = TextObject::point(Point::new(20.0, 80.0), "", plain.clone());
     t.runs = vec![TextRun::new("H", chosen.clone()), TextRun::new("H", chosen), TextRun::new("ot", plain)];
@@ -1270,13 +1374,14 @@ fn a_column_that_the_edge_of_the_page_cuts_is_clipped_once() {
 }
 
 /// An import looks for the forms of a limited number of glyphs. The characters of the glyphs past it open
-/// with their usual ones, and a note tells of them.
+/// with their usual ones, and a note tells of them. The font draws the 8 alike in both kinds of figures, so
+/// three of the four are looked for.
 #[test]
 fn forms_past_the_limit_of_an_import_are_noted() {
     use crate::import_forms::{LOST_FORMS_NOTE, TEST_MAX_FORM_SEARCHES};
     let figures = CharStyle { font_family: "Source Sans 3".into(), features: vec!["onum".into()], ..style(24.0) };
     let bytes = pdf(&doc(vec![TextObject::point(Point::new(20.0, 80.0), "H1984", figures)]), false).bytes;
-    for (limit, runs, notes) in [(4, vec![("H1984", "onum")], 0), (3, vec![("H198", "onum"), ("4", "")], 1)] {
+    for (limit, runs, notes) in [(3, vec![("H1984", "onum")], 0), (2, vec![("H198", "onum"), ("4", "")], 1)] {
         let old = TEST_MAX_FORM_SEARCHES.replace(limit);
         // The import uses this thread's search limit.
         let read = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() });

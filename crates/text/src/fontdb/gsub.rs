@@ -25,7 +25,7 @@ use super::FontFace;
 
 mod forms;
 
-pub use forms::FeatureGlyph;
+pub use forms::{FeatureGlyph, FeatureGlyphs};
 
 /// Caps on what a damaged or very large `GSUB` table can make a face read: feature records,
 /// lookups per feature and in all, subtables per lookup and in all, glyphs per alternate set, and
@@ -141,9 +141,8 @@ pub(super) struct GsubIndex {
     /// The face's glyph categories ([`FontFace::glyph_categories`]), read the first time they are
     /// asked for.
     categories: std::sync::OnceLock<Vec<GlyphCategory>>,
-    /// The lookups [`FontFace::feature_glyphs`] looks in, each with the tag of its feature, or `None`
-    /// when that is on by default. Read the first time the glyphs are asked for.
-    feature_lookups: std::sync::OnceLock<Vec<(u16, Option<Tag>)>>,
+    /// The lookups [`FontFace::feature_glyphs`] looks in, read the first time the glyphs are asked for.
+    feature_lookups: std::sync::OnceLock<forms::FeatureLookups>,
 }
 
 /// A kind of glyph that the Glyphs panel's Show menu lists by OpenType feature

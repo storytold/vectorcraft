@@ -46,6 +46,23 @@ pub struct FeatureGlyph {
     pub features: Vec<([u8; 4], u16)>,
 }
 
+/// What [`FontFace::feature_glyphs`] finds.
+#[derive(Clone, Debug, Default)]
+pub struct FeatureGlyphs {
+    pub glyphs: Vec<FeatureGlyph>,
+    /// Whether the search came to a limit on what it reads and lists, so that the features may give more glyphs.
+    pub cut_short: bool,
+}
+
+/// The lookups that [`FontFace::feature_glyphs`] looks in.
+#[derive(Debug, Default)]
+pub(super) struct FeatureLookups {
+    /// Each with the tag of its feature, or `None` when that is on by default.
+    lookups: Vec<(u16, Option<Tag>)>,
+    /// Whether a limit left some of them out.
+    cut_short: bool,
+}
+
 impl FontFace {
     /// Returns the single glyphs that the face's `GSUB` features substitute for `glyphs`. Single,
     /// alternate, and one-to-one multiple substitutions can replace individual glyphs. Ligature
@@ -59,22 +76,25 @@ impl FontFace {
     /// checking their order or the context of the rules that call them, so a text may not draw a glyph
     /// listed here: lay it out to tell. `glyphs` themselves, `.notdef` and ids past the face's glyph
     /// count are left out. Empty when the face has no `GSUB` table or the table cannot be read.
-    pub fn feature_glyphs(&self, glyphs: &[u32]) -> Vec<FeatureGlyph> {
-        let Some(font) = self.skrifa() else { return vec![] };
-        let Some(lookups) = font.gsub().ok().and_then(|g| g.lookup_list().ok()) else { return vec![] };
+    pub fn feature_glyphs(&self, glyphs: &[u32]) -> FeatureGlyphs {
+        let mut found = FeatureGlyphs::default();
+        let Some(font) = self.skrifa() else { return found };
+        let Some(lookups) = font.gsub().ok().and_then(|g| g.lookup_list().ok()) else { return found };
         let roots = self.gsub_index().feature_lookups.get_or_init(|| read_feature_lookups(&font, &lookups));
+        found.cut_short = roots.cut_short;
         let count = self.glyph_count();
         let mut reads = MAX_SUBTABLE_READS;
         let mut seen = HashSet::new();
-        let mut found: Vec<FeatureGlyph> = vec![];
         // What the next lookup takes: glyphs in a row, with the features that gave them.
         let mut rows: Vec<(Vec<u32>, Features)> = vec![(glyphs.to_vec(), vec![])];
         for _ in 0..MAX_STEPS {
             let mut next = vec![];
             for (row, on) in &rows {
-                for &(lookup, tag) in roots.iter().filter(|(_, tag)| follows(on, *tag)) {
+                for &(lookup, tag) in roots.lookups.iter().filter(|(_, tag)| follows(on, *tag)) {
                     let replace = on.is_empty() || row.len() == 1 || matches!(on.as_slice(), [(only, _)] if Some(*only) == tag);
                     for (row, value) in put_in_place(&lookups, lookup, row, replace, &mut reads) {
+                        // The last alternate of a glyph that is read.
+                        found.cut_short |= usize::from(value) == MAX_SET;
                         if row.as_slice() == glyphs || row.iter().any(|&gid| gid == 0 || gid >= count) {
                             continue;
                         }
@@ -83,14 +103,16 @@ impl FontFace {
                             continue;
                         }
                         if let [gid] = row.as_slice() {
-                            found.push(FeatureGlyph { gid: *gid, features: features.clone() });
+                            found.glyphs.push(FeatureGlyph { gid: *gid, features: features.clone() });
                         }
                         if seen.len() == MAX_FEATURE_GLYPHS {
+                            found.cut_short = true;
                             return found;
                         }
                         next.push((row, features));
                     }
                     if reads == 0 {
+                        found.cut_short = true;
                         return found;
                     }
                 }
@@ -130,22 +152,26 @@ fn with_feature(on: &[(Tag, u16)], tag: Option<Tag>, value: u16) -> Option<Featu
 /// The lookups of the features, each with the tag of its feature, or `None` when that is on by
 /// default: those the feature records name, then those that their contextual rules call. Each pair
 /// comes once, and the caps of the parent module bound what a damaged table makes it read.
-fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>) -> Vec<(u16, Option<Tag>)> {
-    let Some(features) = font.gsub().ok().and_then(|g| g.feature_list().ok()) else { return vec![] };
+fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>) -> FeatureLookups {
+    let mut found = FeatureLookups::default();
+    let Some(features) = font.gsub().ok().and_then(|g| g.feature_list().ok()) else { return found };
     let mut seen: HashSet<(u16, Option<Tag>)> = HashSet::new();
     let mut pending = VecDeque::new();
-    for record in features.feature_records().iter().take(MAX_FEATURES) {
+    let records = features.feature_records();
+    found.cut_short = records.len() > MAX_FEATURES;
+    for record in records.iter().take(MAX_FEATURES) {
         let tag = record.feature_tag().to_be_bytes();
         let tag = (!ALWAYS_ON.contains(&&tag) && !ON_BY_DEFAULT.contains(&&tag)).then_some(tag);
         let Ok(feature) = record.feature(features.offset_data()) else { continue };
-        for lookup in feature.lookup_list_indices().iter().take(MAX_FEATURE_LOOKUPS) {
+        let named = feature.lookup_list_indices();
+        found.cut_short |= named.len() > MAX_FEATURE_LOOKUPS;
+        for lookup in named.iter().take(MAX_FEATURE_LOOKUPS) {
             if seen.len() < MAX_LOOKUPS && seen.insert((lookup.get(), tag)) {
                 pending.push_back((lookup.get(), tag, 0));
             }
         }
     }
     let all = lookups.lookups();
-    let mut found = vec![];
     let mut reads = MAX_SUBTABLE_READS;
     let mut rule_reads = MAX_CONTEXT_READS;
     while let Some((index, tag, depth)) = pending.pop_front() {
@@ -154,10 +180,11 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
         if let SubstitutionLookup::Extension(ext) = &lookup
             && ext.subtable_offsets().len() > MAX_SUBTABLES
         {
+            found.cut_short = true;
             continue;
         }
         let Ok(subtables) = lookup.subtables() else { continue };
-        found.push((index, tag));
+        found.lookups.push((index, tag));
         if depth == MAX_CONTEXT_DEPTH {
             continue;
         }
@@ -169,6 +196,7 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
             }
         }
     }
+    found.cut_short |= seen.len() == MAX_LOOKUPS || reads == 0 || rule_reads == 0;
     found
 }
 
@@ -274,7 +302,9 @@ mod tests {
             let on: Vec<String> = g.features.iter().map(|(tag, value)| format!("{}={value}", String::from_utf8_lossy(tag))).collect();
             (face.glyph_name(g.gid).expect("a glyph name"), on.join(" "))
         };
-        face.feature_glyphs(&glyphs).into_iter().map(named).collect()
+        let found = face.feature_glyphs(&glyphs);
+        assert!(!found.cut_short, "{family}, {text:?}");
+        found.glyphs.into_iter().map(named).collect()
     }
 
     fn pairs(listed: &[(&str, &str)]) -> HashSet<(String, String)> {

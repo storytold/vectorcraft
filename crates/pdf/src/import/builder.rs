@@ -185,6 +185,9 @@ impl<'p> Builder<'p> {
             undecided: HashMap::new(),
             identified: HashMap::new(),
             forms: FormSearch::new(),
+            settled: HashMap::new(),
+            cells_moved: false,
+            again: false,
             versions: HashMap::new(),
             mask: None,
             masked: Default::default(),
@@ -241,9 +244,11 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Whether repeating the work this reading spent fits within the import's budgets.
+    /// Whether this is the first reading of the pages and repeating the work it spent fits within the import's
+    /// budgets.
     pub(super) fn can_read_again(&self) -> bool {
-        self.scans_repeatable
+        !self.again
+            && self.scans_repeatable
             && self.function_budget.can_read_again()
             && self.mapped_images.can_read_again()
             && self.transfers_left >= crate::import_transfer::MAX_READS.div_ceil(2)
@@ -4514,8 +4519,9 @@ impl<'p> Builder<'p> {
     }
 
     /// The form that glyph `o` of font `key` draws `text` in, when a feature of the installed face that
-    /// draws the font gives it. Until the glyphs of the font tell that face, it is the face of the font's
-    /// name, or else another version of it ([`other_versions`]).
+    /// draws the font gives it. Until the glyphs of the font tell that face, it can be each of the versions that
+    /// draw the glyphs before, or else the face of the font's name or another version of it
+    /// ([`other_versions`]).
     fn glyph_form(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, text: &str) -> Option<Arc<DrawnForm>> {
         if !DrawnForm::may_be_of(text) {
             return None;
@@ -4523,6 +4529,9 @@ impl<'p> Builder<'p> {
         let glyph = (key, o.glyph_id().to_u32());
         if let Some(face) = self.matched.get(&key) {
             return self.forms.find(glyph, face.as_ref()?, text, || o.outline());
+        }
+        if let Some(told) = self.undecided.get(&key).filter(|told| !told.versions.is_empty()) {
+            return told.versions.iter().find_map(|version| self.forms.find(glyph, version, text, || o.outline()));
         }
         let face = self.font_name(key, o).face?;
         let find = |face: &Arc<vectorcraft_text::FontFace>| self.forms.find(glyph, face, text, || o.outline());
@@ -4538,9 +4547,70 @@ impl<'p> Builder<'p> {
         if keeps { text } else { drawn }
     }
 
-    /// The installed face that draws the PDF glyph `glyph` for `c` in font `key`, whose name is that of
-    /// `face` ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it.
-    /// After [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
+    /// The installed face for the type in font `key`, whose name is that of `face`, as far as the glyphs up to
+    /// `o` tell it. `o` draws `text`, and `upright` tells whether it is set in a column. `None` when no face of
+    /// the family draws the font.
+    fn told_face(
+        &mut self,
+        key: u128,
+        o: &craft::pdf::interpret::font::OutlineGlyph,
+        face: &Arc<vectorcraft_text::FontFace>,
+        text: &str,
+        upright: bool,
+    ) -> Option<Arc<vectorcraft_text::FontFace>> {
+        let glyph = (key, o.glyph_id().to_u32());
+        let so_far = self.face_so_far(key, face);
+        let told = self.undecided.get(&key);
+        if told.is_some_and(|told| told.compared.contains(&glyph.1)) {
+            return Some(so_far);
+        }
+        let style_told = told.is_some_and(|told| told.style_told);
+        if let Some(c) = comparable(text, upright).filter(|_| !style_told) {
+            return self.match_face(glyph, &so_far, c, &o.outline());
+        }
+        let version = self.narrow_versions(glyph, &so_far, text, &o.outline()).unwrap_or(so_far);
+        if self.undecided.get(&key).is_some_and(|told| told.style_told && told.versions.len() == 1) {
+            self.undecided.remove(&key);
+            self.matched.insert(key, Some(version.clone()));
+        }
+        Some(version)
+    }
+
+    /// The face that the glyphs of font `key` took so far, or `face`, the one of its name.
+    fn face_so_far(&self, key: u128, face: &Arc<vectorcraft_text::FontFace>) -> Arc<vectorcraft_text::FontFace> {
+        self.undecided.get(&key).and_then(|told| told.versions.first()).unwrap_or(face).clone()
+    }
+
+    /// Keeps of the versions of `face` that drew the glyphs of font `key` so far those that draw `text` with
+    /// `outline`, the one of its glyph `glyph`, by default or in a form. Gives the first of them, `face` before
+    /// the others. `None` when none does, which leaves them as they are.
+    fn narrow_versions(
+        &mut self,
+        (key, glyph): (u128, u32),
+        face: &Arc<vectorcraft_text::FontFace>,
+        text: &str,
+        outline: &BezPath,
+    ) -> Option<Arc<vectorcraft_text::FontFace>> {
+        let told = self.undecided.entry(key).or_default();
+        told.compared.insert(glyph);
+        let draws = |version: &Arc<vectorcraft_text::FontFace>| {
+            DrawnForm::is_usual(version, text, outline) || self.forms.find((key, glyph), version, text, || outline.clone()).is_some()
+        };
+        let mut drawing: Vec<_> = if told.versions.is_empty() {
+            std::iter::once(face.clone()).chain(other_versions(face)).filter(draws).collect()
+        } else {
+            told.versions.iter().filter(|version| draws(version)).cloned().collect()
+        };
+        drawing.sort_by_key(|version| version.id() != face.id());
+        let first = drawing.first()?.clone();
+        told.versions = drawing;
+        Some(first)
+    }
+
+    /// The installed face that draws the PDF glyph `glyph` for `c` in font `key`, whose type is in `face` so far
+    /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. Where several
+    /// versions of it draw the glyph, a later one can still tell another of them. After [`MAX_UNSURE_GLYPHS`]
+    /// that told nothing it is the one nearest to any of them.
     fn match_face(
         &mut self,
         (key, glyph): (u128, u32),
@@ -4548,39 +4618,74 @@ impl<'p> Builder<'p> {
         c: char,
         outline: &BezPath,
     ) -> Option<Arc<vectorcraft_text::FontFace>> {
-        let in_form =
-            |face: &Arc<vectorcraft_text::FontFace>| self.forms.find((key, glyph), face, c.encode_utf8(&mut [0; 4]), || outline.clone()).is_some();
+        let text = c.to_string();
+        let in_form = |face: &Arc<vectorcraft_text::FontFace>| self.forms.find((key, glyph), face, &text, || outline.clone()).is_some();
         let matched = match matching_face(face, c, outline, in_form) {
-            FaceMatch::Face(face) => Some(face),
-            FaceMatch::Blank => {
-                self.undecided.entry(key).or_default();
-                return Some(face.clone());
+            FaceMatch::Face(found) => {
+                if !found.style.eq_ignore_ascii_case(&face.style) {
+                    self.undecided.remove(&key);
+                }
+                let version = self.narrow_versions((key, glyph), &found, &text, outline);
+                match self.undecided.get_mut(&key) {
+                    Some(told) if version.is_some() && told.versions.len() > 1 => {
+                        told.style_told = true;
+                        return version;
+                    }
+                    _ => version.or(Some(found)),
+                }
             }
+            FaceMatch::Blank => return Some(face.clone()),
             FaceMatch::Unlike => None,
             FaceMatch::Unsure(off, near) => {
-                let (compared, nearest) = self.undecided.entry(key).or_default();
-                *compared += 1;
-                *nearest = nearer_face(nearest.take(), (off, near));
-                if *compared < MAX_UNSURE_GLYPHS {
+                let told = self.undecided.entry(key).or_default();
+                told.unsure += 1;
+                told.nearest = nearer_face(told.nearest.take(), (off, near));
+                if told.unsure < MAX_UNSURE_GLYPHS {
                     return Some(face.clone());
                 }
-                nearest.as_ref().map(|(_, face)| face.clone())
+                told.nearest.as_ref().map(|(_, face)| face.clone())
             }
         };
+        self.undecided.remove(&key);
         self.matched.insert(key, matched.clone());
         matched
     }
 
-    /// `look` has the face that a glyph of its font just told: the glyphs before it in the open and parked
-    /// lines and in the open span, which took the face of the font's name, take it too.
-    fn settle_face(&mut self, look: &Look) {
-        if !self.matched.contains_key(&look.font) || self.undecided.remove(&look.font).is_none() {
+    /// The type in the font of `look` is set in `face` from the glyph on that is being read. Where the glyphs
+    /// before it took another face, those in the open and parked lines and in the open span take this one too,
+    /// each in the form that it gives them. Their places stay. When one of them was placed by its cell in a
+    /// column and `face` gives it another cell, the pages are to be read again ([`Self::faces_to_read_with`]).
+    fn settle_face(&mut self, look: &Look, face: &Arc<vectorcraft_text::FontFace>) {
+        if self.settled.get(&look.font).is_some_and(|before| before.id() == face.id()) {
             return;
         }
-        for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
-            line.take_face(look);
+        if self.settled.insert(look.font, face.clone()).is_none() {
+            return;
         }
-        self.actual.take_face(look);
+        let moved = std::cell::Cell::new(false);
+        let take_form = |form: &mut Arc<DrawnForm>| {
+            if form.font() == look.font && self.forms.take_face(form, face) {
+                moved.set(true);
+            }
+        };
+        for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
+            line.take_face(look, take_form);
+        }
+        self.actual.take_face(look, take_form);
+        self.cells_moved |= moved.get();
+    }
+
+    /// The face of the type in each embedded font, to read the pages again with them. `None` when no glyph was
+    /// placed by the cell of another face than that ([`Self::settle_face`]), or when the budgets of the import
+    /// leave no room for it.
+    pub(super) fn faces_to_read_with(&mut self) -> Option<HashMap<u128, Arc<vectorcraft_text::FontFace>>> {
+        if !self.cells_moved || !self.can_read_again() {
+            return None;
+        }
+        let mut faces = std::mem::take(&mut self.settled);
+        // A font that came in as outlines after all is told by its glyphs again.
+        faces.retain(|font, _| !matches!(self.matched.get(font), Some(None)));
+        Some(faces)
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
@@ -4854,16 +4959,9 @@ impl<'p> Builder<'p> {
         {
             let decided = match self.matched.get(&key) {
                 Some(m) => m.clone(),
-                // A glyph that can't be compared (several characters, a vertical form) or that
-                // shows nothing (invisible text) decides nothing: it takes the face of its name
-                // until one that can be compared does.
-                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
-                    Some(c) => self.match_face((key, glyph), face, c, &o.outline()),
-                    None => {
-                        self.undecided.entry(key).or_default();
-                        Some(face.clone())
-                    }
-                },
+                // A glyph that shows nothing (invisible text) decides nothing.
+                None if paint.is_none() => Some(self.face_so_far(key, face)),
+                None => self.told_face(key, o, face, &text, upright),
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.
             let Some(f) = decided.or_else(|| paint.is_none().then(|| face.clone())) else {
@@ -4873,19 +4971,20 @@ impl<'p> Builder<'p> {
             info = FontInfo { family: f.family.clone(), style: f.style.clone(), face: Some(f) };
         }
         // A version of the family and style that the two alone don't resolve to: the type names it.
-        // Kept per font once its face is decided (until then each glyph asks).
-        let named = |f: &Option<Arc<vectorcraft_text::FontFace>>| {
-            let f = f.as_ref()?;
+        let named = |f: &Arc<vectorcraft_text::FontFace>| {
             let db = vectorcraft_text::FontDb::global();
             let default = db.face(&f.family, &f.style).filter(|face| !embedded || !db.is_document_face(face.id()))?;
             (default.version != f.version).then(|| f.version.clone())
         };
-        let version = match self.versions.get(&key) {
-            Some(v) => v.clone(),
-            None if self.matched.contains_key(&key) => self.versions.entry(key).or_insert_with(|| named(&info.face)).clone(),
-            None => named(&info.face),
-        };
-        let form = (embedded && paint.is_some()).then(|| self.glyph_form(key, o, &text)).flatten();
+        let version = info.face.as_ref().and_then(|face| {
+            let (of, version) = self.versions.entry(key).or_insert_with(|| (face.id(), named(face)));
+            if *of != face.id() {
+                (*of, *version) = (face.id(), named(face));
+            }
+            version.clone()
+        });
+        let told = info.face.take().filter(|_| embedded);
+        let form = told.as_ref().filter(|_| paint.is_some()).and_then(|face| self.forms.find((key, glyph), face, &text, || o.outline()));
         let (paint, opacity) = match paint {
             Some(p) => {
                 let (paint, opacity) = self.paint(p, stroke.is_some(), self.walked(true));
@@ -4908,7 +5007,9 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
-        self.settle_face(&look);
+        if let Some(face) = &told {
+            self.settle_face(&look, face);
+        }
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
             self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright, form });
@@ -5639,7 +5740,7 @@ mod tests {
                 let used = b.match_face((1, 1), &face, ' ', &blank).expect("the named face stays in use");
                 assert_eq!(used.id(), face.id());
                 assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
-                assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
+                assert_eq!(b.undecided.get(&1).map_or(0, |told| told.unsure), 0);
             }
             let scale = 1000.0 / face.units_per_em();
             let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
@@ -5654,7 +5755,7 @@ mod tests {
     fn the_form_that_tells_a_face_is_looked_for_once() {
         let db = vectorcraft_text::FontDb::global();
         let face = db.face("Source Sans 3", "Regular").unwrap();
-        let figure = face.feature_glyphs(&[face.glyph_for('1')]).into_iter().find(|g| g.features == [(*b"onum", 1)]).unwrap();
+        let figure = face.feature_glyphs(&[face.glyph_for('1')]).glyphs.into_iter().find(|g| g.features == [(*b"onum", 1)]).unwrap();
         let scale = 1000.0 / face.units_per_em();
         let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, figure.gid).as_ref().clone();
         let old = TEST_MAX_FORM_SEARCHES.replace(1);

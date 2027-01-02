@@ -7,7 +7,7 @@
 //! with the glyphs, that draw it so.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Vec2};
@@ -26,6 +26,10 @@ const MAX_JOINED: usize = 8;
 
 /// The most sets of features tried on a line.
 const MAX_SETS: usize = 24;
+
+/// The most steps that giving each form of a line a glyph of its own takes ([`each_has_one`]). A line that needs
+/// more counts as one without some of its forms.
+const MAX_STEPS: usize = 1 << 22;
 
 /// How many times one import looks for a glyph of its file among those the features of an installed
 /// face give.
@@ -60,6 +64,10 @@ const LIKELY: [&str; 13] = ["smcp", "onum", "lnum", "pnum", "tnum", "frac", "ord
 /// features.
 #[derive(Debug)]
 pub(crate) struct DrawnForm {
+    /// The font and the glyph of the file that draw it.
+    drawn_by: (u128, u32),
+    /// The outline of that glyph (thousandths of an em, y up).
+    outline: BezPath,
     face: Arc<FontFace>,
     /// The characters it stands for.
     text: String,
@@ -69,6 +77,9 @@ pub(crate) struct DrawnForm {
     /// set is also tried with standard ligatures disabled. The list is empty for a form that only
     /// features outside the character style give (such as `case` or `c2sc`).
     sets: Vec<Vec<String>>,
+    /// The sets of one of those features with another one, in the same order. They are tried where none of
+    /// [`sets`](Self::sets) draws the form: the rules of that feature can ask for other characters beside it.
+    more_sets: Vec<Vec<String>>,
     /// Default features can draw this form, and no feature of a character style supplies it.
     /// The line's layout determines whether those features draw it in context.
     by_default: bool,
@@ -146,13 +157,13 @@ impl DrawnForm {
         same_shape(outline, &in_file_space(face, face.glyph_for(c)), REACH)
     }
 
-    /// Finds a form of `text` when a feature of `face` gives a glyph with the same `outline`, measured
-    /// in thousandths of an em with y up. It returns `None` for the usual glyph, for a missing match,
-    /// for text that has no form of its own ([`may_be_of`](Self::may_be_of)), or when `search` has
-    /// no searches left. A ligature that no style feature gives has an empty list of feature sets.
-    /// A ligature has candidate feature sets with and without `-liga`, because a standard ligature can
-    /// replace some of its characters before the feature that gives it can act.
-    fn of(face: &Arc<FontFace>, text: &str, outline: &BezPath, search: &FormSearch) -> Option<Self> {
+    /// Finds a form of `text` when a feature of `face` gives a glyph with the same `outline` as the glyph
+    /// `drawn_by` of the file, measured in thousandths of an em with y up. It returns `None` for the usual
+    /// glyph, for a missing match, for text that has no form of its own ([`may_be_of`](Self::may_be_of)),
+    /// or when `search` has no searches left. A ligature that no style feature gives has an empty list of
+    /// feature sets. A ligature has candidate feature sets with and without `-liga`, because a standard
+    /// ligature can replace some of its characters before the feature that gives it can act.
+    fn of(drawn_by: (u128, u32), face: &Arc<FontFace>, text: &str, outline: &BezPath, search: &FormSearch) -> Option<Self> {
         if outline.elements().is_empty() || !Self::may_be_of(text) || Self::is_usual(face, text, outline) {
             return None;
         }
@@ -162,8 +173,12 @@ impl DrawnForm {
         }
         let mut compared: HashMap<u32, bool> = HashMap::new();
         let mut draws = |gid: u32| *compared.entry(gid).or_insert_with(|| same_shape(outline, &in_file_space(face, gid), REACH));
-        let found: Vec<FeatureGlyph> = face.feature_glyphs(&glyphs).into_iter().filter(|g| draws(g.gid)).collect();
+        let given = face.feature_glyphs(&glyphs);
+        let found: Vec<FeatureGlyph> = given.glyphs.into_iter().filter(|g| draws(g.gid)).collect();
         if found.is_empty() {
+            if given.cut_short {
+                search.cut_short.set(true);
+            }
             return None;
         }
         let mut gids: Vec<u32> = found.iter().map(|g| g.gid).collect();
@@ -171,20 +186,30 @@ impl DrawnForm {
         gids.dedup();
         let mut seen = HashSet::new();
         let tags = found.iter().filter_map(|g| style_tags(&g.features));
-        let mut sets: Vec<Vec<String>> = tags.filter(|tags| !tags.is_empty() && seen.insert(tags.clone())).collect();
-        // A feature that gives the form alone needs no other with it.
+        let sets: Vec<Vec<String>> = tags.filter(|tags| !tags.is_empty() && seen.insert(tags.clone())).collect();
+        // A feature that gives the form alone most often needs no other with it.
         let alone: HashSet<String> = sets.iter().filter(|tags| tags.len() == 1).flatten().cloned().collect();
-        sets.retain(|tags| tags.len() == 1 || !tags.iter().any(|tag| alone.contains(tag)));
-        if glyphs.len() > 1 {
-            let without_liga: Vec<_> =
-                sets.iter().map(|tags| OtFeatures::from_tags(tags.iter().map(String::as_str).chain(["-liga"])).to_tags()).collect();
-            sets.extend(without_liga);
-        }
-        sets.sort_by_cached_key(|tags| rank(tags));
+        let (sets, more_sets): (Vec<_>, Vec<_>) = sets.into_iter().partition(|tags| tags.len() == 1 || !tags.iter().any(|tag| alone.contains(tag)));
+        let to_try = |mut sets: Vec<Vec<String>>| {
+            if glyphs.len() > 1 {
+                let without_liga: Vec<_> =
+                    sets.iter().map(|tags| OtFeatures::from_tags(tags.iter().map(String::as_str).chain(["-liga"])).to_tags()).collect();
+                sets.extend(without_liga);
+            }
+            sets.sort_by_cached_key(|tags| rank(tags));
+            sets
+        };
+        let (sets, more_sets) = (to_try(sets), to_try(more_sets));
         let by_default = sets.is_empty() && found.iter().any(|g| g.features.is_empty());
         let in_columns = found.iter().any(|g| g.features.iter().any(|(tag, _)| *tag == VERTICAL));
         let column = in_columns.then(|| ColumnCell::of(face, text, &gids)).flatten();
-        Some(Self { face: face.clone(), text: text.to_string(), gids, sets, by_default, column })
+        let (outline, face, text) = (outline.clone(), face.clone(), text.to_string());
+        Some(Self { drawn_by, outline, face, text, gids, sets, more_sets, by_default, column })
+    }
+
+    /// The font of the file whose glyph draws it.
+    pub fn font(&self) -> u128 {
+        self.drawn_by.0
     }
 
     /// How many characters it stands for.
@@ -209,9 +234,7 @@ impl DrawnForm {
         if glyph.font_id == self.face.id() {
             return self.gids.contains(&glyph.gid);
         }
-        let own = self.gids.first().map(|gid| in_file_space(&self.face, *gid));
-        let drawn = FontDb::global().face_by_id(glyph.font_id).map(|face| in_file_space(&face, glyph.gid));
-        own.zip(drawn).is_some_and(|(own, drawn)| same_shape(&own, &drawn, REACH))
+        FontDb::global().face_by_id(glyph.font_id).is_some_and(|face| same_shape(&self.outline, &in_file_space(&face, glyph.gid), REACH))
     }
 
     /// Does it draw `typed`, characters of a line? A bracket that is set right to left is drawn as the
@@ -232,7 +255,8 @@ pub(crate) struct FormSearch {
     found: RefCell<HashMap<Looked, Option<Arc<DrawnForm>>>>,
     /// How many more times a glyph is looked for among those the features of a face give.
     left: Cell<usize>,
-    /// Whether one was not looked for because there was no search left.
+    /// Whether one was not looked for because there was no search left, or was not found where the search
+    /// in the font came to a limit.
     cut_short: Cell<bool>,
 }
 
@@ -251,12 +275,23 @@ impl FormSearch {
         if let Some(form) = self.found.borrow().get(&looked) {
             return form.clone();
         }
-        let form = DrawnForm::of(face, text, &outline(), self).map(Arc::new);
+        let form = DrawnForm::of((font, glyph), face, text, &outline(), self).map(Arc::new);
         self.found.borrow_mut().insert(looked, form.clone());
         form
     }
 
-    /// Was a glyph not looked for because there was no search left?
+    /// Makes `form` the one that `face` gives for the same glyph of the file. It stays as it is when that face
+    /// has none. Gives whether `form` had a cell in a column that `face` does not give it.
+    pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) -> bool {
+        let found = self.find(form.drawn_by, face, &form.text, || form.outline.clone());
+        let moved = form.column.is_some() && found.as_ref().and_then(|found| found.column) != form.column;
+        if let Some(found) = found {
+            *form = found;
+        }
+        moved
+    }
+
+    /// Could a form have been missed because of a limit on the searches or on one of them?
     pub fn is_cut_short(&self) -> bool {
         self.cut_short.get()
     }
@@ -319,6 +354,14 @@ impl Drawn {
     }
 }
 
+/// A set of features tried on a line.
+struct Tried<'a> {
+    features: &'a [String],
+    /// Where the characters from each one on stop being drawn as the file draws them, with these features on
+    /// for the whole line.
+    ends: Vec<usize>,
+}
+
 /// A line of type and what the file draws for its characters.
 struct Line<'a> {
     type_object: &'a TextObject,
@@ -328,8 +371,8 @@ struct Line<'a> {
     mismatched: bool,
     /// What the line draws without features.
     usual: Drawn,
-    /// The sets of features that give its forms, the likeliest first.
-    sets: Vec<&'a [String]>,
+    /// The sets of features tried on it ([`try_sets`](Self::try_sets)).
+    sets: Vec<Tried<'a>>,
 }
 
 impl<'a> Line<'a> {
@@ -347,13 +390,22 @@ impl<'a> Line<'a> {
                 *wanted = if i == start { Wanted::Form(form) } else { Wanted::Joined };
             }
         }
-        let mut seen: HashSet<&[String]> = HashSet::new();
-        // Each form's likeliest set first, so that the cap leaves out the unlikely ones.
-        let most = forms.values().map(|form| form.sets.len()).max().unwrap_or(0);
-        let nth = (0..most).flat_map(|n| forms.values().filter_map(move |form| form.sets.get(n)));
+        Self { type_object: t, chars, wanted, mismatched, usual: Drawn::of(t), sets: vec![] }
+    }
+
+    /// Tries sets of features on the line, of which each item of `given` has the ones of a form: the likeliest
+    /// of each form first, and at most [`MAX_SETS`] on a line.
+    fn try_sets(&mut self, given: &[&'a [Vec<String>]]) {
+        let most = given.iter().map(|sets| sets.len()).max().unwrap_or(0);
+        let nth = (0..most).flat_map(|n| given.iter().filter_map(move |sets| sets.get(n)));
+        let mut seen: HashSet<&[String]> = self.sets.iter().map(|set| set.features).collect();
+        let room = MAX_SETS.saturating_sub(self.sets.len());
         // test-lint: allow silent-cut a form whose features are left out gets its glyph, or the import warns that it is lost
-        let sets = nth.map(Vec::as_slice).filter(|set| seen.insert(*set)).take(MAX_SETS).collect();
-        Self { type_object: t, chars, wanted, mismatched, usual: Drawn::of(t), sets }
+        let new: Vec<&'a [String]> = nth.map(Vec::as_slice).filter(|set| seen.insert(*set)).take(room).collect();
+        for features in new {
+            let ends = self.stretches(features);
+            self.sets.push(Tried { features, ends });
+        }
     }
 
     /// Is character `i` drawn in `drawn` as the file draws it?
@@ -408,7 +460,6 @@ impl<'a> Line<'a> {
     /// itself where none draw it and the form has only one character.
     fn settings(&self, unlike: &[usize]) -> Vec<Setting> {
         let mut settings = vec![Setting::Plain; self.chars.len()];
-        let stretches: Vec<Vec<usize>> = self.sets.iter().map(|set| self.stretches(set)).collect();
         let mut done = 0;
         for &start in unlike {
             if start < done {
@@ -417,7 +468,7 @@ impl<'a> Line<'a> {
             // The end of the last character before `end` that is unlike.
             let last_before = |end: usize| unlike.partition_point(|i| *i < end).checked_sub(1).and_then(|i| unlike.get(i)).map_or(0, |i| i + 1);
             let mut best: Option<(usize, &[usize], usize)> = None;
-            for (set, ends) in stretches.iter().enumerate() {
+            for (set, Tried { ends, .. }) in self.sets.iter().enumerate() {
                 let to = ends.get(start).map_or(0, |end| last_before(*end));
                 if to > start && best.is_none_or(|(_, _, most)| to > most) {
                     best = Some((set, ends.as_slice(), to));
@@ -475,7 +526,7 @@ impl<'a> Line<'a> {
     fn style(&self, style: &CharStyle, setting: Setting, i: usize, c: char) -> CharStyle {
         let mut style = style.clone();
         match (setting, self.wanted.get(i)) {
-            (Setting::Features(set), _) => style.features = self.sets.get(set).map_or_else(Vec::new, |set| set.to_vec()),
+            (Setting::Features(set), _) => style.features = self.sets.get(set).map_or_else(Vec::new, |set| set.features.to_vec()),
             // A glyph is chosen for one character, not for a ligature.
             (Setting::Glyph, Some(Wanted::Form(form))) if form.characters() == 1 => {
                 style.glyph_alternate = form.gids.first().map(|gid| form.face.choice(c, *gid));
@@ -504,13 +555,22 @@ pub(crate) fn set_forms(t: &mut TextObject, forms: &BTreeMap<usize, Arc<DrawnFor
     if t.runs.iter().any(|run| run.inline.is_some()) {
         return false;
     }
-    let line = Line::of(t, forms, skip_default);
+    let mut line = Line::of(t, forms, skip_default);
     let matched = !line.mismatched;
     let unlike = line.unlike(&line.usual);
     if unlike.is_empty() {
         return matched;
     }
+    line.try_sets(&forms.values().map(|form| form.sets.as_slice()).collect::<Vec<_>>());
     let mut settings = line.settings(&unlike);
+    // The other sets of the forms that none of those draws.
+    let drawn = |i: &usize| matches!(settings.get(*i), Some(Setting::Features(_)));
+    let others: Vec<&[Vec<String>]> =
+        unlike.iter().filter(|i| !drawn(i)).filter_map(|i| forms.get(i)).map(|form| form.more_sets.as_slice()).collect();
+    if others.iter().any(|sets| !sets.is_empty()) {
+        line.try_sets(&others);
+        settings = line.settings(&unlike);
+    }
     let mut best = (unlike.len(), None);
     // A form can depend on characters beyond its stretch. A second try uses glyph choices for
     // the forms of single characters that are still missing.
@@ -555,17 +615,73 @@ pub(crate) fn draws_forms(t: &TextObject, forms: &[Arc<DrawnForm>]) -> bool {
     if forms.is_empty() {
         return true;
     }
-    let mut wanted: HashMap<(u32, &[u32]), (&DrawnForm, usize)> = HashMap::new();
+    let mut wanted: BTreeMap<(u32, &[u32]), (&DrawnForm, usize)> = BTreeMap::new();
     for form in forms {
         wanted.entry((form.face.id(), form.gids.as_slice())).or_insert((form.as_ref(), 0)).1 += 1;
     }
     let layout = Drawn::of(t).layout;
-    let mut drawn: HashMap<(u32, u32), (&PositionedGlyph, usize)> = HashMap::new();
+    let mut drawn: BTreeMap<(u32, u32), (&PositionedGlyph, usize)> = BTreeMap::new();
     for glyph in &layout.glyphs {
         drawn.entry((glyph.font_id, glyph.gid)).or_insert((glyph, 0)).1 += 1;
     }
-    let count = |form: &DrawnForm| drawn.values().filter(|(glyph, _)| form.is(glyph)).map(|(_, n)| n).sum::<usize>();
-    wanted.values().all(|(form, wanted)| count(form) >= *wanted)
+    let drawn_by = |form: &DrawnForm| drawn.values().enumerate().filter(|(_, (glyph, _))| form.is(glyph)).map(|(kind, _)| kind).collect();
+    let forms: Vec<(usize, Vec<usize>)> = wanted.values().map(|(form, count)| (*count, drawn_by(form))).collect();
+    each_has_one(&forms, drawn.values().map(|(_, count)| *count).collect())
+}
+
+/// Can each of `forms` have a glyph of its own? The forms are given by kind, each with how many there are of it
+/// and the kinds of glyphs that draw it, and `free` tells how many glyphs there are of each kind.
+fn each_has_one(forms: &[(usize, Vec<usize>)], mut free: Vec<usize>) -> bool {
+    // For each kind of glyph, how many the forms of each kind have.
+    let mut held: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); free.len()];
+    let mut steps = 0;
+    for (first, (count, _)) in forms.iter().enumerate() {
+        for _ in 0..*count {
+            // The form takes a free glyph, or one whose form can take another one in its place, and so on. This
+            // looks for the shortest such chain: which form takes each kind of glyph, and which kind each of the
+            // others gives up.
+            let mut takers: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut gives_up: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut open = VecDeque::from([first]);
+            let mut last = None;
+            'chain: while let Some(form) = open.pop_front() {
+                for &glyph in &forms[form].1 {
+                    steps += 1 + held[glyph].len();
+                    if steps > MAX_STEPS {
+                        return false;
+                    }
+                    if takers.contains_key(&glyph) {
+                        continue;
+                    }
+                    takers.insert(glyph, form);
+                    if free[glyph] > 0 {
+                        last = Some(glyph);
+                        break 'chain;
+                    }
+                    for &holder in held[glyph].keys() {
+                        if holder != first && !gives_up.contains_key(&holder) {
+                            gives_up.insert(holder, glyph);
+                            open.push_back(holder);
+                        }
+                    }
+                }
+            }
+            let Some(last) = last else { return false };
+            free[last] -= 1;
+            let mut taken = Some(last);
+            while let Some((glyph, form)) = taken.and_then(|glyph| Some((glyph, *takers.get(&glyph)?))) {
+                *held[glyph].entry(form).or_default() += 1;
+                taken = gives_up.get(&form).copied();
+                if let Some(left) = taken.and_then(|given| held[given].get_mut(&form)) {
+                    *left -= 1;
+                }
+            }
+            for &glyph in gives_up.values() {
+                held[glyph].retain(|_, count| *count > 0);
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -587,7 +703,7 @@ mod tests {
         let text = t.plain_text();
         let layout = vectorcraft_text::layout(FontDb::global(), t);
         let form = |g: &PositionedGlyph| {
-            let form = DrawnForm::of(&face, &text[g.byte..g.byte + g.len], &in_file_space(&face, g.gid), &FormSearch::new())?;
+            let form = DrawnForm::of((1, 0), &face, &text[g.byte..g.byte + g.len], &in_file_space(&face, g.gid), &FormSearch::new())?;
             Some((text[..g.byte].chars().count(), Arc::new(form)))
         };
         layout.glyphs.iter().filter_map(form).collect()
@@ -650,9 +766,10 @@ mod tests {
     #[test]
     fn a_form_without_a_style_feature_takes_its_glyph() {
         let face = FontDb::global().face(SANS, "Regular").expect("a bundled face");
-        let small: Vec<FeatureGlyph> = face.feature_glyphs(&[face.glyph_for('H')]).into_iter().filter(|g| g.features == [(*b"c2sc", 1)]).collect();
+        let small: Vec<FeatureGlyph> =
+            face.feature_glyphs(&[face.glyph_for('H')]).glyphs.into_iter().filter(|g| g.features == [(*b"c2sc", 1)]).collect();
         assert_eq!(small.len(), 1, "one small capital of H");
-        let form = Arc::new(DrawnForm::of(&face, "H", &in_file_space(&face, small[0].gid), &FormSearch::new()).expect("a form of H"));
+        let form = Arc::new(DrawnForm::of((1, 0), &face, "H", &in_file_space(&face, small[0].gid), &FormSearch::new()).expect("a form of H"));
         assert_eq!(form.sets, Vec::<Vec<String>>::new());
         let mut t = line(SANS, "HHa", &[]);
         let usual = glyphs(&t);
@@ -682,15 +799,15 @@ mod tests {
             ("123456789", &own, 3, "more characters than a ligature has"),
             ("2", &own, 2, "another character's glyph"),
         ] {
-            assert!(DrawnForm::of(&face, text, outline, &search).is_none(), "{what}");
+            assert!(DrawnForm::of((1, 0), &face, text, outline, &search).is_none(), "{what}");
             assert_eq!(search.left.get(), after, "{what}: searches left");
         }
-        let given = face.feature_glyphs(&[face.glyph_for('1')]);
+        let given = face.feature_glyphs(&[face.glyph_for('1')]).glyphs;
         let figure = given.iter().find(|g| g.features == [(*b"onum", 1)]).expect("an old style figure");
         let drawn = in_file_space(&face, figure.gid);
         for (left, wanted, cut_short) in [(1, Some(vec!["onum".to_string()]), false), (0, None, true)] {
             let search = search_of(left);
-            let form = DrawnForm::of(&face, "1", &drawn, &search);
+            let form = DrawnForm::of((1, 0), &face, "1", &drawn, &search);
             assert_eq!(form.as_ref().and_then(|form| form.sets.first().cloned()), wanted, "{left} searches");
             assert_eq!(search.is_cut_short(), cut_short, "{left} searches");
             assert!(form.is_none_or(|form| !form.is_vertical()), "it is no form of vertical type");
@@ -703,7 +820,7 @@ mod tests {
     fn a_glyph_is_looked_for_once() {
         let face = FontDb::global().face(SANS, "Regular").expect("a bundled face");
         let figure = |c: char| {
-            let given = face.feature_glyphs(&[face.glyph_for(c)]).into_iter().find(|g| g.features == [(*b"onum", 1)]);
+            let given = face.feature_glyphs(&[face.glyph_for(c)]).glyphs.into_iter().find(|g| g.features == [(*b"onum", 1)]);
             in_file_space(&face, given.expect("an old style figure").gid)
         };
         let search = search_of(1);
@@ -720,7 +837,7 @@ mod tests {
         db.add_font(substitutions_in_text_font().expect("the test font builds"));
         let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
         let outline = in_file_space(&face, face.glyph_for('W'));
-        let form = DrawnForm::of(&face, "fi", &outline, &FormSearch::new()).expect("the discretionary ligature");
+        let form = DrawnForm::of((1, 0), &face, "fi", &outline, &FormSearch::new()).expect("the discretionary ligature");
         assert_eq!(form.sets, [vec!["dlig".to_string()], vec!["-liga".to_string(), "dlig".to_string()]]);
     }
 
@@ -736,7 +853,7 @@ mod tests {
         let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
         let contextual_gid = face.glyph_for('C');
         let form = |text, gid| {
-            let form = DrawnForm::of(&face, text, &in_file_space(&face, gid), &FormSearch::new()).expect("a form");
+            let form = DrawnForm::of((1, 0), &face, text, &in_file_space(&face, gid), &FormSearch::new()).expect("a form");
             assert!(form.by_default, "{text}");
             BTreeMap::from([(0, Arc::new(form))])
         };
@@ -801,6 +918,119 @@ mod tests {
         assert!(draws_forms(&t, &wanted), "the old style figures");
     }
 
+    /// The form that one version of a font gives becomes that of another version, with the feature it has there.
+    /// A face without the form leaves it as it is.
+    #[test]
+    fn a_form_becomes_the_one_of_another_version() {
+        use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, with_features};
+        const FAMILY: &str = "Form Featuretest Sans";
+        let db = FontDb::global();
+        let [older, newer] = [("Version 1.000", b"dlig"), ("Version 2.000", b"ss01")].map(|(version, feature)| {
+            let names = (FAMILY, "Regular", version, "FormFeaturetestSans-Regular");
+            let font = with_features(SOURCE_SANS, names, &[(feature, &[0])], &[Substitution::Ligature("qx", 'Q')]);
+            db.add_font(font.expect("the test font builds"));
+            let face = db.face(FAMILY, "Regular").expect("the test face");
+            db.versions(&face).into_iter().find(|face| face.version == version).expect("the version")
+        });
+        let search = FormSearch::new();
+        let outline = in_file_space(&older, older.glyph_for('Q'));
+        let mut form = search.find((1, 9), &older, "qx", || outline).expect("the ligature");
+        let told = |form: &DrawnForm| (form.font(), form.face.id(), form.sets.first().cloned());
+        assert_eq!(told(&form), (1, older.id(), Some(vec!["dlig".to_string()])));
+        for face in [newer.clone(), db.face(SANS, "Regular").expect("a bundled face")] {
+            assert!(!search.take_face(&mut form, &face), "a ligature has no cell in a column");
+            assert_eq!(told(&form), (1, newer.id(), Some(vec!["ss01".to_string()])), "after {}", face.family);
+        }
+    }
+
+    /// A ligature that a feature gives by itself only after another letter, and with a second feature anywhere,
+    /// takes the first one where that draws it and both of them elsewhere.
+    #[test]
+    fn a_ligature_takes_a_second_feature_where_one_does_not_draw_it() {
+        use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, with_features};
+        const FAMILY: &str = "Ligature Pairtest Sans";
+        let lookups = [
+            Substitution::After('x', "ab", 3),
+            Substitution::Single(&[('a', 'A'), ('b', 'B')]),
+            Substitution::Ligature("AB", 'K'),
+            Substitution::Ligature("ab", 'K'),
+        ];
+        let names = (FAMILY, "Regular", "Version 1.000", "LigaturePairtestSans-Regular");
+        let font = with_features(SOURCE_SANS, names, &[(b"dlig", &[2]), (b"smcp", &[0, 1])], &lookups);
+        FontDb::global().add_font(font.expect("the test font builds"));
+        let face = FontDb::global().face(FAMILY, "Regular").expect("the test face");
+        let outline = in_file_space(&face, face.glyph_for('K'));
+        let form = Arc::new(DrawnForm::of((1, 0), &face, "ab", &outline, &FormSearch::new()).expect("the ligature"));
+        for (text, at, features) in [("xab", 1, "smcp"), ("ab", 0, "dlig smcp")] {
+            let mut t = line(FAMILY, text, &[]);
+            assert!(set_forms(&mut t, &BTreeMap::from([(at, form.clone())])), "{text}");
+            assert_eq!(runs(&t), [(text.to_string(), features.to_string())]);
+        }
+    }
+
+    /// A form behind more alternates of its character than a search lists is not found, and the search tells
+    /// that it came to a limit.
+    #[test]
+    fn a_form_behind_many_alternates_cuts_the_search_short() {
+        use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, with_features};
+        let alternates: [Vec<u16>; 3] = [(1200..1600).collect(), (1600..2000).collect(), (2000..2400).collect()];
+        let [first, second, third] = alternates.each_ref().map(|glyphs| Substitution::Alternates('a', glyphs));
+        let lookups = [first, second, third, Substitution::Single(&[('a', 'K')])];
+        let many: [(&[u8; 4], &[u16]); _] = [(b"aalt", &[0]), (b"salt", &[1]), (b"ss01", &[2]), (b"ss02", &[3])];
+        for (family, features, found) in [("Few Alternatestest Sans", &many[3..], true), ("Many Alternatestest Sans", &many[..], false)] {
+            let names = (family, "Regular", "Version 1.000", "AlternatestestSans-Regular");
+            FontDb::global().add_font(with_features(SOURCE_SANS, names, features, &lookups).expect("the test font builds"));
+            let face = FontDb::global().face(family, "Regular").expect("the test face");
+            let search = FormSearch::new();
+            let form = search.find((1, 9), &face, "a", || in_file_space(&face, face.glyph_for('K')));
+            assert_eq!((form.is_some(), search.is_cut_short()), (found, !found), "{family}");
+        }
+    }
+
+    /// Each form of a line needs a glyph of its own, whichever form is looked at first: a form that two kinds of
+    /// glyphs draw leaves the one kind that draws another form to that one.
+    #[test]
+    fn each_form_of_a_line_needs_a_glyph_of_its_own() {
+        use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+        // How many forms there are of each kind with the kinds of glyphs that draw them, and how many glyphs there
+        // are of each kind.
+        type Row = (&'static [(usize, &'static [usize])], &'static [usize], bool);
+        let rows: [Row; _] = [
+            (&[], &[], true),
+            (&[(1, &[])], &[3], false),
+            (&[(1, &[0])], &[0], false),
+            (&[(2, &[0])], &[1, 5], false),
+            (&[(1, &[0]), (1, &[0, 1])], &[1, 0], false),
+            (&[(1, &[0]), (1, &[0, 1])], &[1, 1], true),
+            (&[(2, &[0]), (2, &[0, 1])], &[3, 1], true),
+            (&[(2, &[0]), (3, &[0, 1])], &[3, 1], false),
+            (&[(1, &[0]), (1, &[0, 1]), (1, &[1, 2])], &[1, 1, 1], true),
+            (&[(1, &[0]), (1, &[0, 1]), (1, &[1, 2])], &[1, 1, 0], false),
+        ];
+        for (forms, glyphs, wanted) in rows {
+            let mut forms: Vec<(usize, Vec<usize>)> = forms.iter().map(|(count, kinds)| (*count, kinds.to_vec())).collect();
+            for order in ["first to last", "last to first"] {
+                assert_eq!(each_has_one(&forms, glyphs.to_vec()), wanted, "{forms:?} of {glyphs:?}, {order}");
+                forms.reverse();
+            }
+        }
+
+        FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+        let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+        let [contextual, ligature] = ['C', 'V'].map(|c| face.glyph_for(c));
+        let form = |gids: Vec<u32>| {
+            let form = DrawnForm::of((1, 0), &face, "a", &in_file_space(&face, contextual), &FormSearch::new()).expect("the contextual form");
+            Arc::new(DrawnForm { gids, ..form })
+        };
+        let forms = [form(vec![contextual]), form(vec![contextual.min(ligature), contextual.max(ligature)])];
+        let reversed = [forms[1].clone(), forms[0].clone()];
+        // The font draws its contextual form before a b, and the ligature for "cb".
+        for (text, drawn) in [("ab", false), ("cb", false), ("abab", true), ("abcb", true)] {
+            let t = line(SUBSTITUTIONS_IN_TEXT_FAMILY, text, &[]);
+            assert_eq!([draws_forms(&t, &forms), draws_forms(&t, &reversed)], [drawn; 2], "{text}");
+        }
+    }
+
     /// A ligature that no style feature can draw leaves its text in place and reports a missing form.
     #[test]
     fn an_unavailable_ligature_keeps_its_text() {
@@ -810,7 +1040,7 @@ mod tests {
         let face = db.face(TYPED_LIGATURES_FAMILY, "Regular").expect("the test face");
         let gid = u32::from(source_sans_gid('T').expect("the source glyph"));
         let outline = in_file_space(&face, gid);
-        let form = DrawnForm::of(&face, "zz", &outline, &FormSearch::new()).expect("the historical ligature");
+        let form = DrawnForm::of((1, 0), &face, "zz", &outline, &FormSearch::new()).expect("the historical ligature");
         assert!(form.sets.is_empty());
         let mut t = line(TYPED_LIGATURES_FAMILY, "xzz", &[]);
         let before = runs(&t);
@@ -824,16 +1054,18 @@ mod tests {
     #[test]
     fn a_form_of_vertical_type_has_its_cell() {
         use vectorcraft_text::test_fonts::{TALL_PUNCTUATION_FAMILY, VERTICAL_PUNCTUATION_FAMILY, tall_punctuation_font, vertical_punctuation_font};
-        for (font, family, top, advance) in [
-            (vertical_punctuation_font(true), VERTICAL_PUNCTUATION_FAMILY, 880.0, 1000.0),
-            (tall_punctuation_font(), TALL_PUNCTUATION_FAMILY, 1100.0, 1400.0),
+        // The cells of the tall font have their centers 0.40 em above the baseline and its column runs 0.38 em
+        // above it, so a mark stands 0.02 em to the right of the middle of the column.
+        for (font, family, top, advance, right) in [
+            (vertical_punctuation_font(true), VERTICAL_PUNCTUATION_FAMILY, 880.0, 1000.0, 0.0),
+            (tall_punctuation_font(), TALL_PUNCTUATION_FAMILY, 1100.0, 1400.0, 20.0),
         ] {
             FontDb::global().add_font(font.expect("the test font builds"));
             let face = FontDb::global().face(family, "Regular").expect("the test face");
             let mark = face.glyph_for('I');
-            let form = DrawnForm::of(&face, "！", &in_file_space(&face, mark), &FormSearch::new()).expect("the vertical form");
+            let form = DrawnForm::of((1, 0), &face, "！", &in_file_space(&face, mark), &FormSearch::new()).expect("the vertical form");
             let cell = form.column.expect("a cell");
-            let center = face.advance(mark) * 500.0 / face.units_per_em();
+            let center = face.advance(mark) * 500.0 / face.units_per_em() - right;
             assert!(cell.top.distance(Point::new(center, top)) < 0.01 && (cell.advance - advance).abs() < 0.01, "{family}: {cell:?}");
             let placed = form.upright(Affine::new([0.02, 0.0, 0.0, -0.02, 50.0, 90.0]), 20.0, 10.0).expect("a place in the column");
             assert!(placed.top.distance(Point::new(50.0 + center * 0.02, 90.0 - top * 0.02)) < 1e-3, "{family}: {placed:?}");
