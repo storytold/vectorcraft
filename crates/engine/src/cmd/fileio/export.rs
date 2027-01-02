@@ -1781,7 +1781,10 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
             if !held.clear {
                 leave_out_clear_art(&mut shown);
             }
-            let stored = with_stored_art(&shown, held);
+            let mut stored = with_stored_art(&shown, held);
+            if !held.clear {
+                stored.iter_mut().for_each(leave_out_clear_art);
+            }
             // A bake counts the patterns and symbols of every brush in the library, also of those that no stroke uses.
             let incomplete = |mut doc: Document| {
                 doc.unknown.remove(vectorcraft_brush::DOC_KEY);

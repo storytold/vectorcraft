@@ -214,17 +214,21 @@ fn a_picture_tells_of_an_instance_or_a_placed_document_in_a_group_where_its_effe
     }
 }
 
-/// A picture draws no stroke at weight 0, so the art of its brush does not count.
+/// A picture draws no stroke at weight 0, so the art of its brush does not count. An object at 0% opacity in the art of a
+/// brush does not count either.
 #[test]
-fn a_picture_does_not_tell_of_an_incomplete_brush_on_a_stroke_at_weight_0() {
+fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
 
-    for (width, want) in [(1.0, 1), (0.001, 1), (0.0, 0)] {
+    for (width, opacity, want) in [(1.0, 1.0, 1), (0.001, 1.0, 1), (0.0, 1.0, 0), (1.0, 0.0, 0)] {
         let mut s = new_document(200.0);
-        let [square, shown] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let [square, other, shown] = [20.0, 50.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
         s.edit("Set Up", |d, _| {
-            let mut art = Arc::unwrap_or_clone(d.remove(square).unwrap());
-            art.appearance.effects = vec![absent()];
+            let mut members = [square, other].map(|id| d.remove(id).unwrap());
+            let first = Arc::make_mut(&mut members[0]);
+            first.appearance.effects = vec![absent()];
+            first.opacity = opacity;
+            let art = Node::group(d.alloc_id(), members.into());
             vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
             let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width);
             look.stroke_mut().unwrap().brush = Some("Mark".into());
@@ -232,7 +236,7 @@ fn a_picture_does_not_tell_of_an_incomplete_brush_on_a_stroke_at_weight_0() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(warnings(&mut s), want, "weight {width}");
+        assert_eq!(warnings(&mut s), want, "weight {width}, opacity {opacity} in the brush");
     }
 }
 
