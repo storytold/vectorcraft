@@ -1718,16 +1718,24 @@ fn flat_colors_of_covering_gradients_and_meshes_set_every_process_plate() {
     let one_stop = Gradient { stops: vec![GradientStop::new(0.0, YELLOW)], ..ramp(NONE, NONE) };
     let exported = export_with_report(&spot_over_cyan("Ink", square(0.0, 10.0, paint(one_stop))), &options()).unwrap().bytes;
     let one_gray = Gradient { stops: vec![GradientStop::new(0.0, Color::gray(0.5))], ..ramp(NONE, NONE) };
-    let gray = export_with_report(&spot_over_cyan("Ink", square(0.0, 10.0, paint(one_gray))), &options()).unwrap().bytes;
+    let gray = spot_over_cyan("Ink", square(0.0, 10.0, paint(one_gray)));
+    // Grays are black ink in PDF/X-4.
+    let mut x4 = options();
+    (x4.settings.standard, x4.settings.compatibility) = (Standard::PdfX4, Standard::PdfX4.version());
+    let black = export_with_report(&gray, &x4).unwrap().bytes;
     for (case, bytes, flat) in [
         ("a mesh in a composite print job", printed, "0 0.5 0 0 k"),
         ("a gradient of one stop", exported, "0 0 1 0 k"),
-        ("a gradient of one gray stop", gray, "0 0 0 0.5 k"),
+        ("a gradient of one gray stop in PDF/X-4", black, "0 0 0 0.5 k"),
     ] {
         let pdf = String::from_utf8_lossy(&bytes);
         assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{case}: {pdf}");
         assert!(!pdf.contains(flat), "{case}: {pdf}");
     }
+    // Elsewhere the gray stays a DeviceGray color, which sets every process plate itself.
+    let pdf = text(&export_with_report(&gray, &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{pdf}");
+    assert!(pdf.contains(" 0.5 g ") && !pdf.contains("0 0 0 0.5 k"), "{pdf}");
 }
 
 /// The pieces of a mesh that is written in process colors without its spot ink set the plate of a covered spot
