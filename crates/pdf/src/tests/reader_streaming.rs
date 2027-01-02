@@ -499,23 +499,32 @@ fn an_image_whose_data_is_in_another_file_is_left_out_with_a_warning() {
     }
 }
 
+/// A tiling pattern whose cell has its data in another file.
+const EXTERNAL_TILE: &str =
+    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >> /F (tile.raw)";
+
 /// External masks and tiling cells warn when used to draw. A cell finds images in its own resources only,
-/// so one without any draws no image of the page and gives no warning.
+/// so one without any draws no image of the page and gives no warning. A stencil draws with the fill
+/// pattern, and no other image does.
 #[test]
 fn external_masks_and_patterns_used_to_draw_warn() {
     let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+    let stencil = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1";
     let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> /F (mask.raw)";
-    let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >> /F (tile.raw)";
-    let resources = "/ExtGState << /GS << /SMask << /S /Alpha /G 5 0 R >> >> >> /XObject << /Soft 6 0 R /Hard 8 0 R /Raw 7 0 R >> /Pattern << /Tile 10 0 R /Bare 11 0 R >>";
+    let resources = "/ExtGState << /GS << /SMask << /S /Alpha /G 5 0 R >> >> >> /Pattern << /Tile 10 0 R /Bare 11 0 R >> \
+        /XObject << /Soft 6 0 R /Hard 8 0 R /Raw 7 0 R /Stencil 12 0 R /Plain 13 0 R /Form 14 0 R >>";
     let bare = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5";
     let extra = [
         stream(group, b""),
         stream(&format!("{image} /SMask 7 0 R"), &[127]),
         stream(&format!("{image} /F (soft.raw)"), b""),
         stream(&format!("{image} /Mask 9 0 R"), &[127]),
-        stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1 /F (hard.raw)", b""),
-        stream(tile, b""),
+        stream(&format!("{stencil} /F (hard.raw)"), b""),
+        stream(EXTERNAL_TILE, b""),
         stream(bare, b"0 0 2 2 re f /Raw Do"),
+        stream(stencil, &[0]),
+        stream(image, &[127]),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"/Stencil Do"),
     ];
     for (draw, warned) in [
         ("/GS gs 30 30 20 20 re f", true),
@@ -523,17 +532,67 @@ fn external_masks_and_patterns_used_to_draw_warn() {
         ("20 0 0 20 30 30 cm /Hard Do", true),
         ("/Pattern cs /Tile scn 30 30 20 20 re f", true),
         ("20 0 0 20 30 30 cm /Raw Do", true),
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm /Stencil Do", true),
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm /Form Do", true),
         ("/Pattern cs /Bare scn 30 30 20 20 re f 50 50 20 20 re f", false),
         // The fill color paints an image mask, and no other image.
         ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI", true),
         ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 80> EI", false),
         ("/GS gs", false),
         ("/Pattern cs /Tile scn", false),
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm /Plain Do", false),
+        ("/Pattern CS /Tile SCN 20 0 0 20 30 30 cm /Stencil Do", false),
     ] {
         let contents = [stream("", format!("10 10 10 10 re f q {draw} Q").as_bytes())];
         let report = open(&pdf(&contents, resources, "", &extra));
-        assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_image::EXTERNAL_DATA).count(), usize::from(warned), "{draw}");
+        assert_eq!(external_data_notes(&report), usize::from(warned), "{draw}");
     }
+}
+
+/// A Type 3 glyph that sets its own colors strokes with the stroke pattern of its text until it sets a
+/// stroke color. Any other glyph is painted in the fill paint of its text.
+#[test]
+fn glyphs_that_stroke_with_the_external_pattern_of_their_text_warn() {
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] \
+        /FirstChar 97 /LastChar 102 /Widths [10 10 10 10 10 10] /Encoding << /Differences [97 /line /square /red /shape /form /nested] >> \
+        /CharProcs << /line 7 0 R /square 8 0 R /red 9 0 R /shape 10 0 R /form 11 0 R /nested 12 0 R >> \
+        /Resources << /Font << /U 14 0 R >> /XObject << /Line 13 0 R >> >> >>";
+    let inner_font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] \
+        /FirstChar 97 /LastChar 97 /Widths [10] /Encoding << /Differences [97 /line] >> /CharProcs << /line 7 0 R >> >>";
+    let extra = [
+        stream(EXTERNAL_TILE, b""),
+        font.as_bytes().to_vec(),
+        stream("", b"10 0 d0 0 0 m 10 10 l S"),
+        stream("", b"10 0 d0 0 0 10 10 re f"),
+        stream("", b"10 0 d0 1 0 0 RG 0 0 m 10 10 l S"),
+        stream("", b"10 0 0 0 10 10 d1 0 0 m 10 10 l S"),
+        stream("", b"10 0 d0 /Line Do"),
+        stream("", b"10 0 d0 BT /U 5 Tf (a) Tj ET"),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"0 0 m 10 10 l S"),
+        inner_font.as_bytes().to_vec(),
+    ];
+    let pattern = "/Pattern CS /Tile SCN";
+    for (before, glyphs, warned) in [
+        (pattern, "a", 1),
+        (pattern, "ba", 1),
+        (pattern, "e", 1),
+        (pattern, "f", 1),
+        // The glyph was read before the pattern is set.
+        ("BT /T 10 Tf 30 30 Td (a) Tj ET /Pattern CS /Tile SCN", "a", 1),
+        ("", "a", 0),
+        (pattern, "b", 0),
+        (pattern, "c", 0),
+        (pattern, "d", 0),
+    ] {
+        let contents = [stream("", format!("{before} BT /T 10 Tf 50 50 Td ({glyphs}) Tj ET").as_bytes())];
+        let report = open(&pdf(&contents, "/Font << /T 6 0 R >> /Pattern << /Tile 5 0 R >>", "", &extra));
+        assert_eq!(external_data_notes(&report), warned, "{before} ({glyphs})");
+    }
+}
+
+/// How many warnings say that the file keeps data in other files.
+fn external_data_notes(report: &ImportReport) -> usize {
+    report.warnings.iter().filter(|w| *w == crate::import_image::EXTERNAL_DATA).count()
 }
 
 #[test]

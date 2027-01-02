@@ -367,7 +367,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load PDF into Clipboard",
             [],
             None,
-            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order, those of a layer that clips or has an opacity, effect or other look of its own as one group with it, and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
+            "{dataBase64, page?: 1, password? (an encrypted PDF), editingData?: false (true: the data is a .ai or .ait file, read as document.open reads it; when document.open would use its editing data, every object of that data comes in, each layer's objects in stacking order, those of a layer that clips or has an opacity, effect, link or other look of its own as one group with it, and a hidden layer's objects hidden; else page `page`), center?: [x, y]} replace the clipboard with the objects of one PDF page, or of a .ai file's editing data (with the images, patterns and swatches they use; a .ai saved without PDF compatibility: every object of its editing data, as document.open reads it, with or without editingData), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.paste",
             has_doc,
             import_pdf
         ),
@@ -385,7 +385,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load EPS into Clipboard",
             [],
             None,
-            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; the objects of a layer that clips or has an opacity, effect or other look of its own as one group with it; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
+            "{dataBase64 (EPS or other PostScript bytes, or the paths of a legacy .ai program), center?: [x, y]} replace the clipboard with the picture's objects as document.open reads an EPS (editable paths, type and images, with the images, patterns and swatches they use; the objects of a layer that clips or has an opacity, effect, link or other look of its own as one group with it; a hidden layer's objects hidden; without paths of one point that paint nothing), centred on `center` (default: the first artboard) → {count, warnings, preview: true when the PostScript couldn't be read and the objects are the file's preview}; then run edit.paste",
             has_doc,
             import_eps
         ),

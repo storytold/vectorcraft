@@ -4382,7 +4382,9 @@ groups on a path (Objects on Path), VectorCraft opens it as an Objects on Path g
 there. A sublayer's group that is itself an object on a path stays a group. A layer with Crop Marks keeps its opacity,
 blend mode, isolation, knockout and opacity mask, and its marks open as lines in the layer. A layer that is itself 8 or
 more levels deep in opacity masks, symbols, live objects and pattern tiles loses its opacity mask in the editing data,
-with a warning: opacity masks on objects and on layers are kept 8 deep. Layers in the art of an opacity mask open as
+with a warning: opacity masks on objects and on layers are kept 8 deep. The art of a symbol instance that can't stay live
+(an isolated one, for example), of an inline graphic or of a live object is left out of the editing data, with a warning,
+when that object is itself 8 or more levels deep, brush art counted too. Layers in the art of an opacity mask open as
 layers.
 
 The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EPS with `editableEps`, stores RGB and Lab colors in
@@ -6621,9 +6623,13 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   `#target` line without a value, a value of more than 4,096 bytes, or a value whose opening quote is not closed. The
   check reads a line's value by the rules of a run, listed below with the preprocessor lines.
   `misplacedEngine` is a `#targetengine` or `#engine` line after the script's
-  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one. An engine line in the
-  wrong place is listed once, and its name is not checked. A `#engine` line inside braces is listed as newer syntax,
-  since a class may have a private member with that name.
+  code or an `#include` line, or in an included file, and `repeatedEngine` is a second one in the script. An engine
+  line is listed once, with the first of these codes that fits: `refusedDirective` when the opening quote of its value
+  is not closed or the value has more than 4,096 bytes; `misplacedEngine` in an included file; `repeatedEngine` for a
+  second engine line in the script, also after code and also when the first one is refused; `misplacedEngine` after code
+  or an `#include` line; and `refusedDirective` for its name. So the name of an engine line in the wrong place is not
+  checked. A `#engine` line inside braces is listed as newer syntax, since a class may have a private member with that
+  name.
 
 Each entry of `targets`, `directives`, `includes` and `problems` has the `line` it is on (a problem with the whole
 text has none) and, when it is in an included file, that file's path as `file`. `features`, `menuCommands.strings`
@@ -10144,8 +10150,8 @@ written and comes back in parts with the same attributes, except that the SVG id
 after the first part (`both`, `both-2`), and `warnings` reports it.
 Place and the `clipboard.import*` commands leave the layers of a file out, and put the objects of a knockout layer in one
 knockout group, without its template sublayers and ruler guides (Place leaves out the paths made into guides too).
-Both also make a group of a layer with another look of its own (see Place). A layer that directly contains paths made
-into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
+Both also make a group of a layer with another look or a link of its own (see Place). A layer that directly contains
+paths made into guides and nothing else makes no group. `clipboard.import*` brings those guides in loose.
 `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
 `clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
 That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
@@ -24867,11 +24873,12 @@ notes clears the notes message that an earlier Copy or Cut left. The `clipboard.
 A linked file that the clipboard holds only as a preview is looked for at its path, then at its relative path and by
 name from where the document was when the objects were copied, also after that document is closed.
 
-The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
-group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
-guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
-in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
-of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too.
+The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, or with a link
+of its own come in as one group with that look and link. A layer that directly contains paths made into guides and
+nothing else makes no group, and its guides come in loose. The group adds a level, and a layer whose art is all left
+out for being nested or drawn too deep in it makes no group either: its guides come in loose, and the import is refused
+when nothing else is left. The objects of other layers come in loose, as described below. The art of a hidden layer
+comes in hidden, its group too.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
@@ -28126,7 +28133,12 @@ upright paper in points and are given when a paper of another size was chosen, `
 size, and `landscape` is given when the orientation was changed. A paper that the driver gives no size for is left out. It answers null when neither is given, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
 not on the job's. Setup… in the Print dialog sets Size to the paper chosen (the printer's paper of that size, else a built-in
 one, else Custom with its Width and Height; a custom size takes a paper only when each side is within 0.15 pt) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
-supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them: pass them in its `settings`. A `printer` that is
+supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them from the driver, and the answer does not fit its `settings` as it is. For
+`width` and `height`, give both in `settings` with `media: "custom"` (each side 3 to 14,400 pt). With a PPD, also one from
+the document or the preset, the job prints on the PPD's page size instead: name the matching size in `ppd.pageSize`, or give
+`ppd: {path: ""}` to print without the PPD. For `landscape`, give
+`orientation: "landscape"` when it is true and `orientation: "portrait"` when it is false, each with `autoRotate: false`:
+with Auto-Rotate on, as by default, a job does not use `orientation`. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
 settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
 instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command

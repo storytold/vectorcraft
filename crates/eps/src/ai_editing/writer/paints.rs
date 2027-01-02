@@ -55,7 +55,7 @@ pub(in crate::ai_editing) const MAX_NAME: usize = 31;
 /// A pattern definition written: the document's name for it, the name it is written under
 /// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`), its box as its header
 /// holds it ([`written_tile`]), whether the art uses it, and whether it has the art of all its
-/// symbols ([`super::SYMBOL_LIMIT`]).
+/// symbols and live objects ([`super::SYMBOL_LIMIT`], [`super::DEEP_ART`]).
 pub(super) struct PatternOut {
     name: String,
     written: String,
@@ -293,7 +293,7 @@ impl PatternDefs {
         self.find(name).is_some_and(|i| i.saturating_add(designs) < crate::import::MAX_PATTERNS)
     }
 
-    /// Does pattern `name`'s definition have the art of all its symbols?
+    /// Does pattern `name`'s definition have the art of all its symbols and live objects?
     pub(super) fn is_whole(&self, name: &str) -> bool {
         self.find(name).and_then(|i| self.list.get(i)).is_some_and(|p| p.whole)
     }

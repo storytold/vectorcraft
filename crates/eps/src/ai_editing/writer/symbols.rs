@@ -532,6 +532,11 @@ impl Writer<'_> {
             && self.instance_changes(n, symbol)
     }
 
+    /// The part of [`Self::live_instance`] that needs no definition ([`Self::placed_as_instance`]).
+    pub(super) fn may_be_live(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        self.placed_as_instance(n, symbol, xf * self.definition_xf(symbol).inverse())
+    }
+
     /// [`Self::instance_text`] of instance `n` of `symbol`.
     pub(super) fn instance_changes(&mut self, n: &Node, symbol: &str) -> bool {
         let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);

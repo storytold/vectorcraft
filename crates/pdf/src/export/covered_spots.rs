@@ -5,6 +5,7 @@
 //! that art at 0%, beside its own inks ([`Exporter::covered_spots`]).
 
 use std::collections::BTreeSet;
+use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
 use vectorcraft_brush::serde_json::Value;
@@ -23,19 +24,67 @@ use super::{AppearanceItem, Document, Exporter, GradientKind, HashMap, Node, Nod
 /// The names of the spot swatches whose inks a gradient covers.
 pub(super) type CoveredSpots = Arc<[String]>;
 
-/// Each ink has its own bit for the first 127 inks. Further inks share the last bit.
-pub(super) type InkSet = u128;
+/// A set of spot inks, with a bit for each ink in the order that [`SpotInks`] finds them. The last word
+/// holds a bit, so two sets of the same inks are equal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct InkSet(Vec<u64>);
 
-const LAST_BIT: usize = (InkSet::BITS - 1) as usize;
+const WORD_BITS: usize = u64::BITS as usize;
 
-/// The spot inks found in art so far. A set of them is a bit for each, in the order they are found.
+impl FromIterator<usize> for InkSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(inks: I) -> Self {
+        let mut words = vec![];
+        for at in inks {
+            let word = at / WORD_BITS;
+            if words.len() <= word {
+                words.resize(word + 1, 0);
+            }
+            words[word] |= 1 << (at % WORD_BITS);
+        }
+        Self(words)
+    }
+}
+
+impl InkSet {
+    /// Whether ink `at` is in the set.
+    fn has(&self, at: usize) -> bool {
+        self.0.get(at / WORD_BITS).is_some_and(|word| (word >> (at % WORD_BITS)) & 1 == 1)
+    }
+
+    /// Whether every ink of `others` is in the set.
+    pub(super) fn has_all(&self, others: &Self) -> bool {
+        others.0.len() <= self.0.len() && others.0.iter().zip(&self.0).all(|(others, own)| others & !own == 0)
+    }
+}
+
+impl BitOrAssign for InkSet {
+    fn bitor_assign(&mut self, mut more: Self) {
+        if self.0.len() < more.0.len() {
+            std::mem::swap(self, &mut more);
+        }
+        for (word, more) in self.0.iter_mut().zip(more.0) {
+            *word |= more;
+        }
+    }
+}
+
+impl BitOr for InkSet {
+    type Output = Self;
+
+    fn bitor(mut self, more: Self) -> Self {
+        self |= more;
+        self
+    }
+}
+
+/// The spot inks found in art so far.
 #[derive(Default)]
 pub(super) struct SpotInks {
     names: Vec<String>,
     indices: HashMap<String, usize>,
     /// The spot inks of the document that have a plate of their own, once looked for.
     document: Option<BTreeSet<String>>,
-    /// The mask for all document spot inks, once needed.
+    /// The set of all document spot inks, once needed.
     all: Option<InkSet>,
     /// The inks of the patterns and symbols searched so far, by address.
     known: HashMap<usize, InkSet>,
@@ -52,9 +101,8 @@ fn shows(n: &Node) -> bool {
 
 impl SpotInks {
     /// The names of the set `inks`.
-    pub(super) fn named(&self, inks: InkSet) -> CoveredSpots {
-        let found = |i: usize| (inks >> i.min(LAST_BIT)) & 1 == 1;
-        self.names.iter().enumerate().filter(|(i, _)| found(*i)).map(|(_, name)| name.clone()).collect()
+    pub(super) fn named(&self, inks: &InkSet) -> CoveredSpots {
+        self.names.iter().enumerate().filter(|(i, _)| inks.has(*i)).map(|(_, name)| name.clone()).collect()
     }
 
     /// The inks that `art` prints.
@@ -74,28 +122,31 @@ impl SpotInks {
 
     /// The ink of swatch `name`, when it has a plate of its own.
     fn ink(&mut self, doc: &Document, name: &str) -> InkSet {
+        self.place(doc, name).into_iter().collect()
+    }
+
+    /// The place of the ink of swatch `name` among the inks found, when it has a plate of its own.
+    fn place(&mut self, doc: &Document, name: &str) -> Option<usize> {
         if !self.document(doc).contains(name) {
-            return 0;
+            return None;
         }
-        let at = if let Some(&at) = self.indices.get(name) {
-            at
-        } else {
-            let at = self.names.len();
-            self.names.push(name.to_owned());
-            self.indices.insert(name.to_owned(), at);
-            at
-        };
-        1 << at.min(LAST_BIT)
+        if let Some(&at) = self.indices.get(name) {
+            return Some(at);
+        }
+        let at = self.names.len();
+        self.names.push(name.to_owned());
+        self.indices.insert(name.to_owned(), at);
+        Some(at)
     }
 
     /// Every spot ink of `doc`: Registration prints them all, and art past the limits can.
     fn every(&mut self, doc: &Document) -> InkSet {
-        if let Some(inks) = self.all {
-            return inks;
+        if let Some(inks) = &self.all {
+            return inks.clone();
         }
         let names = self.document(doc).clone();
-        let inks = names.iter().fold(0, |inks, name| inks | self.ink(doc, name));
-        self.all = Some(inks);
+        let inks: InkSet = names.iter().filter_map(|name| self.place(doc, name)).collect();
+        self.all = Some(inks.clone());
         inks
     }
 
@@ -104,29 +155,29 @@ impl SpotInks {
         match link {
             Some(vectorcraft_color::swatch::REGISTRATION) if tint > 0.0 => self.every(doc),
             Some(name) if tint > 0.0 => self.ink(doc, name),
-            _ => 0,
+            _ => InkSet::default(),
         }
     }
 
     fn paint(&mut self, ex: &Exporter, p: &Paint, level: usize) -> InkSet {
         match p {
-            Paint::None => 0,
+            Paint::None => InkSet::default(),
             Paint::Solid { swatch, tint, .. } => self.link(ex.doc, swatch.as_deref(), *tint),
             // These are written as images in process colors.
-            Paint::Gradient(g) if matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour) => 0,
+            Paint::Gradient(g) if matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour) => InkSet::default(),
             Paint::Gradient(g) => {
                 let drawn = g.gradient.stops.iter().zip(g.gradient.drawn_stops()).filter_map(|(s, draws)| draws.then_some(s));
-                drawn.fold(0, |inks, s| inks | self.link(ex.doc, s.swatch.as_deref(), s.tint))
+                drawn.fold(InkSet::default(), |inks, s| inks | self.link(ex.doc, s.swatch.as_deref(), s.tint))
             }
             Paint::Pattern { pattern, .. } => {
                 let doc = ex.doc;
-                let Some(def) = doc.pattern(pattern) else { return 0 };
+                let Some(def) = doc.pattern(pattern) else { return InkSet::default() };
                 let key = std::ptr::from_ref(def).addr();
                 if let Some(inks) = self.known.get(&key) {
-                    return *inks;
+                    return inks.clone();
                 }
                 let tiles = self.nodes(ex, def.art.iter().map(|n| &**n).filter(|n| shows(n)), level + 1);
-                let inks = if self.document(doc).is_empty() || self.all == Some(tiles) {
+                let inks = if self.document(doc).is_empty() || self.all.as_ref() == Some(&tiles) {
                     tiles
                 } else if self.visited >= MAX_VISITED {
                     self.every(doc)
@@ -137,27 +188,27 @@ impl SpotInks {
                         self.every(doc)
                     } else {
                         let stand_in = def.stand_in_paint(ex.brush_plate.is_some(), &|st| ex.brushes.stroke(doc, st).is_some());
-                        tiles | stand_in.map_or(0, |found| self.paint(ex, &found.paint, level))
+                        tiles | stand_in.map_or_else(InkSet::default, |found| self.paint(ex, &found.paint, level))
                     }
                 };
-                self.known.insert(key, inks);
+                self.known.insert(key, inks.clone());
                 inks
             }
         }
     }
 
-    /// The inks of `art`, that of the pattern or symbol at address `key`, searched once.
+    /// The inks of `art`, that of the symbol at address `key`, searched once.
     fn shared<'n>(&mut self, ex: &Exporter, key: usize, art: impl IntoIterator<Item = &'n Node>, level: usize) -> InkSet {
         if let Some(inks) = self.known.get(&key) {
-            return *inks;
+            return inks.clone();
         }
         let inks = self.nodes(ex, art, level + 1);
-        self.known.insert(key, inks);
+        self.known.insert(key, inks.clone());
         inks
     }
 
     fn symbol(&mut self, ex: &Exporter, name: &str, level: usize) -> InkSet {
-        let Some(symbol) = ex.symbols.symbol(name) else { return 0 };
+        let Some(symbol) = ex.symbols.symbol(name) else { return InkSet::default() };
         // An instance shows its symbol's art whether or not the art itself is hidden.
         self.shared(ex, std::ptr::from_ref(symbol).addr(), [&*symbol.art], level)
     }
@@ -167,14 +218,14 @@ impl SpotInks {
     fn item_at(&mut self, ex: &Exporter, i: &AppearanceItem, in_blend: bool, level: usize) -> InkSet {
         let drawn = if in_blend { !i.paint().is_none() } else { paints(i) && i.opacity() > 0.0 };
         if !drawn || self.document(ex.doc).is_empty() {
-            return 0;
+            return InkSet::default();
         }
         let brush = match i {
             AppearanceItem::Stroke(st) => ex.brushes.stroke(ex.doc, st),
             _ => None,
         };
         let uses_paint = brush.as_ref().is_none_or(|b| matches!(b.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
-        let mut inks = if uses_paint { self.paint(ex, i.paint(), level) } else { 0 };
+        let mut inks = if uses_paint { self.paint(ex, i.paint(), level) } else { InkSet::default() };
         for e in i.effects().iter().filter(|e| e.visible) {
             inks |= self.settings(ex.doc, &e.params);
         }
@@ -195,9 +246,9 @@ impl SpotInks {
         if let Some((_, known, inks)) = self.recolored.get(&key)
             && known == paint
         {
-            return *inks;
+            return inks.clone();
         }
-        let inks = art.fold(0, |inks, n| {
+        let inks = art.fold(InkSet::default(), |inks, n| {
             // Past the limit the art is not copied.
             if self.visited > MAX_VISITED {
                 return inks | self.every(ex.doc);
@@ -206,13 +257,13 @@ impl SpotInks {
             colorize(&mut recolored, mode, paint);
             inks | self.nodes(ex, [&recolored], level + 1)
         });
-        self.recolored.insert(key, (Arc::clone(brush), paint.clone(), inks));
+        self.recolored.insert(key, (Arc::clone(brush), paint.clone(), inks.clone()));
         inks
     }
 
     /// The inks of the swatches that the settings `params` of an effect name.
     fn settings(&mut self, doc: &Document, params: &Value) -> InkSet {
-        let (mut inks, mut rest) = (0, vec![params]);
+        let (mut inks, mut rest) = (InkSet::default(), vec![params]);
         while let Some(v) = rest.pop() {
             match v {
                 Value::Array(items) => rest.extend(items),
@@ -231,13 +282,13 @@ impl SpotInks {
     /// The inks of the objects `art` and those in them. Past the limits, every ink of the document.
     fn nodes<'n>(&mut self, ex: &Exporter, art: impl IntoIterator<Item = &'n Node>, level: usize) -> InkSet {
         if self.document(ex.doc).is_empty() {
-            return 0;
+            return InkSet::default();
         }
         let mut objects = vec![];
         if level > MAX_LEVELS || !art.into_iter().all(|n| self.add_shown(n, &mut objects, false)) {
             return self.every(ex.doc);
         }
-        objects.into_iter().fold(0, |inks, (m, in_blend)| inks | self.object(ex, m, in_blend, level))
+        objects.into_iter().fold(InkSet::default(), |inks, (m, in_blend)| inks | self.object(ex, m, in_blend, level))
     }
 
     /// Adds `n` and the objects in it that are drawn to `objects`, each with whether it is in a key of a
@@ -290,14 +341,15 @@ impl SpotInks {
 
     /// The inks of what object `n` holds beside its paints.
     fn content(&mut self, ex: &Exporter, n: &Node, level: usize) -> InkSet {
+        let none = InkSet::default();
         match &n.kind {
-            NodeKind::Mesh(m) if m.is_valid() => shown_points(m).iter().fold(0, |inks, p| inks | self.paint(ex, &p.paint(), level)),
-            NodeKind::Mesh(m) => m.points.iter().fold(0, |inks, p| inks | self.paint(ex, &p.paint(), level)),
+            NodeKind::Mesh(m) if m.is_valid() => shown_points(m).iter().fold(none, |inks, p| inks | self.paint(ex, &p.paint(), level)),
+            NodeKind::Mesh(m) => m.points.iter().fold(none, |inks, p| inks | self.paint(ex, &p.paint(), level)),
             NodeKind::Image(im) => {
                 let im = ex.doc.shown_image(n, im);
-                let Some(blob) = ex.doc.image_blob(&im) else { return 0 };
+                let Some(blob) = ex.doc.image_blob(&im) else { return none };
                 if ex.left_out.contains(&im.key) {
-                    return 0;
+                    return none;
                 }
                 if let Some(p) = image_colorize(n, Some(blob)) {
                     return self.colorized(ex, p);
@@ -307,11 +359,11 @@ impl SpotInks {
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(ex, symbol, level),
             NodeKind::Text(t) => {
                 let inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
-                inline.fold(0, |inks, art| inks | self.symbol(ex, &art.symbol, level))
+                inline.fold(none, |inks, art| inks | self.symbol(ex, &art.symbol, level))
             }
             // The file of a placed document names its own swatches.
             NodeKind::PlacedDocument(_) => self.every(ex.doc),
-            _ => 0,
+            _ => none,
         }
     }
 
@@ -322,28 +374,29 @@ impl SpotInks {
         } else {
             matches!(ex.separated_plate_eligibility(blob), Ok(true))
         };
+        let none = InkSet::default();
         if !eligible {
-            return 0;
+            return none;
         }
         let Some(image) = blob.separated() else {
-            return blob.spot_plates().iter().fold(0, |inks, (name, _)| inks | self.ink(ex.doc, name));
+            return blob.spot_plates().iter().fold(none, |inks, (name, _)| inks | self.ink(ex.doc, name));
         };
         let inked = image.spots().filter(|p| p.data.iter().any(|v| *v > 0));
-        inked.fold(0, |inks, p| inks | self.ink(ex.doc, &p.name))
+        inked.fold(none, |inks, p| inks | self.ink(ex.doc, &p.name))
     }
 
     /// The spot inks available to a solid colorized image's DeviceN space.
     fn colorized(&mut self, ex: &Exporter, p: &Paint) -> InkSet {
-        let Paint::Solid { swatch: Some(name), tint, .. } = p else { return 0 };
+        let Paint::Solid { swatch: Some(name), tint, .. } = p else { return InkSet::default() };
         if q(*tint) == 0 || ex.plain_rgb || ex.out.standard == Standard::PdfA2b {
-            return 0;
+            return InkSet::default();
         }
         if name == vectorcraft_color::swatch::REGISTRATION {
             let doc = ex.doc;
             let names = self.document(doc);
             let spots = doc.swatches_iter().filter(|s| s.spot && names.contains(&s.name)).count();
             if super::krilla::color::device_n::Process::ALL.len() + spots > ex.most_colorants {
-                return 0;
+                return InkSet::default();
             }
         }
         self.link(ex.doc, Some(name), *tint)
@@ -415,7 +468,7 @@ mod tests {
             let ex = Exporter::new(&d, &settings);
             let mut spots = SpotInks::default();
             let found = spots.art(&ex, [&covered]);
-            assert_eq!(*spots.named(found), inks, "{case}");
+            assert_eq!(*spots.named(&found), inks, "{case}");
         }
     }
 
@@ -457,7 +510,7 @@ mod tests {
             let ex = Exporter::new(&d, &settings);
             let mut spots = SpotInks::default();
             let found = spots.art(&ex, [&covered]);
-            assert_eq!(*spots.named(found), ["Gold"], "{case}");
+            assert_eq!(*spots.named(&found), ["Gold"], "{case}");
         }
     }
 
@@ -480,7 +533,7 @@ mod tests {
         for (left, expected) in cases {
             let mut spots = SpotInks { visited: MAX_VISITED - left, ..Default::default() };
             let inks = spots.paint(&ex, &paint, 0);
-            assert_eq!(&*spots.named(inks), expected, "{left} objects left");
+            assert_eq!(&*spots.named(&inks), expected, "{left} objects left");
             spots.visited = 0;
             assert_eq!(spots.paint(&ex, &paint, 0), inks, "the result is cached");
             assert_eq!(spots.visited, 0);

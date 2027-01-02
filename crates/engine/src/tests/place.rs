@@ -323,3 +323,36 @@ fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() 
         assert_eq!(art, want, "visible {visible}, placed {placed}");
     }
 }
+
+/// The objects of a layer that links to a URL arrive in one group with the link, pasted or placed, also
+/// when the layer knocks out. Those of the layer below it have no link.
+#[test]
+fn a_linked_layer_arrives_as_one_group_with_its_link() {
+    const URL: &str = "https://example.com/layer";
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut d = Document::new(100.0, 100.0);
+        d.add_layer(Some("Linked"));
+        for layer in [d.layers[0].id, d.layers[1].id] {
+            for x in [10.0, 40.0] {
+                let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+                let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look);
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+        }
+        let linked = Arc::make_mut(&mut d.layers[1]);
+        linked.knockout = knockout;
+        linked.edit_attrs(|a| a.url = URL.into());
+        let svg = vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default());
+
+        let mut pasted = session();
+        pasted.execute("clipboard.importSvg", &json!({ "svg": svg })).unwrap();
+        pasted.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let mut placed = session();
+        placed.execute("file.place", &file("linked.svg", svg.as_bytes())).unwrap();
+        for (how, s) in [("pasted", pasted), ("placed", placed)] {
+            let mut links = vec![];
+            s.doc().unwrap().doc.walk(|n| links.extend(n.url().map(|url| (url.to_string(), n.knockout, n.children().map(|c| c.len())))));
+            assert_eq!(links, [(URL.to_string(), knockout, Some(2))], "{how}, knockout {knockout:?}: {svg}");
+        }
+    }
+}
