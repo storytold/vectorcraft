@@ -607,7 +607,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
         let shapes = solid_members(n, label, before, (id, p))?;
         let b = union_bounds(&shapes).ok_or_else(|| format!("{label} requires a group holding a shape with at least two anchors"))?;
         check_profiles(id, p, &shapes, b)?;
-        check_solids(id, p, &shapes)?;
+        check_solids(doc, id, p, &shapes)?;
         check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
         return check_membrane_graphics(&mut symbols, n, id, p, &shapes);
     }
@@ -625,7 +625,7 @@ fn validate_solid_for(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at:
     };
     let b = union_bounds(&shapes).ok_or_else(anchors)?;
     check_profiles(id, p, &shapes, b)?;
-    check_solids(id, p, &shapes)?;
+    check_solids(doc, id, p, &shapes)?;
     check_mapped_graphics(&mut symbols, n, id, p, &shapes)?;
     check_membrane_graphics(&mut symbols, n, id, p, &shapes)
 }
@@ -658,9 +658,10 @@ fn check_membrane_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &
         graphics::validate_surface_symbols(symbols, p, face)?;
     }
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+    let faces = material::faces(symbols.document(), &fx, p, shapes);
     let mut dropped = false;
     // Art that can't be built with the graphics draws without them.
-    let built = surfaces_with(symbols, n, &fx, shapes, false, true, &mut dropped);
+    let built = surfaces_with(symbols, n, &faces.fx, &faces.shapes, false, true, &mut dropped);
     if dropped || built.is_none() {
         return Err(graphics_refusal(built.is_some()));
     }
@@ -712,8 +713,9 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
         return Ok(());
     }
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
+    let faces = material::faces(symbols.document(), &fx, p, shapes);
     let mut dropped = false;
-    let built = surfaces_with(symbols, n, &fx, shapes, false, false, &mut dropped);
+    let built = surfaces_with(symbols, n, &faces.fx, &faces.shapes, false, false, &mut dropped);
     // A profile with no painted solid has no caps to validate. A side carrier, if there is one,
     // still has to build the pieces that carry its graphics.
     if dropped || side && built.is_none() {
@@ -727,11 +729,20 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
 /// every shape's, except with its shadow cast that of a shape with a visible fill, whose plane is
 /// the fill's; for Extrude & Bevel and Inflate the profile of a shape with no fill, whose solids
 /// are its strokes' outlines or none. A filled shape's profile is its fill's solid, which
-/// [`check_solids`] builds once, about the bounds the effect draws it about.
+/// [`check_solids`] builds once, about the bounds the effect draws it about. All are built as the
+/// drawn faces are ([`built_params`]).
 fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<(), String> {
     let cast = casts_shadow(id, p);
+    let p = &*built_params(id, p);
     let fill = |s: &Profile| s.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && (!is_plane(id) || visible(i, s.opacity)));
     shapes.iter().filter(|s| if is_plane(id) { !(cast && fill(s)) } else { !fill(s) }).try_for_each(|s| facets(id, &s.path, s.rule, b, p).map(|_| ()))
+}
+
+/// The merged parameters `p` of 3D effect `id` as its drawn faces are built with them: in wireframe mode those
+/// of the edges ([`wireframe::edge_params`]), which no material changes, and otherwise those of the shaded
+/// faces ([`material::face_params`]).
+fn built_params<'a>(id: &str, p: &'a Value) -> Cow<'a, Value> {
+    if wireframe::wireframe_params(id, p) { Cow::Owned(wireframe::edge_params(p.clone())) } else { material::face_params(id, p) }
 }
 
 /// Do the solids 3D effect `id` with parameters `p` builds from the fills and strokes of `shapes`
@@ -739,8 +750,12 @@ fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<()
 /// the shadow fit? The shadow is cast from the faces those same builds kept ([`cast_built`]), as
 /// [`art_for`] casts it: Extrude & Bevel and Inflate build each solid once, and Rotate builds the
 /// plane of each visible fill and stroke once. Rotate's planes are not counted, and without its
-/// shadow Rotate builds no plane here.
-fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
+/// shadow Rotate builds no plane here. The solids of Extrude & Bevel and Inflate are those of the
+/// drawn faces ([`built_params`]): the shaded ones show the library surface ([`material::painted`], with
+/// the textures of `doc`), and the edges of wireframe mode do not. Faces built without Shading keep
+/// nothing to cast a shadow from, so the shadow of an unlit library surface is built on its own, as in
+/// [`shaded_art`].
+fn check_solids(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
     let Some(b) = union_bounds(shapes) else { return Ok(()) };
     let cast = casts_shadow(id, p);
     if is_plane(id) {
@@ -762,11 +777,14 @@ fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
         }
         return cast_built(id, p, shapes, built).map(|_| ());
     }
-    let (parts, bounds) = beveled_parts(id, p, shapes, b);
-    if !cast {
-        return built_solids(id, p, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()));
+    let (painted, unlit) = if wireframe::wireframe_params(id, p) { (Cow::Borrowed(shapes), false) } else { material::painted(doc, id, p, shapes) };
+    let drawn = &*built_params(id, p);
+    let (parts, bounds) = beveled_parts(id, drawn, &painted, b);
+    if !cast || unlit {
+        built_solids(id, drawn, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()))?;
+        return if cast { cast_shadow(id, p, shapes).map(|_| ()) } else { Ok(()) };
     }
-    let built = built_solids_cast(id, p, &parts, bounds, object_face_limit(), true, false, None)
+    let built = built_solids_cast(id, drawn, &parts, bounds, object_face_limit(), true, false, None)
         .map(|r| r.map(|solid| solid.and_then(|(_, faces)| faces)))
         .collect::<Result<Vec<_>, String>>()?;
     cast_built(id, p, shapes, built).map(|_| ())
@@ -2439,7 +2457,8 @@ fn art_for(
         } else {
             Err(rendered::OPAQUE_ONLY.into())
         };
-        let image = rendered::reported(image, warning);
+        // Art without a painted fill or stroke has no faces to show in place of an image.
+        let image = if drawn_items(&fx.id, shapes).next().is_some() { rendered::reported(image, warning) } else { image.ok().flatten() };
         if build == Build::Check || build.gives_up(warning) {
             return Some((vec![], vec![]));
         }
@@ -2448,11 +2467,23 @@ fn art_for(
             return Some((plane, vec![image]));
         }
     }
-    let cast = casts_shadow(&fx.id, &p);
-    let (art, built) = surfaces_for(doc, n, fx, shapes, cast)?;
+    shaded_art(doc, n, fx, &p, shapes)
+}
+
+/// The shaded faces of [`art_for`] and the shadow behind them, for effect `fx` with the merged
+/// parameters `p`. The faces show the color of a library material ([`material::faces`]); the shadow is
+/// cast as the effect and its shapes say, as it is in the rendered image.
+fn shaded_art(doc: Option<&Document>, n: &Node, fx: &Effect, p: &Value, shapes: &[Profile]) -> Option<ShadowAndSurfaces> {
+    let cast = casts_shadow(&fx.id, p);
+    let faces = material::faces(doc, fx, p, shapes);
+    let (art, built) = surfaces_for(doc, n, &faces.fx, &faces.shapes, cast && !faces.unlit)?;
     // A shadow past the limits draws the source path, as a solid past them does; commands report
     // the error ([`validate_solid_in`]).
-    let shadow = if cast { cast_built(&fx.id, &p, shapes, built) } else { Ok(None) };
+    let shadow = match (cast, faces.unlit) {
+        (false, _) => Ok(None),
+        (true, false) => cast_built(&fx.id, p, shapes, built),
+        (true, true) => cast_shadow(&fx.id, p, shapes),
+    };
     let shadow = match shadow.ok()? {
         Some((caster, settings, cast)) => shadow::scoped_art(n.id, &caster, settings, cast, has_masks(shapes)),
         None => vec![],
@@ -4637,6 +4668,9 @@ fn meshes_within(symbols: Option<&MapSource>, n: &Node, total: &mut usize, limit
 }
 
 #[cfg(test)]
+mod testing;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -4653,3 +4687,6 @@ mod tests_revolve_order;
 
 #[cfg(test)]
 mod tests_material;
+
+#[cfg(test)]
+mod tests_material_faces;

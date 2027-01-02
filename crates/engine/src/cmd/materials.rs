@@ -93,7 +93,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Apply Material",
             [],
             None,
-            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Textured surfaces use Rendered mode → {ids}",
+            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode. An object that can be drawn neither as an image nor with its shaded faces is refused → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image}",
             has_doc,
             apply
         ),
@@ -102,7 +102,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Clear Material",
             [],
             None,
-            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects → {ids}",
+            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects → {ids, warning?: why an object shows its shaded faces in place of the image}",
             has_doc,
             clear
         ),
@@ -448,11 +448,14 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     if surface.as_ref().is_some_and(|surface| surface.maps.values().any(|map| !doc.images.contains_key(&map.key))) {
         return Err(bad(C, "the material is missing a texture"));
     }
+    if let Some(warning) = surface.as_ref().and_then(|surface| effects::rendered::unread_surface_texture(doc, surface)) {
+        return Err(bad(C, warning));
+    }
     let rendered = surface.as_ref().is_some_and(|s| s.base_color.is_some() || !s.maps.is_empty() || s.unlit || s.emissive != [0.0; 3]);
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
     let within = effects::three_d_document(doc, ids.iter().filter_map(|id| doc.node(*id)));
-    for id in ids {
+    for &id in &ids {
         let node = doc.node(id).ok_or(EngineError::NoNode(id))?;
         let found = effect_at(node);
         let (item, index, mut effect, replace) = if let Some((item, index, effect)) = found {
@@ -485,9 +488,16 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        // The effects of a group around the object do not stop its material: the object has it outside them.
+        // The shaded faces show the material too, and a message about a texture is here one about the material of
+        // another fill or stroke. A solid that can't be built stops the edit, and so do shaded faces that can't be
+        // drawn in place of the image.
         if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
-            return Err(bad(C, warning));
+            if !effects::rendered::shows_shaded_faces(&warning) {
+                return Err(bad(C, warning));
+            }
+            if !super::effectcmd::draws_solids(&within, &candidate) {
+                return Err(bad(C, vectorcraft_three_d::TOO_COMPLEX_SOLID));
+            }
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {
             continue;
@@ -509,7 +519,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             Ok(())
         })?;
     }
-    Ok(json!({"ids": changed}))
+    super::effectcmd::with_render_warning(s, &ids, json!({"ids": changed}))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {

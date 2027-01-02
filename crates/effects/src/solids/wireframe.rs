@@ -390,6 +390,17 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     Ok(((out, vec![]), vec![]))
 }
 
+/// The merged parameters `p` of a 3D effect as [`facet_paths`] has them: the edges are those of the faces
+/// that the default material builds in the default environment, whatever the effect's own.
+pub(super) fn edge_params(mut p: Value) -> Value {
+    if let Some(p) = p.as_object_mut() {
+        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
+            p.remove(key);
+        }
+    }
+    p
+}
+
 /// The outlines of the facets effect `fx` builds from `shapes`, as `art_for` builds them: Rotate and
 /// Rotate (Classic) turn every fill and stroke; Extrude & Bevel and Inflate build a solid from each shape's
 /// top fill and from the outline of each stroke. A stroke whose solid is past the limits is left out,
@@ -404,14 +415,7 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
     let single = strokes == WireStrokes::SingleLines;
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
-    let mut p = crate::merged_params(&fx.id, &fx.params);
-    // The edges are those of the faces the default material builds in the default environment,
-    // whatever the effect's own.
-    if let Some(p) = p.as_object_mut() {
-        for key in super::environment::KEYS.into_iter().chain([super::MATERIAL]) {
-            p.remove(key);
-        }
-    }
+    let p = edge_params(crate::merged_params(&fx.id, &fx.params));
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
     let mut out = vec![];

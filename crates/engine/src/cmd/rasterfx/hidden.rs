@@ -26,11 +26,9 @@ impl WrittenHidden {
         Self(WRITTEN.replace(hidden))
     }
 
-    /// For the art of symbols, patterns and placed files: a PDF makes layers of those of the document
-    /// alone, and leaves out hidden layers elsewhere.
+    /// For the art of symbols, patterns and placed files ([`HiddenArtwork::in_resources`]).
     pub(super) fn in_resources() -> Self {
-        let hidden = WRITTEN.get();
-        Self::enter(if hidden == HiddenArtwork::PdfLayers { HiddenArtwork::Omitted } else { hidden })
+        Self::enter(WRITTEN.get().in_resources())
     }
 }
 
@@ -53,12 +51,7 @@ pub(super) fn set_held_artwork(held: HiddenArtwork) {
 
 /// Does the file hold `n`, shown or hidden?
 pub(super) fn written(n: &Node) -> bool {
-    n.visible
-        || match WRITTEN.get() {
-            HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers | HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
-            HiddenArtwork::Included => true,
-        }
+    n.visible || WRITTEN.get().holds(n)
 }
 
 /// What `prepare` makes of `n`. Hidden art that the file holds ([`written`]) is prepared as shown art,

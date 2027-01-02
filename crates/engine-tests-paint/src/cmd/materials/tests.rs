@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
 use vectorcraft_doc::MaterialAlpha;
 use vectorcraft_doc::MaterialMapRole as Role;
-use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_doc::{Appearance, Document, MaterialMap, NodeId, SurfaceMaterial};
 
 use crate::Session;
 
@@ -68,6 +68,181 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
     assert_eq!(painted(&back), rendered, "the applied texture resources survive native save");
     command(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
+}
+
+/// A graphic keeps the object it is mapped on from being drawn as an image. The faces have the average color of the
+/// texture of its material, whether the graphic or the material is added last, and the reply of that command
+/// says why there is no image. Clearing the material brings the color of the object back.
+#[test]
+fn an_object_with_a_mapped_graphic_has_the_color_of_its_material() {
+    let mut colors = vec![];
+    for material_last in [false, true] {
+        let mut s = set_up();
+        let name = import(&mut s);
+        let mark = command(&mut s, "path.create", json!({"d":"M0 0 L8 0 L8 8 L0 8 Z"}))["id"].clone();
+        command(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark]}));
+        let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].clone();
+        command(
+            &mut s,
+            "effect.apply",
+            json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":0,"rotationY":0,"rotationZ":0,"shade":false}}),
+        );
+        let own = painted(&s.doc().unwrap().doc);
+        let mut steps = [("material.apply", json!({"name": name, "ids": [id]})), ("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [id]}))];
+        if material_last {
+            steps.reverse();
+        }
+        let replies = steps.map(|(step, params)| {
+            let before = s.doc().unwrap().history.undo.len();
+            let warning = command(&mut s, step, params)["warning"].clone();
+            (warning, s.doc().unwrap().history.undo.len() - before)
+        });
+        let why = json!(vectorcraft_render::effects::rendered::OPAQUE_ONLY);
+        assert_eq!(replies, [(Value::Null, 1), (why, 1)], "material last: {material_last}");
+        // One half of the texture is red and the other blue, with little green in both.
+        let (left, right) = painted(&s.doc().unwrap().doc);
+        let [red, green, blue, alpha] = left;
+        assert!(left == right && red.abs_diff(blue) <= 1 && green < red / 2 && alpha == 255, "material last: {material_last}, {left:?}, {right:?}");
+        colors.push(left);
+        command(&mut s, "material.clear", json!({"ids": [id]}));
+        assert_eq!(painted(&s.doc().unwrap().doc), own, "material last: {material_last}");
+    }
+    assert_eq!(colors[0], colors[1]);
+}
+
+/// A texture that can't be read stops its material, even when the effect draws shaded faces or is hidden.
+/// The object stays as it is.
+#[test]
+fn a_material_with_a_texture_that_is_no_image_is_refused() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let mark = command(&mut s, "path.create", json!({"d":"M0 0 L8 0 L8 8 L0 8 Z"}))["id"].clone();
+    command(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark]}));
+    let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].clone();
+    let key = s.doc().unwrap().doc.material(&name).unwrap().surface.maps[&Role::BaseColor].key.clone();
+    let mut cut = png();
+    cut.truncate(cut.len() - 20);
+    assert_eq!(vectorcraft_doc::header_size(&cut), Some((8, 4)));
+    for (state, step) in [
+        ("a shape", None),
+        ("an image", Some(("effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"shade":false}})))),
+        ("a mapped graphic", Some(("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [id]})))),
+        ("a later effect too", Some(("effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}})))),
+        ("a hidden 3D effect", Some(("effect.setParams", json!({"ids": [id], "index": 0, "item": null, "visible": false})))),
+    ] {
+        if let Some((step, params)) = step {
+            command(&mut s, step, params);
+        }
+        for (kind, bytes) in [("no image", b"no image".as_slice()), ("cut", cut.as_slice())] {
+            s.edit("Set Up", |d, _| {
+                d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::png(bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            let (original, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let error = s.execute("material.apply", &json!({"name": name, "ids": [id]})).unwrap_err().to_string();
+            assert!(error.contains("texture"), "{state}, {kind}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original), "{state}, {kind}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{state}, {kind}");
+        }
+    }
+}
+
+/// An object that can be drawn neither as an image nor with its shaded faces is refused and stays as it is. The image
+/// shows solid colors only, and the copies of this gradient in the faces pass their limit of 256 MiB. A base color
+/// takes the place of the gradient in the faces, so a material that has one is accepted. An object without a fill or
+/// stroke has nothing to draw, so it takes each material.
+#[test]
+fn a_material_whose_faces_can_not_be_drawn_either_is_refused() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    use vectorcraft_render::effects;
+
+    let mut s = set_up();
+    let corners = (0..200).map(|k| {
+        let (y, x) = (f64::from(k) * std::f64::consts::TAU / 200.0).sin_cos();
+        format!("{} {}", 50.0 + 40.0 * x, 50.0 + 40.0 * y)
+    });
+    let d = format!("M{} Z", corners.collect::<Vec<_>>().join(" L"));
+    let id = NodeId(command(&mut s, "path.create", json!({"d": d}))["id"].as_u64().unwrap());
+    // One copy takes 4 MiB, and each face of the sides has two.
+    let count = (4 << 20) / std::mem::size_of::<GradientStop>();
+    let stops = (0..count).map(|i| GradientStop::new(i as f32 / count as f32, Color::rgb(1.0, 0.0, 0.0))).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    s.edit("Set Up", |doc, _| {
+        doc.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(ramp))];
+        Ok(())
+    })
+    .unwrap();
+    command(&mut s, "material.new", json!({"name": "Unlit", "surface": {"unlit": true}}));
+    command(&mut s, "material.new", json!({"name": "Blue", "surface": {"unlit": true, "baseColor": [0.0, 0.0, 1.0, 1.0]}}));
+    for (name, drawn) in [("Unlit", false), ("Blue", true), ("Unlit", false)] {
+        let (original, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let reply = s.execute("material.apply", &json!({"name": name, "ids": [id.0]}));
+        let now = s.doc().unwrap();
+        if drawn {
+            assert_eq!(reply.unwrap(), json!({"ids": [id.0], "warning": effects::rendered::OPAQUE_ONLY}));
+            let mut faces = Vec::new();
+            effects::solid_art_in(Some(&now.doc), now.doc.node(id).unwrap()).unwrap().walk(&mut |n| {
+                if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first() {
+                    faces.push(f.paint.color().map(|c| c.to_rgb().map(|v| (v * 255.0).round())));
+                }
+            });
+            faces.dedup();
+            assert_eq!(faces, [Some([0.0, 0.0, 255.0])], "each face has the base color of the material");
+            assert_eq!(now.history.undo.len(), undo + 1);
+        } else {
+            let error = reply.unwrap_err().to_string();
+            assert!(error.contains("complex"), "{error}");
+            assert!(std::sync::Arc::ptr_eq(&now.doc, &original));
+            assert_eq!(now.history.undo.len(), undo);
+        }
+    }
+    s.edit("Set Up", |doc, _| {
+        let look = &mut doc.node_mut(id).unwrap().appearance;
+        look.items.clear();
+        look.effects.push(effects::new_effect("path.offsetPath", &json!({"offset": 5})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(command(&mut s, "material.apply", json!({"name": "Unlit", "ids": [id.0]})), json!({"ids": [id.0]}));
+}
+
+/// The fill's 3D effect takes a material although a texture of the stroke's own 3D effect can't be read. The reply
+/// tells of that texture, and the stroke stays as it is.
+#[test]
+fn applying_a_material_warns_about_an_unread_texture_on_the_stroke() {
+    use vectorcraft_render::effects;
+
+    let mut s = set_up();
+    let name = import(&mut s);
+    let id = NodeId(command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap());
+    let broken =
+        SurfaceMaterial { maps: [(Role::BaseColor, MaterialMap { key: "Missing".into(), linear: false })].into(), ..SurfaceMaterial::default() };
+    let fill = effects::new_effect(effects::ROTATE, &json!({"render":{"mode":"rendered"},"shade":false})).unwrap();
+    let mut stroke = fill.clone();
+    stroke.params[effects::MATERIAL] = json!(broken);
+    s.edit("Set Up", |doc, _| {
+        let node = doc.node_mut(id).unwrap();
+        node.appearance = Appearance::default_art().into();
+        node.appearance.items[0].effects_mut().push(fill);
+        node.appearance.items[1].effects_mut().push(stroke.clone());
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap();
+    let warning = effects::rendered::unread_surface_texture(&before.doc, &broken).unwrap();
+    let key = before.doc.material(&name).unwrap().surface.maps[&Role::BaseColor].key.clone();
+    let undo = before.history.undo.len();
+
+    let reply = command(&mut s, "material.apply", json!({"name": name, "ids": [id.0]}));
+    assert_eq!(reply["ids"], json!([id.0]));
+    assert_eq!(reply["warning"], json!(warning));
+    let after = s.doc().unwrap();
+    assert_eq!(after.history.undo.len(), undo + 1);
+    let appearance = &after.doc.node(id).unwrap().appearance;
+    assert_eq!(appearance.items[0].effects()[0].params[effects::MATERIAL]["maps"]["baseColor"]["key"], json!(key));
+    assert_eq!(appearance.items[1].effects().as_slice(), &[stroke]);
 }
 
 #[test]

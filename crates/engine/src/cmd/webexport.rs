@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save for Web",
             [],
             None,
-            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF comment, or a JPEG comment and XMP packet), slices?: all (default)|user|selected|none (one image per slice: images/<slice name>.<ext>; user leaves out the auto slices, none saves one image), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html), outputSettings?: {xhtml?: false (XHTML 1.0 Transitional: lowercase, quoted and closed tags, an alt on every image), tagCase?: lower (default)|upper, attributeCase?: lower (default)|upper, indent?: none (default)|tab|spaces2|spaces4|spaces8, lineEndings?: lf (default)|crlf|cr, encoding?: utf8 (default)|latin1 (other characters become numeric references), comments?: false (mark where the exported image starts and ends), alwaysAlt?: true (an empty alt on images without alternative text), alwaysQuote?: true (false quotes only the attribute values that need it), zeroMargins?: true (no body margins), positions?: inline (default)|id|class (where the CSS that places the slices is), sliceName?: \"\" (a name pattern for the slices without a name of their own; empty: <document>_<number>), fileName?: \"\" (a name pattern for the slice images and the image beside a page; empty: the slice's name, or the page's), imagesFolder?: \"images\" (one folder name; empty: beside the page), pageView?: image (default)|background (the page repeats the whole image as its background, without slices), backgroundImage?: \"\" (a file or URL repeated behind the image or slices), copyBackground?: true (copy that file, at most 64 MB, into the images folder; false refers to it where it is), backgroundColor?: none (default)|matte|white|black|\"#rrggbb\"} (sliceName, fileName and imagesFolder also name sliced images without a page; the rest is for the page. The patterns take the tokens of document.exportForScreens' name: <document>, <name>, <index>, ####, <format>, YYYYMMDD…; <scale> and <suffix> are empty), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written; not one of the settings)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [notes, such as that an image couldn't be decoded and is missing from the image, or that a slice's own HTML could not be written as XHTML and was kept as it is]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). The whole image without a page, or a page without images, is written at path itself. A slice's image goes to images/<slice name>.<ext> even when it is the only one.",
+            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF comment, or a JPEG comment and XMP packet), slices?: all (default)|user|selected|none (one image per slice: images/<slice name>.<ext>; user leaves out the auto slices, none saves one image), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html), outputSettings?: {xhtml?: false (XHTML 1.0 Transitional: lowercase, quoted and closed tags, an alt on every image), tagCase?: lower (default)|upper, attributeCase?: lower (default)|upper, indent?: none (default)|tab|spaces2|spaces4|spaces8, lineEndings?: lf (default)|crlf|cr, encoding?: utf8 (default)|latin1 (other characters become numeric references), comments?: false (mark where the exported image starts and ends), alwaysAlt?: true (an empty alt on images without alternative text), alwaysQuote?: true (false quotes only the attribute values that need it), zeroMargins?: true (no body margins), positions?: inline (default)|id|class (where the CSS that places the slices is), sliceName?: \"\" (a name pattern for the slices without a name of their own; empty: <document>_<number>), fileName?: \"\" (a name pattern for the slice images and the image beside a page; empty: the slice's name, or the page's), imagesFolder?: \"images\" (one folder name; empty: beside the page), pageView?: image (default)|background (the page repeats the whole image as its background, without slices), backgroundImage?: \"\" (a file or URL repeated behind the image or slices), copyBackground?: true (copy that file, at most 64 MB, into the images folder; false refers to it where it is), backgroundColor?: none (default)|matte|white|black|\"#rrggbb\"} (sliceName, fileName and imagesFolder also name sliced images without a page; the rest is for the page. The patterns take the tokens of document.exportForScreens' name: <document>, <name>, <index>, ####, <format>, YYYYMMDD…; <scale> and <suffix> are empty), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written; not one of the settings)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [notes, such as that an image couldn't be decoded and is missing from the image, why a 3D object in Rendered mode is drawn with its shaded faces, or that a slice's own HTML could not be written as XHTML and was kept as it is]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). The whole image without a page, or a page without images, is written at path itself. A slice's image goes to images/<slice name>.<ext> even when it is the only one.",
             has_doc,
             export
         ),
@@ -757,6 +757,20 @@ pub struct WebRender {
     region_warning: Option<&'static str>,
 }
 
+impl WebRender {
+    /// The area of the document that the pixels `[x0, y0, x1, y1]` of the image show. The image has whole
+    /// pixels, so the last ones can end before or past the edge of its region.
+    fn area_of(&self, px: [u32; 4]) -> Rect {
+        let [x0, y0, x1, y1] = px.map(|v| f64::from(v) / self.scale);
+        Rect::new(x0, y0, x1, y1) + self.region.origin().to_vec2()
+    }
+
+    /// The area of the document that the whole image shows.
+    fn shown(&self) -> Rect {
+        self.area_of([0, 0, self.width, self.height])
+    }
+}
+
 /// Draw what `s` exports of `doc` (template layers left out; on white when the document's
 /// background is white; an exported artboard's background color behind its art unless
 /// `include_artboard_fill` is off). With `rich_black`, pure CMYK black is drawn as RGB black
@@ -1356,7 +1370,7 @@ pub fn export_files(
     if cells.is_empty() {
         let name = if html { names.image(stem) } else { format!("{stem}.{}", s.format.ext()) };
         images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes, format });
-        written.push(r.region);
+        written.push(r.shown());
         placed.push((None, Some(name)));
     } else {
         for c in &cells {
@@ -1371,7 +1385,7 @@ pub fn export_files(
             let name = names.slice(doc, c);
             let [x0, y0, x1, y1] = c.px;
             images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes, format });
-            written.push(c.area.rect.intersect(r.region));
+            written.push(r.area_of(c.px));
             placed.push((Some(c), Some(name)));
         }
     }
@@ -1391,7 +1405,7 @@ pub fn export_files(
         files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings), format: "html" });
     }
     files.extend(images);
-    Ok(WebFiles { files, size: (r.width, r.height), drawn: (r.region, r.scale), shown: written, warnings })
+    Ok(WebFiles { files, size: (r.width, r.height), drawn: (r.shown(), r.scale), shown: written, warnings })
 }
 
 // ---------- commands ----------
@@ -1483,7 +1497,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(written_art_warnings(&st.doc, &settings, rich, drawn, &shown, counts));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
-    let warnings: Vec<String> = warnings.into_iter().map(str::to_string).chain(page_warnings).collect();
+    let warnings: Vec<String> = with_shaded_faces(&st.doc, &shown, warnings).into_iter().chain(page_warnings).collect();
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
     let (Some(path), Some(dir)) = (path, dir) else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
@@ -1551,6 +1565,14 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
+/// `warnings`, followed by the reasons why 3D objects in the `written` areas of `doc`, which the images show,
+/// are drawn with their shaded faces ([`super::fileio::note_shaded_faces`]). Without an image there is none.
+fn with_shaded_faces(doc: &Document, written: &[Rect], warnings: Vec<&'static str>) -> Vec<String> {
+    let mut warnings: Vec<String> = warnings.into_iter().map(str::to_string).collect();
+    super::fileio::note_shaded_faces(&doc.without_edit_modes(), Some(written), super::fileio::HeldArt::default(), &mut warnings);
+    warnings
+}
+
 /// Counts of contour fallbacks and brush pieces refused at the stroke limit.
 fn art_counts() -> ((usize, usize), u64) {
     (super::rasterfx::contour_counts(), vectorcraft_brush::strokes_cut())
@@ -1582,13 +1604,11 @@ fn written_art_warnings(
     if found.is_empty() || covered >= region.area() * (1.0 - 1e-9) {
         return found;
     }
-    // A slice ends on a whole pixel.
-    let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
     let doc = &*doc.without_template_sublayers();
     let mut warnings = vec![];
     if contour_warnings(contours).next().is_some() {
-        warnings = super::fileio::contour_warnings_over(doc, &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+        warnings = super::fileio::contour_warnings_over(doc, written, super::fileio::HiddenArtwork::Omitted, |art| {
             draw_area(&mut vectorcraft_render::Renderer::for_pictures(), art, s, rich_black, drawn);
             None
         });
@@ -1602,7 +1622,7 @@ fn written_art_warnings(
             draw_area(&mut renderer, doc, s, rich_black, (area.intersect(region), scale));
             cut_brush_warning(before)
         };
-        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| areas.iter().find_map(cut_in))));
+        warnings.extend(without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| written.iter().find_map(cut_in))));
     }
     warnings
 }
@@ -1810,7 +1830,7 @@ struct Shown {
     /// The images an export writes (0 when they were not counted).
     images: usize,
     /// The export's warnings.
-    warnings: Vec<&'static str>,
+    warnings: Vec<String>,
 }
 
 /// What Save writes with `settings` for the whole image, or for the slice `p.slice` names (1-based,
@@ -1848,22 +1868,22 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     };
     let automatic = slice.is_some_and(|n| cells.iter().any(|c| c.area.number as u64 == n && c.area.id.is_none()));
     warnings.extend(r.region_warning.or(slice_warning.filter(|_| automatic)));
-    let mut written = r.region;
+    let mut written = r.shown();
     let o = match slice {
         Some(n) => {
             let c =
                 cells.iter().find(|c| c.area.number as u64 == n).ok_or_else(|| bad(cmd, format!("no slice {n} in the image (see slice.list)")))?;
-            written = c.area.rect.intersect(r.region);
+            written = r.area_of(c.px);
             let [x0, y0, x1, y1] = c.px;
             optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, settings)
         }
         None => optimize(doc, &r.rgba, r.width, r.height, settings),
     }
     .map_err(|e| bad(cmd, e))?;
-    warnings.extend(written_art_warnings(doc, settings, rich, (r.region, r.scale), &[written], counts));
+    warnings.extend(written_art_warnings(doc, settings, rich, (r.shown(), r.scale), &[written], counts));
     warnings.extend(written_strokes_warning(doc, &[written], uncut_before));
     warnings.extend(long_packet_warning(doc, settings));
-    Ok(Shown { o, images, warnings })
+    Ok(Shown { o, images, warnings: with_shaded_faces(doc, &[written], warnings) })
 }
 
 // ---------- color table files ----------
@@ -2297,15 +2317,16 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         _ => image_cells,
     };
     warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
-    let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
-    warnings.extend(written_art_warnings(doc, &settings, rich, (r.region, r.scale), &written, counts));
-    warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
+    let written: Vec<Rect> = files.iter().map(|px| r.area_of(*px)).collect();
+    warnings.extend(written_art_warnings(doc, &settings, rich, (r.shown(), r.scale), &written, counts));
+    warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;
     warnings.extend(long_packet_warning(doc, &fit.settings));
     Ok(json!({
         "targetBytes": target, "achieved": fit.achieved, "bytes": fit.bytes, "format": fit.settings.format.id(),
-        "settings": fit.settings.shown_json(), "trials": fit.trials, "images": files.len(), "warnings": warnings,
+        "settings": fit.settings.shown_json(), "trials": fit.trials, "images": files.len(),
+        "warnings": with_shaded_faces(doc, &written, warnings),
     }))
 }
 

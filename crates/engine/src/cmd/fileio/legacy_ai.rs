@@ -315,6 +315,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
         incomplete =
             incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &omitted));
+        note_written_faces(&source, hidden, &omitted, &mut enc.warnings);
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     if !incomplete {
@@ -341,6 +342,23 @@ fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> O
     super::super::rasterfx::uncut_strokes_warning(before)?;
     let d = in_one_document(written_art(d, hidden, false));
     super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// Adds to `warnings` why 3D effects draw their shaded faces and not their image in the art of `source`
+/// that its file holds ([`super::export::note_all_shaded_faces`]), without the objects `omitted`, whose
+/// images are left out.
+fn note_written_faces(source: &Document, hidden: HiddenObjects, omitted: &[NodeId], warnings: &mut Vec<String>) {
+    // Taking out what the file does not hold copies the art, so a document without such an effect skips it.
+    if !super::export::holds_rendered_effects(source) {
+        return;
+    }
+    let mut d = source.clone();
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    // The writer leaves out opacity masks and the objects at 0% opacity.
+    let held = super::HeldArt { masks: false, clear: false, ..super::HeldArt::editing_copy() };
+    super::export::note_all_shaded_faces(&in_one_document(written_art(d, hidden, false)), held, warnings);
 }
 
 /// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file

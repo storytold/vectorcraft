@@ -3,13 +3,16 @@
 //! instead of the shaded vector faces. The image lies on the page where the vector faces lie: each
 //! mesh point goes through the projection the effect draws its faces with
 //! ([`vectorcraft_three_d::MeshProjection`]).
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, SurfaceMaterial,
+};
 use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
@@ -31,6 +34,12 @@ pub const GROUP_OPAQUE_ONLY: &str = "Revolve on a group renders opaque members i
 /// The message for a later geometry effect that reshapes paths but leaves images unchanged.
 pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; showing the shaded faces instead";
 
+/// Does `warning` ([`rendered_warning`]) say that the effect draws shaded faces in place of its image,
+/// including when a texture can't be read? The other warnings are about a solid that can't be built.
+pub fn shows_shaded_faces(warning: &str) -> bool {
+    [TOO_LARGE, OPAQUE_ONLY, GROUP_OPAQUE_ONLY, PATHS_ONLY, material_textures::INVALID].contains(&warning)
+}
+
 /// Do any visible effects reshape paths without also reshaping images in `reshape_leaves`?
 pub fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| {
@@ -41,36 +50,86 @@ pub fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
     })
 }
 
-/// Why a visible 3D effect in rendered mode on `n` draws shaded faces instead of an image.
-/// Messages are English, to be translated when displayed. `None` when no rendered effect falls back.
+/// Why a visible 3D effect in rendered mode on `n`, as `doc` draws it, draws shaded faces instead of an image.
+/// A fill that Don't Fill Open Paths leaves out does not count. Messages are English, to be translated when
+/// displayed. `None` when no rendered effect falls back.
 pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
-    // A hidden object, or one in a hidden group or layer, draws no faces for the effects around it.
-    let faces = || renders(n) && doc.is_visible(n.id) && crate::group::has_paths_only_effects_around(doc, n);
-    own_rendered_warning(doc, n).or_else(|| faces().then(|| PATHS_ONLY.into()))
+    let n = &*if doc.hides_open_fill_of(n.id) { doc.with_open_fills_hidden_in(n) } else { Cow::Borrowed(n) };
+    own_rendered_warning(doc, n).or_else(|| reshaped_by_groups(doc, n))
+}
+
+/// Every reason why a visible 3D effect in rendered mode on `n` draws shaded faces, each once and that of
+/// [`rendered_warning`] first. Fills and strokes with a 3D effect of their own can have different ones, and the
+/// effects of the groups and layers around `n` can add one. Every fill of `n` counts: give the object of
+/// [`Document::with_open_fills_hidden`] to leave out those that are not drawn.
+pub fn rendered_warnings(doc: &vectorcraft_doc::Document, n: &Node) -> Vec<String> {
+    let mut warnings = vec![];
+    let mut add = |warning: Option<String>| {
+        if let Some(warning) = warning
+            && !warnings.contains(&warning)
+        {
+            warnings.push(warning);
+        }
+    };
+    let rows: Vec<&AppearanceItem> = rendered_rows(n, super::builds_revolve(n)).map(|(row, _, _)| row).collect();
+    if rows.len() > 1 {
+        add(unread_texture(doc, n));
+        let mut one = n.clone();
+        for row in rows {
+            one.appearance.items = vec![row.clone()];
+            add(own_rendered_warning(doc, &one));
+        }
+    } else {
+        add(own_rendered_warning(doc, n));
+    }
+    add(reshaped_by_groups(doc, n));
+    warnings
+}
+
+/// Why the effects of a group or layer around `n` in `doc` have its 3D effects in rendered mode draw shaded
+/// faces: [`PATHS_ONLY`]. A hidden object, or one in a hidden group or layer, draws none for them.
+fn reshaped_by_groups(doc: &Document, n: &Node) -> Option<String> {
+    (renders(n) && doc.is_visible(n.id) && crate::group::has_paths_only_effects_around(doc, n)).then(|| PATHS_ONLY.into())
 }
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
-/// none does. A hidden member, and one in a hidden group or layer, draws nothing and does not count. An
-/// object in the linked opacity mask of a member counts as well: every geometry effect of a group or layer
-/// around the member has the mask show its faces. So does one in the mask of `n` itself, an object of any
-/// kind, for the groups and layers around `n`.
+/// none does. A member that is hidden or at 0% opacity, and one in such a group or layer, draws nothing and
+/// does not count. An object in a symbol instance counts when a path-only effect reshapes the placed art. An
+/// object in the linked opacity mask of a member counts for every geometry effect around the member. So does one
+/// in the mask of `n` itself for the groups and layers around `n`.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
-    fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
-        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
+    members_rendered_warning_in(doc, n, true)
+}
+
+/// [`members_rendered_warning`] for a file that holds opacity mask art only when `masks` is true.
+pub fn members_rendered_warning_in(doc: &Document, n: &Node, masks: bool) -> Option<String> {
+    fn draws_faces(doc: &Document, n: &Node, masks: bool) -> bool {
+        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0);
         shown.any(|c| {
             renders(c) && crate::group::has_paths_only_effects_around(doc, c)
-                || crate::group::mask_shows_faces(doc, c, renders)
-                || draws_faces(doc, c)
+                || crate::group::instance_shows_faces(doc, c, renders, masks)
+                || masks && crate::group::mask_shows_faces(doc, c, renders)
+                || draws_faces(doc, c, masks)
         })
     }
     let holds_members = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let faces = || crate::group::mask_shows_faces(doc, n, renders) || holds_members && draws_faces(doc, n);
+    let faces = || {
+        masks && crate::group::mask_shows_faces(doc, n, renders)
+            || crate::group::instance_shows_faces(doc, n, renders, masks)
+            || holds_members && draws_faces(doc, n, masks)
+    };
     (doc.is_visible(n.id) && faces()).then(|| PATHS_ONLY.into())
 }
 
+/// Can an effect of a group or layer around `n`, a symbol instance or an object with a linked opacity mask, have
+/// `n` drawn with the shaded faces of a 3D effect in rendered mode? Those in opacity masks count with `masks`.
+pub fn places_rendered_members(doc: &Document, n: &Node, masks: bool) -> bool {
+    n.visible && crate::group::places_faces(doc, n, renders, masks)
+}
+
 /// Does `n` or a visible fill or stroke of it have a visible 3D effect in rendered mode?
-fn renders(n: &Node) -> bool {
+pub fn renders(n: &Node) -> bool {
     let rendered = |fx: &vectorcraft_doc::Effect| fx.visible && crate::renders_image(fx);
     n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(rendered))
 }
@@ -79,7 +138,7 @@ fn renders(n: &Node) -> bool {
 pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
     match image_plan(n, super::builds_revolve(n)) {
         ImagePlan::None => false,
-        ImagePlan::One => doc.is_none_or(|d| own_rendered_warning(d, n).is_none()),
+        ImagePlan::One => doc.is_none_or(|d| check_warning(d, n).is_none()),
         ImagePlan::SeveralRows => true,
     }
 }
@@ -97,34 +156,44 @@ enum ImagePlan {
 /// With `revolves` they are those of the art that Revolve builds, otherwise those of the art that Extrude &
 /// Bevel, Inflate or Rotate builds.
 fn image_plan(n: &Node, revolves: bool) -> ImagePlan {
-    let index = |effects: &[Effect]| {
-        if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
-    };
     let renders = |effects: &[Effect], at: usize| crate::renders_image(&effects[at]) && !reshapes_paths_only(&effects[at + 1..]);
     let own = &n.appearance.effects;
-    if let Some(at) = index(own) {
+    if let Some(at) = built_effect(own, revolves) {
         return if renders(own, at) { ImagePlan::One } else { ImagePlan::None };
     }
 
-    // A fill or stroke that paints nothing makes no art, except on a symbol instance, where its effects go
-    // on the fills or strokes of the symbol's art.
-    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
-    let drawn = |i: &vectorcraft_doc::AppearanceItem| if instance { i.visible() } else { crate::paints(i) };
-    let rendered_rows = n.appearance.items.iter().filter(|i| drawn(i)).filter_map(|i| {
-        let effects = i.effects();
-        let at = index(effects)?;
-        crate::renders_image(&effects[at]).then_some(&effects[at + 1..])
-    });
     // The warning covers the whole object, so it decides only when exactly one row uses Rendered.
     // Count all rendered rows, including rows with a later path-only effect.
     let mut can_make_image = false;
-    for (row, later) in rendered_rows.enumerate() {
+    for (row, (_, _, later)) in rendered_rows(n, revolves).enumerate() {
         can_make_image = can_make_image || !reshapes_paths_only(later);
         if can_make_image && row > 0 {
             return ImagePlan::SeveralRows;
         }
     }
     if can_make_image { ImagePlan::One } else { ImagePlan::None }
+}
+
+/// The place in `effects` of the 3D effect that builds their art: Revolve with `revolves`, otherwise Extrude &
+/// Bevel, Inflate or Rotate.
+fn built_effect(effects: &[Effect], revolves: bool) -> Option<usize> {
+    if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
+}
+
+/// The fills and strokes of `n` that draw a 3D effect of their own in rendered mode ([`built_effect`]), each
+/// with that effect and the effects after it. None when the object itself has a 3D effect, which is then
+/// the only one drawn.
+fn rendered_rows(n: &Node, revolves: bool) -> impl Iterator<Item = (&AppearanceItem, &Effect, &[Effect])> {
+    // A fill or stroke that paints nothing makes no art, except on a symbol instance, where its effects go
+    // on the fills or strokes of the symbol's art.
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let drawn = move |i: &AppearanceItem| if instance { i.visible() } else { crate::paints(i) };
+    let items = if built_effect(&n.appearance.effects, revolves).is_none() { n.appearance.items.as_slice() } else { &[] };
+    items.iter().filter(move |i| drawn(i)).filter_map(move |i| {
+        let effects = i.effects();
+        let at = built_effect(effects, revolves)?;
+        crate::renders_image(&effects[at]).then_some((i, &effects[at], &effects[at + 1..]))
+    })
 }
 
 /// Does `n` have a visible color adjustment on the object itself?
@@ -182,6 +251,27 @@ fn recolored_source(doc: Option<&Document>, n: &Node, revolves: bool) -> Option<
 
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.
 pub fn own_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
+    unread_texture(doc, n).or_else(|| check_warning(doc, n))
+}
+
+/// The message for a texture of the library surface `surface` that can't be read from the images of `doc`.
+pub fn unread_surface_texture(doc: &Document, surface: &SurfaceMaterial) -> Option<String> {
+    material_textures::unread(Some(doc), surface)
+}
+
+/// The first unread texture of the Rendered effects that draw `n`.
+fn unread_texture(doc: &Document, n: &Node) -> Option<String> {
+    let revolves = super::builds_revolve(n);
+    let own = &n.appearance.effects;
+    let unread = |fx: &Effect| super::material::unread_texture(doc, fx);
+    if let Some(at) = built_effect(own, revolves) {
+        return crate::renders_image(&own[at]).then(|| unread(&own[at])).flatten();
+    }
+    rendered_rows(n, revolves).find_map(|(_, fx, _)| unread(fx))
+}
+
+/// The reason the check build gives, without decoding textures.
+fn check_warning(doc: &Document, n: &Node) -> Option<String> {
     if !renders(n) {
         return None;
     }
@@ -1237,8 +1327,7 @@ fn image_key(
 /// nothing), at any opacity and in any blending mode, with no member's opacity mask or blending
 /// mode applying to them (`masked`)? Otherwise the effect draws its shaded faces, which keep
 /// gradients, patterns, mapped graphics and masks.
-pub(crate) fn takes<'a>(items: impl IntoIterator<Item = &'a vectorcraft_doc::AppearanceItem>, masked: bool) -> bool {
-    use vectorcraft_doc::AppearanceItem;
+pub(crate) fn takes<'a>(items: impl IntoIterator<Item = &'a AppearanceItem>, masked: bool) -> bool {
     !masked
         && items.into_iter().all(|i| match i {
             AppearanceItem::Fill(f) => matches!(f.paint, Paint::Solid { .. } | Paint::None),

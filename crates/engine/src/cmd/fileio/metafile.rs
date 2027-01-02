@@ -119,7 +119,7 @@ pub(super) fn encode_flattening(
     enc.add_warnings(blends_lost.then_some(BLENDS_LOST));
     enc.metafile_changes_look |= blends_lost;
     enc.areas = Some(regions);
-    enc.held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true };
+    enc.held = super::HeldArt { masks: false, tiles: kind == Kind::Emf, ..super::HeldArt::with_hidden(hidden) };
     Ok(enc)
 }
 
