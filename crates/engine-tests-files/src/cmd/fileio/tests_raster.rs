@@ -803,10 +803,10 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
         let second = s.doc().unwrap().doc.artboards[1].rect;
         s.execute("paint.setStroke", &json!({"none": true})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 16})).unwrap();
         let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
-        // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+        // The group's Grain draws the 40,000 × 16 pixel image, wider than the band limit.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
         // The group becomes a symbol's art, placed on the second artboard only.
@@ -1071,10 +1071,10 @@ fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for
         let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
 
-        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 16})).unwrap();
         let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
-        // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+        // The group's Grain draws the 40,000 × 16 pixel image, wider than the band limit.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
         // The group becomes a symbol's art, placed on the second artboard only.
@@ -1167,10 +1167,10 @@ fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
     let mut s = session(1100.0, 80.0, 1);
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 16})).unwrap();
     let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
     s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
-    // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+    // The group's Grain draws the 40,000 × 16 pixel image, wider than the band limit.
     let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
     let fallbacks = |s: &mut Session, p: Value| {
