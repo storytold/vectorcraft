@@ -614,6 +614,12 @@ fn fitted_stops(stops: Vec<(f32, Color, f32)>, kind: GradientKind) -> Vec<(f32, 
     Gradient::new(GradientKind::Linear, stops).fitted(most).stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect()
 }
 
+/// Whether a part of `g` is see-through: one of the stops that it reaches
+/// ([`vectorcraft_color::Gradient::reached_stops`]) is below 100% opacity. The stops of a part at 0% count too.
+fn reached_stops_fade(g: &vectorcraft_color::Gradient) -> bool {
+    g.stops.iter().zip(g.reached_stops()).any(|(s, reached)| reached && s.opacity < 1.0)
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -925,19 +931,21 @@ impl Exporter<'_> {
     /// are see-through. `None` for one with ink, a contour gradient, and one that the document's mode writes
     /// in RGB.
     pub(super) fn gradient_without_ink(&self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
-        if g.contour().is_some() || self.prints_spot(&g.gradient) {
+        if g.contour().is_some() {
             return None;
         }
         let cmyk = |c: &Color| matches!(c, Color::Cmyk { .. });
         let points = g.freeform.as_ref().map(|f| &f.points).filter(|_| g.gradient.kind == GradientKind::Freeform && g.has_freeform_points());
         let (inkless, inks, fades) = match points {
+            // The points are drawn in place of the stops and link to no swatch.
             Some(points) => (points.iter().all(|p| paper(&p.color)), points.iter().any(|p| cmyk(&p.color)), points.iter().any(|p| p.opacity < 1.0)),
+            None if self.prints_spot(&g.gradient) => return None,
             None => {
                 let stops = &g.gradient.stops;
                 let drawn = g.gradient.drawn_stops();
                 let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| !draws || self.inkless_stop(s));
                 let inks = stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color));
-                (inkless && !stops.is_empty(), inks, stops.iter().any(|s| s.opacity < 1.0))
+                (inkless && !stops.is_empty(), inks, reached_stops_fade(&g.gradient))
             }
         };
         // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
@@ -950,7 +958,7 @@ impl Exporter<'_> {
     /// of each stop. It sets every process plate, with a warning where the inks below should blend with
     /// themselves ([`Self::inkless_blends`]), as they do through a soft mask ([`Self::without_ink`]).
     fn fading_cover(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
-        if !g.stops.iter().any(|s| s.opacity < 1.0) {
+        if !reached_stops_fade(g) {
             return None;
         }
         let color = self.inkless_cover()?;
@@ -1024,9 +1032,9 @@ impl Exporter<'_> {
     }
 
     /// Warn when what is drawn now covers spot inks ([`Self::covered_spots`]), for paint that doesn't name
-    /// them.
+    /// them. Art that shows nothing ([`Exporter::unseen_art`]) covers none.
     fn warn_covered_spots(&mut self) {
-        if !self.covered_spots().is_empty() {
+        if !self.unseen_art && !self.covered_spots().is_empty() {
             self.warn(COVERED_SPOTS_SHOW);
         }
     }
@@ -1155,6 +1163,7 @@ impl Exporter<'_> {
     /// 8.6.7). A PDF/A file holds no such space.
     fn every_plate_color(&mut self, c: &Color) -> krilla::color::Color {
         let page = self.page_color(c);
+        let page = self.gray_ink(page);
         if let Color::Cmyk { c, m, y, k } = page
             && self.calculators
             && let Some(inks) = self.every_plate_inks([c, m, y, k])
@@ -1273,9 +1282,10 @@ impl Exporter<'_> {
 
     /// Warn when an overprinting gradient knocks out. For gradients drawn as images or slices
     /// or in a clipped area, fill or stroke opacity below 100% opens a transparency group.
-    /// Stop opacity applies through a soft mask on the paint itself (ISO 32000-1, 11.7.4).
+    /// Stop opacity applies through a soft mask on the paint itself (ISO 32000-1, 11.7.4). Art that shows
+    /// nothing ([`Exporter::unseen_art`]) loses no overprint.
     pub(super) fn warn_gradient_knocks_out(&mut self) {
-        if self.keeps_inks_below() {
+        if !self.unseen_art && self.keeps_inks_below() {
             self.warn(if self.out.standard == Standard::PdfA2b { PDFA_KNOCKS_OUT } else { GRADIENTS_KNOCK_OUT });
         }
     }
@@ -2024,7 +2034,7 @@ impl Exporter<'_> {
                     Color::Rgb { .. } | Color::Lab { .. } => {
                         let separated = matches!(s.color, Color::Rgb { .. } | Color::Lab { .. });
                         written.separated |= separated;
-                        written.kept |= !separated;
+                        written.kept |= cmyk;
                         v = self.out.cmyk(&s.color, self.intent);
                     }
                 },
@@ -2244,7 +2254,12 @@ impl Exporter<'_> {
                 s.count_resources(1);
                 // PDF shadings omit intervals with matching offsets. Keep the outside colors
                 // in separate constant intervals so the shading extends them past the vector.
-                let padded = g.with_hard_padding(bounds, 1e-5);
+                // Near the largest coordinate the intervals can reach past it. The gradient is then written
+                // without them.
+                let fits = |g: &vectorcraft_color::GradientPaint| {
+                    shading_reach(g.gradient.kind, &g.resolve(bounds)).is_none_or(|(frame, reach)| writable(s, space * frame, reach))
+                };
+                let padded = g.with_hard_padding(bounds, 1e-5).filter(fits);
                 let g = padded.as_ref().unwrap_or(g);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
@@ -2399,7 +2414,12 @@ impl Exporter<'_> {
                         for s in &mut gradient.stops {
                             s.color = self.ink_color(&s.color);
                         }
-                        Some(self.covering_color(&average_color(&gradient), true).into())
+                        let average = average_color(&gradient);
+                        // Only a DeviceN color names the covered spot inks ([`Self::every_plate_color`]).
+                        if !self.calculators || !matches!(self.page_color(&average), Color::Cmyk { .. }) {
+                            self.warn_covered_spots();
+                        }
+                        Some(self.covering_color(&average, true).into())
                     }
                 }
             }
@@ -3384,11 +3404,12 @@ impl Exporter<'_> {
                 self.warn_gradient_knocks_out();
             }
             if !self.covered_spots().is_empty() {
-                let converted = convert.map(|p| p.convert(&inks).0);
-                if convert.is_none_or(|pixels| pixels.keeps_inks())
-                    && let Some(image) = self.covering_image(converted.as_deref().unwrap_or(&inks), &alpha, (width, height))
-                {
-                    return Some(image);
+                // The pixels are converted here only for an image that can name the covered inks.
+                if self.calculators && convert.is_none_or(|pixels| pixels.keeps_inks()) {
+                    let converted = convert.map(|p| p.convert(&inks).0);
+                    if let Some(image) = self.covering_image(converted.as_deref().unwrap_or(&inks), &alpha, (width, height)) {
+                        return Some(image);
+                    }
                 }
                 self.warn_covered_spots();
             }
@@ -3764,6 +3785,64 @@ mod tests {
         assert_eq!(fitted.len(), MAX_SWEEP_STOPS);
         assert_eq!((fitted[0], fitted[MAX_SWEEP_STOPS - 1]), (stops[0], stops[200]));
         assert!(fitted.contains(&stops[40]), "the corner: {fitted:?}");
+    }
+
+    /// Where the colors of a print job are made in the document's inks and then converted to RGB, a CMYK stop beside a
+    /// spot ink counts as kept in its inks, an RGB one as separated, and a gray one, which is black ink, as neither.
+    #[test]
+    fn only_cmyk_stops_count_as_kept_beside_a_spot_ink() {
+        use vectorcraft_color::{Gradient, GradientStop};
+        let doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        let output = crate::OutputSettings {
+            conversion: crate::ColorConversion::Destination,
+            destination: vectorcraft_color::cms::SRGB.into(),
+            ..Default::default()
+        };
+        let settings = crate::PdfSettings { output, ..Default::default() };
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.out = std::sync::Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+        exporter.ink_colors = true;
+        for (case, color, want) in [
+            ("gray", Color::gray(0.5), (false, false)),
+            ("CMYK", Color::cmyk(0.6, 0.0, 0.0, 0.0), (true, false)),
+            ("RGB", Color::rgb(0.2, 0.7, 0.4), (false, true)),
+        ] {
+            assert!(matches!(exporter.output_color(&color), Color::Rgb { .. }), "{case} is converted");
+            let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, color)]);
+            let Ok((_, written)) = exporter.stop_process_inks(&gradient, &[true], true) else { panic!("{case} has no inks") };
+            assert_eq!((written.kept, written.separated), want, "{case}");
+        }
+    }
+
+    /// The average color that stands in for a gradient without a shading sets the plates of the spot inks it
+    /// covers only in a DeviceN space, which an RGB color and a PDF/A file have none of. Without one the inks
+    /// print through it, with a warning.
+    #[test]
+    fn an_average_color_that_can_not_name_the_covered_inks_gives_a_warning() {
+        use vectorcraft_color::{Gradient, GradientStop, Swatch};
+        let (red, cyan) = (Color::rgb(1.0, 0.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let (rgb, cmyk) = (vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk);
+        let (plain, pdf_a) = (crate::Standard::default(), crate::Standard::PdfA2b);
+        for (case, mode, standard, color, warns) in
+            [("RGB", rgb, plain, red, true), ("RGB in a CMYK document", cmyk, plain, red, false), ("PDF/A", cmyk, pdf_a, cyan, true)]
+        {
+            let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+            doc.color_mode = mode;
+            doc.swatches.push(Swatch { name: "Under".into(), paint: Paint::solid(cyan), global: true, spot: true });
+            let settings = crate::PdfSettings { standard, ..Default::default() };
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.overprint = true;
+            exporter.cover_spots(Some(["Under".to_owned()].into()));
+            let mut pdf = krilla::Document::new();
+            let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let surface = Surface::page(page.surface(), 100.0);
+            let gradient = Gradient::new(GradientKind::Diamond, vec![GradientStop::new(0.0, color), GradientStop::new(1.0, color)]);
+            let fill = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(gradient)));
+            assert!(exporter.paint(&surface, &fill, Rect::new(0.0, 0.0, 100.0, 100.0)).is_some(), "{case}");
+            surface.finish();
+            page.finish();
+            assert_eq!(exporter.warnings.iter().any(|w| w == COVERED_SPOTS_SHOW), warns, "{case}: {:?}", exporter.warnings);
+        }
     }
 
     /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
