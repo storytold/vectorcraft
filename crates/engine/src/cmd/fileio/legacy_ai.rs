@@ -1070,12 +1070,59 @@ impl FlattenBudget {
         Self { work, pixels }
     }
 
+    fn too_much(cmd: &str, kind: &str) -> EngineError {
+        bad(cmd, format!("too much {kind} to flatten for a legacy .ai file: save as another format or flatten the transparency first"))
+    }
+
     fn check_flatten_work(cmd: &str, left: &mut usize, count: usize, each: usize, kind: &str) -> Result<()> {
-        *left = count.checked_mul(each).and_then(|cost| left.checked_sub(cost)).ok_or_else(|| {
-            bad(cmd, format!("too much {kind} to flatten for a legacy .ai file: save as another format or flatten the transparency first"))
-        })?;
+        *left = count.checked_mul(each).and_then(|cost| left.checked_sub(cost)).ok_or_else(|| Self::too_much(cmd, kind))?;
         Ok(())
     }
+}
+
+/// Count the work of a full prefix, including guides visited by `up_to`, opacity masks,
+/// and the art drawn by plain and nested symbol instances. Memoize shared subtrees and
+/// definitions, but charge each use. Stop as soon as a full prefix cannot fit, without
+/// expanding symbols or traversing their reused subtrees again.
+fn flatten_nodes(d: &Document, limit: usize) -> Option<usize> {
+    struct Count<'a> {
+        symbols: HashMap<&'a str, &'a Node>,
+        // A pending entry is a cycle, which must not recurse indefinitely.
+        memo: HashMap<*const Node, Option<usize>>,
+        limit: usize,
+    }
+
+    impl<'a> Count<'a> {
+        fn node(&mut self, n: &'a Node, depth: usize) -> Option<usize> {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 {
+                return None;
+            }
+            let key = std::ptr::from_ref(n);
+            if let Some(&count) = self.memo.get(&key) {
+                return count;
+            }
+            self.memo.insert(key, None);
+            let symbol = match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => self.symbols.get(symbol.as_str()).copied(),
+                _ => None,
+            };
+            let mask = n.extras().mask.as_ref().map(|mask| mask.art.as_ref());
+            let mut total = 1usize;
+            for child in n.children().into_iter().flatten().map(Arc::as_ref).chain(mask).chain(symbol) {
+                total = total.checked_add(self.node(child, depth + 1)?).filter(|&total| total <= self.limit)?;
+            }
+            self.memo.insert(key, Some(total));
+            Some(total)
+        }
+    }
+
+    // As the renderer does, keep the first definition of each name.
+    let mut symbols = HashMap::new();
+    for symbol in &d.symbols {
+        symbols.entry(symbol.name.as_str()).or_insert(symbol.art.as_ref());
+    }
+    let mut count = Count { symbols, memo: HashMap::new(), limit };
+    d.layers.iter().try_fold(0usize, |total, layer| total.checked_add(count.node(layer, 1)?).filter(|&total| total <= limit))
 }
 
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
@@ -1088,8 +1135,10 @@ fn flatten_images(
     mut fonts: Option<&mut BTreeSet<UsedFont>>,
     budget: &mut FlattenBudget,
 ) -> Result<()> {
-    // Rendering each prefix visits opacity-mask art as well as the layer tree.
-    let nodes = d.layers.iter().fold(0usize, |total, layer| total.saturating_add(layer.count_with_masks()));
+    if images.is_empty() {
+        return Ok(());
+    }
+    let nodes = flatten_nodes(d, budget.work / images.len()).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
     FlattenBudget::check_flatten_work(cmd, &mut budget.work, images.len(), nodes, "object work")?;
     let src = d.clone();
     for &(at, id) in images {
@@ -1395,6 +1444,85 @@ mod flatten_budget_tests {
         assert!(d.node(image_id).is_some(), "budget rejection precedes removal");
         // The two additional nodes form the mask root and its drawn path.
         flatten(&mut d, 5).unwrap();
+    }
+
+    fn instance(d: &mut Document, name: &str) -> Node {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+    }
+
+    fn symbol(d: &mut Document, name: &str, art: Node) {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_nested_symbol_instances_and_guides() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::Appearance;
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let path = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        symbol(&mut d, "inner", path);
+        let inner = instance(&mut d, "inner");
+        let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+        symbol(&mut d, "outer", outer);
+        for idx in 0..2 {
+            let placed = instance(&mut d, "outer");
+            d.insert(Some(layer), idx, placed).unwrap();
+        }
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 2, image).unwrap();
+        let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 12., artboard: None, angle: 0. });
+        d.insert(Some(layer), 3, guide).unwrap();
+
+        // Layer, image, guide and two instances each of outer(group, inner instance, path).
+        assert_eq!(flatten_nodes(&d, 11), Some(11));
+        assert_eq!(flatten_nodes(&d, 10), None, "the ruler guide still costs a visit");
+        let error = encode_with_budget(
+            "document.save",
+            super::super::format("ai").unwrap(),
+            &d,
+            &json!({"aiVersion": "7"}),
+            LinkBase::file(None),
+            FlattenBudget::new(5, 10_000),
+        )
+        .err()
+        .expect("the plain instances exceed the flattening work limit")
+        .to_string();
+        assert!(error.contains("object work"), "{error}");
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        let error = flatten_images("document.save", &mut d.clone(), &images, None, &mut FlattenBudget::new(5, 10_000)).unwrap_err().to_string();
+        assert!(error.contains("object work"), "{error}");
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(11, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_refuses_cyclic_and_explosive_symbol_counts() {
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let leaf = Node::group(d.alloc_id(), vec![]);
+        symbol(&mut d, "S0", leaf);
+        for level in 1..30 {
+            let previous = format!("S{}", level - 1);
+            let first = instance(&mut d, &previous);
+            let second = instance(&mut d, &previous);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+            symbol(&mut d, &format!("S{level}"), group);
+        }
+        let placed = instance(&mut d, "S29");
+        d.insert(Some(layer), 0, placed).unwrap();
+        assert_eq!(flatten_nodes(&d, 100_000), None, "a compact graph can contain too much expanded art");
+
+        // A cycle is invalid as drawn art. The count must refuse, not follow it forever.
+        let cyclic = instance(&mut d, "S29");
+        d.symbols[29].art = Arc::new(cyclic);
+        assert_eq!(flatten_nodes(&d, 100_000), None);
     }
 
     #[test]
