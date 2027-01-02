@@ -4863,15 +4863,31 @@ fn bitmap_placement_warning_uses_the_whole_bitmap_admissions_and_selected_tiles(
         "scaling": "tileFull", "autoRotate": false,
         "advanced": {"printAsBitmap": true, "bitmapResolution": 72}
     });
-    for (tile, expected) in [("1", 0), ("2", 1)] {
-        let mut settings = settings.clone();
-        settings["tileRange"] = json!(tile);
-        let before = vectorcraft_render::refused_placed_expansions();
-        let result = host.execute("file.print", &json!({"format": "pdf", "settings": settings})).unwrap();
-        assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the whole bitmap reaches the placement limit");
-        assert_eq!(result["pages"], 1);
-        assert!(!result["dataBase64"].as_str().unwrap().is_empty());
-        let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
-        assert_eq!(count, expected, "tile {tile}: {}", result["warnings"]);
+    for ignore_artboards in [false, true] {
+        if ignore_artboards {
+            // At 72 ppi an artwork height of 300.25 pt becomes a 301-pixel
+            // image. With artboards ignored, this changes the final sheet area.
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let background = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 1200.0, 300.25)),
+                Appearance::basic(Paint::solid(Color::rgb8(220, 220, 220)), Paint::None, 0.0),
+            );
+            d.insert(Some(d.layers[0].id), 0, background).unwrap();
+        }
+        for (tile, expected) in [("1", 0), ("2", 1)] {
+            let mut settings = settings.clone();
+            settings["tileRange"] = json!(tile);
+            if ignore_artboards {
+                settings["artboards"] = json!("ignore");
+            }
+            let before = vectorcraft_render::refused_placed_expansions();
+            let result = host.execute("file.print", &json!({"format": "pdf", "settings": settings})).unwrap();
+            assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "the whole bitmap reaches the placement limit");
+            assert_eq!(result["pages"], 1);
+            assert!(!result["dataBase64"].as_str().unwrap().is_empty());
+            let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+            assert_eq!(count, expected, "tile {tile}, ignore artboards {ignore_artboards}: {}", result["warnings"]);
+        }
     }
 }

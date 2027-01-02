@@ -3269,3 +3269,76 @@ fn pdf13_placement_refusal_warning_follows_the_written_artboards() {
         assert_eq!(count, expected, "only written affected art must warn: {}", result["warnings"]);
     }
 }
+
+/// Raster effects prepared in definition-local coordinates must report their
+/// nested-placement refusals on the artboard where the definition is actually
+/// used, not the artboard at the definition's own origin.
+#[test]
+fn vector_exports_scope_nested_placement_refusals_to_translated_definitions() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+    use vectorcraft_doc::Symbol;
+
+    for symbol in [true, false] {
+        let kind = if symbol { "symbol" } else { "placed-file" };
+        let dir = Folder::new(&format!("nested-placement-translated-{kind}"));
+        let mut host = nested_placements_on_second_artboard(&dir);
+        let mut group = {
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let id = d.layers[0].children().unwrap()[1].id;
+            d.remove(id).unwrap()
+        };
+        // Keep the same external card links, but put the children back in
+        // local coordinates so the containing definition moves them.
+        for card in Arc::make_mut(&mut group).children_mut().unwrap() {
+            let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(card).kind else { panic!("a placed card") };
+            p.xf = Affine::translate((-1000.0, 0.0)) * p.xf;
+        }
+        if symbol {
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            d.symbols.push(Symbol { name: "Shadowed cards".into(), art: group, dynamic: false });
+            let instance =
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Shadowed cards".into(), xf: Affine::translate((1000.0, 0.0)) });
+            d.insert(Some(d.layers[0].id), 1, instance).unwrap();
+        } else {
+            let NodeKind::PlacedDocument(card) = &group.children().unwrap()[0].kind else { panic!("a placed card") };
+            let card_key = card.key.clone();
+            let mut source = host.doc().unwrap().doc.as_ref().clone();
+            source.artboards.truncate(1);
+            let rectangle = source.layers[0].children().unwrap()[0].id;
+            source.remove(rectangle).unwrap();
+            source.insert(Some(source.layers[0].id), 0, Arc::unwrap_or_clone(group)).unwrap();
+            // Save beside leaf.vectorcraft and card.vectorcraft so relative
+            // links, as well as the original absolute links, remain readable.
+            let file = dir.file("shadowed-cards.vectorcraft");
+            write(&file, &vectorcraft_format::save_file(&source));
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            d.images.remove(&card_key);
+            let id = place(&mut host, &file);
+            let d = Arc::make_mut(&mut host.doc_mut().unwrap().doc);
+            let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed definition") };
+            p.xf = Affine::translate((1000.0, 0.0)) * p.xf;
+        }
+
+        let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
+        for (range, expected) in [("1", 0), ("2", 1)] {
+            for (command, params) in [
+                ("document.export", json!({"format": "emf", "range": range})),
+                ("document.exportPdf", json!({"range": range, "preserveEditing": false})),
+            ] {
+                let before = vectorcraft_render::refused_placed_expansions();
+                let result = host.execute(command, &params).unwrap();
+                if expected == 1 {
+                    assert_ne!(
+                        vectorcraft_render::refused_placed_expansions(),
+                        before,
+                        "{kind} {command}: the written definition reaches the drawing limit"
+                    );
+                }
+                assert!(!decode(&result).is_empty());
+                let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
+                assert_eq!(count, expected, "{kind} {command} artboard {range}: {}", result["warnings"]);
+            }
+        }
+    }
+}

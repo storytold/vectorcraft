@@ -584,7 +584,14 @@ impl FlattenReport {
         // A pattern can have the name of a symbol.
         (self.defining, self.keeps_parts) = (true, symbol && self.overridden_symbols.contains(name));
         let around = std::mem::replace(&mut self.definition, definition);
-        let made = if self.mask_definitions.contains(name) { self.in_mask(make) } else { make(self) };
+        use vectorcraft_render::placed_document::{RefusedDefinition, with_definition_scope};
+        let definition = self.shared_art().map(|art| match art {
+            SharedArt::Symbol(name) => RefusedDefinition::Symbol(name),
+            SharedArt::Pattern(name) => RefusedDefinition::Pattern(name),
+            SharedArt::File(key) => RefusedDefinition::File(key),
+        });
+        let run = || if self.mask_definitions.contains(name) { self.in_mask(make) } else { make(self) };
+        let made = if let Some(definition) = definition { with_definition_scope(definition, run) } else { run() };
         (self.defining, self.keeps_parts) = enclosing;
         self.definition = around;
         made

@@ -82,8 +82,8 @@ pub(super) fn encode_flattening(
                 &rects,
                 hidden,
                 || {
-                    let shown = rects.iter().map(|r| r.abs()).collect();
-                    let (prepared, refused) = vectorcraft_render::placed_document::with_refusal_regions(shown, || flatten(doc));
+                    let shown: Vec<_> = rects.iter().map(|r| r.abs()).collect();
+                    let (prepared, refused) = super::export::observe_prepared_placements(doc, &shown, hidden, || flatten(doc));
                     placement_refusal = refused;
                     prepared
                 },

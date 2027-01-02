@@ -1198,6 +1198,35 @@ pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geo
     drew_refusal
 }
 
+/// Observe the actual shared raster work, resolving definition-local refusals
+/// through the instances on the written regions rather than their local bounds.
+pub(crate) fn observe_prepared_placements<T>(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce() -> T,
+) -> (T, bool) {
+    use vectorcraft_render::placed_document::{RefusedDefinition, with_refusal_regions};
+    let (out, observed) = with_refusal_regions(regions.to_vec(), prepare);
+    if observed.direct || observed.definitions.is_empty() {
+        return (out, observed.direct);
+    }
+    let carried = vectorcraft_render::carry::carried();
+    let cut = vectorcraft_brush::strokes_cut();
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let mounted = scoped.with_placed_art();
+    let shown = shown_art(&mounted, regions, hidden);
+    let (definitions, files) = drawn_definitions(&shown);
+    carried.set();
+    vectorcraft_brush::restore_strokes_cut(cut);
+    let hit = observed.definitions.into_iter().any(|definition| match definition {
+        RefusedDefinition::Symbol(name) => definitions.contains(&(false, name)),
+        RefusedDefinition::Pattern(name) => definitions.contains(&(true, name)),
+        RefusedDefinition::File(key) => files.contains(&key),
+    });
+    (out, hit)
+}
+
 /// A preparation warning is relevant to a vector export only when preparing the
 /// source art over the written regions reproduces the refusal. Keep groups with
 /// effects and their used resources whole, including their raster padding.

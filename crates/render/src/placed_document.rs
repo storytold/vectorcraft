@@ -123,7 +123,7 @@ impl Drop for ExpansionFrame {
 }
 
 pub(crate) mod refusal;
-pub use refusal::{with_refusal_areas, with_refusal_regions};
+pub use refusal::{RefusedDefinition, RegionRefusals, with_definition_scope, with_refusal_areas, with_refusal_regions};
 
 /// The number of nested placement visits, including replays and refusals, on this drawing thread.
 /// A raster that visits nested placements cannot be replayed without recording their admission work.

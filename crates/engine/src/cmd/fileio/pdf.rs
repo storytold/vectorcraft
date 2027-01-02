@@ -1522,7 +1522,7 @@ fn write_pages(
             hidden,
             || {
                 // Observe the actual shared raster work before any diagnostic replays.
-                let (prepared, refused) = vectorcraft_render::placed_document::with_refusal_regions(shown.clone(), || flatten(doc));
+                let (prepared, refused) = super::export::observe_prepared_placements(doc, &shown, hidden, || flatten(doc));
                 placement_refusal = refused;
                 prepared
             },

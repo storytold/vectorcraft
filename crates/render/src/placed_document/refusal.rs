@@ -2,6 +2,7 @@
 //! each selected part of the bitmap a new expansion allowance.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use craft_geom::{Affine, Rect};
 
@@ -12,6 +13,23 @@ pub(crate) struct Observed {
     uncertain: bool,
     document_space: bool,
     region: Option<RootRegion>,
+    definition: Option<RefusedDefinition>,
+    definitions: HashMap<RefusedDefinition, u64>,
+}
+
+/// Shared artwork rendered in its own local coordinates.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RefusedDefinition {
+    Symbol(String),
+    Pattern(String),
+    File(String),
+}
+
+/// Actual refusals: those in selected document art and those in shared artwork
+/// awaiting attribution through its instances.
+pub struct RegionRefusals {
+    pub direct: bool,
+    pub definitions: Vec<RefusedDefinition>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,28 +56,58 @@ pub(crate) fn restore(observed: Option<Observed>) {
 /// Only the first intersecting refusal is needed; no per-placement storage is
 /// retained. A refusal whose reach is unknown counts wherever this bitmap prints.
 pub fn with_refusal_areas<T>(areas: Vec<Rect>, draw: impl FnOnce() -> T) -> (T, bool) {
-    observe(areas, false, draw)
+    let (out, refusals) = observe(areas, false, draw);
+    (out, refusals.direct)
 }
 
 /// Observe actual refused placements during whole-document preparation. Areas
 /// are in document coordinates; each root region rendered by the preparation
 /// supplies its own output transform. Shared art is drawn with its normal
 /// allowance, not cropped to the selected pages.
-pub fn with_refusal_regions<T>(areas: Vec<Rect>, draw: impl FnOnce() -> T) -> (T, bool) {
+pub fn with_refusal_regions<T>(areas: Vec<Rect>, draw: impl FnOnce() -> T) -> (T, RegionRefusals) {
     observe(areas, true, draw)
 }
 
-fn observe<T>(areas: Vec<Rect>, document_space: bool, draw: impl FnOnce() -> T) -> (T, bool) {
+fn observe<T>(areas: Vec<Rect>, document_space: bool, draw: impl FnOnce() -> T) -> (T, RegionRefusals) {
     struct Restore(Option<Observed>);
     impl Drop for Restore {
         fn drop(&mut self) {
             OBSERVED.set(self.0.take());
         }
     }
-    let _restore = Restore(OBSERVED.replace(Some(Observed { areas, first_hit: None, uncertain: false, document_space, region: None })));
+    let _restore = Restore(OBSERVED.replace(Some(Observed {
+        areas,
+        first_hit: None,
+        uncertain: false,
+        document_space,
+        region: None,
+        definition: None,
+        definitions: HashMap::new(),
+    })));
     let result = draw();
-    let hit = OBSERVED.with_borrow(|observed| observed.as_ref().is_some_and(|o| o.first_hit.is_some()));
-    (result, hit)
+    let refusals = OBSERVED.with_borrow(|observed| {
+        let o = observed.as_ref().expect("installed observation");
+        RegionRefusals { direct: o.first_hit.is_some(), definitions: o.definitions.keys().cloned().collect() }
+    });
+    (result, refusals)
+}
+
+/// A preparation pass can render a shared definition far from its instances.
+/// Record that definition separately instead of testing its local coordinates.
+pub fn with_definition_scope<T>(definition: RefusedDefinition, draw: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RefusedDefinition>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OBSERVED.with_borrow_mut(|observed| {
+                if let Some(o) = observed {
+                    o.definition = self.0.take();
+                }
+            });
+        }
+    }
+    let previous = OBSERVED.with_borrow_mut(|observed| observed.as_mut().filter(|o| o.document_space).and_then(|o| o.definition.replace(definition)));
+    let _restore = Restore(previous);
+    draw()
 }
 
 /// Bind a root render region to its output-pixel coordinates for a document
@@ -112,6 +160,10 @@ pub(super) fn record(bounds: impl FnOnce() -> Option<Rect>, counter: u64) {
         if o.first_hit.is_some() || o.areas.is_empty() {
             return;
         }
+        if let Some(definition) = &o.definition {
+            o.definitions.entry(definition.clone()).or_insert(counter);
+            return;
+        }
         let bounds = if o.uncertain { None } else { bounds() };
         let hit = if o.document_space {
             if let Some(region) = o.region {
@@ -137,10 +189,11 @@ pub(super) fn record(bounds: impl FnOnce() -> Option<Rect>, counter: u64) {
 /// drawing. Do not retain that observation in the enclosing bitmap.
 pub(super) fn rollback(counter: u64) {
     OBSERVED.with_borrow_mut(|observed| {
-        if let Some(o) = observed
-            && o.first_hit.is_some_and(|hit| hit > counter)
-        {
-            o.first_hit = None;
+        if let Some(o) = observed {
+            if o.first_hit.is_some_and(|hit| hit > counter) {
+                o.first_hit = None;
+            }
+            o.definitions.retain(|_, hit| *hit <= counter);
         }
     });
 }
@@ -183,6 +236,7 @@ fn document_observer_maps_each_root_raster_and_ignores_off_page_refusals() {
             with_region_view(elsewhere, pixels, || with_uncertain_reach(|| record(|| None, 1)));
         })
         .1
+        .direct
     );
     // The same raster spans both pages. Only the placement whose actual
     // refused pixels map to the selected sheet counts.
@@ -193,6 +247,7 @@ fn document_observer_maps_each_root_raster_and_ignores_off_page_refusals() {
             with_region_view(view, shared, || record(|| Some(Rect::new(2020.0, 20.0, 2050.0, 50.0)), 1));
         })
         .1
+        .direct
     );
     assert!(
         with_refusal_regions(vec![page], || {
@@ -200,6 +255,7 @@ fn document_observer_maps_each_root_raster_and_ignores_off_page_refusals() {
             with_region_view(view, shared, || record(|| Some(Rect::new(20.0, 20.0, 50.0, 50.0)), 2));
         })
         .1
+        .direct
     );
 }
 
@@ -219,5 +275,22 @@ fn document_observer_can_follow_preparation_to_another_thread() {
             restore(finished);
         })
         .1
+        .direct
     );
+}
+
+#[test]
+fn definition_observations_keep_their_identity_and_rollback() {
+    let page = Rect::new(1000.0, 0.0, 1100.0, 100.0);
+    let local = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let symbol = RefusedDefinition::Symbol("Badge".into());
+    let (_, observed) = with_refusal_regions(vec![page], || {
+        with_definition_scope(symbol.clone(), || {
+            with_region_view(Affine::IDENTITY, local, || record(|| Some(local), 1));
+        });
+        with_definition_scope(RefusedDefinition::File("Discarded".into()), || record(|| None, 2));
+        rollback(1);
+    });
+    assert!(!observed.direct);
+    assert_eq!(observed.definitions, vec![symbol]);
 }

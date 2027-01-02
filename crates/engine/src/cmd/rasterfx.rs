@@ -4387,7 +4387,7 @@ fn export_pdf_noting_here(
             hidden,
             || {
                 let (prepared, refused) =
-                    vectorcraft_render::placed_document::with_refusal_regions(shown.clone(), || flatten_with_mask_definitions(doc, &mut report));
+                    super::fileio::observe_prepared_placements(doc, &shown, hidden, || flatten_with_mask_definitions(doc, &mut report));
                 placement_refusal = refused;
                 prepared
             },
