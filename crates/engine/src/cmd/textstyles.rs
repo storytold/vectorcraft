@@ -1657,11 +1657,14 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let text_range = super::typecmd::TextRange::parse(p, &c)?;
     let given = object_param(p, "id", &c)?;
     let range = given.filter(|_| text_range.is_some());
-    let ids = match (range, given) {
-        (Some(id), _) => vec![id],
-        (None, Some(id)) => text_targets(s, &json!({ "ids": [id.0] }), &c)?,
-        (None, None) => text_targets(s, p, &c)?,
+    let ids = match given {
+        Some(id) => text_targets(s, &json!({ "ids": [id.0] }), &c)?,
+        None => text_targets(s, p, &c)?,
     };
+    // A range is a part of one type object, so a group with type in it takes none.
+    if range.is_some_and(|id| ids != [id]) {
+        return Err(bad(&c, "no text objects selected"));
+    }
     // Characters: Normal and the character attributes of the paragraph's style, then the style, over
     // the defaults (clear) or over the current attributes.
     let char_default = d.default_char_style();

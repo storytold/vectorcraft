@@ -9640,6 +9640,26 @@ fn a_range_style_over_a_whole_label_is_kept_for_its_kind() {
     }
 }
 
+/// An offset inside a character is the start of that character, for the characters a range styles and for whether it
+/// takes the whole label.
+#[test]
+fn a_range_from_inside_the_first_letter_of_a_label_is_kept_for_its_kind() {
+    for command in ["text.setRangeStyle", "text.setStyle"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\néQ,3,2\nQ2,5,4"})).unwrap();
+        let label = text_id(&s, id, "Axes", "éQ");
+        s.execute("select.set", &json!({"ids": [label.0]})).unwrap();
+        // The letter é has the bytes 0 and 1.
+        s.execute(command, &json!({"start": 2, "end": 3, "size": 17})).unwrap();
+        assert_eq!(spec(&s, id).label_styles.categories, None, "{command}: the second letter is a part");
+        s.execute(command, &json!({"start": 1, "end": 3, "size": 17, "tracking": 30})).unwrap();
+        let kept = spec(&s, id).label_styles.categories.unwrap_or_else(|| panic!("{command}: the whole label is kept"));
+        assert_eq!((kept.size, kept.tracking), (17.0, 30.0), "{command}");
+    }
+}
+
 /// `text.setRangeStyle` without a range on a label keeps its size and stroke weight as the label shows them on a scaled
 /// graph, and a gradient without its place.
 #[test]

@@ -40,6 +40,35 @@ fn a_style_refuses_a_text_range_that_is_not_whole_numbers() {
     }
 }
 
+/// A style given to a range needs a type object: another object, a group with type in it and a missing object are
+/// refused without an undo step.
+#[test]
+fn a_style_is_refused_for_a_range_of_an_object_that_is_not_type() {
+    for kind in ["char", "para"] {
+        let (mut s, id) = session_with_text("Styled");
+        let (new, apply) = (format!("{kind}Style.new"), format!("{kind}Style.apply"));
+        let attrs = if kind == "char" { json!({"size": 24}) } else { json!({}) };
+        s.execute(&new, &json!({"name": "Body", "attrs": attrs})).unwrap();
+        let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 9, "height": 9})).unwrap()["id"].as_u64().unwrap();
+        let grouped = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Grouped"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [square, grouped]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0].0;
+        let (doc, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        for (what, target) in [("a path", square), ("a group", group), ("a missing object", 999_999)] {
+            for range in [json!({"start": 0, "end": 3}), json!({"start": 1})] {
+                let mut p = range;
+                (p["name"], p["id"]) = (json!("Body"), json!(target));
+                s.execute(&apply, &p).unwrap_err();
+                assert_eq!(s.doc().unwrap().doc, doc, "{apply} on {what}: {p}");
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{apply} on {what}: {p}");
+            }
+        }
+        s.execute(&apply, &json!({"name": "Body", "id": id, "start": 0, "end": 3})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{apply} on type");
+    }
+}
+
 #[test]
 fn editing_a_character_style_preserves_its_explicit_font_selector() {
     let (mut s, id) = session_with_text("Styled");
