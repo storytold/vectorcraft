@@ -419,8 +419,9 @@ pub(crate) struct Hiding {
     folders: Vec<String>,
     /// How the names of the dialog fields that the request sets are read ([`field_names`]).
     field_names: FieldNames,
-    /// The files of the documents that were active before the request and after it ([`active_document`]): the relative
-    /// path of a linked JavaScript file that the request sent is taken from their folders ([`SentLinks`]).
+    /// The files of the documents that were active before the request and after it, or open then for a batch
+    /// ([`documents_of`]): the relative path of a linked JavaScript file that the request sent is taken from their folders
+    /// ([`SentLinks`]).
     documents: Vec<LinkPaths>,
 }
 
@@ -583,6 +584,16 @@ impl SentLinks<'_> {
 /// The files that the links of the active document are looked for from.
 fn active_document(app: &VectorcraftApp) -> Option<LinkPaths> {
     app.session.active().map(LinkPaths::of)
+}
+
+/// [`active_document`] for a request with the params `sent`, or those of every open document for a batch, whose steps can
+/// go from one document to another.
+fn documents_of(app: &VectorcraftApp, sent: &Value) -> Vec<LinkPaths> {
+    if sent["command"] == "command.batch" {
+        app.session.documents().iter().map(LinkPaths::of).collect()
+    } else {
+        active_document(app).into_iter().collect()
+    }
 }
 
 /// How the field names of a `ui.dialog.set` with `params` are read. A plug-in's params are the fields of its own dialog
@@ -1295,7 +1306,7 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
     let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
     // The request may open, save or close a document.
-    before.documents.extend(active_document(app));
+    before.documents.extend(documents_of(app, &req.params));
     // Read before the request runs: its `action` may close the dialog it sets.
     if method == "ui.dialog.set" {
         before.field_names = field_names(app, &req.params);
@@ -1388,10 +1399,11 @@ impl HeldConfirm {
 /// The `path`, `errorLogPath` and `files` entries of the reply's
 /// `result`, at any depth, that name a file the request gave inside the write roots, the file it
 /// wrote, stay as given ([`written_paths`]).
-fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: Hiding) {
+fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, mut before: Hiding) {
     if !may_hold_a_path(reply, sent, cfg!(windows)) {
         return;
     }
+    before.documents.extend(documents_of(app, sent));
     let mut hiding = deferred_hiding(app);
     hiding.merge(before);
     hiding.hide(reply, sent);

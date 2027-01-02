@@ -665,6 +665,17 @@ fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
     let sent = json!({"command": "command.batch", "params": {"commands": steps}});
     vectorcraft_engine::file_access::confine(roots.as_ref(), || after.hide(&mut reply, &sent));
     assert_eq!(reply["error"], format!("can't read {near} or menu.js"));
+
+    // The steps of a batch can go to another open document and come back.
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let link = || step("svgInteractivity.addFile", json!({"file": near}));
+    let steps = [step("document.activate", json!({"index": 0})), link(), step("document.activate", json!({"index": 1})), link()];
+    let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        crate::testing::control_reply(&mut app, "engine.execute", step("command.batch", json!({"commands": steps})))
+    });
+    let files = [1, 3].map(|i| reply["result"]["results"][i]["files"].clone());
+    assert_eq!(files, [json!([near]), json!(["menu.js"])], "{reply}");
+    assert_eq!(app.session.active_index(), Some(1));
 }
 
 /// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,

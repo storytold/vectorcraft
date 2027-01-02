@@ -3186,8 +3186,12 @@ impl Story {
             (style.fill_paint, style.stroke_paint) = (None, None);
         }
         let db = FontDb::global();
+        // Type that keeps the file's name for its font is set in another font, also one of the same family and style.
+        let has_font = |style: &CharStyle| {
+            style.font_postscript.is_none() && matches!(db.resolve(&style.font_family, &style.font_style), Some((_, FontMatch::Exact)))
+        };
         let mut t = type_of(&plain)?;
-        if !t.runs.iter().all(|r| matches!(db.resolve(&r.style.font_family, &r.style.font_style), Some((_, FontMatch::Exact)))) {
+        if !t.runs.iter().all(|r| has_font(&r.style)) {
             if self.text.chars().any(|c| !matches!(c, '\t' | '\r' | '\n' | '\x03')) {
                 return None;
             }
@@ -4267,9 +4271,17 @@ mod tests {
         // to the same stops in it. After a space, a tab counts as one with a leader when its paragraph has such a stop.
         let unusual = stops(&[(30.0, ""), (60.0, "\u{E000}")]);
         let missing = ("No Such Family".to_string(), "Regular".to_string(), None, None);
-        for (text, font, draws) in
-            [("\t\r", Some(&missing), false), ("\t\t\r", Some(&missing), true), (" \t\r", Some(&missing), true), (" \t\r", None, false)]
-        {
+        // Another font of the family and style is there: the type keeps the name that the file has for its own.
+        let other = (CharStyle::default().font_family, "Regular".to_string(), None, Some("FontOfTheFile".to_string()));
+        for (text, font, draws) in [
+            ("\t\r", Some(&missing), false),
+            ("\t\t\r", Some(&missing), true),
+            (" \t\r", Some(&missing), true),
+            ("\t\r", Some(&other), false),
+            ("\t\t\r", Some(&other), true),
+            (" \t\r", Some(&other), true),
+            (" \t\r", None, false),
+        ] {
             let mut s = story(text, &[0.0], &unusual);
             s.runs[0].1.font = font.cloned();
             assert_eq!(s.draws_nothing(), !draws, "{text:?} in {font:?}");
