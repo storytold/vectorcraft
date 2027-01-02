@@ -982,7 +982,7 @@ mod tests {
         let art = square(&mut s);
         let instance = made(&mut s, "symbol.new", &json!({"name": "Dot", "ids": [art.0]}));
         let path = square(&mut s);
-        let mut d = s.doc().unwrap().doc.clone();
+        let mut d = (*s.doc().unwrap().doc).clone();
         let natural = HashMap::from([("Dot".to_owned(), Affine::IDENTITY)]);
         let bottoms = [Node::group(d.alloc_id(), vec![]), d.node(instance).unwrap().clone(), d.node(path).unwrap().clone()];
         let found = bottoms.map(|bottom| {

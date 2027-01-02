@@ -31,7 +31,9 @@ fn graph_designs_are_found_below_deeply_shared_masks() {
     let swatch = Arc::new(Node::group(d.alloc_id(), vec![]));
     d.graph_designs = ["Used", "Unused"].map(|name| GraphDesign { name: name.into(), art: swatch.clone() }).into();
     let mut graph = Node::group(d.alloc_id(), vec![]);
-    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Used".into())], ..GraphSpec::default() }));
+    // A column graph draws no markers, so it does not use the design of one.
+    let spec = GraphSpec { kind: GraphKind::Line, series_markers: vec![Some("Used".into())], ..GraphSpec::default() };
+    graph.extras_mut().graph = Some(Box::new(spec));
     let art = (0..40).fold(graph, |art, _| {
         let mask = OpacityMask::new(art, true);
         let masked = [(); 2].map(|()| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())))));

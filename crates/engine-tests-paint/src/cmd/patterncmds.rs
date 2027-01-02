@@ -251,6 +251,46 @@ mod expansion_tests {
         }
     }
 
+    /// Two paths of each copy share the mask that holds a linked symbol copy, which the reply lists once.
+    #[test]
+    fn expand_commands_report_sampled_symbols_in_a_shared_mask_once() {
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let id = s
+                .edit("Add masked repeat", |doc, sel| {
+                    let mut projected = sampled_instance(doc);
+                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                        ..Default::default()
+                    }));
+                    let mask = OpacityMask::new(projected, true);
+                    let paths = [0.0, 20.0].map(|x| {
+                        let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                        Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()).with_mask(Some(Box::new(mask.clone()))))
+                    });
+                    let id = doc.alloc_id();
+                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(RepeatSpec::mirror(paths.into(), 90.0, 0.0))))?;
+                    sel.set([id]);
+                    Ok(id)
+                })
+                .unwrap();
+            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+            let reply = s.execute(command, &params).unwrap();
+            let mut found = vec![];
+            walk_with_masks(s.doc().unwrap().doc.node(id).unwrap(), &mut |node| {
+                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                    found.push(node.id.0);
+                }
+            });
+            assert_eq!(found.len(), 4, "{command}: two paths in each of two copies");
+            let mut seen = HashSet::new();
+            found.retain(|id| seen.insert(*id));
+            assert_eq!(found.len(), 2, "{command}: the paths of a copy share their mask");
+            assert_eq!(reply["linkedSampledSymbols"], json!(found), "{command}");
+        }
+    }
+
     #[test]
     fn expand_commands_report_projected_sampled_copies() {
         for command in ["object.repeat.expand", "object.expand"] {

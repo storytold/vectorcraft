@@ -186,8 +186,13 @@ impl<'a> RepeatExpansion<'a> {
         Ok(())
     }
 
+    /// The symbol copies with sampled colors that stay linked, each once, in the order they were first found. Objects
+    /// that share an opacity mask share the copies in it.
     pub fn into_linked(self) -> Vec<NodeId> {
-        self.linked_sampled_symbols
+        let mut seen = HashSet::new();
+        let mut linked = self.linked_sampled_symbols;
+        linked.retain(|id| seen.insert(*id));
+        linked
     }
 
     /// Repeat `n`, its knockout settled ([`crate::envelope::settle_knockouts`]), as a group of its

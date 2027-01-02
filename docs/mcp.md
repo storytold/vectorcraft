@@ -14747,7 +14747,7 @@ by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
 unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
 An incoming pattern gets a number when its name belongs to a different pattern or to a swatch, or when art, a swatch or a
-style of the document, or a style of the library, paints with a missing pattern of that name. When a brush is in neither
+style of the document, or a style or a pattern tile of the library, paints with a missing pattern of that name. When a brush is in neither
 the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
@@ -15900,7 +15900,8 @@ instance adds nothing to the region, and those in a group whose own fill or stro
 become paths. Sampled copies in an envelope stay linked too, as the envelope maps an instance from a square of a fixed
 size and not from its art. When Object Expand expands that envelope, the copies become art with it, and so do the nested
 Repeats in it that hold such copies. Both commands return the IDs of the copies that stay linked, including copies
-in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Repeat Expand does not list
+in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. A copy in an opacity mask that
+several objects share is listed once. Repeat Expand does not list
 those in the nested Repeats that it leaves live. Object Expand reports the
 final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
