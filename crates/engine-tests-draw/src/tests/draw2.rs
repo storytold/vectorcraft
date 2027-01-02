@@ -9391,7 +9391,7 @@ fn join_by_ids_removes_the_joined_paths_and_their_empty_compound_path() {
     for gone in [q, r, compound] {
         assert!(s.doc().unwrap().doc.node(gone).is_none(), "{gone:?}");
     }
-    s.undo().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
@@ -9443,7 +9443,7 @@ fn a_join_removes_each_compound_path_that_it_leaves_empty() {
             let left: Vec<NodeId> = d.node(outer).and_then(|n| n.children()).into_iter().flatten().map(|n| n.id).collect();
             assert_eq!(left, if kept { others.to_vec() } else { vec![] }, "{case}");
             assert_eq!(path(&s, p).bounds().unwrap().x1, 50.0, "{case}: the path of the compound path is joined on");
-            s.undo().unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(s.doc().unwrap().doc, before, "{case}");
         }
     }

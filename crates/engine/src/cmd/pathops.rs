@@ -1169,9 +1169,9 @@ fn shown_whole(path: &PathData, rule: FillRule, clip: &Clip, precision: f64) -> 
     2.0 * filled > precision * path.to_bezpath().perimeter(1e-3)
 }
 
-/// Tests: how many paths [`unite_operand`] cut by a clip on this thread.
 #[cfg(test)]
 thread_local! {
+    /// How many paths [`unite_operand`] cut by a clip on this thread.
     static UNITE_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

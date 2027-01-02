@@ -321,9 +321,9 @@ fn fill_outline(sub: &SubPath, outline: &mut BezPath) {
     }
 }
 
-/// Tests: how many paths [`Edges::of`] listed the edges of on this thread.
 #[cfg(test)]
 thread_local! {
+    /// How many paths [`Edges::of`] listed the edges of on this thread.
     static EDGE_LISTS: Cell<usize> = const { Cell::new(0) };
 }
 
