@@ -13,6 +13,7 @@ use vectorcraft_doc::{
     RubySpan, TextObject,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
+use vectorcraft_text::TextLayout;
 
 use super::edit::selected_roots;
 use super::expand::{LEFT_AS_THEY_ARE, before_changing, report_left_because};
@@ -2213,12 +2214,17 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 /// `f` fails or the frame would be out of reach ([`type_path_in_reach`]). In the latter case, the
 /// text flows over its height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
+    reshaped_area_layout(t, f).is_some()
+}
+
+/// [`reshape_area_with`], which returns the new layout, or `None` where that returns false.
+fn reshaped_area_layout(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> Option<Arc<TextLayout>> {
     let before = t.kind.clone();
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
     if !(f(t) && type_path_in_reach(t)) {
         t.kind = before;
-        return false;
+        return None;
     }
     if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
         // A map along the type's own axes, or else, for turned type, one along the page's.
@@ -2236,8 +2242,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     {
         t.area.fit = vectorcraft_doc::AreaFit::None;
     }
-    refresh_bounds(t);
-    true
+    Some(refresh_bounds_with_layout(t))
 }
 
 /// Replace type on a path's path with `path`, given in document space. A path that is the old one
@@ -2316,21 +2321,21 @@ fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
 }
 
 /// Size area type's frame to `w` × `h` points (None: keep that side) from its top-left corner,
-/// and lay its text out again. False when the frame doesn't change. A frame that would be out of
-/// reach ([`type_path_in_reach`]) is an error of command `cmd`.
-fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>, cmd: &str) -> Result<bool> {
-    let Some((cw, ch, b)) = area_size(t).filter(|_| t.can_reshape_path()) else { return Ok(false) };
+/// and lay its text out again. Returns the new layout, or `None` when the frame doesn't change. A
+/// frame that would be out of reach ([`type_path_in_reach`]) is an error of command `cmd`.
+fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>, cmd: &str) -> Result<Option<Arc<TextLayout>>> {
+    let Some((cw, ch, b)) = area_size(t).filter(|_| t.can_reshape_path()) else { return Ok(None) };
     let factor = |to: Option<f64>, cur: f64| match to {
         Some(to) if cur > 1e-9 && (to - cur).abs() > 1e-9 => to / cur,
         _ => 1.0,
     };
     let (sx, sy) = (factor(w, cw), factor(h, ch));
     if sx == 1.0 && sy == 1.0 {
-        return Ok(false);
+        return Ok(None);
     }
     let o = Affine::translate(b.origin().to_vec2());
     let a = t.xf * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * t.xf.inverse();
-    if reshape_area_with(t, |t| t.transform_area(a)) { Ok(true) } else { Err(bad(cmd, "the frame would reach past the canvas")) }
+    reshaped_area_layout(t, |t| t.transform_area(a)).map(Some).ok_or_else(|| bad(cmd, "the frame would reach past the canvas"))
 }
 
 /// A fit `p` asks for: the Area Type Options fit, and whether Dynamic Text's Block
@@ -2400,10 +2405,10 @@ pub(crate) fn block_gaps(p: &Value, c: &str) -> Result<(Option<f64>, Option<f64>
 
 /// Area type's options as `text.areaOptions` reports them: the Area Type Options with `fit` as
 /// its id and `fitMinPercent` beside it, the frame's `width` and `height`, and whether the text
-/// `overflow`s its frame at `fitScale` (Shrink Text to Fit's factor; 1 unshrunk).
-pub(crate) fn area_options_json(t: &TextObject) -> Result<Value> {
+/// `overflow`s its frame at `fitScale` (Shrink Text to Fit's factor; 1 unshrunk). `lay` is the
+/// layout of `t`.
+fn area_options_json(t: &TextObject, lay: &TextLayout) -> Result<Value> {
     let mut v = serde_json::to_value(&t.area).map_err(|e| EngineError::Other(e.to_string()))?;
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     if let Some(o) = v.as_object_mut() {
         o.insert("fit".into(), json!(fit_id(t)));
         o.insert("flow".into(), json!(t.area.flow));
@@ -2464,9 +2469,13 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         text_targets(s, p, C)?.into_iter().filter(|i| area_text(d.node(*i)).is_some()).collect()
     };
     let first = *ids.first().ok_or_else(|| bad(C, "select area type (text in a frame)"))?;
-    let options = |s: &Session| -> Result<Value> {
+    // `laid` is the first frame as the options left it, with its layout.
+    let options = |s: &Session, laid: Option<(Box<TextObject>, Arc<TextLayout>)>| -> Result<Value> {
         let t = area_text(s.doc()?.doc.node(first)).ok_or_else(|| bad(C, "select area type (text in a frame)"))?;
-        area_options_json(t)
+        match laid.filter(|(text, _)| **text == *t) {
+            Some((_, lay)) => area_options_json(t, &lay),
+            None => area_options_json(t, &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)),
+        }
     };
     // Checked once up front (its errors don't depend on the frame); each frame resolves `fit`
     // against its own setting below.
@@ -2484,7 +2493,7 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given: Vec<(&String, &Value)> = p.as_object().into_iter().flatten().filter(|(k, _)| AREA_KEYS.contains(&k.as_str())).collect();
     if w.is_none() && h.is_none() && !fit_given && given.is_empty() {
-        return options(s);
+        return options(s, None);
     }
     // A length given that one of the frames already has goes to every frame as it is, past the limit
     // too, so one call gives them all the same.
@@ -2536,43 +2545,40 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = frames.join(", ");
         return Err(bad(C, format!("area type in a thread cannot use Dynamic Text: {frames}")));
     }
-    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| -> Result<()> {
+    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| -> Result<Arc<TextLayout>> {
         t.area = opts.clone();
         // Block off keeps the sizes it wrote into the characters.
         t.dynamic_text = *block;
         // Auto Size sets the height (Illustrator's dialog turns the Height field off).
         let h = if opts.fit == AreaFit::AutoHeight { None } else { h };
         // A resized frame has laid its text out again; otherwise the new options do here.
-        if !size_area(t, w, h, C)? {
-            refresh_bounds(t);
-        }
-        Ok(())
+        Ok(size_area(t, w, h, C)?.unwrap_or_else(|| refresh_bounds_with_layout(t)))
     };
     // Options that change nothing (the vertical alignment already set, `fitMinPercent` on frames
     // without Shrink Text) add no undo step and keep redo, frame sizes and Auto Size included.
-    let mut unchanged = true;
+    let (mut changed, mut frames, mut first_laid) = (false, Vec::with_capacity(planned.len()), None);
     for (id, opts) in &planned {
         if let Some(NodeKind::Text(t)) = d.node(*id).map(|n| &n.kind) {
             let mut after = t.clone();
-            apply(&mut after, opts)?;
-            if after != *t {
-                unchanged = false;
-                break;
+            let lay = apply(&mut after, opts)?;
+            changed |= after != *t;
+            if *id == first {
+                first_laid = Some((after.clone(), lay));
             }
+            frames.push((*id, after));
         }
     }
-    if unchanged {
-        return options(s);
-    }
-    s.edit("Area Type Options", |d, _| {
-        for (id, opts) in &planned {
-            if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                apply(t, opts)?;
+    if changed {
+        s.edit("Area Type Options", |d, _| {
+            for (id, after) in frames {
+                if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+                    *t = after;
+                }
             }
-        }
-        Ok(())
-    })?;
-    options(s)
+            Ok(())
+        })?;
+    }
+    options(s, first_laid)
 }
 
 fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {

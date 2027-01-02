@@ -256,8 +256,11 @@ impl NearestEnds {
 mod tests {
     use super::*;
 
+    /// The first and the last point of a subpath.
+    type Ends = (Point, Point);
+
     /// The pair to join next, found by comparing every two subpaths.
-    fn compared(ends: &[Option<(Point, Point)>]) -> Option<(usize, NearestPair)> {
+    fn compared(ends: &[Option<Ends>]) -> Option<(usize, NearestPair)> {
         let mut best: Option<(usize, NearestPair)> = None;
         for (i, from) in ends.iter().enumerate() {
             for (other, to) in ends.iter().enumerate().skip(i + 1) {
@@ -273,7 +276,7 @@ mod tests {
 
     /// Join all of `ends` and give `each` the unjoined ends and the pair to join next. Returns how many distances were
     /// measured.
-    fn join_all(ends: &[(Point, Point)], mut each: impl FnMut(&[Option<(Point, Point)>], (usize, NearestPair))) -> usize {
+    fn join_all(ends: &[Ends], mut each: impl FnMut(&[Option<Ends>], (usize, NearestPair))) -> usize {
         MEASURED.set(0);
         let mut nearest = NearestEnds::new(ends);
         let mut left: Vec<_> = ends.iter().copied().map(Some).collect();

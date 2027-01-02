@@ -50,6 +50,66 @@ fn area_options_set_and_report_the_fit() {
     assert!(overflows(&s, id));
 }
 
+/// Each option lays the text out once for the reply and the undo step together. The frame in the document is laid out as
+/// its options say, the reply is what asking for the options gives afterward, and giving the same options again adds no
+/// undo step.
+#[test]
+fn area_options_lay_the_text_out_once() {
+    let options = [
+        json!({"columns": 2}),
+        json!({"rows": 2, "rowGutter": 6}),
+        json!({"inset": 5}),
+        json!({"firstBaseline": "capHeight"}),
+        json!({"verticalAlign": "center"}),
+        json!({"width": 220, "height": 90}),
+    ];
+    for given in options {
+        let mut s = session();
+        let id = area(&mut s, 260.0, 120.0, STORY, json!({}));
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let (before, steps) = (text(&s, id), undo_len(&s));
+        let laid = vectorcraft_text::test_fonts::layouts_on_this_thread();
+        let reply = s.execute("text.areaOptions", &given).unwrap();
+        assert_eq!(vectorcraft_text::test_fonts::layouts_on_this_thread() - laid, 1, "{given}");
+        assert_eq!(undo_len(&s), steps + 1, "{given}");
+        let after = text(&s, id);
+        assert_ne!(after, before, "{given}");
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &after);
+        assert_eq!((after.cached_bounds, &after.cached_baselines), (Some(lay.bounds), &lay.baselines()), "{given}");
+        assert_eq!(reply, s.execute("text.areaOptions", &json!({})).unwrap(), "{given}");
+        assert_eq!(s.execute("text.areaOptions", &given).unwrap(), reply, "{given}");
+        assert_eq!(undo_len(&s), steps + 1, "{given}: given again");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text(&s, id), before, "{given}");
+    }
+}
+
+/// The reply tells how the text fits after the whole edit: with a thread, whose text flows on into the next frame, and
+/// with Auto Size, which sets the height. Several frames change in one undo step.
+#[test]
+fn area_options_report_threaded_and_automatic_frames_as_the_edit_leaves_them() {
+    let mut s = session();
+    let a = area(&mut s, 120.0, 40.0, STORY, json!({}));
+    let b = s.execute("shape.rectangle", &json!({"x": 300, "y": 40, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let first = text(&s, a).plain_text();
+    let reply = s.execute("text.areaOptions", &json!({"ids": [a.0], "height": 60})).unwrap();
+    assert!(text(&s, a).plain_text().len() > first.len(), "more of the story fits the taller frame");
+    assert_eq!(reply, s.execute("text.areaOptions", &json!({"ids": [a.0]})).unwrap());
+
+    let free = area(&mut s, 120.0, 30.0, STORY, json!({}));
+    let other = area(&mut s, 90.0, 30.0, STORY, json!({}));
+    let steps = undo_len(&s);
+    let reply = s.execute("text.areaOptions", &json!({"ids": [free.0, other.0], "fit": "autoHeight"})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    assert_eq!(reply["overflow"], false);
+    assert!(frame(&s, free).height() > 30.0 && frame(&s, other).height() > frame(&s, free).height());
+    assert_eq!(reply, s.execute("text.areaOptions", &json!({"ids": [free.0]})).unwrap());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((frame(&s, free).height(), frame(&s, other).height()), (30.0, 30.0));
+}
+
 #[test]
 fn area_options_report_the_effective_minimum_of_a_loaded_frame() {
     let mut s = session();
