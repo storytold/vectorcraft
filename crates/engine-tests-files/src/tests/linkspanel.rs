@@ -1365,6 +1365,83 @@ fn file_dimensions_centers_a_sheared_image_in_its_bounding_box() {
     assert_eq!(mid(b), mid(corners(sheared)));
 }
 
+/// A clip group that an export asset, a saved selection or a variable names stays as a plain group with
+/// Clip off, so what names it goes on doing so, also with a relink. Without them the group goes. Either way, what was
+/// selected stays selected: the group, or the image in its place.
+#[test]
+fn clip_off_keeps_a_group_that_something_names() {
+    for named in ["nothing", "asset", "selection", "variable"] {
+        for relinked in [false, true] {
+            let case = format!("{named}, relinked {relinked}");
+            let (mut s, id, d) = squeezed("apply-clip-off-named");
+            write(&d.file("wide.png"), &png(900, 300, BLUE));
+            apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+            let g = clip_group_of(&s, id);
+            match named {
+                "asset" => drop(run(&mut s, "assets.add", json!({"ids": [g.0], "name": "Photo"}))),
+                _ => s
+                    .edit("t", |d, _| {
+                        if named == "selection" {
+                            d.saved_selections = vec![vectorcraft_doc::SavedSelection { name: "Photo".into(), objects: vec![g] }].into();
+                        }
+                        if named == "variable" {
+                            d.variables.variables.push(vectorcraft_doc::variables::Variable {
+                                name: "Shown".into(),
+                                kind: vectorcraft_doc::variables::VariableKind::Visibility,
+                            });
+                            d.variables.bindings.insert(g, ["Shown".to_string()].into());
+                        }
+                        Ok(())
+                    })
+                    .unwrap(),
+            }
+            run(&mut s, "select.set", json!({"ids": [g.0]}));
+            if relinked {
+                s.edit("t", |d, _| {
+                    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("an image") };
+                    im.placement.clip = false;
+                    Ok(())
+                })
+                .unwrap();
+                relink(&mut s, id, &d.file("wide.png"), None);
+            } else {
+                apply(&mut s, id, json!({"clip": false}));
+            }
+            let st = s.doc().unwrap();
+            let group = st.doc.node(g);
+            assert_eq!(group.is_some(), named != "nothing", "{case}");
+            if let Some(group) = group {
+                assert!(matches!(&group.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{case}: {group:?}");
+            }
+            assert_eq!(st.selection.objects, [if group.is_some() { g } else { id }], "{case}");
+            match named {
+                "asset" => assert_eq!(st.doc.assets[0].nodes, [g], "{case}"),
+                "selection" => assert_eq!(st.doc.saved_selections[0].objects, [g], "{case}"),
+                "variable" => assert!(st.doc.variables.bindings.contains_key(&g), "{case}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// After Clip off the image is the key object that its clip group was.
+#[test]
+fn clip_off_makes_the_image_the_key_object() {
+    let (mut s, id, _d) = squeezed("apply-clip-off-both-selected");
+    let other = run(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let g = clip_group_of(&s, id);
+    s.edit("t", |_, sel| {
+        sel.set([g, NodeId(other)]);
+        sel.key = Some(g);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "links.placementOptions", json!({"ids": [id.0], "clip": false}));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!((&sel.objects[..], sel.key), (&[id, NodeId(other)][..], Some(id)));
+}
+
 /// Clip off on the clip group isolation mode is in ends isolation mode.
 #[test]
 fn clip_off_ends_isolating_its_group() {

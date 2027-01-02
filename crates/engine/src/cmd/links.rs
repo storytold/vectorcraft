@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Setting them also applies them at once to each linked image and placed document, from the file it already shows (nothing is read): fit and fill put a stretched or sheared image back in proportion inside or over its bounds, as align says, fileDimensions puts it at its file's 100% size, unrotated; bounds and transforms move nothing; with clip, art now larger than its bounds is clipped to them in a clip group of its own, which later options place the art in (transforms keeps it where it is) and which clip: false removes (a clip group the user made is never reshaped); embedded images, images changed by Perspective Distort or Free Distort, and objects outside the layers (in symbols, patterns or masks) keep their place. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step (none when nothing changes) → {ids, placement, applied: [ids that moved, changed size, or were clipped or let out], embedded?: [embedded image ids, left in place], previewing?: [linked image ids fileDimensions left in place: only their preview is loaded], waiting?: [linked object ids outside the layers, which take the options when relinked or updated], distorted?: [distorted linked image ids, which keep their corners], warning?: what to know about these, warningDetails?: [each warning of it]}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Setting them also applies them at once to each linked image and placed document, from the file it already shows (nothing is read): fit and fill put a stretched or sheared image back in proportion inside or over its bounds, as align says, fileDimensions puts it at its file's 100% size, unrotated; bounds and transforms move nothing; with clip, art now larger than its bounds is clipped to them in a clip group of its own, which later options place the art in (transforms keeps it where it is) and which clip: false removes, or leaves as a plain group when it has more than the clip or an export asset, saved selection or variable names it (a clip group the user made is never reshaped); embedded images, images changed by Perspective Distort or Free Distort, and objects outside the layers (in symbols, patterns or masks) keep their place. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step (none when nothing changes) → {ids, placement, applied: [ids that moved, changed size, or were clipped or let out], embedded?: [embedded image ids, left in place], previewing?: [linked image ids fileDimensions left in place: only their preview is loaded], waiting?: [linked object ids outside the layers, which take the options when relinked or updated], distorted?: [distorted linked image ids, which keep their corners], warning?: what to know about these, warningDetails?: [each warning of it]}",
             has_doc,
             placement_options
         ),
@@ -3925,8 +3925,8 @@ fn wrap_in_clip(d: &mut Document, id: NodeId, path: PathData) -> Result<()> {
 /// Art `id` of `d` (an object, or the DCS clip group around it) no longer clipped by `group`, the
 /// clip group Clip to Bounding Box made around it (clipping path `clip`): the art takes the group's
 /// place, or, when the group carries more than
-/// the clip (opacity, a blend mode, an appearance, a name, a lock…), the group stays a plain group
-/// around it, without its clipping path. A clipping path that carries something of its own (a stroke, a
+/// the clip (opacity, a blend mode, an appearance, a name, a lock…) or something else names it
+/// ([`is_named`]), the group stays a plain group around it, without its clipping path. A clipping path that carries something of its own (a stroke, a
 /// name) stays too, as Release Clipping Mask leaves it.
 fn unclip_own(d: &mut Document, id: NodeId, group: NodeId, clip: NodeId) -> Result<()> {
     let c = d.node(clip).ok_or(EngineError::NoNode(clip))?;
@@ -3934,7 +3934,7 @@ fn unclip_own(d: &mut Document, id: NodeId, group: NodeId, clip: NodeId) -> Resu
         super::object::release_clip(d, group);
         return Ok(());
     }
-    if carries_more(d.node(group).ok_or(EngineError::NoNode(group))?) {
+    if carries_more(d.node(group).ok_or(EngineError::NoNode(group))?) || is_named(d, group) {
         d.remove(clip)?;
         if let Some(g) = d.node_mut(group) {
             if let NodeKind::Group { clip, .. } = &mut g.kind {
@@ -3973,7 +3973,51 @@ fn carries_more(g: &Node) -> bool {
     *g != bare
 }
 
-/// [`unclip_own`] for clip group `group` outside the layers.
+/// Whether an export asset, a saved selection or a variable of `d` names object `id`.
+fn is_named(d: &Document, id: NodeId) -> bool {
+    d.assets.iter().any(|a| a.nodes.contains(&id))
+        || d.saved_selections.iter().any(|s| s.objects.contains(&id))
+        || d.variables.bindings.contains_key(&id)
+}
+
+/// The selected clip groups of Clip to Bounding Box's own in `d`, each with what it holds, from the outside in: the
+/// clip groups and plain groups in it, and the object.
+fn selected_clips(d: &Document, sel: &Selection) -> Vec<(NodeId, Vec<NodeId>)> {
+    let held = |id: NodeId| {
+        let mut n = d.node(id).filter(|n| is_placement_clip(n))?;
+        let mut held = vec![];
+        while let NodeKind::Group { children, .. } = &n.kind
+            && let Some(art) = lone_clip(children).map(|(_, _, art)| art).or(if let [only] = &children[..] { Some(only) } else { None })
+        {
+            held.push(art.id);
+            n = art;
+        }
+        Some((id, held))
+    };
+    let named: BTreeSet<NodeId> = sel.objects.iter().copied().chain(sel.key).chain(sel.target).collect();
+    named.into_iter().filter_map(held).collect()
+}
+
+/// Selects in `sel` what took the place of each of `clips` ([`selected_clips`]) that is gone from `d`.
+fn select_art_let_go(d: &Document, sel: &mut Selection, clips: &[(NodeId, Vec<NodeId>)]) {
+    for (gone, held) in clips.iter().filter(|(group, _)| d.node(*group).is_none()) {
+        let Some(art) = held.iter().copied().find(|id| d.node(*id).is_some()) else { continue };
+        if let Some(at) = sel.objects.iter().position(|id| id == gone) {
+            if sel.objects.contains(&art) {
+                sel.objects.remove(at);
+            } else {
+                sel.objects[at] = art;
+            }
+        }
+        for named in [&mut sel.key, &mut sel.target] {
+            if *named == Some(*gone) {
+                *named = Some(art);
+            }
+        }
+    }
+}
+
+/// [`unclip_own`] for clip group `group` outside the layers, where nothing else names it.
 fn let_art_go(group: &mut Arc<Node>) {
     let Some((own, art)) = group.children().and_then(|c| lone_clip(c)).map(|(_, c, art)| (carries_own(c), Arc::clone(art))) else { return };
     if own {
@@ -6310,7 +6354,8 @@ fn update_where(
     }
     vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
-        let update = |d: &mut Document, _: &mut Selection| {
+        let update = |d: &mut Document, sel: &mut Selection| {
+            let clips = selected_clips(d, sel);
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
                 for (g, read) in reads {
@@ -6325,6 +6370,7 @@ fn update_where(
                     }
                 }
                 note_given(d, before, |_, _| true);
+                select_art_let_go(d, sel, &clips);
                 Ok(())
             })
         };
@@ -6751,11 +6797,13 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     warnings.extend(unpreserved);
     warnings.extend(refused_colors);
     if !reads.is_empty() {
-        let install = |d: &mut Document, _: &mut Selection| {
+        let install = |d: &mut Document, sel: &mut Selection| {
+            let clips = selected_clips(d, sel);
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
                 reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, Placing::chosen(preserve), None).map(|_| ()))?;
                 note_given(d, before, |_, _| false);
+                select_art_let_go(d, sel, &clips);
                 Ok(())
             })
         };
@@ -8612,7 +8660,8 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     // With the options as they were and nothing to move, the edit is taken back, leaving no undo step
     // (what File Dimensions left in place is still told).
     let mut unchanged = None;
-    let place = |d: &mut Document, _: &mut Selection| {
+    let place = |d: &mut Document, sel: &mut Selection| {
+        let clips = selected_clips(d, sel);
         let (changed, applied, previewing) = editing_brush_art(d, |d| -> Result<_> {
             // Where Clip to Bounding Box already keeps the art.
             let within: Vec<Option<Clip>> = ids.iter().map(|id| clip_frame(d, *id)).collect();
@@ -8631,6 +8680,7 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
             unchanged = Some(previewing);
             return Err(EngineError::Other("nothing changed".into()));
         }
+        select_art_let_go(d, sel, &clips);
         Ok((applied, previewing))
     };
     // `ids` are often not selected.
