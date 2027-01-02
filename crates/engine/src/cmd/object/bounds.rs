@@ -1435,7 +1435,11 @@ fn without_contours(d: &Document, ids: &[NodeId], uses: &SymbolUses<'_>) -> Docu
     for symbol in d.symbols.iter().filter(|symbol| uses.contains(&(symbol.name.as_str(), true))) {
         // An instance shows the first symbol of its name.
         if let std::collections::hash_map::Entry::Vacant(entry) = copies.entry(symbol.name.as_str()) {
-            let name = flat.unique_symbol_name(&symbol.name);
+            let mut name = flat.unique_symbol_name(&symbol.name);
+            // An instance of a missing symbol keeps its placeholder, so no copy takes the name it refers to.
+            while [false, true].iter().any(|in_perspective| uses.contains(&(name.as_str(), *in_perspective))) {
+                name = flat.unique_symbol_name(&format!("{name} copy"));
+            }
             flat.copy_symbol_placement(d, &symbol.name, &name);
             flat.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), ..symbol.clone() });
             entry.insert(name);
@@ -2160,10 +2164,14 @@ mod tests {
             ids.push((n.id, in_perspective));
             d.insert(Some(layer), 0, n).unwrap();
         }
-        let selected: Vec<_> = ids.iter().map(|(id, _)| *id).collect();
+        // No symbol has the next name that a copy of "Type" would take, but an instance refers to it.
+        let missing = Node::new(d.alloc_id(), shows("Type 3"));
+        let selected: Vec<_> = ids.iter().map(|(id, _)| *id).chain([missing.id]).collect();
+        d.insert(Some(layer), 0, missing).unwrap();
         let (found, uses) = super::holds_contour(&d.symbol_boxes(), selected.iter().filter_map(|id| d.node(*id)), |c| c.outset() > 0.0);
         assert!(found, "the type in perspective has contours that count");
         let flat = super::without_contours(&d, &selected, &uses);
+        assert!(flat.symbol("Type 3").is_none(), "the missing symbol stays missing");
 
         let has_contour = |n: &Node| matches!(&n.kind, NodeKind::Text(text) if text.runs[0].style.fill.contour().is_some());
         for (id, in_perspective) in ids {
