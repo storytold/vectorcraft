@@ -1255,7 +1255,8 @@ impl History {
         }
     }
 
-    fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
+    /// The steps to undo and redo, with the redo steps that are set aside and those that a step cleared and keeps.
+    pub(crate) fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
         let held = self.undo.iter().chain(&self.redo).filter_map(|e| e.cleared_redo.as_ref());
         let others = held.filter(|steps| self.set_aside.as_ref().is_none_or(|first| !Arc::ptr_eq(first, steps)));
         self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().chain(others).flat_map(|steps| steps.iter()))

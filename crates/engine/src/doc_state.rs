@@ -1107,13 +1107,13 @@ impl DocState {
     /// gradient stop, midpoint or freeform point, an Appearance row, or the paints for new art.
     #[cfg(feature = "test-access")]
     pub(crate) fn steps_name_a_document(&self) -> bool {
-        let History { undo, redo, set_aside, symbol_edit_return: back, .. } = &self.history;
+        let back = &self.history.symbol_edit_return;
         let names = |e: &HistoryEntry| {
             e.gradient_marks.is_some_and(cmd::gradient::GradientMarks::names_a_document)
                 || matches!(e.appearance_item, Some(Some(_)))
                 || e.color_mode_paints.is_some()
         };
-        back.outer.is_some() || undo.iter().chain(redo).chain(set_aside.iter().flatten()).chain(back.redo.iter()).any(names)
+        back.outer.is_some() || self.history.steps().chain(back.redo.iter()).any(names)
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
     /// objects changed since it was made, or when anything besides whole objects is selected
