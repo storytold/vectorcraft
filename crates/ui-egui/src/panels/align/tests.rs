@@ -247,6 +247,25 @@ fn align_to_key_object_fails_when_the_topmost_object_cannot_be_the_key() {
     assert!(!has_key(&app));
 }
 
+/// A member of a compound path can't be the key object: with one topmost in the selection, Align to Key Object is off and
+/// fails, and the Transform Each controls do not show. The whole compound path can be the key.
+#[test]
+fn a_member_of_a_compound_path_is_not_made_the_key() {
+    let (mut app, back, front) = back_and_front();
+    let hole = app.run("shape.rectangle", json!({"x": 90, "y": 60, "width": 10, "height": 10})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [front, hole]})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    let compound = app.session.active().unwrap().selection.objects[0].0;
+    for (top, fits) in [(hole, false), (json!(compound), true)] {
+        app.run("select.set", json!({"ids": [top, back]})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects.len(), 2, "{top}");
+        assert_eq!(can_choose(&app, AlignTo::Key), fits, "{top}");
+        assert_eq!(app.transform_each_pick().is_some(), fits, "{top}");
+        assert_eq!(app.run("align.toKeyObject", json!({})).is_ok(), fits, "{top}");
+        assert_eq!(has_key(&app), fits, "{top}");
+    }
+}
+
 /// #1636: with a key anchor, the Align panel shows the key choice chosen and named Align to Key
 /// Anchor, its align button moves the other points to the key anchor, which stays, and Align to
 /// Selection lets go of it.

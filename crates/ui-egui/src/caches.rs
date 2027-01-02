@@ -202,6 +202,8 @@ pub struct CanvasCache {
     pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
     /// [`VectorcraftApp::key_object_box`], keyed as `selection_box` is.
     pub(crate) key_object_box: Option<KeyObjectBoxCache>,
+    /// [`VectorcraftApp::transform_each_pick`] for (document uid, revision).
+    pub(crate) transform_each_pick: Option<((u64, u64), Option<vectorcraft_doc::NodeId>)>,
     /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
     /// Square to the Page is on.
     pub(crate) selection_angle: Option<((u64, u64), f64)>,

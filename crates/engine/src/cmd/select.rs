@@ -1040,6 +1040,15 @@ fn stored_path(s: &mut Session, p: &Value) -> Result<Value> {
     selection_result(s)
 }
 
+/// Whether `select.key {id}` takes object `id` as the key object of `selection`: a selected object that is no member of a
+/// compound path and not inside another selected object.
+pub fn can_be_key_object(doc: &Document, selection: &Selection, id: NodeId) -> bool {
+    // A selected top-level object is the only top-level object among the selected ones of
+    // itself and its ancestors.
+    let selected: Vec<NodeId> = doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| selection.contains(*a)).collect();
+    super::edit::roots_in_paint_order(doc, &selected) == [id]
+}
+
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
     let id = p.get("id").map(|value| checked_id(s, value, "select.key")).transpose()?;
     let guide = match crate::cmd::given(p, "guide") {
@@ -1072,10 +1081,7 @@ fn key(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(id) = id {
         let st = s.doc()?;
-        // A selected top-level object is the only top-level object among the selected ones of
-        // itself and its ancestors.
-        let selected: Vec<NodeId> = st.doc.ancestry(id).unwrap_or_default().into_iter().filter(|a| st.selection.contains(*a)).collect();
-        if super::edit::roots_in_paint_order(&st.doc, &selected) != [id] {
+        if !can_be_key_object(&st.doc, &st.selection, id) {
             return Err(bad("select.key", format!("object {id} is not a selected top-level object")));
         }
     }

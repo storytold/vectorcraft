@@ -70,6 +70,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
+        "transformKeyObjectEach",
+        "With a key object among several selected objects, dragging the bounding box or with the Rotate, Scale, Shear or Reflect tool transforms each object about its own center.",
+    ),
+    (
         "transformPatternTiles",
         "Pattern fills and strokes transform with the art, unless a transform or the Transform panel's menu chooses otherwise.",
     ),

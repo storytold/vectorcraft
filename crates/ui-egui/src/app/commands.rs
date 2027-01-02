@@ -692,6 +692,7 @@ impl VectorcraftApp {
         }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
+        let transform_each = self.session.prefs.transform_key_object_each;
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
         crate::prefs_dialog::apply_prefs_resets(self);
         // As does an export preset's deletion, before this command can apply a preset saved under its name.
@@ -734,6 +735,7 @@ impl VectorcraftApp {
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
         }
+        crate::prefs_dialog::transform_each_switched(self, id, transform_each, result.is_ok());
         panels::asset_export::drop_deleted_presets(self);
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);

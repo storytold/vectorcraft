@@ -67,9 +67,17 @@ fn transform_each_key_needs_two_whole_objects() {
 
     let mut selection = Selection { objects: vec![key, other], key: Some(key), ..Selection::default() };
     assert_eq!(transform_each_key(&d, &selection), Some(key));
+    let unkeyed = Selection { key: None, ..selection.clone() };
+    assert_eq!(transform_each_key(&d, &unkeyed), None, "no key object");
+    for (id, fits, case) in [(key, true, "a selected group"), (other, true, "a selected path"), (child, false, "a path that is not selected")] {
+        assert_eq!(can_transform_each_by(&d, &unkeyed, id), fits, "{case}");
+    }
     selection.anchors.insert(other, [(0, 0)].into());
     assert_eq!(transform_each_key(&d, &selection), None, "direct-selected anchor");
     selection.anchors.clear();
+    selection.type_paths.insert(other);
+    assert_eq!(transform_each_key(&d, &selection), None, "selected type path");
+    selection.type_paths.clear();
     selection.toggle_guide(guide);
     assert_eq!(transform_each_key(&d, &selection), None, "selected ruler guide");
     selection.toggle_guide(guide);

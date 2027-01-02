@@ -594,6 +594,26 @@ impl VectorcraftApp {
         b
     }
 
+    /// The object that a Transform Each control makes the key object when it is turned on while the selection has no key:
+    /// the one Align to Key Object takes ([`panels::align::topmost_key`]), when Transform Each can measure by it
+    /// ([`vectorcraft_doc::hit::can_transform_each_by`]). The Control bar reads it every frame: it is found once per
+    /// revision.
+    pub(crate) fn transform_each_pick(&mut self) -> Option<vectorcraft_doc::NodeId> {
+        let st = self.session.active()?;
+        if st.selection.has_key() || st.selection.objects.len() < 2 {
+            return None;
+        }
+        let key = (st.uid, st.revision);
+        if let Some((k, pick)) = self.canvas.transform_each_pick
+            && k == key
+        {
+            return pick;
+        }
+        let pick = panels::align::topmost_key(self).filter(|id| vectorcraft_doc::hit::can_transform_each_by(&st.doc, &st.selection, *id));
+        self.canvas.transform_each_pick = Some((key, pick));
+        pick
+    }
+
     /// The angle the selected objects keep after a rotation, which the Rotate fields show and set: that
     /// of [`Self::selection_box`], also while Keep Bounding Box Square to the Page draws the box square
     /// to the page.

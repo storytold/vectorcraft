@@ -21,7 +21,7 @@ use crate::panels::{self, first_selected, transform};
 
 /// The Transform section for the selection: its position and size about the reference point, the
 /// rotation, the two flips, Keep Bounding Box Square to the Page and the More Options popover, then
-/// Transform Each while a key object is set, then the rows of a selected live shape. In a panel too
+/// Transform Each for several objects, then the rows of a selected live shape. In a panel too
 /// narrow for the line of the rotation and the flips, More Options has Keep Bounding Box Square to the
 /// Page.
 /// "No Selection" in place of the section when nothing is selected.

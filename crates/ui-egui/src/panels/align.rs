@@ -488,16 +488,21 @@ pub(crate) fn shown_align_to(app: &VectorcraftApp) -> AlignTo {
 }
 
 /// What Align to Key Object makes the key while there is none, as `select.key` params: the topmost
-/// of two or more selected objects when no other selected object holds it, or with one object, a
+/// of two or more selected objects when it can be the key ([`topmost_key`]), or with one object, a
 /// ruler guide selected with it. `None`: nothing can be made the key.
 fn key_pick(app: &VectorcraftApp) -> Option<Value> {
     if selection_len(app) < 2 {
         return guide_for_key(app).map(|g| json!({"guide": g}));
     }
+    topmost_key(app).map(|id| json!({"id": id.0}))
+}
+
+/// The topmost selected object, when `select.key` takes it ([`vectorcraft_engine::cmd::can_be_key_object`]): the one Align
+/// to Key Object and the Transform Each controls make the key object.
+pub(crate) fn topmost_key(app: &VectorcraftApp) -> Option<vectorcraft_doc::NodeId> {
     let st = app.session.active()?;
     let id = st.doc.topmost_in_paint_order(st.selection.objects.iter().copied())?;
-    let inside = st.doc.ancestry(id).unwrap_or_default().into_iter().any(|a| a != id && st.selection.contains(a));
-    if inside { None } else { Some(json!({"id": id.0})) }
+    vectorcraft_engine::cmd::can_be_key_object(&st.doc, &st.selection, id).then_some(id)
 }
 
 /// Whether Align To choice `v` can be chosen. Align to Key Object needs a key object, a key guide
@@ -553,7 +558,7 @@ pub(crate) fn align_to_command(id: &str) -> Option<AlignTo> {
 /// ([`choose_align_to`]) → `{alignTo}`, the choice the Align panel then shows. An error when it
 /// can't be chosen: Align to Key Object with the Artboard tool chosen, or with no key and nothing
 /// to make the key ([`key_pick`]), which includes a topmost selected object inside another
-/// selected object.
+/// selected object or a compound path.
 pub(crate) fn run_align_to(app: &mut VectorcraftApp, v: AlignTo) -> Result<Value, String> {
     if v == AlignTo::Key && on_artboards(app) {
         return Err("Align to Key Object isn't available with the Artboard tool".into());

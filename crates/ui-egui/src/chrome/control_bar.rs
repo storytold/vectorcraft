@@ -20,6 +20,7 @@ use crate::VectorcraftApp;
 use crate::edits::keep_events;
 use crate::menus::smart_guides::{self, Group};
 use crate::panels::stroke as stroke_panel;
+use crate::panels::transform::TransformEach;
 
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
@@ -70,11 +71,15 @@ pub(crate) mod rank {
     pub const SHAPE_TOOL_FIELDS: [u8; 3] = [13, 14, 15];
     /// The ordinary control groups, including the object's X/Y fields and the fields of a shape tool.
     pub const GROUP: u8 = 16;
+    /// The Transform Each button while the selection has no key object: it leaves after the ordinary groups and before
+    /// the object's Width and Height. While the object's fields leave earlier ([`TYPE_FIELDS`], [`SHAPE_TOOL_FIELDS`]),
+    /// it has the rank of the reference point and leaves before Width and Height there too.
+    pub const TRANSFORM_EACH: u8 = 17;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 17;
+    pub const SIZE: u8 = 18;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents, and the Transform Each switch
-    /// keeps the way back to transforming the selection as one.
-    pub const EDIT_MODE: u8 = 18;
+    /// of a selection with a key object keeps the way back to transforming the selection as one.
+    pub const EDIT_MODE: u8 = 19;
 }
 
 /// The ranks of the object's inline reference point, X/Y fields and Width/Height fields. They leave a narrow bar before
@@ -86,6 +91,14 @@ fn transform_ranks(app: &VectorcraftApp, type_groups: bool) -> [u8; 3] {
         rank::SHAPE_TOOL_FIELDS
     } else {
         [rank::FIELDS, rank::GROUP, rank::SIZE]
+    }
+}
+
+/// The rank of the Transform Each button while the selection has no key object ([`rank::TRANSFORM_EACH`]).
+fn unkeyed_transform_each_rank(app: &VectorcraftApp, type_groups: bool) -> u8 {
+    match transform_ranks(app, type_groups) {
+        [.., rank::SIZE] => rank::TRANSFORM_EACH,
+        [reference, ..] => reference,
     }
 }
 
@@ -561,17 +574,29 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
-/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on. The Transform
-/// panel and the Properties panel have it as a check box ([`crate::panels::transform::transform_each_check`]).
-fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.key_object_box().is_none() {
-        return;
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown for the selections of several objects that
+/// [`TransformEach::of`] names. It looks pressed while it is on and a key object is set. Without a key object, a click
+/// makes the topmost object the key object and turns the switch on. The Transform panel and the Properties panel have it
+/// as a check box ([`crate::panels::transform::transform_each_check`]).
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui, type_groups: bool) {
+    const ICON: &str = "dc-transform-each";
+    let Some(shown) = TransformEach::of(app) else { return };
+    match shown {
+        TransformEach::Keyed { on } => group(ui, rank::EDIT_MODE, |ui| {
+            let button = IconButton::command(IconId::new(ICON), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each"));
+            button.tooltip(shown.tip()).selected(on).show(ui);
+        }),
+        TransformEach::Unkeyed(_) => {
+            let mut clicked = false;
+            group(ui, unkeyed_transform_each_rank(app, type_groups), |ui| {
+                let button = IconButton::new(IconId::new(ICON)).label(tl!("Transform Each"));
+                clicked |= button.tooltip(shown.tip()).selected(false).show(ui).clicked();
+            });
+            if clicked {
+                shown.turn(app, true);
+            }
+        }
     }
-    let on = app.session.prefs.transform_key_object_each;
-    group(ui, rank::EDIT_MODE, |ui| {
-        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
-    });
 }
 
 /// The command of [`transform_each_switch`].
@@ -1099,7 +1124,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // After Align To, which sets the key object.
     if object_options {
-        transform_each_switch(app, ui);
+        transform_each_switch(app, ui, type_groups);
     }
     if transform {
         // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
