@@ -8,7 +8,7 @@ use egui::{Key, Modifiers};
 use serde_json::json;
 use vectorcraft_tools::builder::LP_BUCKET_WIDTH_RANGE;
 
-use super::tests::{app, fields, is_open, set};
+use super::tests::{app, fields, is_open, objects, set};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
@@ -134,6 +134,30 @@ fn enter_past_a_limit_keeps_the_dialog_open_once() {
             panel.frame();
             assert_eq!(is_open(&panel.app()), stays_open, "{field}");
         }
+    }
+}
+
+/// The click on Copy that sets a number to its limit leaves Transform Each open with the message and copies nothing. The
+/// next click copies.
+#[test]
+fn copy_past_a_limit_keeps_transform_each_open_once() {
+    let mut panel = dialog(|app| {
+        crate::menus::invoke(app, "object.transformEach", json!({}));
+    });
+    let message = of_unit(&panel, UnitKind::Percent, -100_000.0, 100_000.0);
+    panel.click_role("Scale Horizontal:", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("200000");
+    for stays_open in [true, false] {
+        // The press leaves the field, and the release picks Copy.
+        panel.press("Copy");
+        panel.frame();
+        panel.release();
+        panel.frame();
+        panel.frame();
+        assert_eq!(is_open(&panel.app()), stays_open);
+        assert_eq!(paints(&panel, &message), stays_open);
+        assert_eq!(objects(&panel.app()), if stays_open { 1 } else { 2 });
     }
 }
 

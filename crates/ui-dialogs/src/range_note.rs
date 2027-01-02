@@ -180,6 +180,13 @@ pub fn holds_ok(ui: &Ui) -> bool {
     holds
 }
 
+/// Whether OK waited ([`holds_ok`]) in the pass that drew the dialog last. A button beside OK that confirms the dialog
+/// through its host, such as Copy, waits in the same way: the host does not know that the rows hold OK.
+pub fn held_ok(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<Hold>(hold_id())).is_some_and(|hold| pass.saturating_sub(hold.pass) <= 1)
+}
+
 /// The message that [`range_note`] keeps for the field `key`, which holds `value`.
 pub fn range_help(ui: &Ui, key: impl Hash + Debug, value: Option<f64>) -> Option<RangeNote> {
     kept(ui.ctx(), note_id(key), value).map(|kept| kept.note)

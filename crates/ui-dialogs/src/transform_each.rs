@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
-use super::range_note::{RangeNote, holds_ok, latest, range_line, range_note};
+use super::range_note::{RangeNote, held_ok, holds_ok, latest, range_line, range_note};
 use super::tool_options::{length_value, set_reference};
 use super::transform::{add_object_options, add_scale_options, with_scale_options}; // PLAN: assumed (app, &DialogFields, ..) forms of od.OS6
 use crate::VectorcraftApp;
@@ -707,7 +707,8 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         *app.object_dialogs_each_mut() = Some(open);
     }
-    if action.as_deref() == Some(COPY) {
+    // A click on Copy that set a number to its limit leaves the dialog open with the message, as one on OK does.
+    if action.as_deref() == Some(COPY) && !held_ok(ctx) {
         // A held confirm returns false; the OK it files shows as waiting. An OK already waiting is not
         // turned into a Copy.
         let filed = dialogs.with(|host: &mut DialogHost| {
