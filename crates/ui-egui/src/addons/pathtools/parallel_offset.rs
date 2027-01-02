@@ -18,11 +18,13 @@ use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_tools::Overlay;
 use vectorcraft_tools::addons::parallel_offset as tool;
 use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, offset_subpath_copies};
+use vectorcraft_ui_dialogs::range_note::note_range;
 
 use super::{row, run};
 use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::panels::empty_state;
+use crate::panels::properties::report_range;
 use crate::{VectorcraftApp, fields};
 
 /// The panel's id (`window.panel {panel: "parallelOffset"}`).
@@ -183,6 +185,14 @@ pub(crate) fn preview_overlays(app: &mut VectorcraftApp, pass: u64) -> Vec<Overl
     overlays
 }
 
+/// Shows `field`: the value it holds after its events of this pass. The message of a number past its range goes to
+/// `range`.
+fn landed(ui: &mut Ui, field: NumberField<'_>, range: &mut Option<String>) -> Option<f64> {
+    let out = field.show(ui);
+    note_range(ui, out.out_of_range.as_ref(), range);
+    out.edit.events.landed().and_then(|v| *v)
+}
+
 /// Show the dockable Parallel Offset panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.ui.parallel_offset_shown_pass = Some(ui.ctx().cumulative_pass_nr());
@@ -195,6 +205,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = read_options(app);
     let lengths = general_lengths(app);
     let mut updates = Map::new();
+    let mut range = None;
 
     let focus = options_focus::take(app, ui, tool::ID);
     let dist_field = |ui: &mut Ui| {
@@ -204,7 +215,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Some(focus) => field.request_focus(focus),
             None => field,
         };
-        field.show(ui).edit.events.landed().and_then(|v| *v)
+        landed(ui, field, &mut range)
     };
     let mut activate_tool = None;
     let dist_update = ui
@@ -229,19 +240,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         updates.insert("distance".into(), json!(d));
     }
 
-    let step_field = |ui: &mut Ui| {
-        fields::size_field(ui, tl!("Arrow Step"), Some(opts.step), lengths)
+    let mut step_field = |ui: &mut Ui| {
+        let field = fields::size_field(ui, tl!("Arrow Step"), Some(opts.step), lengths)
             .range(tool::STEP_RANGE.0..=tool::STEP_RANGE.1)
-            .tooltip(tl!("Distance increment when pressing Up/Down arrows"))
-            .show(ui)
-            .edit
-            .events
-            .landed()
-            .and_then(|v| *v)
+            .tooltip(tl!("Distance increment when pressing Up/Down arrows"));
+        landed(ui, field, &mut range)
     };
     // The note goes on a line of its own where the panel is too narrow for it beside the field.
     let step_row = Row::new().wrap(true).show(ui, |ui, _| {
-        let s = row(ui, "Step", "parallel-offset-step", step_field);
+        let s = row(ui, "Step", "parallel-offset-step", &mut step_field);
         Text::new(tl!("(for up, down arrow)")).show(ui);
         s
     });
@@ -253,7 +260,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let field = NumberField::new(tl!("Copies"), Bind::given(Some(f64::from(opts.count))))
             .range(f64::from(tool::COUNT_RANGE.0)..=f64::from(tool::COUNT_RANGE.1))
             .fixed_decimals(0);
-        field.show(ui).edit.events.landed().and_then(|v| *v).map(|v| v.round() as u64)
+        landed(ui, field, &mut range).map(|v| v.round() as u64)
     };
     if let Some(c) = row(ui, "Copies", "parallel-offset-count", count_field) {
         updates.insert("count".into(), json!(c));
@@ -270,7 +277,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let field = NumberField::new(tl!("Miter Limit"), Bind::given(Some(opts.miter_limit)))
                 .range(tool::MITER_LIMIT_RANGE.0..=tool::MITER_LIMIT_RANGE.1)
                 .fixed_decimals(2);
-            field.show(ui).edit.events.landed().and_then(|v| *v)
+            landed(ui, field, &mut range)
         };
         if let Some(m) = row(ui, "Miter Limit", "parallel-offset-miter", miter_field) {
             updates.insert("miterLimit".into(), json!(m));
@@ -281,6 +288,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         updates.insert("deleteOriginal".into(), json!(on));
     }
 
+    report_range(app, range);
     if !updates.is_empty() {
         run(app, "tool.setOption", json!({ "tool": tool::ID, "values": updates }));
         ui.ctx().request_repaint();

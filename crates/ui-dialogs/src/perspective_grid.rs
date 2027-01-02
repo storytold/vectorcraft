@@ -44,6 +44,7 @@ use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
 use crate::panels::label_or_name;
 use crate::panels::rename_key::fixed_presets;
+use crate::range_note::{holds_ok, latest, range_line, range_note};
 
 /// The dialog kind of Define Perspective Grid.
 pub const KIND: &str = "perspectiveGrid";
@@ -486,6 +487,7 @@ impl Pass<'_> {
             }
         }
         let scale = draft.def.scale;
+        let mut scale_range = None;
         if shown {
             if live && draft.scale_row == ScaleRow::AtOtherRatios {
                 draft.scale_row = ScaleRow::AtAnyRatio;
@@ -497,6 +499,9 @@ impl Pass<'_> {
                     let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
                     let ctx = ui.ctx().clone();
                     let (shown, proposing) = watch_gestures(&ctx, || field.show(ui));
+                    let landed = shown.edit.events.landed().and_then(|part| part.number);
+                    let range = range_note(ui, ("perspective-scale", i), Some(scale[i]), shown.out_of_range.as_ref(), landed);
+                    scale_range = latest(scale_range.take(), range);
                     let edit = shown.edit;
                     if live {
                         self.scale_fields.ids[i] = Some(edit.response.id);
@@ -515,6 +520,7 @@ impl Pass<'_> {
                 }
             });
         }
+        range_line(ui, scale_range);
         // This follows the fields, which commit their typing in the pass that moves the focus away.
         if live {
             self.scale_fields.held = shown && (self.scale_fields.has_focus(ui.ctx()) || popup_has_focus(ui));
@@ -533,12 +539,22 @@ impl Pass<'_> {
             Text::new(note).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
         }
         let label = word("Viewing Angle:");
+        let mut angle_range = None;
         row(ui, &label, "angle", |ui| {
             let field = NumberField::named(label.clone(), Bind::given(draft.def.angle)).unit_kind(UnitKind::Degrees);
-            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied() {
+            let out = field.range(0.01..=89.99).enabled(kind != 1).show(ui);
+            let landed = out.edit.events.landed().copied();
+            // The field's own decimals would round the limits to 0 and 90, which it does not take.
+            let alert = out.out_of_range.map(|mut alert| {
+                alert.decimals = 2..=2;
+                alert
+            });
+            angle_range = range_note(ui, "perspective-angle", Some(draft.def.angle), alert.as_ref(), landed);
+            if let Some(v) = landed {
                 draft.def.angle = v;
             }
         });
+        range_line(ui, angle_range.filter(|_| kind != 1));
         length(ui, "Viewing Distance:", "distance", &mut draft.def.distance, lengths);
         length(ui, "Horizon Height:", "horizonHeight", &mut draft.def.horizon_height, lengths);
         let label = word("Third Vanishing Point:");
@@ -691,7 +707,7 @@ impl StackDialog for GridDialog {
                 if finish {
                     form.request_close_as(CloseReason::Activated);
                 }
-                let valid = pass.body(ui, draft, picker, &mut save);
+                let valid = pass.body(ui, draft, picker, &mut save) && (finish || !holds_ok(ui));
                 accepted.set(valid);
                 valid
             });

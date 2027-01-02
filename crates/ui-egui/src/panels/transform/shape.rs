@@ -15,10 +15,12 @@ use craft_geom::shapes::CornerKind;
 use egui::{IdSalt, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
+use vectorcraft_ui_dialogs::range_note::note_range;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_edits};
+use crate::panels::properties::report_range;
 use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, corner_style};
 
 /// What a number row counts, which sets its unit, decimals and range.
@@ -118,7 +120,7 @@ fn number_row(
     target: IdSalt,
     params: impl Fn(f64) -> Value,
 ) {
-    let mut edit = None;
+    let (mut edit, mut range) = (None, None);
     Field::new(label).show(ui, |ui, _| {
         let bind = Bind::given(value);
         let field = match quantity {
@@ -126,8 +128,11 @@ fn number_row(
             Quantity::Degrees => NumberField::new(label, bind).unit("°").commit_decimals(1),
             Quantity::Ratio => NumberField::new(label, bind).range(0.001..=1.0).step(0.001).commit_decimals(3),
         };
-        edit = Some(field.edit_target(target).show(ui).edit);
+        let out = field.edit_target(target).show(ui);
+        note_range(ui, out.out_of_range.as_ref(), &mut range);
+        edit = Some(out.edit);
     });
+    report_range(app, range);
     if let Some(edit) = edit {
         // `Scope`, not `Preview`: `Preview` names one command, and each field sends its own params.
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
@@ -253,18 +258,13 @@ fn sides_row(app: &mut VectorcraftApp, ui: &mut Ui, sides: u32, target: IdSalt) 
 /// `target` changes.
 fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'static str, sides: u32, min: f64, target: IdSalt) {
     let count = f64::from(sides);
-    let (mut typed, mut slid) = (None, None);
+    let (mut typed, mut slid, mut range) = (None, None, None);
     Field::new(label).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            typed = Some(
-                NumberField::new(label, Bind::given(Some(count)))
-                    .range(min..=1000.0)
-                    .fixed_decimals(0)
-                    .id_salt("field")
-                    .edit_target(target)
-                    .show(ui)
-                    .edit,
-            );
+            let field = NumberField::new(label, Bind::given(Some(count))).range(min..=1000.0).fixed_decimals(0);
+            let out = field.id_salt("field").edit_target(target).show(ui);
+            note_range(ui, out.out_of_range.as_ref(), &mut range);
+            typed = Some(out.edit);
             let (lo, hi) = (*SIDES_SLIDER.start(), *SIDES_SLIDER.end());
             slid = Some(
                 Slider::new(Bind::given(count.clamp(lo, hi)), SIDES_SLIDER)
@@ -277,6 +277,7 @@ fn count_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key: &'
             );
         });
     });
+    report_range(app, range);
     if let Some(edit) = typed {
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
             if let Some(v) = v {

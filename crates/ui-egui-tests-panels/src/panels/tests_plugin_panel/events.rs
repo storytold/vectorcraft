@@ -87,6 +87,40 @@ fn document_panel_defers_preview_and_refreshes_document_switches() {
     assert_eq!(events(&mut panel), 1, "switch back");
 }
 
+const LIMITS: &str = "test.ui.content_limits";
+
+fn draw_limits(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::tidy(app);
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(LIMITS));
+}
+
+/// A number past the `min` or `max` of a plug-in's field becomes the limit, and the status bar names the range. When
+/// the plug-in answers with another value, the status bar does not say that the limit was inserted.
+#[test]
+fn a_number_past_the_limits_of_a_plugin_field_names_the_range_while_the_field_keeps_the_limit() {
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+
+    let opened = r#"{"panel":{"items":[{"type":"int","id":"count","label":"Count","min":1,"max":9,"value":3}]}}"#;
+    let keeps_what_is_typed = r#"{"panel":{"items":[{"type":"int","id":"count","label":"Count","min":1,"max":9}]}}"#;
+    for (changed, kept) in [(keeps_what_is_typed, 9), (opened, 3)] {
+        let mut app = app_with_rect();
+        let manifest = tpl::panel(LIMITS, ALLOWLIST, "[]");
+        put(&mut app, tpl::when_given_else(&manifest, tpl::Given::Input, r#""type":"change""#, changed, opened));
+        app.run("window.pluginPanel", json!({"id": LIMITS})).unwrap();
+        let mut panel = Panel::new(app, draw_limits);
+        panel.frame();
+        panel.app().status("unchanged");
+        panel.type_into("Count", "50");
+        let env = Env::of_root(panel.ctx());
+        let end = |n| env.units().number(n, 0..=0);
+        let message = env.words::<TextWords>().range_integer.fill(&[("low", &end(1.0)), ("high", &end(9.0))]);
+        assert_eq!(panel.app().ui.plugin_panels[LIMITS].values["count"], json!(kept));
+        let status = panel.app().ui.status.clone();
+        assert_eq!(status, if kept == 9 { message } else { "unchanged".to_owned() });
+    }
+}
+
 const REFUSAL: &str = "test.ui.content_refusal";
 
 fn draw_refusal(app: &mut VectorcraftApp, ui: &mut egui::Ui) {

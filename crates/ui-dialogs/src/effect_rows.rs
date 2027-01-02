@@ -120,8 +120,10 @@ fn stack_order_param(cx: &EffectCx) -> Param {
 pub(crate) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let lengths = cx.lengths;
     vec![
-        Param::custom(TRANSFORM_ROW, lbl!("Transform"), move |ui, fields, _| {
-            transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT)
+        Param::custom(TRANSFORM_ROW, lbl!("Transform"), move |ui, fields, cx| {
+            let shown = transform_each::rows(ui, fields, lengths, ScaleLink::None, transform_each::STANDARD_MOVE_LIMIT);
+            cx.unparsed(crate::range_note::holds_ok(ui));
+            shown
         })
         .companions(["scaleH", "scaleV", "moveH", "moveV", "rotate"])
         // The row's own key holds no value.

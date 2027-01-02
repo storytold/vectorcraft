@@ -13,7 +13,7 @@ use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout::GridFit;
-use craft::ui::layout_components::Grid;
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
@@ -23,6 +23,7 @@ use craft::ui::value_drag::SliderScale;
 use craft_geom::PathData;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_ui_dialogs::range_note::{RangeNote, holds_ok, latest, range_line, range_note};
 
 use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).
@@ -256,7 +257,17 @@ enum CellKind {
 /// One cell of Split Into Grid's grid: a labelled number field with step arrows. A plain or Alt click on a count's
 /// arrow steps it by 1. A cell whose visible label repeats another's carries its axis in its name, so the visible
 /// label only describes it. Returns the value typed or stepped this pass, or the value a canceled typing gives back.
-fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, value: f64, kind: CellKind) -> Option<f64> {
+/// The message of a number past the cell's range goes to `range` while the cell holds the limit, unless a newer one is
+/// there.
+fn cell(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    name: String,
+    describes: bool,
+    value: f64,
+    kind: CellKind,
+    range: &mut Option<RangeNote>,
+) -> Option<f64> {
     let role = if describes { FieldLabelRole::Describes } else { FieldLabelRole::Names };
     let mut edited = None;
     Field::new(label).side(SideLabel::new().role(role)).id_salt(name.as_str()).show(ui, |ui, _| {
@@ -270,6 +281,8 @@ fn cell(ui: &mut egui::Ui, label: &'static str, name: String, describes: bool, v
         };
         let out: NumberOutput = field.step_arrows(StepArrows::Leading).show(ui);
         edited = out.edit.events.landed().copied().flatten();
+        let note = range_note(ui, ("split-into-grid", name.as_str()), Some(value), out.out_of_range.as_ref(), edited);
+        *range = latest(range.take(), note);
     });
     edited
 }
@@ -285,11 +298,11 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
     // The grid can run its body twice in a pass, so the body edits a copy, kept only from the run that takes effect.
     let before = f.clone();
     let mut edited = None;
-    let shown = Grid::new(&AXES).fit(GridFit::Fixed).id_salt("split-grid").show(ui, |ui, _| {
+    let mut grid = |ui: &mut egui::Ui, range: &mut Option<RangeNote>| {
         let mut f = before.clone();
         for (number, label, _, _, _, default) in axes {
             let n = f.number(number).unwrap_or(default);
-            if let Some(v) = cell(ui, label, label.to_string(), false, n, CellKind::Count) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, n, CellKind::Count, range) {
                 f.set(number, v);
             }
         }
@@ -297,25 +310,33 @@ fn split_grid(ui: &mut egui::Ui, f: &mut DialogFields, lengths: LengthUnits) -> 
             let n = f.number(number).unwrap_or(default).max(1.0);
             let gaps = f.number(gutter).unwrap_or(0.0) * (n - 1.0);
             let size = (f.number(total).unwrap_or(0.0) - gaps) / n;
-            if let Some(v) = cell(ui, label, label.to_string(), false, size, CellKind::Size(lengths)) {
+            if let Some(v) = cell(ui, label, label.to_string(), false, size, CellKind::Size(lengths), range) {
                 f.set(total, n * v + gaps);
             }
         }
         for (_, axis, _, gutter, _, _) in axes {
             let label = tl!("Gutter:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(gutter).unwrap_or(0.0), CellKind::Distance(lengths)) {
+            let now = f.number(gutter).unwrap_or(0.0);
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, now, CellKind::Distance(lengths), range) {
                 f.set(gutter, v);
             }
         }
         for (_, axis, _, _, total, _) in axes {
             let label = tl!("Total:");
-            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, f.number(total).unwrap_or(0.0), CellKind::Distance(lengths)) {
+            let now = f.number(total).unwrap_or(0.0);
+            if let Some(v) = cell(ui, label, format!("{axis} {label}"), true, now, CellKind::Distance(lengths), range) {
                 f.set(total, v);
             }
         }
         if measure::effect(ui.ctx(), "Split Into Grid's fields edit their values") {
             edited = Some(f);
         }
+    };
+    // The cells are too narrow for a message, so it stands under the grid.
+    let shown = Stack::new().show(ui, |ui, _| {
+        let mut range = None;
+        Grid::new(&AXES).fit(GridFit::Fixed).id_salt("split-grid").show(ui, |ui, _| grid(ui, &mut range));
+        range_line(ui, range);
     });
     if let Some(edited) = edited {
         *f = edited;
@@ -342,10 +363,14 @@ fn set_split_field(fields: &mut DialogFields, key: &str, value: Value) -> Result
 /// Split Into Grid's rows: the grid and Add Guides.
 fn split_rows(lengths: LengthUnits) -> Vec<Param> {
     vec![
-        Param::custom("grid", tl!("Grid"), move |ui, f, _| split_grid(ui, f, lengths))
-            .companions(["rows", "columns", "rowGutter", "columnGutter", "totalHeight", "totalWidth"])
-            .on_set(set_split_field)
-            .full_width(),
+        Param::custom("grid", tl!("Grid"), move |ui, f, cx| {
+            let shown = split_grid(ui, f, lengths);
+            cx.unparsed(holds_ok(ui));
+            shown
+        })
+        .companions(["rows", "columns", "rowGutter", "columnGutter", "totalHeight", "totalWidth"])
+        .on_set(set_split_field)
+        .full_width(),
         Param::new("addGuides", tl!("Add Guides"), ParamKind::bool(false)),
     ]
 }

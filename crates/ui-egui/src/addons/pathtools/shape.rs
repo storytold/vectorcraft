@@ -22,6 +22,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::parametric_shape::{
     self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read, read_drawn,
 };
+use vectorcraft_ui_dialogs::range_note::note_range;
 
 use super::{place, row, run};
 use crate::addons::options_focus;
@@ -29,6 +30,7 @@ use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event};
 use crate::field_grid::halves;
 use crate::panels::empty_state;
+use crate::panels::properties::report_range;
 use crate::panels::transform::shape_edit_target;
 use crate::{VectorcraftApp, fields};
 
@@ -114,8 +116,12 @@ pub(super) fn plain_selected(app: &VectorcraftApp) -> bool {
 
 /// The params a number field's edits send, `to` of each number it leaves; an edit that carries no number
 /// sends none, and its gesture still begins and ends.
-fn number(events: EditEvents<Option<f64>>, to: impl Fn(f64) -> Value) -> EditEvents<Option<Value>> {
-    events.map(|v| v.map(&to))
+///
+/// Shows `field`; the message of a number past its range goes to `range`.
+fn number(ui: &mut Ui, field: NumberField<'_>, range: &mut Option<String>, to: impl Fn(f64) -> Value) -> EditEvents<Option<Value>> {
+    let out = field.show(ui);
+    note_range(ui, out.out_of_range.as_ref(), range);
+    out.edit.events.map(|v| v.map(&to))
 }
 
 /// The W or H gesture in progress and the point its values keep in place.
@@ -162,36 +168,43 @@ fn set(app: &mut VectorcraftApp, id: NodeId, gesture: Option<GestureId>, p: &Val
 type FieldTarget = (Option<IdSalt>, &'static str);
 
 /// The fields of the values that depend on the kind of `s`, and its rotation; `edits` gets what they edited this pass.
-/// A field drops an unfinished value when `target` changes.
-fn own_values(ui: &mut Ui, s: &ParametricShape, lengths: LengthUnits, target: FieldTarget, edits: &mut Vec<EditEvents<Option<Value>>>) {
+/// A field drops an unfinished value when `target` changes. `range` gets the message of a number past its field's range.
+fn own_values(
+    ui: &mut Ui,
+    s: &ParametricShape,
+    lengths: LengthUnits,
+    target: FieldTarget,
+    edits: &mut Vec<EditEvents<Option<Value>>>,
+    range: &mut Option<String>,
+) {
     if s.kind.counted() {
         let count = |ui: &mut Ui| {
             let field = NumberField::new(tl!("Count"), Bind::given(Some(f64::from(s.count)))).range(f64::from(MIN_COUNT)..=f64::from(MAX_COUNT));
             let field = field.fixed_decimals(0).sizing(Sizing::FillWidth).edit_target(target);
-            Some(number(field.show(ui).edit.events, |v| json!({ "count": v })))
+            Some(number(ui, field, range, |v| json!({ "count": v })))
         };
         edits.extend(place(ui, "Count", "parametric-shape-count", count));
     }
     let rotation = |ui: &mut Ui| {
         let field = NumberField::new(tl!("Rotation"), Bind::given(Some(s.rotation))).unit_kind(UnitKind::Degrees);
         let field = field.fixed_decimals(1).sizing(Sizing::FillWidth).edit_target(target);
-        Some(number(field.show(ui).edit.events, |v| json!({ "rotation": v })))
+        Some(number(ui, field, range, |v| json!({ "rotation": v })))
     };
     edits.extend(place(ui, "Rotation", "parametric-shape-rotation", rotation));
     // The kind's own values, as percentages of their fraction.
-    for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
-        let Some(r) = range else { continue };
+    for ((key, v), (limits, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
+        let Some(r) = limits else { continue };
         let own = |ui: &mut Ui| {
             let field = NumberField::new(tl!(label), Bind::given(Some(v * 100.0))).range(r.min * 100.0..=r.max * 100.0);
             let field = field.unit_kind(UnitKind::Percent).fixed_decimals(0).sizing(Sizing::FillWidth).edit_target(target);
-            Some(number(field.show(ui).edit.events, |x| json!({ key: x / 100.0 })))
+            Some(number(ui, field, range, |x| json!({ key: x / 100.0 })))
         };
         edits.extend(place(ui, label, key, own));
     }
     if s.kind.rounds() {
         let radius = |ui: &mut Ui| {
             let field = fields::size_field(ui, tl!("Corner Radius"), Some(s.radius), lengths).range(0.0..=MAX_SIZE);
-            Some(number(field.sizing(Sizing::FillWidth).edit_target(target).show(ui).edit.events, |v| json!({ "radius": v })))
+            Some(number(ui, field.sizing(Sizing::FillWidth).edit_target(target), range, |v| json!({ "radius": v })))
         };
         edits.extend(place(ui, "Corner Radius", "parametric-shape-radius", radius));
     }
@@ -211,6 +224,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // Each field's edits this pass, as the params they send.
     let mut edits: Vec<EditEvents<Option<Value>>> = Vec::new();
+    let mut range = None;
     let entries: Vec<Entry<ShapeKind>> = ShapeKind::ALL
         .into_iter()
         .map(|k| {
@@ -233,19 +247,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         for (label, key, v) in [("W", "width", s.width), ("H", "height", s.height)] {
             let size = |ui: &mut Ui| {
                 let field = fields::size_field(ui, tl!(label), Some(v), lengths).range(MIN_SIZE..=MAX_SIZE);
-                Some(number(field.sizing(Sizing::FillWidth).edit_target(target).show(ui).edit.events, |v| json!({ key: v })))
+                Some(number(ui, field.sizing(Sizing::FillWidth).edit_target(target), &mut range, |v| json!({ key: v })))
             };
             edits.extend(place(ui, label, key, size));
         }
     });
-    halves(ui, "parametric-shape-values", |ui| own_values(ui, &s, lengths, target, &mut edits));
+    halves(ui, "parametric-shape-values", |ui| own_values(ui, &s, lengths, target, &mut edits, &mut range));
     if s.kind.slices() {
         halves(ui, "parametric-shape-slice", |ui| {
             for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
                 let angle = |ui: &mut Ui| {
                     let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
                     let field = field.fixed_decimals(1).sizing(Sizing::FillWidth).edit_target(target);
-                    Some(number(field.show(ui).edit.events, |angle| json!({ key: angle })))
+                    Some(number(ui, field, &mut range, |angle| json!({ key: angle })))
                 };
                 edits.extend(place(ui, label, key, angle));
             }
@@ -259,6 +273,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     let reverse = clicked(&Button::new(tl!("Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
     let duplicate = clicked(&Button::new(tl!("Duplicate and Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
+    report_range(app, range);
     match id {
         // One undo step per gesture; a cancel reverts it.
         Some(id) => {

@@ -184,6 +184,41 @@ fn canceling_points_per_segment_restores_its_value_and_enter_keeps_it() {
     }
 }
 
+/// A number past a field's limit names the range in the status bar, in Anchor Inspector, Parametric Shape and Parallel
+/// Offset.
+#[test]
+fn a_number_past_its_limit_names_the_range() {
+    use craft::ui::runtime::env::{Env, UnitKind};
+    use craft::ui::text::TextWords;
+    use vectorcraft_tools::addons::parametric_shape::{MAX_COUNT, MIN_COUNT};
+    use vectorcraft_tools::addons::{parallel_offset, shared_edge};
+
+    type Draw = fn(&mut VectorcraftApp, &mut egui::Ui);
+    let whole = |panel: &Panel, low: u32, high: u32| {
+        let env = Env::of_root(panel.ctx());
+        let end = |n: u32| env.units().number(f64::from(n), 0..=0);
+        env.words::<TextWords>().range_integer.fill(&[("low", &end(low)), ("high", &end(high))])
+    };
+    let (fewest, most) = parallel_offset::COUNT_RANGE;
+    for (draw, field, low, high) in [
+        (super::show as Draw, "Points per segment", 1, 100),
+        (super::shape::show, "Count", MIN_COUNT, MAX_COUNT),
+        (super::parallel_offset::show, "Copies", fewest, most),
+    ] {
+        let mut panel = Panel::new(app_with_smooth_anchor(), draw);
+        panel.type_into(field, "100000");
+        assert_eq!(panel.app().ui.status, whole(&panel, low, high), "{field}");
+    }
+
+    let mut panel = Panel::new(app_with_smooth_anchor(), super::show);
+    panel.type_into("Coincidence", "-1");
+    assert_eq!(panel.app().session.tool_options_of(shared_edge::ID)["tolerance"].as_f64(), Some(0.0));
+    let env = Env::of_root(panel.ctx());
+    let end = |n| env.units().text(UnitKind::Points, n, 3..=3);
+    let expected = env.words::<TextWords>().range_value.fill(&[("low", &end(0.0)), ("high", &end(shared_edge::MAX_COINCIDENCE))]);
+    assert_eq!(panel.app().ui.status, expected);
+}
+
 /// The In and Out rows label their Angle fields with a word, and every run of text the panel paints uses characters the
 /// interface fonts draw without craft-fonts, so no label shows a missing-glyph box.
 #[test]

@@ -25,6 +25,7 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 
 use super::host::preview_canvas;
+use super::range_note::{RangeNote, holds_ok, latest, range_line, range_note};
 use super::tile_edge_color::checked;
 use super::tool_options::default_options;
 pub(crate) use super::tool_options::title as tool_title;
@@ -70,6 +71,8 @@ pub struct Rows<'a> {
     inline_number: Option<&'a mut InlineNumber<'a>>,
     /// The Select Custom Color… request this pass filed.
     request: Option<ColorRequest>,
+    /// The newest range message of a number field that holds the limit it set a typed number to.
+    range: Option<RangeNote>,
 }
 
 /// `text` as a label; the caller has translated it.
@@ -154,7 +157,10 @@ impl Rows<'_> {
         let number = if let Some(show) = &mut self.inline_number {
             show(ui, key, field, current, enabled)
         } else {
-            field.show(ui).edit.events.landed().copied().flatten()
+            let out = field.show(ui);
+            let landed = out.edit.events.landed().copied().flatten();
+            self.note(range_note(ui, ("option-form", key), Some(current), out.out_of_range.as_ref(), landed), enabled);
+            landed
         };
         if let Some(number) = number {
             self.set(key, json!(number));
@@ -165,9 +171,16 @@ impl Rows<'_> {
     pub fn length(&mut self, ui: &mut Ui, key: &str, label: &str, range: RangeInclusive<f64>, enabled: bool) {
         let current = self.values.get(key).and_then(Value::as_f64);
         let shown = NumberField::length(word(label), Bind::given(current), self.lengths).range(range).enabled(enabled).show(ui);
-        if let Some(length) = shown.edit.events.landed().copied() {
+        let landed = shown.edit.events.landed().copied();
+        self.note(range_note(ui, ("option-form", key), current, shown.out_of_range.as_ref(), landed.flatten()), enabled);
+        if let Some(length) = landed {
             self.set(key, json!(length));
         }
+    }
+
+    /// Keeps the range message of a row that is `enabled`, to show under the rows.
+    fn note(&mut self, note: Option<RangeNote>, enabled: bool) {
+        self.range = latest(self.range.take(), note.filter(|_| enabled));
     }
 
     /// The layer-colour row over `values[key]`; its Select Custom Color… request goes to the host.
@@ -295,7 +308,8 @@ pub fn tool_properties(
     let Some(spec) = tool_spec(tool) else { return };
     let options = app.session().tool_options_of(tool);
     let mut values = tool_values(spec, &options);
-    let mut rows = Rows { values: &mut values, lengths: crate::lengths::general_lengths(app), inline_number: Some(show_number), request: None };
+    let mut rows =
+        Rows { values: &mut values, lengths: crate::lengths::general_lengths(app), inline_number: Some(show_number), request: None, range: None };
     (spec.body)(ui, &mut rows);
     let request = rows.request;
     if craft::ui::runtime::measure::active(ui.ctx()) {
@@ -403,8 +417,9 @@ impl StackDialog for OptionForm {
             for key in spec.colors {
                 layer_color::apply_answers(values, key, &answers);
             }
-            let mut rows = Rows { values: &mut *values, lengths, inline_number: None, request: None };
+            let mut rows = Rows { values: &mut *values, lengths, inline_number: None, request: None, range: None };
             FieldGroup::new(word(&title)).show(ui, |ui, _| (spec.body)(ui, &mut rows));
+            range_line(ui, rows.range.take());
             if let Some(request) = rows.request.take() {
                 form.requests().request_color(request);
             }
@@ -420,7 +435,7 @@ impl StackDialog for OptionForm {
             if finish {
                 form.request_close_as(CloseReason::Activated);
             }
-            true
+            finish || !holds_ok(ui)
         });
         requests.extend(shown.requests);
         if held.refusal().is_some_and(|(_, refused)| *refused != *values) {

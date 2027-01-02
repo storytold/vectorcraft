@@ -16,7 +16,9 @@ use craft::ui::text::NumberField;
 use egui::Ui;
 use serde::Serialize;
 use serde_json::{Value, json};
+use vectorcraft_ui_dialogs::range_note::note_range;
 
+use super::properties::report_range;
 // PLAN: assumed `part_hidden(app, key)` and `set_part_hidden(app, key, on)` (op.A5, hub-w2) live in `panels.rs`.
 use super::{option_rows, part_hidden, selection_len, set_part_hidden};
 use crate::VectorcraftApp;
@@ -591,7 +593,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `crate::canvas::general_lengths(app) -> LengthUnits` (cv.B5b, canvas-w15).
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);
-    let mut edited = None;
+    let (mut edited, mut range) = (None, None);
     // With one object selected the buttons align it to the artboard, and Align To shows Artboard.
     let anchor = key_is_anchor(app);
     // Distribute Spacing and Align To share a line, a rule between them, as the reference app had them. In a panel
@@ -609,7 +611,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .step(1.0)
                     .range(min_spacing..=f64::INFINITY)
                     .enabled(sent);
-                edited = field.show(ui).edit.events.landed().cloned().flatten();
+                let out = field.show(ui);
+                note_range(ui, out.out_of_range.as_ref(), &mut range);
+                edited = out.edit.events.landed().cloned().flatten();
             });
         });
         if ruled {
@@ -631,6 +635,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let line = Row::new().id_salt("align-spacing-line").gap(Gap::Section).measure_in(&room, Proposal::Ideal, |ui, _| groups(ui, true));
     let fits = line.x <= ui.available_width();
     Row::new().gap(Gap::Section).wrap(!fits).show(ui, |ui, _| groups(ui, fits));
+    report_range(app, range);
     if let Some(v) = edited {
         app.ui.align_spacing = v;
     }

@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::range_note::{RangeNote, held_ok, holds_ok, latest, range_line, range_note};
 use super::tool_options::{length_value, set_reference};
 use super::transform::{add_object_options, add_scale_options, with_scale_options}; // PLAN: assumed (app, &DialogFields, ..) forms of od.OS6
 use crate::VectorcraftApp;
@@ -356,7 +357,8 @@ enum Measure {
 /// One captioned side: a slider over `rail` and a number field in ±`limit`, `value` being none
 /// while the objects differ (the field reads Mixed). `caption` is the row (Scale or Move) and the
 /// visible label; the label repeats in each row, so it only describes the controls, and their
-/// names start with the row. Returns the value the user set this pass, or the value a canceled typing gives back.
+/// names start with the row. Returns the value the user set this pass, or the value a canceled typing gives back, and
+/// the range message while the field holds the limit it set a typed number to.
 fn side(
     ui: &mut Ui,
     key: &'static str,
@@ -365,9 +367,9 @@ fn side(
     measure: Measure,
     rail: &RangeInclusive<f64>,
     limit: f64,
-) -> Option<f64> {
+) -> (Option<f64>, Option<RangeNote>) {
     let name: Label = side_name(row, label).into();
-    let mut edit = None;
+    let (mut edit, mut range) = (None, None);
     Field::new(label).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt(key).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             let shown = value.map_or(Mixed::Mixed, |v| Mixed::Same(Some(v)));
@@ -381,11 +383,13 @@ fn side(
                 Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent).max_decimals(SCALE_DECIMALS),
                 Measure::Length(lengths) => NumberField::length(name.clone(), Bind::given(shown), lengths),
             };
-            let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.events.landed().cloned().flatten();
+            let out = field.range(-limit..=limit).id_salt("field").show(ui);
+            let typed = out.edit.events.landed().cloned().flatten();
+            range = range_note(ui, ("transform-rows", key, limit.to_bits()), value, out.out_of_range.as_ref(), typed);
             edit = typed.or(dragged);
         });
     });
-    edit
+    (edit, range)
 }
 
 /// The Relative and Absolute radio buttons; the value picked this pass.
@@ -453,6 +457,7 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
     let linked = flag(fields, LINK);
     let (mut scales, mut moves) = ([None; 2], [None; 2]);
     let (mut angle, mut toggled, mut mode) = (None, None, None);
+    let (mut scale_range, mut move_range) = (None, None);
     let read: &DialogFields = fields;
     let shown = Stack::new().show(ui, |ui, _| {
         let [scale, shift, turn] = group_labels();
@@ -460,20 +465,27 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
                 for (at, (key, label)) in [hk, vk].into_iter().zip(side_labels()).enumerate() {
-                    scales[at] = side(ui, key, (scale, label), field_number(read, key), measure, &rail, limit);
+                    let (set, range) = side(ui, key, (scale, label), field_number(read, key), measure, &rail, limit);
+                    scales[at] = set;
+                    scale_range = latest(scale_range.take(), range);
                 }
             });
             if link == ScaleLink::Toggle {
                 toggled = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).show(ui).value().copied();
             }
         });
+        range_line(ui, scale_range.take());
         if link == ScaleLink::Toggle {
             mode = mode_radios(ui, !absolute);
         }
         Text::new(shift).show(ui);
         for (at, (key, label)) in ["moveH", "moveV"].into_iter().zip(side_labels()).enumerate() {
-            moves[at] = side(ui, key, (shift, label), Some(num(read, key, 0.0)), Measure::Length(lengths), &MOVE_RAIL, move_limit);
+            let now = Some(num(read, key, 0.0));
+            let (set, range) = side(ui, key, (shift, label), now, Measure::Length(lengths), &MOVE_RAIL, move_limit);
+            moves[at] = set;
+            move_range = latest(move_range.take(), range);
         }
+        range_line(ui, move_range.take());
         Text::new(turn).show(ui);
         angle = rotate_row(ui, num(read, "rotate", 0.0));
     });
@@ -532,10 +544,14 @@ fn labelled_reference_point(ui: &mut Ui, fields: &mut DialogFields) -> Response 
 /// The dialog's rows: Scale, Move and Rotate in one row, then the options.
 fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
     vec![
-        Param::custom("scaleH", tl!("Transform"), move |ui, f, _| rows(ui, f, lengths, ScaleLink::Toggle, move_limit.get()))
-            .companions(["scaleV", "absH", "absV", "relative", LINK, "moveH", "moveV", "rotate"])
-            .on_set(set_from_outside)
-            .full_width(),
+        Param::custom("scaleH", tl!("Transform"), move |ui, f, cx| {
+            let shown = rows(ui, f, lengths, ScaleLink::Toggle, move_limit.get());
+            cx.unparsed(holds_ok(ui));
+            shown
+        })
+        .companions(["scaleV", "absH", "absV", "relative", LINK, "moveH", "moveV", "rotate"])
+        .on_set(set_from_outside)
+        .full_width(),
         Param::section(tl!("Options")),
         Param::new("objects", tl!("Transform Objects"), ParamKind::bool(true)).beside_next(),
         Param::new("patterns", tl!("Transform Patterns"), ParamKind::bool(true)),
@@ -691,7 +707,8 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         *app.object_dialogs_each_mut() = Some(open);
     }
-    if action.as_deref() == Some(COPY) {
+    // A click on Copy that set a number to its limit leaves the dialog open with the message, as one on OK does.
+    if action.as_deref() == Some(COPY) && !held_ok(ctx) {
         // A held confirm returns false; the OK it files shows as waiting. An OK already waiting is not
         // turned into a Copy.
         let filed = dialogs.with(|host: &mut DialogHost| {

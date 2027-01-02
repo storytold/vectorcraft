@@ -40,7 +40,7 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::sections::Section;
-use craft::ui::text::{NumberField, link_toggle};
+use craft::ui::text::{NumberField, NumberOutput, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
@@ -52,7 +52,9 @@ use vectorcraft_ui_dialogs::panels::repeater::{
     MAXIMUM_SCALE, MINIMUM_SCALE, RESIZE_COUNT_TEMPLATE_NOTE, ROTATION, TONE_ROTATION, follows_boundary_path, row, row_unless,
     sources::selection_option,
 };
+use vectorcraft_ui_dialogs::range_note::note_range;
 
+use super::properties::report_range;
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
 use crate::VectorcraftApp;
@@ -199,9 +201,15 @@ fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
     }
 }
 
-/// A percentage or angle field: the number committed this pass.
-fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
-    number_unless(ui, name, value, unit, range, None)
+/// The number that the field of `out` committed this pass. The message of a number past its range goes to `alert`.
+fn committed(ui: &Ui, out: &NumberOutput, alert: &mut Option<String>) -> Option<f64> {
+    note_range(ui, out.out_of_range.as_ref(), alert);
+    out.events.committed().copied().flatten()
+}
+
+/// A percentage or angle field: the number committed this pass, as [`committed`] gives it.
+fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::ops::RangeInclusive<f64>, alert: &mut Option<String>) -> Option<f64> {
+    number_unless(ui, name, value, unit, range, None, alert)
 }
 
 /// A [`number`] field, dimmed while `off` gives a reason.
@@ -212,15 +220,25 @@ fn number_unless(
     unit: &'static str,
     range: std::ops::RangeInclusive<f64>,
     off: Option<&'static str>,
+    alert: &mut Option<String>,
 ) -> Option<f64> {
     let field = NumberField::new(name.to_owned(), Bind::given(Some(value))).unit(unit).range(range);
-    dimmed_for(field, name, off).show(ui).events.committed().copied().flatten()
+    let out = dimmed_for(field, name, off).show(ui);
+    committed(ui, &out, alert)
 }
 
 /// The reason Scaled Path and Rotation give while [`follows_boundary_path`] is true.
 const OWN_PATH_NOTE: &str = tl_later!("Set Shape to Line, Ellipse or Rectangle to use this option.");
 
-fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+fn show_path_options(
+    ui: &mut Ui,
+    layout: &str,
+    radial: bool,
+    options: &Value,
+    lengths: LengthUnits,
+    edits: &mut Vec<Value>,
+    alert: &mut Option<String>,
+) {
     // One undo step per patch, which can set several options together.
     let mut edit = |fields: Value| edits.push(json!({ "pathOptions": fields }));
     let value = |key: &str| options[key].as_f64().unwrap_or(0.0);
@@ -280,7 +298,7 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
             row_unless(ui, heading, off, |ui, name| {
                 let field = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone());
                 let out = dimmed_for(field, name, off).show(ui);
-                if let Some(v) = out.events.committed().copied().flatten() {
+                if let Some(v) = committed(ui, &out, alert) {
                     if key == "gap" {
                         typed_gap = Some(v);
                     }
@@ -290,13 +308,13 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
         }
     }
     row(ui, tl!("Copy Scale:"), |ui, name| {
-        if let Some(v) = number(ui, name, value("scaling"), "%", 0.0..=1000.0) {
+        if let Some(v) = number(ui, name, value("scaling"), "%", 0.0..=1000.0, alert) {
             edit(json!({ "scaling": v }));
         }
     });
     if wave {
         row(ui, tl!("Frequency:"), |ui, name| {
-            if let Some(v) = number(ui, name, value("frequency"), "", 0.1..=256.0) {
+            if let Some(v) = number(ui, name, value("frequency"), "", 0.1..=256.0, alert) {
                 edit(json!({ "frequency": v }));
             }
         });
@@ -310,7 +328,7 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     ] {
         if show {
             row_unless(ui, heading, off, |ui, name| {
-                if let Some(v) = number_unless(ui, name, value(key), "", 0.0..=max, off) {
+                if let Some(v) = number_unless(ui, name, value(key), "", 0.0..=max, off, alert) {
                     let count = v.round() as u32;
                     if key == "fixedSegments" {
                         typed_segments = Some(count);
@@ -353,7 +371,7 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     }
 }
 
-fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>, alert: &mut Option<String>) {
     let mut edit = |key: &str, value: Value| edits.push(json!({ "radialOptions": { key: value } }));
     let value = |key: &str| options[key].as_f64().unwrap_or(0.0);
     let rings = layout == "concentric";
@@ -396,7 +414,7 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
         if show {
             row(ui, heading, |ui, name| {
                 let out = NumberField::length(name.to_owned(), Bind::given(Some(value(key))), lengths).range(range.clone()).show(ui);
-                if let Some(v) = out.events.committed().copied().flatten() {
+                if let Some(v) = committed(ui, &out, alert) {
                     edit(key, json!(v));
                 }
             });
@@ -416,7 +434,7 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
     ] {
         if show {
             row_unless(ui, heading, off, |ui, name| {
-                if let Some(v) = number_unless(ui, name, value(key), unit, range.clone(), off) {
+                if let Some(v) = number_unless(ui, name, value(key), unit, range.clone(), off, alert) {
                     edit(key, json!(v));
                 }
             });
@@ -429,7 +447,7 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
     ] {
         if show {
             row(ui, heading, |ui, name| {
-                if let Some(v) = number(ui, name, value(key), "", range.clone()) {
+                if let Some(v) = number(ui, name, value(key), "", range.clone(), alert) {
                     edit(key, json!(v.round() as u32));
                 }
             });
@@ -450,7 +468,7 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
     }
 }
 
-fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: LengthUnits, edits: &mut Vec<Value>, alert: &mut Option<String>) {
     let options = &info["scatterOptions"];
     for (key, heading, show, range) in [
         ("count", tl!("Count:"), true, 1.0..=100_000.0),
@@ -460,7 +478,7 @@ fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: Length
     ] {
         if show {
             row(ui, heading, |ui, name| {
-                if let Some(v) = number(ui, name, options[key].as_f64().unwrap_or(0.0), "", range.clone()) {
+                if let Some(v) = number(ui, name, options[key].as_f64().unwrap_or(0.0), "", range.clone(), alert) {
                     edits.push(json!({ "scatterOptions": {key: v.round() as u32} }));
                 }
             });
@@ -469,13 +487,13 @@ fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: Length
     row(ui, tl!("Minimum Separation:"), |ui, name| {
         let value = options["minimumSeparation"].as_f64().unwrap_or(0.0);
         let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).range(0.0..=1e6).show(ui);
-        if let Some(v) = out.events.committed().copied().flatten() {
+        if let Some(v) = committed(ui, &out, alert) {
             edits.push(json!({ "scatterOptions": { "minimumSeparation": v } }));
         }
     });
     row(ui, tl!("Copy Scale:"), |ui, name| {
         let value = info["pathOptions"]["scaling"].as_f64().unwrap_or(100.0);
-        if let Some(v) = number(ui, name, value, "%", 0.0..=1000.0) {
+        if let Some(v) = number(ui, name, value, "%", 0.0..=1000.0, alert) {
             edits.push(json!({ "pathOptions": { "scaling": v } }));
         }
     });
@@ -494,7 +512,7 @@ pub(crate) fn selected_template(app: &VectorcraftApp) -> Option<u64> {
     groups.next().is_none().then_some(group.0)
 }
 
-fn show_shape_options(ui: &mut Ui, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+fn show_shape_options(ui: &mut Ui, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>, alert: &mut Option<String>) {
     let mode = options["guide"].as_str().unwrap_or("circle");
     let choices = [
         Entry::new("circle".to_owned(), tl!("Circle")),
@@ -510,16 +528,16 @@ fn show_shape_options(ui: &mut Ui, options: &Value, lengths: LengthUnits, edits:
         row(ui, label, |ui, name| {
             let value = options[key].as_f64().unwrap_or_default();
             let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).range(range.clone()).show(ui);
-            edits.extend(out.events.committed().copied().flatten().map(|v| json!({ "shapeOptions": { key: v } })));
+            edits.extend(committed(ui, &out, alert).map(|v| json!({ "shapeOptions": { key: v } })));
         });
     }
     row(ui, tl!("Rings (0 = Auto):"), |ui, name| {
         let value = options["rings"].as_f64().unwrap_or_default();
-        edits.extend(number(ui, name, value, "", 0.0..=1024.0).map(|v| json!({ "shapeOptions": { "rings": v.round() as u32 } })));
+        edits.extend(number(ui, name, value, "", 0.0..=1024.0, alert).map(|v| json!({ "shapeOptions": { "rings": v.round() as u32 } })));
     });
 }
 
-fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits: &mut Vec<Value>, alert: &mut Option<String>) {
     let options = &info["recursionOptions"];
     let minimum = options["minSize"].as_f64().unwrap_or(4.0);
     let maximum = options["maxSize"].as_f64().unwrap_or(32.0);
@@ -528,16 +546,16 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
     {
         row(ui, label, |ui, name| {
             let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).range(range.clone()).show(ui);
-            edits.extend(out.events.committed().copied().flatten().map(|v| json!({ "recursionOptions": { key: v } })));
+            edits.extend(committed(ui, &out, alert).map(|v| json!({ "recursionOptions": { key: v } })));
         });
     }
     row(ui, tl!("Tolerance:"), |ui, name| {
         let value = options["tolerance"].as_f64().unwrap_or(0.1) * 100.0;
-        edits.extend(number(ui, name, value, "%", 0.0..=100.0).map(|v| json!({ "recursionOptions": { "tolerance": v / 100.0 } })));
+        edits.extend(number(ui, name, value, "%", 0.0..=100.0, alert).map(|v| json!({ "recursionOptions": { "tolerance": v / 100.0 } })));
     });
     row(ui, tl!("Copy Scale:"), |ui, name| {
         let value = info["pathOptions"]["scaling"].as_f64().unwrap_or(100.0);
-        edits.extend(number(ui, name, value, "%", 0.0..=1000.0).map(|v| json!({ "pathOptions": { "scaling": v } })));
+        edits.extend(number(ui, name, value, "%", 0.0..=1000.0, alert).map(|v| json!({ "pathOptions": { "scaling": v } })));
     });
     let out = Checkbox::new(Bind::given(options["sampleColors"] == true)).label(tl!("Sample Colors")).id_salt("sampleColors").show(ui);
     edits.extend(out.events.committed().map(|on| json!({ "recursionOptions": { "sampleColors": on } })));
@@ -558,6 +576,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The changes of this pass, applied in order once the rows are drawn.
     let mut edits: Vec<Value> = vec![];
     let mut run: Option<&'static str> = None;
+    let mut range = None;
+    let alert = &mut range;
     let template = selected_template(app);
     let (actions, make_reason) = actions_enabled(app, true);
     // The fields belong to this Repeater, so an unfinished value is dropped when the panel shows another one. In another
@@ -611,10 +631,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             }
             for (key, label) in [("shiftX", tl!("Shift X:")), ("shiftY", tl!("Shift Y:"))] {
-                row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0).map(|v| json!({ key: v }))));
+                row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0, alert).map(|v| json!({ key: v }))));
             }
-            row(ui, tl!("Content:"), |ui, name| edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0).map(|v| json!({ "content": v }))));
-            row(ui, tl!(ROTATION), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
+            row(ui, tl!("Content:"), |ui, name| {
+                edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0, alert).map(|v| json!({ "content": v })))
+            });
+            row(ui, tl!(ROTATION), |ui, name| {
+                edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0, alert).map(|v| json!({ "angle": v })))
+            });
             for (key, label) in [("fixedTileCount", tl!("Fixed Tile Count")), ("verticalFirst", tl!("Vertical First"))] {
                 let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
@@ -667,10 +691,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         } else {
             let geometry = serde_json::from_value::<vectorcraft_doc::repeater::RepeaterGeometry>(r["geometry"].clone()).unwrap_or_default();
             if layout == "shapes" {
-                show_shape_options(ui, &r["shapeOptions"], lengths, &mut edits);
-                show_path_options(ui, layout, true, &r["pathOptions"], lengths, &mut edits);
+                show_shape_options(ui, &r["shapeOptions"], lengths, &mut edits, alert);
+                show_path_options(ui, layout, true, &r["pathOptions"], lengths, &mut edits, alert);
             } else if layout == "recursion" {
-                show_recursion_options(ui, r, lengths, &mut edits);
+                show_recursion_options(ui, r, lengths, &mut edits, alert);
             } else if layout == "template" {
                 let label = tl!("Use Selected Template Group");
                 let off = template.is_none().then(|| tl!("Select one group that has named template areas."));
@@ -680,21 +704,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     edits.push(json!({ "templateId": id }));
                 }
             } else if geometry.is_scatter() {
-                show_scatter_options(ui, layout, r, lengths, &mut edits);
+                show_scatter_options(ui, layout, r, lengths, &mut edits, alert);
             } else {
                 let radial = geometry.is_radial();
-                show_path_options(ui, layout, radial, &r["pathOptions"], lengths, &mut edits);
+                show_path_options(ui, layout, radial, &r["pathOptions"], lengths, &mut edits, alert);
                 if radial {
-                    show_radial_options(ui, layout, &r["radialOptions"], lengths, &mut edits);
+                    show_radial_options(ui, layout, &r["radialOptions"], lengths, &mut edits, alert);
                 }
             }
             let own_path = follows_boundary_path(layout, &r["pathOptions"]).then(|| tl!(OWN_PATH_NOTE));
             row_unless(ui, tl!(ROTATION), own_path, |ui, name| {
-                edits.extend(number_unless(ui, name, num("angle"), "°", -360.0..=360.0, own_path).map(|v| json!({ "angle": v })));
+                edits.extend(number_unless(ui, name, num("angle"), "°", -360.0..=360.0, own_path, alert).map(|v| json!({ "angle": v })));
             });
         }
         row(ui, tl!("Copy Rotation:"), |ui, name| {
-            edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0).map(|v| json!({ "copyRotation": v })));
+            edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0, alert).map(|v| json!({ "copyRotation": v })));
         });
         for (key, label) in [("clipped", tl!("Clipped Content")), ("distorted", tl!("Distorted"))] {
             let check = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
@@ -711,7 +735,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let unscaled = (r["scaling"] != "backdropContent").then(|| tl!("Set Scaling to Backdrop Content to use this option."));
         for (key, heading) in [("scaleMin", tl!(MINIMUM_SCALE)), ("scaleMax", tl!(MAXIMUM_SCALE))] {
             row_unless(ui, heading, unscaled, |ui, name| {
-                edits.extend(number_unless(ui, name, num(key), "%", 0.0..=1000.0, unscaled).map(|v| json!({ key: v })));
+                edits.extend(number_unless(ui, name, num(key), "%", 0.0..=1000.0, unscaled, alert).map(|v| json!({ key: v })));
             });
         }
         let rotate = flag("rotateByTone");
@@ -719,7 +743,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         edits.extend(out.events.committed().map(|on| json!({ "rotateByTone": on })));
         let unturned = (!rotate).then(|| tl!("Turn on Rotate by Tone to use this option."));
         row_unless(ui, tl!(TONE_ROTATION), unturned, |ui, name| {
-            edits.extend(number_unless(ui, name, num("toneRotation"), "°", -360.0..=360.0, unturned).map(|v| json!({ "toneRotation": v })));
+            edits.extend(number_unless(ui, name, num("toneRotation"), "°", -360.0..=360.0, unturned, alert).map(|v| json!({ "toneRotation": v })));
         });
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
@@ -736,6 +760,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = action_row(app, ui, actions, make_reason.as_ref(), None, &selection);
     });
     app.canvas.repeater_sources = source_list;
+    report_range(app, range);
     for mut patch in edits {
         patch["ids"] = json!([r["id"]]);
         command(app, "object.repeater.options", patch);
@@ -1084,6 +1109,42 @@ mod tests {
         assert!(crate::panel_docking::visible(&app, ID));
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
         assert!(crate::panel_docking::visible(&app, ID));
+    }
+
+    /// A number past a field's limit becomes the limit, and the status bar names the range. A number in the range leaves
+    /// the status bar as it is.
+    #[test]
+    fn a_number_past_its_limit_names_the_range() {
+        use craft::ui::runtime::env::{Env, UnitKind};
+        use craft::ui::text::TextWords;
+
+        let mut panel = panel();
+        let env = Env::of_root(panel.ctx());
+        let (words, units) = (env.words::<TextWords>(), env.units());
+        let with_unit = |n: f64, unit: &str| words.range_end.fill(&[("n", &units.number(n, 0..=3)), ("unit", unit)]);
+        let between = |low: f64, high: f64, unit: &str| words.range_value.fill(&[("low", &with_unit(low, unit)), ("high", &with_unit(high, unit))]);
+        panel.app().status("unchanged");
+        panel.type_into("Rotation", "90");
+        assert_eq!(option(&panel, "angle"), json!(90.0));
+        assert_eq!(panel.app().ui.status, "unchanged");
+        panel.type_into("Rotation", "999");
+        assert_eq!(option(&panel, "angle"), json!(360.0));
+        assert_eq!(panel.app().ui.status, between(-360.0, 360.0, "°"));
+        panel.type_into("Content", "-5");
+        assert_eq!(option(&panel, "content"), json!(0.0));
+        assert_eq!(panel.app().ui.status, between(0.0, 1000.0, "%"));
+
+        panel.app().run("object.repeater.options", json!({"geometry": "sunflower"})).unwrap();
+        panel.frame();
+        // A number without a unit.
+        panel.type_into("Density", "20");
+        assert_eq!(option(&panel, "radialOptions")["density"], json!(8.0));
+        let plain = words.range_number.fill(&[("low", &units.number(0.125, 0..=3)), ("high", &units.number(8.0, 0..=3))]);
+        assert_eq!(panel.app().ui.status, plain);
+        panel.type_into("Inner Radius", "-5");
+        assert_eq!(option(&panel, "radialOptions")["innerRadius"], json!(0.0));
+        let points = |n| units.text(UnitKind::Points, n, 0..=3);
+        assert_eq!(panel.app().ui.status, words.range_value.fill(&[("low", &points(0.0)), ("high", &points(1e6))]));
     }
 
     /// Release and Expand name their shortcuts while one Repeat is selected, alone or with other objects.

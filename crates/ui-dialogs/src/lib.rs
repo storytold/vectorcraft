@@ -116,6 +116,7 @@ pub mod preview;
 pub mod preview_folders;
 pub mod print_presets;
 pub mod psd_options;
+pub mod range_note;
 pub mod raster_effects;
 pub mod rearrange_artboards;
 pub mod recolor;

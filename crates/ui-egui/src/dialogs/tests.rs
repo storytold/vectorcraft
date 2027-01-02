@@ -24,7 +24,7 @@ fn reset(app: &mut VectorcraftApp) -> bool {
     done
 }
 
-fn objects(app: &VectorcraftApp) -> usize {
+pub(super) fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.iter().filter(|c| !c.is_ruler_guide()).count())).sum()
 }
 
