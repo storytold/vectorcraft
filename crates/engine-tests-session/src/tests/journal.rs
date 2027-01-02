@@ -1537,15 +1537,17 @@ fn discard_empty_type_advances_rollbacks_only_when_taking_back_the_step_that_mad
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     let made = s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap();
-    let rollbacks = s.doc().unwrap().rollbacks;
+    let (rollbacks, undone) = (s.doc().unwrap().rollbacks, s.doc().unwrap().steps_undone());
     s.execute("text.discardEmpty", &json!({"id": made["id"]})).unwrap();
     assert!(s.doc().unwrap().rollbacks > rollbacks, "taking back the step that made the text advances the rollback count");
+    assert_eq!(s.doc().unwrap().steps_undone(), undone + 1, "the step that made the text counts as undone");
     let kept = s.execute("text.create", &json!({"x": 10, "y": 80, "text": ""})).unwrap();
     s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
-    let rollbacks = s.doc().unwrap().rollbacks;
+    let (rollbacks, undone) = (s.doc().unwrap().rollbacks, s.doc().unwrap().steps_undone());
     s.execute("text.discardEmpty", &json!({"id": kept["id"]})).unwrap();
     assert!(s.doc().unwrap().doc.node(NodeId(kept["id"].as_u64().unwrap())).is_none(), "the empty text is removed");
     assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "removing the text as a new step keeps the rollback count");
+    assert_eq!(s.doc().unwrap().steps_undone(), undone, "removing the text as a new step undoes none");
 }
 
 /// Canceling an interaction whose preview changed the document advances `rollbacks`; canceling one that changed

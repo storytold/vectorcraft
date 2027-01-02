@@ -5049,6 +5049,303 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
     }
 }
 
+/// A white fill or stroke that a group or a clip group has of its own knocks out for the whole brush: an isolated group
+/// beside it darkens paint by paint and not as one picture, and the group's other paints darken, in a preview and on a
+/// plate. A group's row that draws nothing, or a hidden group, leaves the isolated group one picture.
+#[test]
+fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
+    let white = Paint::solid(Color::WHITE);
+    let black = Paint::solid(Color::BLACK);
+    let discards = |paint: &Paint| paint == &white;
+    let square = |fill: Paint| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let fill = |paint: &Paint| AppearanceItem::Fill(FillLayer::new(paint.clone()));
+    let stroke = |paint: &Paint, width: f64| AppearanceItem::Stroke(StrokeLayer::new(paint.clone(), width));
+    let clear = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(white.clone()) });
+    // The row, whether the group clips, whether it is visible, its opacity, and whether the white knocks out.
+    let cases = [
+        ("a fill", fill(&white), false, true, 1.0, true),
+        ("a stroke", stroke(&white, 1.0), false, true, 1.0, true),
+        ("a fill of a clip group", fill(&white), true, true, 1.0, true),
+        ("a fill at 0%", clear, false, true, 1.0, false),
+        ("a stroke of no width", stroke(&white, 0.0), false, true, 1.0, false),
+        ("a black fill", fill(&black), false, true, 1.0, false),
+        ("a fill of a hidden group", fill(&white), false, false, 1.0, false),
+        ("a fill of a group at 0%", fill(&white), false, true, 0.0, false),
+    ];
+    for (what, row, clip, visible, opacity, knocks_out) in cases {
+        let mut isolated = Node::group(NodeId(2), vec![Arc::new(square(black.clone()))]);
+        isolated.isolate = true;
+        let mut member = square(Paint::None);
+        member.set_clipping_path(clip);
+        let mut painted = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(member)], clip });
+        painted.appearance.items = vec![row, stroke(&black, 1.0)];
+        (painted.visible, painted.opacity) = (visible, opacity);
+        let art = Node::group(NodeId(4), vec![Arc::new(isolated), Arc::new(painted)]);
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "{what}");
+
+        let mut preview = art.clone();
+        darken_overprinting_art(std::slice::from_mut(&mut preview), &discards, &|_| false);
+        let mut drawn = vec![("preview", preview)];
+        if knocks_out {
+            let mut plate = art;
+            darken_brush_paints(&mut plate, &discards);
+            drawn.push(("plate", plate));
+        }
+        for (view, art) in drawn {
+            let [isolated, painted] = &art.children().unwrap()[..] else { panic!("{what}: two groups") };
+            let inner = isolated.children().unwrap()[0].appearance.fill().unwrap().blend;
+            let (whole, single) = if knocks_out { (BlendMode::Normal, BlendMode::Darken) } else { (BlendMode::Darken, BlendMode::Normal) };
+            assert_eq!((isolated.blend, inner), (whole, single), "{what}, {view}");
+            if knocks_out {
+                let rows: Vec<BlendMode> = painted.appearance.items.iter().map(AppearanceItem::blend).collect();
+                assert_eq!(rows, [BlendMode::Normal, BlendMode::Darken], "{what}, {view}");
+            }
+        }
+    }
+    // The white fill of a group has nothing to paint when the group has no visible member, and that of a clip group paints
+    // the area of a hidden clipping path.
+    for (members, clip, knocks_out) in [(1, false, false), (1, true, true), (0, false, false), (0, true, false)] {
+        let mut hidden = square(Paint::None);
+        hidden.visible = false;
+        hidden.set_clipping_path(clip);
+        let children = std::iter::repeat_n(Arc::new(hidden), members).collect();
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children, clip });
+        group.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&group, &discards), knocks_out, "{members} hidden members, clips: {clip}");
+    }
+    for visible in [false, true] {
+        let mut member = square(Paint::None);
+        member.visible = visible;
+        let mut mask = Node::group(NodeId(2), vec![Arc::new(member)]);
+        mask.visible = false;
+        mask.set_clipping_path(true);
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        group.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&group, &discards), visible, "mask member visible: {visible}");
+        assert_eq!(art_knocks_out(&group, &discards), visible, "preview, mask member visible: {visible}");
+    }
+    // A member that gives the white fill no shape leaves an isolated group beside it one picture.
+    let group = |members: Vec<Node>| Node::group(NodeId(5), members.into_iter().map(Arc::new).collect());
+    let painted = |mut n: Node| {
+        n.appearance.items = vec![fill(&black)];
+        n
+    };
+    let affected = |mut n: Node| {
+        n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true }];
+        n
+    };
+    let compound_shape = |mut n: Node| {
+        n.extras_mut().compound_shape = true;
+        n
+    };
+    let image = || Node::clone(&linked_art(10.0, 10.0).children().unwrap()[1]);
+    let instance = || Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    let text = |s: &str| Node::new(NodeId(7), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, s, CharStyle::default()))));
+    let bent = |content: Node| {
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let content = vec![Arc::new(content)];
+        let (options, frame) = Default::default();
+        Node::new(NodeId(8), NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame })
+    };
+    let bare = || square(Paint::None);
+    let empty = || Node::path(NodeId(9), Default::default(), Appearance::default());
+    let compound = |children: Vec<Node>| {
+        let children = children.into_iter().map(Arc::new).collect();
+        Node::new(NodeId(10), NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero })
+    };
+    let decorated = |underline: bool, strikethrough: bool| {
+        let style = CharStyle { underline, strikethrough, ..Default::default() };
+        Node::new(NodeId(11), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "  ", style))))
+    };
+    // Underlined and struck through type that is vertical, or that runs on a path.
+    let barred = |s: &str, vertical: bool| {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle { underline: true, strikethrough: true, ..Default::default() });
+        t.vertical = vertical;
+        if !vertical {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }
+        Node::new(NodeId(13), NodeKind::Text(Box::new(t)))
+    };
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let repeat = |kind: vectorcraft_doc::RepeatKind, source: Vec<Node>| {
+        let source = source.into_iter().map(Arc::new).collect();
+        Node::new(NodeId(14), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }))
+    };
+    let grid = |source: Node| {
+        let (grid_type, flip_rows, flip_cols) = Default::default();
+        let kind = vectorcraft_doc::RepeatKind::Grid { h_spacing: 1.0, v_spacing: 1.0, rows: 2, cols: 2, grid_type, flip_rows, flip_cols };
+        repeat(kind, vec![source])
+    };
+    // A Repeater of `source` in a square boundary.
+    let repeater = |source: Node, clipped: bool| {
+        let mut options = vectorcraft_doc::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 5.0, 5.0));
+        options.clipped = clipped;
+        repeat(vectorcraft_doc::RepeatKind::Repeater(Box::new(options)), vec![source, bare()])
+    };
+    let clip_group = |mut mask: Node, art: Node| {
+        mask.set_clipping_path(true);
+        Node::new(NodeId(17), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+    };
+    // Only the Repeater with art to copy makes a group that its boundary clips.
+    for (source, groups) in [(image(), 1), (empty(), 0), (clip_group(empty(), bare()), 0), (clip_group(bare(), image()), 1)] {
+        let clipped = repeater(source, true);
+        let NodeKind::Repeat(spec) = &clipped.kind else { panic!("a Repeater") };
+        let art = spec.expand(None);
+        assert_eq!((art.len(), art.iter().filter(|n| n.clips()).count()), (groups, groups));
+    }
+    let blend = |first: Node, second: Node| {
+        let children = vec![Arc::new(first), Arc::new(second)];
+        Node::new(NodeId(15), NodeKind::Blend { children, spec: Box::default() })
+    };
+    let intertwined = |n: Node| Node::new(NodeId(16), NodeKind::Intertwine { children: vec![Arc::new(n)] });
+    // Area type of spaces in a painted frame: the frame has its own paint, which the group's fill does not take.
+    let framed_spaces = || {
+        let mut t = TextObject::point(Point::ZERO, "  ", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(black.clone(), Paint::None, 0.0)));
+        Node::new(NodeId(12), NodeKind::Text(Box::new(t)))
+    };
+    // The same type in a frame without paint that only Crop Marks draw around.
+    let marked_spaces = || {
+        let mut n = framed_spaces();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut frame = Appearance::default();
+        frame.items.clear();
+        frame.effects = vec![Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params: json!({}), visible: true }];
+        t.type_path_paint = Some(Box::new(frame));
+        n
+    };
+    // A clip group's white fill paints the region of its clipping path, which type gives by its glyphs without underlines
+    // and strikethroughs.
+    let masks = [
+        ("a path", bare(), true),
+        ("a path without points", empty(), false),
+        ("a compound path without points", compound(vec![empty()]), false),
+        ("a compound path", compound(vec![empty(), bare()]), true),
+        ("spaces", text("  "), false),
+        ("underlined spaces", decorated(true, false), false),
+        ("struck through spaces", decorated(false, true), false),
+        ("type", text("A"), true),
+        ("a group of spaces", group(vec![text("  ")]), false),
+        ("bent spaces", bent(text("  ")), false),
+        ("an image", image(), true),
+        ("a repeat of a path", grid(bare()), true),
+        ("a repeat of a path without points", grid(empty()), false),
+        ("a repeat of underlined spaces", grid(decorated(true, false)), false),
+        ("a repeat of an image", grid(image()), true),
+        ("a repeat of spaces in a painted frame", grid(framed_spaces()), false),
+        ("a clipped Repeater of an image", repeater(image(), true), true),
+        ("a clipped Repeater of a path without points", repeater(empty(), true), false),
+        ("a Repeater of a path without points", repeater(empty(), false), false),
+        ("a blend of paths without points", blend(empty(), empty()), false),
+        ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), false),
+        ("a blend of spaces in painted frames", blend(framed_spaces(), framed_spaces()), false),
+        ("a blend to a path", blend(empty(), bare()), true),
+        ("a blend of images", blend(image(), image()), true),
+        ("a blend of instances", blend(instance(), instance()), false),
+        ("a blend of clip groups without a clipping shape", blend(clip_group(empty(), bare()), clip_group(empty(), bare())), false),
+        ("a blend of clip groups with an image as clipping path", blend(clip_group(image(), bare()), clip_group(image(), bare())), true),
+        ("an Intertwine group of a path without points", intertwined(empty()), false),
+        ("an Intertwine group of a path", intertwined(bare()), true),
+    ];
+    for (what, mut mask, knocks_out) in masks {
+        mask.set_clipping_path(true);
+        let mut clipped = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        clipped.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&clipped, &discards), knocks_out, "clipped by {what}");
+        assert_eq!(art_knocks_out(&clipped, &discards), knocks_out, "clipped by {what}, preview");
+    }
+    let instance_shape = || compound_shape(group(vec![instance()]));
+    // The steps between these two draw what they make from the hidden path.
+    let hidden_shape = || compound_shape(group(vec![hidden(bare())]));
+    let empty_shape = || compound_shape(group(vec![empty()]));
+    // A Shaper group draws the members after its original shapes, here one without points.
+    let shaped = || {
+        let mut n = group(vec![group(vec![bare()]), empty()]);
+        n.extras_mut().shaper = Some(Box::default());
+        n
+    };
+    let members = [
+        ("a compound path without paths", compound(vec![]), false),
+        ("a compound path of paths without points", compound(vec![empty(), empty()]), false),
+        ("a compound path with one drawn path", compound(vec![empty(), bare()]), true),
+        ("type of spaces", text("  "), false),
+        ("type of spaces and line breaks", text(" \n\u{a0}\u{3000}"), false),
+        ("type with a letter after a space", text(" A"), true),
+        ("underlined spaces", decorated(true, false), true),
+        ("struck through spaces", decorated(false, true), true),
+        ("spaces in a painted frame", framed_spaces(), false),
+        ("bent spaces", bent(text("  ")), false),
+        ("an empty group", group(vec![]), false),
+        ("an empty group with a fill", painted(group(vec![])), false),
+        ("an empty group with an effect", affected(group(vec![])), false),
+        ("a group of an empty group", group(vec![group(vec![])]), false),
+        ("a group of a path", group(vec![bare()]), true),
+        ("a path without points", empty(), false),
+        ("type", text("A"), true),
+        ("type without characters", text(""), false),
+        ("an image", image(), false),
+        ("an instance", instance(), false),
+        ("a compound shape of an instance", compound_shape(group(vec![instance()])), true),
+        ("a bent image", bent(image()), false),
+        ("a bent path", bent(bare()), true),
+        ("vertical underlined spaces", barred("  ", true), false),
+        ("vertical underlined type", barred("A", true), true),
+        ("underlined spaces on a path", barred("  ", false), false),
+        ("underlined type on a path", barred("A", false), true),
+        ("a repeat of a path", grid(bare()), true),
+        ("a repeat of a hidden path", grid(hidden(bare())), false),
+        ("a repeat of a path without points", grid(empty()), false),
+        ("a repeat of underlined spaces", grid(decorated(true, false)), true),
+        ("a repeat of an image", grid(image()), false),
+        ("a repeat of spaces in a painted frame", grid(framed_spaces()), true),
+        ("bent spaces in a painted frame", bent(framed_spaces()), true),
+        ("bent spaces in a frame with Crop Marks alone", bent(marked_spaces()), false),
+        ("a clipped Repeater of an image", repeater(image(), true), true),
+        ("a clipped Repeater of a repeat of an image", repeater(grid(image()), true), true),
+        ("a clipped Repeater of a repeat of a path without points", repeater(grid(empty()), true), false),
+        ("a clipped Repeater of spaces", repeater(text("  "), true), true),
+        ("a Repeater of an image", repeater(image(), false), false),
+        ("a clipped Repeater of a path without points", repeater(empty(), true), false),
+        ("a Repeater of a path without points", repeater(empty(), false), false),
+        ("a blend of paths without points", blend(empty(), empty()), false),
+        ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), true),
+        ("a blend of spaces in painted frames", blend(framed_spaces(), framed_spaces()), true),
+        ("a blend of hidden paths", blend(hidden(bare()), hidden(bare())), true),
+        ("a blend of images", blend(image(), image()), false),
+        ("a blend of instances", blend(instance(), instance()), false),
+        ("a blend of an image to a path", blend(image(), bare()), true),
+        ("a compound shape of a blend of instances", compound_shape(group(vec![blend(instance(), instance())])), true),
+        ("a blend of compound shapes of instances", blend(instance_shape(), instance_shape()), true),
+        ("a blend of a compound shape of a hidden path to one of a path without points", blend(hidden_shape(), empty_shape()), true),
+        ("a blend of groups of hidden paths", blend(group(vec![hidden(bare())]), group(vec![hidden(bare())])), true),
+        ("a blend of Shaper groups that draw no shape", blend(shaped(), shaped()), false),
+        ("a blend of repeats of images", blend(grid(image()), grid(image())), false),
+        ("a blend of clip groups without a clipping shape", blend(clip_group(empty(), bare()), clip_group(empty(), bare())), false),
+        ("a blend of clip groups of a path", blend(clip_group(bare(), image()), clip_group(bare(), image())), true),
+        ("a clipped Repeater of a clip group without a clipping shape", repeater(clip_group(empty(), bare()), true), false),
+        ("a clipped Repeater of art clipped by spaces in a frame", repeater(clip_group(framed_spaces(), bare()), true), true),
+        ("a clipped Repeater of a clip group of a path", repeater(clip_group(bare(), image()), true), true),
+        ("an Intertwine group of a path without points", intertwined(empty()), false),
+        ("an Intertwine group of a path", intertwined(bare()), true),
+    ];
+    for (what, member, knocks_out) in members {
+        let mut isolated = group(vec![square(black.clone())]);
+        isolated.isolate = true;
+        let mut white_group = group(vec![member]);
+        white_group.appearance.items = vec![fill(&white)];
+        let mut art = group(vec![isolated, white_group]);
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "{what}");
+        darken_overprinting_art(std::slice::from_mut(&mut art), &discards, &|_| false);
+        let whole = if knocks_out { BlendMode::Normal } else { BlendMode::Darken };
+        assert_eq!(art.children().unwrap()[0].blend, whole, "{what}, preview");
+    }
+}
+
 /// A preview draws a brush piece's hidden root and skips its hidden members.
 #[test]
 fn preview_overprints_include_a_hidden_brush_root() {

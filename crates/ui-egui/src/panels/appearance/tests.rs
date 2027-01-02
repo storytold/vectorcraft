@@ -422,6 +422,39 @@ fn the_color_picker_of_an_effect_refuses_effects_that_changed() {
     }
 }
 
+/// OK in the Color Picker of an effect's swatch leaves an object alone that took the id of the one it opened for, which an
+/// undo had removed, also when the new object has an equal effect.
+#[test]
+fn the_color_picker_of_an_effect_leaves_an_object_that_took_a_freed_id_alone() {
+    let glow = json!({"effect": "stylize.outerGlow", "item": null, "params": {"color": "#ff8040"}});
+    let mut app = app_with_a_selected_rectangle();
+    app.run("effect.apply", glow.clone()).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let id = node(&app).id;
+    let mut panel = with_dialogs(app);
+    let (picker, _) = press_color(&mut panel, "Color");
+    let before = {
+        let mut app = panel.app();
+        // The effect, then the rectangle.
+        for _ in 0..2 {
+            app.session.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(app.session.active().unwrap().doc.node(id).is_none(), "the undo removed the rectangle");
+        let new = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64();
+        assert_eq!(new, Some(id.0), "the new rectangle has the freed id");
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        app.run("effect.apply", glow).unwrap();
+        (node(&app).appearance.effects[0].params["color"].clone(), undo_steps(&app))
+    };
+    let dialogs = panel.app().dialogs().unwrap();
+    let params = json!({"dialog": picker.value().to_string()});
+    let reason = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&panel.app(), host, &params)).expect_err("the object is gone");
+    answer_color(&mut panel, picker, "#336699");
+    let app = panel.app();
+    assert_eq!(app.ui.status.as_str(), reason);
+    assert_eq!((node(&app).appearance.effects[0].params["color"].clone(), undo_steps(&app)), before);
+}
+
 /// A color picked for an effect that several objects share is the color of that effect in each object, wherever it is in
 /// that object's list, in one undo step. Their other effects stay as they are.
 #[test]

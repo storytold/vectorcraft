@@ -55,6 +55,37 @@ fn a_hosted_plug_in_dialog_applies_a_saved_parameter_preset() {
     remove(&mut h, id);
 }
 
+/// A preset with the values that the dialog opened on is the current one. Chosen after another field was edited, it puts
+/// its hex code in the place of the color object that the dialog opened with.
+#[test]
+fn a_preset_chosen_after_an_edit_replaces_the_color_object_of_the_dialog() {
+    use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog};
+    let id = "test.ui.fields.preset_object";
+    let _guard = LayoutFixtureGuard::new(id);
+    let red = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+    let params = json!({"tint": {"type": "color", "default": red}, "flip": {"type": "bool", "default": false}});
+    let manifest = json!({"id": id, "name": "Tint Test", "version": "1", "kind": "filter", "params": params}).to_string();
+    let mut h = installed_harness(&manifest);
+    let values = Map::from_iter([("tint".to_owned(), json!("#ff0000")), ("flip".to_owned(), json!(false))]);
+    h.state_mut().ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Red".into(), values);
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    h.run_steps(2);
+    let given = |h: &Harness| {
+        let dialog = top(h.state()).unwrap();
+        h.state().dialogs().unwrap().with(|host| match host.get_mut_by_id::<HostedParamDialog>(dialog).unwrap().fields().get("__tintGiven") {
+            Some(FieldValue::Json(given)) => given.clone(),
+            other => panic!("the color that the row was given: {other:?}"),
+        })
+    };
+    assert_eq!(fields(h.state())["preset"], "Red");
+    assert_eq!(given(&h)["hex"], "#ff0000", "the dialog holds the color object");
+    set(&mut h, "flip", json!(true)).unwrap();
+    set(&mut h, "preset", json!("Red")).unwrap();
+    assert_eq!(fields(h.state())["flip"], false);
+    assert_eq!(given(&h), Value::Null, "the row holds the hex code of the preset");
+    assert_eq!(fields(h.state())["preset"], "Red");
+}
+
 /// A saved preset whose values the current manifest rejects is not applied, and the row menu in the open Preset list
 /// still renames and deletes it.
 #[test]
