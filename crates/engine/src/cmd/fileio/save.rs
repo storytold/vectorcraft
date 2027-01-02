@@ -1380,12 +1380,13 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
         carries_editing.store(true, Ordering::Relaxed);
         Ok(Some((data, resolved_warnings)))
     };
-    // Blank pages are shallow, but the editing copy draws `edited` (its placed files resolved), so the
-    // deep-thread decision for a file without PDF content is made on that.
+    // Blank pages are shallow, but the editing copy draws `edited` with its placed files resolved after this check, so the
+    // deep-thread decision for a file without PDF content is made on `edited` itself.
     let (bytes, notes) = if pdf_compatible {
         super::pdf::encode_carrying(cmd, &pages, &params, native, private)?
     } else {
-        crate::cmd::rasterfx::on_deep_stack_refusing(&edited, || super::pdf::encode_carrying(cmd, &pages, &params, &native, &private))
+        let (native, private) = (native, private);
+        crate::cmd::rasterfx::on_deep_stack_refusing(&edited, || super::pdf::encode_carrying(cmd, &pages, &params, native, private))
             .map_err(crate::EngineError::Other)??
     };
     let mut enc = Encoded::one_with_notes(bytes, notes);

@@ -480,7 +480,7 @@ After it, the job *Download sizes* (`.github/scripts/release_sizes.py`) compares
 more with the same one of two releases: the one before it, which can be a release candidate and a draft,
 and the last published one that is not a pre-release. "Before" and "last" follow the version numbers, and
 nightly builds are left out. The job's summary has the sizes and the growth. The job fails when a download
-is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
+is normally more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
 

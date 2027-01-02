@@ -720,6 +720,7 @@ fn a_library_is_not_deleted_without_a_lock_file() {
     run(&mut s, "library.create", json!({"name": "Brand"}));
     let file = dir.join("Brand.vclibrary");
     let before = std::fs::read(&file).unwrap();
+    let _ = std::fs::remove_file(dir.join("libraries.lock"));
     std::fs::create_dir(dir.join("libraries.lock")).unwrap();
     let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
     assert!(e.contains("can't be locked"), "{e}");
