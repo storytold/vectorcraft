@@ -5821,14 +5821,29 @@ and the action still plays. `Session::replay` plays a journal the same way. The 
 hides the dock, no panel is checked, and the panel shows again with the dock in its earlier place; the toolbar and the
 Control bar stay as they are.
 
+The commands that open a panel to work in, such as `ui.retype`, `edit.colorSettings {}` and `window.learn {show: true}`,
+bring the panel into view and never hide it. A panel that shows already stays open: an open flyout closes when the panel
+floats or is docked between the flyout's icons and the canvas, a floating panel comes in front of the others, and a
+group minimized to its title bar opens. In a narrow window, a flyout that reaches over the docked panel from the other
+side of the canvas closes too, once the window has drawn both; `ui.docking`'s `flyout` names it until then. A flyout
+that reaches only other groups of that dock column stays open. While Tab or Shift+Tab hides the panels, these commands
+show them again, also when a click in the Control bar or a double-click on a tool runs them. A control of a panel at a window edge, as
+described below, can leave the other panels hidden when the panel it opens is docked at that edge too.
+
+After such a command, the panel can still be out of sight:
+
+- In Presentation Mode, which hides every panel, the panel shows when the mode ends, and `window.learn {show: true}`
+  answers false. Some of the commands, such as `ui.threeDMaterials`, are refused there.
+- In Full Screen Mode, which shows the canvas alone, the panel shows once Tab shows the panels or the mode ends.
+
 While Tab or Shift+Tab hides the panels, resting the pointer for 0.3 s on a 6 pt band along the left or right edge of
 the area below the bars shows the panels docked on that side of the canvas, over the canvas's edge; the canvas keeps its
 size, so the art does not move. They hide again once the pointer has been away from them for 0.3 s, and stay while a
 flyout opened from them, a menu or a pressed button is open. Floating panels, the toolbar and the Control bar stay
 hidden, and Tab or Shift+Tab shows the panels for good. `window.panels.peek {side: "left" | "right"}` shows them as the
 pointer does, `{side: null}` hides them, and `ui.docking`'s `peek` names the side shown (null for none). The command
-refuses another side, a side with no docked panel, panels that are not hidden and Presentation Mode, and changes
-nothing.
+refuses another side, a side with no docked panel, panels that are not hidden, Full Screen Mode while Tab shows the
+bars there, and Presentation Mode, and changes nothing.
 
 The export commands limit those keys. `document.export`, `document.exportSelection`, `document.serialize`, `app.export`
 and `file.export` refuse a key that no format takes. They accept a key that only another format takes and do not use
@@ -11254,9 +11269,11 @@ the Skills tab. The Skills tab lists VectorCraft's own skills, each with a progr
 finished of all its tutorials. Choosing a skill lists its tutorials, choosing a tutorial shows its numbered steps, and
 Back goes up one level.
 The tutorial text is English. `window.learn {show?}` shows the panel (`show: true`), hides it (`show: false`) or
-toggles it (`show` omitted or null), and answers whether it shows; Window › Learn runs it.
-The panel counts as hidden while the dock is hidden or a full screen mode hides the panels. Showing it shows a hidden
-dock; in a full screen mode it makes Learn the front panel, which shows when the mode ends, and answers false. Any
+toggles it (`show` omitted or null), and answers whether it shows; Window › Learn runs it. `show: true` also brings a
+floating Learn panel that shows already to the front.
+The panel counts as hidden while the dock is hidden and in Presentation Mode. Showing it shows a hidden dock; in
+Presentation Mode it makes Learn the front panel, which shows when the mode ends, and answers false. In Full Screen
+Mode, which shows the canvas alone, it answers true, and the panel shows once Tab shows the panels or the mode ends. Any
 other value of `show` is an error and changes nothing. `learn.list {}` →
 `{skills: [{id, title, done, total, tutorials: [{id, title, steps, finished, completedSteps}]}]}`, in the order the
 Skills tab lists them, where `done` is the number of the skill's tutorials finished, `total` the number of its

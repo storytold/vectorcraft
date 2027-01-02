@@ -854,6 +854,12 @@ None of these rules reads code that only test builds have, and none follows a se
 
 - `letter-paper` reports `PrintSettings::default`, called or passed on as a function, in the code that ships outside `crates/pdf`. Take the settings from `Session::default_print_settings`, or from `Session::first_print_settings` for a document that was never set up for printing. The rule does not report `..Default::default()` in a `PrintSettings { … }`, which can be there for another option than the paper. It does not find a default that only a type names, such as `let set: PrintSettings = Default::default();` or `serde_json::from_value(v).unwrap_or_default()`. When only options other than the paper are read, write `// test-lint: allow letter-paper <reason>` on the line above.
 
+### Panels that a command shows
+
+A panel can be docked behind a tab, in a column collapsed to icons, floating or closed, and Tab and Shift+Tab hide the panels. `panel_docking::reveal_panel` in `crates/ui-egui` brings a panel into view wherever it is. The panel can still be out of sight after the call. Presentation Mode and Full Screen Mode stay on: the panel shows when the mode ends, and in Full Screen Mode also once Tab shows the panels. In a narrow window, a flyout that covers a panel docked on the other side of the canvas closes once the dock has drawn both. `panel_docking::chrome` tells what is hidden, also to a command that a bar or a panel runs while the window draws.
+
+- `unseen-panel` reads the code of `crates/ui-egui/src` that ships, except `panel_docking.rs`, which holds these functions. It reports a field `open_panel` that gets `Some(…)`, which opens the flyout of a column collapsed to icons and shows nothing for a panel that is elsewhere, and a call of `chrome_state`, which reads nothing as hidden while the shell of the window draws. It does not read `workspaces.rs` for flyouts, since that file gives the built-in workspaces theirs. It does not find a flyout that another expression opens, as in `ui.open_panel = front;`. When the panel is always in a column of icons, or the code always runs outside the pass of the window's shell, write `// test-lint: allow unseen-panel <reason>` on the line above.
+
 ### Image files that can be a TIFF
 
 A TIFF file can hold several images, and the first of them can be a small preview. It can also ask a decoder for much more memory than the file has bytes. `cmyk::shown_image` in `crates/doc` gives the bytes with the image that the app shows first, and `None` for a TIFF that asks for too much.

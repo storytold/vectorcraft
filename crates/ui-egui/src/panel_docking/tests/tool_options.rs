@@ -18,6 +18,12 @@ fn add_tool(h: &mut Harness, tool: &str) {
 
 /// Double-clicks the button of `tool` in the Tools rail, then lets the dock settle.
 fn double_click(h: &mut Harness, tool: &str) {
+    double_click_after(h, tool, |_| {});
+}
+
+/// [`double_click`] with `prepare` run right before the pass that takes the second press, which the rail counts as the
+/// double-click.
+fn double_click_after(h: &mut Harness, tool: &str, prepare: impl FnOnce(&Harness)) {
     let label = vectorcraft_tools::tool_info(tool).map(|tool| tl!(tool.label)).expect("a known tool");
     let rail = h.app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect).expect("the Tools rail");
     let at = h
@@ -30,6 +36,7 @@ fn double_click(h: &mut Harness, tool: &str) {
         .unwrap_or_else(|| panic!("{tool} is on the rail"));
     h.frame(vec![Event::PointerMoved(at), button(at, true)]);
     h.frame(vec![button(at, false)]);
+    prepare(h);
     h.frame(vec![button(at, true)]);
     h.frame(vec![button(at, false)]);
     h.frames(6);
@@ -96,7 +103,7 @@ fn double_clicking_the_corner_tool_scrolls_its_section_into_view() {
 #[test]
 fn double_clicking_the_corner_tool_opens_its_panel_at_the_radius() {
     type Case = (&'static str, fn(&mut Harness));
-    let cases: [Case; 7] = [
+    let cases: [Case; _] = [
         ("never opened", |_| {}),
         ("behind another tab of an expanded column", |h| {
             dock_in_front(h);
@@ -123,6 +130,17 @@ fn double_clicking_the_corner_tool_opens_its_panel_at_the_radius() {
             h.app.run("window.panel.activate", json!({"panel": "color"})).unwrap();
             h.app.ui.open_panel = Some("color".into());
         }),
+        ("docked while Shift+Tab hides the panels", |h| {
+            dock_in_front(h);
+            h.hide_panels(ChromeToggle::PanelsKeepTools);
+        }),
+        ("in a column collapsed to icons while Shift+Tab hides the panels", |h| {
+            h.app.run("window.panel.dock", json!({"panel": INSPECTOR, "icon": true})).unwrap();
+            h.app.ui.open_panel = None;
+            h.frames(3);
+            h.hide_panels(ChromeToggle::PanelsKeepTools);
+        }),
+        ("never opened while Shift+Tab hides the panels", |h| h.hide_panels(ChromeToggle::PanelsKeepTools)),
     ];
     for (name, place) in cases {
         let mut h = Harness::new();
@@ -133,6 +151,21 @@ fn double_clicking_the_corner_tool_opens_its_panel_at_the_radius() {
         double_click(&mut h, CORNER);
         assert_radius_focused(&h, name);
     }
+}
+
+/// Shift+Tab that takes effect in the pass of the double-click closes the open flyout of the panel. The double-click shows
+/// the panels again with that flyout open.
+#[test]
+fn double_clicking_the_corner_tool_opens_the_flyout_that_shift_tab_closes() {
+    let mut h = Harness::new();
+    add_tool(&mut h, CORNER);
+    h.app.run("window.panel.dock", json!({"panel": INSPECTOR, "icon": true})).unwrap();
+    h.app.run("window.panel.activate", json!({"panel": INSPECTOR})).unwrap();
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, INSPECTOR), "the flyout is open before");
+    double_click_after(&mut h, CORNER, |h| request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools));
+    assert!(panels_shown(&h.app), "the panels show again");
+    assert_radius_focused(&h, "in a flyout that Shift+Tab closes");
 }
 
 /// The other tools whose options are in a panel focus their first option too, here from a panel closed from a column
