@@ -30,10 +30,11 @@ fn fill_bars_together(style: &CharStyle) -> bool {
     (style.underline || style.strikethrough) && see_through_character_fill(style)
 }
 
-/// Whether a see-through fill overlaps across PDF text objects or their fallback outlines.
+/// Whether a see-through fill of `glyphs`, those of one run of `all`, overlaps across PDF text objects or their
+/// fallback outlines. A space written after a word ends its text object ([`RunGlyphs::space_after`]).
 fn fill_spans_overlap<'g>(
     style: &CharStyle,
-    (glyphs, clusters): (impl Iterator<Item = (usize, &'g PositionedGlyph)>, &ClusterParts),
+    (glyphs, all): (impl Iterator<Item = (usize, &'g PositionedGlyph)>, &RunGlyphs),
     layout: &TextLayout,
     markers: &[Option<&ListMarker>],
     text: &str,
@@ -42,6 +43,7 @@ fn fill_spans_overlap<'g>(
     if !see_through_character_fill(style) {
         return false;
     }
+    let clusters = &all.clusters;
     let mut group: Option<(TextGroup, &PositionedGlyph)> = None;
     let mut index = 0; // Group zero is the single path that fills the fallback outlines.
     let mut marker_chars = None;
@@ -57,7 +59,7 @@ fn fill_spans_overlap<'g>(
         let Some(upem) = (!source.characters.is_empty()).then(|| upem(g)).flatten().filter(|&upem| has_a_text_size(g, upem)) else {
             return Some((0, g));
         };
-        let replaced = clusters.replacement(g, text).map(|_| g.byte);
+        let replaced = all.replacement(g, source.hyphen, text).map(|_| g.byte);
         let (next, _) = TextGroup::of(g, upem, marker, source.hyphen, replaced);
         let first = match group {
             Some((first, last)) if first.position(next, clusters, Some(last), g).is_some() => first,
@@ -66,7 +68,7 @@ fn fill_spans_overlap<'g>(
                 next
             }
         };
-        group = Some((first, g));
+        group = all.space_after(gi).is_none().then_some((first, g));
         Some((index, g))
     });
     split_run_fills_overlap(grouped)
@@ -96,6 +98,17 @@ impl Exporter<'_> {
         }
     }
 
+    /// The glyphs of `layout`, the type `t`, by run. A tagged paragraph whose characters are read from its
+    /// glyphs has the spaces between its words too ([`word_spaces`]). `real`: the type is written as text.
+    fn run_glyphs<'l>(&self, layout: &'l TextLayout, t: &TextObject, real: bool) -> RunGlyphs<'l> {
+        let mut glyphs = RunGlyphs::new(layout, t.runs.len());
+        // The characters of a tagged paragraph are read in the order they are written in.
+        if real && matches!(&self.tagging, Tagging::Inside(tag) if tag.written) {
+            glyphs.spaces = Some(word_spaces(layout, &glyphs, t));
+        }
+        glyphs
+    }
+
     /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
@@ -119,9 +132,9 @@ impl Exporter<'_> {
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // Ruby can't be real text in one run (it isn't characters of the base text): the type's
         // characters go out as outlines where ruby is present, ruby included. Warichu's stacked
-        // lines go out as outlines too. The characters a line-break hyphen can stand for follow the
-        // plain text.
-        let plain = (!self.outline_text && t.ruby.is_empty() && !t.stacks_warichu()).then(|| t.plain_text() + BREAK_HYPHENS);
+        // lines go out as outlines too. A space and the characters a line-break hyphen can stand for
+        // follow the plain text.
+        let plain = (!self.outline_text && t.ruby.is_empty() && !t.stacks_warichu()).then(|| t.plain_text() + WORD_SPACE + BREAK_HYPHENS);
         let outer = self.start_tag(s, n, t, &layout, plain.is_some());
         // One solid fill under one plain solid stroke, on characters with no paint of their own,
         // is written as the characters' own text, filled then stroked (rendering mode 2), so a
@@ -180,7 +193,7 @@ impl Exporter<'_> {
         // flattens the type.
         let text_page = (t.xf.determinant().abs() > 0.0).then(|| t.xf.inverse().transform_rect_bbox(page));
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
-        let glyphs = RunGlyphs::new(&layout, t.runs.len());
+        let glyphs = self.run_glyphs(&layout, t, plain.is_some());
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         // The characters' tiles, strokes and color glyphs' art are placed in text space.
@@ -221,7 +234,7 @@ impl Exporter<'_> {
                 self.color_glyphs(s, run, glyphs.of(i).map(|(_, g)| g), &text_space, text_page, shown);
             }
             let overprint = PaintOverprint::character(run.style.overprint_fill, opacity);
-            overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
+            overprint.draw_non_contour(self, s, fill, (opacity, BlendMode::Normal), |ex, s| {
                 s.push_transform(&text_space);
                 let page = text_page.unwrap_or(page);
                 as_outlines = ex.fills_outlines(&run.style, (&glyphs, i), &layout, &markers, plain.as_deref());
@@ -408,7 +421,7 @@ impl Exporter<'_> {
         let colored = glyphs.of(run).any(|(_, g)| paints_itself(g));
         let joined = fill_bars_together(style)
             || text.is_some_and(|text| {
-                fill_spans_overlap(style, (glyphs.of(run), &glyphs.clusters), layout, markers, text, |g| {
+                fill_spans_overlap(style, (glyphs.of(run), glyphs), layout, markers, text, |g| {
                     looks_as_laid_out(g).then(|| self.font(g.font_id)).flatten().map(|(_, upem)| upem)
                 })
             });
@@ -423,8 +436,8 @@ impl Exporter<'_> {
             return false;
         }
         // Invisible text skips color glyphs.
-        if colored && let Tagging::Inside(tag) = &mut self.tagging {
-            tag.written = false;
+        if colored {
+            self.spell_out();
         }
         true
     }
@@ -586,7 +599,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
-                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, (fl.opacity, fl.blend), |ex, s| {
                         ex.without_ink(
                             s,
                             &fl.paint,
@@ -626,8 +639,8 @@ impl Exporter<'_> {
 
     /// Fill the glyphs of run `run` of `layout` (`glyphs`: all of its glyphs by run) with `fill` at `opacity` as
     /// text in their fonts, embedded (in text space; `text` is the plain text followed by
-    /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
-    /// searchable) → the outlines of the glyphs left to draw as paths:
+    /// [`WORD_SPACE`] and [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text
+    /// selectable and searchable) → the outlines of the glyphs left to draw as paths:
     /// those of fonts that can't be embedded, missing glyphs, and glyphs whose font would draw them
     /// in colours the layout leaves out ([`looks_as_laid_out`]). Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
@@ -638,6 +651,11 @@ impl Exporter<'_> {
     /// as the character its glyph stands for, on its own after the glyphs before it. The glyphs of
     /// a list marker are written as the marker's characters ([`marker_chars`]), apart from the
     /// plain text's glyphs; a marker glyph that stands for none of them is drawn as a path.
+    ///
+    /// In a tagged paragraph ([`RunGlyphs::spaces`]) a space follows each word that only the layout sets
+    /// apart from the next one, and the hyphen the layout adds is read as a soft hyphen (ISO 32000-1,
+    /// 14.8.2.2.3 and 14.8.2.5). A space that the font can't write leaves the characters to the
+    /// element's `/ActualText`.
     ///
     /// `shown`: what the page shows, in text space, for text that is seen: its colour glyphs are
     /// written too, and lines past the coordinates a file holds are noted
@@ -681,8 +699,8 @@ impl Exporter<'_> {
         // The glyphs of `line`, for a line left out of text that stands in for outlines.
         let mut in_line: Vec<usize> = vec![];
         let left_out = |ex: &mut Self, s: &Surface, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
-            if !written && let Tagging::Inside(tag) = &mut ex.tagging {
-                tag.written = false;
+            if !written {
+                ex.spell_out();
             }
             let line = glyphs.iter().filter_map(|&gi| layout.glyphs.get(gi));
             if !drawn && stands_in {
@@ -743,10 +761,8 @@ impl Exporter<'_> {
                     unwritten.push(gi);
                 }
                 // Kashidas stand for no characters.
-                if (!source.characters.is_empty() || in_marker.is_some())
-                    && let Tagging::Inside(tag) = &mut self.tagging
-                {
-                    tag.written = false;
+                if !source.characters.is_empty() || in_marker.is_some() {
+                    self.spell_out();
                 }
                 continue;
             };
@@ -759,8 +775,9 @@ impl Exporter<'_> {
                     rest.extend(g.outline.iter());
                 }
             }
-            let replacement = glyphs.clusters.replacement(g, text);
-            if replacement.map(|_| g.byte) != replacing.of {
+            let space = glyphs.space_after(gi).map(|at| (font.clone(), at));
+            let replacement = glyphs.replacement(g, source.hyphen, text);
+            if source.hyphen || replacement.map(|_| g.byte) != replacing.of {
                 flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
                 replacing.next(s, replacement.map(|r| (g.byte, r)));
             }
@@ -785,14 +802,29 @@ impl Exporter<'_> {
                 l.glyphs.push((g.gid, position, advance, range));
                 in_line.push(gi);
             }
-            // A line-break hyphen is written on its own.
-            if source.hyphen {
+            // A line-break hyphen is written on its own, and so is the space after a word.
+            if source.hyphen || space.is_some() {
+                flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
+                replacing.next(s, None);
+            }
+            if let Some((font, at)) = space {
+                line = word_space(font, g, upem, at, text);
+                if line.is_none() {
+                    self.spell_out();
+                }
                 flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
             }
         }
         flush(self, s, &mut line, &mut rest, &mut in_line, &mut replacing);
         replacing.next(s, None);
         (rest, unwritten)
+    }
+
+    /// Have the element of the tagged type being written spell its characters out ([`Self::end_tag`]).
+    fn spell_out(&mut self) {
+        if let Tagging::Inside(tag) = &mut self.tagging {
+            tag.written = false;
+        }
     }
 
     /// Note the glyphs of a line filled with `fill` at `opacity` that [`Self::draw_glyph_line`] left out
@@ -942,6 +974,7 @@ impl Exporter<'_> {
         // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
         let own_both = fill_stroke_text(n, t, &layout, placed).filter(|_| plain);
         let own_fill = see_through_fill(n, t, &layout).filter(|_| plain && own_both.is_none());
+        // Type in a tile has no tags, so it is written without spaces between its words.
         let glyphs = RunGlyphs::new(&layout, t.runs.len());
         // They paint the outlines of the lines that are left out of the text.
         let left_out = if own_both.is_some() || own_fill.is_some() {
@@ -981,7 +1014,7 @@ impl Exporter<'_> {
             .filter(|(i, run)| {
                 let joined = fill_bars_together(&run.style)
                     || text.as_deref().is_some_and(|text| {
-                        fill_spans_overlap(&run.style, (glyphs.of(*i), &glyphs.clusters), &layout, &markers, text, |g| {
+                        fill_spans_overlap(&run.style, (glyphs.of(*i), &glyphs), &layout, &markers, text, |g| {
                             looks_as_laid_out(g).then(|| embedded(g.font_id)).flatten()
                         })
                     });
@@ -1176,12 +1209,26 @@ fn pen_in(line: Affine, frame: Affine, keep_cluster: bool) -> Option<Point> {
 struct RunGlyphs<'a> {
     by_run: ByRun<'a, PositionedGlyph>,
     clusters: ClusterParts,
+    /// In a tagged paragraph whose characters are read from its glyphs: the glyphs to write a space
+    /// after ([`word_spaces`]). `None` for other type, which is written without such spaces.
+    spaces: Option<HashMap<usize, SpacePlace>>,
 }
 
 impl<'a> RunGlyphs<'a> {
     /// The glyphs of `layout`, the type of `runs` runs.
     fn new(layout: &'a TextLayout, runs: usize) -> Self {
-        Self { by_run: ByRun::new(&layout.glyphs, runs, |g| g.run), clusters: ClusterParts::new(layout) }
+        Self { by_run: ByRun::new(&layout.glyphs, runs, |g| g.run), clusters: ClusterParts::new(layout), spaces: None }
+    }
+
+    /// Where to write a space after glyph `gi`, if one goes there.
+    fn space_after(&self, gi: usize) -> Option<SpacePlace> {
+        self.spaces.as_ref()?.get(&gi).copied()
+    }
+
+    /// The text that replaces what glyph `g` stands for in `text`: a soft hyphen for the hyphen that
+    /// breaks a word of a tagged paragraph (`hyphen`), or else what [`ClusterParts::replacement`] gives.
+    fn replacement<'t>(&self, g: &PositionedGlyph, hyphen: bool, text: &'t str) -> Option<&'t str> {
+        if hyphen && self.spaces.is_some() { Some("\u{ad}") } else { self.clusters.replacement(g, text) }
     }
 
     /// The glyphs of run `run` with their indices, as [`ByRun::of`] gives them.
@@ -1427,6 +1474,149 @@ fn lines_left_out(
     left
 }
 
+/// The space written after a word of a tagged paragraph ([`word_spaces`]).
+const WORD_SPACE: &str = " ";
+
+/// Where the space after a word of a tagged paragraph is, in text space.
+#[derive(Clone, Copy)]
+struct SpacePlace {
+    /// How far above the baseline.
+    raise: f64,
+    /// The room up to the next word. A wider space is narrowed to it ([`NARROWEST_SPACE`]).
+    gap: f64,
+    /// Whether it is to the left of the glyph it follows, as in right-to-left type.
+    left: bool,
+    /// How much wider than it is high the em of the glyph it follows is drawn ([`stretch_along`]).
+    stretch: f64,
+}
+
+/// The least width of a space that is narrowed to the gap it is in, as a part of the height of the em. It
+/// starts over the word before it where the gap is narrower still. A space that is no wider keeps its width.
+const NARROWEST_SPACE: f64 = 0.1;
+
+/// The glyphs of `layout`, the type `t`, after which a tagged paragraph has a space, and where that is.
+/// `glyphs`, by run, are in the order of their characters. A space goes where a line or paragraph break or
+/// a tab sets two words apart and neither has a space of its own there, after the last word when such a
+/// character follows it, and after a list marker. The space is on the baseline before text less than three
+/// ems (of that text or of the first glyph of the line, whichever is larger) away, as `t` is placed and
+/// without the tracking: an import keeps type so far apart on one line. At the end of a line, and before
+/// text further away, it is above the line: readers that go by position take a space at the end of a line's
+/// baseline for one where the line wraps.
+fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, t: &TextObject) -> HashMap<usize, SpacePlace> {
+    let text = t.plain_text();
+    let db = vectorcraft_text::FontDb::global();
+    let mut upems: HashMap<u32, f64> = HashMap::new();
+    let mut size = |g: &PositionedGlyph| {
+        let upem = upems.entry(g.font_id).or_insert_with(|| db.face_by_id(g.font_id).map_or(1000.0, |face| face.units_per_em()));
+        glyph_space(g, *upem).0
+    };
+    let mut largest: HashMap<usize, f64> = HashMap::new();
+    for g in layout.glyphs.iter().filter(|g| !g.off_path) {
+        let of_line = largest.entry(g.line).or_default();
+        *of_line = of_line.max(size(g));
+    }
+    let own = |g: &PositionedGlyph| text.get(g.byte..g.byte + g.len).unwrap_or_default();
+    let written = |g: &PositionedGlyph| g.len > 0 && g.gid != 0 && !g.off_path && !draws_nothing(g, own(g));
+    let shown: Vec<(usize, &PositionedGlyph)> = (0..t.runs.len()).flat_map(|i| glyphs.of(i)).filter(|(_, g)| written(g)).collect();
+    let mut first_of_line: HashMap<usize, &PositionedGlyph> = HashMap::new();
+    for &(_, g) in &shown {
+        first_of_line.entry(g.line).or_insert(g);
+    }
+    let mut spaces = HashMap::new();
+    let mut add = |gi: usize, g: &PositionedGlyph, next: Option<&PositionedGlyph>| {
+        let on_line = next.filter(|next| next.line == g.line);
+        // A list marker stands before the first character of its line.
+        let first = first_of_line.get(&g.line).copied().filter(|_| g.len > 0).unwrap_or(g);
+        // The next word is to the right of a right-to-left letter that stands alone in left-to-right type.
+        let left = g.rtl && on_line.is_none_or(|next| is_left_of(next, g));
+        let near = on_line.and_then(|next| {
+            let between = if left { next } else { g };
+            let apart = next.origin - g.origin;
+            let limit = size(first).max(size(next)) * 3.0 / stretch_along(t.xf, apart);
+            (apart.hypot() - between.width < limit).then(|| (apart.hypot() - between.advance).max(0.0))
+        });
+        let (raise, gap) = match near {
+            Some(gap) => (0.0, gap),
+            None => (largest.get(&g.line).copied().unwrap_or_default(), f64::INFINITY),
+        };
+        let stretch = stretch_along(t.xf * g.xf, craft_geom::Vec2::new(1.0, 0.0));
+        spaces.insert(gi, SpacePlace { raise, gap, left, stretch });
+    };
+    for (i, &(gi, g)) in shown.iter().enumerate() {
+        let next = shown.get(i + 1).map(|&(_, next)| next);
+        let after = text.get(g.byte + g.len..).unwrap_or_default();
+        let apart = match next {
+            Some(next) => {
+                let between = text.get(g.byte + g.len..next.byte).unwrap_or_default();
+                between.contains(char::is_whitespace) && !own(next).starts_with(char::is_whitespace)
+            }
+            None => after.starts_with(char::is_whitespace),
+        };
+        if apart && !own(g).ends_with(char::is_whitespace) {
+            add(gi, g, next);
+        }
+    }
+    for m in &layout.markers {
+        let mut drawn = m.glyphs.clone().zip(marker_chars(layout, m)).filter_map(|(gi, range)| {
+            let g = layout.glyphs.get(gi).filter(|g| !g.off_path)?;
+            Some((gi, g, m.text.get(range?)?))
+        });
+        let Some((gi, g, characters)) = drawn.next_back() else { continue };
+        let first = first_of_line.get(&g.line).copied();
+        if !characters.ends_with(char::is_whitespace) && !first.is_some_and(|first| own(first).starts_with(char::is_whitespace)) {
+            add(gi, g, first);
+        }
+    }
+    spaces
+}
+
+/// How much longer `xf` makes a length along `dir` than it makes the height of type set in that direction,
+/// across it. 1 for a transform that stretches nothing one way.
+fn stretch_along(xf: Affine, dir: craft_geom::Vec2) -> f64 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let drawn = (a * dir.x + c * dir.y).hypot(b * dir.x + d * dir.y);
+    if dir.hypot() > 0.0 { drawn * drawn / (dir.hypot2() * xf.determinant().abs()) } else { 1.0 }
+}
+
+/// Whether glyph `other` starts to the left of glyph `g`, along the baseline of `g`.
+fn is_left_of(other: &PositionedGlyph, g: &PositionedGlyph) -> bool {
+    let [x, y, ..] = g.xf.as_coeffs();
+    let to = other.origin - g.origin;
+    to.x * x + to.y * y < 0.0
+}
+
+/// The space after glyph `g`, whose font `font` has `upem` units per em, as a line of its own at `at`
+/// ([`word_spaces`]). It is set narrower where the gap has no room for it: an import starts another type
+/// object at a glyph that is far over the one before it. `text` ends with [`WORD_SPACE`] and
+/// [`BREAK_HYPHENS`]. `None` when the font has no space or draws something for it.
+fn word_space(font: krilla::text::Font, g: &PositionedGlyph, upem: f64, at: SpacePlace, text: &str) -> Option<GlyphLine> {
+    let db = vectorcraft_text::FontDb::global();
+    let face = db.face_by_id(g.font_id)?;
+    let gid = face.glyph_for(' ');
+    if gid == 0 || !db.outline(&face, gid).elements().is_empty() || db.has_layers_or_bitmap(g.font_id, gid) {
+        return None;
+    }
+    let (mut group, advance) = TextGroup::of(g, upem, None, false, None);
+    let full = face.advance(gid) / upem * group.size;
+    // Glyph space is stretched along the line by the horizontal scale.
+    let [a, b, c, d, ..] = g.xf.as_coeffs();
+    let gap = at.gap * c.hypot(d) / a.hypot(b);
+    let narrowed = full.min(gap.max(group.size * NARROWEST_SPACE / at.stretch));
+    // Upright glyphs of vertical type follow each other down the column.
+    let (place, width) = match (g.upright, at.left) {
+        (true, _) => ((at.raise, group.size), full),
+        (_, true) => ((-gap.min(narrowed), -at.raise), narrowed),
+        _ => ((advance + gap.min(narrowed) - narrowed, -at.raise), narrowed),
+    };
+    group.frame *= Affine::translate(place);
+    if width > 0.0 && width < full {
+        group.frame *= Affine::scale_non_uniform(width / full, 1.0);
+    }
+    let end = text.len().checked_sub(BREAK_HYPHENS.len())?;
+    let range = end.checked_sub(WORD_SPACE.len())?..end;
+    Some(GlyphLine { font, group, glyphs: vec![(gid, Point::ORIGIN, full, range)] })
+}
+
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).
 const BREAK_HYPHENS: &str = "-\u{2010}";
 
@@ -1662,11 +1852,19 @@ mod tests {
         last.outline = first.outline.clone();
         let face = FontDb::global().face_by_id(first.font_id).unwrap();
         let upem = face.units_per_em();
-        let overlaps = |middle: &PositionedGlyph| {
+        // `space_after`: the glyph that a tagged paragraph has a space after.
+        let overlaps_with = |middle: &PositionedGlyph, space_after: Option<usize>| {
             let glyphs = [first, middle, &last].into_iter().enumerate();
-            fill_spans_overlap(&style, (glyphs, &ClusterParts::default()), &layout, &[], "H-H-\u{2010}", |_| Some(upem))
+            let place = SpacePlace { raise: 0.0, gap: 0.0, left: false, stretch: 1.0 };
+            let spaces = space_after.map(|gi| HashMap::from([(gi, place)]));
+            let all = RunGlyphs { clusters: ClusterParts::default(), spaces, ..RunGlyphs::new(&layout, 1) };
+            fill_spans_overlap(&style, (glyphs, &all), &layout, &[], "H-H-\u{2010}", |_| Some(upem))
         };
+        let overlaps = |middle: &PositionedGlyph| overlaps_with(middle, None);
         assert!(!overlaps(&middle), "translations keep glyphs in one text object");
+        for (gi, separate) in [(0, true), (1, true), (2, false)] {
+            assert_eq!(overlaps_with(&middle, Some(gi)), separate, "a space after glyph {gi}");
+        }
 
         let mut changed = middle.clone();
         changed.xf *= Affine::rotate(0.5);
@@ -1688,17 +1886,18 @@ mod tests {
         let t = TextObject::point(Point::ORIGIN, "A", style.clone());
         let mut layout = vectorcraft_text::layout(FontDb::global(), &t);
         let upem = FontDb::global().face_by_id(layout.glyphs[0].font_id).unwrap().units_per_em();
-        let overlaps = |layout: &TextLayout, clusters: &ClusterParts| {
-            fill_spans_overlap(&style, (layout.glyphs.iter().enumerate(), clusters), layout, &[], "A-\u{2010}", |_| Some(upem))
+        let overlaps = |layout: &TextLayout| {
+            let all = RunGlyphs::new(layout, 1);
+            fill_spans_overlap(&style, (layout.glyphs.iter().enumerate(), &all), layout, &[], "A-\u{2010}", |_| Some(upem))
         };
         let step = 0.75e-6;
         let first = PositionedGlyph { xf: Affine::rotate(step), ..layout.glyphs[0].clone() };
         let last = PositionedGlyph { xf: Affine::rotate(2.0 * step), ..first.clone() };
         layout.glyphs = vec![PositionedGlyph { xf: Affine::IDENTITY, ..first.clone() }, first.clone(), last.clone()];
-        assert!(overlaps(&layout, &ClusterParts::new(&layout)), "parts turned too far apart have text objects of their own");
+        assert!(overlaps(&layout), "parts turned too far apart have text objects of their own");
 
         layout.glyphs = vec![first, last];
-        assert!(!overlaps(&layout, &ClusterParts::new(&layout)), "a cluster that fits in one text object paints once");
+        assert!(!overlaps(&layout), "a cluster that fits in one text object paints once");
     }
 
     #[test]

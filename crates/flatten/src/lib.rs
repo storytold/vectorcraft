@@ -17,13 +17,16 @@
 //! stops, each with the tint and the process plates. Each constant region becomes a path
 //! filled with that flat color. A region with one eligible linear or radial gradient keeps its
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
-//! images, opacity masks and raster effects are rendered into one image per group,
-//! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
-//! regions it overlaps). A region and the image go a little way under the opaque regions painted
-//! after them, so that no light line shows along the edge they share (`underlap`).
-//! The raster/vector balance rasterizes whole groups that split into more regions than it allows
-//! (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3) a CMYK document's images
-//! are opaque CMYK: its colours keep their inks there too.
+//! images, opacity masks and raster effects are rendered into an image of each separate area that
+//! they reach, clipped to the regions there with Clip Complex Regions (else the image is a rectangle
+//! that takes in the regions it overlaps). Areas near each other can share an image. A region and an
+//! image go a little way under the opaque regions painted after them, so that no light line shows
+//! along the edge they share (`underlap`).
+//! Opaque objects that no transparency over them touches can stay whole among the regions
+//! (`apply::group`). The raster/vector balance rasterizes each area of connected transparency that
+//! splits the art into more regions than it allows (all of the art at 0). For files without
+//! transparency (PDF/X-1a, PDF/X-3) a CMYK document's images are opaque CMYK: its colours keep their
+//! inks there too.
 //!
 //! Window → Flattener Preview: the same plan, worked out without rendering, reports what flattening
 //! the document would touch ([`FlattenReport`]).
@@ -108,11 +111,12 @@ pub use analysis::{
     separate_clipping_type, shown_art, shows_faces, with_three_d_art,
 };
 pub use apply::{
-    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, drawn_art_shows_transparency,
-    expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in, flatten_source_noting_in,
-    flattened_clip_layers, group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group, mask_drops_on,
-    needs_selected_repeat_placement, open_knockout_groups, place_selected_repeat_sources, placed_art_shows_transparency, plan, plan_placed_sources,
-    raster_scale, remove_emptied_groups, see_through_clip_layers, symbol_art_shows_transparency, unexpanded_tiles_show_transparency,
+    Applied, ExpandedTiles, OutputNotes, Plan, apply, apply_with_repeat_placement, brush_art_shows_transparency, document_shows_transparency,
+    drawn_art_shows_transparency, expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded, flatten_expanded_noting_in,
+    flatten_source_noting_in, flattened_clip_layers, group_clip_layers, group_flattened_layers, has_transparent_tile_images, is_live_group,
+    mask_drops_on, needs_selected_repeat_placement, open_knockout_groups, place_selected_repeat_sources, placed_art_shows_transparency, plan,
+    plan_placed_sources, raster_scale, remove_emptied_groups, see_through_clip_layers, symbol_art_shows_transparency,
+    unexpanded_tiles_show_transparency,
 };
 pub use clear_art::{draws_nothing, without_clear_art};
 pub use files::{live_instance_warning, unread_warning};

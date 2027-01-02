@@ -11,6 +11,7 @@ use super::{
     blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
     plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
+use crate::blobs::image_clip_area;
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, PlacedType, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
@@ -1825,6 +1826,26 @@ impl Renderer {
         self.stats.drawn += 1;
     }
 
+    /// The area that image node `image` (`im`), the only art of clip group `n`, can be painted
+    /// straight into: `region` itself for a piece of a mesh-warped image, else [`image_clip_area`].
+    fn straight_area<'a>(
+        &self,
+        f: &Frame,
+        n: &Node,
+        (image, im): (&Node, &vectorcraft_doc::ImageObject),
+        region: &'a (BezPath, FillRule),
+    ) -> Option<Cow<'a, (BezPath, FillRule)>> {
+        match (self.in_warp_run, n.extras().warp_piece) {
+            (true, _) => plain_image(image, im, None).then_some(Cow::Borrowed(region)),
+            (false, true) => plain_image(image, im, Some(&region.0)).then_some(Cow::Borrowed(region)),
+            (false, false) => {
+                let member = std::ptr::from_ref(n) as usize;
+                let around = self.member_clip.as_ref().filter(|(drawn, _)| *drawn == member).map(|(_, clip)| &**clip);
+                image_clip_area(image, im, region, around, f.view)
+            }
+        }
+    }
+
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
@@ -1920,11 +1941,11 @@ impl Renderer {
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !self.is_around_isolated(f, image)
                         && !image.is_distorted_image()
-                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
+                        && let Some(area) = self.straight_area(f, n, (image, im), &region)
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                        self.draw_image_in(ctx, f, &im, Some(&*area), images::frame_image_tint(f, image), image.extras());
                         self.in_warp_piece = outer_piece;
                         self.stats.drawn += 1;
                         return;
@@ -1941,7 +1962,9 @@ impl Renderer {
                             r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
                         }
                         r.piece_clip = piece.then(|| region.0.clone());
+                        let outer_clip = r.members_clip.replace(region.clone());
                         r.draw_children(c, fr, &rest, knockout);
+                        r.members_clip = outer_clip;
                         r.piece_clip = None;
                     });
                     self.in_warp_piece = outer_piece;
@@ -2451,8 +2474,18 @@ impl Renderer {
     /// Draw member `c` of a container. With `strip`, it is a thin strip beside another ([`Self::strips_beside`]).
     fn draw_member(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, strip: bool) {
         let outer = std::mem::replace(&mut self.beside_strip, strip.then_some(c.id));
+        let clip = self.members_clip.take();
+        let outer_clip = self.enter_member(c, clip.as_ref());
         self.draw_arc(ctx, f, c);
+        self.member_clip = outer_clip;
+        self.members_clip = clip;
         self.beside_strip = outer;
+    }
+
+    /// Note `c` as the member being drawn of a clip group whose clipping path is `clip`, if it is one
+    /// ([`Self::member_clip`]). Returns what was noted before, to put back after `c`.
+    fn enter_member(&mut self, c: &Arc<Node>, clip: Option<&Arc<(BezPath, FillRule)>>) -> Option<(usize, Arc<(BezPath, FillRule)>)> {
+        std::mem::replace(&mut self.member_clip, clip.map(|clip| (Arc::as_ptr(c) as usize, clip.clone())))
     }
 
     /// Draw `run`, members of a container around the isolated object that follow each other, dimmed as
@@ -2689,6 +2722,7 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
+        let clip = self.members_clip.take();
         /// Visit the elements in paint order, applying frame exclusions before flattening neutral containers.
         fn elements(f: &Frame, children: &[Arc<Node>], draw: &mut impl FnMut(&Arc<Node>)) {
             for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
@@ -2750,7 +2784,9 @@ impl Renderer {
             }
             let beside = index.is_some_and(|i| self.strips_beside(f, strip_candidates.as_deref().unwrap_or_default(), i));
             let outer = std::mem::replace(&mut self.beside_strip, beside.then_some(c.id));
+            let outer_clip = self.enter_member(c, clip.as_ref());
             self.draw_knockout_element(ctx, f, c, (as_shape, beside), backdrop.as_ref());
+            self.member_clip = outer_clip;
             self.beside_strip = outer;
         };
         if let Some(strips) = &strip_candidates {
@@ -2762,6 +2798,7 @@ impl Renderer {
         }
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1, as_shape);
         self.warp_tiles.truncate(read);
+        self.members_clip = clip;
         self.backdrop = backdrop;
     }
 

@@ -5,10 +5,16 @@
 //! A timeout or [`gcc::MAX_REPLY_LEN`] bytes without a LF rejects the reply. These are
 //! VectorCraft's own rules; none has been tried on a cutter.
 
+use std::cell::Cell;
 use std::io;
 
 use crate::gcc::{self, Conditions, Media, PanelSettings, Query, Series};
-use crate::send::{Control, Port};
+use crate::send::{Cancel, Control, Port, Receipt, Stopped, finish, write_out};
+
+/// The writes in a row that may take nothing before a panel request fails, and the calls of
+/// [`Port::finish`] that wait for the cutter after panel settings. With
+/// [`PORT_WAIT`](crate::send::PORT_WAIT) this is 30 seconds.
+pub const IDLE_WRITES: u32 = 300;
 
 /// What a cutter reported of its panel.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +40,8 @@ pub enum PanelError {
     Read(io::Error),
     #[error("could not close the connection: {0}")]
     Close(io::Error),
+    #[error("{0}. The plotter may have received part of the settings.")]
+    Partial(io::Error),
     #[error("reading the panel settings needs a connection the cutter can answer on")]
     NoReplies,
     #[error("the cutter did not answer the {0} query")]
@@ -66,10 +74,8 @@ pub fn read<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) ->
     }
     let mut port = open().map_err(PanelError::Open)?;
     let report = if port.answers() { read_on(&mut port, control) } else { Err(PanelError::NoReplies) };
-    let closed = port.close();
-    let report = report?;
-    closed.map_err(PanelError::Close)?;
-    Ok(report)
+    port.close();
+    report
 }
 
 fn read_on<P: Port>(port: &mut P, control: &Control) -> Result<Report, PanelError> {
@@ -86,17 +92,41 @@ fn kept<T>(unread: &mut Vec<String>, query: Query, parsed: Result<T, crate::Erro
 }
 
 /// Opens a port with `open`, writes `settings` to a cutter of `series` and closes the port.
-/// Settings the cutter does not take are refused before the port is opened.
-pub fn write<P: Port>(open: impl FnOnce() -> io::Result<P>, series: Series, settings: &PanelSettings, control: &Control) -> Result<(), PanelError> {
+/// Settings the cutter does not take are refused before the port is opened. Returns what is known of
+/// the bytes the cutter took. A cancel counts only before the first byte: settings that were begun are
+/// finished, until [`Control::stop_waiting`].
+pub fn write<P: Port>(
+    open: impl FnOnce() -> io::Result<P>,
+    series: Series,
+    settings: &PanelSettings,
+    control: &Control,
+) -> Result<Receipt, PanelError> {
     let bytes = gcc::panel_settings(series, settings)?;
     if control.canceled() {
         return Err(PanelError::Canceled);
     }
     let mut port = open().map_err(PanelError::Open)?;
-    let written = if control.canceled() { Err(PanelError::Canceled) } else { port.write_all(&bytes).map_err(PanelError::Write) };
-    let closed = port.close();
-    written?;
-    closed.map_err(PanelError::Close)
+    let taken = Cell::new(0);
+    let sent = write_out(&mut port, &bytes, control, Some(IDLE_WRITES), Cancel::BeforeFirst, |n| taken.set(taken.get() + n));
+    let begun = taken.get() > 0 || port.holds();
+    let written = match sent {
+        Ok(()) => finish(&mut port, control, Some(IDLE_WRITES)).map_err(PanelError::Close),
+        Err(Stopped::Canceled) if begun => Err(PanelError::Partial(io::Error::other("the request was stopped"))),
+        Err(Stopped::WriteFailed(e)) => Err(PanelError::Partial(e)),
+        Err(Stopped::IdleLimit(e)) if begun => Err(PanelError::Partial(e)),
+        Err(stopped) => Err(stopped.into()),
+    };
+    port.close();
+    written
+}
+
+impl From<Stopped> for PanelError {
+    fn from(stopped: Stopped) -> Self {
+        match stopped {
+            Stopped::Canceled => Self::Canceled,
+            Stopped::WriteFailed(e) | Stopped::IdleLimit(e) => Self::Write(e),
+        }
+    }
 }
 
 /// Sends `query` and reads its reply.
@@ -109,7 +139,7 @@ fn ask<P: Port>(port: &mut P, query: Query, control: &Control) -> Result<Vec<u8>
     if control.canceled() {
         return Err(PanelError::Canceled);
     }
-    port.write_all(query.bytes()).map_err(PanelError::Write)?;
+    write_out(port, query.bytes(), control, Some(IDLE_WRITES), Cancel::BeforeFirst, |_| {})?;
     let mut reply = vec![0u8; gcc::MAX_REPLY_LEN];
     let mut len = 0;
     while len < reply.len() {

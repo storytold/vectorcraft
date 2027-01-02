@@ -494,6 +494,15 @@ fn many_fills_and_strokes_beside_text_share_an_outline_past_the_copy_limit() {
     let all = whole_type_outline(&layout, &[], &items);
     let fits = |items: &[AppearanceItem]| vectorcraft_doc::live::with_copy_room(100, || take_row_copies(&all, &[items])).0;
     assert_eq!((all.rows(&hidden).len(), fits(&hidden), fits(&items)), (1, true, false));
+    // Hidden fills and strokes go on the outlines of those that draw, and copy none of their own.
+    let hidden_stroke = AppearanceItem::Stroke(StrokeLayer { visible: false, ..StrokeLayer::new(Paint::solid(red()), 4.0) });
+    let between: Vec<_> = (0..20).flat_map(|_| [hide(&fill), hidden_stroke.clone()]).collect();
+    let mixed = [&between[..], std::slice::from_ref(&fill), &between, std::slice::from_ref(&stroke), &between].concat();
+    let rows: Vec<_> = all.rows(&mixed).into_iter().map(|(path, row)| (path == all.fill(), row.len())).collect();
+    assert_eq!(rows, [(true, 81), (false, 41)]);
+    let elements = all.fill().elements().len() + all.stroke().elements().len();
+    let fits_in = |room: usize| vectorcraft_doc::live::with_copy_room(room, || take_row_copies(&all, &[&mixed])).0;
+    assert_eq!([elements - 1, elements].map(fits_in), [false, true], "two outlines of {elements} elements in all");
 }
 
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.
@@ -732,6 +741,30 @@ fn the_stroke_of_a_group_follows_the_outside_of_overlapping_contours() {
         counts.dedup();
         assert_eq!(counts, [contours], "each copy");
     }
+}
+
+/// The own stroke of a moved group goes around its members with their own effects when the limit on visited
+/// members leaves just enough room to draw these effects once.
+#[test]
+fn the_own_stroke_of_a_moved_group_takes_no_member_visits() {
+    use std::sync::Arc;
+
+    let moved = |x: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": x}), visible: true };
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let mut group = grouped(unstroked_letter(), vec![stroke], vec![moved(20.0)]);
+    let mut beside = Node::path(NodeId(9), shapes::rectangle(BOX), Appearance::basic(Paint::solid(red()), Paint::None, 0.0));
+    beside.appearance.effects.push(moved(300.0));
+    group.children_mut().unwrap().push(Arc::new(beside));
+    // The members and the own stroke as they are drawn with room for `visits` members.
+    let drawn = |visits: u64| -> (Vec<Arc<Node>>, Vec<Arc<Node>>) {
+        let art = crate::group::with_members_left(visits, || evaluate_container(None, &group)).unwrap();
+        art.children().unwrap().iter().cloned().partition(|c| c.id != group.id)
+    };
+    let (members, own) = drawn(100);
+    assert!(!members.is_empty() && !own.is_empty());
+    let least = (0..100).find(|&visits| drawn(visits).0 == members).unwrap();
+    assert!(least > 0, "the square beside the type is visited");
+    assert_eq!(drawn(least).1, own);
 }
 
 /// The shapes for the own stroke of a group with an own fill take nothing more from what distorted

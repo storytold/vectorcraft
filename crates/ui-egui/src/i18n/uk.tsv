@@ -629,7 +629,7 @@ font-technology	Variable	Варіативні
 	Colorize	Тонувати
 	Colors	Кольори
 	Colors:	Кольори:
-	Column Graph Tool	Інструмент «Гістограма»
+	Column Graph Tool	Інструмент «Стовпчикова діаграма»
 	Columns	Стовпці
 	Columns:	Стовпці:
 	Column…	Стовпець…
@@ -4341,7 +4341,7 @@ effect	Points	Точки
 	Square	Квадрат
 	Squeeze…	Стиснення…
 	Stacked Bar Graph Tool	Інструмент «Лінійчата діаграма з накопиченням»
-	Stacked Column Graph Tool	Інструмент «Гістограма з накопиченням»
+	Stacked Column Graph Tool	Інструмент «Стовпчикова діаграма з накопиченням»
 	Stair Step	Ступінчастий
 	Standard Ligatures	Стандартні лігатури
 	Standard Vertical Roman Alignment	Стандартне римське вертикальне вирівнювання

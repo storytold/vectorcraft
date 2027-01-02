@@ -5,8 +5,8 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
-    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, Knockout, LayerColor, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE,
+    SYMBOL_NINE_SLICE, SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -172,6 +172,47 @@ impl Document {
                 let _ = self.remove_edit_layer(id);
             }
         }
+    }
+
+    /// Leave opacity-mask editing and symbol editing in a copy of a document that holds only chosen
+    /// objects, and keep the art on the editing layers: [`Self::without_edit_modes`] leaves none of it
+    /// out. The art of an edited mask, which is drawn apart from a knockout page, knocks nothing out in the
+    /// copy either: beside it, the layers of the page are in a knockout group of their own.
+    pub fn keep_edit_layers(&mut self) {
+        if self.mask_edit.is_none() && self.symbol_edit.is_none() {
+            return;
+        }
+        let on_page = self.layers_in_knockout_page();
+        let knockout = self.layers.iter().any(|l| on_page(l.id));
+        let holds_mask = self.mask_edit.take().is_some_and(|me| self.layers.iter().any(|l| l.id == me.layer));
+        self.symbol_edit = None;
+        self.page_knockout = knockout && !holds_mask;
+        if knockout && holds_mask {
+            self.knock_out_in_layers(on_page);
+        }
+    }
+
+    /// Make the top-level layers that `on_page` names knock each other out without Page Knockout Group: one
+    /// by its own setting, and several in a layer around them. The result takes the first page layer's
+    /// position. Layers between page layers go above the group so the page still knocks out as a whole.
+    fn knock_out_in_layers(&mut self, on_page: impl Fn(NodeId) -> bool) {
+        let Some(first) = self.layers.iter().position(|l| on_page(l.id)) else { return };
+        if !self.layers[first + 1..].iter().any(|l| on_page(l.id)) {
+            let layer = &mut self.layers[first];
+            if layer.knockout == Knockout::Neutral {
+                Arc::make_mut(layer).knockout = Knockout::On;
+            }
+            return;
+        }
+        let name = self.next_layer_name();
+        let (page, mut apart): (Vec<_>, Vec<_>) = std::mem::take(&mut self.layers).into_iter().partition(|l| on_page(l.id));
+        let mut around = Node::layer(self.alloc_id(), &name, LayerColor::Preset(0));
+        around.knockout = Knockout::On;
+        if let Some(children) = around.children_mut() {
+            *children = page;
+        }
+        apart.insert(first, Arc::new(around));
+        self.layers = apart;
     }
 
     /// The document as saved and exported: without the opacity-mask or symbol editing layer.

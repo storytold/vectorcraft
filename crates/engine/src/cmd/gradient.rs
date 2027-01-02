@@ -2027,7 +2027,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
         let row = type_paths.first().and_then(|id| rows.get(id)).copied().flatten();
-        note_multi_frame_gradient_edit(s, p, &type_paths, row, stroke);
+        note_gradient_rows(s, p, &type_paths, row, stroke);
         let shapes: std::collections::BTreeMap<_, _> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
         let mut skipped = vec![];
@@ -2248,6 +2248,70 @@ fn recorded_gradient_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option
     super::typepath::recorded_targets(s, p, cmd)
 }
 
+/// The param of a saved stop sample that gives the place in the selection of the text frame whose gradient it read.
+pub(super) const SAMPLED_FRAME: &str = "sampledTypePathAt";
+
+/// The param with the row read in that frame, or `"top"` for the topmost paint of the kind: of a frame that the step
+/// edits too, or of `design_art`, which the step leaves as it is.
+fn sampled_row_key(design_art: bool) -> &'static str {
+    if design_art { "sampledDesignArtRow" } else { "sampledTypePathRow" }
+}
+
+/// The type path among several selected ones whose paint the proxy shows: its place in the selection, its row (None:
+/// the topmost), and whether it is art of a graph design.
+pub(super) struct DisplayedFrame {
+    at: usize,
+    row: Option<usize>,
+    design_art: bool,
+}
+
+impl DisplayedFrame {
+    pub(super) fn of(s: &Session, stroke: bool) -> Option<Self> {
+        let st = s.active()?;
+        if !st.selection.is_type_paths() || st.selection.objects.len() < 2 {
+            return None;
+        }
+        let (shown, row) = s.proxy_source(stroke)?;
+        let at = st.selection.objects.iter().position(|id| *id == shown.id)?;
+        Some(Self { at, row, design_art: st.doc.is_graph_design_art(shown.id) })
+    }
+
+    /// Keep it in the running command's saved step as the source of a stop sample.
+    pub(super) fn note(&self, s: &mut Session) {
+        s.note_journal(SAMPLED_FRAME, json!(self.at));
+        s.note_journal(sampled_row_key(self.design_art), self.row.map_or_else(|| json!("top"), |row| json!(row)));
+    }
+}
+
+/// The paint that a saved stop sample `p` starts from: the gradient of the frame at the place it read, in the row it read
+/// there, or in the edited row when one of the two frames is art of a graph design and the other is not. Without one
+/// there, the gradient of the first frame it edits that has one in the edited row, else the paint of the first frame.
+/// None when `p` is no saved frame edit.
+pub(super) fn recorded_frame_paint(s: &Session, p: &Value, stroke: bool) -> Result<Option<Paint>> {
+    const CMD: &str = "paint.editGradient";
+    if !super::typepath::plays_frame_edit(s, p) {
+        return Ok(None);
+    }
+    let Some(ids) = recorded_gradient_targets(s, p, CMD)? else { return Ok(None) };
+    // The active Appearance row is a row of the type path only while type paths are selected.
+    let has_row = p.get("item").is_some() || s.active().is_some_and(|st| st.selection.is_type_paths());
+    let row = if has_row { super::typepath::item(s, p, &ids, !stroke, CMD)? } else { None };
+    let paint_of = |id: &NodeId| super::typepath::first_paint(s, &[*id], stroke, row);
+    let at = p.get(SAMPLED_FRAME).and_then(Value::as_u64).and_then(|at| usize::try_from(at).ok());
+    // The frame read can be art of a graph design, which `ids` leaves out.
+    let sampled = at.and_then(|at| super::typepath::replayable_frames(s)?.get(at)).and_then(|id| match p.get(sampled_row_key(!ids.contains(id))) {
+        None => paint_of(id),
+        Some(value) if value.as_str() == Some("top") => super::typepath::first_paint(s, &[*id], stroke, None),
+        Some(value) => {
+            let index = usize::try_from(value.as_u64()?).ok()?;
+            let item = super::typepath::stored_items(s.doc().ok()?.doc.node(*id)?).get(index)?;
+            (item.is_fill() != stroke).then(|| item.paint().clone())
+        }
+    });
+    let gradient = sampled.into_iter().chain(ids.iter().filter_map(paint_of)).find(|paint| matches!(paint, Paint::Gradient(_)));
+    Ok(gradient.or_else(|| ids.first().and_then(paint_of)))
+}
+
 /// Resolve a recorded frame edit against the raw selection before resolving appearance rows.
 fn replay_gradient_type_path(s: &Session, p: &Value, marker: &Value) -> Result<NodeId> {
     const CMD: &str = "paint.editGradient";
@@ -2272,11 +2336,19 @@ fn replay_gradient_type_path(s: &Session, p: &Value, marker: &Value) -> Result<N
     Ok(*id)
 }
 
-/// The legacy single-frame marker remains unchanged. A new multi-frame step keeps the row and
-/// the fill or stroke that the live edit resolved.
-fn note_multi_frame_gradient_edit(s: &mut Session, p: &Value, paths: &[NodeId], row: Option<usize>, stroke: bool) {
-    if paths.len() > 1 && p.get("typePath").is_none() && p.get("recordedTypePath").is_none() && super::typepath::replayable_frames(s) == Some(paths) {
+/// Keep the row that the live edit resolved in the saved step, and for several frames also their marker and the fill or
+/// stroke. The step of a single frame has the marker of [`gradient_type_path_targets`].
+fn note_gradient_rows(s: &mut Session, p: &Value, paths: &[NodeId], row: Option<usize>, stroke: bool) {
+    if p.get("typePath").is_some() || p.get("recordedTypePath").is_some() || super::typepath::replayable_frames(s) != Some(paths) {
+        return;
+    }
+    if paths.len() > 1 {
         super::typepath::note_frame_edit(s, p, row, Some(stroke));
+    } else if p.get("item").is_none()
+        && let Some(row) = row
+    {
+        s.note_journal("item", json!(row));
+        s.note_journal("stroke", json!(stroke));
     }
 }
 

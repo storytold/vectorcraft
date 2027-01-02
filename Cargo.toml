@@ -159,7 +159,8 @@ log = "0.4"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 proptest = "1"
 crc32fast = "1.5"
-# tests: a TCP port bound without listening (connections to it are refused)
+# The send buffer size of a cutter's network connection (crates/cut). In tests: a TCP port bound
+# without listening (connections to it are refused).
 socket2 = "0.6"
 # Sandboxed WebAssembly plug-ins: a pure-Rust interpreter (MIT OR Apache-2.0) that builds for wasm32
 # too. Without `wat` (text parsing is test-only) and memory64; `validate` keeps full module
@@ -198,7 +199,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # `hayro-ccitt` are only the references tests compare craft-image-codecs' CMYK JPEG inks and
 # craft-stream-codecs' Group 3 rows with (vectorcraft-doc's and vectorcraft-engine's dev-dependencies).
 tiff = "0.11"
-zune-jpeg = "0.5"
+zune-jpeg = "0.5.19"
 # JPEG XL decoder (pure Rust, MIT OR Apache-2.0): File › Open and Place read `.jxl` images. It is
 # built without its default `rayon` feature and decodes on one thread.
 jxl-oxide = { version = "0.12.6", default-features = false }

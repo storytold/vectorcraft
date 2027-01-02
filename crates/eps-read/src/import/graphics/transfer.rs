@@ -7,18 +7,19 @@
 use std::cell::Cell;
 
 use craft_geom::shapes::convex_hull;
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean_checked};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_effects::preview::encloses_area;
 
 use super::paint::{Painted, Part, fill_reaches, polygon};
 use super::state::sane;
-use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Point, Rc, Rect, Res, Shape, Space, ps_err};
+use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, PathData, Point, PsError, Rc, Rect, Res, Shape, Space, ps_err};
 
 /// The warning for an image whose transfer functions fail, or take too long.
 pub(crate) const TRANSFER_UNREAD: &str = "images whose transfer functions couldn't be read came in without them";
-/// Most elements of a path that [`Interp::covers_area`] measures, enough for the hull of a patch. A clip without
-/// an area is measured again for each art in it.
+/// Most elements of a path that [`Interp::covers_area`] and [`Interp::cut`] measure, enough for the hull of a patch. A
+/// clip is measured again for each art in it.
 const MAX_MEASURED: usize = 20;
 
 /// The transfer functions a program set.
@@ -84,6 +85,15 @@ impl Shown<'_> {
     }
 }
 
+/// The part of the page that some paths leave together (document space).
+struct Seen {
+    /// What their bounds leave.
+    area: Rect,
+    /// What the paths whose outlines go through `area` have in common, and the rule that fills it. `None` while all
+    /// of `area` is left.
+    common: Option<(BezPath, FillRule)>,
+}
+
 /// Which of [`Transfer::functions`] component `i` of a color in `space` goes through, and whether the
 /// component is an amount of ink. `None` for a spot ink: only a halftone dictionary has functions for
 /// those (PLRM 3rd ed., §7.3).
@@ -121,6 +131,27 @@ fn control_points(mesh: &GradientMesh) -> Vec<Point> {
     points
 }
 
+/// What the fills of `a` and `b`, each with its rule, have in common, as a path for the nonzero rule, and how much of
+/// `area` it covers. `None` when that can't be worked out or takes more than `budget`, which goes down by what it takes.
+fn common_part(a: (&BezPath, FillRule), b: (&BezPath, FillRule), area: Rect, budget: &mut u64) -> Option<(BezPath, Part)> {
+    let mut pay = |work: usize| {
+        *budget = budget.checked_sub(work as u64)?;
+        Some(())
+    };
+    // Each edge can be compared with all the others.
+    let edges = a.0.elements().len() + b.0.elements().len();
+    pay(edges * edges)?;
+    let (left, right) = (PathData::from_bezpath(a.0), PathData::from_bezpath(b.0));
+    let common = try_boolean_checked(&left, a.1, &right, b.1, BoolOp::Intersect, DEFAULT_PRECISION).ok()?.to_bezpath();
+    let edges = common.elements().len();
+    pay(edges * edges)?;
+    if !encloses_area(&common, FillRule::NonZero) {
+        return Some((common, Part::Nothing));
+    }
+    let part = fill_reaches(&common, FillRule::NonZero, area, || pay(1).ok_or(PsError::Limit("the common area takes too long"))).ok()?;
+    Some((common, part))
+}
+
 impl Interp<'_> {
     /// Are transfer functions in force that do anything and painted no art yet? On the null device they
     /// paint none.
@@ -141,10 +172,14 @@ impl Interp<'_> {
     /// [`Self::note_art`] for art in a gradient: one that stops at an end paints only `painted`, and another one
     /// all of the art.
     pub(super) fn note_gradient(&mut self, shown: Shown<'_>, painted: Option<&Painted>) -> Res {
-        self.note_painted(false, shown, None, |it, area| {
+        self.note_painted(false, shown, None, |it, seen| {
             let Some(painted) = painted else { return Ok(true) };
+            // It was compared with the bounds before the outlines left less of them.
+            if seen.common.is_some() {
+                return Ok(it.cut(seen, &painted.path, painted.rule)?.is_some());
+            }
             it.spend(painted.work())?;
-            Ok(painted.part_of(area) != Part::Nothing)
+            Ok(painted.part_of(seen.area) != Part::Nothing)
         })
     }
 
@@ -164,15 +199,18 @@ impl Interp<'_> {
         if !sane(bounds) {
             return self.note_painted(false, shown, Some(bounds), |_, _| Ok(true));
         }
-        self.note_painted(false, shown, Some(bounds), |it, area| {
-            for points in patches {
-                let corners = convex_hull(points);
+        // The patches before this one paint none of what the bounds leave, so none of what the outlines leave either.
+        let mut first = 0;
+        self.note_painted(false, shown, Some(bounds), |it, seen| {
+            for (i, points) in patches.iter().enumerate().skip(first) {
+                let corners = convex_hull(points.clone());
                 // Points on one line have no area between them.
                 if corners.len() < 3 {
                     continue;
                 }
                 let hull = polygon(&corners);
-                if it.fills_any_of(&hull, FillRule::NonZero, area)? && it.covers_area(&hull, FillRule::NonZero)? {
+                if it.cut(seen, &hull, FillRule::NonZero)?.is_some() && it.covers_area(&hull, FillRule::NonZero)? {
+                    first = i;
                     return Ok(true);
                 }
             }
@@ -188,9 +226,10 @@ impl Interp<'_> {
     }
 
     /// Note that an `image` or other art is painted where it is `shown`, and only within `reach` when there is one.
-    /// Art that paints none of what the bounds of the clips leave is not noted, and neither is art with a clip around
-    /// it that shows none of that. `paints` tells whether the art paints any of the part they leave.
-    fn note_painted(&mut self, image: bool, shown: Shown<'_>, reach: Option<Rect>, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
+    /// Art that paints none of what the clips leave together is not noted. `paints` tells whether the art paints any of
+    /// the part that they and `shown` leave. It is asked first for what their bounds leave, and again when their outlines
+    /// leave less.
+    fn note_painted(&mut self, image: bool, shown: Shown<'_>, reach: Option<Rect>, mut paints: impl FnMut(&mut Self, &Seen) -> Res<bool>) -> Res {
         if !self.awaits_first_art() {
             return Ok(());
         }
@@ -205,29 +244,52 @@ impl Interp<'_> {
             self.spend_elements(path.elements().len())?;
             area = area.intersect(path.bounding_box());
         }
-        if area.is_zero_area() || !paints(self, area)? {
+        let mut seen = Seen { area, common: None };
+        if area.is_zero_area() || !paints(self, &seen)? {
             return Ok(());
         }
-        if let Shown::Fill(path, rule) = shown
-            && !self.fills_any_of(path, rule, area)?
-        {
-            return Ok(());
+        if let Shown::Fill(path, rule) = shown {
+            let Some(left) = self.cut(&seen, path, rule)? else { return Ok(()) };
+            seen = left;
         }
         for (path, rule) in regions() {
-            if !self.covers_area(path, *rule)? || !self.fills_any_of(path, *rule, area)? {
+            if !self.covers_area(path, *rule)? {
                 return Ok(());
             }
+            let Some(left) = self.cut(&seen, path, *rule)? else { return Ok(()) };
+            seen = left;
         }
-        self.note_first(image);
+        if seen.common.is_none() || paints(self, &seen)? {
+            self.note_first(image);
+        }
         Ok(())
     }
 
-    /// Does the fill of `path` by `rule` cover any of `area`? One whose outline goes through `area` counts as one that
-    /// does, and so does that of a path too far away to measure. Each element of the path, and each piece of its
+    /// What the fill of `path` by `rule` covers of `seen`, or `None` when it covers none of it. A path that is too far
+    /// away or has more than [`MAX_MEASURED`] elements leaves all of `seen` when its outline goes through the area, and
+    /// so does one whose common area with the paths before it can't be worked out.
+    fn cut(&mut self, seen: &Seen, path: &BezPath, rule: FillRule) -> Res<Option<Seen>> {
+        let leaves = |common: Option<(BezPath, FillRule)>| Ok(Some(Seen { area: seen.area, common }));
+        let elements = path.elements().len();
+        match self.part_filled(path, rule, seen.area)? {
+            Part::Nothing => return Ok(None),
+            Part::Some if elements <= MAX_MEASURED => {}
+            Part::Some | Part::Whole => return leaves(seen.common.clone()),
+        }
+        let Some((before, before_rule)) = &seen.common else { return leaves(Some((path.clone(), rule))) };
+        match common_part((before, *before_rule), (path, rule), seen.area, &mut self.out.cut_budget) {
+            Some((_, Part::Nothing)) => Ok(None),
+            Some((common, _)) => leaves(Some((common, FillRule::NonZero))),
+            None => leaves(seen.common.clone()),
+        }
+    }
+
+    /// How much of `area` the fill of `path` by `rule` covers: some of it when its outline goes through `area`. A path
+    /// too far away to measure counts as one that covers the whole. Each element of the path, and each piece of its
     /// outline that is looked at, counts as an operation.
-    fn fills_any_of(&mut self, path: &BezPath, rule: FillRule, area: Rect) -> Res<bool> {
+    fn part_filled(&mut self, path: &BezPath, rule: FillRule, area: Rect) -> Res<Part> {
         if !sane(path.bounding_box()) {
-            return Ok(true);
+            return Ok(Part::Whole);
         }
         self.spend_elements(path.elements().len())?;
         fill_reaches(path, rule, area, || self.spend(1))

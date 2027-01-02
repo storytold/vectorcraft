@@ -13,6 +13,12 @@ use craft_pathops::{PathfinderOp, Shape};
 use kurbo::{ParamCurveDeriv as _, ParamCurveNearest as _, QuadBez};
 use vectorcraft_three_d::spend_geometry_work;
 
+#[cfg(test)]
+thread_local! {
+    /// How many searches [`close_gaps`] started.
+    pub(crate) static GAP_SEARCHES: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The widest gap that [`close_gaps`] closes, in points: 10 micrometers. A lower Precision closes only
 /// gaps up to that precision.
 pub const WIDEST_CLOSED_GAP: f64 = 72.0 / 2540.0;
@@ -57,6 +63,8 @@ pub fn joining_precision(op: PathfinderOp, precision: f64) -> f64 {
 /// `precision`, and at most [`WIDEST_CLOSED_GAP`], that part of it is put on the edge behind it. Gaps inside
 /// one path stay, and so do paths that overlap, that meet at a point or whose edges only pass near each other.
 pub fn close_gaps(paths: &[(&PathData, FillRule)], precision: f64) -> Result<Vec<(usize, PathData)>, TooManyEdges> {
+    #[cfg(test)]
+    GAP_SEARCHES.set(GAP_SEARCHES.get() + 1);
     close_gaps_within(paths, precision, MAX_STEPS)
 }
 

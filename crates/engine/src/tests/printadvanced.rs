@@ -3642,6 +3642,39 @@ fn flat_print_effects_charge_the_pieces_of_a_warped_image() {
     assert_eq!(refused.count_with_masks(), flat.count_with_masks());
 }
 
+/// The separate copies that a fill's Transform effect makes of a compound path count with the members of the path
+/// before they are made.
+#[test]
+fn flat_print_effects_charge_the_members_of_copied_compound_paths() {
+    use vectorcraft_doc::Effect;
+    use vectorcraft_render::effects::run_effects_on_flat_art;
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut squares = vec![];
+    for x in [0.0, 20.0, 40.0] {
+        squares.push(Arc::new(patch(&mut doc, "Square", Color::BLACK, Rect::new(x, 0.0, x + 10.0, 10.0))));
+    }
+    let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: squares, rule: craft_geom::FillRule::NonZero });
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let copies = Effect { id: "distort.transform".into(), params: json!({"moveV": 2, "copies": 20, "patterns": true}), visible: true };
+    compound.appearance.fill_mut().unwrap().effects.push(copies);
+    let mut flat = Node::group(doc.alloc_id(), vec![Arc::new(compound)]);
+    let mut placed = instance(&mut doc, "Projected", "Artwork", Affine::IDENTITY);
+    placed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+    attach_projection(&mut placed, PRINT_PLANE.to_array());
+
+    let charges = std::cell::RefCell::new(Vec::new());
+    let reserve = |count| {
+        charges.borrow_mut().push(count);
+        true
+    };
+    assert!(run_effects_on_flat_art(&doc, &placed, &mut flat, &reserve, false).is_some());
+    // 20 copies of a compound path and its 3 squares, and the group around them and the original.
+    let (charges, added) = (charges.into_inner(), flat.count_with_masks() - 5);
+    assert_eq!(charges.first(), Some(&81), "{charges:?}");
+    assert!(added >= 81, "{added} objects added");
+}
+
 /// The copies that the Transform effect of a symbol instance makes before the plane takes them count
 /// toward the artwork limit.
 #[test]

@@ -2845,6 +2845,281 @@ fn frame_edits_beside_graph_design_art_replay_on_that_selection() {
     assert_eq!(s.doc().unwrap().doc.node(generated_text).cloned(), art);
 }
 
+/// The commands that run another paint command (a color sample, a gradient preset, a library item and a library swatch)
+/// record the type paths and the row they painted. Replayed on other frames, selected as type paths or as objects, each
+/// paints that row of their type paths and leaves the characters as they are. Every case that fails is listed.
+#[test]
+fn samples_presets_and_library_paints_replay_on_the_type_paths_of_the_selected_frames() {
+    use vectorcraft_color::Paint;
+
+    let ok = |s: &mut Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    // What a paint shows, without the place of a gradient, which differs from frame to frame.
+    let shows = |paint: &Paint| match paint {
+        Paint::Solid { color, .. } => json!(color.to_hex()),
+        Paint::Gradient(g) => vectorcraft_tools::params::stops_json(&g.gradient.stops),
+        Paint::Pattern { pattern, .. } => json!(pattern),
+        _ => json!(null),
+    };
+    // The fills of a frame's type path, in paint order, and those of its characters.
+    let look = |s: &Session, id: u64| {
+        let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text frame") };
+        let rows: Vec<_> = text.type_path_paint.as_ref().unwrap().items.iter().map(|row| shows(row.paint())).collect();
+        (rows, text.runs.iter().map(|run| shows(&run.style.fill)).collect::<Vec<_>>())
+    };
+    let commands = [
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": false})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": false, "stop": 0})),
+        ("paint.editGradient", json!({"stroke": false, "stop": {"index": 0, "color": "#00ffff"}})),
+        ("gradient.presets.apply", json!({"name": "vignette", "stroke": false})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"})),
+        ("library.use", json!({"kind": "fillColor"})),
+        ("library.use", json!({"kind": "fillGradient"})),
+        ("library.use", json!({"kind": "fillPattern"})),
+    ];
+    let mut failed = vec![];
+    for (command, params) in &commands {
+        // A frame without an active row takes the paint in its topmost fill, and frames with one in that row.
+        for (count, active) in [(1_usize, None), (1, Some(0_usize)), (2, Some(0))] {
+            for select in ["select.typePath", "select.set"] {
+                let case = format!("{command} {params}, {count} frames, {select}");
+                let mut s = Session::new();
+                ok(&mut s, "file.new", json!({"width": 400, "height": 400}));
+                let lib = ok(&mut s, "library.create", json!({}))["id"].clone();
+                let mut params = params.clone();
+                if let Some(kind) = params.get("kind").cloned() {
+                    let art = ok(&mut s, "shape.rectangle", json!({"x": 300, "y": 300, "width": 40, "height": 40}))["id"].clone();
+                    let add = match kind.as_str() {
+                        Some("fillPattern") => {
+                            ok(&mut s, "object.pattern.make", json!({"ids": [art], "name": "Tile", "edit": false}));
+                            json!({"library": lib, "kind": kind, "swatch": "Tile"})
+                        }
+                        Some("fillGradient") => {
+                            let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#00ff00"}]);
+                            ok(&mut s, "paint.setFill", json!({"ids": [art], "gradient": {"stops": stops}}));
+                            json!({"library": lib, "kind": kind, "ids": [art]})
+                        }
+                        _ => {
+                            ok(&mut s, "paint.setFill", json!({"ids": [art], "color": "#123456"}));
+                            json!({"library": lib, "kind": kind, "ids": [art]})
+                        }
+                    };
+                    params["item"] = ok(&mut s, "library.add", add)["name"].clone();
+                    params["library"] = lib;
+                }
+                let frames: Vec<u64> = (0..2 * count)
+                    .map(|i| {
+                        let frame = json!({"x": 10, "y": 10 + 60 * i, "text": "Frame", "area": {"width": 180, "height": 48}});
+                        ok(&mut s, "text.create", frame)["id"].as_u64().unwrap()
+                    })
+                    .collect();
+                ok(&mut s, "select.typePath", json!({"ids": frames}));
+                let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+                ok(&mut s, "paint.setFill", json!({"gradient": {"stops": stops}}));
+                s.edit("Second fill", |doc, _| {
+                    for id in &frames {
+                        let NodeKind::Text(text) = &mut doc.node_mut(NodeId(*id)).unwrap().kind else { panic!("text frame") };
+                        let rows = &mut text.type_path_paint.as_mut().unwrap().items;
+                        rows.push(rows[0].clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let (sources, targets) = frames.split_at(count);
+                let (original, characters) = look(&s, targets[0]);
+                assert_eq!(original.len(), 2, "{case}");
+
+                ok(&mut s, "select.typePath", json!({"ids": sources}));
+                if let Some(index) = active {
+                    ok(&mut s, "appearance.setActiveItem", json!({"index": index}));
+                }
+                let start = s.journal.len();
+                ok(&mut s, command, params);
+                let action = s.journal_for_action(start);
+                let [(id, saved)] = action.as_slice() else { panic!("{case}: {action:?}") };
+                let painted = look(&s, sources[0]);
+                let row = active.unwrap_or(1);
+                assert_ne!(painted.0[row], original[row], "{case}: the command paints the row");
+                assert_eq!((&painted.0[1 - row], &painted.1), (&original[1 - row], &characters), "{case}: and nothing else");
+
+                ok(&mut s, select, json!({"ids": targets}));
+                if let Err(e) = s.replay(id, saved) {
+                    failed.push(format!("{case}: {e}"));
+                    continue;
+                }
+                for target in targets {
+                    let found = look(&s, *target);
+                    if found != painted {
+                        failed.push(format!("{case}: {found:?} instead of {painted:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A stop sampled with the Gradient tool starts from the gradient the tool shows, also when earlier type paths of the
+/// selection have a solid fill and a contour gradient. The saved step starts from the same one, with another tool active
+/// and the Stroke proxy in front.
+#[test]
+fn a_saved_stop_sample_reads_the_gradient_of_a_later_frame() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    let stops = |last: &str| json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": last}]);
+    let contour = json!({"gradient": {"kind": "contour", "stops": stops("#ff00ff")}});
+    let linear = json!({"gradient": {"kind": "linear", "stops": stops("#000000")}});
+    let mut frames = vec![];
+    for (y, paint) in [(10, json!({"color": "#ff0000"})), (80, contour), (150, linear)] {
+        let frame = json!({"x": 10, "y": y, "text": "Frame", "area": {"width": 180, "height": 48}});
+        frames.push(s.execute("text.create", &frame).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.typePath", &json!({"ids": [frames.last()]})).unwrap();
+        s.execute("paint.setFill", &paint).unwrap();
+    }
+    s.select_tool("gradient", Default::default()).unwrap();
+    s.execute("select.typePath", &json!({"ids": frames})).unwrap();
+    s.fill_active = true;
+    let start = s.journal.len();
+    s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0})).unwrap();
+    let (id, saved) = s.journal_for_action(start).remove(0);
+    let sampled = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().doc, sampled);
+
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": frames})).unwrap();
+    s.fill_active = false;
+    s.replay(&id, &saved).unwrap();
+    assert_eq!(s.doc().unwrap().doc, sampled);
+}
+
+/// A gradient preset and a sampled stop leave out the art of a graph design that is selected with a text frame. Their
+/// saved steps paint the type path of a frame that is then selected as an object.
+#[test]
+fn presets_and_stop_samples_beside_graph_design_art_replay_on_the_frame() {
+    for (command, params) in [("gradient.presets.apply", json!({"name": "vignette"})), ("paint.sampleColor", json!({"color": "#00ffff", "stop": 0}))]
+    {
+        let MixedGradientReplay { session: mut s, generated_text, target, .. } = mixed_gradient_replay();
+        s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": "linear", "stroke": false})).unwrap();
+        s.execute("select.typePath", &json!({"ids": [target, generated_text.0]})).unwrap();
+        s.fill_active = true;
+        let start = s.journal.len();
+        s.execute(command, &params).unwrap();
+        let (id, saved) = s.journal_for_action(start).remove(0);
+        let painted = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_ne!(s.doc().unwrap().doc, painted, "{command}");
+
+        s.execute("select.set", &json!({"ids": [target]})).unwrap();
+        s.replay(&id, &saved).unwrap();
+        assert_eq!(s.doc().unwrap().doc, painted, "{command}: {saved}");
+    }
+}
+
+#[test]
+fn a_saved_stop_sample_reads_the_active_fill_of_a_generated_frame() {
+    use vectorcraft_color::{Color, Paint};
+
+    let MixedGradientReplay { session: mut s, generated_text, target, .. } = mixed_gradient_replay();
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    s.edit("Set up generated frame fills", |doc, _| {
+        let NodeKind::Text(editable) = &doc.node(NodeId(target)).unwrap().kind else { panic!("editable frame") };
+        let mut appearance = editable.type_path_paint.clone().unwrap();
+        let mut top = appearance.items[0].clone();
+        let Paint::Gradient(ramp) = top.paint_mut() else { panic!("gradient fill") };
+        ramp.gradient.stops[1].set_color(Color::rgb8(255, 0, 255), None);
+        appearance.items.push(top);
+        let NodeKind::Text(generated) = &mut doc.node_mut(generated_text).unwrap().kind else { panic!("generated frame") };
+        generated.type_path_paint = Some(appearance);
+        Ok(())
+    })
+    .unwrap();
+
+    let selection = json!({"ids": [generated_text.0, target]});
+    s.execute("select.typePath", &selection).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert_eq!(s.proxy_source_id(false), Some((generated_text, Some(0))));
+    let before = s.doc().unwrap().doc.clone();
+    let start = s.journal.len();
+    s.execute("paint.sampleColor", &json!({"color": "#00ffff", "stop": 0})).unwrap();
+    let (id, saved) = s.journal_for_action(start).remove(0);
+    let painted = s.doc().unwrap().doc.clone();
+    assert_ne!(painted.node(NodeId(target)), before.node(NodeId(target)));
+    assert_eq!(painted.node(generated_text), before.node(generated_text));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.typePath", &selection).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.replay(&id, &saved).unwrap();
+    assert_eq!(s.doc().unwrap().doc, painted, "replay preserves the untouched stop of the sampled row");
+
+    // With only the editable frame selected, the step starts from the fill it edits, the topmost one.
+    s.edit("Add a fill on top", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(NodeId(target)).unwrap().kind else { panic!("editable frame") };
+        let items = &mut text.type_path_paint.as_mut().unwrap().items;
+        let mut top = items[0].clone();
+        let Paint::Gradient(ramp) = top.paint_mut() else { panic!("gradient fill") };
+        ramp.gradient.stops[0].set_color(Color::rgb8(255, 255, 255), None);
+        ramp.gradient.stops[1].set_color(Color::rgb8(255, 0, 0), None);
+        items.push(top);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    s.replay(&id, &saved).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind else { panic!("editable frame") };
+    let Paint::Gradient(ramp) = text.type_path_paint.as_ref().unwrap().items[1].paint() else { panic!("gradient fill") };
+    let colors: Vec<_> = ramp.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect();
+    assert_eq!(colors, ["#00ffff", "#ff0000"]);
+
+    // With the editable frame first and no such row in the generated one, the sample reads the topmost fill of the
+    // editable frame and edits its active lower one.
+    s.edit("Leave the generated frame without fills", |doc, _| {
+        let NodeKind::Text(generated) = &mut doc.node_mut(generated_text).unwrap().kind else { panic!("generated frame") };
+        generated.type_path_paint = None;
+        Ok(())
+    })
+    .unwrap();
+    let selection = json!({"ids": [target, generated_text.0]});
+    s.execute("select.typePath", &selection).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.sampleColor", &json!({"color": "#00ff00", "stop": 0})).unwrap();
+    let (id, saved) = s.journal_for_action(start).remove(0);
+    let painted = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().doc, painted);
+    s.execute("select.typePath", &selection).unwrap();
+    s.replay(&id, &saved).unwrap();
+    assert_eq!(s.doc().unwrap().doc, painted, "{saved}");
+}
+
+/// A saved step that adds a library swatch and applies it to a type path is refused when an object without one is
+/// selected, and then adds no swatch and no undo step.
+#[test]
+fn a_refused_library_swatch_step_adds_no_swatch() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let frame = json!({"x": 10, "y": 10, "text": "Frame", "area": {"width": 180, "height": 48}});
+    let frame = s.execute("text.create", &frame).unwrap()["id"].clone();
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("swatch.library.add", &json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"})).unwrap();
+    let (id, saved) = s.journal_for_action(start).remove(0);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let error = s.replay(&id, &saved).unwrap_err().to_string();
+    assert!(error.contains("text frames selected"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
 #[test]
 fn solid_paint_actions_apply_to_the_next_selected_type_path() {
     let mut s = Session::new();

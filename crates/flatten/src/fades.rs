@@ -180,7 +180,7 @@ mod tests {
     /// Anti-alias off.
     fn coverage(d: &Document, id: NodeId, o: &FlattenOptions) -> Vec<u8> {
         let p = crate::apply::plan(d, &[id], o, true, None).unwrap();
-        let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+        let (.., pixels) = p.flat[0].images[0].raster.as_ref().unwrap().blob.rgba().unwrap();
         pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
     }
 
@@ -216,6 +216,63 @@ mod tests {
 
     fn feather(visible: bool) -> Effect {
         Effect { id: "stylize.feather".into(), params: json!({"radius": 4}), visible }
+    }
+
+    /// A Feather smooths the edges of the image that draws it. A separate image keeps hard edges.
+    #[test]
+    fn a_feather_keeps_its_fade_only_in_its_own_image() {
+        check_feather_images(false);
+    }
+
+    /// A clipping path keeps a feather from smoothing the edges of an image beyond it.
+    #[test]
+    fn a_clipped_feather_keeps_its_fade_only_in_its_own_image() {
+        check_feather_images(true);
+    }
+
+    fn check_feather_images(clipped: bool) {
+        let mut d = Document::new(180.0, 60.0);
+        let mut children = vec![];
+        for (x, soft) in [(10.3, true), (110.3, false)] {
+            let right = if soft && clipped { 160.7 } else { x + 40.4 };
+            let bounds = Rect::new(x, 10.3, right, 40.7);
+            let mut art = filled(&mut d, bounds, Paint::solid(Color::BLACK));
+            if soft {
+                art.appearance.effects.push(feather(true));
+            }
+            let mask = filled(&mut d, bounds.inflate(10.0, 10.0), Paint::solid(Color::WHITE));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            if soft && clipped {
+                let clip = filled(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), Paint::None);
+                let members = vec![Arc::new(clip), Arc::new(art)];
+                art = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
+            }
+            children.push(Arc::new(art));
+        }
+        let group = Node::group(d.alloc_id(), children);
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, group).unwrap();
+        let o = FlattenOptions { anti_alias: false, line_art_ppi: 72.0, gradient_ppi: 72.0, ..Default::default() };
+
+        let planned = crate::apply::plan(&d, &[id], &o, true, None).unwrap();
+
+        let [flat] = planned.flat.as_slice() else { panic!("expected one flat group") };
+        assert_eq!(flat.images.len(), 2);
+        let mut edges = flat
+            .images
+            .iter()
+            .map(|image| {
+                let bounds = image.area.outline().bounds().unwrap();
+                let (.., pixels) = image.raster.as_ref().unwrap().blob.rgba().unwrap();
+                let covers: Vec<_> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+                assert!(covers.contains(&0) && covers.contains(&255), "image at {bounds:?}");
+                (bounds.center().x, covers.iter().any(|a| (1..255).contains(a)))
+            })
+            .collect::<Vec<_>>();
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(edges[0].0 < 90.0 && edges[1].0 > 90.0);
+        assert!(edges[0].1, "the feathered image has partial alpha");
+        assert!(!edges[1].1, "the other image has hard edges");
     }
 
     /// Place four pixels in a row as an image of `d`.

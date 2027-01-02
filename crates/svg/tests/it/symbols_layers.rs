@@ -536,29 +536,36 @@ fn sampled_inline_symbols_share_a_definition_with_the_stroke_scaled_by_the_type(
 
 #[test]
 fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
-    let mut d = symbol_doc(1.0, &[]);
-    let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
-    let leaf = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
-    d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
-    let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
-    held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
-    // The first placement reaches nesting 8, where the sampled symbol can be written but its
-    // child cannot. The matching page-level placement has room for the whole definition.
-    for level in 0..8 {
-        let name = format!("Holder {level}");
-        d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
-        held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
-    }
-    let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
-    instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
-    let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
-    d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
+    // In 47 holders the child of the sampled symbol reaches nesting 48, the deepest that is written. In 48
+    // holders the sampled symbol itself reaches it, so it is written without its child. The matching
+    // page-level placement has room for the whole definition.
+    for (holders, child_is_written) in [(47, true), (48, false)] {
+        let mut d = symbol_doc(1.0, &[]);
+        let ink = Paint::solid(Color::lab(30.0, 12.0, -6.0));
+        let leaf = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::IDENTITY });
+        d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
+        let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
+        held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
+        for level in 0..holders {
+            let name = format!("Holder {level}");
+            d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
+            held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        let NodeKind::SymbolInstance { symbol, .. } = held.kind else { panic!("the outer holder is a symbol instance") };
+        instance(&mut d, &symbol, Affine::translate((30.0, 60.0)));
+        let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
+        d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
 
-    let svg = export(&d, &ExportOptions::default());
-    let rendered = resvg_render(&svg, 200, 120);
-    let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
-    assert_eq!(red_at(30), 255, "the deep placement omits its child");
-    assert!(red_at(130) < 150, "the shallow placement draws its child: {svg}");
+        let (svg, rendered) = vectorcraft_doc::depth::with_deep_stack(|| {
+            let svg = export(&d, &ExportOptions::default());
+            let rendered = resvg_render(&svg, 200, 120);
+            (svg, rendered)
+        });
+        let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
+        let deep = red_at(30);
+        assert!(if child_is_written { deep < 150 } else { deep == 255 }, "{holders} holders: red {deep} at the deep placement");
+        assert!(red_at(130) < 150, "{holders} holders: the shallow placement draws its child: {svg}");
+    }
 }
 
 /// 2,000 symbols, then two named "Mark" (a red square with a black stroke, then a blue one) and

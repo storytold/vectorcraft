@@ -1,7 +1,7 @@
 //! Extrude & Bevel, Inflate, Rotate, Extrude & Bevel (Classic) and Rotate (Classic) as live, shaded vector art,
 //! shared by the canvas and every exporter. Like Revolve, the source path stays editable and the effect draws its 3D faces.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
@@ -3615,13 +3615,18 @@ pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
 }
 
 /// [`shown_graphic_symbols`]. With `drawn`, an effect whose shapes can't be worked out gives none, and
-/// neither does one whose shapes have only clear paint. Type is then without its painted type path.
+/// neither does one whose shapes have only clear paint or one that another 3D effect is drawn in place of
+/// ([`drawn_effects`]). Type is then without its painted type path.
 fn symbols_on_faces(doc: &Document, n: &Node, drawn: bool) -> Vec<String> {
+    let shows = drawn.then(|| drawn_effects(doc, n));
     let items = n.appearance.items.iter().enumerate().filter(|(_, i)| crate::paints(i) && i.opacity() > 0.0).map(|(k, i)| (Some(k), i.effects()));
     std::iter::once((None, &n.appearance.effects))
         .chain(items)
         .flat_map(|(item, effects)| effects.iter().enumerate().filter(|(_, e)| e.visible).map(move |(index, e)| (item, index, e)))
         .flat_map(|(item, index, e)| {
+            if shows.as_ref().is_some_and(|shows| !shows.contains(&(item, index))) {
+                return vec![];
+            }
             let shown = if takes_graphics(&e.id) {
                 shown_mapped_graphics(doc, n, (item, index), e, drawn)
             } else if takes_map_art(&e.id) {
@@ -3632,6 +3637,25 @@ fn symbols_on_faces(doc: &Document, n: &Node, drawn: bool) -> Vec<String> {
             if drawn && !shown.is_empty() && !paints_shapes(doc, n, (item, index)) { vec![] } else { shown }
         })
         .collect()
+}
+
+/// The 3D effects that are drawn for `n`: the fill or stroke each is on (`None` for the object itself) and
+/// its place in the list there. Revolve is drawn in place of the other 3D effects ([`builds_revolve`])
+/// where it makes art, except for those on fills and strokes beside the one that it is on. An effect on the
+/// object is drawn in place of those on its fills and strokes, and the first visible effect of a list in
+/// place of the later ones.
+fn drawn_effects(doc: &Document, n: &Node) -> BTreeSet<(Option<usize>, usize)> {
+    let (own, items) = (&n.appearance.effects, &n.appearance.items);
+    let revolved = || vectorcraft_doc::live::without_copy_room(|| crate::revolve::art_reporting(Some(doc), n, false, Build::Bounds, &mut None));
+    // Revolve is built here only where another 3D effect can take its place.
+    let revolves = builds_revolve(n) && (!has_solid(n) || revolved().is_some());
+    let revolve_at = |fx: &[Effect]| fx.iter().position(|e| revolves && e.visible && crate::is_revolve(&e.id));
+    let solid_at = |fx: &[Effect]| solid(fx).map(|(at, _)| at);
+    if let Some(at) = if revolves { revolve_at(own) } else { solid_at(own) } {
+        return BTreeSet::from([(None, at)]);
+    }
+    let first = |fx: &[Effect]| revolve_at(fx).or_else(|| solid_at(fx));
+    items.iter().enumerate().filter_map(|(k, i)| Some((Some(k), first(i.effects())?))).collect()
 }
 
 /// Do the fills or strokes the effect builds from let its mapped art show?
@@ -3690,6 +3714,9 @@ fn shown_mapped_graphics(doc: &Document, n: &Node, (item, index): (Option<usize>
             list.retain(|g| frame.shows(g.face));
             if drawn {
                 retain_graphics_on_flat_faces(doc, &fx, &shapes, &frame, &mut list);
+                if list.iter().any(|g| g.face == PlanarFace::Side) && !side_shows_art(&fx, &shapes, frame.bounds) {
+                    list.retain(|g| g.face != PlanarFace::Side);
+                }
             }
         } else if drawn {
             return vec![];
@@ -3700,7 +3727,55 @@ fn shown_mapped_graphics(doc: &Document, n: &Node, (item, index): (Option<usize>
     list.into_iter().map(|g| g.symbol).collect()
 }
 
-/// Keep graphics whose placed bounds reach a flat face outside its holes. At zero volume, each
+/// Does the solid that takes the graphics on the side of Extrude & Bevel `fx` ([`side_carrier`]), built from
+/// `shapes` about `bounds`, let them show?
+fn side_shows_art(fx: &Effect, shapes: &[Profile], bounds: Rect) -> bool {
+    let p = crate::merged_params(&fx.id, &fx.params);
+    let (parts, bounds) = beveled_parts(&fx.id, &p, shapes, bounds);
+    let carrier = side_carrier(&fx.id, &p, &parts, bounds).and_then(|k| parts.get(k));
+    carrier.is_some_and(|(item, opacity, ..)| shows_mapped_art(item, *opacity, gradient_masks_art(&fx.id, &p)))
+}
+
+/// Keep the graphics that reach a cap of an Extrude & Bevel with parameters `p` whose bevel goes into the
+/// outline, which leaves its caps smaller than the outline and their holes wider. The caps share the graphics
+/// in runs, as in [`retain_graphics_on_flat_faces`]. `false`, with `list` as it was, when a part has no known
+/// area or the solids can't be built.
+fn retain_graphics_on_inset_caps(doc: &Document, p: &Value, shapes: &[Profile], frame: &GraphicFrame, list: &mut Vec<MappedGraphic>) -> bool {
+    let (parts, bounds) = beveled_parts(EXTRUDE, p, shapes, frame.bounds);
+    if parts.iter().any(|(item, _, area, ..)| crate::paints(item) && area.subpaths.is_empty()) {
+        return false;
+    }
+    let built: Result<Vec<_>, String> = built_solids_cast(EXTRUDE, p, &parts, bounds, object_face_limit(), false, false, None).collect();
+    let Ok(built) = built else { return false };
+    let gradient_masks = gradient_masks_art(EXTRUDE, p);
+    let capped = parts.iter().zip(built).filter_map(|((item, opacity, _, _, _, member, _), solid)| {
+        let caps: Vec<(PlanarFace, PathData)> = seen_ends(&solid?.0).filter_map(|f| Some((f.end?, f.path()))).collect();
+        (crate::paints(item) && !caps.is_empty()).then_some((*member, *opacity, *item, caps))
+    });
+    let runs = graphic_runs(capped, has_masks(shapes), |(member, opacity, i, _)| graphic_look(*member, *opacity, i, gradient_masks));
+    let shown = runs.into_iter().filter(|run| run.last().is_some_and(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)));
+    let caps: Vec<(PlanarFace, PathData)> = shown.flatten().flat_map(|(.., caps)| caps).collect();
+    let mut steps = 0;
+    list.retain(|g| {
+        let mut reaches = || {
+            let map = frame.map(g.face)?;
+            let art = graphics::whole_and_drawn_bounds(doc, &g.symbol)?;
+            let place = g.placement(art.0, frame.bounds.center());
+            let faces = caps.iter().filter(|(face, _)| *face == g.face).map(|(_, cap)| (cap, FillRule::NonZero));
+            drawn_art_reaches(&art, |q| map.to_page(place * q), faces, &mut steps)
+        };
+        reaches().unwrap_or(true)
+    });
+    true
+}
+
+/// What decides whether fill or stroke `i` of member `member`, a shape with opacity `opacity`, shares its
+/// graphics with the one before it.
+fn graphic_look(member: usize, opacity: f32, i: &AppearanceItem, gradient_masks: bool) -> GraphicLook {
+    GraphicLook { member, opacity: i.opacity() * opacity, blend: i.knockout_blend(), masked: masks_surface(i.paint(), gradient_masks) }
+}
+
+/// Keep graphics whose drawn art reaches a flat face outside its holes. At zero volume, each
 /// Inflate solid clips its own graphics to its area and applies its own opacity mask. Extrude and
 /// Rotate share graphics across runs of solids ([`graphic_runs`]) under the last solid's mask.
 fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile], frame: &GraphicFrame, list: &mut Vec<MappedGraphic>) {
@@ -3713,6 +3788,10 @@ fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile]
     let extended_back = fx.id == EXTRUDE && extrude_options(&p).bevel.is_some_and(|b| !b.inside);
     let anywhere = |g: &MappedGraphic| g.face == PlanarFace::Side || (extended_back && g.face == PlanarFace::Back);
     if list.iter().all(anywhere) {
+        return;
+    }
+    let inset = fx.id == EXTRUDE && extrude_options(&p).bevel.is_some_and(|b| b.inside && b.width > 0.0);
+    if inset && retain_graphics_on_inset_caps(doc, &p, shapes, frame, list) {
         return;
     }
     let gradient_masks = gradient_masks_art(&fx.id, &p);
@@ -3745,26 +3824,43 @@ fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile]
         if inflate {
             solids.iter().filter(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)).map(|(.., area)| area).collect()
         } else {
-            let runs = graphic_runs(&solids, has_masks(shapes), |(member, opacity, i, _)| GraphicLook {
-                member: *member,
-                opacity: i.opacity() * opacity,
-                blend: i.knockout_blend(),
-                masked: masks_surface(i.paint(), gradient_masks),
-            });
+            let runs = graphic_runs(&solids, has_masks(shapes), |(member, opacity, i, _)| graphic_look(*member, *opacity, i, gradient_masks));
             let shown = runs.into_iter().filter(|run| run.last().is_some_and(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)));
             shown.flatten().map(|(.., area)| area).collect()
         }
     };
     list.retain(|g| {
         let mut reaches = || {
-            let art = graphics::art_bounds(doc, &g.symbol)?;
-            let place = g.placement(art, frame.bounds.center());
-            let corners = rect_corners(art).map(|p| place * p);
-            let on_face = |(area, rule): &(PathData, FillRule), steps: &mut u64| paths_reach([(area, *rule)], &corners, &QUAD, steps);
-            corners.iter().all(|p| p.is_finite()).then(|| areas.iter().any(|area| on_face(area, &mut steps)))
+            let art = graphics::whole_and_drawn_bounds(doc, &g.symbol)?;
+            let place = g.placement(art.0, frame.bounds.center());
+            drawn_art_reaches(&art, |p| Some(place * p), areas.iter().map(|(area, rule)| (area, *rule)), &mut steps)
         };
         anywhere(g) || reaches().unwrap_or(true)
     });
+}
+
+/// Does a piece of symbol art that draws overlap one of `faces`? `whole` and `drawn` are the bounds of the art
+/// and of those pieces ([`graphics::whole_and_drawn_bounds`]), which `place` puts on the plane of the faces.
+/// `None` when it has no place for some of the art.
+fn drawn_art_reaches<'p>(
+    (whole, drawn): &(Rect, Vec<Rect>),
+    place: impl Fn(Point) -> Option<Point>,
+    faces: impl Iterator<Item = (&'p PathData, FillRule)>,
+    steps: &mut u64,
+) -> Option<bool> {
+    let placed = |r: &Rect| -> Option<[Point; 4]> {
+        let [Some(a), Some(b), Some(c), Some(d)] = rect_corners(*r).map(&place) else { return None };
+        let corners = [a, b, c, d];
+        corners.iter().all(|p| p.is_finite()).then_some(corners)
+    };
+    placed(whole)?;
+    let (mut corners, mut triangles) = (vec![], vec![]);
+    for piece in drawn {
+        let first = u32::try_from(corners.len()).ok()?;
+        corners.extend(placed(piece)?);
+        triangles.extend(QUAD.map(|t| t.map(|i| first + i)));
+    }
+    Some(paths_reach(faces, &corners, &triangles, steps))
 }
 
 /// The corners of `r` in order around it.
@@ -3775,15 +3871,13 @@ fn rect_corners(r: Rect) -> [Point; 4] {
 /// The triangles of a shape with four corners in order around it.
 const QUAD: [[u32; 3]; 2] = [[0, 1, 2], [0, 2, 3]];
 
-/// Does the placed map reach a flat cap on the page, outside its holes?
+/// Does the drawn art of the placed map reach a flat cap on the page, outside its holes?
 fn map_overlaps_cap(doc: &Document, m: &SurfaceMap, s: &MapSurface, cap: &CapPlacement) -> Option<bool> {
     let SurfaceKind::End(end) = s.kind else { return None };
-    let art = graphics::art_bounds(doc, &m.symbol)?;
-    let place = m.placement(art, cap.center, end == PlanarFace::Back);
-    let [Some(a), Some(b), Some(c), Some(d)] = rect_corners(art).map(|p| cap.projection.to_page(place * p)) else { return None };
-    let corners = [a, b, c, d];
+    let art = graphics::whole_and_drawn_bounds(doc, &m.symbol)?;
+    let place = m.placement(art.0, cap.center, end == PlanarFace::Back);
     let faces = cap.faces.iter().map(|face| (face, FillRule::NonZero));
-    corners.iter().all(|p| p.is_finite()).then(|| paths_reach(faces, &corners, &QUAD, &mut 0))
+    drawn_art_reaches(&art, |p| cap.projection.to_page(place * p), faces, &mut 0)
 }
 
 /// The symbols of the maps that 3D (Classic) effect `fx`, at `index` of the effects of `n` or its

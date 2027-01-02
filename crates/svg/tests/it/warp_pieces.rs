@@ -1389,6 +1389,8 @@ fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
     let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
     assert!(warnings.iter().any(|w| w.contains(CROWDED_PIECES)), "{warnings:?}");
     assert_eq!(svg.matches("<mask id=\"knockout").count(), 0);
+    // Each piece draws the image that they share.
+    assert_eq!(svg.matches("<use ").count(), 2200, "pieces in the file");
 }
 
 /// The black of the masks between warp pieces hides what is below it, also in a CMYK document whose

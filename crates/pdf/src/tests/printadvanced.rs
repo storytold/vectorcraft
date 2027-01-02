@@ -309,6 +309,14 @@ fn flattening_gets_the_answer_of_a_job_with_overprinting_brush_art() {
     assert_eq!(brushed_answers(ends(), &black, vec![line(), closed()]), [true; 2], "an open path of the same brush has one");
     assert_eq!(brushed_answers(ends(), &black, vec![closed(), line()]), [true; 2], "in either order");
 
+    // At a spacing of 10,000% the first copy of the 10 pt art is 500 pt along the path.
+    let scattered = |percent: f64| {
+        let art = brush_tile(true, BlendMode::Normal);
+        BrushKind::Scatter(Scatter { art, spacing: (percent, percent), ..Default::default() })
+    };
+    assert_eq!(brushed_answers(scattered(100.0), &black, vec![line()]), [true; 2], "copies along the path");
+    assert_eq!(brushed_answers(scattered(10_000.0), &black, vec![line()]), [false; 2], "the path ends before the first copy");
+
     let mut hidden = in_cmyk(overprinted());
     let children = Arc::make_mut(&mut hidden.layers[0]).children_mut().unwrap();
     Arc::make_mut(&mut children[1]).visible = false;

@@ -149,6 +149,41 @@ fn a_drawn_upright_rectangle_is_a_rectangle_and_a_turned_one_is_not() {
     assert_eq!(r["rules"][0]["unsupported"], json!("a shape other than a rectangle or an ellipse"), "{r}");
 }
 
+/// The CSS of the whole document, and its pictures, are the same while an opacity mask or a symbol is edited:
+/// the symbol or the mask already holds the art on the editing layer.
+#[test]
+fn css_of_the_document_leaves_out_the_layer_of_an_edited_mask_or_symbol() {
+    for mask in [true, false] {
+        let mut s = session();
+        let star =
+            |s: &mut Session| run(s, "shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 5}))["id"].as_u64().unwrap();
+        let first = star(&mut s);
+        if mask {
+            let second = star(&mut s);
+            run(&mut s, "select.set", json!({"ids": [first, second]}));
+            run(&mut s, "transparency.makeOpacityMask", json!({}));
+        } else {
+            run(&mut s, "symbol.new", json!({"name": "Star", "ids": [first]}));
+        }
+        let whole = |s: &mut Session| {
+            let generated = run(s, "css.generate", json!({}));
+            let exported = run(s, "css.export", json!({"scope": "all", "rasterize": true}));
+            (generated["rules"].clone(), exported["data"].clone(), exported["images"].clone())
+        };
+        let before = whole(&mut s);
+        assert_eq!(before.2.as_array().map(Vec::len), Some(1), "mask {mask}: one picture");
+        if mask {
+            run(&mut s, "transparency.editOpacityMask", json!({}));
+        } else {
+            let instance = before.0[0]["id"].clone();
+            run(&mut s, "symbol.edit", json!({"id": instance}));
+        }
+        let d = &s.doc().unwrap().doc;
+        assert_eq!((d.mask_edit.is_some(), d.symbol_edit.is_some()), (mask, !mask), "one mode is on");
+        assert!(whole(&mut s) == before, "mask {mask}");
+    }
+}
+
 #[test]
 fn generate_covers_the_document_and_an_empty_selection_has_none() {
     let mut s = session();

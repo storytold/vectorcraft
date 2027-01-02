@@ -381,6 +381,50 @@ fn type_of_a_nested_symbol_that_the_effects_around_it_reach_becomes_outlines() {
     }
 }
 
+/// A Warp of a group makes outlines of the type that an instance in it shows through eight and nine symbols in
+/// one another, which gives the warning.
+#[test]
+fn a_warp_around_type_deep_in_symbols_gives_the_warning() {
+    for symbols in [8, 9] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let mut art = label(&mut doc, 20.0, 90.0, "Plain");
+        for level in 0..symbols {
+            let name = format!("Level {level}");
+            doc.symbols.push(Symbol { name: name.clone(), art: Arc::new(art), dynamic: false });
+            art = instance(&mut doc, &name, Affine::IDENTITY);
+        }
+        let mut around = group(&mut doc, vec![art], false);
+        around.appearance.effects = vec![old_warp()];
+        put(&mut doc, around);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{symbols} symbols: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let mut shown = vec![];
+        paths(&back.layers, &mut shown);
+        let outlines = shown.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).count();
+        assert!(outlines > 0, "{symbols} symbols: {shown:?}");
+        assert_eq!(outlines, shown.len(), "{symbols} symbols: neither an instance nor type is left: {shown:?}");
+    }
+}
+
+/// A Warp of a group in an opacity mask makes outlines of the type that an instance in that group shows, which
+/// gives the warning. Without the Warp the instance keeps its type.
+#[test]
+fn a_warp_in_an_opacity_mask_around_an_instance_of_type_gives_the_warning() {
+    for warped in [true, false] {
+        let mut doc = one_swatch_document(300.0, 200.0);
+        let plain = label(&mut doc, 20.0, 90.0, "Plain");
+        doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(plain), dynamic: false });
+        let inner = instance(&mut doc, "Inner", Affine::IDENTITY);
+        let mut art = group(&mut doc, vec![inner], false);
+        art.appearance.effects.extend(warped.then(old_warp));
+        let square = masked_square(&mut doc, art);
+        put(&mut doc, square);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), warped, "warped: {warped}, {:?}", out.warnings);
+    }
+}
+
 /// A color adjustment makes outlines of the type of an instance in a symbol's art or a pattern's tile,
 /// whose type isn't put back, which gives the warning.
 #[test]

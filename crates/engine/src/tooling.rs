@@ -3978,9 +3978,6 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
                 st.revision += 1;
             }
-            if undone.peek_next_id() > st.doc.peek_next_id() {
-                st.rollbacks += 1;
-            }
             st.selection.clone_from(&it.selection);
             let isolation = it.isolation;
             let isolation_changes = it.isolation_changes;
@@ -3992,6 +3989,9 @@ impl Session {
             it.preview_copied = false;
             it.clear_preview_commands();
             it.repeater_last = None;
+            if undone.peek_next_id() > st.doc.peek_next_id() {
+                st.note_interaction_rollback();
+            }
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
             st.restore_isolation(isolation, &undone, isolation_changes);
             crate::cmd::globaledit::follow_history(st);

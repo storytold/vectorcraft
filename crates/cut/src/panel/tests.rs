@@ -29,6 +29,12 @@ struct Mock {
     /// Cancels this control during the numbered read.
     cancel_on_read: Option<(usize, std::sync::Arc<Control>)>,
     fail_on_read: Option<usize>,
+    /// The writes that still take nothing.
+    idle: u32,
+    /// Breaks the connection after taking part of the first write, without reporting a count.
+    fail_first_write: bool,
+    /// What `finish` reports, [`Receipt::Written`] when unset.
+    receipt: Option<Receipt>,
 }
 
 impl Mock {
@@ -42,11 +48,19 @@ impl Mock {
 }
 
 impl Port for &mut Mock {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         assert!(!self.events.contains(&Event::Closed), "written after the port closed");
+        if self.idle > 0 {
+            self.idle -= 1;
+            return Ok(0);
+        }
+        if self.fail_first_write {
+            self.events.push(Event::Wrote(bytes[..1].to_vec()));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the serial connection broke"));
+        }
         self.events.push(Event::Wrote(bytes.to_vec()));
         self.current = self.replies.pop_front().unwrap_or_default();
-        Ok(())
+        Ok(bytes.len())
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.reads += 1;
@@ -81,9 +95,95 @@ impl Port for &mut Mock {
         !self.files
     }
     fn pause(&mut self) {}
-    fn close(&mut self) -> io::Result<()> {
+    fn finish(&mut self) -> io::Result<Option<Receipt>> {
+        if self.fail_close { Err(io::Error::other("close failed")) } else { Ok(Some(self.receipt.unwrap_or(Receipt::Written))) }
+    }
+    fn close(&mut self) {
         self.events.push(Event::Closed);
-        if self.fail_close { Err(io::Error::other("close failed")) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn writing_the_panel_reports_whether_the_cutter_confirmed_the_settings() {
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    for receipt in [Receipt::Written, Receipt::Confirmed, Receipt::Unconfirmed] {
+        let mut mock = Mock { receipt: Some(receipt), ..Mock::default() };
+        let written = write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default());
+        assert_eq!(written.unwrap(), receipt);
+    }
+}
+
+#[test]
+fn a_failed_first_panel_write_can_have_delivered_partial_settings() {
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    let mut mock = Mock { fail_first_write: true, ..Mock::default() };
+    let result = write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default());
+    assert!(matches!(&result, Err(PanelError::Partial(error)) if error.kind() == io::ErrorKind::BrokenPipe), "{result:?}");
+    assert_eq!(mock.wrote(), gcc::panel_settings(Series::JaguarV, &settings).unwrap()[..1]);
+    assert_eq!(mock.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn panel_settings_that_were_begun_are_finished_after_a_cancel() {
+    /// Takes one byte at a time, and does `ask` once `at` bytes were taken. Then takes nothing when
+    /// `pauses` is set.
+    struct Slow<'a> {
+        control: &'a Control,
+        at: usize,
+        ask: fn(&Control),
+        pauses: bool,
+        wrote: Vec<u8>,
+    }
+    impl Port for &mut Slow<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.pauses && self.wrote.len() == self.at {
+                return Ok(0);
+            }
+            self.wrote.push(bytes[0]);
+            if self.wrote.len() == self.at {
+                (self.ask)(self.control);
+            }
+            Ok(1)
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn finish(&mut self) -> io::Result<Option<Receipt>> {
+            Ok(Some(Receipt::Written))
+        }
+        fn close(&mut self) {}
+    }
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    let bytes = gcc::panel_settings(Series::JaguarV, &settings).unwrap();
+    for at in 1..=bytes.len() {
+        let control = Control::default();
+        let mut slow = Slow { control: &control, at, ask: Control::cancel, pauses: false, wrote: Vec::new() };
+        assert_eq!(write(|| Ok(&mut slow), Series::JaguarV, &settings, &control).unwrap(), Receipt::Written, "{at}");
+        assert_eq!(slow.wrote, bytes, "{at}");
+    }
+    // Stop Waiting and the limit both end settings that were begun, and say so.
+    for ask in [Control::stop_waiting as fn(&Control), |_: &Control| {}] {
+        let control = Control::default();
+        let mut slow = Slow { control: &control, at: 1, ask, pauses: true, wrote: Vec::new() };
+        let stopped = write(|| Ok(&mut slow), Series::JaguarV, &settings, &control).unwrap_err();
+        assert!(matches!(&stopped, PanelError::Partial(_)), "{stopped:?}");
+        assert!(stopped.to_string().ends_with("The plotter may have received part of the settings."), "{stopped}");
+    }
+}
+
+#[test]
+fn a_panel_request_fails_when_the_cutter_keeps_taking_nothing() {
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    for (idle, taken) in [(IDLE_WRITES - 1, true), (IDLE_WRITES, false)] {
+        let mut mock = Mock { idle, ..Mock::default() };
+        let result = write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default());
+        if taken {
+            assert!(result.is_ok(), "{idle}: {result:?}");
+            assert_eq!(mock.wrote(), gcc::panel_settings(Series::JaguarV, &settings).unwrap(), "{idle}");
+        } else {
+            assert!(matches!(&result, Err(PanelError::Write(e)) if e.kind() == io::ErrorKind::TimedOut), "{idle}: {result:?}");
+            assert_eq!(mock.events, [Event::Closed], "{idle}");
+        }
     }
 }
 

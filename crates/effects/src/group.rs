@@ -496,9 +496,9 @@ fn is_distorted_image_art(n: &Node) -> bool {
     unpainted && edge.id == n.id && mesh.id == n.id && edge.is_clipping_path() && holds_only(mesh, &is_bare_warp_piece)
 }
 
-/// Do the fills and strokes of `n` itself draw something?
+/// Do the fills and strokes of `n` itself draw something ([`draws`])? One at 0% opacity does not.
 fn has_drawn_paint(n: &Node) -> bool {
-    n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()
+    n.appearance.items.iter().any(|i| i.opacity() > 0.0 && draws(i))
 }
 
 /// Is the art being made for the region of a clipping path: part of one, here or in an export
@@ -2365,48 +2365,72 @@ fn member_area(members: &[(po::BoolOp, usize)], parts: &[(PathData, FillRule)]) 
 }
 
 /// Close thin gaps between added or excluded leaves and the art behind them, using the remaining area
-/// after a cut. Keep the original leaves if the search stops. Areas use at most
-/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, it is an error
-/// only when one of the leaves that are left may have a gap ([`may_leave_gaps`]).
+/// after a cut or an excluded member. Keep the original leaves if the search stops. Areas use at most
+/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, the leaves up to the next cut are compared with
+/// the original leaves in one search, and after a cut it is an error only when one of the leaves that are
+/// left may have a gap ([`may_leave_gaps`]).
 fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, FillRule)]) -> Result<(), TooManyEdges> {
+    close_member_gaps_within(members, parts, PATHFINDER_MAX_SEGMENTS)
+}
+
+/// [`close_member_gaps`] with areas of at most `segments_left` segments in total.
+fn close_member_gaps_within(
+    members: &[(po::BoolOp, usize)],
+    parts: &mut [(PathData, FillRule)],
+    mut segments_left: usize,
+) -> Result<(), TooManyEdges> {
     let leaves = |members: &[(po::BoolOp, usize)]| members.iter().map(|(_, count)| count).sum::<usize>();
-    let mut segments_left = PATHFINDER_MAX_SEGMENTS;
+    let joins = |op: po::BoolOp| matches!(op, po::BoolOp::Union | po::BoolOp::Xor);
     let mut so_far: Vec<(po::BoolOp, usize)> = vec![];
     let mut behind: Vec<(PathData, FillRule)> = vec![];
     let mut rest = &*parts;
     let mut closed = vec![];
-    // Each run is a member that cuts, or the backmost one, and those in front of it that are added or excluded.
-    for run in members.chunk_by(|_, (op, _)| matches!(op, po::BoolOp::Union | po::BoolOp::Xor)) {
-        let (cut, joined) = run.split_at(usize::from(!so_far.is_empty()));
+    // The backmost member does not use its operation.
+    let mut members = members.to_vec();
+    if let Some((op, _)) = members.first_mut() {
+        *op = po::BoolOp::Union;
+    }
+    // Each run is a member that cuts, or none, and those in front of it that are added, up to the first one
+    // that is excluded.
+    let cuts = |run: &[(po::BoolOp, usize)]| run.first().is_some_and(|(op, _)| !joins(*op));
+    let mut runs = members.chunk_by(|(before, _), (op, _)| joins(*op) && !matches!(before, po::BoolOp::Xor)).peekable();
+    while let Some(run) = runs.next() {
+        let first_run = so_far.is_empty();
+        let (cut, joined) = run.split_at(usize::from(cuts(run)));
+        let mut joined = joined.to_vec();
         let (cutting, touching);
         (cutting, rest) = rest.split_at(leaves(cut));
-        (touching, rest) = rest.split_at(leaves(joined));
         so_far.extend(cut);
         behind.extend_from_slice(cutting);
         if joined.is_empty() {
             continue;
         }
-        if !cut.is_empty() {
-            let segments = behind.iter().flat_map(|(p, _)| &p.subpaths).map(|sp| sp.segment_count()).sum();
-            let Some(left) = segments_left.checked_sub(segments) else {
-                // One look at all the leaves from here on.
-                let from = parts.len() - rest.len() - touching.len();
-                let joins = members.iter().flat_map(|(op, count)| std::iter::repeat_n(matches!(op, po::BoolOp::Union | po::BoolOp::Xor), *count));
-                let joined: Vec<bool> = joins.enumerate().map(|(i, joins)| joins && i >= from).collect();
-                if may_leave_gaps(parts, &joined, po::DEFAULT_PRECISION)? {
-                    return Err(TooManyEdges);
-                }
-                break;
-            };
+        let segments = behind.iter().flat_map(|(p, _)| &p.subpaths).map(|sp| sp.segment_count()).sum();
+        let left = segments_left.checked_sub(segments);
+        let start = parts.len() - rest.len();
+        if cuts(run) && left.is_none() {
+            // One look at all the leaves from here on.
+            let joining = members.iter().flat_map(|(op, count)| std::iter::repeat_n(joins(*op), *count));
+            let joined: Vec<bool> = joining.enumerate().map(|(i, joins)| joins && i >= start).collect();
+            if may_leave_gaps(parts, &joined, po::DEFAULT_PRECISION)? {
+                return Err(TooManyEdges);
+            }
+            break;
+        }
+        if let Some(left) = left.filter(|_| !first_run) {
             segments_left = left;
             if !spend_union_work(&behind.iter().map(|(p, _)| p).collect::<Vec<_>>()) {
                 return Err(TooManyEdges);
             }
             let area = member_area(&so_far, &behind).map_err(|_| TooManyEdges)?;
             (so_far, behind) = (vec![(po::BoolOp::Union, 1)], vec![(area, FillRule::NonZero)]);
+        } else if left.is_none() {
+            while let Some(next) = runs.next_if(|next| !cuts(next)) {
+                joined.extend(next);
+            }
         }
+        (touching, rest) = rest.split_at(leaves(&joined));
         let first = behind.len();
-        let start = parts.len() - rest.len() - touching.len();
         so_far.extend(joined);
         behind.extend_from_slice(touching);
         let refs: Vec<(&PathData, FillRule)> = behind.iter().map(|(p, r)| (p, *r)).collect();
@@ -4773,6 +4797,8 @@ struct Charged {
     placed: (u64, u64),
     nested: (u64, u64),
     inlines: crate::reshape::InlineCounts,
+    /// The members visited ([`DrawnFrame::take_member`]), which only [`Self::again_visiting`] puts back.
+    visited: u64,
 }
 
 impl Charged {
@@ -4782,6 +4808,7 @@ impl Charged {
             placed: PlacedTotal::placed(),
             nested: crate::bake::nested_counts(),
             inlines: crate::reshape::inline_counts(),
+            visited: DRAWN.get().1,
         }
     }
 
@@ -4798,6 +4825,15 @@ impl Charged {
         self.restore_counts();
         let out = without_second_charge(self.refusals, f);
         after.restore_counts();
+        out
+    }
+
+    /// [`Self::again`] with as many member visits left as the first evaluation had. It is for an `f` whose
+    /// groups do not evaluate their own members again in turn, as nothing else limits how often they would.
+    fn again_visiting<T>(self, f: impl FnOnce() -> T) -> T {
+        let (frames, visited) = DRAWN.replace((DRAWN.get().0, self.visited));
+        let out = self.again(f);
+        DRAWN.set((frames, visited));
         out
     }
 }
@@ -5312,7 +5348,7 @@ fn draw_container_paint_members(
         crate::reshape::reshape_leaves_as(&mut art, drawn.clone(), fx, &owner.appearance.effects, ArtOf::MEMBERS, doc);
         if stroked { (member_stroke_shapes(doc, &art), vec![]) } else { shapes_for_container_paint(doc, &[&art]) }
     };
-    let reshaped = |stroked: bool| before.again(|| without_places(|| shapes(stroked)));
+    let reshaped = |stroked: bool| before.again_visiting(|| without_places(|| shapes(stroked)));
     ReshapedShapes { fills: fills.then(|| reshaped(false)), strokes: strokes.then(|| reshaped(true).0) }
 }
 
@@ -6519,7 +6555,14 @@ fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
         NodeKind::SymbolInstance { symbol, .. } if vectorcraft_doc::live::counts_work() => {
             doc.is_some_and(|doc| probing_art(|| vectorcraft_doc::live::reserve_placement_work(|| source_nodes(doc, symbol))))
         }
-        _ => DrawnPlaced::has_room(1) && doc.and_then(|doc| crate::reshape::instance_art_nodes(doc, n)).is_some_and(DrawnPlaced::has_room),
+        // The instances nested in the symbol count too, as they do before the art is made ([`drawn_instance`]).
+        _ => {
+            DrawnPlaced::has_room(1)
+                && doc.is_some_and(|doc| {
+                    crate::reshape::instance_art_nodes(doc, n).is_some_and(DrawnPlaced::has_room)
+                        && DrawnPlaced::has_room(crate::reshape::nested_art_nodes(doc, n))
+                })
+        }
     }
 }
 

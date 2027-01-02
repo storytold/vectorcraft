@@ -443,7 +443,9 @@ pub fn solid_keeps_brushes(doc: &Document, n: &Node) -> Option<bool> {
 /// The art of the Vector Bevel of `n` of `doc`, when a 3D effect listed after the bevel builds a solid
 /// from it.
 fn beveled_in_solid(doc: &Document, n: &Node) -> Option<Node> {
-    effects::vector_bevel_art(doc, n).filter(|art| effects::exports_three_d(art) && !effects::has_vector_bevel(art))
+    effects::vector_bevel_art(doc, n)
+        .filter(|art| effects::exports_three_d(art) && !effects::has_vector_bevel(art))
+        .map(|art| effects::vector_bevel::solid_facets_for_measurement(doc, n, art))
 }
 
 /// Whether `n` or an object in it has a brushed stroke, or shows a symbol, whose art can have one: a

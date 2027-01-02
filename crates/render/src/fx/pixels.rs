@@ -253,6 +253,21 @@ fn shown(full: Rect, screen: Rect, at: craft_geom::Point, k: f64) -> Rect {
         - at.to_vec2()
 }
 
+/// The left, top, right and bottom of the pixels that frames showing `room` (device pixels) draw of a
+/// raster `size` pixels large, which begins at `origin` (device pixels) and has `k` pixels for each
+/// device pixel. They include four pixels on each side, which a raster that is drawn between its pixels
+/// or after a pan by part of a pixel takes in.
+fn drawn_part(room: Rect, origin: (f64, f64), k: f64, size: (u16, u16)) -> [usize; 4] {
+    const AROUND: f64 = 4.0;
+    let inside = |v: f64, most: u16| v.clamp(0.0, f64::from(most)) as usize;
+    [
+        inside(((room.x0 - origin.0) * k).floor() - AROUND, size.0),
+        inside(((room.y0 - origin.1) * k).floor() - AROUND, size.1),
+        inside(((room.x1 - origin.0) * k).ceil() + AROUND, size.0),
+        inside(((room.y1 - origin.1) * k).ceil() + AROUND, size.1),
+    ]
+}
+
 /// Whether `outer` holds all of `inner`, to a millionth of a pixel: the edges of moved content,
 /// against its anchor, can differ by rounding.
 fn holds(outer: Rect, inner: Rect) -> bool {
@@ -625,7 +640,10 @@ impl Renderer {
             channels: Some(channels),
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
-        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art));
+        // A raster cropped to the view holds what the effects look at around it too, which is not drawn.
+        // One kept for the effects after a split is drawn in their frames, which can show more of it.
+        let drawn = crop_margin.filter(|_| content.kept.is_none()).map(|_| drawn_part(room, (x0, y0), k, (wu, hu)));
+        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art, drawn));
         separate_pixels(separated, pm.data_as_u8_slice_mut());
         if let Some(plate) = plate {
             plate.show_rgb_pixels(&mut pm);
@@ -1649,7 +1667,7 @@ impl Renderer {
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             let art = before.and_then(|before| r.feather_art(&output, &content, chain, (&pm, &grid, before), paint));
-            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art));
+            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art, None));
             opts.plans_coverage().then_some(pm)
         });
         coverage.unwrap_or_else(|| Pixmap::new(draw.size.0, draw.size.1))
@@ -1714,7 +1732,8 @@ impl Renderer {
     }
 
     /// Apply the stack's pixel effects in order on the source or Rasterize image. `art` is that of
-    /// [`Self::feather_art`].
+    /// [`Self::feather_art`]. Only the pixels between the sides `drawn` (left, top, right and bottom) are
+    /// drawn afterwards; `None` when all of them can be.
     fn apply_pixel_chain(
         &mut self,
         frame: &Frame,
@@ -1722,7 +1741,7 @@ impl Renderer {
         chain: &[&RasterFx],
         space: &effects::PixelSpace,
         pm: &mut Pixmap,
-        (grid, mut coverage, mut art): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>),
+        (grid, mut coverage, mut art, drawn): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>, Option<[usize; 4]>),
     ) {
         if matches!(grid, SourceGrid::Filtered) {
             return;
@@ -1766,7 +1785,9 @@ impl Renderer {
                     // An image on its own grid is drawn with soft edges whatever the edges of its source.
                     let softened = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if r.softens_edges(space));
                     let soft = source_anti_alias || own_pixels || chain.iter().take(i).any(softened);
-                    filter_art(p, pm.data_as_u8_slice_mut(), (wz, hz), space, tight, effects::ArtBounds { rect: before, soft });
+                    // The effects after this one look at pixels around those that are drawn.
+                    let drawn = drawn.filter(|_| i + 1 == chain.len());
+                    filter_art(p, pm.data_as_u8_slice_mut(), (wz, hz), space, tight, effects::ArtBounds { rect: before, soft }, drawn);
                 }
                 RasterFx::Rasterize(r) => {
                     let bitmap = transparent_bitmap(r);

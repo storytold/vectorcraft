@@ -280,14 +280,45 @@ fn an_update_of_the_sources_that_no_tick_saw_running_is_taken_up() {
     update_ends_after_font_sources_closed(false);
 }
 
-/// The Fonts panel shows the end of a read that Font Sources started, before a tick sees it.
+/// Font Sources takes up the end of the read that Try Again starts in its own pass, before a tick sees it.
 #[test]
-fn a_read_of_the_sources_that_ends_in_the_fonts_panel_is_taken_up() {
+fn a_font_list_read_again_in_font_sources_is_taken_up_once() {
+    let folder = Folder::new("font-sources-again");
+    let store = store(&folder);
+    let jobs = Arc::new(ManualJobs::new());
+    let mut app = app(store.clone(), jobs.clone());
+    app.fonts_panel.model = Model::Open(Opened::new(store, Err("the file is damaged".into()), &app.ui.fonts_panel));
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    crate::menus::invoke(&mut panel.app(), sources::CMD, Value::Null);
+    panel.frame();
+    panel.frame();
+    assert!(!lists(&panel, "Google Fonts"), "{:?}", panel.texts());
+    tick(&mut panel.app());
+    let version = panel.app().font_downloads.list_version();
+    panel.click("Try Again");
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), version, "the list is being read");
+
+    assert!(jobs.run_all() > 0);
+    panel.frame();
+    assert!(lists(&panel, "Google Fonts"), "{:?}", panel.texts());
+    tick(&mut panel.app());
+    let read = panel.app().font_downloads.list_version();
+    assert_eq!(read, version + 1);
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), read, "one read is one change");
+}
+
+/// The Fonts panel shows the end of the read that `button` of Font Sources starts, before a tick sees it: Remove reads the
+/// sources on this computer, and Update sources downloads them. `installing` says that an install goes on meanwhile and
+/// ends after the read.
+fn read_ends_in_the_fonts_panel(button: &str, installing: bool) {
     use crate::font_downloads::tests::{ADDED_URL, added_file, one_file_family};
 
     let folder = Folder::new("font-sources-read");
+    let files = HashMap::from([(FETCHED_FILE.to_owned(), vectorcraft_testkit::fonts::renamed(FETCHED))]);
     let file = added_file(&[one_file_family("Studio Only", "studio", 40)]);
-    let store = Arc::new(FakeStore::new(folder.to_path_buf(), HashMap::new()).with_index(list()).serving_index(ADDED_URL, file));
+    let store = Arc::new(FakeStore::new(folder.to_path_buf(), files).with_index(list()).serving_index(ADDED_URL, file));
     store.allow_downloads(true).unwrap();
     store.add_user_source(ADDED_URL).unwrap();
     let jobs = Arc::new(ManualJobs::new());
@@ -303,18 +334,46 @@ fn a_read_of_the_sources_that_ends_in_the_fonts_panel_is_taken_up() {
     panel.frame();
     tick(&mut panel.app());
 
-    panel.click("Remove");
-    assert!(store.user_sources().is_empty());
+    panel.click(button);
+    assert_eq!(store.user_sources().is_empty(), button == "Remove");
     tick(&mut panel.app());
     panel.click("Close");
     tick(&mut panel.app());
-    assert!(!sources::is_open(&panel.app()) && panel.app().fonts_panel.is_busy(), "the sources are being read");
+    assert!(!sources::is_open(&panel.app()) && panel.app().fonts_panel.is_busy(), "{button}: the sources are being read");
+    if installing {
+        panel.type_into("Search", FETCHED);
+        panel.click("Install");
+    }
     let version = panel.app().font_downloads.list_version();
 
-    assert!(jobs.run_all() > 0);
+    assert!(jobs.run_next(), "the read is the oldest job");
     panel.frame();
-    assert!(!panel.app().fonts_panel.is_busy(), "the panel shows the list that was read");
-    assert_ne!(panel.app().font_downloads.list_version(), version);
+    assert_eq!(panel.app().fonts_panel.is_busy(), installing, "{button}: the panel shows the list that was read");
+    let read = panel.app().font_downloads.list_version();
+    assert_eq!(read, version + 1, "{button}");
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), read, "{button}: one read is one change");
+
+    jobs.run_all();
+    assert_eq!(store.calls().contains(&Call::Install(FETCHED.into())), installing);
+    panel.frame();
+    assert!(!panel.app().fonts_panel.is_busy(), "nothing is left to finish");
+    tick(&mut panel.app());
+    assert_eq!(panel.app().font_downloads.list_version(), read, "{button}: an install leaves the font list as it is");
+}
+
+#[test]
+fn a_read_of_the_sources_that_ends_in_the_fonts_panel_is_taken_up_once() {
+    for button in ["Remove", "Update sources"] {
+        read_ends_in_the_fonts_panel(button, false);
+    }
+}
+
+#[test]
+fn a_read_of_the_sources_that_ends_during_an_install_is_taken_up_once() {
+    for button in ["Remove", "Update sources"] {
+        read_ends_in_the_fonts_panel(button, true);
+    }
 }
 
 #[test]

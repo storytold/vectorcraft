@@ -1160,10 +1160,17 @@ fn a_hidden_sublayer_is_masked_by_a_translucent_object_over_it() {
         let (group, content) = holding("/OC /VCoc1 BDC");
         assert_eq!(content.matches(" Do").count(), 1, "a red rectangle below: {lowest}: {content}");
         // The layer draws each object in a group of its own, that one at the place of the sublayer.
-        let (_, resources) = holding(&format!(" {group} 0 R"));
-        let drawn = resources.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
-        let drawn: Vec<bool> = drawn.split('/').skip(1).map(|form| form.split(' ').nth(1) == Some(group.to_string().as_str())).collect();
-        assert_eq!(drawn, place, "a red rectangle below: {lowest}: {resources}");
+        let (parent, resources) = holding(&format!(" {group} 0 R"));
+        let forms = resources.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
+        let sublayer = forms.split('/').find_map(|form| form.split_once(' ').filter(|(_, form)| form.starts_with(&format!("{group} 0 R"))));
+        let (name, _) = sublayer.expect("the sublayer's form has a name");
+        // The resources are in the dictionary of the content that uses them, or an object that it names.
+        let content = if resources.contains("stream\n") { resources } else { holding(&format!("/Resources {parent} 0 R")).1 };
+        // No space is needed before the name of a form: "gs/x0 Do".
+        let words: Vec<&str> = content.split_ascii_whitespace().collect();
+        let form = |word: &str| word.rsplit_once('/').is_some_and(|(_, form)| form == name);
+        let drawn: Vec<bool> = words.windows(2).filter(|pair| pair[1] == "Do").map(|pair| form(pair[0])).collect();
+        assert_eq!(drawn, place, "a red rectangle below: {lowest}: {content}");
     }
 }
 

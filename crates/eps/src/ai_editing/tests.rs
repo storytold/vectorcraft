@@ -7138,6 +7138,25 @@ fn a_pattern_with_an_instance_is_defined_by_its_tile_only_when_the_symbols_art_f
     }
 }
 
+/// A pattern fill written as its tiles shows the symbol art that reaches into the filled shape from a
+/// tile beside it, as the canvas does.
+#[test]
+fn the_tiles_of_a_fill_take_in_symbol_art_from_a_tile_beside_the_shape() {
+    let mut doc = Document::new(200.0, 100.0);
+    let leaf = square(&mut doc, Rect::new(20.0, -10.0, 40.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+    let placed = instance(&mut doc, "Leaf", Affine::translate((15.0, 15.0)));
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    doc.patterns.push(tile);
+    // The leaf of the tile left of the shape ends at 15, five points into it. The next leaf starts at 35.
+    filled_with(&mut doc, "Leaves", Rect::new(10.0, 10.0, 180.0, 90.0));
+    let (out, back) = as_tiles(|| (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc)));
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
+    assert_eq!(vectorcraft_testkit::raster::render_artboard(&back).pixel(12, 15), [255, 0, 0, 255], "the leaf of the tile on the left");
+    assert_eq!(drawn_apart(&doc, &back), 0);
+}
+
 /// A brushed stroke in a pattern's tile, drawn there or in a symbol's art, is measured by its
 /// brush's art: the pattern is defined by its tile when that art is within the tile, and by one
 /// repeat of its tiling when it reaches past it, even when the brushed stroke is a hidden group
@@ -18795,8 +18814,9 @@ fn stroke_sides(n: &Node) -> Vec<vectorcraft_doc::StrokeAlign> {
 }
 
 /// The gradients of `got`, type read back, start and end where those of `want` do, within a hundredth
-/// of a point. One that isn't placed is fitted to the box of the type, on a stroke with the stroke's
-/// width around it.
+/// of a point, and run the same way but for the rounding of the numbers written, also where they are
+/// shorter than that. One that isn't placed is fitted to the box of the type, on a stroke with the
+/// stroke's width around it.
 fn assert_shared_places(got: &Node, want: &Node, what: &str) {
     let NodeKind::Text(t) = &want.kind else { panic!("{what}: type: {want:?}") };
     let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
@@ -18815,6 +18835,9 @@ fn assert_shared_places(got: &Node, want: &Node, what: &str) {
         assert_eq!(filled, fills, "{what}");
         let apart = (at.start - place.start).hypot().max((at.end - place.end).hypot());
         assert!(apart < 0.01, "{what}: {at:?} for {place:?}");
+        // No more than 25 degrees apart, where a gradient without a length has no direction.
+        let (runs, wanted) = (at.end - at.start, place.end - place.start);
+        assert!(runs.dot(wanted) > 0.9 * runs.hypot() * wanted.hypot(), "{what}: {at:?} runs another way than {place:?}");
     }
 }
 
@@ -32906,6 +32929,42 @@ fn a_shadowed_image_leaves_room_for_the_image_in_its_mask() {
     let [_, n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", lines(&back)) };
     assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.is_empty(), "{n:?}");
     assert_eq!(n.extras().mask.as_ref().map(|m| images_under(&m.art).len()), Some(1), "{n:?}");
+}
+
+/// An image with a shadow is written again without it for the image in its opacity mask. Written first, beside
+/// the shadow, the mask has no room for the mesh of its freeform gradient at the object limit. The second time
+/// it has, so the file holds all of the mask and gives no warning about that limit.
+#[test]
+fn a_mask_written_whole_without_its_images_shadow_gives_no_warning_about_the_object_limit() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut n = speckled_photo(&mut doc);
+    n.appearance.effects = vec![drop_shadow()];
+    let gradient = freeform_square(&mut doc, Rect::new(30.0, 20.0, 70.0, 60.0));
+    let photo = image_node(&mut doc, ImageBlob::png(seeded_png(3, (64, 64))), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None);
+    let art = group(&mut doc, vec![gradient, photo], false);
+    put(&mut doc, with_mask(n, art));
+    let whole = export_ai_editing(&doc, &opts()).unwrap().program;
+    // The reader counts a mesh as one object, the writer the gradient's as its patches.
+    let mut patches = 0;
+    crate::ai_alone(&whole).unwrap().0.layers[0].children().unwrap()[0].extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            patches += (m.rows * m.cols) as usize;
+        }
+    });
+    assert!(patches > 1, "{patches} patches");
+    let all = crate::import::objects_read(&whole).unwrap() - 1 + patches;
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(3 * (SPECKLED_WHOLE - 2) - 1));
+    // The shadow takes two objects, and the image in the mask one.
+    let out = export_within(&doc, &opts(), all - 2);
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let out = out.unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::IMAGE_DATA || w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", lines(&back)) };
+    assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.is_empty(), "{n:?}");
+    let mask = &n.extras().mask.as_ref().expect("the opacity mask").art;
+    assert_eq!((meshes_and_ramps(mask).0, images_under(mask).len()), (1, 1), "{mask:?}");
 }
 
 /// An image with a shadow keeps it when a second one, above it, loses its own for the image in its

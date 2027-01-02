@@ -8,12 +8,14 @@ use std::sync::Arc;
 
 use craft_geom::shapes::KAPPA;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
+use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify, LinkInfo};
-use vectorcraft_effects::stroke::{self, Written, WrittenShape};
+use vectorcraft_effects::stroke::{self, Written, WrittenShape, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
+use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -40,6 +42,7 @@ mod variables;
 pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
+use nodes::{ArtNesting, MAX_SYMBOL_NEST, SHALLOW_SYMBOL_NEST, UNREADABLE_SYMBOLS};
 use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED};
@@ -121,9 +124,45 @@ fn export_scoped(
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, images, limit);
-    if stopped {
-        return (out, ids, stopped);
+    let id_prefix = if unique { UNIQUE_PLACEHOLDER } else { "" };
+    let (observe, verified) = images;
+    let (uncut_before, cut_before) = (uncut_strokes(), strokes_cut());
+    let written = |symbols| {
+        restore_uncut_strokes(uncut_before);
+        restore_strokes_cut(cut_before);
+        let seen = std::cell::RefCell::new(vec![]);
+        let note = |_: &Document, key: &str, image: ImageSource<'_>| seen.borrow_mut().push(SeenImage::of(key, image));
+        let noted = observe.map(|_| &note as &ImageSourceObserver<'_>);
+        let limits = Limits { bytes: limit, symbols };
+        let ((out, ids, end), kept_lobes) =
+            without_lobe_fallback(|| with_lobe_fallback(|| write(doc, source, opts, native, id_prefix, (noted, verified), limits)));
+        Attempt { out, ids, end, seen: seen.take(), kept_lobes, uncut: uncut_strokes(), cut: strokes_cut() }
+    };
+    let mut attempt = written(MAX_SYMBOL_NEST);
+    // Many nested symbols can take a file past the limits of import, with filters, masks and groups in each,
+    // several instances in each, or a large pattern in many copies. Fewer symbols are then written inside one
+    // another, if import reads that file. If it reads neither, the whole one is kept, with a warning.
+    if attempt.end.deep_symbols && !attempt.end.stopped && crate::import::refused(&attempt.out.svg) {
+        let shallow = written(SHALLOW_SYMBOL_NEST);
+        if crate::import::refused(&shallow.out.svg) {
+            attempt.out.warnings.push(UNREADABLE_SYMBOLS.into());
+        } else {
+            attempt = shallow;
+        }
+    }
+    let Attempt { mut out, ids, end, seen, kept_lobes, uncut, cut } = attempt;
+    restore_uncut_strokes(uncut);
+    restore_strokes_cut(cut);
+    if kept_lobes {
+        note_lobe_fallback();
+    }
+    if let Some(observe) = observe {
+        for image in &seen {
+            image.report(doc, observe);
+        }
+    }
+    if end.stopped {
+        return (out, ids, true);
     }
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
@@ -226,9 +265,65 @@ fn physical_num(v: f64) -> String {
     if decimals > 14 { format!("{v:e}") } else { fmt_num(v, decimals as u8) }
 }
 
+/// A file that [`write`] made, with what it reports. That is passed on only for the file that is kept.
+struct Attempt {
+    out: Output,
+    ids: HashMap<NodeId, String>,
+    end: End,
+    seen: Vec<SeenImage>,
+    /// Whether an outline in it kept its lobes ([`note_lobe_fallback`]).
+    kept_lobes: bool,
+    /// The count of [`uncut_strokes`] after it.
+    uncut: u64,
+    /// The count of [`strokes_cut`] after it.
+    cut: u64,
+}
+
+/// An image that [`write`] put in a file, for the [`ImageSourceObserver`].
+struct SeenImage {
+    key: String,
+    /// The link of an [`ImageSource::External`].
+    link: Option<LinkInfo>,
+    blob: Option<ImageBlob>,
+}
+
+impl SeenImage {
+    fn of(key: &str, image: ImageSource<'_>) -> Self {
+        let (link, blob) = match image {
+            ImageSource::Pixels(blob) => (None, Some(blob)),
+            ImageSource::External { link, blob } => (Some(link), blob),
+        };
+        Self { key: key.to_string(), link: link.cloned(), blob: blob.cloned() }
+    }
+
+    fn report(&self, doc: &Document, observe: &ImageSourceObserver<'_>) {
+        match (&self.link, &self.blob) {
+            (Some(link), blob) => observe(doc, &self.key, ImageSource::External { link, blob: blob.as_ref() }),
+            (None, Some(blob)) => observe(doc, &self.key, ImageSource::Pixels(blob)),
+            (None, None) => {}
+        }
+    }
+}
+
+/// How much [`write`] puts in a file.
+struct Limits {
+    /// No object is written once the file has more bytes than this.
+    bytes: Option<usize>,
+    /// How deep symbols may sit in one another's art, at most [`MAX_SYMBOL_NEST`].
+    symbols: u32,
+}
+
+/// What [`write`] says about the limits.
+struct End {
+    /// Whether an object was left out at [`Limits::bytes`].
+    stopped: bool,
+    /// Whether symbols were written deeper in one another than [`SHALLOW_SYMBOL_NEST`].
+    deep_symbols: bool,
+}
+
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`. `source` is the document before its effects were baked. No object is
-/// written once the file has more than `limit` bytes; the answer's last value says whether that happened.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked. The file
+/// stays within `limits`.
 fn write(
     doc: &Document,
     source: &Document,
@@ -236,8 +331,8 @@ fn write(
     native: Option<&[u8]>,
     id_prefix: &str,
     (observe_image, verified_image_link): ImageCallbacks<'_>,
-    limit: Option<usize>,
-) -> (Output, HashMap<NodeId, String>, bool) {
+    limits: Limits,
+) -> (Output, HashMap<NodeId, String>, End) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -281,6 +376,7 @@ fn write(
         knockout_levels: 0,
         knockout_through: false,
         wrapped: false,
+        blends_on_import: false,
         hidden: false,
         lowest: false,
         definition_blends: None,
@@ -306,7 +402,7 @@ fn write(
         written_type: crate::WrittenType::default(),
         outlined_type: false,
         id_prefix,
-        limit,
+        limit: limits.bytes,
         stopped: false,
         linked: Vec::new(),
         observe_image,
@@ -328,10 +424,16 @@ fn write(
         symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
+        max_symbol_nest: limits.symbols,
+        symbol_reach: 0,
+        art_cut: false,
+        cut_symbols: 0,
         symbol_nodes: 0,
         symbol_text: 0,
         symbol_objects: 0,
         inline_graphic: None,
+        inline_nest: 0,
+        inline_reach: 0,
         fonts: Vec::new(),
         font_places: HashMap::new(),
         layout_fonts: Default::default(),
@@ -500,7 +602,7 @@ fn write(
     out.push_str(nl);
     w.warn_converted_colors();
     let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
-    (output, w.names, w.stopped)
+    (output, w.names, End { stopped: w.stopped, deep_symbols: w.symbol_reach > SHALLOW_SYMBOL_NEST + 1 })
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
@@ -606,6 +708,8 @@ struct WrittenPattern {
     /// How deep its content nests: one whose patterns were cut at the depth limit serves only the
     /// depth it was written at.
     nesting: PatternNesting,
+    /// How deep the symbols and inline graphics in the tile nest.
+    art: ArtNesting,
     /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
     /// none ([`Writer::fine_clips`]).
     fine_for: f64,
@@ -833,6 +937,10 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
+    /// Set with [`Writer::wrapped`]: whether the object written next blends again once the file is
+    /// imported, with the art below the group or with a shadow that the group's filter draws. SVG alone
+    /// isolates it then. [`Writer::node_body`] takes it.
+    blends_on_import: bool,
     /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
@@ -948,6 +1056,17 @@ struct Writer<'a> {
     /// Symbols being written inside one another (instances nested deeper are left out: a symbol
     /// can't contain itself).
     symbol_nest: u32,
+    /// The most that `symbol_nest` may be for an instance to be written ([`Limits::symbols`]).
+    max_symbol_nest: u32,
+    /// The most instances in one another that were written so far, those in the definitions they share
+    /// included. Within a symbol or pattern definition being written, the most with one in it, or 0 where
+    /// it has none.
+    symbol_reach: u32,
+    /// Whether art in the symbol or pattern definition being written was left out because symbols or inline
+    /// graphics were nested too deep there.
+    art_cut: bool,
+    /// How many symbol and pattern definitions were written without such art.
+    cut_symbols: u32,
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
@@ -960,6 +1079,11 @@ struct Writer<'a> {
     /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
     /// apply, as on the canvas.
     inline_graphic: Option<f64>,
+    /// Inline graphics being written in the type of one another's art, at most
+    /// [`nodes::MAX_INLINE_NEST`].
+    inline_nest: u32,
+    /// The most inline graphics in one another, counted as [`Self::symbol_reach`] counts instances.
+    inline_reach: u32,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
     /// Where each face and description is in [`Self::fonts`].

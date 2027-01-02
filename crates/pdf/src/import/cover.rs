@@ -7,17 +7,16 @@
 use kurbo::Point;
 
 use super::device::{BOX_ROUNDING, PAGE_ROUNDING, covers_page};
-use super::state::stroke_outline;
-use super::{
-    Affine, AppearanceItem, BezPath, FillRule, LineCap, LineJoin, Node, NodeKind, PathEl, Rect, Shape, StrokeLayer, StrokeProps, closed_subpaths,
-    is_rectangle,
-};
+use super::{Affine, AppearanceItem, BezPath, FillRule, Node, NodeKind, PathEl, Rect, Shape, StrokeLayer, closed_subpaths, is_rectangle};
+use vectorcraft_effects::stroke;
 
 /// How far art may reach past a shape that covers it, in points: a file rounds the numbers of the
 /// box that bounds a mask. Less for thinner art.
 const ROUNDING: f64 = 0.1;
 /// The part of the art's lesser side it may reach past.
 const ROUNDING_PART: f64 = 0.05;
+/// How far the outline of a stroke may be from the stroke, in points.
+const OUTLINE_TOLERANCE: f64 = 0.01;
 
 /// Does the mask art `mask`, one painted path in groups and clip groups, paint all of what path
 /// `art` paints under the clipping paths `clips`? The mask's path and each clip round it has to be a
@@ -164,22 +163,8 @@ fn same_stroke(a: &StrokeLayer, b: &StrokeLayer) -> bool {
 /// The area that the stroke `st` of `path` paints within: that of the stroke without its dashes, as
 /// the PDF export takes it for the box of a mask.
 pub(super) fn stroked(path: &BezPath, st: &StrokeLayer) -> Option<BezPath> {
-    let props = StrokeProps {
-        line_width: st.width as f32,
-        line_cap: match st.cap {
-            LineCap::Butt => kurbo::Cap::Butt,
-            LineCap::Round => kurbo::Cap::Round,
-            LineCap::Square => kurbo::Cap::Square,
-        },
-        line_join: match st.join {
-            LineJoin::Miter => kurbo::Join::Miter,
-            LineJoin::Round => kurbo::Join::Round,
-            LineJoin::Bevel => kurbo::Join::Bevel,
-        },
-        miter_limit: st.miter_limit as f32,
-        ..Default::default()
-    };
-    stroke_outline(path, Affine::IDENTITY, &props, true)
+    let style = stroke::style(st, st.width.min(stroke::MAX_IMPORT_OUTLINE_WIDTH));
+    Some(stroke::expand(path, &style, OUTLINE_TOLERANCE)).filter(|outline| !outline.elements().is_empty())
 }
 
 #[cfg(test)]
@@ -187,10 +172,10 @@ mod tests {
     use std::sync::Arc;
 
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-    use vectorcraft_doc::{Appearance, Dash, Document, Node};
+    use vectorcraft_doc::{Appearance, Dash, Document, LineCap, Node};
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
-    use super::{Affine, BezPath, LineCap, Rect, Shape};
+    use super::{Affine, BezPath, Rect, Shape};
     use crate::tests::import_fidelity::stream;
     use crate::*;
 

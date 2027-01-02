@@ -2695,6 +2695,74 @@ fn drop_shadow() -> vectorcraft_doc::Effect {
     }
 }
 
+/// The shadow distances and stroke widths of a placed document in a symbol are those of the same document
+/// placed on the page at the size that the instances around it give it.
+#[test]
+fn a_placed_document_in_a_symbol_keeps_the_size_of_its_shadow_and_stroke() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol, placed_document};
+
+    fn numbers(svg: &str, before: &str) -> Vec<f64> {
+        svg.split(before).skip(1).map(|rest| rest.split_once('"').unwrap().0.parse().unwrap()).collect()
+    }
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for scale in [1.0, 0.5] {
+        let mut written = vec![];
+        for symbols in 0..3 {
+            let mut d = Document::new(100.0, 100.0);
+            let mut art = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), YELLOW);
+            art.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 255, 0)), Paint::solid(Color::BLACK), 4.0).into();
+            art.appearance.effects.push(drop_shadow());
+            // A symbol holds its art in a small square, which its instances enlarge.
+            let small = if symbols == 0 { scale } else { 0.1 };
+            let placed = PlacedDocument {
+                link: LinkInfo::new("/art/shadow.vectorcraft"),
+                key: format!("svg-placed-shadow {symbols} {scale}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 40.0,
+                xf: Affine::scale(small),
+                placement: Default::default(),
+            };
+            let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+            placed_document::prime(&placed, blob.bytes.clone(), (Document::new(40.0, 40.0), art, page));
+            d.images.insert(placed.key.clone(), blob);
+            let mut shown = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+            for level in 0..symbols {
+                let symbol = format!("Badge {level}");
+                d.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: shown.into() });
+                let xf = Affine::scale(if level + 1 == symbols { scale / small / 0.5_f64.powi(level) } else { 0.5 });
+                shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf });
+            }
+            add(&mut d, shown);
+            let svg = export(&d, &ExportOptions::default());
+            written.push((numbers(&svg, "<feOffset dx=\""), numbers(&svg, " stroke-width=\"")));
+        }
+        let want = (vec![15.0 * scale], vec![4.0 * scale]);
+        assert_eq!(written, [want.clone(), want.clone(), want], "at {scale}, on the page, in a symbol and in two");
+    }
+}
+
+/// Art in twelve symbols inside one another is in the file, and looks the same when it is opened again.
+#[test]
+fn art_in_twelve_nested_symbols_opens_as_on_the_canvas() {
+    let mut d = Document::new(40.0, 40.0);
+    let mut art = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [18, 171, 52]);
+    for level in 0..12 {
+        let symbol = format!("Level {level}");
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: symbol.clone(), art: art.into() });
+        art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::translate((1.0, 1.0)) });
+    }
+    add(&mut d, art);
+    let svg = export(&d, &ExportOptions::default());
+    let (back, _) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    let (canvas, opened) = (render_artboard(&d), render_artboard(&back));
+    for (at, want) in [(17, [18, 171, 52]), (5, [255; 3])] {
+        assert_eq!((canvas.over_white(at, at), opened.over_white(at, at)), (want, want), "at {at}: {svg}");
+    }
+}
+
 /// Whether every `<g mask>` in `svg` starts with a hidden, unpainted rectangle over its mask's region,
 /// and whether any does.
 fn spanning_rects(svg: &str) -> (bool, bool) {
@@ -3234,7 +3302,6 @@ fn nested_knockout_groups_define_each_mask_once() {
     }
     use Case::*;
     for case in [Plain, Translucent, KnockoutShape, Masked, MaskedKnockoutShape, InMaskArt, InClipGroup, InSymbol, InPinnedSymbol] {
-        // Symbols nest at most eight deep.
         for levels in [1, 2, 3, 6] {
             let element = |d: &mut Document, mut group: Node, level: usize| match case {
                 Plain => group,
@@ -3515,8 +3582,8 @@ fn members_of_a_knockout_clip_group_knock_out_the_fill_of_the_clipping_path() {
         ("nested", [115, 100, 125], [200, 0, 0], 1),
         // The whole group at half opacity.
         ("faded", [191, 191, 241], [228, 128, 128], 1),
-        // Multiply with the white page, in an isolated group instead of a mask.
-        ("blending", [0, 0, 200], [200, 0, 0], 0),
+        // Multiply with the white page.
+        ("blending", [0, 0, 200], [200, 0, 0], 1),
     ] {
         let mut d = Document::new(40.0, 40.0);
         let mut blue = blue_member(&mut d, if case == "blending" { 1.0 } else { 0.5 });

@@ -96,13 +96,22 @@ impl TypePaths {
     }
 
     /// `items`, fills and strokes in the order they paint, by the path that they paint. All of them
-    /// share [`Self::stroke`] while a fill covers the same area on it as on [`Self::fill`].
+    /// share [`Self::stroke`] while a fill covers the same area on it as on [`Self::fill`]. Those that draw
+    /// nothing go with the others ([`drawn_runs`]).
     pub fn rows<'a>(&'a self, items: &'a [AppearanceItem]) -> Vec<(&'a BezPath, &'a [AppearanceItem])> {
         if !paints_a_fill(items) || self.fills_alike() {
             return vec![(self.stroke(), items)];
         }
-        let path = |row: &[AppearanceItem]| if row.iter().any(AppearanceItem::is_fill) { &self.fill } else { self.stroke() };
-        items.chunk_by(|a, b| a.is_fill() == b.is_fill()).map(|row| (path(row), row)).collect()
+        drawn_runs(items).into_iter().map(|(fills, row)| (if fills { &self.fill } else { self.stroke() }, row)).collect()
+    }
+
+    /// [`Self::rows`] for paths that stay editable: fills and strokes that draw nothing start rows too, so
+    /// that each has the path that it paints once it is shown.
+    pub fn kept_rows<'a>(&'a self, items: &'a [AppearanceItem]) -> Vec<(&'a BezPath, &'a [AppearanceItem])> {
+        if !paints_a_fill(items) || self.fills_alike() {
+            return vec![(self.stroke(), items)];
+        }
+        kept_runs(items).into_iter().map(|(fills, row)| (if fills { &self.fill } else { self.stroke() }, row)).collect()
     }
 
     /// Does a nonzero fill cover the same area on both paths? The outside of a letter counts once
@@ -150,6 +159,27 @@ impl TypePaths {
         }
         false
     }
+}
+
+/// `items` as runs of fills and runs of strokes, each with whether it is one of fills.
+pub(crate) fn kept_runs(items: &[AppearanceItem]) -> Vec<(bool, &[AppearanceItem])> {
+    items.chunk_by(|a, b| a.is_fill() == b.is_fill()).map(|run| (run.first().is_some_and(AppearanceItem::is_fill), run)).collect()
+}
+
+/// `items` as runs of fills and runs of strokes, each with whether it is one of fills. A fill or stroke that
+/// draws nothing ([`crate::draws`]) starts no run: it goes with those before it, or with the first run.
+pub(crate) fn drawn_runs(items: &[AppearanceItem]) -> Vec<(bool, &[AppearanceItem])> {
+    let mut runs = vec![];
+    let mut rest = items;
+    while !rest.is_empty() {
+        let drawn = || rest.iter().enumerate().filter(|(_, i)| crate::draws(i));
+        let fills = drawn().next().is_some_and(|(_, i)| i.is_fill());
+        let end = drawn().find(|(_, i)| i.is_fill() != fills).map_or(rest.len(), |(at, _)| at);
+        let (run, later) = rest.split_at(end);
+        runs.push((fills, run));
+        rest = later;
+    }
+    runs
 }
 
 /// The most pairs of boxes and segments [`TypePaths::letters_oppose`] compares.

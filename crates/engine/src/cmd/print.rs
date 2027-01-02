@@ -29,7 +29,7 @@ use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::{PrintedImage, PrintedObjects};
-use super::printadvanced::JobFormat;
+use super::printadvanced::{FlatPlates, JobFormat};
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, bristle_strokes, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param,
@@ -40,6 +40,9 @@ const SETUP: &str = "print.setup";
 const PPD: &str = "print.ppd";
 /// The warning of a PostScript job whose transparent art was flattened.
 const TRANSPARENCY_FLATTENED: &str = "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset";
+/// The warning of a PostScript separation whose process plates are flattened one by one and whose art
+/// blends with a mode that mixes the inks of a color.
+const INKS_BLENDED_ALONE: &str = "Hue, Saturation, Color and Luminosity blend each process ink alone in this job, so colors can differ from those of the document: the process plates could not be flattened as one page";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -731,6 +734,8 @@ struct ArtWarnings {
     missing_image: bool,
     /// The objects that print ([`super::fonts::PrintedArt::objects`]).
     objects: PrintedObjects,
+    /// [`super::fonts::PrintedArt::blends_inks_together`].
+    blends_inks_together: bool,
 }
 
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
@@ -761,7 +766,14 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     fallbacks.extend(incomplete.filter(|_| printed.fallbacks.uninspected).map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
     let typed = super::fonts::export_font_warnings_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
-    ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
+    ArtWarnings {
+        fallbacks,
+        typed,
+        images: printed.images,
+        missing_image: printed.missing_image,
+        objects: printed.objects,
+        blends_inks_together: printed.blends_inks_together,
+    }
 }
 
 pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> Vec<String> {
@@ -775,7 +787,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     warnings
 }
 
-const PRINT: &str = "file.print";
+pub(super) const PRINT: &str = "file.print";
 
 /// Whether to use PostScript. A named format takes precedence over the path's `.ps` suffix.
 pub fn to_postscript(cmd: &str, format: Option<&Value>, path: Option<&str>) -> Result<bool> {
@@ -1200,7 +1212,8 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
     let undecoded = vectorcraft_render::decode_failures();
-    // PostScript separations flatten each plate once it is made, so each ink is composited by itself.
+    // PostScript separations flatten their plates once these are made ([`FlatPlates`]), so art in a spot ink
+    // stays on the plate of its ink.
     let plate_flattener = flattener.as_ref().filter(|_| postscript && set.output.mode == vectorcraft_pdf::OutputMode::Separations);
     let prepared = match plate_flattener {
         Some(preset) => super::printadvanced::separation_source(doc, &set, preset, &mut prepared_notes),
@@ -1314,12 +1327,11 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let separate_cmyk_images = !options.settings.color.preserve_numbers;
     let job = PrintJob { level, title: plan.title.clone(), created: plan.created, flatness, fonts, data, device_inks, separate_cmyk_images };
     // Flattened plates hold images of their own, so the writer keeps one at a time.
+    let mut flat_plates = plate_flattener.map(|preset| FlatPlates::new(&plan, &options.settings, preset, level));
     let mut flatten_error = None;
     let flatten = |sheet: usize| {
-        let (Some(preset), Some(i)) = (plate_flattener, plan.sheets.get(sheet).and_then(|sheet| sheet.plate)) else { return Ok(None) };
-        let Some(plate) = plan.plates.get(i) else { return Ok(None) };
-        let on_plate = sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(i)));
-        super::printadvanced::flatten_plate(plate, preset, level, &on_plate, &mut prepared_notes).map_err(|e| {
+        let Some(plates) = &mut flat_plates else { return Ok(None) };
+        plates.of_sheet(sheet, &mut prepared_notes).map_err(|e| {
             let message = e.to_string();
             flatten_error = Some(e);
             message
@@ -1341,6 +1353,7 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
         notes: mut setting_notes,
         losses: mut prepared_losses,
         transparency_flattened,
+        process_plates_apart,
         live_text,
         live_strokes,
         flattened_contours,
@@ -1353,8 +1366,9 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     prepared_losses.extend(lost.unturned_from(&found.objects));
-    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, blends_inks_together, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
+    warnings.extend((process_plates_apart && blends_inks_together).then(|| INKS_BLENDED_ALONE.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
@@ -1380,7 +1394,7 @@ fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
 }
 
 /// The parts of the document (document space) that planned `sheets` print.
-fn sheet_areas<'a>(sheets: impl Iterator<Item = &'a vectorcraft_pdf::PlannedSheet>) -> Vec<Rect> {
+pub(super) fn sheet_areas<'a>(sheets: impl Iterator<Item = &'a vectorcraft_pdf::PlannedSheet>) -> Vec<Rect> {
     let mut areas = vec![];
     for sheet in sheets {
         let moves = if sheet.copies.is_empty() { &[Vec2::ZERO][..] } else { &sheet.copies };
@@ -1431,7 +1445,8 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
 
 /// The warnings of a print job about the images of raster effects that a size limit made coarser than
 /// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
-/// images, so they count where the source uses them. The others count where the prepared art uses them.
+/// images, so they count where the source uses them. The others count where the prepared art uses them. An
+/// object that does not draw in the symbol or pattern it is in, such as one at 0% opacity, does not count.
 fn printed_resolution_warnings(
     lost: &LostImages,
     source: &Document,
@@ -1444,17 +1459,22 @@ fn printed_resolution_warnings(
     if areas.is_empty() {
         return vec![];
     }
-    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
-    lost.resolution_warnings(source, objects, |staged, key| {
-        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
-        let used = used.get_or_init(|| {
-            let scoped = vectorcraft_brush::with_placed_brushes(art);
-            let mounted = scoped.with_placed_art();
-            let art = mounted.without_template_layers();
-            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
-            super::fileio::drawn_definitions(&shown).0
-        });
-        used.contains(key)
+    let shown = |art: &Document| {
+        let scoped = vectorcraft_brush::with_placed_brushes(art);
+        let mounted = scoped.with_placed_art();
+        let art = mounted.without_template_layers();
+        super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted)
+    };
+    let (before, used_before, used_after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    let art_before = || before.get_or_init(|| shown(source));
+    let undrawn = super::fileio::UndrawnInDefinitions::default();
+    lost.resolution_warnings(source, objects, |staged, key, id| {
+        let used = if staged {
+            used_before.get_or_init(|| super::fileio::drawn_definitions(art_before()).0)
+        } else {
+            used_after.get_or_init(|| super::fileio::drawn_definitions(&shown(prepared)).0)
+        };
+        used.contains(key) && undrawn.draws(art_before(), key, id)
     })
 }
 

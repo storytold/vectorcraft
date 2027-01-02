@@ -348,6 +348,23 @@ const MAX_LAB_CELLS: u16 = 64;
 /// does not hold, are separated in cells over `b`, at most [`MAX_LAB_CELLS`] a side, and their inks
 /// smoothed between those ([`smoothed_inks`]).
 pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, rows): (u16, u16), in_inks: bool) -> Vec<u8> {
+    let along = |n: u16, len: f64, side: f64| (f64::from(n) * side / len - 1e-6).ceil().clamp(1.0, f64::from(MAX_LAB_CELLS)) as u16;
+    let over_box = (along(cols, area.width(), b.width()), along(rows, area.height(), b.height()));
+    freeform_pixels_as_fine(f, b, scale, area, (cols, rows), over_box, in_inks)
+}
+
+/// [`freeform_pixels`] with Lab colors separated into inks in at least as many cells across and down `b` as
+/// `over_box` says, up to [`MAX_LAB_CELLS`] a side. An image that covers a large area with few pixels keeps
+/// the colors of a smaller one this way.
+pub fn freeform_pixels_as_fine(
+    f: &Freeform,
+    b: Rect,
+    scale: f64,
+    area: Rect,
+    (cols, rows): (u16, u16),
+    over_box: (u16, u16),
+    in_inks: bool,
+) -> Vec<u8> {
     let cells = f.page_grid(b, scale, in_inks);
     let mut points = Cow::Borrowed(f);
     if in_inks && f.shared_model().is_none() {
@@ -360,8 +377,7 @@ pub fn freeform_pixels(f: &Freeform, b: Rect, scale: f64, area: Rect, (cols, row
     }
     if field.model() == Some(Model::Lab) {
         // As many cells as the canvas has, or as the image has pixels along the box when it is finer.
-        let along = |n: u16, len: f64, side: f64| (f64::from(n) * side / len - 1e-6).ceil().clamp(1.0, f64::from(MAX_LAB_CELLS)) as u16;
-        let (across, down) = (cells.0.max(along(cols, area.width(), b.width())), cells.1.max(along(rows, area.height(), b.height())));
+        let (across, down) = (cells.0.max(over_box.0.min(MAX_LAB_CELLS)), cells.1.max(over_box.1.min(MAX_LAB_CELLS)));
         let (cw, ch) = (b.width() / f64::from(across), b.height() / f64::from(down));
         return smoothed_inks(b, (across, down), area, (cols, rows), |column, row| {
             let (c, a) = field.sample(Point::new(b.x0 + (column as f64 + 0.5) * cw, b.y0 + (row as f64 + 0.5) * ch));
@@ -573,16 +589,59 @@ fn appearance_on_spot_ink(ap: &mut Appearance, in_source_colors: &dyn Fn(&[Effec
 /// Change the blending modes of the shadows and glows of `effects` after the first `kept` to
 /// those spot inks blend with. One without a mode takes Multiply or Screen, which they do.
 fn effects_on_spot_ink(effects: &mut [Effect], kept: usize) {
-    // Effects read a mode's name by its letters alone.
-    let named = |s: &str| BlendMode::parse(&s.chars().filter(char::is_ascii_alphanumeric).collect::<String>());
     for e in effects.iter_mut().skip(kept) {
-        if matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow")
+        if effect_mode(e).is_some_and(|m| m.on_spot_ink() != m)
             && let Some(mode) = e.params.get_mut("mode")
-            && mode.as_str().and_then(named).is_some_and(|m| m.on_spot_ink() != m)
         {
             *mode = "normal".into();
         }
     }
+}
+
+/// The blending mode that the parameters of a shadow or glow name. `None` for other effects and for one
+/// without a mode.
+fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    if !matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow") {
+        return None;
+    }
+    // Effects read a mode's name by its letters alone.
+    let name = e.params.get("mode")?.as_str()?;
+    BlendMode::parse(&name.chars().filter(char::is_ascii_alphanumeric).collect::<String>())
+}
+
+/// Whether node `n` itself (not its children, its opacity mask or the art of its symbol) blends with Hue,
+/// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
+/// fill or stroke, or in a visible shadow or glow. Effects that create pixels can draw for a fill or stroke at
+/// 0% opacity or for a stroke without weight. The resulting image uses the row's mode, and shadows and glows
+/// can draw with their own modes. A fill or stroke of an image draws only with an effect that gives it a shape
+/// ([`Effect::gives_image_shape`]). Those of a symbol instance do not draw: the topmost fill and the topmost stroke
+/// pass their effects to its art when they are visible and have positive opacity.
+pub fn blends_inks_together(n: &Node) -> bool {
+    let is_image = matches!(n.kind, NodeKind::Image(_));
+    let mixes = |mode: BlendMode| !mode.is_separable();
+    let effects = |list: &[Effect]| {
+        list.iter().any(|e| {
+            e.visible
+                && effect_mode(e).is_some_and(mixes)
+                && ((crate::random_transform::num(&e.params, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32) > 0.0
+        })
+    };
+    let paints = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) if s.width <= 0.0 => i.paints_without_input(),
+        _ => i.visible() && !i.paint().is_none(),
+    };
+    let item = |i: &AppearanceItem| {
+        let draws = if i.opacity() > 0.0 { paints(i) } else { i.paints_without_input() };
+        let has_shape = !is_image || i.effects().iter().any(Effect::gives_image_shape);
+        draws && has_shape && (mixes(i.blend()) || effects(i.effects()))
+    };
+    let passed = |ap: &Appearance| {
+        ap.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && effects(&f.effects))
+            || ap.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && effects(&s.effects))
+    };
+    let rows = |ap: &Appearance| if matches!(n.kind, NodeKind::SymbolInstance { .. }) { passed(ap) } else { ap.items.iter().any(item) };
+    let appearance = |ap: &Appearance| effects(&ap.effects) || rows(ap);
+    mixes(n.blend) || appearance(&n.appearance) || n.type_path_shape().is_some_and(|frame| appearance(&frame.appearance))
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -850,6 +909,125 @@ mod tests {
     /// The modes of `n`'s fill and stroke, in stack order.
     fn item_modes(n: &Node) -> Vec<BlendMode> {
         n.appearance.items.iter().map(AppearanceItem::blend).collect()
+    }
+
+    /// Every place that gives an object a mode counts while it shows. A mask, a member and a separable mode do not.
+    #[test]
+    fn an_object_blends_inks_together_with_a_nonseparable_mode_that_shows() {
+        fn instance_with_shadow(n: &mut Node, visible: bool) {
+            *n = Node::new(n.id, NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            n.appearance.items.push(AppearanceItem::Fill(crate::FillLayer {
+                effects: vec![shadow("luminosity")],
+                visible,
+                ..crate::FillLayer::new(Paint::None)
+            }));
+        }
+
+        /// Makes `n` an image with a fill that blends with Hue.
+        fn image_with_fill(n: &mut Node) -> &mut crate::FillLayer {
+            let image = crate::ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            *n = Node::new(n.id, NodeKind::Image(Box::new(image)));
+            n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.blend = BlendMode::Hue;
+            fill
+        }
+
+        fn text_with_frame_shadow(n: &mut Node, kind: crate::TextKind) {
+            let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
+            text.kind = kind;
+            let mut paint = differing_square(2).appearance.into_inner();
+            paint.effects.push(shadow("hue"));
+            text.type_path_paint = Some(Box::new(paint));
+            *n = Node::new(n.id, NodeKind::Text(Box::new(text)));
+        }
+
+        fn rasterize_clear_fill(n: &mut Node) -> &mut crate::FillLayer {
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = 0.0;
+            fill.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true });
+            fill
+        }
+
+        type Change = fn(&mut Node);
+        let cases: [(&str, bool, Change); _] = [
+            ("separable modes", false, |_| {}),
+            ("the object", true, |n| n.blend = BlendMode::Hue),
+            ("the stroke", true, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                s.blend = BlendMode::Saturation;
+            }),
+            ("a hidden stroke", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.visible) = (BlendMode::Saturation, false);
+            }),
+            ("a stroke at 0% opacity", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.opacity) = (BlendMode::Saturation, 0.0);
+            }),
+            ("a stroke without a weight", false, |n| {
+                let Some(AppearanceItem::Stroke(s)) = n.appearance.items.last_mut() else { panic!("no stroke") };
+                (s.blend, s.width) = (BlendMode::Saturation, 0.0);
+            }),
+            ("the object's shadow", true, |n| n.appearance.effects.push(shadow("(Color)"))),
+            ("a hidden shadow", false, |n| n.appearance.effects.push(Effect { visible: false, ..shadow("color") })),
+            ("a shadow at 0% opacity", false, |n| {
+                let mut effect = shadow("luminosity");
+                effect.params["opacity"] = serde_json::json!(0);
+                n.appearance.effects.push(effect);
+            }),
+            ("the shadow of a fill", true, |n| {
+                n.appearance.items[0].effects_mut().push(shadow("luminosity"));
+            }),
+            ("the shadow of a rasterized fill at 0% opacity", true, |n| {
+                rasterize_clear_fill(n).effects.push(shadow("luminosity"));
+            }),
+            ("the rasterized fill's own mode at 0% opacity", true, |n| rasterize_clear_fill(n).blend = BlendMode::Hue),
+            ("the shadow of an unpainted instance fill", true, |n| instance_with_shadow(n, true)),
+            ("the shadow of a hidden instance fill", false, |n| instance_with_shadow(n, false)),
+            ("the shadow of an instance stroke without a weight", true, |n| {
+                instance_with_shadow(n, false);
+                let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+                stroke.effects.push(shadow("luminosity"));
+                n.appearance.items.push(AppearanceItem::Stroke(stroke));
+            }),
+            ("the mode of an instance fill and the shadow of a lower one", false, |n| {
+                instance_with_shadow(n, true);
+                let black = Paint::solid(Color::BLACK);
+                n.appearance.fill_mut().unwrap().paint = black.clone();
+                n.appearance.items.push(AppearanceItem::Fill(crate::FillLayer { blend: BlendMode::Hue, ..crate::FillLayer::new(black) }));
+            }),
+            ("the fill of an image without a shape of its own", false, |n| image_with_fill(n).effects.push(shadow("hue"))),
+            ("the fill of an image in a rectangle", true, |n| {
+                let shape = Effect { id: "convertToShape.rectangle".into(), params: serde_json::json!({}), visible: true };
+                image_with_fill(n).effects.push(shape);
+            }),
+            ("the mask", false, |n| {
+                let mut art = differing_square(2);
+                art.blend = BlendMode::Color;
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(art, true)));
+            }),
+            ("an area text frame", true, |n| {
+                let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 60.0, 30.0));
+                text_with_frame_shadow(n, crate::TextKind::Area { frame });
+            }),
+            ("stored frame paint on point text", false, |n| text_with_frame_shadow(n, crate::TextKind::Point)),
+        ];
+        for (what, together, change) in cases {
+            let mut n = differing_square(1);
+            change(&mut n);
+            assert_eq!(blends_inks_together(&n), together, "{what}");
+            let group = Node::group(NodeId(4), vec![Arc::new(n)]);
+            assert!(!blends_inks_together(&group), "{what}: the group of the object has no mode of its own");
+        }
     }
 
     #[test]

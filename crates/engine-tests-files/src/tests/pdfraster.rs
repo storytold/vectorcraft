@@ -355,6 +355,12 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
             assert_eq!(tile_warnings(&warnings), usize::from(with_shadow), "{format}, shadow: {with_shadow}: {warnings:?}");
         }
     }
+    // The shadow shows nothing of a strip at 0% opacity.
+    Arc::make_mut(&mut tiled.patterns[0].art[0]).opacity = 0.0;
+    for format in ["wmf", "pict"] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(tile_warnings(&warnings), 0, "{format}, a strip at 0% opacity: {warnings:?}");
+    }
 
     let mut s = crate::Session::new();
     s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
@@ -363,6 +369,47 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
         let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
         let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
         assert_eq!(named(&warnings), [1, 1, 0], "print to {format}: {warnings:?}");
+    }
+}
+
+/// A strip at 0% opacity in a symbol or pattern draws nothing, so the exports and print do not name its coarser
+/// image. They name that of the strip beside it, also when the image is made before a Transform effect moves it.
+#[test]
+fn the_resolution_cap_names_only_strips_that_draw_in_a_symbol_or_pattern() {
+    for (in_pattern, strip_effects) in [(false, vec![rasterize()]), (false, moved_image()), (true, vec![rasterize()])] {
+        let mut d = two_wide_artboards();
+        let [shown, mut clear] = [20.0, 60.0].map(|y| {
+            let mut strip = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+            strip.appearance.effects = strip_effects.clone();
+            strip
+        });
+        clear.opacity = 0.0;
+        let ids = [shown.id, clear.id];
+        let art = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(clear)]);
+        let user = if in_pattern {
+            let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Strips", vec![Arc::new(art)]) });
+            let paint = Paint::Pattern { pattern: "Strips".into(), xf: Affine::IDENTITY };
+            Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0))
+        } else {
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Strips".into(), art: Arc::new(art), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strips".into(), xf: Affine::IDENTITY })
+        };
+        add(&mut d, user);
+
+        let mut told = vec![("pdf", crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap().warnings)];
+        for format in ["svg", "emf"] {
+            told.push((format, crate::cmd::fileio::encode_with_warnings(&d, format, &json!({"artboard": 0})).unwrap().1));
+        }
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+        s.doc_mut().unwrap().doc = Arc::new(d);
+        let reply = s.execute("file.print", &json!({"settings": {}, "format": "pdf"})).unwrap();
+        told.push(("print", serde_json::from_value(reply["warnings"].clone()).unwrap()));
+        for (output, warnings) in told {
+            let named = ids.map(|id| warnings.iter().any(|w| w.starts_with(&format!("raster effects on object {}:", id.0))));
+            assert_eq!(named, [true, false], "{output}, in a pattern: {in_pattern}, {strip_effects:?}: {warnings:?}");
+        }
     }
 }
 
@@ -410,22 +457,98 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
     }
 }
 
+/// SVG Tiny has no opacity masks. A mask shows only in the image of a group around the masked object, also
+/// when the object is in a symbol. The image of the masked object itself, or of a fill of the group, leaves
+/// the mask out, and an image in a symbol that nothing shows, or in a group at 0% opacity, is not in the file.
+/// The opacity that an instance gives a part of its symbol counts in place of the one in the symbol.
 #[test]
-fn svg_tiny_names_a_symbols_reduced_image_in_a_rasterized_groups_masked_member() {
-    let mut d = two_wide_artboards();
-    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
-    strip.appearance.effects = moved_image();
-    let warning = format!("raster effects on object {}:", strip.id.0);
-    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
-    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
-    let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
-    let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
-    member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
-    let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
-    add(&mut d, with(group, rasterize()));
+fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
+    for (rasterized, want) in [
+        ("group", 1),
+        ("group around a symbol", 1),
+        ("unused symbol around a symbol", 0),
+        ("transparent group around a symbol", 0),
+        ("shown group around a symbol", 1),
+        ("shown member of an image around a symbol", 1),
+        ("cleared group around a symbol", 0),
+        ("image of an instance without the object", 0),
+        ("fill of the group", 0),
+        ("masked object", 0),
+        ("nothing", 0),
+    ] {
+        let mut d = two_wide_artboards();
+        let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
+        strip.appearance.effects = moved_image();
+        let warning = format!("raster effects on object {}:", strip.id.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+        let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
+        member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+        if rasterized == "masked object" {
+            member.appearance.effects.push(rasterize());
+        }
+        if rasterized.ends_with("around a symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Masked".into(), art: Arc::new(member), dynamic: false });
+            member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: Affine::IDENTITY });
+        }
+        if rasterized.starts_with("unused symbol") {
+            let unused = with(Node::group(d.alloc_id(), vec![Arc::new(member.clone())]), rasterize());
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Unused".into(), art: Arc::new(unused), dynamic: false });
+        }
+        if rasterized.starts_with("transparent group") {
+            let image = with(Node::group(d.alloc_id(), vec![Arc::new(member.clone())]), rasterize());
+            let mut transparent = Node::group(d.alloc_id(), vec![Arc::new(image)]);
+            transparent.opacity = 0.0;
+            add(&mut d, transparent);
+        }
+        match rasterized {
+            "shown group around a symbol" => add_changed_image(&mut d, &member, false, [0.0, 1.0]),
+            "shown member of an image around a symbol" => add_changed_image(&mut d, &member, true, [0.0, 1.0]),
+            "cleared group around a symbol" => add_changed_image(&mut d, &member, false, [1.0, 0.0]),
+            "image of an instance without the object" => {
+                // One instance of the symbol is a vector object with the mask left out. The image draws the other
+                // instance, which hides the masked object.
+                let art = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: Arc::new(art), dynamic: true });
+                let [vector, mut hiding] =
+                    [(); 2].map(|()| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: Affine::IDENTITY }));
+                let hidden = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+                hiding.extras_mut().symbol_overrides = vec![hidden];
+                add(&mut d, vector);
+                add_changed_image(&mut d, &hiding, false, [0.0, 1.0]);
+            }
+            _ => {}
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        if rasterized == "fill of the group" {
+            group.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+            group.appearance.items[0].effects_mut().push(rasterize());
+        }
+        if rasterized.starts_with("group") {
+            group.appearance.effects.push(rasterize());
+        }
+        add(&mut d, group);
 
-    let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
-    assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "Rasterize on {rasterized}: {warnings:?}");
+    }
+}
+
+/// Add an instance of a new symbol to `d` whose art holds a hidden object and, above it, a group of `member`.
+/// The group has the first opacity in the symbol and the second in the instance. It is rasterized itself, or
+/// is in a rasterized group when `inside`.
+fn add_changed_image(d: &mut Document, member: &Node, inside: bool, [stored, given]: [f32; 2]) {
+    let mut changed = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+    changed.opacity = stored;
+    let (image, path) = if inside { (Node::group(d.alloc_id(), vec![Arc::new(changed)]), vec![1, 0]) } else { (changed, vec![1]) };
+    let mut hidden = rect(d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+    hidden.visible = false;
+    let art = Node::group(d.alloc_id(), vec![Arc::new(hidden), Arc::new(with(image, rasterize()))]);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Changed".into(), art: Arc::new(art), dynamic: true });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(given), ..Default::default() }];
+    add(d, instance);
 }
 
 #[test]

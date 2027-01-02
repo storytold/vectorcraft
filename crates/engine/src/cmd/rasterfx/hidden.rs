@@ -614,6 +614,34 @@ mod tests {
         assert_eq!(order, [Some(0), None, Some(2)]);
     }
 
+    /// A Rasterize effect with a clipping mask makes a clip group of its image. A hidden member of the group
+    /// that it replaces goes beside that clip group, which does not clip it.
+    #[test]
+    fn hidden_members_stay_out_of_the_clipping_mask_of_an_image() {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut left_out = square(d.alloc_id(), &[]);
+            left_out.visible = false;
+            let hidden_id = left_out.id;
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(square(d.alloc_id(), &[])), Arc::new(left_out)]);
+            group.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({"clippingMask": masked}), visible: true });
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+            let _written = WrittenHidden::enter(HiddenArtwork::Included);
+            let flat = flatten_pixel_effects(&d).unwrap();
+            let mut clip_groups = vec![];
+            flat.layers[0].walk(&mut |n| {
+                if n.clips() {
+                    let mut holds_hidden = false;
+                    n.walk(&mut |c| holds_hidden |= c.id == hidden_id);
+                    clip_groups.push((made(n).0, holds_hidden));
+                }
+            });
+            assert_eq!(clip_groups, vec![(1, false); usize::from(masked)], "a clipping mask: {masked}");
+            assert!(flat.node(hidden_id).is_some_and(|n| !n.visible), "a clipping mask: {masked}");
+        }
+    }
+
     /// A hidden object in a shown clip group stays clipped and as transparent as the group makes it when
     /// an image replaces the object around them. Plain groups are left out.
     #[test]

@@ -12,13 +12,13 @@ use vectorcraft_brush::{Brush, BrushKind, Colorization, colorize};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::pattern::{MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::symbol_overrides::{instance_art, stain};
 
 use super::exporter::q;
 use super::images::image_colorize;
 use super::paint::{process_ink, shown_points};
 use super::tile_inks::paints;
-use super::{AppearanceItem, Document, Exporter, GradientKind, HashMap, Node, NodeKind, Paint, Standard};
+use super::{AppearanceItem, Document, Exporter, GradientKind, HashMap, Node, NodeKind, Paint, Standard, TextObject};
 
 /// The names of the spot swatches whose inks a gradient covers.
 pub(super) type CoveredSpots = Arc<[String]>;
@@ -48,6 +48,12 @@ pub(super) struct SpotInks {
 /// Whether `n` is drawn: it is not hidden, fully transparent, a template or a guide.
 fn shows(n: &Node) -> bool {
     n.visible && n.opacity > 0.0 && !n.is_template() && !n.is_guide()
+}
+
+/// Whether the clipping path `n` draws anything besides clipping: fills, strokes, type or Crop Marks. Another
+/// group that is a clipping path only clips, whatever its members paint.
+pub(super) fn draws_as_clip(n: &Node) -> bool {
+    n.paints_as_clip() || n.clips_as_type() || n.appearance.has_crop_marks()
 }
 
 impl SpotInks {
@@ -162,6 +168,23 @@ impl SpotInks {
         self.shared(ex, std::ptr::from_ref(symbol).addr(), [&*symbol.art], level)
     }
 
+    /// The inks of the art that instance `n` of symbol `name` shows, in the paints that the instance gives it.
+    fn instance(&mut self, ex: &Exporter, n: &Node, name: &str, level: usize) -> InkSet {
+        let extras = n.extras();
+        if extras.symbol_overrides.is_empty() && extras.repeater_color.is_none() && stain(n).is_none() {
+            return self.symbol(ex, name, level);
+        }
+        let Some(symbol) = ex.symbols.symbol(name).filter(|_| !self.document(ex.doc).is_empty()) else { return InkSet::default() };
+        // Past the limit the art is neither counted nor copied.
+        if self.visited <= MAX_VISITED {
+            self.visited = self.visited.saturating_add(symbol.art.count());
+        }
+        if self.visited > MAX_VISITED {
+            return self.every(ex.doc);
+        }
+        self.nodes(ex, [&instance_art(&symbol.art, n)], level + 1)
+    }
+
     /// The inks of fill or stroke `i`. A step of a blend can take the paint of a row from one key, and its
     /// visibility, opacity and width from the other, so in a key (`in_blend`) a row that is not drawn counts.
     fn item_at(&mut self, ex: &Exporter, i: &AppearanceItem, in_blend: bool, level: usize) -> InkSet {
@@ -255,7 +278,7 @@ impl SpotInks {
         }
         let (clip, blended) = (n.clipping_path_index(), shows_hidden_members(n, in_blend));
         let members = n.children().into_iter().flatten().enumerate();
-        let paints = |at: usize, c: &Node| Some(at) != clip || c.paints_as_clip() || c.clips_as_type() || c.appearance.has_crop_marks();
+        let paints = |at: usize, c: &Node| Some(at) != clip || draws_as_clip(c);
         let mut drawn = members.filter(|(at, c)| (blended || shows(c)) && paints(*at, c));
         drawn.all(|(_, c)| self.add_shown(c, objects, blended))
     }
@@ -263,13 +286,17 @@ impl SpotInks {
     /// The inks of object `n`, which can be in a key of a blend (`in_blend`), without those of the objects in
     /// it. Crop Marks are drawn in Registration.
     fn object(&mut self, ex: &Exporter, n: &Node, in_blend: bool, level: usize) -> InkSet {
-        let type_path = match &n.kind {
-            NodeKind::Text(t) => t.type_path_appearance(),
-            _ => None,
-        };
         let mut inks = self.content(ex, n, level);
+        let type_path = if let NodeKind::Text(t) = &n.kind {
+            inks |= self.characters(ex, t, in_blend, level);
+            t.type_path_appearance()
+        } else {
+            None
+        };
+        // A symbol instance draws no rows of its own: its fill stains the art ([`Self::instance`]).
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
         for look in std::iter::once(&*n.appearance).chain(type_path) {
-            for i in &look.items {
+            for i in look.items.iter().filter(|_| !instance) {
                 inks |= self.item_at(ex, i, in_blend, level);
             }
             if look.has_crop_marks() {
@@ -279,11 +306,26 @@ impl SpotInks {
                 inks |= self.settings(ex.doc, &e.params);
             }
         }
-        // The fills and strokes come first. Image colorization is counted by `content`.
-        let image_colorize = n.extras().colorize.as_deref().filter(|_| matches!(n.kind, NodeKind::Image(_)));
-        let paints = node_paints(n).skip(n.appearance.items.len()).chain(override_paints(n));
-        for p in paints.filter(|p| !image_colorize.is_some_and(|colorize| std::ptr::eq(*p, colorize))) {
+        // The paints of an image's colorization and of an instance's changes are counted by `content`.
+        let colorize = n.extras().colorize.as_deref().filter(|_| !matches!(n.kind, NodeKind::Image(_)));
+        let repeater = n.extras().repeater_color.as_deref().filter(|_| !instance);
+        for p in colorize.into_iter().chain(repeater) {
             inks |= self.paint(ex, p, level);
+        }
+        inks
+    }
+
+    /// The inks of the characters of `t`. In a key of a blend (`in_blend`), a clear fill or stroke counts too
+    /// ([`Self::item_at`]).
+    fn characters(&mut self, ex: &Exporter, t: &TextObject, in_blend: bool, level: usize) -> InkSet {
+        let mut inks = InkSet::default();
+        for style in t.runs.iter().map(|r| &r.style) {
+            if in_blend || style.fill_opacity > 0.0 {
+                inks |= self.paint(ex, &style.fill, level);
+            }
+            if in_blend || (style.has_stroke() && style.stroke_opacity > 0.0) {
+                inks |= self.paint(ex, &style.stroke, level);
+            }
         }
         inks
     }
@@ -304,7 +346,7 @@ impl SpotInks {
                 }
                 self.image_plates(ex, blob)
             }
-            NodeKind::SymbolInstance { symbol, .. } => self.symbol(ex, symbol, level),
+            NodeKind::SymbolInstance { symbol, .. } => self.instance(ex, n, symbol, level),
             NodeKind::Text(t) => {
                 let inline = t.runs.iter().filter_map(|r| r.inline.as_ref());
                 inline.fold(0, |inks, art| inks | self.symbol(ex, &art.symbol, level))

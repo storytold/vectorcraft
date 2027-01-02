@@ -4931,6 +4931,18 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
     ] {
         assert_eq!(marks_overprint(&brush, &straight, &stroke), want, "{name}");
     }
+    // The first copy of the 4 pt art is 200 pt along the path, which ends before it or reaches it.
+    let sparse = Scatter { art: rect_art(4.0, 4.0), spacing: (10_000.0, 10_000.0), ..Default::default() };
+    let sparse = Brush { name: "a".into(), kind: BrushKind::Scatter(sparse) };
+    for (length, want) in [(100.0, false), (300.0, true)] {
+        let path = line(0.0, 0.0, length, 0.0);
+        assert_eq!(marks_overprint(&sparse, &path, &stroke), want, "sparse marks along {length} pt");
+        let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), Appearance::default());
+        assert_eq!(sparse.places_art(&doc, &n, &stroke), want, "a copy along {length} pt");
+        // An effect can make the path longer.
+        n.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible: true });
+        assert!(sparse.places_art(&doc, &n, &stroke), "an effect on {length} pt");
+    }
     let mut side = rect_art(4.0, 4.0);
     side.appearance.fill_mut().unwrap().paint = white.clone();
     let pattern = Brush {

@@ -175,6 +175,7 @@ fn label_of(method: &str, params: &Value) -> String {
     if method != "tools/call" {
         return method.to_string();
     }
+    // test-lint: allow ignored-type this is only a label, and `tools/call` refuses a `name` of another type
     let name = params.get("name").and_then(Value::as_str).unwrap_or("?");
     let args = params.get("arguments");
     let which = ["id", "command", "path"].iter().find_map(|k| args?.get(k)?.as_str());

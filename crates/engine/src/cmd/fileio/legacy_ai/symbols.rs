@@ -475,13 +475,14 @@ impl Placer<'_> {
         d.drop_lookup_cache();
         let Some(mut page) = page else { return Ok(None) };
         super::empty_guide_templates(&mut page, &templates);
-        // Work takes the larger page count. Only the resulting art takes room.
+        // Work takes the larger page count. Only the resulting art takes room: an instance that stays takes
+        // none, whatever size the art has that is discarded for it.
         let objects = page.count_with_masks();
         self.work = self.work.saturating_sub(before.max(objects));
-        self.room = self.room.checked_sub(objects - 1).ok_or(Full)?;
         if self.raster.render_refused() || has_seeded_frame(&page) {
             return Ok(None);
         }
+        self.room = self.room.checked_sub(objects - 1).ok_or(Full)?;
         let page = Arc::make_mut(&mut page);
         self.place_in(d, page, nest + 1)?;
         let mut children = page.children_mut().map(std::mem::take).unwrap_or_default();

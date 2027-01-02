@@ -932,6 +932,21 @@ fn stop_decimals<I: Iterator<Item = f64>>(positions: impl Fn() -> I, least: u8, 
     (least..limit).find(|&d| !positions().zip(positions().skip(1)).any(|(a, b)| a != b && fmt_num(a, d) == fmt_num(b, d))).unwrap_or(least.max(limit))
 }
 
+/// The decimals, at most 12, with which a position rounds by no more than a thousandth of the narrowest fade
+/// between two neighbors of `ends`. The stops added in a fade have the colors of their exact positions, so
+/// this keeps them within about a quarter of a color level.
+fn fade_decimals(ends: impl Iterator<Item = f64>) -> u8 {
+    let (mut narrowest, mut before) = (f64::INFINITY, None);
+    for at in ends {
+        let width = before.map_or(0.0, |before: f64| (at - before).abs());
+        if width > 0.0 {
+            narrowest = narrowest.min(width);
+        }
+        before = Some(at);
+    }
+    (500.0 / narrowest).log10().ceil().clamp(0.0, 12.0) as u8
+}
+
 /// Format a number with at most `decimals` places, trimming trailing zeros.
 pub fn fmt_num(v: f64, decimals: u8) -> String {
     let mut s = String::new();

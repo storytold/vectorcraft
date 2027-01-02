@@ -1,7 +1,7 @@
 //! What the baking of an operation counts on a thread, carried to another thread that does part of the
 //! operation's work ([`vectorcraft_doc::depth::with_deep_stack`]): the counts that an export compares
 //! before and after it bakes, the scopes that say which of the art is being baked, what is told of each
-//! image that is recolored, and the allowance of the image work that is left.
+//! image that is recolored, and the allowances of the objects and of the image work that are left.
 
 use crate::{adjust, bake, geometry, live, render_allowance, reshape};
 
@@ -13,6 +13,7 @@ pub struct Carried {
     unbaked: u64,
     inlines: reshape::InlineCounts,
     scopes: bake::Scopes,
+    objects: bake::Allowances,
     recolored: Option<adjust::RecoloredImage>,
     allowance: Option<render_allowance::Allowance>,
 }
@@ -25,6 +26,7 @@ pub fn carried() -> Carried {
         unbaked: live::files_shown_unbaked(),
         inlines: reshape::inline_counts(),
         scopes: bake::scopes(),
+        objects: bake::allowances(),
         recolored: adjust::recolored_images(),
         allowance: render_allowance::current(),
     }
@@ -38,6 +40,7 @@ impl Carried {
         live::set_files_shown_unbaked(self.unbaked);
         reshape::set_inline_counts(self.inlines);
         bake::set_scopes(self.scopes);
+        bake::set_allowances(self.objects);
         adjust::set_recolored_images(self.recolored);
         render_allowance::set_current(self.allowance);
     }
@@ -57,6 +60,26 @@ mod tests {
         .join()
         .unwrap();
         assert!(kept);
+    }
+
+    /// The objects that the distorted Repeaters of an operation may still generate limit the thread that does
+    /// the work too. Outside a bake, nothing is limited there.
+    #[test]
+    fn the_allowance_of_repeaters_is_in_effect_on_the_thread_the_work_moves_to() {
+        let there = |carried: super::Carried| {
+            let work = move || {
+                carried.set();
+                crate::bake::allowances()
+            };
+            std::thread::spawn(work).join().unwrap()
+        };
+        let outside = crate::bake::allowances();
+        for limit in [0, 7] {
+            let (carried, here) = crate::with_repeater_allowance(limit, || (super::carried(), crate::bake::allowances()));
+            assert_ne!(here, outside, "limit {limit}");
+            assert_eq!(there(carried), here, "limit {limit}");
+        }
+        assert_eq!(there(super::carried()), outside);
     }
 
     /// The images that the work recolors on the other thread are told of there, as they are on this one.

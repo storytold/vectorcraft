@@ -48,7 +48,9 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{InklessImages, MaskCopies, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art};
+pub use plates::{
+    InklessImages, MaskCopies, ProcessPage, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art,
+};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 

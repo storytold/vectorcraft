@@ -998,7 +998,7 @@ pub(crate) struct Ends {
     pub clip: Option<(Arc<Clip>, [u32; 2])>,
 }
 
-/// How much of some art a gradient paints.
+/// How much of some art a gradient paints, or of an area a fill.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
     Whole,
@@ -1049,20 +1049,20 @@ impl Painted {
     }
 }
 
-/// Does the fill of `path` by `rule`, which closes its open subpaths, paint any of `area`? One whose outline goes
-/// through `area` counts as one that does. `count` is called for each piece of the outline that is looked at, up to the
-/// first one that goes through `area`, and an error of it ends the search. No piece is kept.
-pub(super) fn fill_reaches(path: &kurbo::BezPath, rule: FillRule, area: Rect, mut count: impl FnMut() -> Res) -> Res<bool> {
+/// How much of `area` the fill of `path` by `rule` paints, which closes its open subpaths: some of it when its outline
+/// goes through `area`. `count` is called for each piece of the outline that is looked at, up to the first one that
+/// goes through `area`, and an error of it ends the search. No piece is kept.
+pub(super) fn fill_reaches(path: &kurbo::BezPath, rule: FillRule, area: Rect, mut count: impl FnMut() -> Res) -> Res<Part> {
     let path = close_open_subpaths(path);
     let r = inner(area, TOUCH_TOLERANCE);
     for line in pieces(&path, area) {
         count()?;
         if line.is_some_and(|line| crosses(line, r)) {
-            return Ok(true);
+            return Ok(Part::Some);
         }
     }
     // Without an edge in it, the fill paints all of it or none.
-    Ok(fills(&path, rule, r.center()))
+    Ok(if fills(&path, rule, r.center()) { Part::Whole } else { Part::Nothing })
 }
 
 /// The pieces that the outline of `path` is cut to for art in `area`, one at a time: the straight line that stands for

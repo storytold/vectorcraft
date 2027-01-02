@@ -3,6 +3,8 @@
 //! DCS file prints its own plates ([`vectorcraft_doc::separated`]), and any other CMYK image its
 //! ink amounts ([`CmykImages`]).
 
+mod process;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,6 +30,8 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
     PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
+
+pub use process::ProcessPage;
 
 pub(super) use vectorcraft_doc::swatches::override_paints;
 
@@ -731,7 +735,8 @@ impl KnockoutShapes<'_, '_> {
                 }
                 _ => {}
             }
-            let patterns = super::tiles::drawn_patterns(c, |name| self.symbols.get(name).map(|art| &**art));
+            // A clear fill or stroke can still knock out what is below it.
+            let patterns = super::tiles::drawn_patterns(c, true, |name| self.symbols.get(name).map(|art| &**art));
             names.extend(patterns.into_iter().map(|name| (Definition::Pattern, name, inline)));
             nodes.extend(c.children().into_iter().flatten().rev().map(|child| (child.as_ref(), false)));
         }
@@ -2040,7 +2045,8 @@ pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) 
 }
 
 /// Whether a file that keeps overprints marks any art of `doc` that the layers show, in the brush tiles
-/// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
+/// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]). A path
+/// too short for a copy of its Scatter brush draws none ([`vectorcraft_brush::Brush::places_art`]).
 /// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it. A
 /// tile with any ink in them ([`vectorcraft_brush::has_ink`]) overprints with its stroke, also when that stroke
 /// is white. Where the size of its copies counts, they decide instead
@@ -2060,7 +2066,7 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
     let marked = doc.has_marked_overprint(|file, n, stroke| {
         // A stroke without paint keeps the name of its brush.
         let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none() && !marked_art.get());
-        let Some(brush) = name.and_then(|name| brushes.named(file, name)) else { return vec![] };
+        let Some(brush) = name.and_then(|name| brushes.named(file, name)).filter(|brush| brush.places_art(doc, n, stroke)) else { return vec![] };
         let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
         let colors = colors.map(|colors| (format!("{colors:?}"), colors));
         let overprints = stroke.overprint && stroke.width > 0.0 && stroke.opacity > 0.0 && mode_overprints(stroke.blend);

@@ -321,6 +321,8 @@ impl Renderer {
             stacks: None,
             stacked: None,
             piece_clip: None,
+            members_clip: None,
+            member_clip: None,
             kept_tiles: Vec::new(),
             warp_tiles: Vec::new(),
             stack_tiles: Vec::new(),

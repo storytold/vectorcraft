@@ -2258,13 +2258,26 @@ fn the_cmyk_document_warning_counts_only_rgb_images_that_are_written() {
         assert_eq!(w, None, "{settings}");
     }
 
-    // A color JPEG without its Huffman tables: its pixels can't be decoded for the conversion,
-    // so its JPEG data is written as it is, in RGB.
-    let mut untabled = jpeg.clone();
-    while let Some((p, len)) = segment(&untabled, 0xC4) {
-        untabled.drain(p..p + len);
-    }
-    let (w, text) = warning(&jpeg_doc(untabled), to_cmyk);
+    // `jpeg` without its segments with marker `m`.
+    let without = |m: u8| {
+        let mut bytes = jpeg.clone();
+        while let Some((p, len)) = segment(&bytes, m) {
+            bytes.drain(p..p + len);
+        }
+        assert!(bytes.len() < jpeg.len(), "the JPEG has no segment {m:#x}");
+        bytes
+    };
+
+    // A color JPEG without its Huffman tables is decoded with the standard ones and converted.
+    let (w, text) = warning(&jpeg_doc(without(0xC4)), to_cmyk.clone());
+    assert!(text.contains("/Subtype/Image") && text.contains("/ColorSpace/DeviceCMYK"), "the JPEG was not converted");
+    let w = w.unwrap();
+    assert!(w.contains("1 RGB image") && w.contains("converted to CMYK"), "{w}");
+    assert!(!w.contains("written in RGB"), "{w}");
+
+    // A color JPEG without its quantization tables, which have no standard values: its pixels can't
+    // be decoded for the conversion, so its JPEG data is written as it is, in RGB.
+    let (w, text) = warning(&jpeg_doc(without(0xDB)), to_cmyk);
     assert!(
         text.contains("/Subtype/Image") && text.contains("/DCTDecode") && !text.contains("/ColorSpace/DeviceCMYK"),
         "the JPEG was not written as it is"
@@ -2402,6 +2415,38 @@ fn clear_overprinting_paint_gives_no_warning() {
         assert_eq!(written(paint, object, json!({})), plain, "{case}");
         assert_eq!(written(paint, object, json!({"standard": "pdfA2b"})), pdfa, "{case}, PDF/A");
     }
+}
+
+/// A clear fill or stroke among others of the art of an overprinting brush stroke shows nothing, so the export
+/// does not warn that its color knocks out.
+#[test]
+fn clear_paint_in_overprinting_brush_art_gives_no_warning() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    let knock_outs = |opacity: f32| {
+        let (red, inks) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5)));
+        let mut look = Appearance::basic(red.clone(), red, 2.0);
+        for item in &mut look.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity = opacity,
+                AppearanceItem::Stroke(st) => st.opacity = opacity,
+            }
+        }
+        look.items.insert(0, AppearanceItem::Fill(FillLayer::new(inks.clone())));
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = ColorMode::Rgb;
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, inks, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Stamp".into()), true);
+        let n = Node::path(d.alloc_id(), shapes::line(Point::new(20.0, 50.0), Point::new(180.0, 50.0)), look);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let r = pdf(&d, json!({}));
+        r.warnings.iter().filter(|w| *w == crate::export::SOLIDS_KNOCK_OUT).count()
+    };
+    assert_eq!([1.0, 0.0].map(knock_outs), [1, 0]);
 }
 
 /// An overprinting solid gray is written as black ink in a CMYK file: a DeviceGray one would knock out

@@ -477,6 +477,12 @@ pub(crate) struct TextLine {
     pub runs_on: bool,
     /// Whether this line holds Type 3 font glyphs.
     pub has_type3: bool,
+    /// The text object with text knockout on that its Type 3 glyphs are of ([`Self::note_type3`]): the painted
+    /// ones, or the invisible ones where none is [painted](Self::type3_painted). `Some(None)`: they aren't all
+    /// of one such object.
+    pub type3_object: Option<Option<usize>>,
+    /// Whether one of its Type 3 glyphs is painted: it is not invisible text.
+    pub type3_painted: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
     /// The font programs of its glyphs with ink, including invisible glyphs and ones the kept font
@@ -668,7 +674,7 @@ impl Piece {
         let first = of.actual_starts.partition_point(|(index, _)| *index < self.from);
         let starts = of.actual_starts.iter().skip(first).take_while(|(index, _)| *index < to);
         self.line.actual_starts = starts.filter_map(|&(index, at)| Some((index.saturating_sub(self.from), glyph(at)?))).collect();
-        (self.line.file_font, self.line.has_type3) = (of.file_font, of.has_type3);
+        (self.line.file_font, self.line.has_type3, self.line.type3_painted) = (of.file_font, of.has_type3, of.type3_painted);
         self.line.over_from = Some(self.from);
         self.line.drawn_to = self.line.drawn_end();
         self.line
@@ -912,6 +918,9 @@ pub(crate) struct LineFacts {
     pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
+    /// Whether it holds painted glyphs of a Type 3 font ([`TextLine::type3_painted`]). What such glyphs draw is
+    /// not in [`ink`](Self::ink).
+    pub has_type3: bool,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
     /// it [runs on](Self::runs_on).
     pub wraps: bool,
@@ -933,7 +942,8 @@ pub(crate) struct LineFacts {
     pub as_drawn: Option<Box<Spacing>>,
     /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
-    /// they overlap. `None`: they are of more than one, or text knockout is off.
+    /// they overlap. Invisible glyphs beside painted ones don't count. `None`: they are of more than one, or
+    /// text knockout is off.
     pub knockout_object: Option<usize>,
     /// What shows its glyphs, when text knockout is off for all of them: each glyph is an element of its
     /// own.
@@ -1223,6 +1233,8 @@ impl TextLine {
             visible_spaces: 0,
             runs_on: false,
             has_type3: false,
+            type3_object: None,
+            type3_painted: false,
             file_conflict: false,
             programs: HashSet::new(),
             has_painted_ink: false,
@@ -2730,12 +2742,26 @@ impl TextLine {
         Some((*baseline.get(slot.glyph)? - at.origin).dot(at.dir))
     }
 
+    /// Note that the line holds a glyph of a Type 3 font. `object`: the text object it is of, with text
+    /// knockout on. `painted`: it is not invisible text. An invisible glyph replaces nothing, so its text
+    /// object does not count beside that of a painted one.
+    pub fn note_type3(&mut self, object: Option<usize>, painted: bool) {
+        self.has_type3 = true;
+        if painted && !self.type3_painted {
+            self.type3_painted = true;
+            self.type3_object = None;
+        }
+        if painted == self.type3_painted {
+            self.type3_object = Some(object.filter(|_| self.type3_object.is_none_or(|before| before == object)));
+        }
+    }
+
     /// The point type object, its opacity and what else the line tells.
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
         let ink_turned = self.turned_ink().to_vec();
-        let mut facts =
-            LineFacts { ink: std::mem::take(&mut self.ink), ink_turned, ink_areas: std::mem::take(&mut self.ink_areas), ..LineFacts::default() };
+        let (ink, ink_areas) = (std::mem::take(&mut self.ink), std::mem::take(&mut self.ink_areas));
+        let mut facts = LineFacts { ink, ink_turned, ink_areas, has_type3: self.type3_painted, ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
         let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
@@ -4485,16 +4511,20 @@ mod tests {
         assert_eq!(finish(true), finish(false));
     }
 
-    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none.
+    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none. The
+    /// finished line tells of a painted one only, as an invisible one draws nothing.
     #[test]
     fn a_type3_glyph_leaves_the_ink_of_a_line_unknown() {
         let at = Placement { origin: Point::new(100.0, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
         let (look, _) = filled_and_stroke();
-        let mut line = TextLine::new(at, 1.0);
-        assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
-        assert!(line.outlines_draw_text());
-        line.has_type3 = true;
-        assert!(!line.outlines_draw_text());
+        for painted in [true, false] {
+            let mut line = TextLine::new(at, 1.0);
+            assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
+            assert!(line.outlines_draw_text());
+            line.note_type3(None, painted);
+            assert!(!line.outlines_draw_text(), "painted: {painted}");
+            assert_eq!(line.finish().map(|(_, _, facts)| facts.has_type3), Some(painted), "the finished line tells it");
+        }
     }
 
     /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a

@@ -1901,17 +1901,15 @@ fn decoded_within(bytes: &[u8]) -> Result<DynamicImage, bool> {
     r.decode().map_err(|e| matches!(e, image::ImageError::Limits(_)))
 }
 
-/// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` of `w` × `h`
-/// pixels and `channels` components: its input copy, its copies of the metadata segments, its row
-/// buffers ([`jpeg_row_bytes`]), and for progressive or separate-component scans two bytes a
-/// coefficient for each component of every pixel, with sides rounded up to 32 (the largest MCU).
+/// The bytes the JPEG decoder holds besides its output while it decodes JPEG `bytes` with `dims`
+/// pixels across and down and `channels` components: its input copy, its copies of the metadata
+/// segments, its row buffers ([`jpeg_row_bytes`]), and for progressive or separate-component scans
+/// the coefficients of the whole image ([`vectorcraft_doc::cmyk::jpeg_coefficient_bytes`]).
 /// `None` when that overflows.
-fn jpeg_decoder_bytes(bytes: &[u8], (w, h): (u32, u32), channels: u8) -> Option<u64> {
-    let copy = u64::try_from(bytes.len()).ok()?.checked_add(jpeg_metadata_bytes(bytes))?.checked_add(jpeg_row_bytes(bytes, w)?)?;
-    let Some(components) = coefficient_components(bytes) else { return Some(copy) };
-    let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
-    let coefficients = (pad(w) * pad(h)).checked_mul(2 * u64::from(components.max(channels)))?;
-    copy.checked_add(coefficients)
+fn jpeg_decoder_bytes(bytes: &[u8], dims: (u32, u32), channels: u8) -> Option<u64> {
+    let copy = u64::try_from(bytes.len()).ok()?.checked_add(jpeg_metadata_bytes(bytes))?.checked_add(jpeg_row_bytes(bytes, dims.0)?)?;
+    let Some((components, progressive)) = coefficient_components(bytes) else { return Some(copy) };
+    copy.checked_add(vectorcraft_doc::cmyk::jpeg_coefficient_bytes(dims, u64::from(components.max(channels)), progressive)?)
 }
 
 /// The bytes the decoder of JPEG `bytes` of `w` pixels a row holds for one row of MCUs: two bytes a
@@ -1974,17 +1972,18 @@ fn jpeg_metadata_bytes(bytes: &[u8]) -> u64 {
     held.iter().zip(&COPIED).map(bytes).sum()
 }
 
-/// The frame component count when the decoder needs whole-image coefficient buffers:
-/// progressive frames, or sequential frames whose first scan omits components.
-fn coefficient_components(bytes: &[u8]) -> Option<u8> {
+/// The frame component count, and whether the frame is progressive, when the decoder needs
+/// whole-image coefficient buffers: progressive frames, or sequential frames whose first scan omits
+/// components.
+fn coefficient_components(bytes: &[u8]) -> Option<(u8, bool)> {
     let mut segments = jpeg_segments(bytes);
     let (marker, frame) = segments.find(|&(marker, _)| is_frame(marker))?;
     let components = *frame.get(5)?;
     if matches!(marker, 0xc2 | 0xc6 | 0xca | 0xce) {
-        return Some(components);
+        return Some((components, true));
     }
     let (_, scan) = segments.find(|(marker, _)| *marker == 0xda)?;
-    (*scan.first()? < components).then_some(components)
+    (*scan.first()? < components).then_some((components, false))
 }
 
 /// Borrow JPEG marker payloads through the first scan header. Truncated and invalid segments

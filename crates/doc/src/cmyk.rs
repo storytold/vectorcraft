@@ -1103,8 +1103,8 @@ fn tiff_icc(d: &mut ShownDecoder<'_>) -> Option<Vec<u8>> {
 /// bytes outside the decoder's limits, and its compressed bytes plus tables within the limits.
 /// The declared chunk length is clamped to the file's length. When any chunk's JPEG (its
 /// JPEGTables followed by the chunk) is progressive, or its first scan carries fewer components
-/// than its frame, the decoder also holds two bytes a coefficient for each component of the whole
-/// chunk, with sides rounded up to 32 (the largest MCU); those bytes are outside the limits too.
+/// than its frame, the decoder also holds the coefficients of the whole chunk
+/// ([`jpeg_coefficient_bytes`]); those bytes are outside the limits too.
 /// Returns `(0, 0)` for other compressions, and `None` when the JPEG headers can't be read within
 /// the steps [`oversized_tiff`] allows.
 pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
@@ -1139,28 +1139,35 @@ pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
     });
     let offsets = offsets.ok()?;
     let mut left = header_steps(offsets.len() as u64);
-    let mut components = None::<u8>;
+    let mut coefficients = 0;
     for at in offsets {
         let part = usize::try_from(at).ok().and_then(|at| bytes.get(at.checked_add(2)?..)).unwrap_or_default();
-        if let Some(n) = jpeg_coefficient_components([table_part, part], &mut left)? {
-            components = Some(components.map_or(n, |c| c.max(n)));
+        if let Some((components, progressive)) = jpeg_coefficient_components([table_part, part], &mut left)? {
+            coefficients = coefficients.max(jpeg_coefficient_bytes((w, h), u64::from(components).max(samples), progressive)?);
         }
     }
     let decoded = u64::from(w).checked_mul(u64::from(h))?.checked_mul(samples)?;
-    let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
-    let coefficients = match components {
-        Some(n) => (pad(w) * pad(h)).checked_mul(2 * u64::from(n).max(samples))?,
-        None => 0,
-    };
     Some((decoded.checked_add(coefficients)?, compressed.checked_add(tables)?))
 }
 
-/// The frame's component count when the JPEG decoder keeps coefficients for the whole image: a
-/// progressive frame, or a sequential one whose first scan carries fewer components than the
-/// frame. `Some(None)` for an interleaved sequential frame and for headers without a frame and a
-/// scan. The JPEG is the bytes after its start-of-image marker, `parts[0]` followed by `parts[1]`,
-/// read as [`jpeg_frames`] reads them; `None` when no steps are `left`.
-fn jpeg_coefficient_components(parts: [&[u8]; 2], left: &mut u64) -> Option<Option<u8>> {
+/// The bytes the JPEG decoder holds for the coefficients of a whole image of `w` × `h` pixels and
+/// this many `components`. It holds them for a `progressive` frame, and for a sequential one whose
+/// first scan carries fewer components than the frame. A block of 64 takes two bytes a coefficient
+/// and eight that mark those other than 0 in a progressive frame, and four bytes a coefficient in a
+/// sequential one. The sides are rounded up to 32 (the largest MCU). `None` when that overflows.
+pub fn jpeg_coefficient_bytes((w, h): (u32, u32), components: u64, progressive: bool) -> Option<u64> {
+    let block: u64 = if progressive { 64 * 2 + 8 } else { 64 * 4 };
+    let blocks = |side: u32| u64::from(side).div_ceil(32) * 4;
+    (blocks(w) * blocks(h)).checked_mul(block.checked_mul(components)?)
+}
+
+/// The frame's component count, and whether the frame is progressive, when the JPEG decoder keeps
+/// coefficients for the whole image: a progressive frame, or a sequential one whose first scan
+/// carries fewer components than the frame. `Some(None)` for an interleaved sequential frame and for
+/// headers without a frame and a scan. The JPEG is the bytes after its start-of-image marker,
+/// `parts[0]` followed by `parts[1]`, read as [`jpeg_frames`] reads them; `None` when no steps are
+/// `left`.
+fn jpeg_coefficient_components(parts: [&[u8]; 2], left: &mut u64) -> Option<Option<(u8, bool)>> {
     let byte = |i: usize| match i.checked_sub(parts[0].len()) {
         None => parts[0].get(i).copied(),
         Some(j) => parts[1].get(j).copied(),
@@ -1192,7 +1199,7 @@ fn jpeg_coefficient_components(parts: [&[u8]; 2], left: &mut u64) -> Option<Opti
         if marker == 0xDA {
             // Length (2 bytes), then the number of components in the scan.
             let (Some((components, progressive)), Some(scan)) = (frame, byte(p.saturating_add(2))) else { return Some(None) };
-            return Some((progressive || scan < components).then_some(components));
+            return Some((progressive || scan < components).then_some((components, progressive)));
         }
         let Some(len) = u16_at(p) else { return Some(None) };
         if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
@@ -2650,7 +2657,9 @@ pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, 
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
 
-fn has_cmyk_alpha(bytes: &[u8]) -> bool {
+/// Whether `bytes` are a CMYK TIFF with an alpha channel that [`extra_samples_tiff_inks`] reads. Only the
+/// tags of the file are read.
+pub fn has_cmyk_alpha(bytes: &[u8]) -> bool {
     let Some(mut d) = tiff_decoder(bytes) else { return false };
     let extras = extra_samples(&mut d);
     let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
@@ -6122,8 +6131,8 @@ mod tests {
     /// CMYK and YCCK JPEGs of many sizes, samplings and qualities, baseline and progressive, with
     /// and without Adobe's marker and an ICC profile, read the inks, size, component count and
     /// profile the zune-jpeg reader read; so do gray and RGB JPEGs (no inks) and cut-off files.
-    /// The frames it panicked on (progressive 4:2:0 CMYK, whose C, M and Y `jpeg-encoder` writes at
-    /// 1×1 and K at 2×2) read as no inks.
+    /// Every whole CMYK and YCCK file has its inks, a progressive 4:2:0 one with them, whose C, M and Y
+    /// `jpeg-encoder` writes at 1×1 and K at 2×2.
     #[test]
     fn cmyk_jpegs_read_as_the_zune_reader_read_them() {
         use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -6134,7 +6143,7 @@ mod tests {
             let (w, h) = d.dimensions()?;
             Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, usize::from(d.info()?.components), d.icc_profile().filter(|i| !i.is_empty())))
         };
-        let (mut files, mut read, mut panicked) = (0, 0, 0);
+        let mut files = 0;
         for (i, (w, h)) in [(1u16, 1u16), (7, 3), (16, 16), (33, 31), (100, 77)].into_iter().enumerate() {
             let n = usize::from(w) * usize::from(h);
             let px: Vec<u8> = (0..n * 4).map(|k| ((k * 2_654_435_761 + i * 97) >> 7) as u8).collect();
@@ -6155,16 +6164,12 @@ mod tests {
                     }
                     let samples = if ty == ColorType::Luma { &px[..n] } else { &px[..] };
                     e.encode(samples, w, h, ty).unwrap();
+                    let has_inks = matches!(ty, ColorType::Cmyk | ColorType::CmykAsYcck);
                     let cut = out[..out.len() * 2 / 3].to_vec();
-                    for file in [out, cut] {
+                    for (file, whole) in [(out, true), (cut, false)] {
                         let b = ImageBlob::new("image/jpeg", file.clone());
-                        // The zune-jpeg reader panicked on some subsampled CMYK frames; those
-                        // read as no inks now.
-                        let inks = std::panic::catch_unwind(|| zune_inks(&file)).unwrap_or_else(|_| {
-                            panicked += 1;
-                            None
-                        });
-                        read += usize::from(inks.is_some());
+                        let inks = zune_inks(&file);
+                        assert!(!whole || inks.is_some() == has_inks, "{w}x{h} {ty:?} q{q}: the inks of the whole file");
                         assert_eq!(b.cmyk(), inks, "{w}x{h} {ty:?} q{q}");
                         let r = reference_size(&file);
                         assert_eq!(b.header_size(), r.as_ref().map(|r| (r.0, r.1)));
@@ -6176,6 +6181,5 @@ mod tests {
             }
         }
         assert_eq!(files, 5 * 4 * 3 * 2);
-        assert!(read > 20 && panicked > 0, "{read} read as inks, {panicked} panicked");
     }
 }

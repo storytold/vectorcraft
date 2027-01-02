@@ -142,7 +142,8 @@ pub(super) fn spread_over_paint(content: &Content, chain: &[&RasterFx], painted:
 /// art that covers `art`. A filter that paints only where its input does runs on the part that holds paint
 /// or the rectangle `tight` ([`spread_over_paint`]) with [`AROUND_REACH`] pixels around it. Its blurs take
 /// the tones past its pixels from the outermost ones, so the empty room beyond that part would change the
-/// art along its sides.
+/// art along its sides. Only the pixels between the sides `shown` (left, top, right and bottom) are used
+/// afterwards ([`PixelFx::apply_shown`]); `None` when all of them are.
 pub(super) fn filter_art(
     filter: &PixelFx,
     data: &mut [u8],
@@ -150,18 +151,24 @@ pub(super) fn filter_art(
     space: &effects::PixelSpace,
     tight: Option<Rect>,
     art: effects::ArtBounds,
+    shown: Option<[usize; 4]>,
 ) {
+    let shown = shown.unwrap_or([0, 0, w, h]);
+    #[cfg(test)]
+    FILTERED.set((shown, (w, h)));
     let tight = tight.filter(|_| !matches!(filter, PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
     let Some([x0, y0, x1, y1]) = tight.and_then(|tight| part_with_art(data, (w, h), space, tight)) else {
-        return filter.apply_to(data, (w, h), space, Some(art));
+        return filter.apply_shown(data, (w, h), space, Some(art), shown);
     };
+    let [left, top, right, bottom] = shown;
+    let shown = [left.saturating_sub(x0), top.saturating_sub(y0), right.saturating_sub(x0), bottom.saturating_sub(y0)];
     let row = |y: usize| 4 * (y * w + x0)..4 * (y * w + x1);
     let mut part = Vec::with_capacity(4 * (x1 - x0) * (y1 - y0));
     for y in y0..y1 {
         part.extend_from_slice(&data[row(y)]);
     }
     let to_doc = space.to_doc * Affine::translate((x0 as f64, y0 as f64));
-    filter.apply_to(&mut part, (x1 - x0, y1 - y0), &effects::PixelSpace { to_doc, ..*space }, Some(art));
+    filter.apply_shown(&mut part, (x1 - x0, y1 - y0), &effects::PixelSpace { to_doc, ..*space }, Some(art), shown);
     for (y, pixels) in (y0..y1).zip(part.chunks_exact(4 * (x1 - x0))) {
         data[row(y)].copy_from_slice(pixels);
     }
@@ -194,6 +201,12 @@ fn part_with_art(data: &[u8], (w, h): (usize, usize), space: &effects::PixelSpac
     }
     let [x0, y0, x1, y1] = part;
     (part != whole && x0 < x1 && y0 < y1).then_some(part)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pixels shown of the last raster that [`filter_art`] got on this thread, and its size.
+    static FILTERED: std::cell::Cell<([usize; 4], (usize, usize))> = const { std::cell::Cell::new(([0; 4], (0, 0))) };
 }
 
 #[cfg(test)]

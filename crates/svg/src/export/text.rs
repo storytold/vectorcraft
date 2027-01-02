@@ -1,4 +1,4 @@
-use super::nodes::OutlineScale;
+use super::nodes::{MAX_INLINE_NEST, NESTED_SYMBOLS, OutlineScale};
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
@@ -393,14 +393,24 @@ impl Writer<'_> {
         (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
-        for ig in &lay.inlines {
-            let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
+        let (inlines, too_deep) = if self.inline_nest < MAX_INLINE_NEST { (&lay.inlines[..], &[][..]) } else { (&[][..], &lay.inlines[..]) };
+        self.art_cut |= !too_deep.is_empty();
+        // A graphic whose symbol is missing shows nothing at any depth.
+        let graphic = |run: usize| t.runs.get(run).and_then(|r| r.inline.as_ref());
+        if too_deep.iter().any(|ig| graphic(ig.run).is_some_and(|art| self.symbol_lookup.symbol(&art.symbol).is_some())) {
+            self.warn(NESTED_SYMBOLS);
+        }
+        self.inline_nest += 1;
+        for ig in inlines {
+            let Some(art) = graphic(ig.run) else { continue };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
             let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            self.inline_reach = self.inline_reach.max(self.inline_nest);
             let inline = self.inline_graphic.replace(placement.stroke_scale);
             self.node(&inst);
             self.inline_graphic = inline;
         }
+        self.inline_nest -= 1;
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;
@@ -1643,6 +1653,9 @@ struct Capitals {
     last: usize,
     x: f64,
     last_x: f64,
+    /// How wide a reader sets those before the last one, where it stretches them to a width
+    /// (`textLength`) and the font's kerning moves the last one nearer or farther.
+    width: Option<f64>,
 }
 
 impl Capitals {
@@ -1660,8 +1673,13 @@ impl Capitals {
         if glyphs.iter().take_while(|g| g.len > 0 && g.byte == first.byte).count() != shown.chars().count() {
             return None;
         }
-        let at = glyphs.get(shown.get(..last)?.chars().count())?;
-        Some(Self { first: 0, last, x, last_x: x + at.origin.x - first.origin.x })
+        let index = shown.get(..last)?.chars().count();
+        let (before, at) = (glyphs.get(index.checked_sub(1)?)?, glyphs.get(index)?);
+        let last_x = x + at.origin.x - first.origin.x;
+        let width = before.origin.x + before.width - first.origin.x;
+        let stretched = uneven_scale(st) || (first.scale - 1.0).abs() > 1e-9;
+        let width = (stretched && (x + width - last_x).abs() > PLACE_TOLERANCE).then_some(width);
+        Some(Self { first: 0, last, x, last_x, width })
     }
 
     /// These capitals after `len` more bytes of text.
@@ -1698,16 +1716,18 @@ impl Segment {
             return vec![self];
         }
         let text = std::mem::take(&mut self.text);
-        // Where each part starts, in the text and on the line, and whether it is without spacing.
-        let mut starts = vec![(0, self.x, false)];
-        starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true), (c.last, c.last_x, false)]));
+        /// Where a part starts, in the text and on the line, whether it is without spacing, and its width when
+        /// that doesn't end where the next part starts.
+        type Start = (usize, f64, bool, Option<f64>);
+        let mut starts: Vec<Start> = vec![(0, self.x, false, None)];
+        starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true, c.width), (c.last, c.last_x, false, None)]));
         let end = (text.len(), self.x + self.advance * self.scale);
-        let ends = starts.iter().skip(1).map(|&(at, x, _)| (at, x)).chain([end]);
-        let part = |(&(from, x, unspaced), (to, until)): (&(usize, f64, bool), (usize, f64))| Self {
+        let ends = starts.iter().skip(1).map(|&(at, x, ..)| (at, x)).chain([end]);
+        let part = |(&(from, x, unspaced, width), (to, until)): (&Start, (usize, f64))| Self {
             x,
             text: text.get(from..to).unwrap_or_default().to_string(),
-            advance: (until - x) / self.scale,
-            brk: self.brk && to == text.len(),
+            advance: width.unwrap_or(until - x) / self.scale,
+            brk: width.is_some() || (self.brk && to == text.len()),
             unspaced,
             capitals: vec![],
             ..self

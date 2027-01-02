@@ -8,8 +8,8 @@ use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, Gradi
 use vectorcraft_doc::text::CharStyle;
 use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeId, NodeKind, TextObject};
 
-use super::{painted_box, part_with_art, without_idle};
-use crate::effects::{PixelSpace, RasterFx, effect_catalog, raster_effects};
+use super::{FILTERED, filter_art, painted_box, part_with_art, without_idle};
+use crate::effects::{ArtBounds, PixelSpace, RasterFx, effect_catalog, raster_effects};
 use crate::fx::pixels::PIXEL_CONTENT_BUDGET;
 use crate::placed_document::LayerMode;
 use crate::renderer::PixelRect;
@@ -333,6 +333,84 @@ fn a_layer_that_draws_outlines_stays_without_paint() {
     };
     assert!(kept(true).is_none(), "all of it stays on screen");
     assert_eq!(kept(false).unwrap().children().unwrap().len(), 1);
+}
+
+/// Smart Blur on a raster cropped to a view of 50 × 50 pixels is asked for these pixels and four more on
+/// each side, for all of the raster when an effect after it reads the pixels around the view, and for
+/// all of a raster that holds the whole object. The view, and the views after it that pan by whole
+/// pixels, match a raster of the whole object.
+#[test]
+fn smart_blur_on_a_cropped_raster_filters_what_the_view_draws() {
+    let (smart, blur) = (effect("blur.smart", json!({"radius": 3})), effect("blur.gaussian", json!({"radius": 2})));
+    let (usual, half) = (PIXEL_CONTENT_BUDGET.get(), SIDE / 2);
+    for (what, effects, budget, cropped) in [
+        ("cropped", &[&smart][..], 60_000.0, true),
+        ("cropped, before a blur", &[&smart, &blur][..], 60_000.0, false),
+        ("the whole object", &[&smart][..], usual, false),
+    ] {
+        let d = page(with_effects(triangle(40.0), effects));
+        let mut r = Renderer::new();
+        for (x, y) in [(50, 50), (52, 49), (44, 57), (20, 30)] {
+            let view = Affine::translate((-f64::from(x), -f64::from(y)));
+            PIXEL_CONTENT_BUDGET.set(budget);
+            FILTERED.set(Default::default());
+            let part = r.render(&d, half, half, view, &on_white());
+            PIXEL_CONTENT_BUDGET.set(usual);
+            let ([left, top, right, bottom], (w, h)) = FILTERED.get();
+            if (x, y) == (50, 50) {
+                assert!(w > 58 && h > 58, "{what}: a raster of {w} x {h}");
+                let want = if cropped { (58, 58) } else { (w, h) };
+                assert_eq!((right - left, bottom - top), want, "{what}");
+            }
+            let whole = Renderer::new().render(&d, half, half, view, &on_white());
+            assert_eq!(apart(&whole, (0, 0), &part), None, "{what} at ({x}, {y})");
+        }
+    }
+}
+
+/// Smart Blur changes the pixels that are shown as it does when all of them are, and no other ones, on the
+/// whole raster and on the part of it that holds paint.
+#[test]
+fn smart_blur_leaves_the_pixels_that_are_not_shown() {
+    let (w, h) = (40, 30);
+    let space = PixelSpace {
+        to_doc: Affine::translate((100.0, 50.0)),
+        px: 1.0,
+        center: Point::new(122.0, 66.0),
+        size: Vec2::new(24.0, 20.0),
+        painted: None,
+        channels: Default::default(),
+        line: 1.0,
+        extent: 0.0,
+    };
+    let paint = Rect::new(110.0, 56.0, 134.0, 76.0);
+    let source: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let tone = 100 + ((x * 37 + y * 11) % 50) as u8;
+            if (10..34).contains(&x) && (6..26).contains(&y) { [tone, tone, tone, 255] } else { [0; 4] }
+        })
+        .collect();
+    let effects = raster_effects(&[effect("blur.smart", json!({"radius": 3, "threshold": 100}))]);
+    let Some(RasterFx::Pixel(smart)) = effects.first() else { panic!("{effects:?}") };
+    let [left, top, right, bottom] = [14, 10, 24, 20];
+    for (tight, part) in [(None, None), (Some(paint), Some([8, 4, 36, 28]))] {
+        assert_eq!(tight.and_then(|tight| part_with_art(&source, (w, h), &space, tight)), part);
+        let filtered = |shown: Option<[usize; 4]>| {
+            let mut pixels = source.clone();
+            filter_art(smart, &mut pixels, (w, h), &space, tight, ArtBounds { rect: paint, soft: true }, shown);
+            pixels
+        };
+        let (all, some) = (filtered(None), filtered(Some([left, top, right, bottom])));
+        let pixel = |of: &[u8], x: usize, y: usize| of[4 * (y * w + x)..][..4].to_vec();
+        assert_ne!(pixel(&all, left - 1, top), pixel(&source, left - 1, top), "the blur changes a pixel beside them");
+        assert_ne!(pixel(&all, left, top), pixel(&source, left, top), "the blur changes the first of them");
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let shown = (left..right).contains(&x) && (top..bottom).contains(&y);
+            let want = if shown { &all } else { &source };
+            assert_eq!(pixel(&some, x, y), pixel(want, x, y), "({x}, {y}), on the part {part:?}");
+        }
+    }
 }
 
 /// The box of the paint lies above the middle of its room. The raster of a filter that looks as far as the

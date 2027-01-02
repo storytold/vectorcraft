@@ -1,11 +1,11 @@
 use super::paint::Ends;
 use super::transfer::Transfer;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
-    FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
-    MAX_NODES, MISSING_CID_FONT, NEAR_CMAP, NO_MEMORY_FOR_ART, NO_NOTDEF, NODE_MEMORY, Node, NodeId, NodeKind, OTHER_OUTLINES, Obj, Paint, PathData,
-    PatternDef, Point, REGISTRATION, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, TRANSFER_BUDGET, UNMAPPED_CMAP,
-    UNREAD_CMAP, Unsure,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, CUT_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn,
+    ELEMENT_MEMORY, FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live,
+    MAX_DRAWN, MAX_NEST, MAX_NODES, MISSING_CID_FONT, NEAR_CMAP, NO_MEMORY_FOR_ART, NO_NOTDEF, NODE_MEMORY, Node, NodeId, NodeKind, OTHER_OUTLINES,
+    Obj, Paint, PathData, PatternDef, Point, REGISTRATION, Range, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, TRANSFER_BUDGET,
+    UNMAPPED_CMAP, UNREAD_CMAP, Unsure,
 };
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::coarse_images::SampleSizes;
@@ -317,6 +317,8 @@ pub(crate) struct Out {
     pub(super) curve_budget: Spare,
     /// What is left of [`TRANSFER_BUDGET`].
     pub(in super::super) transfer_budget: Spare,
+    /// What is left of [`CUT_BUDGET`].
+    pub(in super::super) cut_budget: u64,
     /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
     /// [`tiling_hash`]; a pattern whose cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
@@ -576,6 +578,7 @@ impl Out {
             ends: None,
             curve_budget: CURVE_BUDGET,
             transfer_budget: TRANSFER_BUDGET,
+            cut_budget: CUT_BUDGET,
             tilings: HashMap::new(),
             listed: vec![],
             apart: 0,

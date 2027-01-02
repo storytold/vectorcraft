@@ -160,6 +160,66 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     }
 }
 
+/// An ink that is set not to print has no plate that could lose it, and an object at 0% opacity, or in a group at
+/// 0%, has none to lose.
+#[test]
+fn separations_warn_only_about_a_mesh_and_an_ink_that_print() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let d = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE), ("Green", CYAN)], Some(extrude));
+    for (off, expected) in [("Gold", 0), ("Green", 1), ("Cyan", 1)] {
+        let output = json!({"mode": "separations", "inks": [{"name": off, "print": false}]});
+        let set: PrintSettings = serde_json::from_value(json!({"output": output})).unwrap();
+        assert_eq!(ink_warnings(&d, &set), expected, "without the plate of {off}");
+    }
+    for (object, group, expected) in [(1.0, 1.0, 1), (0.5, 0.5, 1), (0.0, 1.0, 0), (1.0, 0.0, 0)] {
+        let mut d = d.clone();
+        let mut mesh = d.remove(NodeId(900)).unwrap();
+        std::sync::Arc::make_mut(&mut mesh).opacity = object;
+        let mut holder = Node::group(NodeId(910), vec![mesh]);
+        holder.opacity = group;
+        d.insert(d.default_layer(), 0, holder).unwrap();
+        assert_eq!(ink_warnings(&d, &separations()), expected, "an object at {object} in a group at {group}");
+    }
+}
+
+/// A pattern whose tile lost the ink of a mesh gives the warning where a fill, or a character of type, draws it. At 0%
+/// opacity the fill, the character, and the art in the tile give none.
+#[test]
+fn separations_warn_about_a_mesh_in_a_pattern_that_shows() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, PatternDef, TextObject};
+
+    let square = |id: u64, paint: Paint| {
+        let shape = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let tiled = || Paint::Pattern { pattern: "Lost".into(), xf: craft_geom::Affine::IDENTITY };
+    for (what, art, type_, paint, expected) in [
+        ("a fill", 1.0, false, 1.0, 1),
+        ("a clear fill", 1.0, false, 0.0, 0),
+        ("a fill with clear art", 0.0, false, 1.0, 0),
+        ("a character", 1.0, true, 1.0, 1),
+        ("a clear character", 1.0, true, 0.0, 0),
+    ] {
+        let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+        d.insert(d.default_layer(), 0, square(901, linked("Gold", ORANGE))).unwrap();
+        let mut piece = square(1, Paint::solid(CYAN));
+        piece.extras_mut().mesh_ink_sources = Some(Arc::new(vec![(ORANGE, Some("Gold".into()))]));
+        piece.opacity = art;
+        d.patterns.push(PatternDef::new("Lost", vec![Arc::new(piece)]));
+        let drawn = if type_ {
+            let style = CharStyle { fill: tiled(), fill_opacity: paint, ..Default::default() };
+            Node::new(NodeId(902), NodeKind::Text(Box::new(TextObject::point((20.0, 50.0).into(), "A", style))))
+        } else {
+            let mut n = square(902, tiled());
+            n.appearance.fill_mut().unwrap().opacity = paint;
+            n
+        };
+        d.insert(d.default_layer(), 0, drawn).unwrap();
+        assert_eq!(ink_warnings(&d, &separations()), expected, "{what}");
+    }
+}
+
 /// The warning is about art that the job prints: a mesh on an artboard outside the print range, or in a symbol placed
 /// there, gives none. One that reaches into the bleed of a printed artboard does.
 #[test]

@@ -184,18 +184,23 @@ fn rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
 
 /// The patterns that `n` itself draws with: those of its shown rows and its characters, and, where it is a symbol
 /// instance, those of the shown rows of the shown objects in the art of its symbol that its overrides change. `symbol`
-/// finds that art.
-pub(super) fn drawn_patterns<'a>(n: &Node, symbol: impl FnOnce(&str) -> Option<&'a Node>) -> BTreeSet<String> {
-    fn add(n: &Node, names: &mut BTreeSet<String>) {
+/// finds that art. Fills and strokes at 0% opacity count only with `clear`.
+pub(super) fn drawn_patterns<'a>(n: &Node, clear: bool, symbol: impl FnOnce(&str) -> Option<&'a Node>) -> BTreeSet<String> {
+    let counts = |opacity: f32| clear || opacity > 0.0;
+    let add = |n: &Node, names: &mut BTreeSet<String>| {
         let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
-        let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), r.style.has_stroke().then_some(&r.style.stroke)]).flatten();
+        let characters = runs.iter().map(|r| &r.style).flat_map(|style| {
+            let stroked = style.has_stroke() && counts(style.stroke_opacity);
+            [counts(style.fill_opacity).then_some(&style.fill), stroked.then_some(&style.stroke)]
+        });
         let extras = [&n.extras().colorize, &n.extras().repeater_color].into_iter().filter_map(|p| p.as_deref());
-        for paint in rows(n).filter(|i| i.visible()).map(AppearanceItem::paint).chain(characters).chain(extras) {
+        let own = rows(n).filter(|i| i.visible() && counts(i.opacity())).map(AppearanceItem::paint);
+        for paint in own.chain(characters.flatten()).chain(extras) {
             if let Paint::Pattern { pattern, .. } = paint {
                 names.insert(pattern.clone());
             }
         }
-    }
+    };
     let mut names = BTreeSet::new();
     add(n, &mut names);
     if let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind
@@ -218,10 +223,10 @@ fn shows_part(art: &Node, path: &[u32]) -> bool {
     (1..=path.len()).all(|end| part(end).is_some_and(|n| n.visible))
 }
 
-/// The strokes of `n` that name a brush.
+/// The shown strokes of `n` that name a brush.
 pub(super) fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     rows(n).filter_map(|i| match i {
-        AppearanceItem::Stroke(st) if st.brush.is_some() => Some(st),
+        AppearanceItem::Stroke(st) if st.visible && st.brush.is_some() => Some(st),
         _ => None,
     })
 }
@@ -580,13 +585,26 @@ mod tests {
             let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
             let change = SymbolOverride { path: vec![0, 0], stroke: Some(tiles("Black")), ..Default::default() };
             instance.extras_mut().symbol_overrides.push(change);
-            drawn_patterns(&instance, |_| Some(&art)).into_iter().collect::<Vec<_>>()
+            drawn_patterns(&instance, true, |_| Some(&art)).into_iter().collect::<Vec<_>>()
         };
         let both = ["Black", "Yellow"];
         assert_eq!(drawn(true, true, true), both);
         assert_eq!(drawn(false, true, true), both);
         assert_eq!(drawn(true, false, true), [""; 0]);
         assert_eq!(drawn(true, true, false), [""; 0]);
+    }
+
+    /// An object draws with no pattern of a hidden row.
+    #[test]
+    fn an_object_draws_with_the_patterns_of_shown_rows() {
+        let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+        for (shown, drawn) in [(true, vec!["Fill", "Stroke"]), (false, vec!["Stroke"])] {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Fill"), tiles("Stroke"), 1.0));
+            path.appearance.fill_mut().unwrap().visible = shown;
+            let names: Vec<_> = drawn_patterns(&path, true, |_| None).into_iter().collect();
+            assert_eq!(names, drawn, "fill shown: {shown}");
+        }
     }
 
     fn place(doc: &mut Document, key: &str, file: Document, art: Node) -> Node {
@@ -708,6 +726,30 @@ mod tests {
 
         override_opacity_only(&mut doc, &[], 0.0);
         assert!(overprinting_tiles(&doc).is_none(), "no instance shows the stroke");
+    }
+
+    /// A hidden overprinting stroke makes no copy of a pattern in the art of its brush, beside a shown stroke of
+    /// another brush too.
+    #[test]
+    fn a_hidden_stroke_makes_no_copies_for_its_brush() {
+        let stroke = |brush: &str, visible: bool| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            (stroke.brush, stroke.overprint, stroke.visible) = (Some(brush.into()), true, visible);
+            AppearanceItem::Stroke(stroke)
+        };
+        let stamp = |name: &str, paint: Paint| {
+            let art = square(Rect::new(0.0, 0.0, 10.0, 10.0), paint, false);
+            Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }
+        };
+        for (case, visible, want) in [("shown", true, vec!["Art"]), ("hidden", false, vec![])] {
+            let look = Appearance { items: vec![stroke("Plain", true), stroke("Stamp", visible)], ..Appearance::default() };
+            let mut doc = pattern_instance_doc(square(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::None, false));
+            let line = Node::path(doc.alloc_id(), shapes::line((0.0, 20.0).into(), (40.0, 20.0).into()), look);
+            store(&mut doc, &[stamp("Stamp", pattern_paint("Art")), stamp("Plain", Paint::solid(Color::BLACK))]);
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            let copied = overprinting_tiles(&doc).map(|(_, tiles)| tiles.patterns.into_keys().collect::<Vec<_>>());
+            assert_eq!(copied.unwrap_or_default(), want, "a {case} stroke");
+        }
     }
 
     #[test]

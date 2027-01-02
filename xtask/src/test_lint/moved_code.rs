@@ -933,6 +933,21 @@ mod tests {
         }
     }
 
+    /// `dropped-reply` reads the function that starts the work in another crate, which the change leaves alone.
+    #[test]
+    fn a_lost_reply_counts_where_it_is_new_and_not_where_it_moved() {
+        let start = ("crates/ui-egui/src/placing.rs", "pub fn spawn(app: &mut App) -> Value {\n    json!({ \"background\": true })\n}\n");
+        let (a, b) = ("crates/ui-dialogs/src/links.rs", "crates/ui-dialogs/src/rows.rs");
+        let lost = "fn run(app: &mut App) -> Value {\n    let _ = placing::spawn(app);\n    Value::Null\n}\n";
+        let found = |base: &[(&str, &str)], work: &[(&str, &str)]| {
+            let (base, work) = ([&[start], base].concat(), [&[start], work].concat());
+            since(&base, &work).into_iter().filter(|(.., rule)| *rule == "dropped-reply").map(|(path, line, _)| (path, line)).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&[(a, OTHER)], &[(a, OTHER), (b, lost)]), [(b.to_owned(), 2)], "new code");
+        assert_eq!(found(&[(a, lost)], &[(a, &format!("{lost}\n{OTHER}"))]), [], "on a line that did not change");
+        assert_eq!(found(&[(a, lost)], &[(b, lost)]), [], "to another file");
+    }
+
     #[test]
     fn a_plug_in_test_that_moved_counts_only_when_it_gets_less_time() {
         let test = "#[test]\nfn t() {\n    assert_eq!(load(json!({\"kind\": \"tool\"})), 1);\n}\n";

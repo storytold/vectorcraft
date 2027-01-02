@@ -1201,16 +1201,29 @@ fn file_try(p: &PlacedDocument) -> FileTry {
     (p.key.clone(), p.link.path.clone(), p.link.hash.clone())
 }
 
+/// A fingerprint of `of`, for records that would take much room with the names in them.
+fn print_of(of: impl Hash) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    of.hash(&mut hash);
+    hash.finish()
+}
+
+/// [`print_of`] a [`FileTry`] of `p`.
+fn file_try_print(p: &PlacedDocument) -> u64 {
+    print_of((&p.key, &p.link.path, &p.link.hash))
+}
+
 /// The output being made on this thread ([`OutputReads`]).
 #[derive(Clone)]
 pub(crate) struct OutputTries {
     /// [`output_reads`].
     number: u64,
-    /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
-    failed: HashSet<FileTry>,
-    /// [`path_failed_for_output`], up to [`MAX_UNREADABLE`].
-    paths: HashMap<String, u64>,
-    /// [`path_hash_for_output`], up to [`MAX_UNREADABLE`].
+    /// The files that could not be read again for it, each by its [`file_try_print`]. The files that the
+    /// document places are the limit of it.
+    failed: HashSet<u64>,
+    /// [`path_failed_for_output`], by the [`print_of`] each path. The links of the document are the limit of it.
+    paths: HashMap<u64, u64>,
+    /// [`path_hash_for_output`], up to [`MAX_UNREADABLE`]. The file of a path past that is read again.
     hashes: HashMap<String, (u64, String)>,
 }
 
@@ -1299,16 +1312,14 @@ pub fn skips_known_files() -> bool {
 
 /// Whether `p`'s file could not be read again for the output being made on this thread.
 fn failed_for_output(p: &PlacedDocument) -> bool {
-    OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
+    OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try_print(p))))
 }
 
 /// Note that `p`'s file could not be read again for the output being made on this thread.
 fn note_failed_for_output(p: &PlacedDocument) {
     OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.failed.len() < MAX_UNREADABLE
-        {
-            output.failed.insert(file_try(p));
+        if let Some(output) = output {
+            output.failed.insert(file_try_print(p));
         }
     });
 }
@@ -1316,17 +1327,15 @@ fn note_failed_for_output(p: &PlacedDocument) {
 /// The size limit that [`note_path_failed_for_output`] was given for `path`, when nothing could be read
 /// there for the output being made on this thread ([`OutputReads`]).
 pub fn path_failed_for_output(path: &str) -> Option<u64> {
-    OUTPUT.with_borrow(|output| output.as_ref()?.paths.get(path).copied())
+    OUTPUT.with_borrow(|output| output.as_ref()?.paths.get(&print_of(path)).copied())
 }
 
 /// Note that no file of up to `most` bytes could be read at `path` for the output being made on this
 /// thread.
 pub fn note_path_failed_for_output(path: &str, most: u64) {
     OUTPUT.with_borrow_mut(|output| {
-        if let Some(output) = output
-            && output.paths.len() < MAX_UNREADABLE
-        {
-            output.paths.insert(path.to_owned(), most);
+        if let Some(output) = output {
+            output.paths.insert(print_of(path), most);
         }
     });
 }
@@ -1373,9 +1382,7 @@ struct UnreadableFiles {
 impl UnreadableFiles {
     /// The fingerprint of file `key` at `path` in [`Self::more`].
     fn print(key: &str, path: &str) -> u64 {
-        let mut hash = std::hash::DefaultHasher::new();
-        (key, path).hash(&mut hash);
-        hash.finish()
+        print_of((key, path))
     }
 
     /// Whether file `key` could not be read at `path`.
@@ -1540,6 +1547,8 @@ pub fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob, waits: impl FnOnce()) 
     let Some(bytes) = bytes else {
         // A path that this caller may not read tells nothing of the file.
         if may_read(&p.link.path) && !crate::cancel::is_cancelled() {
+            // The output of this caller does not try the file again, also when another reader tried it.
+            note_failed_for_output(p);
             // Set once: each caller has a turn of its own.
             let _ = turn.unread.set(missing);
         }
@@ -3424,6 +3433,28 @@ fn kept_read_for(key: &str, p: Option<&PlacedDocument>) -> Option<KeptRead> {
         let mut last = |preview: bool| [Some(key), plain.as_deref()].into_iter().flatten().find_map(|key| cache.last(key, preview, p));
         last(false).or_else(|| last(true))
     })
+}
+
+/// The reads of the files placed in `doc`, by key, without reading a file: those prepared with `doc`
+/// ([`Document::keep_placed_read`]), else the kept ones. When `doc` has the resources of a placed file,
+/// `file` is the key and the art of that file, and the files placed in it have the keys of nested files
+/// ([`name_within`]).
+pub(crate) fn reads_at_hand(doc: &Document, file: Option<(&str, &Arc<Node>)>) -> BTreeMap<String, Arc<ReadDocument>> {
+    let full_key = |key: &str| file.map_or_else(|| key.to_owned(), |(outer, _)| name_within(&prefix(outer), key));
+    let mut reads: BTreeMap<String, Arc<ReadDocument>> = doc.prepared_placed.iter().map(|(key, read)| (full_key(key), read.clone())).collect();
+    for root in roots(doc).chain(file.map(|(_, art)| art)) {
+        walk_all(root, &mut |n| {
+            let NodeKind::PlacedDocument(p) = &n.kind else { return };
+            let key = full_key(&p.key);
+            if reads.contains_key(&key) {
+                return;
+            }
+            if let Some(kept) = kept_read_for(&key, Some(p)).or_else(|| kept_read_for(&p.key, Some(p))) {
+                reads.insert(key, kept.read);
+            }
+        });
+    }
+    reads
 }
 
 impl Document {
@@ -6684,6 +6715,45 @@ pub(crate) mod tests {
         assert_eq!(scan_tries(key), 1, "another path is tried");
         assert!(!read(&missing));
         assert_eq!(scan_tries(key), 2, "a caller that waited for none tries it");
+    }
+
+    /// An output whose caller waited for a reader that could not find the file does not try the file again
+    /// by itself. The next output does.
+    #[test]
+    fn an_output_keeps_the_failed_read_of_another_caller() {
+        set_file_reader(read_scan_files_again);
+        let key = "scan-gone-told";
+        let reads = || {
+            let _output = OutputReads::begin();
+            let waited = read_in_turn(&placed(key), &preview_only(), || {}).is_some();
+            (waited, full_bytes(&placed(key), &preview_only()).is_some())
+        };
+        let tell = |turn: ReadTurn| {
+            let _ = turn.unread.set(Unread::File(file_try(&placed(key))));
+            None
+        };
+        assert_eq!(while_waiting(key, reads, tell), ((false, false), true));
+        assert_eq!(scan_tries(key), 0, "the reader it waited for tried the path");
+        assert_eq!(reads(), (false, false));
+        assert_eq!(scan_tries(key), 1, "the next output tries it once");
+    }
+
+    /// An output remembers each file and path that it could not read, also past the number that
+    /// [`UnreadableFiles`] holds by name.
+    #[test]
+    fn an_output_remembers_every_file_it_could_not_read() {
+        let file = |i: usize| placed(&format!("output-gone-{i}"));
+        let path = |i: usize| format!("/art/output-gone-{i}.png");
+        let _output = OutputReads::begin();
+        for i in 0..=MAX_UNREADABLE {
+            note_failed_for_output(&file(i));
+            note_path_failed_for_output(&path(i), i as u64);
+        }
+        let files = (0..=MAX_UNREADABLE).filter(|i| failed_for_output(&file(*i))).count();
+        let paths = (0..=MAX_UNREADABLE).filter(|i| path_failed_for_output(&path(*i)) == Some(*i as u64)).count();
+        assert_eq!((files, paths), (MAX_UNREADABLE + 1, MAX_UNREADABLE + 1));
+        let next = MAX_UNREADABLE + 1;
+        assert_eq!((failed_for_output(&file(next)), path_failed_for_output(&path(next))), (false, None), "not tried yet");
     }
 
     /// A caller that waits for a read stops waiting when the work around it is canceled.

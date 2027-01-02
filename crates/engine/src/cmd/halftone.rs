@@ -225,10 +225,11 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| st.doc.node(*id))
         .filter_map(|n| {
-            needs_drawn_bounds(&symbols, n, false)
-                .then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n))
-                .flatten()
-                .or_else(|| n.visual_bounds_with(&symbols))
+            needs_drawn_bounds(&symbols, n, false).then(|| vectorcraft_render::drawn_bounds_with_brush_art(&st.doc, n)).flatten().or_else(|| {
+                // The dots are made of the facets of a Vector Bevel, which can go past the object.
+                let facets = effects::vector_bevel::beveled_object(&st.doc, n);
+                facets.as_ref().unwrap_or(n).visual_bounds_with(&symbols)
+            })
         })
         .reduce(|a, b| a.union(b))
         .ok_or_else(|| bad(C, "the selection has no bounds"))?;

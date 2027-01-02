@@ -2083,8 +2083,9 @@ write root. The command does not change the document, and it is not available in
 (`ref/resource`), ranked by prefix and then by substring, capped at 100 values with `total` and
 `hasMore`. The values are read from the live catalogues, so they follow the app: `formats` suggests
 what the engine writes, `preset` the Image Trace presets, `effect` the effect ids, `{id}` the layer
-and object ids in the document, `{name}` its swatch names. An unknown reference comes back empty
-rather than as an error, since a completion is asked for mid-typing.
+and object ids in the document, `{name}` its swatch names. An unknown reference, or an
+`argument` whose `name` or `value` is not text, comes back empty rather than as an error, since a
+completion is asked for mid-typing.
 
 ### Logging
 
@@ -3918,6 +3919,9 @@ its own, so a closed path stays closed and a shape smaller than one step keeps i
 file and saving it again does not bring back the dropped digits. The embedded preview and the PDF that `pdfCompatible: true` adds show the rounded paths. Without `precision` a save writes the coordinates exactly, and Save does not remember it. A `.ai` file ignores
 `precision`. A save first writes and flushes a temporary file, then renames it over the destination or copies the complete
 content into the destination. The copy path keeps a flushed copy of any existing content before overwriting it.
+When a process that ended in a save left files at the names of these files, the save takes the next free name, and the files stay.
+After 100 taken names the save writes its temporary file in the system's temporary folder and copies the content to the destination.
+It fails when that folder has no free name either.
 A failure during that copy reports the locations of the new content and any saved original.
 Only the images the document uses are written, and document keys written by a newer version are kept.
 On Unix, a save flushes the destination directory after writing or replacing the file. If that flush fails,
@@ -4082,7 +4086,8 @@ are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets
 `document.exportForScreens` with `selection`,
 `layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
 editing. With `selectedOnly`, export starts with the document's artboards and all its slices. The format's
-artboard options apply the same way as for the whole document.
+artboard options apply the same way as for the whole document. While an opacity mask or a symbol is edited, these
+exports can write the objects on its editing layer. An export of the whole document or its artboards leaves that layer out.
 
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. With `format` omitted, Export As opens on PNG if the plug-in
@@ -4172,7 +4177,10 @@ PDF files take the Save PDF dialog's options: `preset`, `standard`, `compatibili
 documents every field). `document.exportPdf` and `export` (format `pdf`, the options in `options`) return `warnings`:
 features approximated or left out, then options accepted but not applied yet. An image whose pixel data can't be
 decoded (a PNG cut short) is left out of the pages, and `warnings` holds the note "an image couldn't be decoded and
-is missing from the picture" once, as raster exports give it; `.ai` saves and `file.print` do the same. A standard with a
+is missing from the picture" once, as raster exports give it; `.ai` saves and `file.print` do the same. Where a size limit
+makes the image of a raster effect coarser than asked for, the `warnings` of PDF, SVG and metafile exports and of `file.print`
+name the object by its id, its name in parentheses and, for an object of a placed file, the file's name in brackets, as in
+`raster effects on object 7 (Logo) [map.ai]: requested 300.0 ppi, achieved 72.0 ppi due to the 64 million pixel cap`. A standard with a
 PDF version it doesn't allow is refused (PDF/A-2b at 1.3 or 2.0, PDF/X-4 above 1.6, PDF/X-1a and PDF/X-3 above 1.4);
 choosing a standard without giving `compatibility` sets its version (PDF 1.3 for PDF/X-1a and PDF/X-3).
 A `security` password encrypts the file (RC4 40-bit at PDF 1.3, RC4 128-bit at 1.4–1.5, AES-128 at 1.6, AES-256 at
@@ -4233,6 +4241,11 @@ or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that te
 most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
 written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
 or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
+The text of a tagged paragraph has its word breaks in it (ISO 32000-1, 14.8.2.5): a space follows a word that only a
+line break, a paragraph break or a tab sets apart from the next one, and a list marker. The hyphen that the layout adds
+where a line breaks a word is read as a soft hyphen (U+00AD, 14.8.2.2.3), and a typed hyphen stays a hyphen. When a
+font has no space to write there, `/ActualText` spells the paragraph out. A file without tags has none of these.
+On import, a visible hyphen whose `/ActualText` is a single soft hyphen stays a visible hyphen.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. `pdf.preset.import` ignores a `tagged` in the file, and `pdf.preset.export` writes none. The Save PDF dialog has no control for it, but writes the tags it is
@@ -10176,6 +10189,12 @@ a plain group with masks, so that its elements blend with the art below it, when
 - the masks stay within the limits above on elements, shapes and nesting, and none has to go around several elements of
   which one blends.
 
+A knockout group without its mark is written this way too inside the filter of a raster effect, such as a drop shadow,
+inside an opacity mask, or when it is a clipping group. When the file is opened, its elements then blend with the group's
+shadow, also with Isolate Blending on, or with the art below the masked or clipping group when Isolate Blending is off.
+A clipping group whose clipping path has a visible fill has no such mark. SVG viewers isolate all of these groups. The
+export reports the blend modes that a group with Isolate Blending off loses there.
+
 An object with an opacity mask has its blend mode written on the mask's group. When that is Normal and the object isn't
 isolated, the group gets the blend mode of the only fill or stroke that a path or compound path paints, if neither the
 object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
@@ -10383,9 +10402,9 @@ The key guide goes when it leaves the selection or no object is left selected, a
 It returns `{key}`, the key object's id or null, with `guide`, the key guide's index, when a guide is the key.
 `document.inspect` (the `inspect_document` tool) reports the key object as `key`, null without one, and the key guide as `keyGuide`.
 
-`object.transformEachByKey {on?}` turns the Control bar's Transform Each switch on or off (without `on`, the other way) and returns `{on}`.
+`object.transformEachByKey {on?}` turns the Transform Each switch of the Control bar, the Transform panel and the Properties panel on or off (without `on`, the other way) and returns `{on}`.
 An `on` value that is not true or false is an error. The switch is off by default, is saved with the preferences as `transformKeyObjectEach`, and records no undo step. `prefs.set` sets it too, and `prefs.reset` of General or of every category turns it off. Plug-ins cannot call the command.
-The Control bar's Object Options group shows the switch when the selection has at least two whole objects at the outermost selected level, no selected anchor points or ruler guides, and a key object with bounds at that level.
+The Control bar's Object Options group shows the switch as an icon, and the Transform panel and the Transform section of the Properties panel show it as a check box, when the selection has at least two whole objects at the outermost selected level, no selected anchor points or ruler guides, and a key object with bounds at that level.
 While the switch is on, the Selection tool draws its bounding box and handles around the key object, and the Rotate, Scale, Shear and Reflect tools start from the key object's box, with its center as the default reference point.
 A reference point set in one of these tools with a click or a drag takes the place of that center, so a later drag with the tool transforms the key object about it. With the `reflectDragDrawsAxis` preference on, a Reflect drag reflects the key object across the line it draws instead. Each other object still transforms about its own center.
 Their drags send `keyObjectEach: true` with `object.transform` or `object.setBounds`: the key object takes the transform, and each other selected object scales, turns, slants or reflects as much about the center of its own bounding box, where the canvas shows it.
@@ -13161,7 +13180,8 @@ already walks Image Trace. Short agent entry points:
   paint, and no undo step is recorded. A null `ids` or `id` counts as left out. The journal records each of these
   commands with `defaultsOnly: true`, and it records `library.use` with a color, gradient or pattern and
   `swatch.library.add` with `apply` the same way. A replay of the entry, or the same params sent with any tool active, changes
-  only the defaults. `defaultsOnly` is a bool, and it is refused together with `ids`, `id` or an appearance `item` (`library.use` takes
+  only the defaults. A saved step (of the journal or an action) without `defaultsOnly: true` and without a target changes
+  the selection when it is replayed, also while the bucket or the Shape Builder is active. `defaultsOnly` is a bool, and it is refused together with `ids`, `id` or an appearance `item` (`library.use` takes
   `item` as the library item to apply, which stays valid), and in `stroke.setAdvanced` together with `brush`. While the bucket is active, `defaultsOnly: false` without a target is
   journaled as `true`. A preview with `defaultsOnly: true` starts from the defaults the interaction began with, and
   canceling the interaction puts them back, also after a later preview without `defaultsOnly`. The Stroke panel's other options
@@ -15372,8 +15392,27 @@ opacity mask, a brush or a line of type, or with effects, paint or text wrap opt
 in it that it changes. It also counts in a symbol that a 3D effect maps onto a surface. Art at 0% opacity in a placed document counts as other see-through art there does. An object with text wrap options in
 a group counts too, and so does art in a group with those options. Guides in `ids` are left alone, and
 the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
-white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
+white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus an image of each separate area where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
+Areas share one image when their images would overlap, with the pixel or so that each image reaches past its area. A group
+has at most 256 images, and fewer when it has more than 16,384 shapes. Areas that lie near each other share an image when
+there would be more.
+An opaque object of the group can keep its outline, its paint and its place among the regions when no transparency above it
+touches it. It is a path without effects or an opacity mask whose fills together give one opaque flat color or gradient.
+At least one of these fills is 100% opaque and in Normal blend mode, and so are the path and the groups around it.
+Objects that touch each other where one clipping path cuts them are divided into regions, so the edge along that path
+looks as before. When regions can't be worked out with them, those objects keep their outlines too. Objects keep their
+outlines in a group that holds such an object apart from all transparency, that needs an image, or that has more shapes
+or regions than the balance allows. With a `balance` of 100 or `clipComplexRegions`, the threshold is 4,096 shapes.
+An object that a clipping path cuts, or that has an even-odd fill and is no rectangle, needs path operations for its own
+outline. The objects of a group share a limit of 2,097,152 path anchors for these operations. An object that would go past
+what is left of the limit, or whose operation fails, is divided into regions, also when no transparency touches it.
+The solid fills of a path count as one shape, together with its linear or radial gradient fill when it has only one.
+Each other fill and each stroke that paints is a shape of its own, as is a shape that leaves text wrap geometry or
+erases art.
+In other groups, in a block of type, and in a group where it takes too much work to find out which objects touch,
+opaque objects are divided into regions as well. The whole group can become one image, with the opaque objects apart from
+its transparency, when the area of an image can't be cut out of the outline of an opaque object under it.
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
 gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
 along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
@@ -15397,8 +15436,8 @@ ink's name. The rest is VectorCraft's own rule. Those files and jobs keep the sp
 discard overprints too, and with `overprints: "simulate"` the colors are process inks. The colors are also process inks,
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
-gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+gradient mixed around the hue wheel, and in these images: those that `object.flattenTransparency` itself makes, those
+where more than 28 spot inks print or whose objects use more than 128, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
 placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
 than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
 objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
@@ -15409,15 +15448,16 @@ the image has a color profile of its own, has plates that can't be read, holds m
 takes more than 2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in. An image that can't be
 decoded at all is left out with the warning for that alone. An image in the art of an opacity mask is written in its
 composite colors, whose brightness masks, without a warning.
-A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
-the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
-image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
+A region and an image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
+the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and an
+image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of an image, on an
 edge it shares with an opaque region, the pixel holds none of the paper that antialiasing each of them leaves.
 Where nothing is extended, such a viewer can still draw a light line along a shared edge. Nothing is extended under
-regions that overprint or keep alpha, into that margin, or from one line of type under another. With
-`clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
-area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
-output limits over the larger area, or when the group is so complex that the work limit for it is reached.
+regions that overprint or keep alpha, into that margin, or from one line of type under another. An image ends at the
+edge of a region that keeps alpha. An opaque object that keeps its outline is not extended, and nothing is extended
+under it. With `clipComplexRegions: false`, an image is extended only when no region beside it overprints or keeps
+alpha. An area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would
+exceed the output limits over the larger area, or when the group is so complex that the work limit for it is reached.
 A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
 art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
@@ -15560,8 +15600,11 @@ Flattener Preview counts such an image among the transparent objects. After Flat
 opaque, the canvas still shows the art below its white pixels while Overprint Preview is off, as it did before;
 Overprint Preview, Separations Preview, printing and exports, PNG and other raster exports included, draw it opaque. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
-rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
-that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
+rasterized whole. When a group becomes several images, they have at most 64 million pixels together. `balance: 0` rasterizes everything.
+With any other balance below 100, transparent objects whose bounds meet, directly or through others, make one area, and
+an area that splits the art into more than 10^(`balance` / 20) regions (5,623 with a `balance` of 75) becomes an image.
+So does an area whose regions can't be worked out. With `clipComplexRegions`, and in a group with objects that type runs
+around, the whole group becomes one image then. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
 the command retries failed outlines without 0% opacity stroke rows that have no visible effects, provided
 the object has no visible effect of its own or visible plug-in effect on a visible fill or stroke.
 It does not retry when a visible fill has an Outline Stroke effect and leaving the rows out would change the
@@ -16805,8 +16848,9 @@ paint and edits only that default. When previewing either form, it reads the def
 interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of the first object that
 `paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
 The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
-it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
-the source if it isn't.
+it reads the paint behind the proxy. A saved step of that form reads the paint of the selection, whatever tool is
+active. One recorded on type paths reads the gradient that the text frame at the same place in the selection has in the
+sampled row, else that of the first selected text frame that has one in the edited row. In each case the source paint must be a gradient, and the error identifies the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
@@ -17431,7 +17475,7 @@ the group around it without it, and exports that flatten transparency leave it o
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
-complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
+complex regions (areas that the raster/vector balance turns into images, and areas whose regions can't be worked out), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
 `id`. Generated Repeat copies include bounds alone. For `transparentObjects` and `allAffected`, a clipping layer that
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
@@ -17875,6 +17919,15 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
+So is a scaled, turned or mirrored instance whose symbol holds a placed document, so that the document's effects and
+stroke weights have the size that they have on the canvas.
+SVG and SVGZ export write symbols nested up to 49 deep in one another, with a warning when deeper ones are left out. The
+limit is 9 in the web app, which opens less deeply nested files. It is also 9 where the file could otherwise not be
+opened again, because the filters, masks and groups in the symbols nest it too deep, the symbols add up to too many
+objects, or reading the patterns, masks and filters of every copy takes too much work. When 9 levels are also too many
+for that, the export keeps the deeper symbols and warns that VectorCraft can't open the file. Inline graphics are
+written up to 8 deep in the type of one another's art. Deeper ones are left out, with the warning "symbols nested too
+deep in one another are left out".
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
@@ -25996,9 +26049,29 @@ the art give none, nor does art that clip groups and clipping layers without eff
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
 
-PostScript separations (`output.mode: "separations"`) make the plate of each ink first and flatten each plate by itself,
-so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
-the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
+PostScript separations (`output.mode: "separations"`) make the plates first and flatten their transparency after that, so
+see-through spot art stays on the plate of its ink. When process plates need transparency flattening and can share it,
+the plates of cyan, magenta, yellow and black are made from one CMYK page that is flattened once. Hue, Saturation, Color
+and Luminosity then blend these inks as they do in a CMYK document. When there is no transparency to flatten, each plate
+takes the outline options on its own. The plate of each spot ink is flattened by itself. When there is transparency and
+any of the following applies, the process plates are flattened one by one and these four modes blend each ink alone.
+`file.print` warns of it when printed art uses one of these modes in an object, a fill, a stroke, or a shadow or glow
+that paints:
+
+- The document holds an overprint (also one that `output.overprintBlack` adds), a gradient with a method other than
+  Classic, an image with plates of its own, a CMYK image with transparency, a brush with live effects in its art, or a
+  mesh with live effects that mixes a spot ink with another color. Symbols, patterns and brushes that no art uses count.
+- The document holds an opacity mask, and the job converts colors with another profile or intent than the document.
+- The document holds an RGB or grayscale image, and the document's RGB space is not sRGB or the CMYK space of the job is
+  Device CMYK.
+- The document holds an RGB or grayscale image that has transparency, but whose pixels are all fully clear or opaque
+  when their alpha is rounded to 8 bits.
+- The document holds a CMYK image whose ink amounts the job has to convert and can't read, or an opaque RGB or grayscale
+  image that can be read but has too many pixels to store in ink amounts.
+- The preset preserves alpha, or flattening makes an image that can't be stored in ink amounts.
+
+A preset with `preserveOverprints: false` drops the overprints of the art, that of brushes included;
+`output.overprintBlack` still makes solid black overprint.
 
 With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
 paints and colorized images in its brush art. PostScript separations do too, also in the art of a placed file that the
@@ -26766,15 +26839,18 @@ cut to the last, with the head-up moves, the media's edges, the path count, leng
 of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
-still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
-and media size last used with it. A `ui.dialog.set` request keeps the tool settings it gives with the machine; send
-the machine and its tool settings in the same `fields` list, since a later request that chooses another machine before
+still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings,
+the media size and, in the desktop app, the connection last used with it. A `ui.dialog.set` request keeps the settings it gives with the machine; send
+the machine and its settings in the same `fields` list, since a later request that chooses another machine before
 the dialog is next drawn loads that machine's settings over the ones an earlier request gave. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
 keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
 things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
 allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
 first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
-preferences, the tool settings and media size under the machine.
+preferences, the tool settings, the media size and the connection under the machine. OK and Dry Run by a control or MCP
+request leave the machine that Cut opens with and the remembered connection as they were, so a request does not change
+where the person's next Send goes after the dialog is opened again. A remembered USB cutter is chosen again only when a
+cutter of the same name is listed at its USB location; otherwise `usbDevice` is `first`.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
@@ -26797,23 +26873,45 @@ has been answered up to the reply's end mark (ETX); a reply cut off by a read th
 that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
 query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
 input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
-marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds,
-or a `serial` port's sending of what it holds queued that takes more than 30 seconds past the time those bytes take
-at the port's speed, fails the send, but the system may still finish that open or
+marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds
+fails the send, but the system may still finish that open or
 write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
+Over `usb`, `serial` and `network` a send has no time limit while the connection is up: a plotter takes data only as
+fast as it cuts, and none while it is paused. When it has taken nothing for about 5 seconds, the dialog says that it
+may be paused or busy with a long cut, and the send goes on once it takes data again. When the system reports that the
+connection is broken, the send ends with the reason. The wait for a Silhouette machine to report ready has a limit, also
+while it looks for registration marks: after 600 reads of its status without that report, the send fails. A `network` send asks the system for a 16 KB send buffer, so the
+progress follows the plotter closely. After the last byte it ends its side of the connection, then reads and drops what
+the plotter sends until the plotter closes its side. This wait has no time limit. Stop Waiting ends it, and so does a
+plotter that sends 1 MB without closing its side. The connection is then closed, and what the plotter has not taken by then can be lost. The result then says that the plotter has not confirmed that it
+took all the bytes and that the blade may still be down, as it does when the plotter closed its side before the end of the job. Write Panel Settings over
+`network` says when the cutter has not confirmed the settings.
+`address` takes a name, an IPv4 address of four numbers, or an IPv6 address, which stands in brackets when a port
+follows; `tcp://` before it is left out. Any other address is refused before anything is opened. When a name was given,
+the dialog also shows the address it is connected to. An error names the address, and says what to check when the
+plotter refuses the connection or cannot be reached.
+In the Flatpak app, `usb` and `serial` cannot be opened, and the error says to use `network`.
 A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
 connection open to is refused until that connection closes.
-Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each 1,000-byte piece, each
-status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
-cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
-cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
+Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each piece of at
+most 1,000 bytes, about ten times a second while the plotter takes nothing, and before each
+status query and each read of a reply, and sends no more of the job after the first check that finds the cancel. When a
+part of the job has gone out, it then sends the rest of the command that was begun and the commands that lift the head,
+so the blade lifts once the plotter has cut what it received. While the plotter takes this end, or the end of a whole
+job, the button is Stop Waiting: it closes the connection, and the dialog then says that the blade may still be down.
+Write Panel Settings finishes the settings it has begun, and has a Stop Waiting button too. It also ends by itself when
+the plotter takes nothing for about 30 seconds: the dialog then says that the plotter may have received part of the
+settings, or, when none went out, that it takes no data. The dialog shows the address, serial port or chosen USB cutter the job goes to, and reports the bytes sent (for a `file`, the bytes written to it) or why the send
 stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
 job goes out, Export Cut File (OK) is refused and the dialog stays open, and opening Cut again leaves the dialog and
-its send as they are. Closing the dialog asks the send to stop.
-The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
-send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
+its send as they are. Closing the dialog cancels the send in the same way, and waits for the plotter for 10 minutes at
+most. The status line gives the bytes sent when the dialog closed, and how the send ended once it has. When Cut is
+opened again before that, it names the earlier job and has a Stop Waiting button for it. Quit cancels a send too, once
+the questions about unsaved changes are answered, and waits until it has ended; Quit Without Waiting does not wait. A Quit
+that is canceled at such a question leaves the send as it is. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
-dry-run and export a cut job but not run a machine.
+dry-run and export a cut job but not run a machine. When a control or MCP request changes the machine or the connection
+in the open dialog, the dialog says so and names the destination until the person changes one of them.
 
 ### Paired print and cut PDFs
 
@@ -27450,7 +27548,8 @@ With `rasterize: true`, art that CSS can't describe exactly and that paints noth
 its box without a picture, and `warnings` says so. Art that CSS can describe keeps its own properties, without that
 warning, also when its clips hide it.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
-`skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
+`skipped`). `css.generate` does the same for the whole document. It and `css.export {scope: "all"}` leave out the layer
+of an opacity mask or a symbol that is being edited. `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With
 `rasterize`, an object that holds no art, such as an instance of a symbol with only template art, gets no rule, and is
 an error when no other object has one. A path without a fill or stroke, also as a clipping path, has a box and keeps its
@@ -29028,13 +29127,19 @@ mean square distance of its sampled outline points from their center), is at mos
 tolerance: an outline simplified, a curve split in two, or contours in another order, start or direction. The tolerance
 and this measure are VectorCraft's own. When glyphs of several fonts match, exactly or nearly, each shape is set in
 the font, of those it matches, that the most selected shapes match, and among fonts that as many shapes match, in the
-one whose glyphs fit those shapes closest in all, even when another font has a glyph closer to that one shape. A shape
+one whose glyphs fit those shapes closest in all, even when another font has a glyph closer to that one shape. A bar, a
+dot or another shape of one contour that fills at least 90% of its convex hull does not count among those shapes when it
+matches nearly. A shape
 that has no match in the font most shapes match is set in the first of its own fonts in that order, so one selection
-can become type in several fonts. A near-matched glyph may
-differ from its line by the tolerance in size, turn and place; an exact glyph keeps the exact limits unless the line's first glyph, whose size and turn the line takes, is
-a near match. The line also splits before a near-matched glyph, or a glyph of a line whose first glyph is one, that
-the type would draw further from its shape than the tolerance by the same measure (its own leftover distance together
-with the change of size and turn) or with its center further away than its origin may be. Each entry of `fonts` in the result has a `score`, from 1 when every glyph of the line is exact down to 0
+can become type in several fonts. A near-matched shape that continues the line before it is set in the font of that
+line, as described below. A near-matched glyph may differ from its line by the tolerance in size, turn and place; an exact
+glyph keeps the exact limits unless the line's first glyph is a near match. A line takes its size, turn and baseline from
+its first glyph when that is an exact match, and otherwise from the mean over its glyphs, each weighted by the square of
+its outline spread, so a bullet or a period at its start has little effect. Combining marks do not count. The line
+also splits before a near-matched glyph, or a glyph of a line whose first glyph is one, that the type would draw further
+from its shape than the tolerance by the same measure (its own leftover distance together with the change of size and
+turn) or with its center further away than its origin may be. Each entry of `fonts` in the
+result has a `score`, from 1 when every glyph of the line is exact down to 0
 at a leftover distance of 0.05. A compound path that holds several
 glyphs, such as a word made into one compound path, is split into groups of contours (a contour with the contours
 inside it) in path order, and runs of up to three groups are matched, the longest first among those after which the
@@ -29056,13 +29161,82 @@ shortest runs is checked, then the other complete splits in order, up to 32 spli
 for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split this way, but can be read as united letters (below). A compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
-proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
+proportion (the outline's spread over its length, its area over the square of its length, and the share of the length
+that each contour has); glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
 outline and are fitted once. Each near-match lookup for a shape has a work budget of 50 million point comparisons. All
 near-match lookups in an index share a budget of 2 billion. Ranking a glyph by proportion counts as one comparison
 per contour plus one. Comparing its outline with one of up to four others that hash alike counts as one per outline
 element. The last check, of how far a fitted glyph's outline lies from the shape's, is not counted. The search leaves
 out glyphs it has yet to rank or compare when a budget runs out. The 256 outlines and the 50 million comparisons only
 bound how many of the closest glyphs one lookup tries, so reaching either does not set `truncated`.
+
+A near-matched shape after a line becomes the glyph of the line's font that continues the line and has the smallest sum
+of the squares of these distances:
+
+- its leftover distance;
+- its differences from the line in size (as a share of the line's size), in turn (in radians) and in height over the
+  baseline (as a share of the type size);
+- a quarter of the tolerance for a character of Basic Latin that is no letter or digit, and half of it for a character
+  outside Basic Latin. A letter of another script does not have this distance when a shape matches characters of that
+  script alone.
+
+A glyph continues the line when it meets two conditions. Drawn at the size and turn of the line, it stays within the
+tolerance of the shape, with its own leftover distance and the change of size and turn taken together. It also starts
+at most 1% of the type size plus the tolerance above or below the baseline, and at most 5% of the size. A combining mark
+may start up to 5% of the size away from the baseline at any tolerance. A glyph whose weight is larger than that of all
+glyphs before it together, such as the letter after a bullet, is held against the line that it makes with them, and the
+line as it was has to lie within the same limits of it.
+
+When no glyph of that font continues the line, the shape starts a line of its own. A letter of one contour that does so
+next to the line becomes type too when its size and its turn are each within the tolerance of the line, although both
+together are not, and the shape next to it on that line becomes type. To choose the glyph that starts a line, the tolerance times one minus the
+cosine of the glyph's turn takes the place of the differences from the line. A bar, a dot or another shape of one
+contour that fills at least 90% of its convex hull starts a line as an upright glyph before a turned one. Of these
+glyphs, a character without the last of the distances above comes first, then a glyph of the font most shapes match, and
+then the one with the smallest sum. The glyph that lies closest to a shape decides whether the shape is one of these.
+
+The next shape can change the glyphs that a line begins with. While a line holds one shape, or up to 16 bars and dots
+alone, Retype reads them again together with the next shape, in the first of these fonts that they make a line in: the
+line's font, then up to four other fonts that the next shape matches, in the order of how many shapes match them. Of the
+fonts that do not come first in that order, it tries only those in which each of these shapes has one to 15 matches. Of
+the glyphs that follow one another on the line, each starting after the one before it, the shapes become those with the
+smallest sum of squares, so the bar before the V of IVORY becomes an I in the font of the V.
+
+A letter among these shapes limits the fonts they are read in, the line's own included. The letter is the next shape or,
+when that is a bar or a dot, the one before it. Of the fonts that the letter matches, the one that most shapes match is
+always allowed, and so is a font that as many shapes match as that one. Another font is allowed only when the letter's
+leftover distance in it is smaller by more than 7.5% of the tolerance.
+
+Bars and dots one below the other can fit a line that runs downward, as two bars fit two turned hyphens. When the first
+of them started the line as an upright glyph, such a line stays only if a letter continues it. Otherwise, and when the
+line holds more than 16 shapes, each shape continues the upright line before it or starts a line of its own. The first
+of them can then become type next to the line before it, as the letter of one contour above does. An I in the
+row above the word IVORY is therefore a separate line, and two I's that are turned by a quarter and have no other letter
+beside them become two dashes. When shapes are read again, the center of a bar or a dot has to lie more than 5% of the
+type size farther along the line than that of a bar or a dot before it, so two dots one above the other do not start one
+upright line.
+
+A nearly round glyph, such as an o or a period, that fits a shape in another turn is fitted upright too. Both turns are
+kept when the upright one leaves at most one and a half times the distance and stays within the tolerance. These rules
+are VectorCraft's own.
+
+When a line of near matches is complete, Retype can set it again in another font: one that more than half of its letters
+match and lie closer to in all than to the line's font, and that the matches of another of its letters leave out. That
+font is searched for the glyphs it lacks, as described below. A shape that does not fit it stays in the line's font, on a
+line of its own, and a combining mark stays with the glyph before it. The line of shapes right after such a line joins
+the part in the other font when all of them continue it. The line changes only when type draws as much of each part
+there.
+
+Many fonts draw letters of Latin, Greek and Cyrillic alike, such as a, c, e, o, p and x in Latin and Cyrillic. Such a
+letter takes the script of the other letters of its word, or else of its line, when those that only one of the three
+scripts has are all of one script. Within a word, the letters between two signs or digits are looked at first, so both
+sides of a slash can have a script of their own. One Greek letter alone does not decide it, so ΔT keeps its Latin T. A rare letter
+counts as the common one drawn like it: a shape that fits both a small capital B (U+0299) and the Cyrillic ve shows a
+Cyrillic word. A micro sign becomes a mu in a Greek word. These rules hold for exact matches too. When several
+characters fit a shape equally well and none of the rules above prefers one of them, Retype takes the one with the
+lowest code point, and a Han character before the radical or the compatibility ideograph that is drawn like it. A bar
+that fits an exclamation mark and a lowercase L of one font equally well therefore starts a line as the L, because the
+rule for bars and dots prefers a letter to a sign.
 
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
 budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
@@ -29071,26 +29245,37 @@ outlines are compared again with what they leave. Before further fonts are searc
 compared once more. That pass has a budget of its own, as large as what the index has left, and an outline it matches keeps
 its glyphs and is not looked for in further fonts. When an index runs out of its budget and a shape stays unmatched, the reply sets `truncated`. Reaching the budget of one lookup does not set it.
 
-The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
-preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
-outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
+The 256 outlines can all belong to other fonts, and the matches of a shape hold at most 16 glyphs of each font. When the
+near matches of a whole shape hold no glyph of the preceding line's font, or 16 of them, Retype searches the main indexes
+for up to 256 of the closest outlines in that font per index, and adds up to 64 glyphs per index that fit. The shape
+joins when one of its glyphs in that font fits the line. An exact match, a split
 shape, an intervening unmatched shape or another paint, group or image than the line's prevents this lookup. When the
 index with that font runs out of comparisons and no glyph found joins, the shape starts a line of its own and the
 reply sets `truncated`. A shape that no glyph of that font fits does not set it while comparisons are left. A shape
-does not set it either when that font has no indexed glyph close to it in proportion, when it reaches more than one and
+does not set it either when it has one to 15 matches in that font, when that font has no indexed glyph close to it in
+proportion, when it reaches more than one and
 a half times the size above the baseline or one below it, or when it lies before the last glyph of the line.
 
+The same lookup finds the glyphs of the shapes that are read again in another font. When comparisons run out for one of
+those shapes and the next shape does not join for that reason, the reply sets `truncated` only if the shapes can lie on
+one line, using the size, turn and baseline of a glyph that the next shape matches in that font and the same height
+limits of one and a half times the size above the baseline and one below. A bar or a dot at the start of a line is
+looked up in the font most shapes match when its matches hold no glyph of that font, or 16 of them. When comparisons run
+out there and no glyph of that font starts the line, it becomes a glyph of another font, or stays unmatched when its
+other matches are all combining marks, and the reply sets `truncated`. While the lines are put together, a shape is
+looked up in each font at most once. The glyphs found there are used again when the shape starts a line or is read again.
+
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
-highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,
-it compares the whole shape with the glyphs of up to 256 outlines closest to it. It skips shapes that cannot
+highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. Near-matched bars
+and dots rank the fonts when no other shape has a match. In each font,
+it compares the whole shape with the glyphs of up to 256 outlines closest to it and keeps up to 16 that fit. It skips shapes that cannot
 be looked up for near matches, including those with more than 8 contours. Retype builds a separate index for these
 fonts using the first 1,024 distinct near keys from eligible unmatched shapes. A near key records the contour count
 and the sum of the absolute contour areas divided by the square of the total contour length. Once that limit is
 reached, the retry skips a later shape with a new key. A later shape with an already admitted key remains eligible.
 The retry index has its own budget of 2 billion point comparisons, and each lookup in one font has a budget of 50
-million, counted the same way. Outlines and image letters share it as they share the budget of a main index. A recovered shape first tries any matches in the preceding line's font, then the candidates in its
-highest-ranked matched font. If it still cannot join, it can also use the preceding line's font lookup described
-above. If the shape starts a line, it uses the highest-ranked font in which it can start one.
+million, counted the same way. Outlines and image letters share it as they share the budget of a main index. A recovered
+shape continues or starts a line as any other near-matched shape does.
 
 To retry a skipped shape, first undo the call if it made text. Then run Retype with a positive tolerance on smaller
 parts of the original selection that together cover it, with each shape in one part only and each skipped shape in the
@@ -29229,8 +29414,8 @@ its width widened by its height on each side, and at most half its height above 
 matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
 exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
 finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
-which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
-letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+which it is, by the rules for near-matched shapes above. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph in the first turn it fits, an upright one before others (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
 letters no loaded font matches are then looked for in the installed fonts that are not loaded yet (see Retype installed
 fonts). Families named in `fonts` can be loaded on demand and used for image letters.
@@ -30914,7 +31099,12 @@ Otherwise the tracked type is kept, and only gaps wider than the tracking alone 
 tracking tighter than a space gives each space a negative advance). Glyphs tracked tighter than a quarter em stay on
 one line as long as each one starts after the one before it. Negative tracking is set only on a line that is opaque,
 uses the Normal blend mode, has a solid fill or none and has no stroke; other tightly spaced lines split into one object
-per glyph. A line splits where its type stops drawing the outlines in place, and the glyphs after the split take the
+per glyph. Some fonts draw two signs alike and set them in different places, as Inter does with the hyphen (U+2010) and
+the hyphen-minus. Where type stops drawing a line in place, Retype tries the other signs that the shape there or the one
+before it fits, and keeps one that puts the glyph after it in place too. Up to 16 such signs in a row change together. Only
+a line of three or more glyphs tries other signs, since the one gap of a two-glyph line can also be letter spacing or a
+kerned pair: such a line splits where its type stops drawing it in place. A whole-number tracking that draws the line as
+well comes first. A line splits where its type still stops drawing the outlines in place, and the glyphs after the split take the
 tracking their own gaps give. These rules are VectorCraft's own. Each entry of the result's `fonts` list has
 `tracking`.
 
@@ -30922,8 +31112,9 @@ No retyped line starts with a combining mark (Unicode general category Mn, Mc or
 and the first 16 glyphs it matches include another character's glyph, it starts the line as that character. When they
 are all marks, the shape stays an outline and is listed in `unmatched`, and the glyph after it starts the line. The
 same holds for a mark at the start of a part that a split leaves: it becomes that other character on a line of its
-own, or stays an outline. A mark that follows another glyph on its line is retyped with
-that glyph. This rule is VectorCraft's own.
+own, or stays an outline. A bar or a dot that would start a line and nearly matches marks alone is first looked up in
+the font most shapes match, and it starts the line as another character of that font when it fits one. A mark that
+follows another glyph on its line is retyped with that glyph. This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{}}}

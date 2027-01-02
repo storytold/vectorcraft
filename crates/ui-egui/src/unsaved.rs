@@ -14,7 +14,9 @@
 //! Cancel, which keeps the document open; Quit's can also quit without waiting. A question that the
 //! writing ends with (whether to replace files) is answered before the close goes on. A control
 //! client's close waits for the files before it replies. Quit also waits for a font that is being
-//! installed or removed ([`background::look_up_to_the_end`]).
+//! installed or removed ([`background::look_up_to_the_end`]), and for the end of a job that Cut was
+//! sending. Cut goes on sending while Quit asks about documents, and its job is canceled once no
+//! question is left ([`cut::close_to_quit`]).
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
@@ -23,6 +25,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_engine::{ClosingAll, DocState};
 
 use crate::closed_docs::{self, By};
+use crate::dialogs::cut;
 use crate::{VectorcraftApp, background, export_progress, io};
 
 /// The `pending` value of the reply to a close that asks first (`{"pending": "saveChanges"}`); it
@@ -87,6 +90,8 @@ pub(crate) struct Waiting {
     prompt: Option<Subject>,
     /// The open prompt is about a font being installed or removed, and no file.
     prompt_font: bool,
+    /// The open prompt is about the end of a job that Cut was sending, and no file.
+    prompt_cut: bool,
     /// What Continue in Background hid the prompt of.
     hidden: Option<Subject>,
     /// Quit Without Waiting: the window closes at the host's next request.
@@ -232,14 +237,14 @@ pub(crate) fn finish_pending_of(app: &mut VectorcraftApp, uid: u64) {
 }
 
 /// Whether the files a close follows are still being written: those of its document, of every open
-/// document for Close All, and every one for Quit, which also follows a font being installed or removed. Quit
-/// Without Waiting follows none.
+/// document for Close All, and every one for Quit, which also follows a font being installed or removed and the end of
+/// a job that Cut was sending. Quit Without Waiting follows none.
 fn writing(app: &VectorcraftApp, subject: Subject) -> bool {
     let bg = &app.background;
     match subject {
         (_, Some(uid)) => bg.writes_for(uid),
         (Then::QuitNow, None) => false,
-        (Then::Quit, None) => !bg.idle(),
+        (Then::Quit, None) => !bg.idle() || cut::left_running(app),
         (_, None) => app.session.documents().iter().any(|d| bg.writes_for(d.uid)),
     }
 }
@@ -260,7 +265,13 @@ fn waits_for(app: &VectorcraftApp, about: Subject) -> bool {
 fn waiting_since(app: &VectorcraftApp, about: Subject) -> Option<f64> {
     let front = app.session.active().map(|d| d.uid);
     let compared = about.1.filter(|uid| front == Some(*uid) && !io::save::held(app, *uid));
-    compared.and_then(|uid| io::save::checking_since(app, uid)).or_else(|| app.background.oldest())
+    let compared = compared.and_then(|uid| io::save::checking_since(app, uid)).or_else(|| app.background.oldest());
+    compared.or_else(|| cut::left_since(app).filter(|_| cut_waits(app, about)))
+}
+
+/// Whether the end of a job that Cut was sending is all that the close `about` still waits for.
+fn cut_waits(app: &VectorcraftApp, about: Subject) -> bool {
+    about == (Then::Quit, None) && app.background.idle() && cut::left_running(app)
 }
 
 /// Whether the close in progress, which waits for a save of document `doc` or asks about it, already
@@ -283,6 +294,10 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
 /// close before it still waits, that one is not written yet: the client's close is given up and the
 /// reply is `{pending: "replaceFiles"}`.
 fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value> {
+    // A Quit that still has to ask can be canceled, so a job that Cut sends goes on until no question is left.
+    if subject == (Then::Quit, None) && !any_dirty(app) {
+        cut::close_to_quit(app);
+    }
     let mut asked = None;
     if background::answers_client(app) {
         // Its answer to a replace question may be younger than the last frame.
@@ -380,6 +395,7 @@ fn subject(app: &VectorcraftApp) -> Option<Subject> {
 /// dismisses their prompt. It runs once per frame, also while the window is hidden.
 pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.session.script_running() {
+        pump_unseen(app, ctx);
         return;
     }
     app.close_waits.finished = false;
@@ -400,9 +416,14 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::panels::character::end_typing(app);
         ctx.request_repaint();
     }
-    // Once only a font is left, the prompt opens again to say so.
+    // Nothing else draws a frame once the job that Cut was sending has ended.
+    if cut::left_running(app) && app.close_waits.all == Some(Then::Quit) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    // Once only a font or a job of Cut is left, the prompt opens again to say so.
     let font = app.background.only_awaits();
-    if app.close_waits.prompt.is_some_and(|shown| now != Some(shown) || app.close_waits.prompt_font != font) {
+    let other = |shown: Subject| app.close_waits.prompt_font != font || app.close_waits.prompt_cut != cut_waits(app, shown);
+    if app.close_waits.prompt.is_some_and(|shown| now != Some(shown) || other(shown)) {
         app.close_waits.prompt = None;
         if let Some(dialogs) = app.dialogs() {
             dialogs.with(|h| {
@@ -411,13 +432,37 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
         }
     }
-    if app.close_waits.unseen && app.background.idle() {
-        quit_unseen(app);
-    }
+    pump_unseen(app, ctx);
     if go_on(app) {
         ctx.request_repaint();
     }
     show_prompt(app, ctx);
+}
+
+/// Goes on with the close of a window that can't show a question ([`close_unseen`]) once nothing it waits for is
+/// left. A running script does not hold it, as it does not hold such a close that has nothing to wait for.
+fn pump_unseen(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if !app.close_waits.unseen {
+        return;
+    }
+    if !writing(app, (Then::Quit, None)) {
+        quit_unseen(app);
+    } else if cut::left_running(app) {
+        // Nothing else draws a frame once the job that Cut was sending has ended.
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Whether a Quit goes on with only Cut open over the documents: Cut goes on sending its job until the Quit
+/// has no question left, and the Quit then closes it ([`put_off`]).
+fn quits_under_cut(app: &VectorcraftApp) -> bool {
+    let asked = [app.closing.as_ref().map(|closing| closing.then), app.close_waits.all];
+    asked.iter().flatten().any(|then| then.scope() == CloseScope::Quit) && app.only_cut_open()
+}
+
+/// Whether a question or popup is open that a close waits for.
+fn asks(app: &VectorcraftApp) -> bool {
+    app.asking_dialog_open() && !quits_under_cut(app)
 }
 
 /// Whether a question, a menu, a file dialog or a drag keeps a document from closing under it. A
@@ -427,7 +472,7 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
 fn interrupted(app: &VectorcraftApp) -> bool {
     let dragging = app.canvas.grab.is_some() || app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     let queued = || app.dialogs().is_some_and(|d| d.with(|h| !h.is_empty() && h.open_dialogs().is_empty()));
-    dragging || app.file_dialog_open() || app.asking_dialog_open() || !app.saves.replace_unanswered.is_empty() || queued()
+    dragging || app.file_dialog_open() || asks(app) || !app.saves.replace_unanswered.is_empty() || queued()
 }
 
 /// Starts one close that no longer waits → whether there was one. It waits while it would be
@@ -467,7 +512,7 @@ fn go_on(app: &mut VectorcraftApp) -> bool {
 fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(about) = subject(app).filter(|s| waits_for(app, *s)) else { return };
     let waiting = &app.close_waits;
-    if waiting.prompt.is_some() || waiting.hidden == Some(about) || app.asking_dialog_open() || app.file_dialog_open() {
+    if waiting.prompt.is_some() || waiting.hidden == Some(about) || asks(app) || app.file_dialog_open() {
         return;
     }
     let Some(started) = waiting_since(app, about) else { return };
@@ -481,16 +526,20 @@ fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
     dialogs.with(|h| h.open(WaitPrompt(prompt)));
     app.close_waits.prompt = Some(about);
     app.close_waits.prompt_font = app.background.only_awaits();
+    app.close_waits.prompt_cut = cut_waits(app, about);
     ctx.request_repaint();
 }
 
-/// The prompt of the waiting close `about`, naming the first document it waits for, or a font when that is all.
+/// The prompt of the waiting close `about`, naming the first document it waits for, or a font or a job of Cut when that
+/// is all.
 fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
     let waits = |d: &&DocState| about.1.map_or_else(|| app.background.writes_for(d.uid), |uid| uid == d.uid);
     let font = app.background.only_awaits();
+    let cut = cut_waits(app, about);
     let message = match app.session.documents().iter().find(waits) {
         Some(doc) => crate::i18n::fmt(tl!("“{name}” is still being saved or exported."), &[("name", &doc.title())]),
         None if font => tl!("A font is still being installed or removed.").to_owned(),
+        None if cut => tl!("The plotter has not taken the end of the job yet.").to_owned(),
         None => tl!("Files are still being written.").to_owned(),
     };
     let quits = about.0.scope() == CloseScope::Quit;
@@ -499,6 +548,9 @@ fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
         Then::CloseAll => tl!("The documents close once their files are written."),
         Then::Quit | Then::QuitNow if font => {
             tl!("The app quits once that is done. If you quit without waiting, the font may not be installed or removed.")
+        }
+        Then::Quit | Then::QuitNow if cut => {
+            tl!("The app quits once that is done. If you quit without waiting, the end of the job may be lost and the blade may still be down.")
         }
         Then::Quit | Then::QuitNow => {
             tl!("The app quits once the files are written. If you quit without waiting, changes that are not written yet may be lost.")
@@ -551,9 +603,11 @@ fn read_prompt(app: &mut VectorcraftApp) {
 }
 
 /// The window can't show a question any more ([`VectorcraftApp::graphics_lost`]) and was asked to
-/// close: it closes once every file is written, or at once when it is asked again.
+/// close: it closes once every file is written and a job that Cut was sending has ended, or at once when it is
+/// asked again.
 pub(crate) fn close_unseen(app: &mut VectorcraftApp) {
-    if app.close_waits.unseen || app.background.idle() {
+    cut::close_to_quit(app);
+    if app.close_waits.unseen || !writing(app, (Then::Quit, None)) {
         quit_unseen(app);
     } else {
         app.close_waits.unseen = true;
@@ -667,6 +721,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         return ask(app, i, then, by);
     }
     if then == Then::QuitNow {
+        cut::close_to_quit(app);
         background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
@@ -873,7 +928,7 @@ fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     finish_tool_edit(app);
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
     let unsaved = doc.filter(|d| has_unsaved_changes(app, d));
-    let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
+    let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty())) && !quits_under_cut(app);
     if unsaved.is_some() && (asking || io::save::checking(app, uid)) {
         return;
     }

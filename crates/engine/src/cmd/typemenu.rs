@@ -2726,11 +2726,17 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
     // The paste edits the document without a copy.
     drop(d);
     s.clipboard.unformatted = Some(std::sync::Arc::new(plain));
+    let last = s.active().and_then(|d| d.history.undo.last()).map(crate::HistoryEntry::origin);
     let r = paste(s, p);
     s.clipboard.unformatted = None;
     s.clipboard.nodes = saved;
+    // Only a step this paste recorded takes the name, unless its undo group has a name of its own. In a batch or a
+    // preview the paste records no step. As a later edit of an undo group it joins the group's step, which keeps its
+    // origin and takes a new serial.
     if r.is_ok()
-        && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())
+        && let Some(st) = s.active_mut()
+        && st.undo_group.as_ref().is_none_or(|group| group.label.is_none())
+        && let Some(e) = st.history.undo.last_mut().filter(|e| Some(e.origin()) != last)
     {
         e.label = "Paste without Formatting".into();
     }

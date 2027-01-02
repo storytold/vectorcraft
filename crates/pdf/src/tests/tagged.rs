@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::text::{Bullet, ParaList};
+use vectorcraft_doc::text::{Bullet, ParaList, TabAlign, TabStop};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, ColorMode, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan,
     SliceKind, SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
@@ -264,6 +264,90 @@ impl<'a> File<'a> {
         }
         assert!(open.is_empty() && !text, "{content}");
     }
+}
+
+impl File<'_> {
+    /// Append the characters that `stream`, the content of `holder`, shows to `out`: the Unicode text of
+    /// each string in its font, or the replacement text of the span around it.
+    fn read_stream(&self, holder: &Object<'_>, stream: u32, out: &mut String) {
+        let content = self.objects[&stream].data(self.pdf, u64::MAX).unwrap();
+        let resource = |kind: &[u8], name: &[u8]| {
+            let Some(Obj::Ref(n, _)) = resources(&self.objects, holder).and_then(|r| r.get(kind)).and_then(|all| all.get(name)) else {
+                panic!("no resource {}", String::from_utf8_lossy(name))
+            };
+            *n
+        };
+        let mut lx = Lexer::at(&content, 0);
+        let (mut operands, mut font) = (vec![], None);
+        // Whether each open sequence has a replacement text.
+        let mut replaced: Vec<bool> = vec![];
+        while let Some((tok, ..)) = lx.next() {
+            let Tok::Word(word) = tok else {
+                operands.push(tok);
+                continue;
+            };
+            let name = operands.iter().find_map(|o| if let Tok::Name(n) = o { Some(*n) } else { None });
+            let strings = || operands.iter().filter_map(|o| if let Tok::Str(s) = o { Some(s.as_slice()) } else { None });
+            let hidden = replaced.contains(&true);
+            match word {
+                b"Tf" => font = Some(self.characters(resource(b"Font", name.unwrap()))),
+                b"Tj" | b"TJ" if !hidden => {
+                    let (width, characters) = font.as_ref().unwrap();
+                    strings().flat_map(|s| s.chunks(*width)).for_each(|code| out.push_str(&characters[code]));
+                }
+                b"BMC" => replaced.push(false),
+                b"BDC" => {
+                    let replacement = operands.iter().any(|o| matches!(o, Tok::Name(b"ActualText")));
+                    if replacement && !hidden {
+                        out.push_str(&crate::import_scan::text_string(strings().next().unwrap()));
+                    }
+                    replaced.push(replacement);
+                }
+                b"EMC" => assert!(replaced.pop().is_some(), "an end without a start"),
+                b"Do" => {
+                    let form = resource(b"XObject", name.unwrap());
+                    if self.objects[&form].dict.name(b"Subtype") == Some(b"Form") {
+                        self.read_stream(&self.objects[&form], form, out);
+                    }
+                }
+                _ if !word[0].is_ascii_alphabetic() => continue,
+                _ => {}
+            }
+            operands.clear();
+        }
+    }
+
+    /// The bytes per code of font `font`, and the characters its `/ToUnicode` map gives each code.
+    fn characters(&self, font: u32) -> (usize, HashMap<Vec<u8>, String>) {
+        let dict = &self.objects[&font].dict;
+        let width = if dict.name(b"Subtype") == Some(b"Type0") { 2 } else { 1 };
+        let map = self.objects[&self.refer(dict, b"ToUnicode")].data(self.pdf, u64::MAX).unwrap();
+        let mut lx = Lexer::at(&map, 0);
+        let (mut characters, mut strings) = (HashMap::new(), vec![]);
+        while let Some((tok, ..)) = lx.next() {
+            match tok {
+                Tok::Str(s) => strings.push(s),
+                Tok::Word(b"beginbfchar") => strings.clear(),
+                Tok::Word(b"endbfchar") => {
+                    for pair in strings.chunks(2) {
+                        let units: Vec<u16> = pair[1].chunks(2).map(|u| u16::from_be_bytes([u[0], u[1]])).collect();
+                        characters.insert(pair[0].clone(), String::from_utf16(&units).unwrap());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (width, characters)
+    }
+}
+
+/// What a reader gets that takes the characters of the page of `pdf` in the order of its content.
+fn in_content_order(pdf: &[u8]) -> String {
+    let file = File::new(pdf);
+    let page = file.objects.values().find(|o| o.dict.name(b"Type") == Some(b"Page")).unwrap();
+    let mut out = String::new();
+    file.read_stream(page, file.refer(&page.dict, b"Contents"), &mut out);
+    out
 }
 
 /// The text string at `key` of the dictionary `dict`.
@@ -1186,6 +1270,239 @@ fn standards_that_allow_tags_are_written_with_them_and_pdf13_is_refused() {
         let settings: PdfSettings = serde_json::from_value(settings).unwrap();
         let e = export(&d, &PdfOptions { settings, tagged: true, created: Some(0), ..Default::default() }).unwrap_err();
         assert!(matches!(&e, PdfError::BadSetting(why) if why.contains("PDF 1.4 or later")), "{e}");
+    }
+}
+
+fn type_object(t: TextObject) -> Document {
+    doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))])
+}
+
+/// The export of `d` without tags, content streams left readable.
+fn untagged(d: &Document) -> Vec<u8> {
+    let settings: PdfSettings = serde_json::from_value(json!({"compression": {"compressText": false}})).unwrap();
+    export(d, &PdfOptions { settings, ..Default::default() }).unwrap()
+}
+
+/// Area type 120 points wide.
+fn area(text: &str, hyphenate: bool) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 20.0, ..style() });
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
+    t.xf = Affine::IDENTITY;
+    t.para.hyphenate = hyphenate;
+    t
+}
+
+/// The space after a word ends a text object of a tagged file. See-through characters that overlap across it are
+/// filled as outlines, so that the overlap is no darker than in a file without tags.
+#[test]
+fn see_through_words_that_overlap_across_a_space_are_filled_as_outlines() {
+    for (stop, fill_opacity, outlined) in [(0.0, 0.5, true), (100.0, 0.5, false), (0.0, 1.0, false)] {
+        let st = CharStyle { size: 48.0, tracking: -1000.0, fill_opacity, ..style() };
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "H\tH", st);
+        t.para.tabs = vec![TabStop { position: stop, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let at = |byte: usize| layout.glyphs.iter().find(|g| g.byte == byte).unwrap().origin.x;
+        assert!((at(2) - at(0) - stop).abs() < 1.0, "the second letter is at the tab stop: {} and {}", at(0), at(2));
+        let d = type_object(t);
+        // Text rendering mode 3 writes the characters without paint, beside the filled outlines.
+        let unpainted = |pdf: &[u8]| String::from_utf8_lossy(pdf).contains("3 Tr");
+        assert!(!unpainted(&untagged(&d)), "without tags, stop at {stop}, opacity {fill_opacity}");
+        assert_eq!(unpainted(&tagged(&d, json!({}))), outlined, "with tags, stop at {stop}, opacity {fill_opacity}");
+    }
+}
+
+/// The spaces of a tagged paragraph are in its content, also where a line or paragraph break, a tab or
+/// a list marker is all that sets two words apart. A space that is typed there is the only one.
+#[test]
+fn the_words_of_a_tagged_paragraph_have_spaces_between_them() {
+    let point = |text: &str| TextObject::point(Point::new(20.0, 60.0), text, style());
+    let list = |text: &str| {
+        let mut t = point(text);
+        t.para.list = Some(ParaList::bulleted(Bullet::Dot));
+        t
+    };
+    let mut vertical = point("One\nTwo");
+    vertical.vertical = true;
+    let mut unpainted = point("One\nTwo");
+    unpainted.runs[0].style.fill = Paint::None;
+    let red = CharStyle { fill: Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), ..style() };
+    let mut two_runs = point("One\n");
+    two_runs.runs.push(TextRun::new("Two", red.clone()));
+    let mut inside_a_word = point("On");
+    inside_a_word.runs.push(TextRun::new("e", red));
+    for (case, t, expected) in [
+        ("one word", point("One"), "One"),
+        ("a typed space", point("One Two"), "One Two"),
+        ("a paragraph break", point("One\nTwo"), "One Two"),
+        ("a typed space before the break", point("One \nTwo"), "One Two"),
+        ("a typed space after the break", point("One\n Two"), "One Two"),
+        ("an empty paragraph between", point("One\n\nTwo"), "One Two"),
+        ("an empty last paragraph", point("One\n"), "One "),
+        ("a tab", point("One\tTwo"), "One Two"),
+        ("several tabs", point("One\t\t\t\t\tTwo"), "One Two"),
+        ("a list", list("One\nTwo"), "\u{2022} One \u{2022} Two"),
+        ("a list item that starts with a space", list(" One"), "\u{2022} One"),
+        ("vertical type", vertical, "One Two"),
+        ("unpainted type", unpainted, "One Two"),
+        ("a break between two styles", two_runs, "One Two"),
+        ("two styles in a word", inside_a_word, "One"),
+        ("lines that wrap", area("One two three four five six", false), "One two three four five six"),
+        ("a hyphen of the word at the line's end", area("A well-known half-hearted effort", false), "A well-known half-hearted effort"),
+    ] {
+        let pdf = tagged(&type_object(t), json!({}));
+        let [p] = &read(&pdf)[..] else { panic!("{case}: one paragraph") };
+        assert_eq!((p.actual.as_deref(), in_content_order(&pdf).as_str()), (None, expected), "{case}");
+    }
+}
+
+/// A forced line break keeps the words of a tagged paragraph apart, in the content or in `/ActualText`.
+#[test]
+fn a_forced_line_break_keeps_the_words_of_a_tagged_paragraph_apart() {
+    let pdf = tagged(&type_object(TextObject::point(Point::new(20.0, 60.0), "One\u{2028}Two", style())), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    let text = p.actual.clone().unwrap_or_else(|| in_content_order(&pdf));
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["One", "Two"]);
+}
+
+/// Right-to-left type keeps its words apart as well.
+#[test]
+fn the_words_of_right_to_left_lines_stay_apart() {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: the_words_of_right_to_left_lines_stay_apart; no font covers Hebrew");
+        return;
+    };
+    let st = CharStyle { font_family: face.family.clone(), ..style() };
+    let pdf = tagged(&type_object(TextObject::point(Point::new(120.0, 60.0), "שלום\nעולם", st)), json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    let text = p.actual.clone().unwrap_or_else(|| in_content_order(&pdf));
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>(), ["שלום", "עולם"]);
+}
+
+/// The hyphen that the layout adds to break a word is a soft hyphen in the text of a tagged paragraph.
+#[test]
+fn a_hyphen_that_breaks_a_word_is_a_soft_hyphen() {
+    let text = "An unquestionably extraordinary internationalization";
+    let t = area(text, true);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let hyphens = layout.glyphs.iter().filter(|g| g.len == 0).count();
+    assert!(hyphens > 0, "the layout breaks a word");
+    let d = type_object(t);
+    let pdf = tagged(&d, json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    let read = in_content_order(&pdf);
+    assert_eq!((p.actual.as_deref(), read.matches('\u{ad}').count()), (None, hyphens), "{read:?}");
+    assert_eq!(read.replace('\u{ad}', ""), text);
+    // Opened again, the file shows the hyphens like one without tags.
+    assert_eq!(imported(&pdf), imported(&untagged(&d)));
+}
+
+/// Without tags the content has only the spaces that are typed, and a tagged file opens with the same type.
+#[test]
+fn a_file_without_tags_has_no_added_spaces() {
+    let d = type_object(TextObject::point(Point::new(20.0, 60.0), "One\nTwo", style()));
+    let plain = untagged(&d);
+    assert_eq!(in_content_order(&plain), "OneTwo");
+    assert_eq!(imported(&tagged(&d, json!({}))), imported(&plain));
+}
+
+/// A tab between words of two sizes opens as the same type objects with and without tags: one wider than
+/// three ems of the smaller type, one narrower than the space of the larger type, and one that is wider than three
+/// ems of the type beside it in a line that starts with a large letter.
+#[test]
+fn a_tab_between_two_sizes_keeps_the_line_whole() {
+    let sized = |size: f64| CharStyle { size, ..style() };
+    for (first, before, after, limits) in [(10.0, 10.0, 20.0, 30.0..60.0), (80.0, 80.0, 10.0, 0.0..10.0), (40.0, 10.0, 10.0, 30.0..120.0)] {
+        let mut t = TextObject::point(Point::new(20.0, 90.0), "O", sized(first));
+        t.runs.push(TextRun::new("ne\t\t", sized(before)));
+        t.runs.push(TextRun::new("Two", sized(after)));
+        let gap_of = |t: &TextObject| {
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let at = |byte: usize| layout.glyphs.iter().find(|g| g.byte == byte).unwrap();
+            let end = at(2).origin.x + at(2).advance;
+            (end - at(0).origin.x, at(5).origin.x - end)
+        };
+        if before > after {
+            // The first stop is 2 points past the word, and the second 2 points past that one.
+            let end = gap_of(&t).0;
+            t.para.tabs = [2.0, 4.0].map(|past| TabStop { position: end + past, align: TabAlign::Left, leader: String::new(), align_on: '.' }).into();
+        }
+        let gap = gap_of(&t).1;
+        assert!(limits.contains(&gap), "{first}, {before} and {after} points: {gap}");
+        let d = type_object(t);
+        let words = |pdf: &[u8]| imported(pdf).iter().map(|t| t.split_whitespace().map(str::to_string).collect()).collect::<Vec<Vec<String>>>();
+        let pdf = tagged(&d, json!({}));
+        assert_eq!(in_content_order(&pdf), "One Two", "{first}, {before} and {after} points");
+        assert_eq!(words(&pdf), words(&untagged(&d)), "{first}, {before} and {after} points");
+    }
+}
+
+/// Words with a tab between them open as one type object, with and without tags: where the tab is narrower
+/// than the space of the font, in wide type, in narrow type, in type that tracking closes up and in a type
+/// object that is stretched or has almost no width, and where it is wider than three ems until tracking
+/// closes the type up or the type object is condensed.
+#[test]
+fn a_tab_keeps_a_line_of_wide_or_narrow_type_whole() {
+    for (h_scale, tracking, past, stretch) in [
+        (150.0, 0.0, 5.0, 1.0),
+        (200.0, 0.0, 1.0, 1.0),
+        (50.0, 0.0, 2.0, 1.0),
+        (100.0, -100.0, 1.0, 1.0),
+        (100.0, 0.0, 5.0, 3.0),
+        (100.0, 0.0, 1.0, 0.004),
+        (100.0, -100.0, 21.0, 3.0),
+        (100.0, 0.0, 80.0, 0.3),
+    ] {
+        let case = format!("{h_scale}%, tracking {tracking}, {past} points, stretched {stretch} times");
+        let st = CharStyle { font_family: "JetBrains Mono".into(), size: 20.0, h_scale, tracking, ..style() };
+        let mut t = TextObject::point(Point::new(20.0, 90.0), "One\tTwo", st);
+        t.xf *= Affine::scale_non_uniform(stretch, 1.0);
+        let places = |t: &TextObject| {
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let at = |byte: usize| layout.glyphs.iter().find(|g| g.byte == byte).unwrap();
+            let end = at(2).origin.x + at(2).advance;
+            (end - at(0).origin.x, at(4).origin.x - end)
+        };
+        let end = places(&t).0;
+        t.para.tabs = vec![TabStop { position: end + past, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let gap = places(&t).1;
+        assert!((gap - past).abs() < 1e-6, "{case}: {gap}");
+        let d = type_object(t);
+        let pdf = tagged(&d, json!({}));
+        assert_eq!(in_content_order(&pdf), "One Two", "{case}");
+        let opened = imported(&pdf);
+        let [line] = &opened[..] else { panic!("{case}: {opened:?}") };
+        assert_eq!(line.split_whitespace().collect::<Vec<_>>(), ["One", "Two"], "{case}");
+        assert_eq!(imported(&untagged(&d)).len(), 1, "{case}");
+    }
+}
+
+/// The space after a right-to-left letter that stands alone in left-to-right type is between the letter and
+/// the next word, which is to its right.
+#[test]
+fn the_space_after_a_lone_right_to_left_letter_is_before_the_next_word() {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: the_space_after_a_lone_right_to_left_letter_is_before_the_next_word; no font covers Hebrew");
+        return;
+    };
+    let st = CharStyle { font_family: face.family.clone(), ..style() };
+    let d = type_object(TextObject::point(Point::new(20.0, 60.0), "A א\tTwo", st));
+    let words = |pdf: &[u8]| imported(pdf).iter().map(|t| t.split_whitespace().map(str::to_string).collect()).collect::<Vec<Vec<String>>>();
+    let pdf = tagged(&d, json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert_eq!((p.actual.as_deref(), in_content_order(&pdf).as_str()), (None, "A א Two"));
+    assert_eq!(words(&pdf), words(&untagged(&d)));
+}
+
+/// The element spells its text out where the font has no space to write between two lines.
+#[test]
+fn a_font_without_a_space_leaves_the_words_to_actual_text() {
+    let font = vectorcraft_text::test_fonts::limited_font("Pdfnospace Sans", "PdfnospaceSans-Regular", "OneTw").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let st = CharStyle { font_family: "Pdfnospace Sans".into(), ..style() };
+    for (text, actual) in [("One\nTwo", Some("One\nTwo")), ("One", None)] {
+        let pdf = tagged(&type_object(TextObject::point(Point::new(20.0, 60.0), text, st.clone())), json!({}));
+        let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+        assert_eq!(p.actual.as_deref(), actual, "{text:?}");
     }
 }
 

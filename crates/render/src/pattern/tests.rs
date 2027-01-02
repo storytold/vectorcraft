@@ -270,6 +270,46 @@ fn pattern_tiles_share_the_frame_banded_pixel_allowance() {
     assert_eq!(fallbacks, 0, "both tiles fit in a larger allowance");
 }
 
+/// A tile draws its Rasterize image once when the image ends inside the tile, so the image takes its
+/// band pixels from the frame once.
+#[test]
+fn a_rasterize_image_inside_its_tile_takes_its_band_pixels_once() {
+    let d = doc_with_rasterized_pattern();
+    // The image has about 111,000 pixels.
+    let (shown, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 120_000);
+    assert_eq!(fallbacks, 0, "the image completes in bands");
+    assert_eq!(shown.pixel(5, 5), [0; 4], "the tile applies the Bitmap cutoff on its own grid");
+}
+
+/// The painted bounds include an object that an effect moves out of the tile while it is visible.
+/// A hidden object contributes no paint, including inside a group.
+#[test]
+fn the_painted_boxes_of_a_tile_leave_out_hidden_art() {
+    let d = doc_with_pattern(TileType::Grid);
+    let square = |id: u64| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)), black)
+    };
+    let measured = |visible: bool, grouped: bool| {
+        let mut moved = square(901);
+        let params = serde_json::json!({"moveH": 90});
+        moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        moved.visible = visible;
+        let art = vec![Arc::new(square(900)), Arc::new(moved)];
+        let mut def = d.patterns[0].clone();
+        def.art = if grouped { vec![Arc::new(Node::group(NodeId(902), art))] } else { art };
+        let painted = painted_boxes(&mut Renderer::new(), &d.symbol_boxes(), &def);
+        assert!(!painted.is_empty(), "the square in the tile paints");
+        (painted, def.tile)
+    };
+    for grouped in [false, true] {
+        let (painted, _) = measured(true, grouped);
+        assert!(painted.iter().any(|b| b.x1 > 104.0), "grouped {grouped}, shown: {painted:?}");
+        let (painted, tile) = measured(false, grouped);
+        assert!(painted.iter().all(|&b| tile.contains_rect(b)), "grouped {grouped}, hidden: {painted:?}");
+    }
+}
+
 /// Adds a pattern whose tile is filled with "Checks".
 fn add_outer_pattern(d: &mut Document) {
     let inner =
@@ -687,6 +727,63 @@ fn pattern_fill_is_periodic() {
             assert_eq!(r.pixel(x, y), r.pixel(x + 60, y + 100));
         }
     }
+}
+
+/// A tile shows the art that an effect moves into another tile, and the art of a symbol that lies
+/// there, as it shows the same art drawn there: on the page and in the swatch, for every tile type.
+#[test]
+fn a_tile_shows_art_that_lands_in_another_tile() {
+    let square = |x: f64| {
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Node::path(NodeId(900), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), red)
+    };
+    let half = 0.5;
+    let types =
+        [TileType::Grid, TileType::BrickByRow { offset: half }, TileType::BrickByColumn { offset: half }, TileType::HexByColumn, TileType::HexByRow];
+    for tile_type in types {
+        // One and a half tiles to the right, and farther than the tiles beside it.
+        for by in [30.0, 90.0] {
+            let doc = |art: Node| {
+                let mut d = doc_with_pattern(tile_type);
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(square(by)) });
+                d.patterns[0].art = vec![Arc::new(art)];
+                d
+            };
+            let mut moved = square(0.0);
+            let params = serde_json::json!({"moveH": by});
+            moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+            let drawn = doc(square(by));
+            let page = render(&drawn, 1.0);
+            let swatch = render_pattern_swatch(&drawn, "Checks", 20).unwrap();
+            let reds = |r: &Rendered| (0..r.height).flat_map(|y| (0..r.width).map(move |x| (x, y))).filter(|&(x, y)| is_red(r.pixel(x, y))).count();
+            assert!(reds(&page) > 1000 && reds(&swatch) > 20, "{tile_type:?}, {by} pt: the art drawn there shows");
+            for (name, art) in [("moved by an effect", moved), ("in a symbol", instance)] {
+                let d = doc(art);
+                let same =
+                    |a: &Rendered, b: &Rendered| a.pixels.len() == b.pixels.len() && a.pixels.iter().zip(&b.pixels).all(|(a, b)| a.abs_diff(*b) <= 3);
+                assert!(same(&render(&d, 1.0), &page), "{tile_type:?}, {by} pt, {name}: the page");
+                assert!(same(&render_pattern_swatch(&d, "Checks", 20).unwrap(), &swatch), "{tile_type:?}, {by} pt, {name}: the swatch");
+            }
+        }
+    }
+}
+
+/// A tile shows both its mark at the origin and a symbol whose art lies far away.
+#[test]
+fn a_tile_shows_a_mark_and_a_diagonally_distant_symbol() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let art = Node::path(NodeId(901), shapes::rectangle(Rect::new(12010.0, 12010.0, 12020.0, 12020.0)), blue);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(art) });
+    let instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+    d.patterns[0].art.push(Arc::new(instance));
+
+    let page = render(&d, 1.0);
+    assert!(is_red(page.pixel(5, 5)));
+    let [r, g, b, _] = page.pixel(15, 15);
+    assert!(r < 60 && g < 60 && b > 200, "the symbol paints blue at (15, 15)");
+    assert!(is_white(page.pixel(5, 15)));
 }
 
 #[test]

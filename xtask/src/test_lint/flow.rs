@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::loops::is_word;
+use super::random_source::captured;
 use super::shared_process::{Scope, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
@@ -94,6 +95,52 @@ pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
     (name > 0 && (rest.is_empty() || typed))
         .then(|| (String::from_utf8_lossy(&pattern[..name]).into_owned(), (skip_ws(m, equals + 1), statement_end(m, equals))))
+}
+
+/// Whether the code in front of the `=` at `equals` is a `_`, a `let _`, or a `let _name` whose local the rest of its block
+/// does not use. The `let` can have a `mut` and a type: `let mut _name: Value`. `m` is the masked copy of `src`.
+pub(super) fn is_unread_let(src: &[u8], m: &[u8], all: &[Callable], equals: usize) -> bool {
+    let equals = skip_ws(m, equals);
+    if m[..equals].trim_ascii_end().strip_suffix(b"_").is_some_and(|before| !before.last().copied().is_some_and(is_ident)) {
+        return true;
+    }
+    let block = enclosing_open(m, equals).unwrap_or(0);
+    let last = words(m, b"let", block, equals).into_iter().next_back();
+    let Some(start) = last.filter(|&at| let_pattern_end(m, at + "let".len()) == equals) else { return false };
+    let Some((local, _)) = plain_let(m, start).filter(|(local, _)| local.starts_with('_')) else { return false };
+    let name = local.as_bytes();
+    let is_own = |at: usize| {
+        let inner_item_or_params = all.iter().any(|c| start < c.span.0 && c.span.0 <= at && at <= c.span.1 && (c.scope.is_none() || at <= c.body.0));
+        !inner_item_or_params && binder(m, all, &local, at).is_some_and(|(from, _)| from == start)
+    };
+    let is_use = |at: usize| {
+        let head = m[..at].trim_ascii_end();
+        let tail = m[at + name.len()..].trim_ascii_start();
+        let member = head.ends_with(b"::") || head.ends_with(b".") && !head.ends_with(b"..");
+        let label = tail.starts_with(b":") && !tail.starts_with(b"::");
+        !member && !label && !binds(m, at) && is_own(at)
+    };
+    let (from, to) = (statement_end(m, equals), block_close(m, start));
+    let is_captured = || macro_captures(src, m, (from, to)).into_iter().any(|(at, captured)| captured == name && is_own(at));
+    local == "_" || !words(m, name, from, to).into_iter().any(is_use) && !is_captured()
+}
+
+/// The names that the texts among the arguments of the macros in `span` capture: `n` in `println!("{n:?}")`.
+fn macro_captures<'a>(src: &'a [u8], m: &[u8], (from, to): Span) -> Vec<(usize, &'a [u8])> {
+    let mut found = vec![];
+    for (at, name, _) in calls_at(m, from, to) {
+        let Some(bang) = m[at..to].iter().position(|&c| c == b'!').filter(|_| name.ends_with('!')) else { continue };
+        let open = skip_ws(m, at + bang + 1);
+        let Some(close) = matching(m, open) else { continue };
+        let arguments = split_args(m, open + 1, close);
+        for (index, &(start, _)) in arguments.iter().enumerate() {
+            let text = &m[skip_ws(m, start)..];
+            if [&b"\""[..], b"r\"", b"r#"].iter().any(|quote| text.starts_with(quote)) {
+                found.extend(captured(src, m, &arguments[index..]));
+            }
+        }
+    }
+    found
 }
 
 /// The expression without the space around it and the `&` in front of it.

@@ -1872,21 +1872,30 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
             assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
         }
-        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
-        // tab stop, and the glow.
-        for (filled, after, leader, mode, warned) in [
-            (true, "", "", "multiply", false),
-            (true, " \n", "", "multiply", false),
-            (true, "\t", "", "multiply", false),
-            (true, "\t", ". ", "multiply", true),
-            (true, " \n", ". ", "multiply", false),
-            (true, "H", "", "multiply", true),
-            (false, "", "", "multiply", true),
-            (false, "", "", "normal", false),
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leaders of the
+        // tab stop after the letter and of the one after that, and the glow.
+        for (filled, after, leaders, mode, warned) in [
+            (true, "", ["", ""], "multiply", false),
+            (true, " \n", ["", ""], "multiply", false),
+            (true, "\t", ["", ""], "multiply", false),
+            (true, "\t", [". ", ""], "multiply", true),
+            (true, "\t", ["", ". "], "multiply", false),
+            (true, "\t\t", ["", ". "], "multiply", true),
+            (true, " \n", [". ", ""], "multiply", false),
+            (true, "H", ["", ""], "multiply", true),
+            (false, "", ["", ""], "multiply", true),
+            (false, "", ["", ""], "normal", false),
         ] {
             let (d, mut n) = over_blue_square(true);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            let stop = |(position, leader): (f64, &str)| vectorcraft_doc::TabStop {
+                position,
+                align: Default::default(),
+                leader: leader.into(),
+                align_on: '.',
+            };
+            // The letter is less than 130 pt wide, which leaves room for the leader of each stop.
+            t.para.tabs = [250.0, 500.0].into_iter().zip(leaders).map(stop).collect();
             let style = &mut t.runs[0].style;
             (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
             let stroked = style.clone();
@@ -1896,7 +1905,7 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             if !after.is_empty() {
                 t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
             }
-            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
+            let what = format!("filled type {filled}, stroked {after:?} after it, leaders {leaders:?}, {mode} glow, in a group {in_group}");
             assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
         }
     }
@@ -1964,6 +1973,67 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_placed_document_loses() {
         let over = rect(&mut source, corner, Color::BLACK);
         let art = Node::group(source.alloc_id(), vec![Arc::new(back), Arc::new(over)]);
         check(over_blue_square(false).0, source, art, "multiply", warned, mime);
+    }
+}
+
+/// Art that replaces that of a placed file has its images in the document that places the file. One that
+/// covers the frame is an opaque background.
+#[test]
+fn an_image_of_the_document_is_the_background_of_a_placed_file() {
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+
+    let p = PlacedDocument {
+        link: LinkInfo::new("replaced.vectorcraft"),
+        key: "engine-replaced-placed".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 60.0,
+        height: 80.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let key = p.key.clone();
+    let blob = ImageBlob::new("application/json", vec![49]);
+    let mut source = Document::new(60.0, 80.0);
+    let corner = rect(&mut source, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    placed_document::prime(&p, blob.bytes.clone(), (source, corner, Rect::new(0.0, 0.0, 60.0, 80.0)));
+    let mut d = Document::new(200.0, 200.0);
+    d.images.insert(key.clone(), blob);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png(60, 80)));
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4}), visible: true };
+    let placed = with(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p))), glow);
+    add(&mut d, placed.clone());
+
+    let mut mounted = d.with_placed_art().into_owned();
+    assert!(crate::cmd::rasterfx::members_lose_blend(&mounted, &placed), "the art of the file does not cover its frame");
+    let image =
+        ImageObject { key: "pic".into(), width: 60, height: 80, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(mounted.alloc_id(), NodeKind::Image(Box::new(image)));
+    mounted.set_placed_art(&key, Arc::new(image));
+    assert!(!crate::cmd::rasterfx::members_lose_blend(&mounted, &placed), "the image covers the frame");
+}
+
+/// The opaque fill of a clipping path covers the art behind a group for the group's Inner Glow, but not
+/// where a blur of the clipping path softens it.
+#[test]
+fn an_inner_glow_over_the_blurred_fill_of_a_clipping_path_loses_its_blend_mode() {
+    for in_group in [false, true] {
+        for (blurred, mode, warned) in [(false, "multiply", false), (true, "multiply", true), (true, "normal", false)] {
+            let (mut d, mut clip) = over_blue_square(false);
+            clip.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+            if blurred {
+                clip.appearance.effects.push(blur());
+            }
+            clip.set_clipping_path(true);
+            let member = rect(&mut d, Rect::new(60.0, 60.0, 80.0, 80.0), Color::BLACK);
+            let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+            if in_group {
+                group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+            }
+            let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4}), visible: true };
+            let lost = crate::cmd::rasterfx::members_lose_blend(&d, &with(group, glow));
+            assert_eq!(lost, warned, "clipping path blurred {blurred}, {mode} glow, in a group {in_group}");
+        }
     }
 }
 
@@ -2106,6 +2176,32 @@ fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
             export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
         });
         assert_eq!(warned, shown, "{what}: {own:?}");
+    }
+}
+
+/// The export says that images lose a blend mode on a layer that does not print only when the file holds
+/// such layers.
+#[test]
+fn pdf_warns_of_a_lost_blend_mode_on_a_non_printing_layer_only_when_it_writes_the_layer() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for (prints, include, warned) in [(true, false, true), (false, false, false), (false, true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let beside = rect(&mut d, Rect::new(150.0, 150.0, 170.0, 170.0), Color::BLACK);
+        add(&mut d, beside);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = vec![blur(), multiply.clone()];
+        let notes = d.add_layer(Some("Notes"));
+        d.insert(Some(notes), 0, n).unwrap();
+        let NodeKind::Layer { printable, .. } = &mut d.node_mut(notes).unwrap().kind else { panic!("a layer") };
+        *printable = prints;
+
+        let mut opts = vectorcraft_pdf::PdfOptions::default();
+        opts.settings.include_non_printing = include;
+        let pdf = export_pdf_with_report(&d, &opts).unwrap();
+        let what = format!("the layer prints {prints}, layers that do not print are written {include}");
+        assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{what}: {:?}", pdf.warnings);
     }
 }
 

@@ -39,6 +39,14 @@ pub(crate) mod repainted;
 /// plates in one.
 const MAX_DEVICE_N: usize = 32;
 
+/// The most spot inks of some art that are looked for in an image of a part of it. Each takes a draw.
+const MAX_TRIED_INKS: usize = 128;
+
+/// Finds the inks of some [`Spots`] of the art of a document that print in an image of a part of it, and
+/// stops at the number given last. `None` when it can't tell. It sets [`Spots::overprints`] to those that
+/// the image shows.
+pub(crate) type PrintingInks<'a> = dyn FnMut(&Document, &Node, &mut Spots, usize) -> Option<Vec<String>> + 'a;
+
 /// A spot ink that a job prints on a plate of its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpotPlate {
@@ -66,7 +74,7 @@ pub enum FlattenedSpots {
     /// settings.
     Process(Spots),
     /// They print in process inks: the art has effects, blending modes or gradients around the hue
-    /// wheel that mix the inks, an image whose plates can't be read, or too many inks.
+    /// wheel that mix the inks, an image whose plates can't be read, or more inks than an image holds.
     Mixed,
 }
 
@@ -80,6 +88,18 @@ impl FlattenedSpots {
     /// [`Self::of`] for a job that prints the plates `separated`, and the Registration of `art` when a
     /// plate goes without it ([`SpotPlates::conflict`]). Art in Registration prints on all of them.
     pub fn for_plates(d: &Document, art: &Node, converted: &BTreeSet<String>, separated: &SpotPlates) -> (FlattenedSpots, FlattenedSpots) {
+        Self::where_printing(d, art, converted, separated, &mut |_, _, _, _| None)
+    }
+
+    /// [`Self::for_plates`] for an image of a part of `art`. When `art` has more spot inks than an image
+    /// holds, the image has those that `printing` finds in that part.
+    pub(crate) fn where_printing(
+        d: &Document,
+        art: &Node,
+        converted: &BTreeSet<String>,
+        separated: &SpotPlates,
+        printing: &mut PrintingInks<'_>,
+    ) -> (FlattenedSpots, FlattenedSpots) {
         let SpotPlates { inks: separated, conflict } = separated;
         let conflicting_plates = *conflict;
         let registration = conflicting_plates || !separated.is_empty();
@@ -105,7 +125,7 @@ impl FlattenedSpots {
                 shared.insert(ink, plate);
             } else {
                 inks.push(ink);
-                if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
+                if inks.len() > MAX_TRIED_INKS {
                     return (Self::Mixed, missed);
                 }
             }
@@ -113,10 +133,10 @@ impl FlattenedSpots {
         if found.registration && !separated.is_empty() {
             let own: BTreeSet<&str> = inks.iter().map(|ink| output_name(d, d.private_placed_swatches(), ink)).collect();
             let others = separated.iter().filter(|ink| !own.contains(ink.plate.as_str())).map(|ink| ink.name.clone());
-            // This many are more than an image holds.
-            let others: Vec<String> = others.take(MAX_DEVICE_N).collect();
+            // This many are more than are looked for in an image.
+            let others: Vec<String> = others.take(MAX_TRIED_INKS + 1).collect();
             inks.extend(others);
-            if inks.len() + cms::PROCESS_PLATES.len() > MAX_DEVICE_N {
+            if inks.len() > MAX_TRIED_INKS {
                 return (Self::Mixed, missed);
             }
         }
@@ -126,7 +146,15 @@ impl FlattenedSpots {
         let look = &d.raster_effects;
         let kept = !found.raster_effects || (look.preserve_spot_colors && look.color_model == RasterColorModel::Document);
         let (symbols, patterns) = (found.symbols, found.patterns);
-        let spots = Spots { inks, shared, symbols, patterns, image_plates: true, ..Default::default() };
+        let mut spots = Spots { inks, shared, symbols, patterns, image_plates: true, ..Default::default() };
+        let most = MAX_DEVICE_N - cms::PROCESS_PLATES.len();
+        if spots.inks.len() > most {
+            match printing(d, art, &mut spots, most + 1) {
+                Some(inks) if inks.is_empty() => return (Self::None, missed),
+                Some(inks) if inks.len() <= most => spots.inks = inks,
+                _ => return (Self::Mixed, missed),
+            }
+        }
         (if kept { Self::Kept(spots) } else { Self::Process(spots) }, missed)
     }
 
