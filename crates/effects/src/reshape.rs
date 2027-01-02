@@ -224,41 +224,49 @@ fn has_row_copies_apart(n: &Node) -> bool {
 /// `stackOrder` ([`copies_brush_order`]), or those of a stroke whose arrowheads each copy takes
 /// ([`copies_arrowheads`])?
 fn copies_apart(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
-    item.effects().get(at).is_some_and(|e| copies_brush_order(item, e)) || copies_arrowheads(item, at, leaf)
+    item.effects().get(at).is_some_and(|e| copies_brush_order(item, e)) || copies_arrowheads(item, at, leaf, false)
 }
 
 /// A Transform at `at` makes separate copies for a stroke's arrowheads unless a later Offset Path
 /// joins them, and only if the path it copies can have ends. The stroke's effects before it decide that
-/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects.
-fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
+/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects. With `made`,
+/// the path of `leaf` is the one that the effects before it made.
+fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node, made: bool) -> bool {
     let AppearanceItem::Stroke(s) = item else { return false };
     if !has_arrowheads(s) || !s.effects.get(at).is_some_and(|e| geometry_makes_copies(std::slice::from_ref(e))) {
         return false;
     }
     let of_leaf = &leaf.appearance.effects;
-    let leaf_ends = || path_ends_after(&[], of_leaf, s, leaf) == Some(true) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
-    !crate::offset::offsets(s.effects.iter().skip(at + 1)) && path_ends_after(of_leaf, &s.effects[..at], s, leaf).unwrap_or_else(leaf_ends)
+    let has_ends = || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
+    let ends = |effects: &[&[Effect]]| if made { has_ends() } else { has_ends_after(&effects.concat(), s, leaf) };
+    let leaf_ends = || path_ends_after(of_leaf, s, |split| ends(&[split])) == Some(true) || has_ends();
+    !crate::offset::offsets(s.effects.iter().skip(at + 1))
+        && path_ends_after(&s.effects[..at], s, |split| ends(&[of_leaf, split])).unwrap_or_else(leaf_ends)
 }
 
-/// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? They take the path of
-/// `leaf` after the effects `before`. `Some(true)` after an effect that can open a closed path (Dashes to
-/// Geometry with a pattern, Split at Anchors, a live-effect plug-in), `Some(false)` after one that leaves closed
-/// outlines only (Outline Stroke with a width, Offset Path by a distance, Scribble, Convert to Shape, Close
-/// Path), whichever is last. A Split at Anchors that cuts only corners or only smooth anchors can find none, so
-/// the path it makes tells. `None` with neither: the ends of the path stay.
-fn path_ends_after(before: &[Effect], effects: &[Effect], s: &StrokeLayer, leaf: &Node) -> Option<bool> {
+/// Does the path of `leaf` have ends that take an arrowhead of stroke `s` after `effects`? The path is only
+/// looked at, so the evaluation around this one is not charged for it.
+fn has_ends_after(effects: &[Effect], s: &StrokeLayer, leaf: &Node) -> bool {
+    use vectorcraft_doc::live::{generation_refusals, without_copy_room, without_second_charge};
+
+    let Some((path, _)) = leaf_geometry(leaf) else { return false };
+    let bounds = path.bounds().unwrap_or_default();
+    let made = || crate::apply_geometry_with(effects, &path, bounds, &GeomContext::of(leaf));
+    takes_heads(&crate::measuring_effects(|| without_second_charge(generation_refusals(), || without_copy_room(made))), s)
+}
+
+/// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
+/// effect that can open a closed path (Dashes to Geometry with a pattern, Split at Anchors, a live-effect
+/// plug-in), `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset
+/// Path by a distance, Scribble, Convert to Shape, Close Path), whichever is last. A Split at Anchors that
+/// cuts only corners or only smooth anchors can find none, so `split_ends`, given the effects up to it, tells
+/// whether the path then has ends. `None` with neither: the ends of the path stay.
+fn path_ends_after(effects: &[Effect], s: &StrokeLayer, split_ends: impl Fn(&[Effect]) -> bool) -> Option<bool> {
     use crate::addons::path::{CLOSE, DASHES, SPLIT, dash_pattern, splits_every_anchor};
-    let split_ends = |at: usize| {
-        let effects = [before, effects.get(..=at).unwrap_or_default()].concat();
-        leaf_geometry(leaf).is_some_and(|(path, _)| {
-            let bounds = path.bounds().unwrap_or_default();
-            takes_heads(&crate::apply_geometry_with(&effects, &path, bounds, &GeomContext::of(leaf)), s)
-        })
-    };
     effects.iter().enumerate().rev().filter(|(_, e)| e.visible).find_map(|(at, e)| {
         let id = e.id.as_str();
         if id == SPLIT && !splits_every_anchor(&merged_params(id, &e.params)) {
-            return Some(split_ends(at));
+            return Some(split_ends(effects.get(..=at).unwrap_or_default()));
         }
         let dashed = || dash_pattern(&merged_params(id, &e.params)).is_some();
         if id == SPLIT || (id == DASHES && dashed()) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
@@ -277,7 +285,7 @@ fn path_ends_after(before: &[Effect], effects: &[Effect], s: &StrokeLayer, leaf:
 /// stroke that draws ([`path_ends_after`])?
 fn opened_before_copies(effects: &[Effect], leaf: &Node) -> bool {
     let Some(at) = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e))) else { return false };
-    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&[], &effects[..at], s, leaf) == Some(true);
+    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&effects[..at], s, |split| has_ends_after(split, s, leaf)) == Some(true);
     leaf.appearance.items.iter().any(|i| crate::draws(i) && matches!(i, AppearanceItem::Stroke(s) if opened(s)))
 }
 
@@ -4196,11 +4204,22 @@ impl LetterOutlines {
 /// its fills paints and its fills need contours of their own ([`TypePaths::rows`]). Fills and strokes that
 /// draw nothing make no run.
 pub fn take_row_copies(all: &TypePaths, parts: &[&[AppearanceItem]]) -> bool {
+    take_run_copies(all, parts, crate::type_paths::drawn_runs)
+}
+
+/// [`take_row_copies`] for [`TypePaths::kept_rows`] of `items`, where fills and strokes that draw nothing
+/// make runs too.
+pub fn take_kept_row_copies(all: &TypePaths, items: &[AppearanceItem]) -> bool {
+    take_run_copies(all, &[items], crate::type_paths::kept_runs)
+}
+
+/// [`take_row_copies`] with the runs of fills and of strokes that `runs` gives.
+fn take_run_copies(all: &TypePaths, parts: &[&[AppearanceItem]], runs: impl Fn(&[AppearanceItem]) -> Vec<(bool, &[AppearanceItem])>) -> bool {
     let (fill, stroke) = (all.fill().elements().len(), all.stroke().elements().len());
     let copied = parts
         .iter()
         .filter(|items| paints_a_fill(items))
-        .map(|items| crate::type_paths::drawn_runs(items))
+        .map(|items| runs(items))
         .filter(|runs| runs.len() > 1)
         .flatten()
         .map(|(fills, _)| if fills { fill } else { stroke })
@@ -15214,7 +15233,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
     }
     let copied = copies_carry(item.effects(), e, (at.j, at.outer));
-    let heads = copies_arrowheads(&item, at.j, leaf);
+    let heads = copies_arrowheads(&item, at.j, leaf, true);
     if reaches_appearance(e) || copied || copies_brush_order(&item, e) || heads {
         let params = merged_params(&e.id, &e.params);
         let (_, copies) = crate::distort::transform_map(at.bounds, &params, at.seed);

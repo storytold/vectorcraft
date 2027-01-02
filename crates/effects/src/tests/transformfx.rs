@@ -816,6 +816,10 @@ fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
         assert_eq!(has_transform_art(&arrow_with_own_effects(true, effects.clone())), opens, "{effects:?} on the stroke");
         assert_eq!(crate::makes_separate_copies(&effects, &n), opens, "{effects:?} on the object");
     }
+    // The cut is looked for without taking from the limit on copies, which has room here for none.
+    let n = arrow_with_own_effects(true, vec![copying(), split_at("corner"), copying()]);
+    let found = vectorcraft_doc::live::with_placement_work_limiting_copies(&mut 1, || (has_transform_art(&n), 0));
+    assert_eq!(found, Some((true, 0)));
 }
 
 /// An effect makes no copies of a path without anchors, also where it changes the paint of each copy.

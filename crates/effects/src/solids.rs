@@ -1,7 +1,7 @@
 //! Extrude & Bevel, Inflate, Rotate, Extrude & Bevel (Classic) and Rotate (Classic) as live, shaded vector art,
 //! shared by the canvas and every exporter. Like Revolve, the source path stays editable and the effect draws its 3D faces.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
@@ -3616,14 +3616,15 @@ pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
 
 /// [`shown_graphic_symbols`]. With `drawn`, an effect whose shapes can't be worked out gives none, and
 /// neither does one whose shapes have only clear paint or one that another 3D effect is drawn in place of
-/// ([`is_drawn_effect`]). Type is then without its painted type path.
+/// ([`drawn_effects`]). Type is then without its painted type path.
 fn symbols_on_faces(doc: &Document, n: &Node, drawn: bool) -> Vec<String> {
+    let shows = drawn.then(|| drawn_effects(doc, n));
     let items = n.appearance.items.iter().enumerate().filter(|(_, i)| crate::paints(i) && i.opacity() > 0.0).map(|(k, i)| (Some(k), i.effects()));
     std::iter::once((None, &n.appearance.effects))
         .chain(items)
         .flat_map(|(item, effects)| effects.iter().enumerate().filter(|(_, e)| e.visible).map(move |(index, e)| (item, index, e)))
         .flat_map(|(item, index, e)| {
-            if drawn && !is_drawn_effect(n, item, index) {
+            if shows.as_ref().is_some_and(|shows| !shows.contains(&(item, index))) {
                 return vec![];
             }
             let shown = if takes_graphics(&e.id) {
@@ -3638,19 +3639,21 @@ fn symbols_on_faces(doc: &Document, n: &Node, drawn: bool) -> Vec<String> {
         .collect()
 }
 
-/// Is the 3D effect at `index` of the effects of `n` (on the object itself with `item` `None`, else on its
-/// fill or stroke `item`) the one that is drawn there? Revolve is drawn in place of the other 3D effects
-/// ([`builds_revolve`]), an effect on the object in place of those on its fills and strokes, and the first
+/// The 3D effects that are drawn for `n`: the fill or stroke each is on (`None` for the object itself) and
+/// its place in the list there. Revolve is drawn in place of the other 3D effects ([`builds_revolve`])
+/// where it makes art, an effect on the object in place of those on its fills and strokes, and the first
 /// visible effect of a list in place of the later ones.
-fn is_drawn_effect(n: &Node, item: Option<usize>, index: usize) -> bool {
-    let revolves = builds_revolve(n);
+fn drawn_effects(doc: &Document, n: &Node) -> BTreeSet<(Option<usize>, usize)> {
+    let (own, items) = (&n.appearance.effects, &n.appearance.items);
+    let revolved = || vectorcraft_doc::live::without_copy_room(|| crate::revolve::art_reporting(Some(doc), n, false, Build::Bounds, &mut None));
+    // Revolve is built here only where another 3D effect can take its place.
+    let revolves = builds_revolve(n) && (!has_solid(n) || revolved().is_some());
     let takes = |id: &str| if revolves { crate::is_revolve(id) } else { SOLIDS.contains(&id) };
     let first = |fx: &[Effect]| fx.iter().position(|e| e.visible && takes(&e.id));
-    match (first(&n.appearance.effects), item) {
-        (Some(at), None) => at == index,
-        (Some(_), Some(_)) | (None, None) => false,
-        (None, Some(k)) => n.appearance.items.get(k).and_then(|i| first(i.effects())) == Some(index),
+    if let Some(at) = first(own) {
+        return BTreeSet::from([(None, at)]);
     }
+    items.iter().enumerate().filter_map(|(k, i)| Some((Some(k), first(i.effects())?))).collect()
 }
 
 /// Do the fills or strokes the effect builds from let its mapped art show?

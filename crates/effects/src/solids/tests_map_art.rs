@@ -911,6 +911,23 @@ fn only_the_three_d_effect_that_is_drawn_shows_its_mapped_symbol() {
     let mut both = object(CLASSIC_EXTRUDE, json!({}));
     both.appearance.fill_mut().unwrap().effects = vec![mapped];
     assert!(!crate::draws_mapped_symbols(&d, &both), "on the fill of an object with an effect of its own");
+    // Revolve sweeps no more than 1,280 edges in 128 segments. Past that the other 3D effect is drawn.
+    let comb = |teeth: usize| {
+        let mut b = BezPath::new();
+        b.move_to((0.0, 100.0));
+        for i in 0..=teeth {
+            b.line_to((i as f64 * 100.0 / teeth as f64, if i % 2 == 0 { 0.0 } else { 10.0 }));
+        }
+        b.line_to((100.0, 100.0));
+        b.close_path();
+        let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = PathData::from_bezpath(&b);
+        }
+        n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &json!({"segments": 128})).unwrap());
+        n
+    };
+    assert_eq!([20, 1400].map(|teeth| crate::draws_mapped_symbols(&d, &comb(teeth))), [false, true], "beside a Revolve of each size");
 }
 
 /// The graphics on the side of a group go on its member with the longest outline, and show only with it.

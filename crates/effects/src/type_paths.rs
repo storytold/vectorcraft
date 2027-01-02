@@ -105,6 +105,15 @@ impl TypePaths {
         drawn_runs(items).into_iter().map(|(fills, row)| (if fills { &self.fill } else { self.stroke() }, row)).collect()
     }
 
+    /// [`Self::rows`] for paths that stay editable: fills and strokes that draw nothing start rows too, so
+    /// that each has the path that it paints once it is shown.
+    pub fn kept_rows<'a>(&'a self, items: &'a [AppearanceItem]) -> Vec<(&'a BezPath, &'a [AppearanceItem])> {
+        if !paints_a_fill(items) || self.fills_alike() {
+            return vec![(self.stroke(), items)];
+        }
+        kept_runs(items).into_iter().map(|(fills, row)| (if fills { &self.fill } else { self.stroke() }, row)).collect()
+    }
+
     /// Does a nonzero fill cover the same area on both paths? The outside of a letter counts once
     /// where its contours count twice, so a letter that runs the other way there uncovers the one and
     /// not the other. Letters that wind one way fill alike, and so do letters whose boxes are apart.
@@ -150,6 +159,11 @@ impl TypePaths {
         }
         false
     }
+}
+
+/// `items` as runs of fills and runs of strokes, each with whether it is one of fills.
+pub(crate) fn kept_runs(items: &[AppearanceItem]) -> Vec<(bool, &[AppearanceItem])> {
+    items.chunk_by(|a, b| a.is_fill() == b.is_fill()).map(|run| (run.first().is_some_and(AppearanceItem::is_fill), run)).collect()
 }
 
 /// `items` as runs of fills and runs of strokes, each with whether it is one of fills. A fill or stroke that
