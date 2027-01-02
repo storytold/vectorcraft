@@ -321,7 +321,6 @@ impl RepeaterGrid {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::kurbo::Shape as _;
     use craft_geom::{Affine, BezPath, FillRule, SubPath, shapes};
 
     use super::*;

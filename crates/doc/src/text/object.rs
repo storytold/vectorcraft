@@ -638,7 +638,7 @@ impl TextObject {
         if !waits || self.runs.iter().all(|r| r.text.is_empty()) {
             return 0.0;
         }
-        let scaled = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.safe_shift().abs();
+        let scaled = |r: &TextRun| 2.0 * r.style.size.abs() * (r.style.h_scale.max(r.style.v_scale) / 100.0).max(1.0) + r.style.baseline_shift.abs();
         let local = self.runs.iter().map(scaled).filter(|reach| reach.is_finite()).fold(0.0, f64::max);
         local * crate::image_quad::max_stretch(self.xf) + self.char_paint_reach()
     }
