@@ -71,14 +71,14 @@ impl ReadRoom {
 
     /// Whether the file `f` of `g` is an image read already or can be read within the limit or the free memory.
     pub(super) fn admits(&self, g: &Group, f: &Found) -> bool {
-        let more = if f.bytes.is_some() { 0 } else { f.size };
         let read = g.document.is_none() && self.images.contains(&g.read_as(&f.path));
         if read || self.held.saturating_add(f.size) <= limit() {
             return true;
         }
         // The previous comparison may have kept a file that is not needed for this read.
         // Measure the free memory only after releasing that temporary buffer.
-        ProbeReads::retain_for(f);
+        let cached = ProbeReads::retain_for(f);
+        let more = if f.bytes.is_some() || cached { 0 } else { f.size };
         need_memory(more).is_ok()
     }
 

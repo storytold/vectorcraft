@@ -9045,6 +9045,56 @@ mod tests {
         assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
     }
 
+    /// The cache already holds the file of the unchanged page; the modified page can reuse that
+    /// buffer even when the shared read limit is exhausted and only the reserve remains free.
+    #[test]
+    fn opening_a_document_reuses_retained_bytes_when_only_the_memory_reserve_remains() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-cached-room");
+        let path = dir.file("pages.pdf");
+        let pages = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None);
+        let old = pages("0 g 0 0 10 10 re f");
+        let new = pages("1 g 0 0 10 10 re f");
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let modified = s.execute("file.place", &json!({"path": path, "link": true, "page": 2})).unwrap();
+        let modified_id = NodeId(modified["ids"][0].as_u64().unwrap());
+        write(&path, &new);
+        set_time(&path, 1_000_000_010, 0);
+        let unchanged = s.execute("file.place", &json!({"path": path, "link": true, "page": 1})).unwrap();
+        let unchanged_id = NodeId(unchanged["ids"][0].as_u64().unwrap());
+        // Both links must compare their contents, not take the timestamp fast path.
+        set_time(&path, 1_000_000_020, 0);
+
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let groups = groups(&doc, None);
+        let matching = groups.iter().find(|g| g.ids.contains(&unchanged_id)).unwrap();
+        let changed = groups.iter().find(|g| g.ids.contains(&modified_id)).unwrap();
+        let _scope = ProbeReads::begin();
+        // Simulate the first page's timestamp-only comparison before the remaining free memory
+        // falls to the reserve. Only the cache retains the source buffer from this read.
+        let (status, found) = probe_with_bytes(matching, LinkBase::default(), true);
+        assert!(status == Status::Ok);
+        let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+        assert!(retained.upgrade().is_some());
+
+        let room = ReadRoom::of(&doc, &groups);
+        let file = found_at(path.clone()).unwrap();
+        with_limit(0, || {
+            assert!(!with_free(Some(SPARE_MEMORY - 1), None, || room.admits(changed, &file)), "the reserve must still be respected");
+            assert!(with_free(Some(SPARE_MEMORY), None, || room.admits(changed, &file)), "cached source needs no additional file buffer");
+            PROBE_READS.set(0);
+            let resolved = with_free(Some(SPARE_MEMORY), None, || resolve(&mut doc, LinkBase::default(), true, false));
+            assert_eq!((resolved.updated.len(), resolved.modified.len(), resolved.missing.len()), (1, 0, 0));
+            assert_eq!(PROBE_READS.get(), 0, "opening uses the buffer already compared");
+        });
+        let (link, key, _) = linked(doc.node(modified_id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+        assert_eq!(doc.images[key].bytes.as_slice(), new.as_slice());
+    }
+
     /// Placement keeps a settled time while the file matches the read stamp.
     #[test]
     fn a_file_placed_from_bytes_read_earlier_keeps_only_the_time_of_that_read() {
