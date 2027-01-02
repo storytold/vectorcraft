@@ -1866,6 +1866,29 @@ fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
     }
 }
 
+/// The check for incomplete effects looks at the art over the areas of an image, at all art when the areas are not
+/// given, and at none when the list is empty.
+#[test]
+fn an_incomplete_effect_is_looked_for_in_the_given_areas_or_in_the_whole_document() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let mut square = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    square.appearance.effects.push(Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true });
+    doc.insert(doc.default_layer(), 0, square).unwrap();
+
+    let [over, beside] = [0.0, 50.0].map(|x| [Rect::new(x, 0.0, x + 50.0, 50.0)]);
+    for (areas, want) in [(None, 1), (Some(over.as_slice()), 1), (Some(beside.as_slice()), 0), (Some(&over[..0]), 0)] {
+        let mut warnings = vec![];
+        super::export::note_incomplete_effects(&doc, areas, super::HeldArt::default(), &mut warnings);
+        assert_eq!(warnings, vec![INCOMPLETE_EFFECTS; want], "{areas:?}");
+    }
+}
+
 /// Turns the template layers of `doc` into ordinary layers whose Print option is off.
 fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Document {
     let is_template = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Layer { template: true, .. });
@@ -1975,7 +1998,7 @@ fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_a_placed_file()
     // A black page that shows in the two squares of its opacity mask.
     let mut masked = masked_page("fill", Sublayer::Template);
     let page = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut masked.layers[0]).children_mut().unwrap()[0]);
-    let mask = page.extras_mut().mask.as_mut().unwrap();
+    let mask = page.extras_if_any().unwrap().mask.as_mut().unwrap();
     std::sync::Arc::make_mut(&mut mask.art).appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE));
     // In each file, a point on a square that prints and one on the square that does not.
     let squares = [(20.0, 20.0), (70.0, 50.0)];

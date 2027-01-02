@@ -2265,7 +2265,7 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
         let records = (!enc.layer_art.is_empty()).then(|| with_layers(doc, enc.layer_art.clone()));
         let drawn = records.as_ref().unwrap_or(doc);
         if super::format(format).is_some_and(|f| f.raster) {
-            super::export::note_incomplete_effects(drawn, enc.areas.as_deref().unwrap_or_default(), enc.held, &mut enc.warnings);
+            super::export::note_incomplete_effects(drawn, enc.areas.as_deref(), enc.held, &mut enc.warnings);
         }
         super::export::note_shaded_faces(drawn, enc.areas.as_deref(), enc.held, &mut enc.warnings);
     }
