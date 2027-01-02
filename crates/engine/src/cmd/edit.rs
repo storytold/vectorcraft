@@ -794,7 +794,8 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     let by_tool = s.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_preview);
     let outer = s.set_drawn_by_hand(by_tool);
     let settled = match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
-        Some((cmd, p)) => match s.preview(&cmd, &p) {
+        // The running command keeps what it has noted for its journal entry.
+        Some((cmd, p)) => match s.preview_step(&cmd, &p) {
             Ok(v) => {
                 if by_tool {
                     s.mark_pen_endpoint(&cmd);
@@ -967,8 +968,7 @@ fn follows_history(s: &Session, p: &Value, id: &str) -> Result<bool> {
     switch_or(p, "transformAgainFollowsHistory", s.prefs.transform_again_follows_history && !s.replaying(), id)
 }
 
-/// Record [`follows_history`]'s value in the journal entry when it is on. Called after
-/// [`settle_interaction`], whose preview would otherwise take the note.
+/// Record [`follows_history`]'s value in the journal entry when it is on.
 fn note_follows_history(s: &mut Session, follow: bool) {
     if follow {
         s.note_journal("transformAgainFollowsHistory", json!(true));

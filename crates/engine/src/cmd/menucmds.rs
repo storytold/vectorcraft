@@ -238,7 +238,10 @@ pub(crate) fn run_raw(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     super::run_checked(s, c, p)
 }
 
-/// Merge the undo entries pushed since the history had `from` entries into one labelled step.
+/// Merge the undo entries pushed since the history had `from` entries into one labelled step. `from`
+/// is a place in the undo list, so the caller holds the history's limits back from before the first
+/// of these edits, or finds the place after the last one. [`super::library::in_one_named_step`] makes
+/// edits one step without a place.
 pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
     if let Some(st) = s.active_mut() {
         let h = &mut st.history.undo;

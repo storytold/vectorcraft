@@ -104,6 +104,114 @@ fn add_with_apply_paints_the_selection_in_the_same_undo_step() {
     assert_eq!((r["added"].clone(), r["applied"].clone()), (json!([]), json!("Gold")));
 }
 
+/// A command that adds something of a library to the document and applies it: the command, its
+/// params, the name of its undo step, and whether a document has what it adds.
+type AddAndApply = (&'static str, Value, &'static str, fn(&vectorcraft_doc::Document) -> bool);
+
+fn adding_and_applying() -> [AddAndApply; 3] {
+    [
+        ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}), "Add to Graphic Styles", |d| {
+            d.graphic_style("Halo").is_some()
+        }),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"}), "Add to Swatches", |d| {
+            d.swatch("#FF6600").is_some()
+        }),
+        ("addon.color.applyNearestSwatch", json!({"library": "web-safe-216", "stroke": false}), "Apply Nearest Swatch", |d| {
+            d.swatch("#FF6633").is_some()
+        }),
+    ]
+}
+
+/// A document with ten undo steps and a selected rectangle, whose fill no library swatch has.
+fn ten_steps() -> (Session, vectorcraft_doc::NodeId) {
+    let mut s = session();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#ff6634"}));
+    for i in 0..8 {
+        run(&mut s, "artboard.rename", json!({"index": 0, "name": format!("Board {i}")}));
+    }
+    assert_eq!((undo_len(&s), s.doc().unwrap().selection.objects.len()), (10, 1));
+    (s, vectorcraft_doc::NodeId(id))
+}
+
+fn newest_label(s: &Session) -> &str {
+    &s.doc().unwrap().history.undo.last().unwrap().label
+}
+
+/// One Undo takes back what was added with its use, and one Redo brings both back, also when the
+/// history is full, has room for one more step, or is over its memory budget.
+#[test]
+fn adding_and_applying_is_one_undo_step_when_the_history_lets_steps_go() {
+    let unlimited = usize::MAX;
+    for (limit, byte_budget, kept) in [(10, unlimited, 10), (11, unlimited, 11), (unlimited, 0, History::MIN_STEPS)] {
+        for (command, params, label, has) in adding_and_applying() {
+            let case = format!("{command}, limit {limit}, budget {byte_budget}");
+            let (mut s, id) = ten_steps();
+            let history = &mut s.active_mut().unwrap().history;
+            (history.limit, history.byte_budget) = (limit, byte_budget);
+            let before = s.doc().unwrap().doc.clone();
+            assert!(!has(&before), "{case}");
+            run(&mut s, command, params);
+            let after = s.doc().unwrap().doc.clone();
+            assert!(has(&after), "{case}: added");
+            assert_ne!(after.node(id).unwrap().appearance, before.node(id).unwrap().appearance, "{case}: applied");
+            assert_eq!((undo_len(&s), newest_label(&s)), (kept, label), "{case}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc().unwrap().same_content(&before), "{case}: one Undo takes both back");
+            run(&mut s, "edit.redo", json!({}));
+            assert!(s.doc().unwrap().same_content(&after), "{case}: one Redo brings both back");
+        }
+    }
+}
+
+/// Typing in progress ends as an undo step of its own, so Undo takes back what was added with its
+/// use and leaves what was typed.
+#[test]
+fn adding_and_applying_leaves_the_typing_its_own_step() {
+    for (command, params, label, has) in adding_and_applying() {
+        let (mut s, _) = ten_steps();
+        s.begin_interaction("Typing").unwrap();
+        s.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+        assert!(s.typing_in_progress(), "{command}");
+        run(&mut s, command, params);
+        assert!(has(doc(&s)) && !s.typing_in_progress(), "{command}");
+        assert_eq!((undo_len(&s), newest_label(&s)), (12, label), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(!has(doc(&s)), "{command}");
+        assert_eq!((newest_label(&s), doc(&s).artboards[0].name.as_str()), ("Typing", "Typed"), "{command}");
+    }
+}
+
+/// A library without swatches has nothing to add or apply, so typing in progress goes on.
+#[test]
+fn applying_from_an_empty_library_leaves_the_typing_in_progress() {
+    let (mut s, _) = ten_steps();
+    let lib = run(&mut s, "swatch.library.load", json!({"data": "GIMP Palette\nName: Empty\n#\n", "name": "Empty.gpl"}))["library"].clone();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+    let r = run(&mut s, "swatch.library.add", json!({"library": lib, "apply": "fill"}));
+    assert_eq!(r["added"], json!([]));
+    assert!(s.typing_in_progress());
+    assert_eq!(undo_len(&s), 10);
+}
+
+/// In an undo group that is open already, adding and applying is a part of the group's step, which
+/// keeps its name.
+#[test]
+fn adding_and_applying_in_a_named_undo_group_keeps_the_name() {
+    for (command, params, _, has) in adding_and_applying() {
+        let (mut s, _) = ten_steps();
+        let before = s.doc().unwrap().doc.clone();
+        run(&mut s, "edit.undoGroup.begin", json!({"label": "New look"}));
+        run(&mut s, command, params);
+        run(&mut s, "edit.undoGroup.end", json!({}));
+        assert!(has(doc(&s)), "{command}");
+        assert_eq!((undo_len(&s), newest_label(&s)), (11, "New look"), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().same_content(&before), "{command}");
+    }
+}
+
 #[test]
 fn reset_defaults_restores_missing_swatches_or_replaces_them() {
     let mut s = session();
