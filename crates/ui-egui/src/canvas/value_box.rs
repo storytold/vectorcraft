@@ -167,7 +167,7 @@ fn bound_command(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers, take
 
 /// Whether a press of `key` with `modifiers` is the platform's own shortcut for selecting the text of a field and runs no
 /// command on the canvas. A text field takes that shortcut whatever shortcut Select All has, and so does the open box. A
-/// command that has the shortcut only in a part of its own, such as the raw develop dialog, leaves it to the box.
+/// command that has the shortcut only in a focused part of the window leaves it to the box.
 fn selects_text(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> bool {
     let platform = crate::keymap::platform();
     let own = craft::keymap::Chord::new(craft::keymap::Mods::CMD, craft::keymap::Key::A).effective(platform);

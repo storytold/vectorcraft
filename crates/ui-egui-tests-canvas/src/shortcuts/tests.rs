@@ -78,8 +78,8 @@ fn assigned_object_opacity_keys_set_the_selection_and_undo() {
     assert!(node.get("opacityPct").is_none());
 }
 
-/// The digit keys belong to the raw develop dialog's ratings and labels. With the dialog closed they do nothing, while
-/// the key of one of the app's own commands that can't run still says why.
+/// The digit keys, which set ratings and labels in a raw develop dialog, do nothing while no such dialog is open. The key
+/// of one of the app's own commands that can't run still says why.
 #[test]
 fn the_raw_develop_rating_keys_do_nothing_while_its_dialog_is_closed() {
     let mut app = new_app();
