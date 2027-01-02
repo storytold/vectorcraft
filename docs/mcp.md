@@ -2083,8 +2083,9 @@ write root. The command does not change the document, and it is not available in
 (`ref/resource`), ranked by prefix and then by substring, capped at 100 values with `total` and
 `hasMore`. The values are read from the live catalogues, so they follow the app: `formats` suggests
 what the engine writes, `preset` the Image Trace presets, `effect` the effect ids, `{id}` the layer
-and object ids in the document, `{name}` its swatch names. An unknown reference comes back empty
-rather than as an error, since a completion is asked for mid-typing.
+and object ids in the document, `{name}` its swatch names. An unknown reference, or an
+`argument` whose `name` or `value` is not text, comes back empty rather than as an error, since a
+completion is asked for mid-typing.
 
 ### Logging
 
