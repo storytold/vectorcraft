@@ -1184,6 +1184,12 @@ pub(super) fn handed(s: &mut Session, command: &str, script: Option<Script>) -> 
     (converts(found.command) == converts(command) && found.doc == doc && found.script == script).then_some(found.installed)
 }
 
+/// Whether a search can reuse the shapes of `ids`. Their enclosing layer objects are unchanged
+/// ([`crate::DocState::same_objects`]), and ids for traced letters still start after the document's objects.
+fn shapes_unchanged(st: &crate::DocState, content: &Arc<Document>, ids: &[NodeId]) -> bool {
+    st.same_objects(content, ids) && st.doc.peek_next_id() == content.peek_next_id()
+}
+
 /// Takes the search's matches for the same document, content, selected `roots`, `ask`, `script` and
 /// font database. The caller checks [`RetypeFound::fonts_current`] before handing in the result.
 /// If an input differs, the command matches and reads for itself with the fonts from [`handed`]. The fits
@@ -1199,7 +1205,7 @@ pub(super) fn read(s: &mut Session, db: &FontDb, roots: &[NodeId], script: Optio
         return None;
     }
     let st = s.doc().ok()?;
-    let same_shapes = st.uid == doc && Arc::ptr_eq(&st.doc, &read.work.content) && roots == read.work.roots;
+    let same_shapes = st.uid == doc && roots == read.work.roots && shapes_unchanged(st, &read.work.content, roots);
     let fits = same_shapes && script == searched && *ask == read.work.ask && read.fonts.0 == db.id();
     if !fits {
         // Without the installed fonts, a search has no fits that depend on its trace.
@@ -1372,10 +1378,11 @@ impl RetypeRun {
         &self.params
     }
 
-    /// Does it still apply: is the document it was prepared in active, with the same content and
-    /// the same objects selected?
+    /// Does it still apply: is the document it was prepared in active, with the same content
+    /// ([`crate::DocState::same_content`]) and the same objects selected, as they were? Type laid out
+    /// again beside them is no change.
     pub fn current(&self, s: &Session) -> bool {
-        s.doc().is_ok_and(|st| st.uid == self.doc && Arc::ptr_eq(&st.doc, &self.content) && st.selection.objects == self.selection)
+        s.doc().is_ok_and(|st| st.uid == self.doc && st.selection.objects == self.selection && shapes_unchanged(st, &self.content, &self.selection))
     }
 
     /// [`RetypeSearch::run`] with the fonts of `db`.

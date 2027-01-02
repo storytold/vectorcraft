@@ -314,6 +314,18 @@ pub(super) fn pieces(
     Ok((po::pathfinder_woven(op, shapes, &weaves, precision), None))
 }
 
+/// The places in `shapes` of those that show in each of `pieces`, which Merge leaves of them
+/// ([`effects::merged_from`]). `woven` and `raised` are those given to [`pieces`].
+pub(super) fn merged_from(
+    shapes: &[po::Shape],
+    woven: &[Vec<WovenPart>],
+    raised: &[Vec<po::Raised>],
+    precision: f64,
+    pieces: &[po::Shape],
+) -> std::result::Result<Vec<Vec<usize>>, po::PathOpsError> {
+    effects::merged_from(shapes, &effects::raised_weaves(raised, woven), precision, pieces)
+}
+
 /// Do the raised areas of `weaves` put a shape with another key in front anywhere? Open contours cover
 /// nothing, as they only cut. Also true when the shapes are too complex to tell.
 fn changes_front(shapes: &[po::Shape], weaves: &[po::Weave]) -> bool {
@@ -382,7 +394,7 @@ fn check_graphics(d: &Document, n: &Node, graphics: Graphics) -> Result<()> {
     };
     let drawn = inline_graphics(d, n, true)?;
     if graphics == Graphics::Joined && !operates_on_letters(n) && !drawn.is_empty() {
-        joined_type_area(d, n, &type_operand(d, n, t), &drawn)?;
+        joined_type_area(d, n, &type_operand(d, n, t, style_of(n)), &drawn)?;
     }
     Ok(())
 }

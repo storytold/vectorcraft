@@ -280,7 +280,8 @@ impl<'a> Drawn<'a> {
             if let Paint::Pattern { pattern, .. } = p
                 && self.patterns.insert(pattern.clone())
             {
-                waiting.extend(self.doc.patterns.iter().find(|p| p.name == *pattern).into_iter().flat_map(|p| &p.art).map(|n| (**n).clone()));
+                let def = self.doc.patterns.iter().find(|p| p.name == *pattern);
+                waiting.extend(def.into_iter().flat_map(|p| p.color_roots()).map(|n| (**n).clone()));
             }
         }
         for item in &n.appearance.items {
@@ -321,6 +322,9 @@ pub struct Spots {
     pub overprints: Option<DiscardWhite>,
     /// Whether images print their own spot plates in these inks, or their composite colors.
     pub image_plates: bool,
+    /// Whether no job separates the art, so that its process image keeps the document's colors: in an
+    /// RGB document it holds no ink amounts, also under the spot plates of images.
+    pub document_colors: bool,
     /// The spot swatches in the art that are named like a process ink. Each prints its tint on the
     /// plate of that ink.
     pub process_plates: BTreeSet<String>,
@@ -347,6 +351,8 @@ impl Spots {
     /// the process colors with the art's. The images then also show the overprints of the art
     /// ([`Self::overprints`]). Registration and the spot swatches named like a process ink print on
     /// their plates ([`Self::plates`]) when `separate` has them, also in art without another spot ink.
+    /// With an empty `separate`, for the art of an opacity mask and a job without spot plates, images
+    /// in `art` show their composite colors, and art painted in a spot ink keeps it as in [`Self::of`].
     pub fn for_plates(d: &Document, art: &Node, separate: Option<&BTreeSet<String>>) -> Option<Spots> {
         let look = &d.raster_effects;
         if !look.preserve_spot_colors || look.color_model != RasterColorModel::Document {
@@ -354,8 +360,8 @@ impl Spots {
         }
         let on_process_plates: BTreeSet<String> = separate.into_iter().flatten().filter(|name| spot_color(d, name).is_none()).cloned().collect();
         let definitions = (!on_process_plates.is_empty()).then(|| Definitions::new(d));
-        let any_mode = separate.is_some_and(|s| !s.is_empty());
-        let mut found = Found { separate, any_mode, on_process_plates, definitions, ..Default::default() };
+        let separates = separate.is_some_and(|s| !s.is_empty());
+        let mut found = Found { separate, any_mode: separates, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
         let mut other_spots: Vec<String> = vec![];
         if found.registration {
@@ -377,6 +383,7 @@ impl Spots {
             needs_plates,
             overprints,
             image_plates,
+            document_colors: !separates,
             process_plates,
             overprinting_plates,
             registration,
@@ -391,10 +398,11 @@ impl Spots {
         self.registration || !self.process_plates.is_empty()
     }
 
-    /// Whether the art's process image has to hold ink amounts: it prints amounts of its own on the
-    /// process plates, or images in it do beside their spot plates.
+    /// Whether the art's process image has to hold ink amounts, in an RGB document too: it prints
+    /// amounts of its own on the process plates, or images in it do beside their spot plates
+    /// ([`Self::document_colors`]).
     pub fn holds_inks(&self) -> bool {
-        self.fixes_process() || self.image_plates
+        self.fixes_process() || (self.image_plates && !self.document_colors)
     }
 
     /// Whether `name` is Registration or a spot swatch named like a process ink, with amounts of its
@@ -528,7 +536,7 @@ impl Spots {
         for s in out.symbols.iter_mut().filter(|s| names.contains(&s.name) || self.symbols.contains(&s.name)) {
             change(Arc::make_mut(&mut s.art));
         }
-        for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
+        for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| p.color_roots_mut()) {
             change(Arc::make_mut(n));
         }
         change(art);
@@ -925,7 +933,7 @@ impl Found<'_> {
             Paint::Gradient(g) => !self.mixes_hues(d, &g.gradient),
             Paint::Pattern { pattern, .. } => {
                 !self.patterns.insert(pattern.clone())
-                    || d.patterns.iter().find(|p| p.name == *pattern).is_none_or(|p| p.art.iter().all(|n| self.visit(d, n, true)))
+                    || d.patterns.iter().find(|p| p.name == *pattern).is_none_or(|p| p.color_roots().all(|n| self.visit(d, n, true)))
             }
             _ => true,
         }
@@ -955,21 +963,20 @@ impl Found<'_> {
 
     /// Note the spot inks of image `n`'s own plates; `false` when flattening can't read them, but for
     /// those of inks that are converted. Raster effects draw an image in its composite colors when its
-    /// plates can't be read or no job prints its inks on plates of their own.
+    /// plates can't be read, or when `separate` has none of their inks.
     fn image(&mut self, d: &Document, n: &Node) -> bool {
+        if self.separate.is_some_and(BTreeSet::is_empty) {
+            return true;
+        }
+        let (inks, read) = plate_inks(d, n);
         let Some(converted) = self.converted else {
-            if let Some(separate) = self.separate.filter(|s| !s.is_empty()) {
-                let (inks, read) = plate_inks(d, n);
-                let kept: Vec<String> = inks.into_iter().filter(|ink| read && separate.contains(ink)).collect();
-                // The colors of an RGB document can't hold the amounts of an image's process plates.
-                let separated =
-                    || matches!(&n.kind, NodeKind::Image(im) if d.image_blob(im).is_some_and(ImageBlob::is_separated)) && !colorized(d, n);
-                self.image_plates |= !kept.is_empty() || (d.color_mode == ColorMode::Rgb && separated());
-                self.inks.extend(kept);
-            }
+            let kept: Vec<String> = inks.into_iter().filter(|ink| read && self.separate.is_none_or(|s| s.contains(ink))).collect();
+            // The colors of an RGB document can't hold the amounts that an image's process plates print.
+            let separated = || matches!(&n.kind, NodeKind::Image(im) if d.image_blob(im).is_some_and(ImageBlob::is_separated)) && !colorized(d, n);
+            self.image_plates |= !kept.is_empty() || (self.separate.is_some() && d.color_mode == ColorMode::Rgb && separated());
+            self.inks.extend(kept);
             return true;
         };
-        let (inks, read) = plate_inks(d, n);
         let kept: Vec<String> = inks.into_iter().filter(|ink| !converted.contains(ink)).collect();
         let readable = read || kept.is_empty();
         self.inks.extend(kept);

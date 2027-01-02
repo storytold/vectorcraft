@@ -158,9 +158,14 @@ pub(super) fn read_to_save(s: &mut Session, at: &EditedItem, warnings: &mut Vec<
         return Ok(());
     }
     end_edits(s, &at.library, Some(&at.item));
-    let others = if others { ". Other items open for editing were changed or deleted there too" } else { "" };
-    let why = "the item was changed or deleted in the library's file: save the document to a file of its own to keep it";
-    Err(bad(cmd, format!("{why}{others}")))
+    Err(if others {
+        bad(
+            cmd,
+            "the item was changed or deleted in the library's file: save the document to a file of its own to keep it. Other items open for editing were changed or deleted there too",
+        )
+    } else {
+        bad(cmd, "the item was changed or deleted in the library's file: save the document to a file of its own to keep it")
+    })
 }
 
 /// The items `wanted` names, after [`read_to_change`], and whether the library was read again for them. Each is

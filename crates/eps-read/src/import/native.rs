@@ -72,14 +72,14 @@ use compare::{
 pub use layers::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch, put_back_on_layers,
+    ai_pdf_part_again, decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 #[cfg(test)]
-pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART};
+pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART, PAGES_IN_A_ROW};
 pub(super) use layers::{layered, on_header_artboard, program_alone};
 pub(super) use page_on_layers::letters;
 #[cfg(test)]
-pub(crate) use page_pictures::PICTURE_PIXELS;
+pub(crate) use page_pictures::{PICTURE_PAIRS, PICTURE_PIXELS};
 pub use page_pictures::{is_page_picture, page_picture_key};
 #[cfg(test)]
 use slots::join_pieces;

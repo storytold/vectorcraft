@@ -628,28 +628,25 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
     // The default brushes hold no instances, so only a stored library can change. A stored entry
     // whose art holds no changed instance, or that does not parse, is stored again as it was read;
-    // a changed one is merged into its entry, which keeps the fields the brush definition does not read.
-    let Some(stored) = d.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array).cloned() else { return };
+    // a changed one keeps the fields that its brush doesn't have.
+    let Some(mut stored) = d.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array).cloned() else { return };
     let mut changed = false;
-    let lib: Vec<Value> = stored
-        .into_iter()
-        .map(|raw| {
-            let Ok(mut b) = vectorcraft_brush::Brush::from_json(raw.clone()) else { return raw };
-            if !b.art().into_iter().any(|n| holds_changed_instance(n, &names)) {
-                return raw;
+    for entry in &mut stored {
+        let Ok(was) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| holds_changed_instance(n, &names)) {
+            continue;
+        }
+        let mut b = was.clone();
+        for art in b.art_mut() {
+            if holds_changed_instance(art, &names) {
+                each_changed_instance(art, &names, &mut follow);
             }
-            let base = serde_json::to_value(&b).unwrap_or_default();
-            for art in b.art_mut() {
-                if holds_changed_instance(art, &names) {
-                    each_changed_instance(art, &names, &mut follow);
-                }
-            }
-            changed = true;
-            super::swatch::merge_stored(raw, &base, serde_json::to_value(&b).unwrap_or_default())
-        })
-        .collect();
+        }
+        vectorcraft_brush::update_entry(entry, &was, &b);
+        changed = true;
+    }
     if changed {
-        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(lib));
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(stored));
     }
 }
 

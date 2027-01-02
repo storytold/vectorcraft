@@ -345,6 +345,26 @@ pub fn contour_reductions() -> usize {
     COUNTED.get().reduced
 }
 
+/// The contour counts of this thread, for [`crate::carry`].
+pub(crate) fn counted_contours() -> ContourCounts {
+    COUNTED.get()
+}
+
+/// Sets the contour counts of this thread ([`counted_contours`]).
+pub(crate) fn set_counted_contours(counts: ContourCounts) {
+    COUNTED.set(counts);
+}
+
+/// The most work for a picture on this thread ([`with_contour_work_limit`]), for [`crate::carry`].
+pub(crate) fn work_limits() -> (usize, usize) {
+    WORK_LIMITS.get()
+}
+
+/// Sets the most work for a picture on this thread ([`work_limits`]).
+pub(crate) fn set_work_limits(limits: (usize, usize)) {
+    WORK_LIMITS.set(limits);
+}
+
 impl FrameStats {
     /// The contour gradients counted so far.
     pub(crate) fn contours(&self) -> ContourCounts {

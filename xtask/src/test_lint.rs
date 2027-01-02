@@ -1831,39 +1831,40 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(stale_path::all(root, &repo)?);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
-        let repo = crate::repo_files(root)?;
-        for checked in
-            [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo), drawing_write::check(root, &repo)]
-        {
-            if let Err(problems) = checked {
-                println!("{problems}");
-            }
-        }
-        if let Err(problems) = shared_method::check(root, &files) {
+        for problems in tree_problems(root, &repo, &files) {
             println!("{problems}");
         }
         return Ok(());
     }
-    let repo = crate::repo_files(root)?;
-    unseeded_random::check(root, &repo)?;
-    whole_file::check(root, &repo)?;
-    direct_files::check(root, &repo)?;
-    drawing_write::check(root, &repo)?;
-    let shared = shared_method::check(root, &files);
-    let base = resolve_base(root, opts.base)?;
-    let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
-    // These also read files that the change does not have.
-    found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
-    found.counted.extend(dev_dependency::since(root, &base, &files)?);
-    found.counted.extend(missing_field::since(root, &base)?);
-    found.counted.extend(stale_path::since(root, &base, &repo)?);
-    found.counted.extend(removed_message::since(root, &base, &files)?);
-    found.counted.extend(unloaded);
-    found.counted.sort();
-    match (shared, finish(&found.counted, found.older, found.files, &base)) {
-        (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
-        (shared, changed) => shared.and(changed),
-    }
+    let changes = || {
+        let base = resolve_base(root, opts.base)?;
+        let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
+        // These also read files that the change does not have.
+        found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+        found.counted.extend(dev_dependency::since(root, &base, &files)?);
+        found.counted.extend(missing_field::since(root, &base)?);
+        found.counted.extend(stale_path::since(root, &base, &repo)?);
+        found.counted.extend(removed_message::since(root, &base, &files)?);
+        found.counted.extend(unloaded);
+        found.counted.sort();
+        finish(&found.counted, found.older, found.files, &base)
+    };
+    let mut problems = tree_problems(root, &repo, &files);
+    problems.extend(changes().err());
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+}
+
+/// What each rule that reads the whole tree reports, without the rules that find nothing. `repo` are the
+/// files of the repository and `files` its Rust files.
+fn tree_problems(root: &Path, repo: &[String], files: &[String]) -> Vec<String> {
+    let checks = [
+        unseeded_random::check(root, repo),
+        whole_file::check(root, repo),
+        direct_files::check(root, repo),
+        drawing_write::check(root, repo),
+        shared_method::check(root, files),
+    ];
+    checks.into_iter().filter_map(Result::err).collect()
 }
 
 /// What the lint finds in the changes since a base.
@@ -23597,6 +23598,35 @@ mod tests {
             std::fs::write(repo.join(path), src).unwrap();
             let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
             assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+    }
+
+    /// A problem of the whole tree does not hide the others, nor the hits in the changed lines.
+    #[test]
+    fn one_run_reports_what_every_rule_finds() {
+        let (tests, reader) = ("crates/x/src/tests.rs", "crates/import/src/new.rs");
+        let test = |compared: &str| format!("#[test]\nfn t() {{\n    let x = f();\n    assert_eq!({compared});\n}}\n");
+        let repo = TempRepo::new("every-rule");
+        // There is no configuration with the fixed seed.
+        for (path, text) in [
+            ("xtask/src/test_lint/whole_file.rs", String::new()),
+            (reader, "fn f(p: &Path) {\n    std::fs::read(p);\n}\n".to_owned()),
+            (tests, test("x, 1")),
+        ] {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        git(&repo, &["init", "--quiet"]).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        let author = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        git(&repo, &[&author[..], &["commit", "--quiet", "-m", "files"]].concat()).unwrap();
+        std::fs::write(repo.join(tests), test("x, x")).unwrap();
+
+        let problems = run(&repo, &["--base", "HEAD"]).unwrap_err();
+
+        for expected in [".cargo/config.toml: `[env]` has no line", &format!("{reader}: 1 calls of"), &format!("{tests}:4: ")] {
+            assert!(problems.contains(expected), "{expected} is not in {problems}");
         }
     }
 

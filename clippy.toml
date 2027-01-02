@@ -10,6 +10,9 @@ disallowed-macros = [
     { path = "egui::include_image", reason = "egui's image loaders drop and remake images while several windows are open: draw icons with craft_ui, and pictures from a texture" },
 ]
 disallowed-methods = [
+    # Stock egui widgets that the suite's design lint refuses (craft-libs, crates/design-lint/clippy.template.toml).
+    { path = "egui::Ui::button", reason = "use craft_ui::buttons::Button (or IconButton)", allow-invalid = true },
+    { path = "egui::Ui::separator", reason = "use craft_ui::display::Divider", allow-invalid = true },
     { path = "egui_extras::install_image_loaders", reason = "the loaders drop and remake images while several windows are open: draw icons with craft_ui, and pictures from a texture" },
     { path = "egui::Image::new", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use egui::Image::from_texture" },
     { path = "egui::Image::from_uri", reason = "egui's image loaders drop and remake images while several windows are open: use egui::Image::from_texture" },

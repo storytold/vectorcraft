@@ -283,10 +283,10 @@ pub(super) struct Samples {
     alpha: Option<Vec<u8>>,
     form: Form,
     /// The profile the file embeds, when the samples written are converted from it to sRGB
-    /// ([`Self::shown`]): neither sRGB nor the working RGB space. Colorized samples and those read
-    /// into the document's RGB profile have none.
+    /// ([`Self::shown`]): not sRGB, nor for RGB samples the working RGB space. Colorized samples and
+    /// those read into the document's RGB profile have none.
     profile: Option<Arc<IccProfile>>,
-    /// The profile the file embeds, when it is the working RGB space and not sRGB: the samples are
+    /// The profile the file embeds, when it is the working RGB space and not sRGB: RGB samples are
     /// written as they are, and a preview, which carries no profile, in sRGB ([`preview`]).
     working: Option<Arc<IccProfile>>,
 }
@@ -324,6 +324,26 @@ fn darkness(pixel: &[u8]) -> f32 {
     (255.0 - luma).clamp(0.0, 255.0)
 }
 
+/// The sRGB color of each level from 0 to 255, given as equal samples in `profile`. The resulting
+/// channels can differ. If the profile cannot be converted, each level keeps its original value.
+fn gray_levels(profile: &IccProfile) -> Vec<[u8; 3]> {
+    let mut levels: Vec<[u8; 4]> = (0..=255u8).map(|g| [g, g, g, 255]).collect();
+    let _ = rgba_in_srgb(&mut levels, profile, profile.kind == ProfileKind::Gray, &mut Scratch::default());
+    levels.into_iter().map(|[r, g, b, _]| [r, g, b]).collect()
+}
+
+/// The source profile for gray samples, or `Some(None)` when the samples need no conversion.
+/// Returns `None` if the pixels have unequal RGB samples or the profile gives any level a tint
+/// beyond one step of rounding.
+fn gray_sample_profile(rgba: &image::RgbaImage, icc: Option<&[u8]>, has_color: bool) -> Option<Option<IccProfile>> {
+    if !rgba.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]) {
+        return None;
+    }
+    let profile = source_profile(icc, has_color);
+    let neutral = profile.as_ref().is_none_or(|profile| gray_levels(profile).into_iter().all(|[r, g, b]| r.max(g).max(b) - r.min(g).min(b) <= 1));
+    neutral.then_some(profile)
+}
+
 /// The display RGB of a CMYK pixel, worked out once for each color that `memo` has room for.
 fn cmyk_rgb(memo: &mut HashMap<[u8; 4], [u8; 3]>, inks: [u8; 4]) -> [u8; 3] {
     if memo.len() > 1 << 16 {
@@ -352,11 +372,13 @@ fn color_samples(color: Color, in_profile: bool) -> (&'static str, u8, Vec<u8>) 
 }
 
 impl Samples {
-    /// The pixels of `blob`: a CMYK image's ink amounts, else gray samples when every pixel is gray
-    /// or RGB samples, with an alpha channel when they need one, and what they lost. RGB samples are the
+    /// The pixels of `blob` and what they lost, with an alpha channel when needed. CMYK images keep
+    /// their ink amounts. Gray samples require equal channels in every pixel and neutral levels in
+    /// the source profile ([`gray_sample_profile`]). Other images use RGB samples, which are the
     /// image's own numbers, or with `in_profile` numbers in the document's RGB profile, the active RGB
-    /// space ([`SampleProfile::convert_to_working_rgb`]). `None` when they can't be decoded or are more
-    /// than [`MAX_PIXELS`].
+    /// space ([`SampleProfile::convert_to_working_rgb`]). Gray samples are read without a profile, so they
+    /// are written in sRGB also where the image's own profile is the document's. `None` when the pixels
+    /// can't be decoded or are more than [`MAX_PIXELS`].
     fn of(blob: &ImageBlob, in_profile: bool) -> Option<(Samples, Lost)> {
         #[cfg(test)]
         SAMPLE_READS.with(|n| n.set(n.get() + 1));
@@ -393,28 +415,35 @@ impl Samples {
                 | image::ColorType::Rgba32F
         );
         let rgba = img.to_rgba8();
-        // Gray when every pixel is, whatever the file's color type (an image read back from the data
-        // is RGBA): the same pixels are written the same way.
-        let gray = rgba.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]);
         let (width, height) = rgba.dimensions();
         if width == 0 || height == 0 {
             return None;
         }
+        let icc = super::icc_profile(&blob.bytes);
+        let has_color = img.color().has_color();
+        let gray_profile = gray_sample_profile(&rgba, icc.as_deref(), has_color);
+        let gray = gray_profile.is_some();
         let opaque = rgba.pixels().all(|p| p.0[3] == 255);
         let alpha = (!opaque).then(|| rgba.pixels().map(|p| p.0[3]).collect());
         let mut color: Vec<u8> =
             if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
-        let icc = super::icc_profile(&blob.bytes);
-        let own = SampleProfile::resolve(icc.as_deref(), img.color().has_color());
-        // Only a placed file has a preview, and its pixels aren't read into the document's profile.
-        let working = if own.uses_working_rgb() && !in_profile { source_profile(icc.as_deref(), true).map(Arc::new) } else { None };
-        let profile = if in_profile && !gray {
-            own.convert_to_working_rgb(color.as_chunks_mut::<3>().0);
-            None
+        let (profile, working) = if let Some(profile) = gray_profile {
+            // The data holds gray samples without a profile, beside the document's RGB profile too.
+            (profile, None)
         } else {
-            own.into_source().map(Arc::new)
+            let own = SampleProfile::resolve(icc.as_deref(), has_color);
+            if in_profile {
+                own.convert_to_working_rgb(color.as_chunks_mut::<3>().0);
+                (None, None)
+            } else if own.uses_working_rgb() {
+                // Only a placed file has a preview, and its pixels aren't read into the document's profile.
+                (None, source_profile(icc.as_deref(), true))
+            } else {
+                (own.into_source(), None)
+            }
         };
+        let [profile, working] = [profile, working].map(|p| p.map(Arc::new));
         Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, profile, working }, lost))
     }
 
@@ -429,24 +458,17 @@ impl Samples {
         let Some(profile) = self.profile.as_deref().or(self.working.as_deref()) else {
             return self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect();
         };
-        // A failed conversion leaves the pixels as they are.
-        let mut scratch = Scratch::default();
-        let mut convert = |px: &mut [[u8; 4]]| {
-            let _ = rgba_in_srgb(px, profile, profile.kind == ProfileKind::Gray, &mut scratch);
-        };
         if self.kind == 1 {
-            // An RGB profile can give equal numbers a color that is not gray.
-            let mut levels: Vec<[u8; 4]> = (0..=255u8).map(|g| [g, g, g, 255]).collect();
-            convert(&mut levels);
-            let levels: Vec<f32> = levels.iter().map(|[r, g, b, _]| darkness(&[*r, *g, *b])).collect();
+            let levels: Vec<f32> = gray_levels(profile).iter().map(|rgb| darkness(rgb)).collect();
             return self.color.iter().map(|g| levels.get(usize::from(*g)).copied().unwrap_or(0.0)).enumerate().map(level).collect();
         }
         let pixels = self.color.as_chunks::<3>().0;
-        let (mut dark, mut run) = (Vec::with_capacity(pixels.len()), Vec::new());
+        let (mut dark, mut run, mut scratch) = (Vec::with_capacity(pixels.len()), Vec::new(), Scratch::default());
         for part in pixels.chunks(4096) {
             run.clear();
             run.extend(part.iter().map(|[r, g, b]| [*r, *g, *b, 255]));
-            convert(&mut run);
+            // A failed conversion leaves the pixels as they are.
+            let _ = rgba_in_srgb(&mut run, profile, profile.kind == ProfileKind::Gray, &mut scratch);
             for [r, g, b, _] in &run {
                 dark.push(level((dark.len(), darkness(&[*r, *g, *b]))));
             }
@@ -493,30 +515,28 @@ impl Samples {
         self.in_srgb(self.profile.as_deref())
     }
 
-    /// The color samples converted from `profile` to sRGB. They stay as they are without one, and when
-    /// it can't convert them, as the canvas draws them.
+    /// The color samples converted from `profile` to sRGB. They stay as they are without a usable
+    /// profile, as on the canvas. Gray samples average the channels of each converted level to
+    /// round it to one value ([`gray_levels`]).
     fn in_srgb(&self, profile: Option<&IccProfile>) -> Cow<'_, [u8]> {
         const RUN: usize = 4096;
         let Some(profile) = profile else { return (&self.color).into() };
-        let n = usize::from(channels(self.kind));
+        if self.kind == 1 {
+            let mean = |[r, g, b]: [u8; 3]| ((u16::from(r) + u16::from(g) + u16::from(b) + 1) / 3) as u8;
+            let levels: Vec<u8> = gray_levels(profile).into_iter().map(mean).collect();
+            return self.color.iter().map(|g| levels.get(usize::from(*g)).copied().unwrap_or(*g)).collect::<Vec<_>>().into();
+        }
         let mut color = self.color.clone();
         let (mut run, mut scratch) = (Vec::with_capacity(RUN), Scratch::default());
-        for samples in color.chunks_mut(RUN * n) {
+        for samples in color.as_chunks_mut::<3>().0.chunks_mut(RUN) {
             run.clear();
-            run.extend(samples.chunks_exact(n).map(|px| match px {
-                [r, g, b] => [*r, *g, *b, 255],
-                _ => [px.first().copied().unwrap_or(0); 4],
-            }));
+            run.extend(samples.iter().map(|[r, g, b]| [*r, *g, *b, 255]));
             // A failed conversion fails on the first run, before any sample changed.
             if rgba_in_srgb(&mut run, profile, profile.kind == ProfileKind::Gray, &mut scratch).is_none() {
                 break;
             }
-            for (px, [r, g, b, _]) in samples.chunks_exact_mut(n).zip(&run) {
-                match px {
-                    [red, green, blue] => (*red, *green, *blue) = (*r, *g, *b),
-                    [gray] => *gray = ((u16::from(*r) + u16::from(*g) + u16::from(*b) + 1) / 3) as u8,
-                    _ => {}
-                }
+            for (px, [r, g, b, _]) in samples.iter_mut().zip(&run) {
+                *px = [*r, *g, *b];
             }
         }
         color.into()
@@ -964,12 +984,12 @@ impl Writer<'_> {
     /// `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and the file's path with `` ` ``,
     /// `%%IncludeFile:` and the path, the folder relative to the document's between
     /// `%AI28_BeginPlacedRelativePath` and its end (`()` for the document's own folder), the preview between
-    /// `%AI26_BeginPlacedObjectPreview` and its end (`w h rowBytes 32 17 ` and rows of
-    /// premultiplied ARGB, the top one first: `shown`, as [`preview`] gives them), `~`, `%AI5_EndPlace`. The box is
+    /// `%AI26_BeginPlacedObjectPreview` and its end (`w h rowBytes 32 17 ` and rows of ARGB with straight
+    /// alpha, the top one first: `shown`, as [`preview`] gives them), `~`, `%AI5_EndPlace`. The box is
     /// as large as the file has pixels (`w` × `h`, the object's pixel grid, which `xf` places in the
     /// document), at art space's origin on the canvas (y down); the matrix takes it from there into
     /// art space. Each marked part newer releases read is in versioned content, as in the files
-    /// users sent.
+    /// users sent. The header says that the alpha is straight ([`Self::places_files`]).
     fn placed_file(&mut self, link: &LinkInfo, shown: (u32, u32, Vec<u8>), (w, h): (u32, u32), xf: Affine) {
         let (x, y) = self.canvas_origin;
         let m = matrix(self.to_art * xf * Affine::translate((-x, -y)));
@@ -996,6 +1016,11 @@ impl Writer<'_> {
             "%AI17_Begin_Content_if_version_gt:24 5\n%AI26_BeginPlacedObjectPreview\n{pw} {ph} {} 32 17 {mark}\n%AI26_EndPlacedObjectPreview\n%AI17_End_Versioned_Content\n~\n%AI5_EndPlace",
             pw * 4
         );
+    }
+
+    /// Does the data hold a placed file, and with it a [`preview`]?
+    pub(in crate::ai_editing) fn places_files(&self) -> bool {
+        !self.placed_images.is_empty()
     }
 
     /// The pixels of `blob` ([`Samples::of`]), read once in a save for each image the
@@ -1056,7 +1081,8 @@ impl Writer<'_> {
     /// Return false if the whole copy exceeds the image data limit. [`Self::image_data_fits`] counts
     /// one missing image object and the additional bytes. The caller discards the window and
     /// counts its bytes and clipping objects with [`Self::discard_image_window`].
-    pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
+    #[inline(never)]
+    pub(super) fn write_whole(&mut self, w: &Windowed) -> bool {
         let window = self.payloads.size(w.payload);
         let samples = &w.samples.0;
         if !self.image_data_fits(samples.raster_bytes(samples.width, samples.height).saturating_sub(window)) {
@@ -1133,9 +1159,10 @@ fn preview_bytes(s: &Samples) -> usize {
     4 * w as usize * h as usize
 }
 
-/// A placed file's preview of `s`: its width, height and rows of premultiplied ARGB, the top one
-/// first; the image's own pixels when neither side is longer than [`PREVIEW_SIDE`], else scaled
-/// down to it, each preview pixel the average of the premultiplied pixels it covers. With `srgb`, pixels
+/// A placed file's preview of `s`: its width, height and rows of ARGB with straight alpha, as the files
+/// users sent have them, the top one first; the image's own pixels when neither side is longer than
+/// [`PREVIEW_SIDE`], else scaled down to it, each preview pixel the average of the pixels it covers,
+/// their colors weighted by their alpha. One over clear pixels alone is all 0. With `srgb`, pixels
 /// in the working RGB space are converted to sRGB, as those of other profiles always are: a preview has
 /// no profile, and opens as sRGB.
 fn preview(s: &Samples, srgb: bool) -> (u32, u32, Vec<u8>) {
@@ -1144,17 +1171,15 @@ fn preview(s: &Samples, srgb: bool) -> (u32, u32, Vec<u8>) {
     let n = usize::from(channels(s.kind));
     let color = s.in_srgb(s.profile.as_deref().or(s.working.as_deref().filter(|_| srgb)));
     let cmyk_memo = std::cell::RefCell::new(HashMap::new());
-    // Pixel `i` premultiplied: r, g, b, a.
-    let pixel = |i: usize| -> [u64; 4] {
+    // Pixel `i`: its color and its alpha.
+    let pixel = |i: usize| -> ([u8; 3], u64) {
         let c = |k: usize| color.get(i * n + k).copied().unwrap_or(0);
         let rgb = match s.kind {
             1 => [c(0); 3],
             4 => cmyk_rgb(&mut cmyk_memo.borrow_mut(), [c(0), c(1), c(2), c(3)]),
             _ => [c(0), c(1), c(2)],
         };
-        let a = u64::from(s.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255));
-        let pre = |v: u8| (u64::from(v) * a + 127) / 255;
-        [pre(rgb[0]), pre(rgb[1]), pre(rgb[2]), a]
+        (rgb, u64::from(s.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255)))
     };
     let (pw64, ph64) = (u64::from(pw), u64::from(ph));
     let mut rows = Vec::with_capacity((pw64 * ph64 * 4) as usize);
@@ -1162,18 +1187,20 @@ fn preview(s: &Samples, srgb: bool) -> (u32, u32, Vec<u8>) {
         let (y0, y1) = (py * h / ph64, ((py + 1) * h / ph64).max(py * h / ph64 + 1));
         for px in 0..pw64 {
             let (x0, x1) = (px * w / pw64, ((px + 1) * w / pw64).max(px * w / pw64 + 1));
-            let mut sum = [0u64; 4];
+            // The colors weighted by their alpha, and the alpha.
+            let (mut sum, mut cover) = ([0u64; 3], 0u64);
             for y in y0..y1.min(h) {
                 for x in x0..x1.min(w) {
-                    let p = pixel((y * w + x) as usize);
-                    for (t, v) in sum.iter_mut().zip(p) {
-                        *t += v;
+                    let (rgb, a) = pixel((y * w + x) as usize);
+                    for (t, v) in sum.iter_mut().zip(rgb) {
+                        *t += u64::from(v) * a;
                     }
+                    cover += a;
                 }
             }
             let count = ((y1.min(h) - y0) * (x1.min(w) - x0)).max(1);
-            let [r, g, b, a] = sum.map(|t| ((t + count / 2) / count).min(255) as u8);
-            rows.extend_from_slice(&[a, r, g, b]);
+            let [r, g, b] = sum.map(|t| (t + cover / 2).checked_div(cover).unwrap_or(0).min(255) as u8);
+            rows.extend_from_slice(&[((cover + count / 2) / count).min(255) as u8, r, g, b]);
         }
     }
     (pw, ph, rows)

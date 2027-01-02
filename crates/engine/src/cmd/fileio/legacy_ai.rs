@@ -252,10 +252,10 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| {
             expand_appearances_with_sources(&mut d, hidden, (!outline_text).then_some(&mut sources))
         });
-        if lost {
+        if lost || symbols.hidden_lost {
             note(&mut enc.warnings, vectorcraft_eps::HIDDEN);
         }
-        if omitted {
+        if omitted || symbols.hidden_omitted {
             enc.add_setting_notes([vectorcraft_eps::HIDDEN.to_string()]);
         }
         // The expanded art is where the effects drew it.
@@ -1098,7 +1098,8 @@ const SMOOTH: f64 = 0.35;
 
 /// The image `id` (the `at`th node in paint order of `src`) flattened: `src` drawn up to and
 /// including it, over white, cropped and clipped to the cells where drawing it changes the
-/// result. `None` when it changes nothing.
+/// result. `None` when it changes nothing. An image on a template layer is drawn with the art of the
+/// template layers, which the file holds, and none of it dimmed. Other images are drawn without it.
 fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<Option<Flat>> {
     let (Some(n), Some(bounds)) = (src.node(id), src.bounds_of(&[id], true)) else { return Ok(None) };
     let NodeKind::Image(im) = &n.kind else { return Ok(None) };
@@ -1121,6 +1122,10 @@ fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<
     let mut with = src.clone();
     let mut i = 0;
     with.layers = src.layers.iter().filter_map(|l| up_to(l, at, &mut i)).map(Arc::new).collect();
+    let around = src.ancestry(id).unwrap_or_default();
+    if around.iter().any(|a| src.node(*a).is_some_and(Node::is_template)) {
+        with = with_plain_templates(with);
+    }
     let mut without = with.clone();
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::for_pictures();

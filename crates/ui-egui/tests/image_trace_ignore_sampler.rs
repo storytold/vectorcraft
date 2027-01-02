@@ -240,6 +240,27 @@ fn samples_original_trace_pixels_without_painting() {
     assert_eq!(settings(&app)["params"]["ignoreColor"], "#252525", "persist the original gray, not the black tracing result");
 }
 
+/// Type laid out again in new fonts gives the document a new revision and leaves the image as it is: the pick goes on.
+#[test]
+fn a_pick_stays_armed_while_type_beside_the_image_is_laid_out_again() {
+    let (mut app, ctx) = fixture(true, [37; 3], false);
+    let trace = selected(&app).id;
+    app.run("text.create", json!({"x": 20, "y": 280, "text": "Type"})).unwrap();
+    app.run("select.set", json!({"ids": [trace.0]})).unwrap();
+    settle(&mut app, &ctx);
+    let point = source_point(&app, 0.25);
+    click_control(&mut app, &ctx, SAMPLE_TIP);
+    let armed = app.session.active().unwrap().revision;
+
+    app.session.active().unwrap().doc.type_measured.set(u64::MAX);
+    settle(&mut app, &ctx);
+    assert!(app.session.active().unwrap().revision > armed, "the type was not laid out again");
+    press_armed_canvas(&mut app, &ctx, point);
+    assert_eq!(app.session.tool_id(), "selection");
+    click_control(&mut app, &ctx, "Trace");
+    assert_eq!(settings(&app)["params"]["ignoreColor"], "#252525");
+}
+
 #[test]
 fn colored_placed_image_and_live_trace_keep_preview_off_drafts_until_trace() {
     for live_trace in [false, true] {

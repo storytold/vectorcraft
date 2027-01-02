@@ -58,8 +58,8 @@ pub fn numbered_swatch_name(base: &str, i: usize, plate: bool) -> String {
     let needs_shortening = base.len().saturating_add(number.len()) > vectorcraft_doc::separated::MAX_NAME;
     let suffix = if plate && (source_tag || needs_shortening || could_be_legacy_plate_prefix(base)) {
         use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(base.as_bytes());
-        format!("~{digest:x}{number}")
+        let digest = vectorcraft_engine_base::to_hex(&sha2::Sha256::digest(base.as_bytes()));
+        format!("~{digest}{number}")
     } else {
         number
     };

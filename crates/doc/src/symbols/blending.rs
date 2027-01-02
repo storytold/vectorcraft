@@ -241,7 +241,8 @@ impl SymbolBoxes<'_> {
     /// known here, which draws the same picture: that of an instance whose overrides take the symbol's
     /// blend modes away, of a placed document whose file has not been read (drawing it can read it, see
     /// [`Self::with_drawn_files`]), of a brush whose stroke has no paint, of an overprinting brushed
-    /// stroke that knocks out on the plate, and of white characters that Discard White Overprint knocks out.
+    /// stroke that knocks out on the plate, and of white characters, and white brushed strokes in a placed
+    /// file, that Discard White Overprint knocks out.
     pub fn shown_art_blends(&self, n: &Node) -> bool {
         let mut shows = HashSet::new();
         self.named_art_blends(n, &mut shows) || shows.iter().any(|shown| self.art_blends(shown))
@@ -318,13 +319,14 @@ impl SymbolBoxes<'_> {
 
     /// `art`, which this document holds, as it is drawn: in the boxes of a placed file that count
     /// overprints ([`Self::with_darkened_files`]), with those that Discard White Overprint leaves
-    /// ([`Self::discards_white`]) drawn with Darken.
+    /// ([`Self::discards_white`]) drawn with Darken. The marks of its brush decide for every white stroke
+    /// that has one.
     fn darkened<'n>(&self, art: &'n Arc<Node>) -> Cow<'n, Arc<Node>> {
         if self.file_depth == 0 || !self.darkens_files || !art.has_overprint() {
             return Cow::Borrowed(art);
         }
         let mut art = art.clone();
-        darken_overprints(&mut art, &DiscardWhite::in_file(self.discards_white(), self.doc), &self.doc.images);
+        darken_overprints(&mut art, &DiscardWhite::in_file(self.discards_white(), self.doc), &self.doc.images, &|_, _| true);
         Cow::Owned(art)
     }
 
@@ -1243,6 +1245,28 @@ mod tests {
         for discards in [true, false, true] {
             d.setup.discard_white_overprint = discards;
             assert_eq!(card.blends_through_in(&d.symbol_boxes().with_darkened_files(true)), !discards, "discards: {discards}");
+        }
+    }
+
+    /// The marks of a brush decide what an overprinting white stroke knocks out, so such a stroke in a
+    /// placed file blends with Discard White Overprint on. One without a brush knocks out.
+    #[test]
+    fn a_files_white_overprinting_stroke_blends_through_with_a_brush() {
+        for with_brush in [true, false] {
+            let mut file = Document::new(10.0, 10.0);
+            let stamp = square(&mut file, BlendMode::Normal);
+            brush(&mut file, "Brush", "art", &stamp);
+            let mut line = brushed(&mut file, "Brush");
+            let stroke = line.appearance.stroke_mut().unwrap();
+            (stroke.paint, stroke.overprint) = (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true);
+            if !with_brush {
+                stroke.brush = None;
+            }
+            let mut d = Document::new(100.0, 100.0);
+            d.setup.discard_white_overprint = true;
+            let (p, card) = placed(&mut d, &format!("blending-white-brush {with_brush}"));
+            read_as(&mut d, &p, file, line);
+            assert_eq!(card.blends_through_in(&d.symbol_boxes().with_darkened_files(true)), with_brush, "with a brush: {with_brush}");
         }
     }
 

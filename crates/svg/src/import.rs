@@ -26,6 +26,7 @@ pub use depth::{DocumentType, MAX_ELEMENT_DEPTH, document_type, tag_len};
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::{BLEND, FEATHER_STEPS, FROM_OUTLINE, GLOW_GAIN, WIDE_FEATHER_STEPS, feather_table};
+pub(crate) use outlined::hashed as hashed_outlines;
 pub(crate) use text::FACE;
 
 /// Most objects each chunk of an imported SVG ([`crate::chunks`]) may expand to: a guard against `<use>`
@@ -516,17 +517,19 @@ fn import_after(
     // Top-level `<g>` elements with an id or our export's layer mark become layers, named from their
     // labels (`data-name`…) else their ids, or numbered; otherwise all art goes into "Layer 1". A clip
     // path on one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
-    // text joins the layer below it (the first layer if none is). An image our export shares is
-    // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
-    // The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
-    let shared_images = found.shared_images;
+    // text joins the layer below it (the first layer if none is). An image our export shares and a text
+    // can be drawn by a `<use>`, which usvg makes a group too, but those are objects as an `<image>` and a
+    // `<text>` are. The root's `background-color` is no art of a layer: it gets a layer of its own, the lowest.
+    let (shared_images, text_uses) = (found.shared_images, found.text_uses);
     let eligible = |im: &Importer, g: &usvg::Group| {
-        !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && im.text_slot(g).is_none()
+        let shows_object = shared_images.contains(g.id()) || text_uses.contains(g.id());
+        !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shows_object && im.text_slot(g).is_none()
     };
     let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if eligible(im, g) && im.reads_as_layer(g).is_some_and(|layer| eligible(im, layer)));
     // Joins a layer too: a hidden nested `<svg>` or `<switch>`.
     let hidden_wraps = found.hidden_wraps;
-    let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some() || hidden_wraps.contains(g.id()));
+    let is_text = |im: &Importer, g: &usvg::Group| im.text_slot(g).is_some() || text_uses.contains(g.id());
+    let joins = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if is_text(im, g) || hidden_wraps.contains(g.id()));
     // Loose art must stay outside a layer's opacity, blend mode, mask and effects.
     let fades = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !im.only_clips(g) || im.reads_as_layer(g).is_some_and(|layer| !std::ptr::eq(layer, &**g)));
     let layer_mode = |im: &Importer, art: &[usvg::Node]| {

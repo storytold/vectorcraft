@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use vectorcraft_brush::{self as brush, Bristle, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration};
-use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
 use super::library::layers::FLOWS_BETWEEN_LAYERS;

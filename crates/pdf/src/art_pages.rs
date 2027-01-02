@@ -23,6 +23,10 @@ impl ArtPages {
     /// it differs from the page's place in the file when only some pages were imported. A group made after the pages were read is on the page of the
     /// objects in it. `None` when that isn't known, or when several pages drew them.
     pub fn page_of(&self, n: &Node) -> Option<usize> {
+        // Without pages, no object under `n` has one.
+        if self.starts.is_empty() {
+            return None;
+        }
         let mut page = None;
         let mut left = vec![n];
         while let Some(n) = left.pop() {

@@ -315,7 +315,7 @@ pub fn tool_properties(
         let document = (doc.uid, doc.reverts);
         let before = app.session().tool_options_of(tool)[key].clone();
         request.key = "toolOptionColor".into();
-        let picker = ColorPickerDialog::from_request(request).swatch_view(app.picker_swatches());
+        let picker = app.with_picker_swatches(ColorPickerDialog::from_request(request));
         let id = dialogs.with(|host| host.open(picker));
         app.open_dialogs_mut().tool_color = Some(ToolColorPick { id, document, tool, key, before });
     }

@@ -11,9 +11,11 @@ use vectorcraft_ui_dialogs::panels::symbols;
 
 use crate::VectorcraftApp;
 
-/// An app with a document that holds one square, and the square's id.
+/// An app with a document that holds one square, and the square's id. Panel picture jobs run inline.
 fn app_with_a_square() -> (VectorcraftApp, Context, u64) {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.host =
+        Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(Arc::new(craft::host::InlineJobs)).build());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     let ctx = app.ui_ctx.clone().unwrap();

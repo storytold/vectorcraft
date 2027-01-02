@@ -127,6 +127,7 @@ impl Writer<'_> {
     /// its art. When some of that art is left out at a limit, all of it is taken out again. The instance
     /// and those after it in the stroke's art then stay live, with a warning. An instance that the format
     /// can't hold live keeps what was written of its art.
+    #[inline(never)]
     pub(super) fn marked_instance(&mut self, n: &Node, around: u32, knocks_out: bool, tag: Option<String>) {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return self.write_object(n, around, knocks_out, tag) };
         let (copy, charges, warnings) = (self.copy_start(), self.charges(), self.warnings.len());

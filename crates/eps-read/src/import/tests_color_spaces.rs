@@ -154,8 +154,8 @@ fn swatches_named(d: &Document, name: &str) -> Vec<(Option<Color>, bool, bool)> 
 #[test]
 fn a_spot_ink_named_like_a_default_swatch_takes_its_place() {
     let full = Color::cmyk(0.0, 1.0, 0.5, 0.0);
-    // Process art in CMYK opens the file in CMYK, with that mode's default swatches.
-    for (process, mode) in [("", ColorMode::Rgb), ("1 0 0 0 setcmykcolor 0 0 5 5 rectfill", ColorMode::Cmyk)] {
+    // Process art says which mode the file opens in, with that mode's default swatches.
+    for (process, mode) in [("1 0 0 setrgbcolor 0 0 5 5 rectfill", ColorMode::Rgb), ("1 0 0 0 setcmykcolor 0 0 5 5 rectfill", ColorMode::Cmyk)] {
         for name in ["Red", "Bright Red"] {
             let ink = spot_ink(name);
             let d = read(&format!("{process} {ink} setcolorspace 0.5 setcolor 0 0 9 9 rectfill")).document;
@@ -225,14 +225,27 @@ fn a_broken_tint_transform_is_an_error_under_an_indexed_space_too() {
     }
 }
 
-/// An index past the end of the table is a `rangecheck`, one too large to multiply included.
+/// An index that isn't a whole number from 0 to the space's last one is the nearest that is (PLRM 3rd
+/// ed., §4.8.4).
 #[test]
-fn an_index_past_the_table_is_refused() {
-    for index in ["2", "1e300"] {
-        let src = format!("[/Indexed /DeviceRGB 1 <ff000000ff00>] setcolorspace {index}");
-        let mut it = after(src.as_bytes());
-        let r = it.op(Op::SetColor);
-        assert!(matches!(r, Err(PsError::Ps("rangecheck", _))), "{index}: {r:?}");
+fn an_index_out_of_range_is_the_nearest_one_in_it() {
+    let (first, last) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+    for (index, color) in [("-1", first), ("0.4", first), ("0.6", last), ("2", last), ("1e300", last)] {
+        let r = read(&format!("[/Indexed /DeviceRGB 1 <ff000000ff00>] setcolorspace {index} setcolor 0 0 9 9 rectfill"));
+        assert_eq!(fill(&objects(&r.document)[0]), Some(&Paint::solid(color)), "{index}");
+    }
+}
+
+/// An index whose color is past the end of a table with too few colors is a `rangecheck`, also as the sample of
+/// an image.
+#[test]
+fn an_index_past_a_short_table_is_refused() {
+    let image = "<< /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 8 /Decode [0 255] /ImageMatrix [1 0 0 -1 0 1] /DataSource <02> >>";
+    for (operand, op) in [("2", Op::SetColor), (image, Op::Image)] {
+        let program = format!("[/Indexed /DeviceRGB 2 <ff000000ff00>] setcolorspace {operand}");
+        let mut it = after(program.as_bytes());
+        let r = it.op(op);
+        assert!(matches!(r, Err(PsError::Ps("rangecheck", _))), "{operand}: {r:?}");
         it.release();
     }
 }

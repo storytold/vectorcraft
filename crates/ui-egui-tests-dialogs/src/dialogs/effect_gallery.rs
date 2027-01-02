@@ -366,6 +366,29 @@ mod tests {
         assert_eq!(numbers(&mut panel), own, "opened again");
     }
 
+    /// Over a drawing whose working space is wider than sRGB, a picked color is applied in the numbers that show as it. A
+    /// layer whose color nobody edits keeps its filter's default color.
+    #[test]
+    fn a_picked_color_is_applied_as_it_shows_and_a_default_color_is_kept() {
+        use vectorcraft_color::{cms, value::color_value};
+
+        if !crate::testing::in_own_process("dialogs::effect_gallery::tests::a_picked_color_is_applied_as_it_shows_and_a_default_color_is_kept") {
+            return;
+        }
+        let (mut panel, node) = two_neon_glows_in(cms::DISPLAY_P3);
+        let picker = press_swatch(&mut panel);
+        let (ctx, dialogs) = (panel.ctx().clone(), panel.app().dialogs().unwrap());
+        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#336699"))).unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
+        panel.frame();
+        hold_ok(&panel.app(), &ctx);
+        panel.frame();
+        let applied = effects(&panel.app(), node);
+        let [picked, kept] = [0, 1].map(|layer: usize| &applied[layer].params["color"]);
+        assert_eq!(color_value(picked).expect("a color").to_rgba8(1.0), [0x33, 0x66, 0x99, 0xff], "{picked}");
+        assert_eq!(*kept, vectorcraft_effects::default_params("artistic.neonGlow").unwrap()["color"]);
+    }
+
     fn second_drawing(app: &mut VectorcraftApp) -> u64 {
         app.run("file.new", json!({"width": 220, "height": 220})).unwrap();
         app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap()

@@ -1703,13 +1703,19 @@ pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize
 /// selected characters where the Type tool cannot select them.
 pub const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the type was laid out again. Select them again.";
 
-/// Restore the same characters after a font reflow. A partial range cannot be selected across
-/// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit
-/// cannot act on a different range or on all of the previously selected object.
+/// Restore the same characters after a font reflow → whether the selection was lost. A partial
+/// range cannot be selected across frames, or inside a locked or hidden frame. Clear the selection
+/// in that case so the next edit cannot act on a different range or on all of the previously
+/// selected object. The selection follows the new layout ([`Session::follow_type_layout`]).
 pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
-    let Some((id, anchor, caret)) = before else { return false };
+    before.is_some_and(|range| s.follow_type_layout(|s| !select_reflowed(s, range)))
+}
+
+/// Selects the characters from `anchor` to `caret` of frame `id`'s story again, or clears the selection →
+/// whether they are selected.
+fn select_reflowed(s: &mut Session, (id, anchor, caret): (NodeId, usize, usize)) -> bool {
     match select_story_range_impl(s, id, anchor, caret, true) {
-        Ok(true) => return false,
+        Ok(true) => return true,
         Ok(false) => {}
         Err(error) => log::warn!("restoring the Type selection after a font change: {error}"),
     }
@@ -1725,7 +1731,7 @@ pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(Nod
     if eyedropper {
         s.after_command(None);
     }
-    true
+    false
 }
 
 /// After Convert to Text inserted `inserted` (each a frame, the byte it went in at and its length),

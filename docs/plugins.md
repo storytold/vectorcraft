@@ -826,7 +826,9 @@ how much there is only once the run has ended.
   applied as `plugin.run` with the same parameters and objects, as one undo step, unless the document, its
   selection (the picked anchors and segments included) or the plug-in changed meanwhile: then nothing changes, and the
   status bar says to run it again. A result that is ready while a tool press is held on the canvas waits for the
-  release, and is dropped in the same way if the press or drag changed the document or its selection. On the web it
+  release, and is dropped in the same way if the press or drag changed the document or its selection. A filter
+  started in a document with type while the app reads the installed fonts for the first time shows `Loading fonts…`,
+  starts when the type is laid out in them, and can be canceled meanwhile. On the web it
   runs in a worker of its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
   its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and

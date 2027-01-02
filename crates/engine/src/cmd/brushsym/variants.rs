@@ -479,9 +479,7 @@ pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
             continue;
         }
         let new = unique_name(&name, |n| taken.contains(n));
-        SymbolOptions::of(d, &old).give(d, &new);
-        forget_settings(d, &old);
-        d.set_symbol_variant(&new, Some(&v));
+        d.rename_symbol_settings(&old, &new);
         // A variant that follows can take the old name.
         taken.remove(&old);
         taken.insert(new.clone());

@@ -85,12 +85,12 @@ fn docx(see_through: bool) -> Vec<u8> {
 }
 
 /// An EPS drawing of a 1-bit image whose 1 bits, which it holds alone, show the palette's magenta, and
-/// of a path filled with the same inks.
+/// of a path filled with the same inks. The palette has tints of the ink None too, which has no plate, so
+/// the image can't keep its inks.
 fn eps_1_bit() -> Vec<u8> {
     let image = "<< /ImageType 1 /Width 8 /Height 2 /BitsPerComponent 1 /Decode [0 1] /ImageMatrix [8 0 0 -2 0 2] /DataSource <ffff> >> image";
-    let art = format!(
-        "gsave 20 20 scale [/Indexed /DeviceCMYK 1 <0000000000ff0000>] setcolorspace {image} grestore\n0 1 0 0 setcmykcolor 40 40 10 10 rectfill"
-    );
+    let palette = "[/Indexed [/DeviceN [/Magenta /None] /DeviceCMYK {pop 0 exch 0 0}] 1 <0000ff00>]";
+    let art = format!("gsave 20 20 scale {palette} setcolorspace {image} grestore\n0 1 0 0 setcmykcolor 40 40 10 10 rectfill");
     format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n{art}\nshowpage\n%%EOF\n").into_bytes()
 }
 

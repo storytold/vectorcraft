@@ -30,10 +30,10 @@ fn count_read() {
 
 /// A pattern at `pattern.0..pattern.1` whose names are in scope strictly between `scope.0` and
 /// `scope.1`.
-struct Bound {
-    at: usize,
-    pattern: (usize, usize),
-    scope: (usize, usize),
+pub(super) struct Bound {
+    pub(super) at: usize,
+    pub(super) pattern: (usize, usize),
+    pub(super) scope: (usize, usize),
 }
 
 /// A match arm: its pattern runs from `start` to its guard or its `=>`, and its body to `end`.
@@ -128,7 +128,12 @@ impl Binders {
                 && before < b.scope.1
                 && pattern_binds(&self.body, name, b.pattern.0, b.pattern.1)
         };
-        self.fors.get_or_init(|| fors(&self.body)).iter().rev().find(binds).map(|b| b.at)
+        self.loops().iter().rev().find(binds).map(|b| b.at)
+    }
+
+    /// The `for` loops, in their order. The `in` of each is at the end of its pattern.
+    pub(super) fn loops(&self) -> &[Bound] {
+        self.fors.get_or_init(|| fors(&self.body))
     }
 
     /// The match arms, in the order of their `=>`.

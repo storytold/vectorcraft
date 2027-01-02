@@ -126,10 +126,11 @@ fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
-/// check refuses writes none of them, and so does another program's version of the document's own
-/// file among them ([`super::own_file::may_replace`]). A write that fails after that check leaves the files
-/// written before it, and so does the refusal of a path that has come to lead to a file in
-/// `lossy` (as in [`super::access::write_export_file`]).
+/// check refuses writes none of them, and so does a read-only file among them
+/// ([`super::refuse_read_only`]) or another program's version of the document's own file
+/// ([`super::own_file::may_replace`]). The writer makes the same checks for an export of one file. A write
+/// that fails after them leaves the files written before it, and so does the refusal of a path that has come
+/// to lead to a file in `lossy` (as in [`super::access::write_export_file`]).
 pub(super) fn write_encoded(
     path: Option<&str>,
     name: &str,

@@ -165,7 +165,7 @@ fn file_param(p: &Value, cmd: &str) -> Result<String> {
 /// The JavaScript files `st` links, in order, as a reply to the caller asking now may name them
 /// ([`links::shown_script`]).
 fn shown_files(st: &crate::DocState) -> Vec<String> {
-    st.doc.svg_scripts.iter().map(|f| links::shown_script(st, f).into_owned()).collect()
+    st.doc.svg_scripts.iter().map(|f| links::shown_script(Some(st), f).into_owned()).collect()
 }
 
 fn files(s: &Session) -> Result<Value> {

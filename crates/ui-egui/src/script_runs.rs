@@ -28,6 +28,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agents::stop_refused_script(app);
     script_run::settle_close(app);
     if ask(app) {
         return;

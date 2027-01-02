@@ -1,16 +1,18 @@
 //! The art of a brush on an overprinting stroke in Separations Preview and Overprint Preview: each paint of
 //! it overprints by itself, as on the printed plates.
 
-use craft_geom::{Affine, Point, Rect, shapes};
-use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+use std::collections::BTreeSet;
+
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
-use vectorcraft_doc::overprint::DiscardWhite;
+use vectorcraft_doc::overprint::{DiscardWhite, clear_appearance_overprints, darken_overprints};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BrushPlate, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, OpacityMask, StrokeLayer,
     Symbol,
 };
-use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, colr_family, colr_font, solid_png};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -115,15 +117,200 @@ fn a_color_in_overprinting_brush_art_leaves_the_inks_below_it() {
     }
 }
 
-/// A white stroke that knocks out does so with all the art of its brush, whatever colors that art has.
+/// A brush that draws in the paint of its stroke, over the whole sampled part of the page.
+fn pen() -> BrushKind {
+    BrushKind::Calligraphic(Calligraphic { size: 20.0, ..Default::default() })
+}
+
+/// Under a white stroke the art that a brush has of its own overprints by its marks, with Discard White Overprint on
+/// too: a color leaves the inks below it and a white knocks out. A brush that draws in the paint of the stroke knocks
+/// out with it, and so does a stroke whose brush is missing.
 #[test]
-fn brush_art_of_a_white_stroke_knocks_out_with_discard_white_overprint_on() {
+fn the_marks_of_a_brush_on_a_white_stroke_decide_what_knocks_out() {
+    let white = || cmyk(0.0, 0.0, 0.0, 0.0);
+    let mut r = Renderer::new();
+    let mut shown = |top: Paint, discard_white: bool, change: &dyn Fn(&mut Document)| {
+        let mut d = under_brush(art, top);
+        d.setup.discard_white_overprint = discard_white;
+        stroke(&mut d).paint = white();
+        change(&mut d);
+        inks(&mut r, &d)
+    };
+    let with_pen = |d: &mut Document| vectorcraft_brush::store(d, &[Brush { name: "Bar".into(), kind: pen() }]);
+    let without_brush = |d: &mut Document| {
+        (stroke(d).brush, stroke(d).width) = (Some("Gone".into()), 20.0);
+    };
+    let (beside, on_spot) = ([100.0, 0.0, 50.0, 0.0], [0.0, 0.0, 50.0, 100.0]);
+    for on in [true, false] {
+        let yellow = [beside, [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]];
+        assert_eq!(shown(cmyk(0.0, 0.0, 1.0, 0.0), on, &|_| {}), yellow, "a yellow mark, discard {on}");
+        let want = if on { [beside, [0.0; 4], [0.0; 4]] } else { [beside, beside, on_spot] };
+        assert_eq!(shown(white(), on, &|_| {}), want, "a white mark, discard {on}");
+        let below = [[100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 100.0]];
+        let knocked_out = if on { [[0.0; 4]; 3] } else { below };
+        assert_eq!(shown(white(), on, &with_pen), knocked_out, "pen, discard {on}");
+        assert_eq!(shown(white(), on, &without_brush), knocked_out, "missing brush, discard {on}");
+    }
+}
+
+/// Which tiles a Pattern brush draws depends on the path, and that of a compound path is in its members. Under a white
+/// stroke its tiles decide there as they do along a plain path.
+#[test]
+fn the_tiles_along_a_compound_path_decide_what_a_white_stroke_knocks_out() {
+    let (white, yellow) = (cmyk(0.0, 0.0, 0.0, 0.0), cmyk(0.0, 0.0, 1.0, 0.0));
+    let beside = [100.0, 0.0, 50.0, 0.0];
+    for (name, top, want) in [
+        ("a yellow mark", yellow, [beside, [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]),
+        ("a white mark", white.clone(), [beside, [0.0; 4], [0.0; 4]]),
+    ] {
+        let mut d = under_brush(KINDS[2], top);
+        d.setup.discard_white_overprint = true;
+        stroke(&mut d).paint = white.clone();
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "{name} along a path");
+        let id = d.alloc_id();
+        let line = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[2]);
+        let member = Node::new(id, line.kind.clone());
+        line.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero };
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "{name} along a compound path");
+    }
+}
+
+/// A renderer that has drawn a white stroke follows a change of its brush, which decides whether the stroke knocks out.
+#[test]
+fn a_changed_brush_decides_again_what_a_white_stroke_knocks_out() {
     let mut d = under_brush(art, cmyk(0.0, 0.0, 1.0, 0.0));
     stroke(&mut d).paint = cmyk(0.0, 0.0, 0.0, 0.0);
     let mut r = Renderer::new();
-    assert_eq!(inks(&mut r, &d), [[0.0, 0.0, 50.0, 0.0], [0.0, 100.0, 0.0, 0.0], [0.0, 100.0, 0.0, 0.0]]);
-    d.setup.discard_white_overprint = false;
-    assert_eq!(inks(&mut r, &d), [[100.0, 0.0, 50.0, 0.0], [100.0, 100.0, 50.0, 0.0], [0.0, 100.0, 50.0, 100.0]]);
+    let mut magenta = |kind: BrushKind| {
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+        proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Magenta", Point::new(35.0, 50.0)).unwrap().round()
+    };
+    let yellow = art(filled(904, PAGE, cmyk(0.0, 0.0, 1.0, 0.0)));
+    assert_eq!([magenta(pen()), magenta(yellow), magenta(pen())], [0.0, 100.0, 0.0]);
+}
+
+/// Don't Fill Open Paths hides the fills of the open paths in a brush too. With an open yellow mark beside white ones, the
+/// setting changes whether the brush has ink, so a renderer that has drawn the white stroke decides again.
+#[test]
+fn dont_fill_open_paths_decides_again_what_a_white_stroke_knocks_out() {
+    let white = cmyk(0.0, 0.0, 0.0, 0.0);
+    let corners = [(20.0, 0.0), (80.0, 0.0), (80.0, 100.0), (20.0, 100.0)].map(|(x, y)| Point::new(x, y));
+    let look = Appearance::basic(cmyk(0.0, 0.0, 1.0, 0.0), Paint::None, 0.0);
+    let open = Node::path(NodeId(905), PathData::single(SubPath::polyline(&corners, false)), look);
+    let [left, right] = [(906, 0.0), (907, 80.0)].map(|(id, x)| filled(id, Rect::new(x, 0.0, x + 20.0, 100.0), white.clone()));
+    let marks = Node::group(NodeId(908), [left, open, right].map(Arc::new).to_vec());
+    let mut d = under_brush(|_| art(marks.clone()), Paint::None);
+    d.setup.discard_white_overprint = true;
+    stroke(&mut d).paint = white;
+    let mut r = Renderer::new();
+    for hidden in [true, false, true] {
+        d.setup.dont_fill_open_paths = hidden;
+        let yellow = if hidden { 0.0 } else { 100.0 };
+        let want = [[0.0; 4], [100.0, yellow, 0.0, 0.0], [0.0, yellow, 0.0, 100.0]];
+        assert_eq!(inks(&mut Renderer::new(), &d), want, "a new renderer, open fills hidden: {hidden}");
+        // What is kept for the next frame is for one plate.
+        let magenta = proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Magenta", Point::new(35.0, 50.0)).unwrap().round();
+        assert_eq!(magenta, 100.0, "the same renderer, open fills hidden: {hidden}");
+    }
+}
+
+/// Editing the symbol a brush draws changes whether its marks overprint under a white stroke.
+#[test]
+fn a_changed_symbol_decides_again_what_a_white_stroke_knocks_out() {
+    let white = cmyk(0.0, 0.0, 0.0, 0.0);
+    let instance = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let mut d = under_brush(
+        |_| BrushKind::Scatter(Scatter { art: instance.clone(), spacing: (100.0, 100.0), colorization: Colorization::None, ..Default::default() }),
+        Paint::None,
+    );
+    d.setup.discard_white_overprint = true;
+    stroke(&mut d).paint = white.clone();
+    let bounds = Rect::new(-10.0, -10.0, 10.0, 10.0);
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(filled(905, bounds, white.clone())), dynamic: false });
+    let mut r = Renderer::new();
+    let mut magenta =
+        |d: &Document| proof::sample_plate(&mut r, d, &proof::ProofSetup::default(), "Magenta", Point::new(45.0, 50.0)).unwrap().round();
+    assert_eq!([magenta(&d), magenta(&d)], [0.0, 0.0]);
+    d.symbols[0].art = Arc::new(filled(905, bounds, cmyk(0.0, 0.0, 1.0, 0.0)));
+    assert_eq!([magenta(&d), magenta(&d)], [100.0, 100.0]);
+    d.symbols[0].art = Arc::new(filled(905, bounds, white));
+    assert_eq!(magenta(&d), 0.0);
+}
+
+/// A font that is added later can draw a white letter of a brush as a color glyph, which overprints under a white stroke.
+#[test]
+fn an_added_font_decides_again_what_a_white_stroke_knocks_out() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let family = "Brush Overprint Font Change";
+    let white = cmyk(0.0, 0.0, 0.0, 0.0);
+    let style = CharStyle { font_family: family.into(), size: 55.0, fill: white.clone(), ..Default::default() };
+    let text = TextObject::point(Point::new(5.0, 70.0), &COLOUR_CHAR.to_string(), style);
+    let letters = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
+    let marks = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
+    let mut d = under_brush(|_| KINDS[1](marks.clone()), Paint::None);
+    d.setup.discard_white_overprint = true;
+    stroke(&mut d).paint = white;
+    let draw = |renderer: &mut Renderer, plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+        renderer.render(&d, 100, 100, Affine::IDENTITY, &opts)
+    };
+    let mut renderer = Renderer::new();
+    let fallback = draw(&mut renderer, "Magenta");
+    let png = solid_png(COLOUR_PPEM.into(), [0, 255, 255, 255]);
+    assert!(vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, true, &png).unwrap()) > 0);
+    let magenta = draw(&mut renderer, "Magenta");
+    let mut fresh = Renderer::new();
+    assert!(magenta.pixels == draw(&mut fresh, "Magenta").pixels, "the next frame draws as a new renderer does");
+    let cyan = draw(&mut fresh, "Cyan");
+    let under_glyph: Vec<_> = (0..100)
+        .flat_map(|y| (0..48).map(move |x| (x, y)))
+        .filter(|&(x, y)| cyan.pixel(x, y)[0] < 200)
+        .map(|(x, y)| (fallback.pixel(x, y)[0], magenta.pixel(x, y)[0]))
+        .collect();
+    assert!(!under_glyph.is_empty(), "the glyph prints Cyan");
+    assert!(under_glyph.iter().any(|&(before, _)| before > 250), "the fallback letter knocks out Magenta");
+    assert!(under_glyph.iter().all(|&(_, after)| after < 5), "the color glyph leaves Magenta");
+}
+
+/// `d` with its overprints simulated, as a composite print has them: darkened, with no marks left on the rows.
+fn simulated(mut d: Document) -> Document {
+    let white = DiscardWhite::of(&d);
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    for mut layer in std::mem::take(&mut d.layers) {
+        darken_overprints(&mut layer, &white, &d.images, &|n, st| brushes.marks_overprint(&d, n, st, &mut |p| white.discards(p)));
+        clear_appearance_overprints(&mut layer);
+        d.layers.push(layer);
+    }
+    d
+}
+
+/// A document that prints its overprints simulated shows the marks of a brush the same without a preview: a white
+/// covers what is below it, and the paints and letters beside one darken it.
+#[test]
+fn simulated_overprints_darken_the_marks_of_a_brush() {
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let mut d = under_brush(art, cmyk(0.0, 0.0, 0.0, 0.0));
+    stroke(&mut d).paint = cmyk(0.0, 0.0, 0.0, 0.0);
+    let shown = Renderer::new().render(&simulated(d), 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!([35, 65].map(|x| shown.pixel(x, 50)), [[255; 4]; 2], "the white mark");
+    assert!(shown.pixel(10, 50)[1] < 60, "the black of the brush leaves the magenta: {:?}", shown.pixel(10, 50));
+
+    let style = |fill: Paint| CharStyle { font_family: "Source Sans 3".into(), size: 55.0, fill, ..Default::default() };
+    let mut text = TextObject::point(Point::new(5.0, 70.0), "H", style(cmyk(1.0, 0.0, 0.0, 0.0)));
+    text.runs.push(TextRun::new("  H", style(cmyk(0.0, 0.0, 0.0, 0.0))));
+    let letters = Node::new(NodeId(905), NodeKind::Text(Box::new(text)));
+    let marks = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
+    let d = under_brush(|_| KINDS[1](marks.clone()), Paint::None);
+    // Without a preview the cyan letter covers the magenta. With the overprint simulated, those pixels show both inks. At an
+    // edge of the letter they can hold a little less of the cyan.
+    let [covering, shown] = [d.clone(), simulated(d)].map(|d| Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts));
+    let [cyan, both] = [0.0, 1.0].map(|magenta| Color::cmyk(1.0, magenta, 0.0, 0.0).to_rgba8(1.0));
+    let near = |a: [u8; 4], b: [u8; 4], most: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= most);
+    let on_magenta = (0..100).flat_map(|y| (0..48).map(move |x| (x, y)));
+    let letter: BTreeSet<[u8; 4]> = on_magenta.filter(|&(x, y)| near(covering.pixel(x, y), cyan, 1)).map(|(x, y)| shown.pixel(x, y)).collect();
+    assert!(!letter.is_empty() && letter.iter().all(|&pixel| near(pixel, both, 8)), "the cyan letter leaves the magenta: {letter:?}, not {both:?}");
+    assert!((0..100).any(|y| (52..100).any(|x| shown.pixel(x, y) == [255; 4])), "the white letter covers the spot color");
 }
 
 /// Overprinting brush art at half opacity leaves the inks below it, and a white of it knocks out half of

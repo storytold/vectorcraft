@@ -4033,19 +4033,68 @@ fn japanese_type_settings_are_warned_as_left_out() {
     {
         assert!(!warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
-    // A threaded frame is a text object of its own: a repeat mark that starts one has no character
-    // before it to be drawn as.
-    let threaded = |text: &str, continues: bool, on: bool| {
-        warned(&typed_in("Missingmincho", text, |t| {
-            t.first_para_lead = Some('日');
+}
+
+/// A frame of threaded type is a text object of its own in the file, which shows what the frame shows: the
+/// paragraph that goes on from the frame before has no first-line indent, and a repeat mark that starts the frame
+/// and is drawn as the character before it is written as that character.
+#[test]
+fn a_frame_of_a_thread_is_written_with_what_it_shows() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let opened = |family: &str, text: &str, change: &dyn Fn(&mut TextObject)| {
+        let out = write(&typed_in(family, text, change));
+        assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{text}: {:?}", out.warnings);
+        texts(&crate::import(&out.bytes).unwrap().document).remove(0).1
+    };
+    let indents = |continues: bool| {
+        let t = opened("MissingSans", "The quick brown fox jumps over the lazy dog.\nSecond", &|t| {
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 90.0)) };
+            t.xf = Affine::IDENTITY;
+            t.set_paragraph_styles(vec![ParaStyle { first_line_indent: 30.0, left_indent: 6.0, ..ParaStyle::default() }; 2]);
+            t.first_para_continues = continues;
+        });
+        t.paragraph_styles().iter().map(|p| (p.first_line_indent, p.left_indent)).collect::<Vec<_>>()
+    };
+    assert_eq!(indents(true), [(0.0, 6.0), (30.0, 6.0)]);
+    assert_eq!(indents(false), [(30.0, 6.0); 2], "a story of its own");
+    let marked = |text: &str, continues: bool, on: bool| {
+        let t = opened(REPEAT_MARK_FAMILY, text, &|t| {
+            t.first_para_lead = Some('時');
             t.first_para_continues = continues;
             t.para.kurikaeshi_moji_shori = on;
-        }))
+        });
+        t.plain_text()
     };
-    assert!(threaded("々本", true, true));
-    assert!(!threaded("々本", true, false), "the mark is drawn as it is");
-    assert!(!threaded("々本", false, true), "a paragraph of its own");
-    assert!(!threaded("日々", true, true), "the character before the mark is in the frame");
+    assert_eq!(marked("々あ", true, true), "時あ");
+    assert_eq!(marked("々あ", true, false), "々あ", "the mark is drawn as it is");
+    assert_eq!(marked("々あ", false, true), "々あ", "a paragraph of its own");
+    assert_eq!(marked("時々", true, true), "時々", "the character before the mark is in the frame");
+}
+
+/// The outlines of a frame of threaded type are those of the frame, not of the type that a text object holds in
+/// its place: a rule that keeps 時 from the end of a line doesn't hold for a repeat mark that is drawn as 時.
+#[test]
+fn an_outlined_frame_of_a_thread_keeps_its_lines() {
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let set = vectorcraft_doc::KinsokuSet { name: "Custom".into(), cannot_start: vec!['あ'], cannot_end: vec!['時'], ..Default::default() };
+    let set = Arc::new(set);
+    let outlined = |text: &str, continues: bool| {
+        let doc = typed_in(REPEAT_MARK_FAMILY, text, |t| {
+            // Four of the characters fit in a line, and five do not.
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 90.0)) };
+            t.xf = Affine::IDENTITY;
+            t.para.kinsoku_set = Some(set.clone());
+            t.para.kurikaeshi_moji_shori = true;
+            t.first_para_continues = continues;
+            t.first_para_lead = continues.then_some('時');
+        });
+        let o = LegacyAiOptions { outline_text: true, created: Some(0), ..LegacyAiOptions::default() };
+        String::from_utf8(write_with(&doc, o).bytes).unwrap()
+    };
+    assert_eq!(outlined("々すあああ", true), outlined("時\u{2028}すあああ", false));
 }
 
 /// A paragraph's Burasagari and Kurikaeshi Moji Shori.
@@ -5420,29 +5469,45 @@ fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
 }
 
 /// Type in a pattern's tile counts by its text where a text object holds it, and with the outlines it
-/// is written as where a turned character keeps it from being one.
+/// is written as where a turned character keeps it from being one. A frame of threaded type that starts with
+/// a repeat mark is written with the character the mark is drawn as, and so as outlines where the Japanese
+/// encoding lacks that character (髙).
 #[test]
 fn type_written_as_outlines_counts_toward_the_tiles_limit() {
-    for (rotation, as_outlines) in [(0.0, false), (30.0, true)] {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let family = "Tiletest Mincho";
+    let font = vectorcraft_text::test_fonts::one_glyph_font(family, "TiletestMincho-Regular", "々髙橋ア").unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    let typed = |text: &str, style: CharStyle| TextObject::point(Point::new(1.0, 9.0), text, CharStyle { fill: red(), ..style });
+    let turned = |rotation: f64| typed("gab", CharStyle { rotation, ..Default::default() });
+    let repeated = |lead: char| {
+        let mut frame = typed("々ア", CharStyle { font_family: family.into(), ..Default::default() });
+        frame.para.kurikaeshi_moji_shori = true;
+        (frame.first_para_continues, frame.first_para_lead) = (true, Some(lead));
+        frame
+    };
+    let rows = [("level", turned(0.0), false), ("turned", turned(30.0), true), ("as 橋", repeated('橋'), false), ("as 髙", repeated('髙'), true)];
+    for (what, text, as_outlines) in rows {
         let mut doc = Document::new(200.0, 100.0);
-        let style = vectorcraft_doc::CharStyle { rotation, fill: red(), ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(Point::new(1.0, 9.0), "gab", style);
+        // The tile, the type and the bytes of its text.
+        let size = 2 + text.plain_text().len();
         let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         let def =
             vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 30.0), ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(text)]) };
         let page = Rect::new(20.0, 20.0, 80.0, 80.0);
-        // The tile, the type and its three bytes.
-        let room = def.offsets_placed(Affine::IDENTITY, page).len() * 5;
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * size;
         doc.patterns.push(def);
         let n = shape(&mut doc, shapes::rectangle(page), Paint::Pattern { pattern: "Type".into(), xf: Affine::IDENTITY }, Paint::None);
         doc.insert(doc.default_layer(), 0, n).unwrap();
-        let flat = |limit: usize| {
+        // Whether the tiles hold more than `limit`, and whether the type in them is written as outlines.
+        let written = |limit: usize| {
             let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
             w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
             assert!(doc.layers.iter().any(|l| w.layer(l)));
-            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+            let warned = |what: &str| w.warnings.iter().any(|w| w == what);
+            (warned(vectorcraft_effects::TILES_TOO_DETAILED), warned(TYPE) || warned(ROTATED_TYPE))
         };
-        assert_eq!([flat(room), flat(100 * room)], [as_outlines, false], "turned by {rotation}");
+        assert_eq!((written(room).0, written(100 * room)), (as_outlines, (false, as_outlines)), "{what}");
     }
 }
 
@@ -6354,6 +6419,450 @@ fn hidden_art_in_a_symbol_used_as_a_pathfinder_operand_is_reported() {
             assert_eq!(out.warnings.iter().filter(|w| *w == HIDDEN).count(), usize::from(warned));
             assert_eq!(out.setting_notes.iter().filter(|w| *w == HIDDEN).count(), usize::from(noted));
         }
+    }
+}
+
+/// A group of a red square and, to its right, a hidden blue one of 13 pt, with the effect `id`. The renderer
+/// makes the dots of a Vector Halftone, as in the app.
+fn with_hidden_square(doc: &mut Document, id: &str) -> Node {
+    use vectorcraft_effects::addons::halftone;
+    halftone::set_art(vectorcraft_render::addons::halftone::art);
+    let shown = shape(doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), Paint::None);
+    let mut off = shape(doc, shapes::rectangle(Rect::new(110.0, 20.0, 123.0, 33.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None);
+    off.visible = false;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(off)]);
+    let params = if id == halftone::HALFTONE { serde_json::json!({"frequency": 10.0}) } else { serde_json::json!({}) };
+    group.appearance.effects.push(effect(id, params));
+    group
+}
+
+/// The hidden object in a group that a 3D effect or a Vector Halftone draws as other art is written beside that
+/// art, in a layer as in the tile of a pattern. In a repeat, and in a symbol that an instance changes, it is
+/// left out with a warning.
+#[test]
+fn hidden_objects_in_a_solid_or_a_halftone_are_kept_or_reported() {
+    for id in ["threeD.extrude", vectorcraft_effects::addons::halftone::HALFTONE] {
+        for (place, kept) in [("a layer", true), ("a tile", true), ("a repeat", false), ("a changed symbol", false)] {
+            let mut doc = Document::new(200.0, 100.0);
+            let mut art = with_hidden_square(&mut doc, id);
+            if place == "a tile" {
+                art = tiled(&mut doc, "Tile", art);
+            } else if place == "a repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 5.0, 5.0);
+                art = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            } else if place == "a changed symbol" {
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Solid".into(), art: Arc::new(art) });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Solid".into(), xf: Affine::IDENTITY });
+                let fill = Some(Paint::solid(Color::BLACK));
+                art.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill, ..Default::default() }];
+            }
+            doc.insert(doc.default_layer(), 0, art).unwrap();
+
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == HIDDEN), !kept, "{id} in {place}: {:?}", out.warnings);
+            let back = crate::import(&out.bytes).unwrap().document;
+            let small = |b: Rect| (b.width() - 13.0).abs() < 0.01 && (b.height() - 13.0).abs() < 0.01;
+            let mut found = false;
+            for art in back.layers.iter().chain(back.patterns.iter().flat_map(|p| &p.art)) {
+                art.walk(&mut |n| found |= n.path_data().is_some() && n.geometric_bounds().is_some_and(small));
+            }
+            assert_eq!(found, kept, "{id} in {place}");
+        }
+    }
+}
+
+/// What a live object makes its art from stays as it is, so the hidden objects that an effect there leaves out
+/// are reported before the expansion. A raster effect leaves them out there only where an effect around the
+/// live object makes plain art of it.
+#[test]
+fn hidden_objects_lost_in_a_live_object_are_reported_before_expansion() {
+    const BLUR: &str = "blur.gaussian";
+    const ZIG_ZAG: &str = "distort.zigZag";
+    for (inside, around, lost) in [
+        ("pathfinder.add", None, true),
+        ("threeD.extrude", None, true),
+        (BLUR, None, false),
+        (BLUR, Some(ZIG_ZAG), true),
+        (ZIG_ZAG, Some(ZIG_ZAG), false),
+        (ZIG_ZAG, Some(BLUR), true),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let source = with_hidden_square(&mut doc, inside);
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0);
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(repeat)]);
+        group.appearance.effects.extend(around.map(|id| effect(id, serde_json::json!({}))));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let layers = doc.layers.clone();
+        for (hidden, reported) in [(HiddenObjects::Layer, (lost, false)), (HiddenObjects::Omit, (false, lost))] {
+            assert_eq!(keep_hidden_members(&mut doc, hidden), reported, "{inside} in a repeat, {around:?} around it");
+            assert_eq!(doc.layers, layers, "{inside} in a repeat, {around:?} around it");
+        }
+    }
+}
+
+/// Art that takes the place of a symbol instance keeps its hidden objects beside the image that a blur makes of
+/// the others, as a layer does. Those of an instance in it that a blur makes an image of are reported.
+#[test]
+fn art_in_place_of_an_instance_keeps_its_hidden_objects() {
+    const BLUR: &str = "blur.gaussian";
+    let mut doc = Document::new(200.0, 100.0);
+    let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+    let group = with_hidden_square(&mut doc, BLUR);
+    let (id, off) = (group.id, group.children().unwrap()[1].id);
+    let mut art = Arc::new(group);
+    let index = doc.symbol_boxes().index();
+    assert!(keep_hidden_in(&mut doc, &mut art, true, &mut left, &index));
+    assert_eq!(art.id, id, "left as it is where the file leaves out hidden objects");
+    assert!(!keep_hidden_in(&mut doc, &mut art, false, &mut left, &index));
+    let [blurred, hidden] = art.children().unwrap().as_slice() else { panic!("a group of two: {art:?}") };
+    assert_eq!((blurred.id, hidden.id, hidden.visible), (id, off, false));
+    assert!(doc.peek_next_id() > art.id.0, "the document gives no id twice");
+
+    for (id, lost) in [(BLUR, true), ("stylize.dropShadow", false)] {
+        let panel = Arc::new(with_hidden_square(&mut doc, "distort.zigZag"));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: id.into(), art: panel });
+        let index = doc.symbol_boxes().index();
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: id.into(), xf: Affine::IDENTITY });
+        instance.appearance.effects.push(effect(id, serde_json::json!({})));
+        let mut art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(instance)]));
+        for omit in [false, true] {
+            assert_eq!(keep_hidden_in(&mut doc, &mut art, omit, &mut left, &index), lost, "{id} on an instance, left out: {omit}");
+        }
+    }
+}
+
+/// A 3D effect leaves a group flat that holds an instance of a missing symbol, so the hidden object in it stays
+/// in its place.
+#[test]
+fn hidden_objects_stay_in_a_group_that_a_3d_effect_leaves_flat() {
+    for (symbol, flat) in [("Missing", true), ("Dot", false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let mut group = with_hidden_square(&mut doc, "threeD.extrude");
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        group.children_mut().unwrap().push(Arc::new(instance));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let layers = doc.layers.clone();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Visible), (false, false), "{symbol}");
+        assert_eq!(doc.layers == layers, flat, "{symbol}");
+    }
+}
+
+/// The 3D effect of a layer takes the art beside a template sublayer, whatever that sublayer holds, and the hidden
+/// object there is reported. What an ordinary sublayer holds can leave the layer flat, with the object in it.
+#[test]
+fn a_3d_effect_reports_hidden_objects_beside_a_template_sublayer() {
+    for is_template in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut group = with_hidden_square(&mut doc, "threeD.extrude");
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            *template = is_template;
+            children.push(Arc::new(instance));
+        }
+        let mut children = std::mem::take(group.children_mut().unwrap());
+        children.push(Arc::new(sketch));
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.appearance = group.appearance;
+        *layer.children_mut().unwrap() = children;
+
+        for (hidden, reported) in [(HiddenObjects::Layer, (is_template, false)), (HiddenObjects::Omit, (false, is_template))] {
+            assert_eq!(keep_hidden_members(&mut doc, hidden), reported, "a template: {is_template}, hidden objects: {hidden:?}");
+        }
+    }
+}
+
+/// The effects of a layer leave its template sublayers out, so the hidden objects in the symbols and live objects
+/// of those are not reported as lost.
+#[test]
+fn hidden_objects_in_the_symbols_and_repeats_of_a_template_sublayer_are_not_reported() {
+    for (is_template, repeats) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let (around, object) = if repeats {
+            let source = Arc::new(with_hidden_square(&mut doc, "blur.gaussian"));
+            ("distort.zigZag", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![source], 5.0, 5.0)))
+        } else {
+            let art = Arc::new(with_hidden_square(&mut doc, "distort.zigZag"));
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art });
+            ("blur.gaussian", NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY })
+        };
+        let object = Node::new(doc.alloc_id(), object);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (is_template, vec![Arc::new(object)]);
+        }
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.appearance.effects.push(effect(around, serde_json::json!({})));
+        layer.children_mut().unwrap().push(Arc::new(sketch));
+
+        for (hidden, reported) in [(HiddenObjects::Layer, (!is_template, false)), (HiddenObjects::Omit, (false, !is_template))] {
+            assert_eq!(keep_hidden_members(&mut doc, hidden), reported, "a template: {is_template}, a repeat: {repeats}");
+        }
+    }
+}
+
+/// A blur on a symbol instance leaves out the instances in template sublayers of its art.
+#[test]
+fn hidden_objects_in_nested_symbols_on_template_sublayers_are_not_reported() {
+    for is_template in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let inner = Arc::new(with_hidden_square(&mut doc, "distort.zigZag"));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art: inner });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (is_template, vec![Arc::new(instance)]);
+        }
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None);
+        let outer = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(sketch)]);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (!is_template, false), "a template: {is_template}");
+    }
+}
+
+/// An effect in a template sublayer of a blurred layer is applied by itself, so the hidden object that it leaves
+/// out is reported where the file leaves out hidden objects.
+#[test]
+fn hidden_objects_omitted_by_a_blur_in_a_template_sublayer_are_reported() {
+    for inner_blur in [true, false] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut group = with_hidden_square(&mut doc, "blur.gaussian");
+        if !inner_blur {
+            group.appearance.effects.clear();
+        }
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(group)]);
+        }
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        layer.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        layer.children_mut().unwrap().push(Arc::new(sketch));
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Omit), (false, inner_blur), "inner blur: {inner_blur}");
+    }
+}
+
+/// The fill of a group in a blurred one paints the shapes in it that have no paint or 0% opacity. A hidden object
+/// over that fill stays over the image, and one that the fill covers stays under it.
+#[test]
+fn hidden_objects_keep_their_side_of_the_fill_of_a_group() {
+    let places = [(true, true, true), (false, true, false), (false, false, true)];
+    let cases = ["unpainted path", "clear path", "clear mesh"].into_iter().flat_map(|member| places.map(|place| (member, place)));
+    for (member, (fill_below, in_filled, over)) in cases {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let mut bare = match member {
+            "clear mesh" => {
+                let at = |u, v| Point::new(20.0 + 60.0 * u, 20.0 + 60.0 * v);
+                let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &at, &|_, _| Color::BLACK);
+                Node::new(doc.alloc_id(), NodeKind::Mesh(mesh))
+            }
+            "clear path" => shape(&mut doc, square.clone(), red(), Paint::None),
+            _ => shape(&mut doc, square.clone(), Paint::None, Paint::None),
+        };
+        bare.opacity = if member == "unpainted path" { 1.0 } else { 0.0 };
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+        let (mut inside, mut beside) = (vec![Arc::new(bare)], vec![]);
+        (if in_filled { &mut inside } else { &mut beside }).push(Arc::new(off));
+        let mut filled = Node::group(doc.alloc_id(), inside);
+        filled.appearance.set_fill(red());
+        filled.appearance.set_contents_at(usize::from(fill_below));
+        beside.insert(0, Arc::new(filled));
+        let mut group = Node::group(doc.alloc_id(), beside);
+        group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        let id = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        keep_hidden_members(&mut doc, HiddenObjects::Layer);
+        let holder = &doc.layers[0].children().unwrap()[0];
+        let image = holder.children().unwrap().iter().position(|c| c.id == id);
+        assert_eq!(image, Some(usize::from(!over)), "{member}, fill below the contents: {fill_below}, hidden in that group: {in_filled}");
+    }
+}
+
+/// The hidden object after a group with a fill that paints nothing goes under the image.
+#[test]
+fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() {
+    for case in ["transparent fill", "empty group", "unpainted symbol"] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let (member, fill) = match case {
+            "empty group" => (Node::group(doc.alloc_id(), vec![]), red()),
+            "unpainted symbol" => {
+                let art = Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None));
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art });
+                (Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY }), red())
+            }
+            _ => {
+                let bare = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+                let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) });
+                let gradient = Gradient::new(GradientKind::Linear, stops.to_vec());
+                (bare, Paint::Gradient(Box::new(GradientPaint::new(gradient))))
+            }
+        };
+        let mut off = shape(&mut doc, square.clone(), red(), Paint::None);
+        off.visible = false;
+        let hidden_id = off.id;
+        let shown = shape(&mut doc, square, red(), Paint::None);
+        let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        filled.appearance.set_fill(fill);
+        filled.appearance.set_contents_at(1);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(filled), Arc::new(off), Arc::new(shown)]);
+        group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        let id = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{case}");
+        let holder = &doc.layers[0].children().unwrap()[0];
+        let [hidden, blurred] = holder.children().unwrap().as_slice() else { panic!("a group of two: {holder:?}") };
+        assert_eq!((hidden.id, hidden.visible, blurred.id), (hidden_id, false, id), "{case}");
+    }
+}
+
+/// A layer or group of `members` with `effects`.
+fn dressed(doc: &mut Document, layer: bool, members: Vec<Node>, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+    let id = doc.alloc_id();
+    let mut n = if layer { Node::layer(id, "Layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
+    *n.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+    n.appearance.effects = effects;
+    n
+}
+
+/// Put `n`, a layer or group, in `doc`, which is empty but for a layer.
+fn place_dressed(doc: &mut Document, n: Node) {
+    if n.is_layer() {
+        doc.layers = vec![Arc::new(n)];
+    } else {
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+    }
+}
+
+/// An unpainted square with its corners at `from` and `to`, or a guide of its outline.
+fn bare_square(doc: &mut Document, from: f64, to: f64, as_guide: bool) -> Node {
+    let mut path = shape(doc, shapes::rectangle(Rect::new(from, from, to, to)), Paint::None, Paint::None);
+    if let NodeKind::Path { guide, .. } = &mut path.kind {
+        *guide = as_guide;
+    }
+    path
+}
+
+/// The pixels of an image of `doc`, 100 by 100.
+fn image_pixels(doc: &Document) -> Vec<u8> {
+    let options = vectorcraft_render::RenderOptions { background: None, skip_templates: true, ..Default::default() };
+    vectorcraft_render::Renderer::for_pictures().render_region_with(doc, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &options).pixels
+}
+
+/// What the effects of a group or sublayer in a blurred one draw where its members have no paint counts as shown, as
+/// it does in an image of the two (`draws`): a hidden object after it goes over the image. One in it stays under
+/// its Crop Marks and over its white background. An effect that draws nothing there leaves it under. The image stays
+/// the same without the hidden objects, which the effects are measured with.
+#[test]
+fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
+    let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
+    let white = || effect("rasterize", serde_json::json!({"background": "white"}));
+    for layers in [false, true] {
+        for (drawing, held, within, draws, over) in [
+            (marks(true), "a path", false, true, true),
+            (marks(true), "a path", true, true, false),
+            (marks(true), "a guide", false, true, true),
+            (marks(true), "nothing", false, false, false),
+            (marks(true), "nothing", true, true, false),
+            (marks(true), "an empty white group", false, false, false),
+            (marks(false), "a path", false, false, false),
+            (white(), "a path", false, true, true),
+            (white(), "a path", true, true, true),
+            (white(), "a guide", false, false, false),
+            (white(), "nothing", false, false, false),
+            (white(), "nothing", true, true, true),
+            (effect("stylize.dropShadow", serde_json::json!({})), "a path", false, false, false),
+        ] {
+            let what = format!("{drawing:?} around {held}, a hidden object in it: {within}, layers: {layers}");
+            let mut doc = Document::new(100.0, 100.0);
+            let mut inside = match held {
+                "nothing" => vec![],
+                "an empty white group" => vec![dressed(&mut doc, false, vec![], vec![white()])],
+                _ => vec![bare_square(&mut doc, 30.0, 70.0, held == "a guide")],
+            };
+            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+            off.visible = false;
+            let mut beside = vec![];
+            (if within { &mut inside } else { &mut beside }).push(off);
+            beside.insert(0, dressed(&mut doc, layers, inside, vec![drawing]));
+            let outer = dressed(&mut doc, layers, beside, vec![effect("blur.gaussian", serde_json::json!({}))]);
+            let id = outer.id;
+            place_dressed(&mut doc, outer);
+            let pixels = image_pixels(&doc);
+            assert_eq!(pixels.iter().any(|&p| p != 0), draws, "{what}");
+
+            assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+            assert!(image_pixels(&doc) == pixels, "{what}");
+            let mut image = None;
+            doc.layers[0].walk(&mut |n| image = image.or(n.children().and_then(|members| members.iter().position(|c| c.id == id))));
+            assert_eq!(image, Some(usize::from(!over)), "{what}");
+        }
+    }
+}
+
+/// The Crop Marks of a blurred layer or group go around its hidden objects too, with their strokes. They stay there in
+/// the image when the hidden objects are kept beside it. A Transform effect of a layer is measured without them, and
+/// that of a group with them, but without their strokes.
+#[test]
+fn effects_of_a_blurred_layer_or_group_stay_measured_as_with_its_hidden_objects() {
+    for layers in [false, true] {
+        for e in [effect("cropMarks", serde_json::json!({})), effect("distort.transform", serde_json::json!({"scaleH": 50.0}))] {
+            let [bare, stroked] = [0.0, 10.0].map(|width| {
+                let what = format!("{e:?}, layers: {layers}, stroke: {width}");
+                let mut doc = Document::new(100.0, 100.0);
+                let small = shape(&mut doc, shapes::rectangle(Rect::new(30.0, 30.0, 40.0, 40.0)), red(), Paint::None);
+                let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+                off.visible = false;
+                if width > 0.0 {
+                    off.appearance = Appearance::basic(Paint::None, red(), width).into();
+                }
+                let outer = dressed(&mut doc, layers, vec![small, off], vec![e.clone(), effect("blur.gaussian", serde_json::json!({}))]);
+                place_dressed(&mut doc, outer);
+                let pixels = image_pixels(&doc);
+                assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+                assert!(image_pixels(&doc) == pixels, "{what}");
+                pixels
+            });
+            assert_eq!(bare != stroked, e.id == "cropMarks", "{e:?}, layers: {layers}");
+        }
+    }
+}
+
+/// One limit holds for all that a file looks at to find what its blurred groups show, also to find the size of
+/// a white background. What is past it counts as shown, so a hidden object after it goes over the image.
+#[test]
+fn what_blurred_groups_show_is_looked_for_within_one_limit() {
+    // Four unpainted squares, or a group on white that only holds a guide, which is looked at twice.
+    for (white, mut left) in [(false, 4), (true, 3)] {
+        let mut doc = Document::new(100.0, 100.0);
+        for _ in 0..2 {
+            let mut members: Vec<_> = (0..if white { 1 } else { 4 }).map(|_| bare_square(&mut doc, 20.0, 80.0, white)).collect();
+            if white {
+                members = vec![dressed(&mut doc, false, members, vec![effect("rasterize", serde_json::json!({"background": "white"}))])];
+            }
+            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+            off.visible = false;
+            members.push(off);
+            let group = dressed(&mut doc, false, members, vec![effect("blur.gaussian", serde_json::json!({}))]);
+            place_dressed(&mut doc, group);
+        }
+        let source = doc.clone();
+        let mut layer = source.layers[0].clone();
+        let mut shows = Shows { doc: &source, boxes: &source.symbol_boxes(), left: &mut left };
+        keep_hidden(&mut shows, &mut layer, &mut HashSet::new(), &mut || doc.alloc_id(), Applied::expanded(&source));
+
+        let hidden_first: Vec<_> = layer.children().unwrap().iter().map(|holder| !holder.children().unwrap()[0].visible).collect();
+        assert_eq!(hidden_first, [true, false], "on white: {white}");
     }
 }
 

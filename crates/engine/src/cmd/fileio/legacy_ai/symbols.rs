@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, symbol_overrides};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, SymbolIndex, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
 use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
@@ -40,6 +40,11 @@ pub(crate) struct Placed {
     pub(crate) left: bool,
     /// The name budget leaves some symbols unchecked.
     pub(crate) unchecked: bool,
+    /// Hidden objects that the file would hold are lost in art that took the place of instances
+    /// ([`vectorcraft_eps::HIDDEN`]).
+    pub(crate) hidden_lost: bool,
+    /// So are some that the file leaves out with [`HiddenObjects::Omit`].
+    pub(crate) hidden_omitted: bool,
 }
 
 impl Placed {
@@ -99,6 +104,7 @@ pub(super) fn place(
     }
     let mut placer = Placer {
         symbols: art,
+        index: d.symbol_boxes().index(),
         dressed,
         refused: HashSet::new(),
         counts: HashMap::new(),
@@ -106,6 +112,7 @@ pub(super) fn place(
         images: Arc::new(d.images.keys().cloned().collect()),
         room: limits.placed,
         work: limits.made,
+        looks: vectorcraft_render::effects::MAX_LOOKED_AT,
         hidden,
         omit: false,
         brushes,
@@ -281,6 +288,8 @@ fn keeps_seeded(n: &Node) -> bool {
 
 struct Placer<'a> {
     symbols: HashMap<String, Arc<Node>>,
+    /// The symbol names and positions in the document.
+    index: SymbolIndex,
     dressed: HashSet<String>,
     /// The symbols whose expanded art keeps a random Transform effect when an instance changes nothing
     /// in it. That depends neither on where an instance is nor on how many others it is in: the art is
@@ -296,6 +305,9 @@ struct Placer<'a> {
     room: usize,
     /// What is left of [`MAX_MADE_OBJECTS`]. Discarded art still takes from this budget.
     work: usize,
+    /// What is left of [`vectorcraft_render::effects::MAX_LOOKED_AT`] for what the placed art shows
+    /// ([`vectorcraft_eps::keep_hidden_in`]).
+    looks: usize,
     hidden: HiddenObjects,
     /// The file leaves out the hidden objects of the layer at hand.
     omit: bool,
@@ -436,6 +448,10 @@ impl Placer<'_> {
         };
         // The writer treats the placed root as visible, even when it is a nested instance.
         art.visible = true;
+        let mut art = Arc::new(art);
+        let lost = vectorcraft_eps::keep_hidden_in(d, &mut art, self.omit, &mut self.looks, &self.index);
+        let report = if self.omit { &mut self.placed.hidden_omitted } else { &mut self.placed.hidden_lost };
+        *report |= lost;
         let id = art.id;
         let mut templates = HashSet::new();
         art.walk(&mut |n| {
@@ -446,7 +462,7 @@ impl Placer<'_> {
         // Expansion finds an object by its place in the layers, so the art takes theirs meanwhile.
         let mut page = Node::layer(d.alloc_id(), "", LayerColor::Preset(0));
         if let Some(children) = page.children_mut() {
-            children.push(Arc::new(art));
+            children.push(art);
         }
         let before = page.count_with_masks();
         let layers = std::mem::replace(&mut d.layers, vec![Arc::new(page)]);
@@ -552,6 +568,48 @@ mod tests {
     use super::*;
     use vectorcraft_doc::LinkInfo;
     use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+
+    /// A refused symbol expansion discards its report of hidden objects lost from a repeat.
+    #[test]
+    fn refused_symbol_expansion_discards_hidden_object_reports() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |x| {
+            Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            )
+        };
+        let shown = [Arc::new(square(0.0)), Arc::new(square(5.0))];
+        let mut off = square(20.0);
+        off.visible = false;
+        let mut copies = square(0.0);
+        copies.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 5, "copies": 20}),
+            visible: true,
+        });
+        let mut source = Node::group(d.alloc_id(), shown.into_iter().chain([Arc::new(off)]).collect());
+        source.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0)));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(repeat), Arc::new(copies)]);
+        let limited = Limits { placed: art.count_with_masks(), ..Limits::FILE };
+        d.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let id = d.insert(d.default_layer(), 0, instance).unwrap();
+        let symbols = d.symbols.clone();
+
+        for (hidden, lost, omitted) in [(HiddenObjects::Layer, true, false), (HiddenObjects::Omit, false, true)] {
+            let mut expanded = d.clone();
+            let result = place(&mut expanded, &symbols, hidden, &[], &mut RasterBudget::new(), Limits::FILE, None);
+            assert_eq!(result, Placed { any: true, hidden_lost: lost, hidden_omitted: omitted, ..Placed::default() }, "{hidden:?}");
+
+            let mut refused = d.clone();
+            let result = place(&mut refused, &symbols, hidden, &[], &mut RasterBudget::new(), limited, None);
+            assert_eq!(result, Placed { left: true, ..Placed::default() }, "{hidden:?}");
+            assert!(matches!(refused.node(id).unwrap().kind, NodeKind::SymbolInstance { .. }), "{hidden:?}");
+        }
+    }
 
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {

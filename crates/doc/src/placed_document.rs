@@ -44,6 +44,7 @@ use crate::{
 mod baked;
 mod design_art;
 mod graph_designs;
+pub mod nested_reads;
 use baked::BakedArt;
 use graph_designs::PlacedDesigns;
 
@@ -1201,7 +1202,8 @@ fn file_try(p: &PlacedDocument) -> FileTry {
 }
 
 /// The output being made on this thread ([`OutputReads`]).
-struct OutputTries {
+#[derive(Clone)]
+pub(crate) struct OutputTries {
     /// [`output_reads`].
     number: u64,
     /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
@@ -1254,6 +1256,18 @@ impl Drop for OutputReads {
 /// [`OutputReads`].
 pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
+}
+
+/// The output tries of this thread ([`OutputReads`]), for [`crate::depth::with_deep_stack`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn output_tries() -> Option<OutputTries> {
+    OUTPUT.with_borrow(|output| output.clone())
+}
+
+/// Sets the output tries of this thread ([`output_tries`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_output_tries(tries: Option<OutputTries>) {
+    OUTPUT.set(tries);
 }
 
 thread_local! {
@@ -1630,14 +1644,14 @@ pub fn with_previews<T>(check: impl FnOnce() -> T) -> T {
 }
 
 /// What the [`KeptReads`] of a thread holds.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Keeping {
     /// The reads used meanwhile stay in the cache while this is alive ([`Entry::kept_for`]).
     token: Arc<()>,
     /// The bytes read again that were used meanwhile, by key and by the path they were read from.
     files: BTreeMap<(String, String), Arc<Vec<u8>>>,
-    /// The counted buffers. Weak references keep their allocation addresses reserved.
-    buffers: HashMap<*const Vec<u8>, Weak<Vec<u8>>>,
+    /// The counted buffers, by their allocation address. Weak references keep those addresses reserved.
+    buffers: HashMap<usize, Weak<Vec<u8>>>,
     /// The total size of the buffers and the art of each kept read.
     bytes: usize,
 }
@@ -1645,7 +1659,7 @@ struct Keeping {
 impl Keeping {
     /// Charges the art and any buffer that does not already count, if they fit.
     fn take(&mut self, buffer: &Arc<Vec<u8>>, art_bytes: usize) -> bool {
-        let entry = self.buffers.entry(Arc::as_ptr(buffer));
+        let entry = self.buffers.entry(Arc::as_ptr(buffer) as usize);
         let mut bytes = self.bytes.saturating_add(art_bytes);
         if matches!(&entry, std::collections::hash_map::Entry::Vacant(_)) {
             bytes = bytes.saturating_add(buffer.len());
@@ -2036,6 +2050,7 @@ impl ReadDocument {
 
 type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
 
+#[derive(Clone)]
 struct PreparedScopeReads {
     verified: PreparedReads,
     /// The reads whose resources were mounted for the current vector output.
@@ -2044,6 +2059,54 @@ struct PreparedScopeReads {
 
 thread_local! {
     static PREPARED: RefCell<Option<PreparedScopeReads>> = const { RefCell::new(None) };
+}
+
+/// The scopes of the reads of a thread, which [`crate::depth::with_deep_stack`] carries to the thread that
+/// does the work: read with [`read_scopes`] before it starts, set with [`set_read_scopes`] there and back here.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct ReadScopes {
+    known_files: bool,
+    previews_only: bool,
+    keeping: Option<Keeping>,
+    prepared: Option<PreparedScopeReads>,
+    most_baked: Option<usize>,
+    largest_baked_use: Option<Option<usize>>,
+    placed_composite_fonts: Option<bool>,
+    nested: nested_reads::NestedReads,
+}
+
+/// The read scopes of this thread ([`ReadScopes`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_scopes() -> ReadScopes {
+    ReadScopes {
+        known_files: KNOWN_FILES.get(),
+        previews_only: PREVIEWS_ONLY.with(std::cell::Cell::get),
+        keeping: KEEPING.with_borrow(|keeping| keeping.clone()),
+        prepared: PREPARED.with_borrow(|reads| reads.clone()),
+        most_baked: MOST_BAKED.get(),
+        largest_baked_use: LARGEST_BAKED_USE.get(),
+        placed_composite_fonts: PLACED_COMPOSITE_FONTS.get(),
+        nested: nested_reads::nested_reads(),
+    }
+}
+
+/// Puts the read scopes `scopes` on this thread ([`read_scopes`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_read_scopes(scopes: &ReadScopes) {
+    KNOWN_FILES.set(scopes.known_files);
+    PREVIEWS_ONLY.with(|p| p.set(scopes.previews_only));
+    KEEPING.with_borrow_mut(|keeping| *keeping = scopes.keeping.clone());
+    PREPARED.with_borrow_mut(|reads| *reads = scopes.prepared.clone());
+    MOST_BAKED.set(scopes.most_baked);
+    LARGEST_BAKED_USE.set(scopes.largest_baked_use);
+    PLACED_COMPOSITE_FONTS.set(scopes.placed_composite_fonts);
+    nested_reads::set_nested_reads(&scopes.nested);
+}
+
+/// Whether this thread has output reads prepared by [`Document::use_prepared_placed_reads`] in scope.
+pub fn prepared_placed_reads_in_scope() -> bool {
+    PREPARED.with_borrow(Option::is_some)
 }
 
 /// Makes one output document's verified reads available to drawing code that only has the
@@ -2224,9 +2287,37 @@ pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 /// ([`Document::art_around`]).
 type ArtAround = (String, Option<Arc<Node>>, Option<BakedArt>);
 
+/// The files placed in others that one pass of [`Document::mount_placements`] reads.
+#[derive(Default)]
+struct NestedReads {
+    /// The most of them that it reads in full. `None`: all of them.
+    limit: Option<usize>,
+    /// How many it has read.
+    count: usize,
+    /// Whether it reads each one that it came to, by the key that the file is read by.
+    decided: HashMap<String, bool>,
+}
+
+impl NestedReads {
+    /// Whether the file read by `key` is read in full: as decided for it under another name, else when
+    /// it is `kept` or within the limit. It counts once for all its names.
+    fn admits(&mut self, key: &str, kept: bool) -> bool {
+        if let Some(&admitted) = self.decided.get(key) {
+            return admitted;
+        }
+        let admitted = kept || self.limit.is_none_or(|limit| self.count < limit);
+        self.count += usize::from(admitted);
+        self.decided.insert(key.to_owned(), admitted);
+        admitted
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PlacedReads {
     files: Arc<PlacementFiles>,
+    /// The keys in `files` that are private names ([`Document::mount_placed_aliases`]), each with the key
+    /// that its file is read by.
+    alias_of: Arc<BTreeMap<String, String>>,
     /// What baking made of the art of files in `files` ([`Document::bake_placed_art`]).
     baked: Arc<BTreeMap<String, BakedArt>>,
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
@@ -5182,7 +5273,9 @@ impl Document {
         self.mount_placements(placements.into_iter().map(|p| (p, None)), None, Some(MAX_PLACED_READS), None, false);
     }
 
-    /// Mount private names for placements from a prepared source without making new cache entries.
+    /// Mount private names for placements from a prepared source without making new cache entries. When
+    /// this document is prepared again ([`Self::with_placed_art`]), their files are read by the keys that
+    /// they have in the source, and those placed in them count once for all their names.
     pub fn mount_placed_aliases(&mut self, source: &Document, aliases: impl IntoIterator<Item = (String, PlacedDocument)>) {
         let placements = aliases
             .into_iter()
@@ -5204,8 +5297,11 @@ impl Document {
     ) -> bool {
         let mut seen = BTreeSet::new();
         let mut queue: Vec<_> = placements.into_iter().filter(|(p, _)| seen.insert(p.key.clone())).map(|(p, original)| (p, original, 0)).collect();
+        // The last ones are mounted first. Private names come after all others, so that the files placed in
+        // theirs take nothing of the read budget from those of the other placements.
+        queue.sort_by_key(|(p, ..)| !self.placed_reads.alias_of.contains_key(&p.key));
         // Top-level placements are distinct by key. The read budget counts nested reads only.
-        let mut reads = 0usize;
+        let mut reads = NestedReads { limit: nested_read_limit, ..Default::default() };
         let mut nested_placements = 0;
         let mut incomplete = false;
         // For each placement with a private name, the keys in `source` and here of its file and of
@@ -5216,30 +5312,29 @@ impl Document {
             let Some(blob) = self.images.get(&p.key).cloned() else { continue };
             // Mounted already, and its art and resources changed since, or art given to it.
             let changed = |d: &Self| d.placed_reads.own_names.contains(&p.key) || d.mounted_placement(&p).is_some_and(|read| read.replaced.is_some());
-            if original.is_none() && changed(self) {
+            if source.is_none() && changed(self) {
                 continue;
             }
-            let original_namespace = original.as_deref().map(|key| source.map_or_else(|| prefix(key), |source| source.mounted_prefix(key)));
-            let (read, limited) = if let Some(original) = &original {
-                let read = source.and_then(|source| source.placed_reads.files.get(original)).and_then(Option::as_ref);
+            // A private name that was mounted here before is still one for the same file.
+            let known = self.placed_reads.alias_of.get(&p.key).filter(|_| source.is_none());
+            let original = known.cloned().or(original);
+            let original_namespace =
+                original.as_deref().map(|key| source.map_or_else(|| self.mounted_prefix(key), |source| source.mounted_prefix(key)));
+            let (read, limited) = if let (Some(source), Some(original)) = (source, &original) {
+                let read = source.placed_reads.files.get(original).and_then(Option::as_ref);
                 // Replaced art has the names of the original key.
                 let read = read.map(ReadDocument::without_replacement);
-                let limited = source
-                    .zip(original_namespace.as_ref())
-                    .is_some_and(|(source, prefix)| source.placed_preview_read_limit.contains(&format!("{prefix}preview")));
+                let limited =
+                    original_namespace.as_ref().is_some_and(|prefix| source.placed_preview_read_limit.contains(&format!("{prefix}preview")));
                 (read, limited)
             } else {
-                let read_full = depth < MAX_DEPTH && (depth == 0 || nested_read_limit.is_none_or(|limit| reads < limit));
-                reads += usize::from(read_full && depth > 0);
-                let full = if read_full { full_bytes(&p, &blob) } else { None };
-                let read = full.and_then(|b| read(&p, &b)).or_else(|| {
-                    // A read cached for another caller must not replace the preview when the file
-                    // was refused or the budget prevented a read.
-                    cache().remove(&p.key, false);
-                    read_saved_preview(&p, &blob)
-                });
-                (read, !read_full)
+                self.read_to_mount(&p, original.as_deref(), &blob, depth, &mut reads)
             };
+            if let Some(original) = &original {
+                // The name in the source can be a private one itself.
+                let read_by = source.and_then(|source| source.placed_reads.alias_of.get(original)).unwrap_or(original);
+                Arc::make_mut(&mut self.placed_reads.alias_of).insert(p.key.clone(), read_by.clone());
+            }
             // The swatch links go in the art that is mounted.
             let read = if editable { read.map(ReadDocument::editable) } else { read };
             let own = self.placed_reads.own_swatches.clone();
@@ -5264,13 +5359,13 @@ impl Document {
                 })
             {
                 // The baked art of the files that this one is placed in can hold its old art. An alias takes
-                // the baked art of its original, which is up to date.
+                // the baked art of its original in the source, which is up to date.
                 let mut key = p.key.as_str();
                 loop {
                     if self.placed_reads.baked.contains_key(key) {
                         Arc::make_mut(&mut self.placed_reads.baked).remove(key);
                     }
-                    if original.is_some() {
+                    if source.is_some() {
                         break;
                     }
                     let Some(parent) = self.placed_reads.parent_key(key) else {
@@ -5346,6 +5441,38 @@ impl Document {
             aliases.iter().for_each(|files| self.bake_aliases(source, files));
         }
         incomplete
+    }
+
+    /// The read that [`Self::mount_placements`] mounts for `p`, whose file `blob` holds, without a source
+    /// document, and whether a limit kept it to the saved preview. `depth`: how many files `p` is placed
+    /// in.
+    ///
+    /// With `original`, the key of `p` is a private name for the file of that key. The file is then read by
+    /// `original`, as the cache and the reads of an output document ([`Self::keep_placed_read`]) know no
+    /// private name.
+    fn read_to_mount(
+        &self,
+        p: &PlacedDocument,
+        original: Option<&str>,
+        blob: &ImageBlob,
+        depth: usize,
+        reads: &mut NestedReads,
+    ) -> (Option<Arc<ReadDocument>>, bool) {
+        let renamed = original.map(|key| PlacedDocument { key: key.to_owned(), ..p.clone() });
+        let file = renamed.as_ref().unwrap_or(p);
+        // A private name keeps a nested file that it shows when this pass does not come to the original.
+        let shown = original.and_then(|_| self.mounted_placement(p)).is_some_and(|read| !read.is_preview());
+        let read_full = depth < MAX_DEPTH && (depth == 0 || reads.admits(&file.key, shown));
+        let full = if read_full { full_bytes(file, blob) } else { None };
+        let read = full.and_then(|b| read(file, &b)).or_else(|| {
+            // A read cached for another caller must not replace the preview when the file
+            // was refused or the budget prevented a read. None is found by a private name.
+            if original.is_none() {
+                cache().remove(&file.key, false);
+            }
+            read_saved_preview(file, blob)
+        });
+        (read, !read_full)
     }
 
     /// How the colors of `read`, mounted under `key`, link to swatches here. `own`: the document's own
@@ -5871,13 +5998,14 @@ impl Document {
     /// The art of the file this prepared document read under `key`, with the names of this document's
     /// resources in it and its brushed strokes drawing with the file's brushes. With `darkened`, its
     /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`])
-    /// when Discard White Overprint is as `darkened` says.
+    /// when Discard White Overprint is as `darkened` says. The marks of its brush then decide for every
+    /// white stroke that has one.
     pub(crate) fn mounted_file_art(&self, key: &str, darkened: Option<bool>) -> Option<Arc<Node>> {
         let file = self.placed_brush_owner(key)?;
         let (art, prefix) = self.mounted_art(key)?;
         let mut art = art.clone();
         if let Some(discards) = darkened {
-            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images);
+            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images, &|_, _| true);
         }
         // Without a prefix, the art has those names already.
         if !prefix.is_empty() {
@@ -11174,6 +11302,142 @@ pub(crate) mod tests {
             let node = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(original.clone())));
             assert!(!original.art_in(&node, Some(&plate)).is_empty(), "the ordinary placement still expands after eviction");
             assert!(!private.art_in(&node, Some(&plate)).is_empty(), "the mask placement still expands after eviction");
+        }
+    }
+
+    /// A document prepared again shows a file under its private name, and the files placed in it, from the
+    /// reads that the file has under its own key, in the cache or kept with the output document. No file
+    /// is loaded for the private name, nor for one made from another private name.
+    #[test]
+    fn mounted_aliases_prepared_again_keep_the_reads_of_their_files() {
+        set_loader(stub_loader);
+        for kept in [false, true] {
+            let [source, mask, plate] = ["source", "mask", "plate"].map(|name| placed(&format!("alias-again-{name}-{kept}")));
+            let blob = ImageBlob::new("application/json", b"nest".to_vec());
+            let file = stub_loader(&source, &blob.bytes).unwrap();
+            let mut doc = Document::new(100.0, 100.0);
+            doc.images.insert(source.key.clone(), blob.clone());
+            if kept {
+                doc.keep_placed_read(&source, blob.bytes, file);
+            } else {
+                prime(&source, blob.bytes, file);
+            }
+            let _reads = doc.use_prepared_placed_reads();
+            doc.mount_placed_resources([source.clone()]);
+
+            let mut masked = doc.clone();
+            masked.mount_placed_aliases(&doc, [(source.key.clone(), mask.clone())]);
+            let mut output = masked.clone();
+            output.mount_placed_aliases(&masked, [(mask.key.clone(), plate.clone())]);
+            show_below(&mut output, 90, &mask);
+            show_below(&mut output, 91, &plate);
+            LOADED.take();
+            let again = output.with_placed_art();
+            assert!(LOADED.take().is_none(), "the read is kept with the document: {kept}");
+            let inner = |p: &PlacedDocument| placed(&format!("{}inner", prefix(&p.key)));
+            for (original, private) in
+                [(source.clone(), mask.clone()), (source.clone(), plate.clone()), (inner(&source), inner(&mask)), (inner(&source), inner(&plate))]
+            {
+                let (read, shown) = (doc.mounted_placement(&original).unwrap(), again.mounted_placement(&private).unwrap());
+                assert!(Arc::ptr_eq(read, shown), "{}", private.key);
+            }
+        }
+    }
+
+    /// Stores the file of `p` in `doc`, read already. `count` files are placed in it, and one more in the
+    /// first of them, which is read last.
+    fn store_with_nested(doc: &mut Document, p: &PlacedDocument, count: usize) {
+        let mut file = Document::new(40.0, 20.0);
+        let mut children = vec![];
+        for i in 0..count {
+            let inner = placed(&format!("inner-{i}"));
+            let bytes = if i == 0 { b"nest" } else { b"leaf" };
+            file.images.insert(inner.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
+            children.push(Arc::new(Node::new(NodeId(1 + i as u64), NodeKind::PlacedDocument(Box::new(inner)))));
+        }
+        let blob = ImageBlob::new("application/json", p.key.clone().into_bytes());
+        prime(p, blob.bytes.clone(), (file, Node::group(NodeId(0), children), Rect::new(0.0, 0.0, 40.0, 20.0)));
+        doc.images.insert(p.key.clone(), blob);
+    }
+
+    /// Shows `p` on the page of `doc`, below everything else there.
+    fn show_below(doc: &mut Document, id: u64, p: &PlacedDocument) {
+        let n = Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p.clone())));
+        doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+    }
+
+    /// The reads that `doc` shows of the files placed in that of `p` at any depth, by their keys without
+    /// that of `p`.
+    fn nested_shown(doc: &Document, p: &PlacedDocument) -> Vec<(String, *const ReadDocument)> {
+        let nested = doc.placed_reads.files.iter().filter(|(key, _)| **key != p.key && key.contains(&p.key));
+        nested.filter_map(|(key, read)| Some((key.replace(&p.key, ""), Arc::as_ptr(read.as_ref()?)))).collect()
+    }
+
+    /// The files placed in one that also has a private name count once toward the limit when the document
+    /// is prepared again. Both names show the same of them, also those that the limit of the first pass
+    /// left out. One of them that the page shows by itself, under a private name, is read whatever the
+    /// limit.
+    #[test]
+    fn mounted_aliases_prepared_again_share_the_reads_within_the_limit() {
+        set_loader(stub_loader);
+        for (count, limited, shown) in [
+            (MAX_PLACED_READS - 1, true, MAX_PLACED_READS),
+            (MAX_PLACED_READS + 1, true, MAX_PLACED_READS),
+            (MAX_PLACED_READS + 1, false, MAX_PLACED_READS + 2),
+        ] {
+            let [source, mask, single] = ["source", "mask", "single"].map(|name| placed(&format!("alias-limit-{name}-{count}-{limited}")));
+            let mut doc = Document::new(100.0, 100.0);
+            store_with_nested(&mut doc, &source, count);
+            show_below(&mut doc, 900, &source);
+            let doc = doc.with_placed_art().into_owned();
+            assert_eq!(nested_shown(&doc, &source).len(), MAX_PLACED_READS);
+
+            let mut masked = doc.clone();
+            let last = format!("{}inner-0", prefix(&source.key));
+            masked.mount_placed_aliases(&doc, [(source.key.clone(), mask.clone()), (last, single.clone())]);
+            show_below(&mut masked, 901, &mask);
+            show_below(&mut masked, 902, &single);
+            let again = if limited { masked.with_placed_art() } else { masked.with_bitmap_placed_art().0 };
+            let [page, private] = [&source, &mask].map(|p| again.mounted_placement(p).unwrap());
+            assert!(Arc::ptr_eq(page, private), "{count} files, limited: {limited}");
+            let [page, private] = [&source, &mask].map(|p| nested_shown(&again, p));
+            assert_eq!(page.len(), shown, "{count} files, limited: {limited}");
+            assert_eq!(page, private, "{count} files, limited: {limited}");
+            assert!(again.mounted_placement(&single).is_some(), "{count} files, limited: {limited}");
+        }
+    }
+
+    /// A private name whose file the page no longer shows leaves the limit of nested reads to the page's
+    /// files, and keeps the files placed in its own that it shows. One that it shows without its art stays
+    /// in the cache for other documents. When the page shows the file too, the limit leaves out the same
+    /// under both names.
+    #[test]
+    fn mounted_aliases_keep_their_nested_files_when_others_reach_the_limit() {
+        set_loader(stub_loader);
+        for on_page in [false, true] {
+            let [source, mask, other] = ["source", "mask", "other"].map(|name| placed(&format!("alias-kept-{name}-{on_page}")));
+            let mut doc = Document::new(100.0, 100.0);
+            store_with_nested(&mut doc, &source, MAX_PLACED_READS + 1);
+            doc.mount_placed_resources([source.clone()]);
+            let shown = nested_shown(&doc, &source);
+            assert_eq!(shown.len(), MAX_PLACED_READS);
+
+            let mut masked = doc.clone();
+            masked.mount_placed_aliases(&doc, [(source.key.clone(), mask.clone())]);
+            store_with_nested(&mut masked, &other, MAX_PLACED_READS);
+            show_below(&mut masked, 900, &mask);
+            show_below(&mut masked, 901, &other);
+            if on_page {
+                show_below(&mut masked, 902, &source);
+            }
+            let left_out = placed(&format!("{}inner-0", prefix(&source.key)));
+            assert!(doc.placed_left_out(&left_out.key));
+            let cached = read(&left_out, &doc.images.get(&left_out.key).unwrap().bytes).unwrap();
+            let again = masked.with_placed_art();
+            assert!(Arc::ptr_eq(again.mounted_placement(&mask).unwrap(), doc.mounted_placement(&source).unwrap()));
+            assert_eq!(nested_shown(&again, &other).len(), MAX_PLACED_READS);
+            assert_eq!(nested_shown(&again, &mask), if on_page { vec![] } else { shown });
+            assert_eq!(read_cached(&left_out).is_some_and(|kept| Arc::ptr_eq(&kept, &cached)), !on_page);
         }
     }
 

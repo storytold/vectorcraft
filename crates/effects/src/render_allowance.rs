@@ -27,6 +27,17 @@ pub fn with_allowance<T>(allowance: Allowance, f: impl FnOnce() -> T) -> (T, All
     (result, CURRENT.get().unwrap_or(allowance))
 }
 
+/// The allowance of this thread, `None` outside [`with_allowance`], for the work of an export carried to
+/// another thread ([`crate::carry`]).
+pub(crate) fn current() -> Option<Allowance> {
+    CURRENT.get()
+}
+
+/// Sets the allowance of this thread ([`current`]).
+pub(crate) fn set_current(allowance: Option<Allowance>) {
+    CURRENT.set(allowance);
+}
+
 /// Runs `f` with what is left of the current allowance, and puts the allowance back as it was before: for
 /// measurements, whose images are not part of what is rendered.
 pub fn put_back_after<T>(f: impl FnOnce() -> T) -> T {

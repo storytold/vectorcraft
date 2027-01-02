@@ -35,13 +35,13 @@ fn a_file_that_changes_while_it_is_looked_at_is_not_told_apart() {
 #[cfg(not(target_family = "wasm"))]
 fn square_exchange_file() -> Vec<u8> {
     use craft_cdr::synth_cmx as cmx;
-    let page = [
-        cmx::begin_page(Some((2_540_000, 2_540_000))),
-        cmx::begin_layer("Art", None),
-        cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000),
-        cmx::end_layer(),
-        cmx::end_page(),
-    ];
+    exchange_file(cmx::square(&cmx::attrs(Some(1), None, false), 0, 0, 127_000))
+}
+
+/// A `.cmx` file with one drawing instruction.
+fn exchange_file(drawing: Vec<u8>) -> Vec<u8> {
+    use craft_cdr::synth_cmx as cmx;
+    let page = [cmx::begin_page(Some((2_540_000, 2_540_000))), cmx::begin_layer("Art", None), drawing, cmx::end_layer(), cmx::end_page()];
     let mut parts = vec![cmx::cont(b'4', 1e-7), cmx::page(&page)];
     parts.extend(cmx::tables());
     cmx::riff(&parts)
@@ -323,6 +323,48 @@ fn fills_and_outlines_keep_their_colors_widths_caps_joins_and_dashes() {
     // Dashes are stored in multiples of the width.
     let dash = stroke.dash.as_ref().unwrap();
     assert!(dash.pattern.len() == 2 && (dash.pattern[0] - 6.0).abs() < 0.01 && (dash.pattern[1] - 2.0).abs() < 0.01, "{:?}", dash.pattern);
+}
+
+/// An open curve keeps its fill as a hidden one when the drawing doesn't show the fills of open curves,
+/// and also, with a warning, when it doesn't say. A closed curve shows its fill, and so does an open
+/// curve of a `.cmx` file.
+#[test]
+fn open_curves_show_their_fills_as_the_drawing_says() {
+    use super::cdr::OPEN_FILLS_HIDDEN;
+    use craft_cdr::synth_cmx as cmx;
+    use vectorcraft_color::{Color, Paint};
+    let v = V(1500);
+    let curve = |[start, end]: [u8; 2]| {
+        let points = v.points(&[(0.0, 0.0, start), (10.0, 0.0, 0x40), (10.0, 10.0, end)]);
+        synth::object(v, 3, &[(20, 1u32.to_le_bytes().to_vec()), (30, points)], None)
+    };
+    let (open, closed) = ([0x00, 0x40], [0x08, 0x48]);
+    for (setting, objects, shown, warnings) in [
+        (Some("0"), vec![closed, open], vec![false, true], vec![]),
+        (Some("1"), vec![closed, open], vec![true, true], vec![]),
+        (None, vec![closed, open], vec![false, true], vec![OPEN_FILLS_HIDDEN]),
+        (None, vec![closed], vec![true], vec![]),
+    ] {
+        let mut styles = vec![list(b"filt", vec![chunk(b"fild", v.fill(1, &synth::color(5, [0, 0, 255, 0])))])];
+        styles.extend(setting.map(|value| {
+            let pair = format!("Display Settings/FillOpenCurve\0{value}\0");
+            chunk(b"pref", pair.encode_utf16().flat_map(u16::to_le_bytes).collect())
+        }));
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", objects.into_iter().map(curve).collect())]);
+        let bytes = synth::riff(1500, &[chunk(b"vrsn", 1500u16.to_le_bytes().to_vec()), list(b"doc ", styles), page]);
+        let (doc, found) = super::cdr::import(&bytes).unwrap();
+        let fills: Vec<(Paint, bool)> = paths(&doc).iter().filter_map(|n| n.appearance.fill()).map(|f| (f.paint.clone(), f.visible)).collect();
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        assert_eq!(fills, shown.iter().map(|&shown| (red.clone(), shown)).collect::<Vec<_>>(), "{setting:?}");
+        assert_eq!(found, warnings, "{setting:?}");
+    }
+
+    let bytes = exchange_file(cmx::curve(&cmx::attrs(Some(1), None, false), &[(0, 0), (127_000, 0), (127_000, 127_000)], &[0x04, 0x44, 0x44]));
+    let (doc, warnings) = super::cdr::import_cmx(&bytes).unwrap();
+    let [drawn] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [contour] = drawn.path_data().unwrap().subpaths.as_slice() else { panic!("{drawn:?}") };
+    assert_eq!((contour.closed, drawn.appearance.has_visible_fill()), (false, true));
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// An outline of width 0 opens as a hairline stroke, which draws; a thin outline keeps its width.
@@ -914,6 +956,15 @@ fn tagged(body: &[u8]) -> Vec<u8> {
 /// The fill record `id` of version 13 with a linear fountain fill from `from` to `to`.
 fn fountain(id: u32, from: [u8; 12], to: [u8; 12]) -> Vec<u8> {
     fountain_of(id, 50, &[(0, from), (100, to)])
+}
+
+/// The fountain fill of a square from red to blue, as the reader gives it.
+pub(crate) fn two_color_fountain() -> std::sync::Arc<craft_cdr::model::FountainFill> {
+    let (red, blue) = (synth::color(5, [0, 0, 255, 0]), synth::color(5, [255, 0, 0, 0]));
+    let bytes = tiled_drawing(vec![fountain(1, red, blue)], vec![], vec![filled_square(1, None, vec![])]);
+    let drawing = craft_cdr::read(&bytes, Default::default()).unwrap();
+    let craft_cdr::model::Object::Shape(shape) = &drawing.pages[0].layers[0].objects[0] else { panic!("{drawing:?}") };
+    shape.fountain.clone().unwrap()
 }
 
 /// The fill record `id` of version 13 with a linear fountain fill of `stops`, positions in percent,

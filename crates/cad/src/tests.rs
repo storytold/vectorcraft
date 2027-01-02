@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, SubPath, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, Node, NodeKind, TextObject, Unit};
 
@@ -1244,6 +1244,113 @@ fn r12_omits_a_thin_subpath_inside_the_united_fill() {
     let line = e.last().unwrap();
     assert_eq!(all(line, 10), [70.0]);
     assert_eq!(all(line, 11), [90.0]);
+}
+
+/// R12 cuts a thin subpath at the outline of the fill and writes the parts of it that lie outside.
+#[test]
+fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
+    // Lines beside a square from 10 to 60, and the x of the points of each part. A closed line goes out and back.
+    let level = |from: f64, to: f64| vec![(from, 30.0), (to, 30.0)];
+    let bridge = vec![(30.0, 30.0), (30.0, 0.0), (50.0, 0.0), (50.0, 30.0), (50.0, 0.0), (30.0, 0.0)];
+    let along = vec![(20.0, 50.0), (20.0, 60.0), (40.0, 60.0), (40.0, 90.0), (40.0, 60.0), (20.0, 60.0)];
+    for (case, points, closed, outside) in [
+        ("through the square", level(0.0, 100.0), false, vec![vec![0.0, 10.0], vec![60.0, 100.0]]),
+        ("from inside", level(30.0, 100.0), false, vec![vec![60.0, 100.0]]),
+        ("to inside", level(0.0, 30.0), false, vec![vec![0.0, 10.0]]),
+        ("backward", level(100.0, 0.0), false, vec![vec![100.0, 60.0], vec![10.0, 0.0]]),
+        ("up to the square", level(0.0, 10.0), false, vec![vec![0.0, 10.0]]),
+        ("closed", level(30.0, 100.0), true, vec![vec![60.0, 100.0, 60.0]]),
+        ("out and in at another place", bridge, true, vec![vec![50.0, 50.0, 30.0, 30.0], vec![30.0, 30.0, 50.0, 50.0]]),
+        ("along the edge and out", along, true, vec![vec![40.0, 40.0, 40.0]]),
+        ("on the edge", vec![(20.0, 60.0), (40.0, 60.0)], false, vec![]),
+        ("on the edge but for rounding", vec![(20.0, 60.001), (40.0, 60.001)], false, vec![]),
+        ("on the edge and past the corner", vec![(20.0, 60.0), (100.0, 60.0)], false, vec![vec![60.0, 100.0]]),
+    ] {
+        let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+        bp.extend(PathData::single(SubPath::polyline(&points.iter().map(|&p| p.into()).collect::<Vec<_>>(), closed)).to_bezpath());
+        let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+        let e = entities(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap());
+        let parts: Vec<Vec<f64>> = (0..e.len())
+            .filter_map(|i| match kind(&e[i]) {
+                "POLYLINE" => Some(vertices(&e, i).iter().map(|v| v.0).collect()),
+                "LINE" => Some([all(&e[i], 10), all(&e[i], 11)].concat()),
+                _ => None,
+            })
+            .collect();
+        // The first is the outline of the square.
+        assert_eq!(parts[1..], outside, "{case}: {parts:?}");
+    }
+}
+
+/// Each quarter of this line is 0.005 pt from the edge of a rectangle, which counts as on its outline. Between them it
+/// lies outside the fill.
+#[test]
+fn r12_writes_a_thin_subpath_that_passes_close_to_the_united_fill() {
+    let mut bp = craft_geom::BezPath::new();
+    for x in [25.0, 50.0, 75.0] {
+        bp.extend(shapes::rectangle(Rect::new(x - 1.0, 0.005, x + 1.0, 10.0)).to_bezpath());
+    }
+    bp.move_to((0.0, 0.0));
+    bp.line_to((100.0, 0.0));
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").map(|line| (all(line, 10), all(line, 11))).collect();
+    assert_eq!(lines, [(vec![0.0], vec![100.0])]);
+    assert!(!art_warnings(&out).contains(&crate::scene::UNCUT_LINES));
+}
+
+/// R12 leaves out a thin subpath that goes out and back along a curve of the outline, and writes one that goes on from
+/// there.
+#[test]
+fn r12_omits_a_thin_subpath_along_a_curve_of_the_united_fill() {
+    let circle = shapes::ellipse(Rect::new(10.0, 10.0, 90.0, 90.0)).to_bezpath();
+    let curve = circle.segments().next().unwrap();
+    let (start, end) = (curve.start(), curve.end());
+    for (past, parts) in [(None, 1), (Some(end + 20.0 * (end - Point::new(50.0, 50.0)).normalize()), 2)] {
+        let mut bp = circle.clone();
+        bp.move_to(start);
+        bp.push(curve.as_path_el());
+        if let Some(past) = past {
+            bp.line_to(past);
+            bp.line_to(end);
+        }
+        bp.push(curve.reverse().as_path_el());
+        bp.close_path();
+        let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+        let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+        let drawn = kinds(&out);
+        assert_eq!(drawn.iter().filter(|k| ["POLYLINE", "LINE", "CIRCLE"].contains(&k.as_str())).count(), parts, "{past:?}: {drawn:?}");
+    }
+}
+
+/// An even-odd fill is not united, so R12 writes its lines whole.
+#[test]
+fn r12_writes_a_thin_subpath_of_an_even_odd_fill_whole() {
+    let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    bp.move_to((0.0, 30.0));
+    bp.line_to((100.0, 30.0));
+    let d = filled_doc(&bp, craft_geom::FillRule::EvenOdd);
+    let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+    let e = entities(&out);
+    let line = e.iter().find(|entity| kind(entity) == "LINE").unwrap();
+    assert_eq!((all(line, 10), all(line, 11)), (vec![0.0], vec![100.0]));
+}
+
+/// A line with more points than the search for its crossings takes is not cut, and a warning says so. A line
+/// apart from the square needs no cut.
+#[test]
+fn r12_reports_a_thin_subpath_that_is_too_complex_to_cut() {
+    let most = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS as u32;
+    for (segments, y, parts, warned) in [(200, 30.0, 2, false), (most + 1, 30.0, 1, true), (most + 1, 80.0, 1, false)] {
+        let mut bp = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+        bp.move_to((0.0, y));
+        (1..=segments).for_each(|i| bp.line_to((100.0 * f64::from(i) / f64::from(segments), y)));
+        let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+        let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+        assert_eq!(kinds(&out).iter().filter(|k| *k == "POLYLINE").count(), 1 + parts, "{segments} at {y}");
+        assert_eq!(art_warnings(&out).contains(&crate::scene::UNCUT_LINES), warned, "{segments} at {y}");
+    }
 }
 
 /// R12 keeps the line in the hole and omits the line in the filled ring.

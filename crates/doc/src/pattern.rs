@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
-use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
+use crate::appearance::{Appearance, AppearanceItem, FillLayer, LineCap, StrokeLayer};
 use crate::node::{MaskChange, Node, NodeId, NodeKind, Scaling, TransformedMasks};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
@@ -278,6 +278,11 @@ pub struct PatternDef {
     /// (the tile, or the period of a brick or hex tiling), dashed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_swatch_bounds: bool,
+    /// Art that shows the stand-in paint of [`Self::art`] as it was before a file's images of raster
+    /// effects took its place: images have no color to look up ([`Self::stand_in_paint`]). Only copies of
+    /// a document made for output have it, and it isn't saved.
+    #[serde(skip)]
+    pub stand_in_art: Option<Arc<Node>>,
 }
 
 /// `tile` with a side that has no length, as a level or upright line gives it, made 1 pt long around
@@ -323,7 +328,17 @@ impl PatternDef {
             dim_copies: 70.0,
             show_tile_edge: true,
             show_swatch_bounds: false,
+            stand_in_art: None,
         }
+    }
+    /// The roots of [`Self::art`] and [`Self::stand_in_art`] to visit when changing colors or
+    /// overprints, or looking for inks or colors.
+    pub fn color_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
+        self.art.iter().chain(&self.stand_in_art)
+    }
+    /// [`Self::color_roots`], for a change of the colors or overprints of both.
+    pub fn color_roots_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
+        self.art.iter_mut().chain(&mut self.stand_in_art)
     }
     pub fn width(&self) -> f64 {
         self.tile.width().max(1e-3)
@@ -594,10 +609,31 @@ impl PatternDef {
     /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In a
     /// document separated for one plate (`plate`), an overprinting item without a paint is one that
     /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
+    /// The art is [`Self::stand_in_art`] where the definition has one.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
-        let mut search = StandInSearch { plate, brushed, other: false, reshaped: false };
-        let first = self.art.iter().find_map(|a| search.object(a, None));
+        self.find_stand_in(StandInSearch { plate, brushed, keeps_gradients: false, other: false, reshaped: false })
+    }
+
+    /// What `search` finds in the art that [`Self::stand_in_paint`] searches.
+    fn find_stand_in(&self, mut search: StandInSearch) -> Option<StandIn> {
+        let first = self.stand_in_roots().iter().find_map(|a| search.object(a, None));
         first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
+    }
+
+    /// The art that [`Self::stand_in_paint`] searches.
+    fn stand_in_roots(&self) -> &[Arc<Node>] {
+        self.stand_in_art.as_ref().map_or(&self.art[..], std::slice::from_ref)
+    }
+
+    /// [`Self::stand_in_art`] for a copy of this definition whose art becomes images: with it, the copy has
+    /// the stand-in paint that this has, on each plate too. A gradient is kept whole for that, since the
+    /// plates it puts ink on depend on all of its stops. `None` for art whose color isn't looked up.
+    /// `brushed` is for [`Self::stand_in_paint`].
+    pub fn art_to_stand_in(&self, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<Arc<Node>> {
+        self.stand_in_art.clone().or_else(|| {
+            let search = StandInSearch { plate: false, brushed, keeps_gradients: true, other: false, reshaped: false };
+            self.find_stand_in(search).map(|found| Arc::new(found.art()))
+        })
     }
 
     /// Whether `tiles` copies of the tile's art hold at most [`MAX_TILE_WORK`] ([`art_size`]).
@@ -615,7 +651,7 @@ impl PatternDef {
     /// How many objects a search of the tile's art for its color looks at at most
     /// ([`Self::stand_in_paint`]), for callers that limit their work.
     pub fn stand_in_work(&self) -> usize {
-        self.art.iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
+        self.stand_in_roots().iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
     }
 
     /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
@@ -743,6 +779,24 @@ impl StandIn {
     pub fn plain(paint: Paint) -> Self {
         Self { paint, overprint: false, isolated: false, blend: BlendMode::Normal, row_blend: BlendMode::Normal, opacity: 1.0 }
     }
+
+    /// A square that [`PatternDef::stand_in_paint`] reads this from ([`PatternDef::stand_in_art`]).
+    fn art(mut self) -> Node {
+        if let Paint::Gradient(g) = &mut self.paint {
+            // Its first color shows alone: no hues between its stops mix a spot ink.
+            g.gradient.method = Default::default();
+        }
+        let mut fill = FillLayer::new(self.paint);
+        (fill.overprint, fill.blend, fill.opacity) = (self.overprint, self.row_blend, self.opacity);
+        let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+        let mut square = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+        square.isolate = self.isolated;
+        // The mode of an object that has one, or isolates its blending, counts instead of its fill's.
+        if self.isolated || self.blend != self.row_blend {
+            square.blend = self.blend;
+        }
+        square
+    }
 }
 
 /// The search for the first color a pattern's art shows, in paint order
@@ -750,6 +804,8 @@ impl StandIn {
 struct StandInSearch<'a> {
     plate: bool,
     brushed: &'a dyn Fn(&StrokeLayer) -> bool,
+    /// Whether the paint found for a gradient is the whole gradient, and not its first color.
+    keeps_gradients: bool,
     /// Whether art that has no color to give shows, such as a brushed stroke.
     other: bool,
     /// Whether effects of the object searched, or of one around it, can change its shape.
@@ -900,8 +956,13 @@ impl StandInSearch<'_> {
                 && Self::fits(n, i, reshaped, &brushed)
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
+        let keeps_gradients = self.keeps_gradients;
         for i in items.iter().filter(shows) {
             let shown = |paint: Paint, opacity: f32| {
+                let (paint, opacity) = match i.paint() {
+                    gradient @ Paint::Gradient(_) if keeps_gradients => (gradient.clone(), 1.0),
+                    _ => (paint, opacity),
+                };
                 let blend = i.blend();
                 Some(StandIn { paint, overprint: i.overprint(), isolated: false, blend, row_blend: blend, opacity: i.opacity() * opacity })
             };
@@ -3357,7 +3418,12 @@ impl RepeatSpec {
     /// it draws when the sources are drawn apart ([`Self::draws_sources_apart`]). An instance without an index
     /// draws all of them.
     pub fn transforms_by_source(&self, doc: Option<&Document>) -> Vec<(Affine, Option<usize>)> {
-        self.placed_instances(doc).into_iter().map(|instance| (instance.transform, instance.source)).collect()
+        self.first_transforms_by_source(doc, usize::MAX)
+    }
+
+    /// The first `most` of the [`Self::transforms_by_source`]. Only a Repeater lays out the others.
+    pub fn first_transforms_by_source(&self, doc: Option<&Document>, most: usize) -> Vec<(Affine, Option<usize>)> {
+        self.first_instances(doc, most).into_iter().map(|instance| (instance.transform, instance.source)).collect()
     }
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
@@ -6756,6 +6822,22 @@ mod tests {
         assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), once);
     }
 
+    /// Where the first copies of a grid go is found without placing the others.
+    #[test]
+    fn the_first_copies_of_a_grid_are_placed_alone() {
+        let doc = Document::new(200.0, 200.0);
+        let mut grid = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 5.0, 5.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (20, 30);
+        let all = grid.transforms_by_source(Some(&doc));
+        assert_eq!(all.len(), 600);
+        for (most, placed) in [(0, 0), (45, 45), (600, 600), (601, 600)] {
+            GENERATED_PLACEMENTS.set(0);
+            assert_eq!(grid.first_transforms_by_source(Some(&doc), most), all[..placed], "the first {most}");
+            assert_eq!(GENERATED_PLACEMENTS.get(), placed, "the first {most}");
+        }
+    }
+
     #[test]
     fn a_hex_grid_of_a_nested_repeat_has_the_box_of_the_copies_it_draws() {
         let doc = Document::new(200.0, 200.0);
@@ -8532,6 +8614,58 @@ mod tests {
             let found = PatternDef::new("p", vec![Arc::new(n)]).stand_in_paint(false, &|_| false).unwrap();
             assert_eq!((found.overprint, found.isolated), (true, isolated), "{case}");
         }
+    }
+
+    /// A definition whose art becomes an image keeps its stand-in paint, blended, overprinting and as
+    /// opaque as its art drew it. Art that paints nothing still paints nothing, and art without a color to
+    /// look up still gives none.
+    #[test]
+    fn a_pattern_whose_art_becomes_an_image_keeps_its_stand_in_paint() {
+        use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientPaint, GradientStop};
+        let im = crate::ImageObject {
+            key: "effect".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(im))));
+        let art = |paint: Paint, blend: BlendMode| {
+            let mut n = Node::clone(&sq(0.0, 0.0, 10.0));
+            n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+            let fill = n.appearance.fill_mut().unwrap();
+            (fill.blend, fill.opacity, fill.overprint) = (BlendMode::Darken, 0.5, true);
+            Node { blend, opacity: 0.5, ..n }
+        };
+        let isolated = |n: Node, blend: BlendMode| Node { isolate: true, blend, ..Node::group(NodeId(2), vec![Arc::new(n)]) };
+        let ink = Paint::Solid { color: Color::BLACK, swatch: Some("Ink".into()), tint: 0.5 };
+        let mix = GradientStop { opacity: 0.5, swatch: Some("Ink".into()), plates: Some([0.5; 4]), ..GradientStop::new(0.0, Color::BLACK) };
+        let stops = vec![GradientStop { opacity: 0.0, ..mix.clone() }, mix, GradientStop::new(1.0, Color::WHITE)];
+        let radial = GradientPaint::new(Gradient::new(GradientKind::Radial, stops.clone()));
+        let points = [0.0, 0.5].map(|opacity| FreeformPoint { opacity, ..FreeformPoint::new(Point::new(5.0, 5.0), Color::BLACK) }).to_vec();
+        let mut freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, stops));
+        freeform.freeform = Some(Freeform { points, ..Default::default() });
+        let gradient = |g: GradientPaint| Paint::Gradient(Box::new(g));
+        for (case, n) in [
+            ("a plain object", art(ink.clone(), BlendMode::Normal)),
+            ("a gradient whose first visible stop mixes inks", art(gradient(radial), BlendMode::Normal)),
+            ("a freeform gradient", art(gradient(freeform), BlendMode::Normal)),
+            ("an object with a mode of its own", art(ink.clone(), BlendMode::Multiply)),
+            ("an isolated group", isolated(art(ink.clone(), BlendMode::Multiply), BlendMode::Normal)),
+            ("an isolated group with a mode of its own", isolated(art(ink, BlendMode::Normal), BlendMode::Screen)),
+            ("art without a paint", art(Paint::None, BlendMode::Normal)),
+        ] {
+            let mut def = PatternDef::new("p", vec![Arc::new(n)]);
+            let found = def.stand_in_paint(false, &|_| false);
+            assert!(found.is_some(), "{case}");
+            def.stand_in_art = def.art_to_stand_in(&|_| false);
+            def.art = vec![image.clone()];
+            assert_eq!(def.stand_in_paint(false, &|_| false), found, "{case}");
+            assert_eq!(def.art_to_stand_in(&|_| false), def.stand_in_art, "{case}: images made of the image");
+        }
+        assert_eq!(PatternDef::new("p", vec![image]).art_to_stand_in(&|_| false), None);
     }
 
     /// A gradient's stand-in paint is its first visible stop, with the stop's swatch unless the stop

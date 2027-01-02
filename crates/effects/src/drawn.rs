@@ -33,10 +33,17 @@ pub fn art_draws(doc: &Document, n: &Node, clear_counts: bool, left: &mut usize,
     without_lobe_fallback(|| Drawn::new(doc, clear_counts, left, brush_art).node(n, true))
 }
 
-/// Does `item`, a fill or stroke of `n`, draw anything in `doc`? As [`art_draws`], art at 0% opacity
-/// not counted.
-pub(crate) fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
+/// Does `item`, a fill or stroke of `n`, draw anything in `doc`? Uses the shared budget `left` as
+/// in [`art_draws`] and skips art at 0% opacity.
+pub fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     without_lobe_fallback(|| Drawn::new(doc, false, left, brush_art).item(n, item))
+}
+
+/// Does `n` draw Crop Marks in `doc`? It draws none where it has no bounds for them to go around. Finding those
+/// measures the whole object, so all the objects in it come off `left`, as in [`art_draws`], and with fewer left
+/// it counts as drawing them.
+pub fn crop_marks_draw(doc: &Document, n: &Node, left: &mut usize) -> bool {
+    crate::has_crop_marks(n) && (!take(left, n.count_with_masks()) || without_lobe_fallback(|| crate::marks::has_marked_bounds(doc, n)))
 }
 
 /// The path a brush of path or compound path `n` draws along.
@@ -165,8 +172,7 @@ impl<'a> Drawn<'a> {
         if !self.take(1) || crate::raster_effects_draw(self.doc, n, false, self.left, &mut |_, _, _| None) {
             return true;
         }
-        // Finding what the marks go around measures the whole object.
-        if crate::has_crop_marks(n) && (!self.take(n.count_with_masks()) || crate::marks::has_marked_bounds(self.doc, n)) {
+        if crop_marks_draw(self.doc, n, self.left) {
             return true;
         }
         // A group's or layer's own fills and strokes paint the shapes of its members, unpainted ones too.

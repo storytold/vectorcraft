@@ -237,10 +237,14 @@ fn number_range(effect: Option<&str>, key: &str) -> Option<(f64, f64)> {
     })
 }
 
-/// Sets a field from another page. Numeric values use the same bounds as their rows.
+/// Sets a field from another page. Numeric values use the same bounds as their rows, and the custom shading color takes
+/// what its row takes.
 fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     if value.is_null() && key != "cap" {
         return set_dialog_field(fields, key, value);
+    }
+    if key == super::three_d_classic::SHADING_CUSTOM {
+        return super::three_d_classic::set_shading_custom(fields, key, value);
     }
     let effect = fields.text("__effect");
     if let Some(range) = number_range(effect, key) {

@@ -259,9 +259,22 @@ impl Carried {
     }
 }
 
+/// The clip group or clipping layer whose clipping path is the Live Paint group `target`, when one of
+/// `roots` comes into the group from outside it. An object made of a clipping path and other art is art
+/// ([`Document::mark_clipping_replacement`]), and as a clipping path the group would hide the art it takes
+/// in. A path that is in the group already, as one drawn in it in isolation mode, has gone into the clipping
+/// path.
+fn clip_given_up(d: &Document, target: NodeId, roots: &[NodeId]) -> Option<NodeId> {
+    let clip = d.parent_of(target)?;
+    let clips = d.node(clip)?.clips_by(d.node(target)?);
+    let comes_in = |r: &NodeId| d.ancestry(*r).is_some_and(|around| !around.contains(&target));
+    (clips && roots.iter().any(comes_in)).then_some(clip)
+}
+
 /// Add the other `roots` (back → front) to the first Live Paint group among them, which keeps its
 /// id, the paint of its faces and edges, and its own properties apart from the Gap Options, which
-/// are merged; returns (group, faces, edges). When the groups and paths hold no path outline
+/// are merged; returns (group, faces, edges). A clip whose clipping path that group is stops clipping when
+/// it takes art from outside ([`clip_given_up`]). When the groups and paths hold no path outline
 /// between them, `keep_empty` leaves the group with its paths in its sources group and no faces or
 /// edges; without it, that is an error.
 fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empty: bool) -> Result<(NodeId, usize, usize)> {
@@ -271,6 +284,7 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
         .find(|r| d.node(*r).is_some_and(is_live_paint))
         .ok_or_else(|| EngineError::Other("Live Paint Merge: select a Live Paint group and the paths to add".into()))?;
     check_live_paint_takes(d, roots)?;
+    let released = clip_given_up(d, target, roots);
     let old = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
     // The rows that join are children of the group already when Merge runs after a drag, and a joining
     // path named like a face or an edge is not one of the group's parts.
@@ -354,6 +368,9 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
         merged.put(d, target, vec![g])?;
         merged.finish(d)
     })?;
+    if let Some(clip) = released {
+        crate::cmd::object::release_clip(d, clip);
+    }
     sel.set([target]);
     Ok((target, nf, ne))
 }
@@ -471,7 +488,9 @@ fn shown_in_sources(d: &Document, parent: Option<NodeId>, g: NodeId) -> bool {
 /// that stay, and so are those of every Live Paint group that holds a changed group among its
 /// paths. Rows moved within one group's paths change no faces unless a shown row goes into or out
 /// of a hidden group there; rows moved among a group's own children change no faces. A group's
-/// sources group itself stays in the group.
+/// sources group itself stays in the group. A clip whose clipping path is the group the rows go into,
+/// or a Live Paint group that holds that group among its paths, is released when a row comes in from
+/// outside the clipping path.
 pub(crate) struct LivePaintMove {
     /// The Live Paint group the rows go into, and for each row whether it joins the group's paths.
     join: Option<(NodeId, Vec<bool>)>,
@@ -480,6 +499,8 @@ pub(crate) struct LivePaintMove {
     keep_sources: Option<(NodeId, NodeId)>,
     /// The Live Paint groups whose paths change.
     rebuild: Vec<NodeId>,
+    /// The clips released when rows from outside enter their clipping paths or the paths they hold.
+    released: Vec<NodeId>,
 }
 
 impl LivePaintMove {
@@ -522,6 +543,12 @@ impl LivePaintMove {
             Spot::In(g) if !entering.is_empty() => Some((g, from.iter().map(|f| *f != to).collect())),
             _ => None,
         };
+        let released = match to {
+            Spot::In(g) | Spot::Source(g) if !entering.is_empty() => {
+                std::iter::once(g).chain(enclosing_live_paints(d, g)).filter_map(|g| clip_given_up(d, g, &entering)).collect()
+            }
+            _ => vec![],
+        };
         if to != Spot::Outside {
             check_live_paint_takes(d, &entering)?;
         }
@@ -529,7 +556,7 @@ impl LivePaintMove {
             Spot::In(g) => d.node(g).and_then(b::sources).map(|s| (g, s.id)),
             _ => None,
         };
-        Ok(Self { join, keep_sources, rebuild })
+        Ok(Self { join, keep_sources, rebuild, released })
     }
 
     /// Whether rows join a Live Paint group, which makes the move a "Merge Live Paint" step.
@@ -553,6 +580,10 @@ impl LivePaintMove {
     pub(crate) fn finish(self, d: &mut Document, sel: &mut Selection, moved: &[NodeId]) -> Result<Vec<NodeId>> {
         if let Some((g, src)) = self.keep_sources {
             Self::keep_sources_first(d.children_mut(Some(g))?, src);
+        }
+        // Before the groups are made again: a clip among a group's paths cuts the paths it holds.
+        for clip in self.released {
+            crate::cmd::object::release_clip(d, clip);
         }
         if self.join.is_none() && self.rebuild.is_empty() {
             return Ok(moved.to_vec());

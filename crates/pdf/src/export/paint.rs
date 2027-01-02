@@ -969,7 +969,7 @@ impl Exporter<'_> {
 
     /// Is `c` a gray without ink that knocks out where the art around it overprints, such as a brush on an
     /// overprinting stroke? With Discard White Overprint, paper white does. As DeviceCMYK it would keep the
-    /// inks below it. In PDF/A every color knocks out.
+    /// inks below it. In PDF/A every gray sets the plates of the process inks as it is.
     fn knocks_out_white(&self, c: &Color) -> bool {
         matches!(*c, Color::Gray { k } if k <= 0.0)
             && self.doc.setup.discard_white_overprint
@@ -978,19 +978,26 @@ impl Exporter<'_> {
     }
 
     /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
-    /// out? The color it is written in would keep inks below it: `0 0 0 0 k` keeps all of them with the
-    /// overprint mode of the file, 0% of a spot ink the other ones, and a gray the spot inks. So it is written
-    /// as 0% of every plate. In an RGB file a white in process colors sets the process plates as it is, and in
-    /// PDF/A every color knocks out.
+    /// out? The color it is written in would keep inks below it. `0 0 0 0 k` keeps all of them with the
+    /// overprint mode of the file, and in PDF/A the spot inks. 0% of a spot ink keeps the other inks, and a
+    /// white in gray or RGB the spot inks. So it is written as 0% of every plate ([`Self::brush_white`]). A
+    /// file that blends in RGB can still write a CMYK white in CMYK, and a white in gray or RGB there sets
+    /// every plate of a document without spot inks as it is.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
-        let Paint::Solid { swatch, .. } = p else { return false };
+        let Paint::Solid { color, .. } = p else { return false };
         self.brush_overprints
             && self.doc.setup.discard_white_overprint
             && self.keeps_inks_below()
-            && self.out.standard != Standard::PdfA2b
-            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
-                || swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot)))
             && self.paper_white(p)
+            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+                || matches!(self.output_color(color), Color::Cmyk { .. })
+                || self.doc.swatches_iter().any(|s| s.spot))
+    }
+
+    /// The color of `p` where it is a white that knocks out in overprinting brush art
+    /// ([`Self::brush_white_knocks_out`]): 0% of every plate.
+    fn brush_white(&mut self, p: &Paint) -> Option<krilla::color::Color> {
+        self.brush_white_knocks_out(p).then(|| self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0))
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -2229,10 +2236,10 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
-            Paint::Solid { .. } if self.brush_white_knocks_out(p) => {
-                Some(self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0).into())
+            Paint::Solid { color: c, swatch, tint } => {
+                let white = self.brush_white(p);
+                Some(white.unwrap_or_else(|| self.solid(c, swatch.as_deref(), *tint)).into())
             }
-            Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 s.count_resources(1);
                 // PDF shadings omit intervals with matching offsets. Keep the outside colors
@@ -3048,7 +3055,8 @@ impl Exporter<'_> {
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, page, |ex, s| {
-                let paint = ex.stop_color(stop).into();
+                let white = ex.brush_white(&paint);
+                let paint = white.unwrap_or_else(|| ex.stop_color(stop)).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });

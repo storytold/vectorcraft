@@ -513,6 +513,128 @@ fn a_dialog_keeps_the_document_it_acts_on() {
     assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the dialog stays");
 }
 
+/// Opens a dialog about an update of the app with `open` and draws a frame with it.
+fn show_update_dialog(w: &mut Window, open: fn(&VectorcraftApp)) {
+    open(&w.app);
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert!(w.app.asking_dialog_open(), "the dialog is open");
+}
+
+/// Opens the notice about a new version of the app and draws a frame with it.
+fn show_update_notice(w: &mut Window) {
+    show_update_dialog(w, crate::updates_ui::show_prompt_for_test);
+}
+
+/// The notice about an update and the result of Check for Updates ask nothing about a document: behind them, other
+/// programs open a file and one that is open already, and save, export and close a document that is not in front. The
+/// dialog stays open.
+#[test]
+fn documents_open_save_and_close_behind_the_update_notice() {
+    for dialog in [crate::updates_ui::show_prompt_for_test as fn(&VectorcraftApp), crate::updates_ui::show_check_for_test] {
+        let mut w = Window::new();
+        let a = w.open("in/a.svg");
+        let drawn = w.drawn();
+        show_update_dialog(&mut w, dialog);
+        let path = w.folder.path().join("in/a.svg");
+        assert_eq!(crate::io::open_reporting(&mut w.app, &path.to_string_lossy()).unwrap(), Value::Null);
+        assert_eq!(w.app.opening.activate.len(), 1);
+        assert_eq!(w.front(), Some(drawn));
+        assert_eq!(w.open("in/a.svg"), a);
+        assert!(w.app.opening.activate.is_empty());
+        let b = w.open("in/b.svg");
+        for (event, name) in [(SAVE, "out/drawn.svg"), (EXPORT, "out/drawn.pdf")] {
+            let to = (codes::FILE_PARAM, w.file(name));
+            assert_eq!(w.ask(event, vec![(codes::DIRECT, by_id(drawn)), to]), Ok(None), "{name}");
+            assert!(w.folder.path().join(name).exists(), "{name}");
+        }
+        assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(drawn))]), Ok(None));
+        assert_eq!((w.uids(), w.front()), (vec![a, b], Some(b)));
+        assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the dialog stays");
+    }
+}
+
+/// A file of a document behind the front one that waits to be written is written for a command behind the notice, so
+/// the document closes.
+#[test]
+fn a_waiting_file_is_written_for_a_command_behind_the_update_notice() {
+    use crate::background::{Kind, Waits, queue_for};
+    let mut w = Window::new();
+    let uid = w.open("in/a.svg");
+    let front = w.open("in/b.svg");
+    show_update_notice(&mut w);
+    let exported = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran = exported.clone();
+    queue_for(&mut w.app, uid, Waits::Document, Kind::Export, String::new(), move |_| {
+        ran.set(true);
+        Ok(Value::Null)
+    });
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert!(!exported.get(), "the person's own work waits for the notice");
+    assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+    assert_eq!((w.uids(), exported.get()), (vec![front], true));
+}
+
+/// Any other dialog or window beside the notice still stops the commands, whether the dialog host holds it or not.
+#[test]
+fn a_dialog_beside_the_update_notice_stops_commands() {
+    type Opens = fn(&mut VectorcraftApp);
+    let beside: [(&str, Opens); _] = [
+        ("a question", |app| crate::dialogs::confirm::ask(app, "Really?", "", "file.close", json!({}))),
+        ("Preferences", |app| crate::prefs_dialog::open(app, None)),
+        ("Keyboard Shortcuts", |app| drop(app.run("edit.keyboardShortcuts", json!({})).unwrap())),
+        ("What's New", |app| drop(crate::whats_new::open(app).unwrap())),
+        ("the command palette", |app| app.ui.palette_open = true),
+    ];
+    for (what, open) in beside {
+        let mut w = Window::new();
+        let uid = w.drawn();
+        show_update_notice(&mut w);
+        open(&mut w.app);
+        let (file, target) = (w.file("in/a.svg"), w.file("out/drawn.svg"));
+        for (event, params) in [(OPEN, vec![(codes::DIRECT, file)]), (SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, target)])] {
+            let error = w.ask(event, params).unwrap_err();
+            assert!(error.message.contains("a dialog is open"), "{what}: {error:?}");
+        }
+        assert_eq!(w.uids(), [uid], "{what}");
+    }
+}
+
+/// A popup that stays open as the notice comes stops the commands too, before the notice shows over it and after: what it
+/// edits may belong to the front document.
+#[test]
+fn a_popup_open_with_the_update_notice_stops_commands() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+    let draw = |w: &mut Window, popup: bool| {
+        for _ in 0..3 {
+            crate::testing::part_frame(&mut w.app, &w.ctx, egui::RawInput::default(), |app, ui| {
+                app.tick(ui.ctx());
+                app.ui(ui);
+                if popup {
+                    let options = Popover::new("Options", Bind::given(true)).at_point(egui::pos2(100.0, 100.0)).stays_under_modal();
+                    options.show(ui, |ui, _| {
+                        Text::new("An option").show(ui);
+                    });
+                }
+            });
+        }
+    };
+    let mut w = Window::new();
+    draw(&mut w, true);
+    crate::updates_ui::show_prompt_for_test(&w.app);
+    for shown in [false, true] {
+        if shown {
+            draw(&mut w, true);
+        }
+        let file = w.file("in/a.svg");
+        let error = w.ask(OPEN, vec![(codes::DIRECT, file)]).unwrap_err();
+        assert!(error.message.contains("a dialog is open"), "the notice shows: {shown}, {error:?}");
+    }
+    draw(&mut w, false);
+    w.open("in/a.svg");
+}
+
 #[test]
 fn a_parameter_that_is_missing_value_does_nothing() {
     let mut w = Window::new();
@@ -976,6 +1098,41 @@ fn finish(w: &mut Window, answer: &Receiver<EventReply>) -> EventReply {
     panic!("no answer after 1000 passes")
 }
 
+/// An AppleScript command waits for its script's alert, which opens after the update notice closes.
+#[test]
+fn do_script_alert_waits_behind_the_update_notice() {
+    use crate::dialogs::script_run::ScriptNotice;
+
+    let mut w = Window::new();
+    show_update_notice(&mut w);
+    let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, text("alert('Ready'); vc.log('Answered');"))], Desc::Missing);
+    for _ in 0..1000 {
+        crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+        if w.app.session.script_dialog().is_some() {
+            break;
+        }
+    }
+    assert!(w.app.session.script_dialog().is_some());
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    let dialogs = w.app.dialogs().unwrap();
+    assert!(w.app.only_update_notice_open());
+    assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1);
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+
+    crate::updates_ui::close_dialogs_for_test(&mut w.app);
+    for _ in 0..1000 {
+        crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+        if dialogs.with(|host| host.is_open::<ScriptNotice>()) {
+            break;
+        }
+    }
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    assert!(dialogs.with(|host| host.confirm::<ScriptNotice>(&w.ctx)));
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert_eq!(finish(&mut w, &answer), Ok(Some(text("Answered"))));
+    assert!(!w.app.session.script_running());
+}
+
 #[test]
 fn do_script_answers_with_what_the_script_wrote_when_it_ends() {
     let mut w = Window::new();
@@ -1090,6 +1247,59 @@ fn a_script_whose_result_is_replaced_or_no_longer_allowed_gives_an_error() {
     let answer = start(&mut w);
     w.app.channel = None;
     assert_eq!(number(finish(&mut w, &answer)), -10004);
+}
+
+/// Turning Allow Agent Control off stops a script that an event started, also while it waits at a dialog of its own. What
+/// it drew is undone, and the event gets the error of a window that other programs may not use.
+#[test]
+fn a_running_script_stops_when_other_programs_may_no_longer_use_the_window() {
+    let mut w = Window::new();
+    w.app.agents = Some(Box::new(allowed_agents(None)));
+    w.drawn();
+    let objects = |w: &Window| w.app.session.active().unwrap().doc.node_count();
+    let before = objects(&w);
+    let source = "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5}); alert('drawn');";
+    let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, text(source))], Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    for _ in 0..1000 {
+        if w.app.session.script_dialog().is_some() {
+            break;
+        }
+        crate::script_runs::poll(&mut w.app);
+    }
+    assert!(w.app.session.script_dialog().is_some(), "the script waits at its alert");
+
+    w.app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    // The control channel of this window is the test's own, so the agents' link does not close it.
+    w.app.channel = None;
+    assert_eq!(number(finish(&mut w, &answer)), -10004);
+    assert!(!w.app.session.script_running());
+    assert_eq!(objects(&w), before, "what the script drew is undone");
+}
+
+/// While the app is not ready, a fixed number of events wait, and the ones that come after them get an error at once. A
+/// ready app runs every event that came.
+#[test]
+fn a_fixed_number_of_events_wait_for_the_app() {
+    let mut w = Window::new();
+    let name = || vec![(codes::DIRECT, property(codes::NAME, Desc::Missing))];
+    w.app.menus.set_behind(true);
+    let answers: Vec<_> = (0..MAX_WAITING + 2).map(|_| w.send(GET, name(), Desc::Missing)).collect();
+    poll(&mut w.app, &w.ctx);
+    let (waiting, refused) = answers.split_at(MAX_WAITING);
+    assert_eq!(refused.len(), 2);
+    for answer in refused {
+        assert_eq!(answer.try_recv(), Ok(Err(EventError::too_many())));
+    }
+    for answer in waiting {
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    }
+    w.app.menus.set_behind(false);
+    let more: Vec<_> = (0..MAX_WAITING + 2).map(|_| w.send(GET, name(), Desc::Missing)).collect();
+    poll(&mut w.app, &w.ctx);
+    for answer in waiting.iter().chain(&more) {
+        assert_eq!(answer.try_recv(), Ok(Ok(Some(text("VectorCraft")))));
+    }
 }
 
 #[test]

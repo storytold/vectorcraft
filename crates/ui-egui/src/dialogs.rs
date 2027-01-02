@@ -5,7 +5,7 @@ pub use vectorcraft_ui_dialogs::{
     circle_options, live_paint_bucket, live_paint_selection, pathfinder_options, save_brush_library, save_style_library, save_swatch_library,
     save_symbol_library, symbol_delete, three_point_arc_options,
 };
-pub(crate) use vectorcraft_ui_dialogs::{set_rules, simplify_slider, smooth_slider, tool_options};
+pub(crate) use vectorcraft_ui_dialogs::{row_color, set_rules, simplify_slider, smooth_slider, tool_options};
 
 pub mod action_batch {
     #[cfg(test)]

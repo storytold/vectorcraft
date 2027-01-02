@@ -3,7 +3,11 @@
 //! here once: with clipping (EMF), gradients other than contour become images clipped to what
 //! they paint and patterns become tiles clipped to the shape. Without clipping (WMF), clipped
 //! art is written whole and gradients and patterns as one colour. Contour gradients are written
-//! as one colour in both formats.
+//! as one colour in both formats. For a writer that can invert, opaque white art in Difference or
+//! Exclusion becomes an inversion of the art below it under the conditions in `docs/mcp.md`. All other
+//! art in a blending mode is written as it shows over nothing, with a warning.
+
+mod backdrop;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -14,15 +18,18 @@ use kurbo::PathEl;
 use vectorcraft_color::freeform::painted_box;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
-    PatternDef, StrokeLayer, SymbolBoxes,
+    PatternDef, StrokeLayer, SymbolBoxes, WidthProfile,
 };
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
 
 use craft_metafile::write::Image;
+
+use backdrop::{Backdrop, Device};
 
 /// How deep symbols, brush art and pattern tiles may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
@@ -42,12 +49,20 @@ const MAX_GRADIENT_PIXELS: usize = 64_000_000;
 const MAX_GRADIENT_RAMPS: usize = 8;
 /// Opacity at or above this is written as opaque.
 const OPAQUE: f32 = 0.998;
+const WHITE: [u8; 3] = [255; 3];
 
 const TRANSPARENCY: &str = "transparency is left out of paths: transparent fills and strokes are written opaque";
-const BLENDING: &str = "blending modes are left out";
-const MASKS: &str = "opacity masks are left out";
+/// The warning for art whose blending mode is left out, which is then drawn over what is below it. White art
+/// in Difference or Exclusion has it too where it is not written as an inversion ([`Scene::invert`]).
+pub(crate) const BLENDING: &str = "blending modes are left out";
+/// The warning for inversions ([`Op::Invert`]) written for a CMYK document, which blends its inks.
+pub(crate) const INK_INVERSIONS: &str =
+    "shapes that invert the art below them are written as inversions of its RGB colors: a CMYK document inverts each ink";
+/// The warning for art with an opacity mask that is turned on, which is written without the mask.
+pub(crate) const MASKS: &str = "opacity masks are left out";
 const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
-const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+/// The warning for art inside a clipping path, in a format that doesn't clip.
+pub(crate) const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average of their stops";
 const FLAT_CONTOUR_GRADIENTS: &str = "contour gradients in metafile output are converted to one colour, the average of their stops";
@@ -66,6 +81,9 @@ pub(crate) const SYMBOLS_LEFT_OUT: &str =
     "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
 /// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
 pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
+/// The least width of an inverted stroke in device units: a little over √2. The sides of an outline so wide
+/// never round to the same units, whichever way the stroke runs.
+const LEAST_INVERTED: f64 = std::f64::consts::SQRT_2 * (1.0 + 1e-6);
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
 const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
@@ -99,9 +117,25 @@ pub(crate) struct Pen {
     pub dash: Option<Dash>,
 }
 
-/// One object of a pattern's tile and the placement that maps it from the tile's own space into the
-/// space of what the pattern fills.
-type Tile<'t> = (Affine, &'t Node);
+impl Pen {
+    /// The stroke this pen draws, `width` points wide and without a paint.
+    pub fn layer(&self, width: f64) -> StrokeLayer {
+        let mut st = StrokeLayer::new(Paint::None, width);
+        st.cap = self.cap;
+        st.join = self.join;
+        st.miter_limit = self.miter;
+        st.dash = self.dash.clone();
+        st
+    }
+}
+
+/// The outline to invert in place of a stroke that is too thin to show as an inversion ([`Scene::widened`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Wide {
+    path: BezPath,
+    /// Whether the outline keeps lobes that are normally cut away ([`stroke::with_lobe_fallback`]).
+    lobes: bool,
+}
 
 /// One drawing operation, in document space.
 #[derive(Clone, Debug)]
@@ -112,10 +146,19 @@ pub(crate) enum Op {
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: a gradient's or pattern's one colour).
         paint: Option<Paint>,
+        wide: Option<Wide>,
     },
     Stroke {
         path: BezPath,
         pen: Pen,
+    },
+    /// The colors below the path, inverted: each RGB channel `d` becomes `255 - d`. Only writers that
+    /// can invert get these ([`Scene::with_inversions`]).
+    Invert {
+        /// The outline of the area in document space, including the outline of a stroke.
+        path: BezPath,
+        /// The fill rule that determines which parts of the outline are inverted.
+        rule: FillRule,
     },
     /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
     /// the formats that hold an unpainted path.
@@ -130,7 +173,8 @@ pub(crate) enum Op {
         opacity: f32,
     },
     /// What follows, up to the matching [`Op::Unclip`], is clipped to `path` (inside the clips
-    /// around it). Only formats with clipping get these.
+    /// around it). Formats with clipping get these, and writers that can invert, which leave them out if they
+    /// don't clip.
     Clip {
         path: BezPath,
         rule: FillRule,
@@ -139,10 +183,10 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    /// Is this a fill, a stroke or an unpainted path with a line or curve in it?
+    /// Is this a fill, a stroke, an inversion or an unpainted path with a line or curve in it?
     fn is_drawn_path(&self) -> bool {
         match self {
-            Op::Fill { path, .. } | Op::Stroke { path, .. } | Op::Unpainted { path } => path.segments().next().is_some(),
+            Op::Fill { path, .. } | Op::Stroke { path, .. } | Op::Invert { path, .. } | Op::Unpainted { path } => path.segments().next().is_some(),
             Op::Image { .. } | Op::Clip { .. } | Op::Unclip => false,
         }
     }
@@ -150,7 +194,13 @@ impl Op {
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
-            Op::Fill { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
+            Op::Fill { path, wide, .. } => {
+                path.apply_affine(m);
+                if let Some(wide) = wide {
+                    wide.path.apply_affine(m);
+                }
+            }
+            Op::Invert { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
             Op::Stroke { path, pen } => {
                 path.apply_affine(m);
                 let k = m.determinant().abs().sqrt();
@@ -163,6 +213,58 @@ impl Op {
             Op::Unclip => {}
         }
     }
+}
+
+/// Can `n` be see-through where its art is opaque? A mask and a raster effect can make it so, and so can a
+/// clear element of a knockout group, which cuts a hole in the others. The picture has none of these.
+fn fades(n: &Node) -> bool {
+    n.knockout == Knockout::On || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) || vectorcraft_effects::has_raster_effects(n)
+}
+
+/// Does white in `mode` invert the colors below it?
+fn white_inverts(mode: BlendMode) -> bool {
+    matches!(mode, BlendMode::Difference | BlendMode::Exclusion)
+}
+
+/// The area that `op` paints white, and its fill rule. A stroke is at least [`LEAST_INVERTED`] device units of
+/// `unit` points wide. Lobes that the area keeps are noted ([`stroke::note_lobe_fallback`]). `None` for an operation
+/// that paints another color or no area.
+fn white_area(op: &Op, unit: f64) -> Option<(BezPath, FillRule)> {
+    match op {
+        Op::Fill { rule, rgb: WHITE, wide: Some(wide), .. } => {
+            if wide.lobes {
+                stroke::note_lobe_fallback();
+            }
+            Some((wide.path.clone(), *rule))
+        }
+        Op::Fill { path, rule, rgb: WHITE, wide: None, .. } => Some((path.clone(), *rule)),
+        Op::Stroke { path, pen } if pen.rgb == WHITE && pen.width > 0.0 => {
+            let width = pen.width.max(LEAST_INVERTED * unit);
+            // As fine as the outline of a stroke that a PICT paints.
+            let area = stroke::line_outline(path, &pen.layer(width), width, unit / 4.0);
+            (!area.is_empty()).then_some((area, FillRule::NonZero))
+        }
+        _ => None,
+    }
+}
+
+/// The widest that a stroke with profile `p` is at one of the points of the profile, as a multiple of its weight.
+/// [`WidthProfile::widest`] can be more than the stroke reaches, as it counts the widest of each side.
+fn widest_point(p: &WidthProfile) -> f64 {
+    let at_points = p.points.iter().map(|&(_, left, right)| (left.max(0.0) + right.max(0.0)) / 2.0);
+    at_points.reduce(f64::max).unwrap_or(1.0)
+}
+
+/// The area that `parts` cover together, and its fill rule. `None` for no parts, and for parts too
+/// complex to unite.
+fn united(mut parts: Vec<(BezPath, FillRule)>) -> Option<(BezPath, FillRule)> {
+    if parts.len() < 2 {
+        return parts.pop();
+    }
+    let paths: Vec<(PathData, FillRule)> = parts.iter().map(|(path, rule)| (PathData::from_bezpath(path), *rule)).collect();
+    let shapes: Vec<(&PathData, FillRule)> = paths.iter().map(|(path, rule)| (path, *rule)).collect();
+    let area = craft_pathops::try_unite_all(&shapes).ok()?;
+    (!area.is_empty()).then(|| (area.to_bezpath(), FillRule::NonZero))
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
@@ -271,8 +373,23 @@ pub(crate) struct Scene<'a> {
     clips: bool,
     /// The writer outlines plain strokes at a minimum device width (PICT).
     outline_pen: bool,
+    /// For a writer that can invert what is below a path ([`Op::Invert`]): its device units, which the document
+    /// is mapped to.
+    inverts: Option<Device>,
     ops: Vec<Op>,
+    /// What lies under the current object in its transparency group.
+    backdrop: Backdrop,
+    /// Whether the current object is an element of a knockout group: it does not mix with the elements
+    /// below it.
+    knockout: bool,
+    /// Whether the current fill or stroke, its object or an object around that has a blending mode in which white
+    /// inverts ([`white_inverts`]).
+    inverting: bool,
     warnings: Vec<String>,
+    /// Counts each warning about a change in appearance, each object that [`fades`] and each stroke that is too thin
+    /// to invert ([`Self::widened`]). It counts repeated warnings and excludes clipping warnings. Clip operations
+    /// record the clipping.
+    changes: usize,
     /// Decoded images by key, the color they are written in ([`ImageColor::key`]), if a fill gives
     /// them one, and whether they show through the CMYK profile they embed (`None`: can't be
     /// decoded, left out).
@@ -333,8 +450,13 @@ impl<'a> Scene<'a> {
             drawn_space: Affine::IDENTITY,
             clips,
             outline_pen: false,
+            inverts: None,
             ops: vec![],
+            backdrop: Backdrop::default(),
+            knockout: false,
+            inverting: false,
             warnings: vec![],
+            changes: 0,
             images: HashMap::new(),
             brushes: Default::default(),
             brush_effects: if clips { Default::default() } else { vectorcraft_effects::BrushArtBaker::with_unclipped_slices() },
@@ -374,6 +496,16 @@ impl<'a> Scene<'a> {
         self
     }
 
+    /// The scene for a writer that can invert what is below a path ([`Op::Invert`]) and rounds the points of a
+    /// path to device units, `units` a point, counted from the top left corner of the region. The writer limits
+    /// each coordinate to `most` units on either side of that corner. The scene has the clips of the art
+    /// ([`Op::Clip`]) for a writer that doesn't clip too.
+    pub fn with_inversions(mut self, units: f64, most: f64) -> Self {
+        let to_dev = Affine::scale(units) * Affine::translate(-self.region.origin().to_vec2());
+        self.inverts = Some(Device { unit: 1.0 / units, to_dev, most });
+        self
+    }
+
     /// The scene with `px` pixels of gradient images to write in place of [`MAX_GRADIENT_PIXELS`].
     #[cfg(test)]
     pub fn with_gradient_pixels(mut self, px: usize) -> Self {
@@ -404,26 +536,45 @@ impl<'a> Scene<'a> {
 
     /// The operations (clipped to the region when the format clips) and the warnings.
     pub fn run(mut self) -> (Vec<Op>, Vec<String>) {
-        let doc = self.doc;
         if self.clips {
             self.ops.push(Op::Clip { path: self.region.to_path(0.1), rule: FillRule::NonZero });
         }
-        for l in &doc.layers {
-            self.layer(l);
-        }
+        self.walk_layers(|_| {});
         if self.clips {
             self.ops.push(Op::Unclip);
         }
         (self.ops, self.warnings)
     }
 
-    /// Writes top-level layer `l`. In a format that does not clip, the art of 9-sliced symbols has no
-    /// clipped cells, also in the art that live objects and type are written as.
-    fn layer(&mut self, l: &Node) {
+    /// Writes the top-level layers of the document in paint order, and calls `after_layer` after each. The
+    /// layers of an opacity mask and a pattern that are being edited are looked up once.
+    fn walk_layers(&mut self, mut after_layer: impl FnMut(&mut Self)) {
+        let doc = self.doc;
+        let knockout = doc.layers_in_knockout_page();
+        let edited = [doc.mask_edit.map(|edit| edit.layer), doc.pattern_edit.as_ref().map(|edit| edit.layer)]
+            .map(|id| id.filter(|id| doc.is_edited_apart(*id)));
+        for l in &doc.layers {
+            self.layer(l, knockout(l.id), edited.contains(&Some(l.id)));
+            after_layer(self);
+        }
+    }
+
+    /// Writes top-level layer `l`, whose objects knock each other out with `knockout`. In a format that does
+    /// not clip, the art of 9-sliced symbols has no clipped cells, also in the art that live objects and type
+    /// are written as. A layer that is `edited_apart` from the page does not mix with the other layers: its
+    /// art lies over none of theirs, and theirs over none of its art.
+    fn layer(&mut self, l: &Node, knockout: bool, edited_apart: bool) {
+        let first = self.ops.len();
+        self.knockout = knockout;
+        let page = edited_apart.then(|| std::mem::replace(&mut self.backdrop, Backdrop::starting_at(first)));
         if self.clips {
             self.node(l, false);
         } else {
             vectorcraft_effects::without_slice_clips(|| self.node(l, false));
+        }
+        if let Some(page) = page {
+            self.backdrop = page;
+            self.doubt(first);
         }
     }
 
@@ -431,12 +582,8 @@ impl<'a> Scene<'a> {
     /// whether paths of a group given to [`Self::with_groups`] were written. Unlike [`Scene::run`],
     /// nothing is clipped to the region.
     pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>, bool) {
-        let doc = self.doc;
-        let mut layers = Vec::with_capacity(doc.layers.len());
-        for l in &doc.layers {
-            self.layer(l);
-            layers.push(std::mem::take(&mut self.ops));
-        }
+        let mut layers = Vec::with_capacity(self.doc.layers.len());
+        self.walk_layers(|scene| layers.push(std::mem::take(&mut scene.ops)));
         (layers, self.warnings, self.group_written)
     }
 
@@ -445,6 +592,7 @@ impl<'a> Scene<'a> {
     }
 
     fn warn(&mut self, w: &str) {
+        self.changes += usize::from(w != CLIPPING && !keeps_look(w));
         if !self.warned(w) {
             self.warnings.push(w.to_string());
         }
@@ -486,11 +634,14 @@ impl<'a> Scene<'a> {
         if self.is_clear(n.opacity) {
             return;
         }
-        let (first, painted, cropped) = (self.ops.len(), self.painted, self.cropped);
+        let (first, painted, cropped, changes) = (self.ops.len(), self.painted, self.cropped, self.changes);
+        let around = self.start_art(n);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         let raster = self.raster;
         self.raster = raster || vectorcraft_effects::has_raster_effects(n);
+        let inverting = self.inverting;
+        self.inverting = inverting || white_inverts(n.blend);
         match &n.kind {
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
@@ -563,6 +714,8 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
+        self.inverting = inverting;
+        self.end_art(around);
         // The art of a symbol, a brush or a pattern (`nest`) is not the document's own group.
         if !self.group_written && self.nest == 0 && self.groups.contains(&n.id) {
             self.group_written = self.ops.get(first..).is_some_and(|ops| ops.iter().any(Op::is_drawn_path));
@@ -572,11 +725,43 @@ impl<'a> Scene<'a> {
         if !off || written {
             stroke::note_baked_lobe_fallback(n);
             stroke::note_baked_compound_lobe_fallback(n);
-            self.note_losses(n, written, self.cropped > cropped);
+            self.note_losses(n, (first, changes), written, self.cropped > cropped);
             self.note_group_losses(n, first, self.painted - painted);
         }
         if off && !written && self.cropped == cropped {
             self.count_cropped(n);
+        }
+    }
+
+    /// Does the art of `n` get a backdrop of its own? An isolated object does, and one with a blending mode,
+    /// one that [`fades`] and an element of a knockout group.
+    fn is_apart(&self, n: &Node) -> bool {
+        self.knockout || n.isolate || n.blend != BlendMode::Normal || fades(n)
+    }
+
+    /// Start the art of `n`. → what [`Self::end_art`] takes.
+    fn start_art(&mut self, n: &Node) -> (bool, Option<Backdrop>) {
+        let backdrop = self.is_apart(n).then(|| std::mem::replace(&mut self.backdrop, Backdrop::starting_at(self.ops.len())));
+        let inside = n.knockout.resolve(self.knockout);
+        (std::mem::replace(&mut self.knockout, inside), backdrop)
+    }
+
+    /// End the art of an object, with what [`Self::start_art`] gave for it.
+    fn end_art(&mut self, (knockout, backdrop): (bool, Option<Backdrop>)) {
+        self.knockout = knockout;
+        if let Some(backdrop) = backdrop {
+            self.backdrop = backdrop;
+        }
+    }
+
+    /// Leave the art of operations `first` on out of the backdrop: it looks different in the picture, and the
+    /// document may show through it.
+    fn doubt(&mut self, first: usize) {
+        if self.inverts.is_some()
+            && let Some((below, _)) = self.ops.split_at_checked(first)
+        {
+            self.backdrop.read(below);
+            self.backdrop.read_clips(&self.ops);
         }
     }
 
@@ -707,11 +892,15 @@ impl<'a> Scene<'a> {
         if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
-            if self.clips {
-                if let Some(c) = self.crop {
-                    let b = (self.placed * &path).bounding_box();
-                    self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
-                }
+            if self.clips
+                && let Some(c) = self.crop
+            {
+                let b = (self.placed * &path).bounding_box();
+                self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
+            }
+            // What lies under an inversion depends on the clips, also where the writer leaves them out.
+            let marked = self.clips || self.inverts.is_some();
+            if marked {
                 self.ops.push(Op::Clip { path, rule });
             }
             if let Some(f) = &paint.fill {
@@ -727,7 +916,7 @@ impl<'a> Scene<'a> {
                 stroke::note_lobe_fallback();
             }
             self.crop = outer_crop;
-            if self.clips {
+            if marked {
                 self.ops.push(Op::Unclip);
             }
         }
@@ -736,12 +925,63 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Write what operations `first` on hold, art in the blending mode `mode`, as an inversion where the
+    /// picture can show the mode so ([`Self::invert`]), and warn about what the picture shows differently.
+    /// `changes` is [`Self::changes`] before that art.
+    fn blend(&mut self, mode: BlendMode, first: usize, changes: usize) {
+        if mode == BlendMode::Normal {
+            return;
+        }
+        if !(white_inverts(mode) && self.invert(first, changes)) {
+            self.warn(BLENDING);
+        } else if self.doc.color_mode == ColorMode::Cmyk {
+            self.warn(INK_INVERSIONS);
+        }
+    }
+
+    /// Replace the art of operations `first` on with one inversion, inside the clips around all of it. Each of
+    /// its paths must be an opaque white fill or stroke that lies wholly over one opaque fill in the same
+    /// transparency group ([`Backdrop::covers`]). In a pattern's tile the art must be one filled path. →
+    /// whether the art is an inversion now.
+    fn invert(&mut self, first: usize, changes: usize) -> bool {
+        let Some(device) = self.inverts.filter(|_| !self.knockout && self.changes == changes) else { return false };
+        let Some(mut art) = self.ops.get(first..) else { return false };
+        let mut start = first;
+        while let [Op::Clip { .. }, inside @ .., Op::Unclip] = art {
+            start += 1;
+            art = inside;
+        }
+        if self.pattern_depth > 0 && !matches!(art, [Op::Fill { .. }]) {
+            return false;
+        }
+        let end = start + art.len();
+        let areas = || art.iter().map(|op| white_area(op, device.unit)).collect::<Option<Vec<_>>>();
+        let (Some(areas), lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(areas)) else { return false };
+        let below = &self.ops[..start];
+        self.backdrop.read(below);
+        // The art of a pattern's tile is in a space of its own.
+        let device = Device { to_dev: device.to_dev * self.placed, ..device };
+        if !art.iter().zip(&areas).all(|(op, (area, _))| self.backdrop.covers(below, op, area, &device)) {
+            return false;
+        }
+        let Some((path, rule)) = united(areas) else { return false };
+        if lobes {
+            stroke::note_lobe_fallback();
+        }
+        drop(self.ops.splice(start..end, [Op::Invert { path, rule }]));
+        true
+    }
+
     /// Warn about what a metafile can't hold in `n`'s look, `painted` being whether its art was
     /// written as anything: a look changes nothing in the picture without it, except a shadow or a
-    /// glow that reaches the region from art `cropped` off it.
-    fn note_losses(&mut self, n: &Node, painted: bool, cropped: bool) {
-        if painted && n.blend != BlendMode::Normal {
-            self.warn(BLENDING);
+    /// glow that reaches the region from art `cropped` off it. `first` and `changes` are as
+    /// [`Self::blend`] takes them.
+    fn note_losses(&mut self, n: &Node, (first, changes): (usize, usize), painted: bool, cropped: bool) {
+        // An inversion of the whole group would invert what its holes show.
+        self.changes += usize::from(n.knockout == Knockout::On);
+        let changed = self.changes > changes;
+        if painted {
+            self.blend(n.blend, first, changes);
         }
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
@@ -756,6 +996,10 @@ impl<'a> Scene<'a> {
                 self.warn(RASTER_FX);
             }
         }
+        self.changes += usize::from(fades(n));
+        if (changed || fades(n)) && self.is_apart(n) {
+            self.doubt(first);
+        }
     }
 
     /// Whether art at `opacity` (times the containers') draws nothing. It is left out, without a
@@ -764,9 +1008,11 @@ impl<'a> Scene<'a> {
         self.opacity * opacity <= 0.0
     }
 
-    /// Warn when a path paints at `opacity` (times the containers').
+    /// Warn when a path paints at `opacity` (times the containers') and may not be opaque: below [`OPAQUE`],
+    /// or at an opacity that is not a number.
     fn check_opacity(&mut self, opacity: f32) {
-        if self.opacity * opacity < OPAQUE {
+        let opacity = self.opacity * opacity;
+        if opacity.is_nan() || opacity < OPAQUE {
             self.warn(TRANSPARENCY);
         }
     }
@@ -782,29 +1028,29 @@ impl<'a> Scene<'a> {
             self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
+        let inverting = self.inverting;
         for item in &n.appearance.items {
-            let painted = self.painted;
-            let blend = match item {
+            self.inverting = inverting || white_inverts(item.blend());
+            let (first, painted, changes) = (self.ops.len(), self.painted, self.changes);
+            match item {
                 i if i.paint().is_none() || self.is_clear(i.opacity()) => continue,
                 AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
                     self.brush_stroke(bp, st);
-                    st.blend
                 }
                 _ if off => continue,
-                AppearanceItem::Fill(f) if f.visible => {
-                    self.fill(bp, rule, &f.paint, f.opacity, bounds);
-                    f.blend
-                }
-                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => {
-                    self.stroke(bp, rule, st, bounds);
-                    st.blend
-                }
+                AppearanceItem::Fill(f) if f.visible => self.fill(bp, rule, &f.paint, f.opacity, bounds),
+                AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && st.width.is_finite() => self.stroke(bp, rule, st, bounds),
                 _ => continue,
-            };
-            if blend != BlendMode::Normal && self.painted > painted {
-                self.warn(BLENDING);
+            }
+            let changed = self.changes > changes;
+            if self.painted > painted {
+                self.blend(item.blend(), first, changes);
+            }
+            if changed || matches!(item.paint(), Paint::Pattern { .. }) {
+                self.doubt(first);
             }
         }
+        self.inverting = inverting;
     }
 
     /// Fill `bp` with `paint` at `opacity`; `bounds` places a gradient that isn't placed.
@@ -844,14 +1090,10 @@ impl<'a> Scene<'a> {
                     return self.stand_in_fill(bp, rule, pattern, opacity, TILES_TOO_DETAILED);
                 }
                 self.tiles_left -= count;
-                let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
-                for o in offsets {
-                    let m = *xf * def.instance_xf(o);
-                    tiles.extend(shown_art(def).map(|art| (m, art)));
-                }
+                let tiles: Vec<Affine> = offsets.into_iter().map(|o| *xf * def.instance_xf(o)).collect();
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = (tiles_apart(def) && self.brush_art_in_tile(def)).then(|| shown_art(def).count());
+                let apart = tiles_apart(def) && self.brush_art_in_tile(def);
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
@@ -859,11 +1101,11 @@ impl<'a> Scene<'a> {
                 self.pattern_depth += 1;
                 let drawn = self.drawn_space;
                 self.drawn_space = def.drawn_space(self.placed * *xf, drawn);
-                let merged = if let Some(per_tile) = per_tile {
-                    self.try_merge_tiles(&tiles, per_tile)
+                let merged = if apart {
+                    self.try_merge_tiles(def, &tiles)
                 } else {
                     let whole = std::mem::replace(&mut self.whole_tiles, false);
-                    tiles.iter().for_each(|t| self.tile(*t));
+                    tiles.iter().for_each(|m| self.tile(def, *m));
                     self.whole_tiles = whole;
                     false
                 };
@@ -908,7 +1150,7 @@ impl<'a> Scene<'a> {
             self.warn(BLENDING);
         }
         self.check_opacity(opacity * found.opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint) });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: Some(found.paint), wide: None });
     }
 
     /// Whether the file has room for `count` tiles of `def`, placed by `paint_xf`
@@ -951,21 +1193,19 @@ impl<'a> Scene<'a> {
         shown_art(def).all(|art| vectorcraft_brush::reach_within(&self.brushed_symbols, art) <= 0.0 || inside(art))
     }
 
-    /// Try whole tiles first. If they cannot merge, or the symbols off the page took the room of
-    /// others, replay the visible parts with the original budgets and diagnostics.
-    fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
+    /// Try whole tiles of `def`, placed by `tiles`, first. If they cannot merge, or the symbols off the page
+    /// took the room of others, replay the visible parts with the original budgets and diagnostics.
+    fn try_merge_tiles(&mut self, def: &PatternDef, tiles: &[Affine]) -> bool {
         let (first, whole, left, work, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
-        let (symbol_nodes, symbols_left_out) = (self.symbol_nodes, self.symbols_left_out);
+        let (symbol_nodes, symbols_left_out, changes) = (self.symbol_nodes, self.symbols_left_out, self.changes);
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
             stroke::with_lobe_fallback(|| {
-                for (i, tile) in tiles.iter().enumerate() {
-                    if i.is_multiple_of(per_tile) {
-                        chunks.push(self.ops.len());
-                    }
-                    self.tile(*tile);
+                for m in tiles {
+                    chunks.push(self.ops.len());
+                    self.tile(def, *m);
                 }
             })
         });
@@ -982,20 +1222,24 @@ impl<'a> Scene<'a> {
         self.gradient_px_left = gradient_px;
         self.symbol_nodes = symbol_nodes;
         self.warnings.truncate(warned);
+        self.changes = changes;
         self.painted = painted;
-        tiles.iter().for_each(|t| self.tile(*t));
+        tiles.iter().for_each(|m| self.tile(def, *m));
         false
     }
 
-    /// Write one object of a pattern's tile. It is drawn in the space the tile's art is stored in
-    /// and what it wrote is then placed, as the canvas draws it: its strokes, dashes, brush art and
-    /// symbols take the pattern's scale with it.
-    fn tile(&mut self, (m, art): Tile<'_>) {
+    /// Write one tile of the pattern `def`. Its art is drawn in the space it is stored in and what that
+    /// wrote is then placed by `m`, as the canvas draws it: its strokes, dashes, brush art and symbols take
+    /// the pattern's scale with it. Its objects mix with each other alone.
+    fn tile(&mut self, def: &PatternDef, m: Affine) {
         let (region, placed) = (self.region, self.placed);
         self.region = m.inverse().transform_rect_bbox(region);
         self.placed = placed * m;
         let start = self.ops.len();
-        self.node(art, true);
+        let backdrop = std::mem::replace(&mut self.backdrop, Backdrop::starting_at(start));
+        let knockout = std::mem::take(&mut self.knockout);
+        shown_art(def).for_each(|art| self.node(art, true));
+        self.end_art((knockout, Some(backdrop)));
         self.ops.iter_mut().skip(start).for_each(|op| op.place(m));
         (self.region, self.placed) = (region, placed);
     }
@@ -1004,7 +1248,7 @@ impl<'a> Scene<'a> {
     fn flat_fill(&mut self, bp: &BezPath, rule: FillRule, paint: &Paint, opacity: f32) {
         let Some(rgb) = self.flat(paint) else { return };
         self.check_opacity(opacity);
-        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint) });
+        self.paint(Op::Fill { path: bp.clone(), rule, rgb, paint: solid(paint), wide: None });
     }
 
     /// One colour for a paint: a solid colour or the average of a gradient's stops. `None` for no
@@ -1101,6 +1345,26 @@ impl<'a> Scene<'a> {
         true
     }
 
+    /// Stroke `st` as it is inverted, when its outline is filled and too thin to show so: a white stroke that may be
+    /// inverted is at least [`LEAST_INVERTED`] device units wide at its widest point. In a tile that is stretched or
+    /// slanted, a thinner one has no one width on the page. It counts as a change, so it is not inverted.
+    fn widened(&mut self, st: &StrokeLayer) -> Option<StrokeLayer> {
+        let device = self.inverts.filter(|_| self.inverting && matches!(st.paint, Paint::Solid { .. }))?;
+        let least = LEAST_INVERTED * device.unit;
+        let widest = st.profile.as_ref().map_or(1.0, widest_point);
+        // The least that the tile widens a stroke in any direction.
+        let scale = self.placed.determinant().abs() / max_stretch(self.placed);
+        let too_thin = widest > 0.0 && st.width * widest * scale < least;
+        if !too_thin || self.flat(&st.paint) != Some(WHITE) {
+            return None;
+        }
+        let Some(scale) = stroke::placed_width_scale(self.placed) else {
+            self.changes += 1;
+            return None;
+        };
+        Some(StrokeLayer { width: least / (widest * scale), ..st.clone() })
+    }
+
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
         if self.brush_stroke(bp, st) {
             return;
@@ -1114,9 +1378,18 @@ impl<'a> Scene<'a> {
         let round = stroke::placed_width_scale(self.placed).is_some();
         let plain = round && if self.outline_pen { stroke::is_plain(st) } else { stroke::is_plain_along_placed(bp, st, self.placed) };
         if !plain || !flat_paint {
-            let region = stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, self.placed).to_bezpath();
+            let placed = self.placed;
+            let outline = |st: &StrokeLayer| stroke::outline_region_placed(&PathData::from_bezpath(bp), rule, st, placed).to_bezpath();
+            let region = outline(st);
             if !region.elements().is_empty() || !stroke::is_plain(st) || !flat_paint {
+                let at = self.ops.len();
                 self.fill(&region, FillRule::NonZero, &st.paint, st.opacity, st.paint_bounds(bounds));
+                if let Some(widened) = self.widened(st)
+                    && let Some(Op::Fill { wide, .. }) = self.ops.get_mut(at)
+                {
+                    let (path, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| outline(&widened)));
+                    *wide = Some(Wide { path, lobes });
+                }
                 return;
             }
             self.warn(STROKE_PEN);
@@ -1332,7 +1605,9 @@ fn painted_bounds(n: &Node) -> Option<Rect> {
 /// end) with fewer shapes, when every tile drew the same plain fills: each tile's clip is left out
 /// where what it clips lies inside it already, then the n-th fill of every tile becomes one path.
 /// The tiles don't overlap ([`tiles_apart`]), so the picture is the same. The outline of each tile is
-/// dropped once it is in its merged path. → whether they merged; `ops` is unchanged when they did not.
+/// dropped once it is in its merged path. The outlines to invert ([`Wide`]) are merged the same way, and
+/// one can reach past the clip by about a device unit. → whether they merged; `ops` is unchanged when they
+/// did not.
 fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let Some(&first) = starts.first() else { return false };
     let ends = starts.iter().skip(1).copied().chain([ops.len()]);
@@ -1345,7 +1620,7 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
         }
     }
     let look = |at: usize| match ops.get(at) {
-        Some(Op::Fill { rule, rgb, .. }) => Some((*rule, *rgb)),
+        Some(Op::Fill { rule, rgb, wide, .. }) => Some((*rule, *rgb, wide.is_some())),
         _ => None,
     };
     let Some((shape, rest)) = tiles.split_first() else { return false };
@@ -1356,11 +1631,17 @@ fn merge_tiles(ops: &mut Vec<Op>, starts: &[usize]) -> bool {
     let mut merged: Vec<Op> = Vec::with_capacity(shape.len());
     for tile in tiles {
         for (k, op) in ops.get_mut(tile).into_iter().flatten().enumerate() {
-            let Op::Fill { path, rule, rgb, .. } = op else { continue };
-            let path = std::mem::take(path);
+            let Op::Fill { path, rule, rgb, wide, .. } = op else { continue };
+            let (path, wide) = (std::mem::take(path), wide.take());
             match merged.get_mut(k) {
-                Some(Op::Fill { path: all, .. }) => all.extend(path),
-                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None }),
+                Some(Op::Fill { path: all, wide: all_wide, .. }) => {
+                    all.extend(path);
+                    if let (Some(all), Some(wide)) = (all_wide, wide) {
+                        all.path.extend(wide.path);
+                        all.lobes |= wide.lobes;
+                    }
+                }
+                _ => merged.push(Op::Fill { path, rule: *rule, rgb: *rgb, paint: None, wide }),
             }
         }
     }
@@ -1412,12 +1693,17 @@ fn convex_polygon(bp: &BezPath) -> Option<Vec<Point>> {
         return None;
     }
     let n = pts.len();
-    let turn = |i: usize| {
+    let sides = |i: usize| {
         let (a, b, c) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
-        (b - a).cross(c - b)
+        (b - a, c - b)
     };
-    let turns: Vec<f64> = (0..n).map(turn).collect();
+    let turns: Vec<f64> = (0..n).map(sides).map(|(u, v)| u.cross(v)).collect();
     if turns.iter().any(|t| !t.is_finite()) {
+        return None;
+    }
+    // A star turns one way too, but goes around more than once.
+    let around: f64 = (0..n).map(sides).map(|(u, v)| u.cross(v).atan2(u.dot(v))).sum();
+    if around.abs() > 3.0 * std::f64::consts::PI {
         return None;
     }
     if turns.iter().all(|t| *t >= -INSIDE_TOL) && turns.iter().any(|t| *t > INSIDE_TOL) {
@@ -1514,6 +1800,8 @@ mod merge_tests {
         two.extend(poly(&[(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)]));
         assert!(convex_polygon(&two).is_none(), "two figures");
         assert!(convex_polygon(&poly(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])).is_none(), "a line");
+        let star = [(50.0, 0.0), (79.0, 90.0), (2.0, 35.0), (98.0, 35.0), (21.0, 90.0)];
+        assert!(convex_polygon(&poly(&star)).is_none(), "a star, whose middle an even-odd fill leaves open");
     }
 
     /// Testing whether a clipping outline reaches the region reports no kept stroke lobes, whether
@@ -1538,11 +1826,21 @@ mod merge_tests {
     #[test]
     fn a_clip_that_cuts_its_fill_is_kept() {
         let clip = Op::Clip { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero };
-        let past =
-            Op::Fill { path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        let past = Op::Fill {
+            path: poly(&[(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]),
+            rule: FillRule::NonZero,
+            rgb: [255, 0, 0],
+            paint: None,
+            wide: None,
+        };
         assert!(plain_fills(&[clip.clone(), past, Op::Unclip]).is_none());
-        let within =
-            Op::Fill { path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None };
+        let within = Op::Fill {
+            path: poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+            rule: FillRule::NonZero,
+            rgb: [255, 0, 0],
+            paint: None,
+            wide: None,
+        };
         assert_eq!(plain_fills(&[clip, within, Op::Unclip]), Some(1..2));
     }
 
@@ -1551,7 +1849,7 @@ mod merge_tests {
     #[test]
     fn tiles_merge_without_a_copy_of_their_outlines() {
         let square = |x: f64| poly(&[(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)]);
-        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None };
+        let fill = |x: f64, red: u8| Op::Fill { path: square(x), rule: FillRule::NonZero, rgb: [red, 0, 0], paint: None, wide: None };
         let clip = |x: f64| Op::Clip { path: square(x), rule: FillRule::NonZero };
         let paths = |ops: &[Op]| -> Vec<BezPath> {
             let path = |op: &Op| if let Op::Fill { path, .. } = op { Some(path.clone()) } else { None };
@@ -1571,13 +1869,53 @@ mod merge_tests {
         assert_eq!(outline(&one), before, "the outline is the same memory");
 
         // Another color, another fill rule and another number of fills.
-        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None };
+        let even_odd = Op::Fill { path: square(20.0), rule: FillRule::EvenOdd, rgb: [1, 0, 0], paint: None, wide: None };
         for second in [vec![fill(20.0, 2)], vec![even_odd], vec![fill(20.0, 1), fill(40.0, 1)]] {
             let mut mixed = vec![fill(0.0, 1)];
             mixed.extend(second);
             let before = paths(&mixed);
             assert!(!merge_tiles(&mut mixed, &[0, 1]));
             assert_eq!(paths(&mixed), before);
+        }
+    }
+
+    /// The outlines to invert of tiles that merge are merged too, and one that kept its lobes counts for all.
+    /// A tile with such an outline and one without do not merge.
+    #[test]
+    fn tiles_merge_with_their_outlines_to_invert() {
+        let square = |x: f64, side: f64| poly(&[(x, 0.0), (x + side, 0.0), (x + side, side), (x, side)]);
+        let thin = |x: f64, lobes: Option<bool>| {
+            let wide = lobes.map(|lobes| Wide { path: square(x, 2.0), lobes });
+            Op::Fill { path: square(x, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide }
+        };
+        for lobes in [[false, false], [false, true], [true, false]] {
+            let mut ops = vec![thin(0.0, Some(lobes[0])), thin(20.0, Some(lobes[1]))];
+            assert!(merge_tiles(&mut ops, &[0, 1]));
+            let [Op::Fill { path, wide: Some(wide), .. }] = ops.as_slice() else { panic!("{ops:?}") };
+            let both = |side: f64| -> BezPath { square(0.0, side).into_iter().chain(square(20.0, side)).collect() };
+            assert_eq!((path, &wide.path, wide.lobes), (&both(1.0), &both(2.0), lobes.contains(&true)));
+        }
+        let mut mixed = vec![thin(0.0, Some(false)), thin(20.0, None)];
+        assert!(!merge_tiles(&mut mixed, &[0, 1]) && mixed.len() == 2, "{mixed:?}");
+    }
+
+    /// An inversion by an outline that kept its lobes reports them. A stroke that stays white is not drawn by that
+    /// outline.
+    #[test]
+    fn the_lobes_of_an_outline_to_invert_are_reported_with_its_inversion() {
+        let doc = Document::new_with_mode(100.0, 100.0, ColorMode::Rgb);
+        let square = |from: f64, side: f64| poly(&[(from, from), (from + side, from), (from + side, from + side), (from, from + side)]);
+        for (below, lobes) in [(true, true), (true, false), (false, true)] {
+            let mut scene = Scene::new(&doc, doc.artboards[0].rect, true).with_inversions(16.0, f64::INFINITY);
+            if below {
+                scene.ops.push(Op::Fill { path: square(0.0, 100.0), rule: FillRule::NonZero, rgb: [255, 0, 0], paint: None, wide: None });
+            }
+            let first = scene.ops.len();
+            let wide = Some(Wide { path: square(40.0, 2.0), lobes });
+            scene.ops.push(Op::Fill { path: square(40.0, 1.0), rule: FillRule::NonZero, rgb: WHITE, paint: None, wide });
+            let ((), reported) = stroke::with_lobe_fallback(|| scene.blend(BlendMode::Difference, first, 0));
+            let inverted = matches!(scene.ops.last(), Some(Op::Invert { path, .. }) if *path == square(40.0, 2.0));
+            assert_eq!((inverted, reported), (below, below && lobes), "{below}, {lobes}: {:?}", scene.ops);
         }
     }
 }

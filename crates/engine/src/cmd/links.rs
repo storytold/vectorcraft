@@ -643,7 +643,7 @@ pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Documen
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let mut art = StoredArt::read(d);
     if art.is_empty() {
         return f(d);
     }
@@ -1577,6 +1577,17 @@ fn output_file_stamp(_: &str) -> Option<OutputFileStamp> {
 
 thread_local! {
     static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The files that [`OutputFiles::capture`] is capturing on this thread, for the work an export hands to
+/// another thread.
+pub(in crate::cmd) fn captured_output_files() -> Option<OutputFiles> {
+    OUTPUT_FILES.with_borrow(|files| files.clone())
+}
+
+/// Sets the files that [`OutputFiles::capture`] is capturing on this thread ([`captured_output_files`]).
+pub(in crate::cmd) fn set_captured_output_files(files: Option<OutputFiles>) {
+    OUTPUT_FILES.replace(files);
 }
 
 impl OutputFiles {
@@ -4063,9 +4074,9 @@ pub(crate) fn script_hidden(f: &str, doc_path: Option<&str>) -> bool {
 }
 
 /// Is the file `path` (a link of the document saved at `doc_path`) one the caller asking now may
-/// not be shown? Only a path [`path_shown`] does not allow; a URL is not a file and is shown as it is.
+/// not be shown? Only a path [`path_shown`] does not allow; a URL ([`is_url`]) is not a file and is shown as it is.
 pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
-    !path_shown(path, doc_path) && !matches!(fileio::document_path(path, doc_path), Err(craft_docpath::Refused::Url))
+    !path_shown(path, doc_path) && !is_url(path)
 }
 
 /// Is `link`, a file a document links as a request gives it, a URL and not a file, on every system? A
@@ -4472,10 +4483,11 @@ pub(crate) fn names_hidden_file(d: &Document, base: LinkBase) -> bool {
     found
 }
 
-/// The linked JavaScript file `f` of the open document `st` as a reply to the caller asking now
-/// may name it: as it is, or by its file name alone where [`script_hidden`] says so.
-pub fn shown_script<'a>(st: &crate::DocState, f: &'a str) -> Cow<'a, str> {
-    if script_hidden(f, LinkBase::of(st).doc) { Cow::Owned(LinkInfo::new(f).name().to_string()) } else { Cow::Borrowed(f) }
+/// The linked JavaScript file `f` of the open document `st`, or of a document that is no longer open (`None`), as a
+/// reply to the caller asking now may name it: as it is, or by its file name alone where [`script_hidden`] says so.
+pub fn shown_script<'a>(st: Option<&crate::DocState>, f: &'a str) -> Cow<'a, str> {
+    let doc_path = st.and_then(|st| LinkBase::of(st).doc);
+    if script_hidden(f, doc_path) { Cow::Owned(LinkInfo::new(f).name().to_string()) } else { Cow::Borrowed(f) }
 }
 
 /// `row[key] = path` when [`path_shown`] says so; otherwise `row` has no `key`.
@@ -8215,6 +8227,21 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
+
+    /// A caller that may read no file sees a linked script by its file name, also where the path starts with a disk's
+    /// name, and with no document open. A URL stays as it is.
+    #[test]
+    fn a_linked_script_on_a_named_disk_is_shown_by_its_file_name() {
+        let none = crate::file_access::AutomationRoots::none();
+        crate::file_access::confine(Some(&none), || {
+            for path in ["Studio:/Clients/menu.js", "Studio:Clients:menu.js", "Studio:Clients/menu.js", "/Clients/menu.js"] {
+                assert_eq!(shown_script(None, path), "menu.js", "{path}");
+            }
+            for url in ["https://example.com/lib/menu.js", "data:text/javascript,go()"] {
+                assert_eq!(shown_script(None, url), url);
+            }
+        });
+    }
 
     /// SVG Tiny 1.2 has no opacity masks. An object with a raster effect in a Repeat that a symbol holds
     /// becomes an image, made through its mask, with and without an effect around the instance that makes the

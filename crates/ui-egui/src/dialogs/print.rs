@@ -3034,6 +3034,7 @@ mod plate_cache_tests {
 
     #[test]
     fn print_dialog_rebuilds_sheet_textures_after_save_as() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let dir = vectorcraft_testkit::TempDir::new("print-dialog-save-as");
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
         let (source, saved) = super::super::tests_print::linked_print_document(&mut app, &dir);
@@ -3340,6 +3341,7 @@ mod plate_cache_tests {
 
     #[test]
     fn print_dialog_refreshes_when_linked_art_changes() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let dir = vectorcraft_testkit::TempDir::new("print-dialog-link-refresh");
         let (mut app, mut open, alternate, bytes) = linked_print_preview_fixture(&dir);
         let st = app.session.active().unwrap();

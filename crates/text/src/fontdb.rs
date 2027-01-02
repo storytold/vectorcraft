@@ -25,6 +25,7 @@ mod candidates;
 mod composite;
 mod css_face;
 mod db;
+mod demand;
 mod dirs;
 mod document;
 mod face;
@@ -182,6 +183,9 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The faces a web build serves for documents on demand, and the ones type asked for
+    /// ([`demand`]). `None` in a build that serves none.
+    demand: Option<Mutex<demand::DemandFaces>>,
     /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
     /// ([`type1`]): those its scan reads when it was made for tests or with
     /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].

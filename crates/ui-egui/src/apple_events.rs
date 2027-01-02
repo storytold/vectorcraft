@@ -148,6 +148,11 @@ impl EventError {
         Self::new(-10000, message)
     }
 
+    /// [`Self::failed`] for a command that came while [`MAX_WAITING`] others waited.
+    fn too_many() -> Self {
+        Self::failed(format!("The command did not run, because {MAX_WAITING} commands that came before it still wait. Send it again later."))
+    }
+
     /// `errAECoercionFail`: a value is of the wrong type.
     pub fn wrong_type(message: impl Into<String>) -> Self {
         Self::new(-1700, message)
@@ -205,6 +210,9 @@ impl EventRequest {
 /// How long after its arrival an event may still start.
 const WAIT: Duration = Duration::from_secs(60);
 
+/// How many events wait at most while the app is not ready to run them.
+const MAX_WAITING: usize = 100;
+
 /// The events the app takes and those it has not answered yet.
 #[derive(Default)]
 pub(crate) struct AppleEvents {
@@ -214,6 +222,17 @@ pub(crate) struct AppleEvents {
     held: VecDeque<EventRequest>,
     /// The answer of `do script`, held until its run ends.
     script: Option<ScriptWait>,
+}
+
+impl AppleEvents {
+    /// Keeps `first` waiting before the events that came after it, and answers those past [`MAX_WAITING`], the newest,
+    /// with an error.
+    fn keep_waiting(&mut self, first: EventRequest) {
+        self.held.push_front(first);
+        for request in self.held.drain(self.held.len().min(MAX_WAITING)..) {
+            let _ = request.reply.send(Err(EventError::too_many()));
+        }
+    }
 }
 
 struct ScriptWait {
@@ -268,7 +287,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || (app.menus.behind() && !app.viewport_hidden(ctx))
             || app.any_file_work_waits(ctx)
         {
-            app.apple_events.held.push_front(request);
+            app.apple_events.keep_waiting(request);
             ctx.request_repaint();
             return;
         }
@@ -313,7 +332,7 @@ fn access(app: &VectorcraftApp) -> Access {
         return Access::Open;
     }
     let agents = app.agents.as_deref();
-    let Some(agents) = agents.filter(|agents| agents.allowed() && agents.settings().allow_agent_control) else {
+    let Some(agents) = agents.filter(|agents| agents.lets_control()) else {
         return Access::Refused(EventError::not_allowed(agents));
     };
     let status = agents.status();
@@ -773,10 +792,11 @@ fn refuse_during_script(app: &VectorcraftApp) -> Result<(), EventError> {
     if app.session.script_running() { Err(EventError::failed(EngineError::Busy.to_string())) } else { Ok(()) }
 }
 
-/// Refuses to change or close the front document while a script, a dialog or a drag acts on it.
+/// Refuses to change or close the front document while a script, a dialog or a drag acts on it. The dialogs about the
+/// app's own update act on none.
 fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
     refuse_during_script(app)?;
-    if opening::may_switch(app) {
+    if opening::may_switch_for_automation(app) {
         return Ok(());
     }
     Err(EventError::failed("VectorCraft cannot open, change to or close a document while a dialog is open or a drag goes on."))
@@ -788,7 +808,7 @@ fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
 fn refuse_unfinished(app: &VectorcraftApp) -> Result<(), EventError> {
     refuse_during_script(app)?;
     let dragging = app.session.active().is_some_and(|doc| doc.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
-    if dragging || app.asking_dialog_open() {
+    if dragging || app.dialog_stops_automation() {
         return Err(EventError::failed("VectorCraft cannot write a document while a dialog is open or a drag goes on."));
     }
     Ok(())

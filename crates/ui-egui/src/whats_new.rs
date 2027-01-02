@@ -47,6 +47,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(json!({"open": true}))
 }
 
+/// Whether the list is open.
+pub(crate) fn is_open(app: &VectorcraftApp) -> bool {
+    app.whats_new.open
+}
+
 /// The entries, for the list and for a [`craft::ui::patterns::whats_new::WhatsNewButton`].
 pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
     let now = MadeFor {

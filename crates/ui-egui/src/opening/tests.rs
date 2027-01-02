@@ -112,6 +112,36 @@ fn canceling_files_picked_together_discards_the_whole_batch() {
     });
 }
 
+/// A request of automation opens its files while the notice about an update is open. A person's reads and picks
+/// wait until the notice closes, including files the person picks for a request.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_a_requests_files_open_behind_the_update_notice() {
+    use crate::file_asks::as_automated;
+    let paths = |app: &VectorcraftApp| app.session.documents().iter().filter_map(|d| d.path.clone()).collect::<Vec<_>>();
+    with_threads(|| {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.services.read = Some(Box::new(|_: &str| Ok(bytes("Picked"))));
+        crate::updates_ui::show_prompt_for_test(&app);
+        as_automated(&mut app, true, |app| {
+            queue(app, ["/art/first.vectorcraft", "/art/second.vectorcraft"].map(|path| (path.into(), None)));
+            start(app, "/art/person.vectorcraft", bytes("Person"));
+        });
+        app.with_request_origin(|app| start(app, "/art/third.vectorcraft", bytes("Third"))).unwrap();
+        open_ready(&mut app);
+        assert_eq!(paths(&app), ["/art/third.vectorcraft"]);
+        assert_eq!(app.opening.queued.len(), 2);
+
+        crate::updates_ui::close_dialogs_for_test(&mut app);
+        poll(&mut app);
+        assert_eq!(paths(&app), ["/art/third.vectorcraft", "/art/person.vectorcraft"]);
+        open_ready(&mut app);
+        assert_eq!(paths(&app)[2..], ["/art/first.vectorcraft"]);
+        open_ready(&mut app);
+        assert_eq!(paths(&app)[2..], ["/art/first.vectorcraft", "/art/second.vectorcraft"]);
+    });
+}
+
 /// Text options deferred behind the previous file's progress must settle before another file
 /// starts. A later read error keeps its own message and does not discard the remaining file.
 #[test]
@@ -690,6 +720,31 @@ fn a_read_sent_back_to_a_job_waits_for_the_next_frame() {
         poll(&mut app);
         assert!(app.opening.pending.is_empty());
         assert_eq!(app.session.documents().len(), 1);
+    });
+}
+
+/// An automation request's image opens beside the update notice after a color policy change sends it back to a worker.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_automated_read_sent_back_to_a_job_opens_beside_the_update_notice() {
+    if !crate::testing::in_own_process("opening::tests::an_automated_read_sent_back_to_a_job_opens_beside_the_update_notice") {
+        return;
+    }
+    with_threads(|| {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.run("edit.colorSettings", json!({"rgb": vectorcraft_color::cms::SRGB, "rgbPolicy": "convert"})).unwrap();
+        app.with_request_origin(|app| start(app, "/art/Wide.png", crate::placing::tests::wide_gamut_png())).unwrap();
+        app.run("edit.colorSettings", json!({"rgbPolicy": "off"})).unwrap();
+        crate::updates_ui::show_prompt_for_test(&app);
+
+        poll(&mut app);
+        assert_eq!(app.opening.pending.len(), 1);
+        assert!(app.session.documents().is_empty());
+        poll(&mut app);
+        assert_eq!(app.session.documents().len(), 1);
+        assert!(app.opening.pending.is_empty());
+        assert_eq!(open_dialogs(&app).len(), 1);
     });
 }
 

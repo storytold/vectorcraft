@@ -279,8 +279,8 @@ pub(super) fn symbol_objects(doc: &Document) -> HashMap<NodeId, &Node> {
 }
 
 /// What each text slot in `art` (a symbol's) takes: the type the text document `texts` makes of
-/// its story in the symbol's space, an empty frame for a blank story in an area frame or on a path,
-/// and nothing for a blank story of point type. The type is made at the art's scale (`space`), as
+/// its story in the symbol's space, an empty frame for a story that draws nothing in an area frame or
+/// on a path, and nothing for such point type. The type is made at the art's scale (`space`), as
 /// the layers' type is at theirs, and `bind` sets it in the fonts the file's PDF part
 /// carries for it. The slots come with what they take. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
@@ -420,9 +420,9 @@ pub(super) fn symbol_type_made(
 }
 
 /// The boxes in a symbol's space of the text slots `infos` of its art that show, by the slots' ids: where
-/// their type draws, including glyphs along a path, and their frame when available. Blank point type
-/// has no box. The slots count against `budget` unless already `charged`. Gives `None` when the text
-/// document doesn't say where one draws, and an error when the slots would exceed `budget`.
+/// their type draws, including glyphs along a path, and their frame when available. Point type that
+/// draws nothing has no box. The slots count against `budget` unless already `charged`. Gives `None`
+/// when the text document doesn't say where one draws, and an error when the slots would exceed `budget`.
 fn slot_boxes(
     mut infos: Vec<SlotInfo>,
     read: &mut StoryReads<'_>,
@@ -516,8 +516,8 @@ impl SlotPaint {
     }
 
     /// Does one of the looks paint the type of `story`?
-    fn paints(&self, story: &Story) -> bool {
-        self.any || (self.fills && story.is_filled()) || (self.strokes && story.is_stroked())
+    fn paints(&self, story: &Story, own_data: bool) -> bool {
+        self.any || (self.fills && story.is_filled(own_data)) || (self.strokes && story.is_stroked(own_data))
     }
 }
 
@@ -540,9 +540,9 @@ fn painted_slots(art: &Node, looks: &HashSet<Look>) -> HashMap<NodeId, SlotPaint
 }
 
 /// The names of the symbols the page draws with a slot that an instance shows, as its overrides leave it
-/// ([`Look`]), and whose story is nonblank, missing, or over budget.
-fn showing_type(doc: &Document, waiting: &Waiting<'_>, read: &mut StoryReads<'_>, frames: &Frames) -> BTreeSet<String> {
-    let shown = shown_symbols(doc, waiting);
+/// ([`Look`]), and whose story has outlines ([`Story::has_outlines`]), is missing, or is over budget.
+fn showing_type(doc: &Document, source: &SymbolSource<'_>, read: &mut StoryReads<'_>) -> BTreeSet<String> {
+    let shown = shown_symbols(doc, &source.waiting);
     let mut budget = MAX_TEXT;
     let mut names = BTreeSet::new();
     for symbol in &doc.symbols {
@@ -555,10 +555,13 @@ fn showing_type(doc: &Document, waiting: &Waiting<'_>, read: &mut StoryReads<'_>
         collect_slots(std::slice::from_ref(&symbol.art), true, &mut infos);
         infos.retain(|i| slots.contains_key(&i.id));
         let draws = |(info, story): (&SlotInfo, &Option<Arc<Story>>)| {
-            story.as_ref().is_none_or(|story| !story.is_blank() && slots.get(&info.id).is_none_or(|slot| slot.paints(story)))
+            story.as_ref().is_none_or(|story| {
+                let painted = || slots.get(&info.id).is_none_or(|slot| slot.paints(story, source.own_data));
+                story.has_outlines(source.own_data) && painted()
+            })
         };
         if infos.iter().any(|i| read.size(i).is_none())
-            || charge(&infos, read, frames, &mut budget).is_err()
+            || charge(&infos, read, source.space.frames, &mut budget).is_err()
             || infos.iter().zip(&read.stories(&infos)).any(draws)
         {
             names.insert(symbol.name.clone());
@@ -641,7 +644,7 @@ fn fill_symbol_type(
         let mut empty = 0;
         fill_slots(doc, &mut nodes, &mut content.into_iter(), names, &mut empty, &mut made, &mut vec![], &mut filled)?;
         frames_join_slots(framed, &mut filled);
-        // The symbol's art was its one text object, of a blank story of point type: nothing is left of it.
+        // A symbol whose only art is point type that draws nothing comes in empty.
         let art = match nodes.pop() {
             Some(one) if nodes.is_empty() => one,
             last => Arc::new(Node::group(doc.alloc_id(), nodes.into_iter().chain(last).collect())),
@@ -771,6 +774,8 @@ pub(super) struct SymbolSource<'a> {
     pub(super) names: &'a HashMap<NodeId, String>,
     /// Does type that shows come in as outlines, which only the page has?
     pub(super) outlined: bool,
+    /// Is the file's editing data VectorCraft's own?
+    pub(super) own_data: bool,
     pub(super) waiting: Waiting<'a>,
 }
 
@@ -795,7 +800,7 @@ pub(super) fn take_symbol_type(
     }
     let place = !shown.is_empty() || !hidden.is_empty();
     let mut budget = MAX_TEXT;
-    let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.space.frames) } else { BTreeSet::new() };
+    let outlined = if source.outlined { showing_type(doc, source, read) } else { BTreeSet::new() };
     let room = read.paint_room();
     let Plan { made: mut planned, unmade, charged } =
         plan_symbol_type(&doc.symbols, read, source.space, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;

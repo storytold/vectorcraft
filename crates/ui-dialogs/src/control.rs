@@ -4,13 +4,15 @@ use serde_json::Value;
 use vectorcraft_engine::cmd::ParamsPlace;
 
 /// The place of member `key`, holding `v`, of an object at `place`, and whether it names a file or a folder
-/// there ([`ParamsPlace::member`]). `field` is the object's `field` string: the `value` of a dialog field
-/// (`{field, value}`, `ui.dialog.set`) is read as the param that field names. Where keys are names
+/// there ([`ParamsPlace::member`]). `field` is what the object says its `value` is ([`value_name`]): the `value` of a
+/// dialog field (`{field, value}`, `ui.dialog.set`) is read as the param that field names, and the `value` of
+/// `prefs.set` as the preference its `key` names. Where keys are names
 /// ([`ParamsPlace::holds_names`]: external references in `xrefPaths`, a data set's variables), `field`
 /// and `value` are names as any other key is. A URL names no file where one
 /// is taken as well as a file ([`ParamsPlace::takes_web_link`]), the JavaScript Files dialog's `file` too.
 /// A dialog field of [`DIALOG_PATHS`] and a folder preference's
-/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]) name a file or a folder too.
+/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]), also among the `values` of `prefs.set`, name a file or a
+/// folder too.
 pub fn path_member(place: ParamsPlace, field: Option<&str>, key: &str, v: &Value, carried: Option<ParamsPlace>) -> (ParamsPlace, bool) {
     let field = field.filter(|_| key == "value" && !place.holds_names());
     let (below, location) = place.member(field.unwrap_or(key), carried);
@@ -18,7 +20,14 @@ pub fn path_member(place: ParamsPlace, field: Option<&str>, key: &str, v: &Value
     let link = takes_link && v.as_str().is_some_and(vectorcraft_engine::cmd::links::is_url);
     let folder_pref = |f: &str| v.as_str().is_some_and(|v| vectorcraft_engine::cmd::prefscmds::names_a_folder(f, v));
     let dialog_path = field.is_some_and(|f| DIALOG_PATHS.contains(&f) || folder_pref(f));
-    (below, dialog_path || (location.is_some() && !link))
+    let set_folder = place.sets_preferences() && folder_pref(key);
+    (below, dialog_path || set_folder || (location.is_some() && !link))
+}
+
+/// What the object with the members `fields` at `place` says its `value` is, for [`path_member`]: the dialog field its
+/// `field` names, or in the params of `prefs.set` the preference its `key` names.
+pub fn value_name(place: ParamsPlace, fields: &serde_json::Map<String, Value>) -> Option<&str> {
+    fields.get(if place.sets_preferences() { "key" } else { "field" }).and_then(Value::as_str)
 }
 
 /// The dialog fields that name files or a folder and are no command's param: the cutter connection's file
@@ -167,7 +176,7 @@ fn leave_out_unreadable_pref_steps(command: &str, params: &mut serde_json::Map<S
 fn leave_out_unreadable_params(params: &mut serde_json::Map<String, Value>, place: ParamsPlace) {
     let shown = |p: &str| p.trim().is_empty() || readable_value(p);
     let carried = ParamsPlace::carried(params);
-    let field = params.get("field").and_then(Value::as_str).map(str::to_owned);
+    let field = value_name(place, params).map(str::to_owned);
     params.retain(|key, v| {
         !unreadable_path_like(key)
             && match v.as_str() {

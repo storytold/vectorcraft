@@ -1311,8 +1311,11 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         })
     };
     let write = || vectorcraft_eps::print_preparing(&pages, &plan.order, &job, flatten);
+    // The plates hold the same outlines in other colors.
+    let regions = (plate_flattener.is_some() && plan.plates.len() > 1).then(vectorcraft_flatten::RegionRoom::take);
     // Colors made while the page is written (images, brushes) convert as those of plates do.
     let out = if in_rip { vectorcraft_pdf::in_separation_spaces(&plan.doc, &options.settings, write) } else { write() };
+    drop(regions);
     vectorcraft_doc::cancel::check()?;
     if let Some(e) = flatten_error {
         return Err(e);

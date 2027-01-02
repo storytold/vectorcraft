@@ -1118,6 +1118,26 @@ fn a_set_for_a_brush_has_the_density_of_a_set_of_the_same_symbols() {
     assert!(d.set_densities_for_brush(&set_of("Star")).is_empty());
 }
 
+/// A renamed symbol takes its size and its options along as they are stored, also one that can't be read. What is stored
+/// under its new name goes, and the settings of other symbols stay.
+#[test]
+fn a_renamed_symbol_takes_its_stored_settings_along() {
+    use serde_json::json;
+
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(SYMBOL_REGISTRATION.into(), json!({ "A": "later", "B": 0, "C": 8 }));
+    d.unknown.insert(SYMBOL_EXPORT_TYPE.into(), json!({ "B": "graphic" }));
+    let variant = json!({ "of": "Card", "swaps": [], "later": true });
+    d.unknown.insert(SYMBOL_VARIANTS.into(), json!({ "A": variant }));
+    d.rename_symbol_settings("A", "B");
+    assert_eq!(d.unknown.get(SYMBOL_REGISTRATION), Some(&json!({ "B": "later", "C": 8 })));
+    assert_eq!(d.unknown.get(SYMBOL_EXPORT_TYPE), None, "no symbol has one now");
+    assert_eq!(d.unknown.get(SYMBOL_VARIANTS), Some(&json!({ "B": variant })));
+    let before = d.clone();
+    d.rename_symbol_settings("C", "C");
+    assert_eq!(d, before);
+}
+
 /// A symbol set in a key of a blend with random Transform effects keeps its id in stored art. It gets the density
 /// given for it, but not over another density under that id or for another object of the document with it, also
 /// not for a set of another symbol whose instances have the same ids and places.

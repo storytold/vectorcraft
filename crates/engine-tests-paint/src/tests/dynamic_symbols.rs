@@ -7,7 +7,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind, SYMBOL_VARIANTS};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -2046,6 +2046,33 @@ fn a_cut_instance_is_pasted_linked_after_its_replacement_symbol_was_numbered() {
     assert_eq!(variants.iter().map(|(_, v)| v.swaps[0].symbol.as_str()).collect::<Vec<_>>(), ["Star 2"]);
 }
 
+/// A pasted instance with a replaced nested symbol draws the art that its symbol has now, with the replacement in it.
+/// Paste centers it by that art, in one undo step.
+#[test]
+fn a_cut_instance_is_centered_by_the_art_its_symbol_has_at_the_paste() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    let was = s.doc().unwrap().doc.bounds_of(&[inst], true).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.edit("Move", |d, _| {
+        // The square moves 40 pt as the instances draw it. The art has units of its own.
+        let by = d.symbol_natural_xf("Card").inverse() * craft_geom::Point::new(40.0, 0.0);
+        let sym = d.symbols.iter_mut().find(|y| y.name == "Card").ok_or(EngineError::Other("no symbol".into()))?;
+        let square = &mut std::sync::Arc::make_mut(&mut sym.art).children_mut().unwrap()[1];
+        std::sync::Arc::make_mut(square).transform(craft_geom::Affine::translate(by.to_vec2()), false);
+        Ok(())
+    })
+    .unwrap();
+    let undo = undo_steps(&s);
+    let pasted = s.execute("edit.paste", &json!({"center": [100, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let b = s.doc().unwrap().doc.bounds_of(&[NodeId(pasted)], true).unwrap();
+    assert!((b.width() - was.width() - 40.0).abs() < 1e-6, "CONTROL: it draws the wider art: {b:?} from {was:?}");
+    assert!((b.center() - craft_geom::Point::new(100.0, 50.0)).hypot() < 1e-6, "{b:?}");
+    assert_eq!(undo_steps(&s), undo + 1);
+}
+
 /// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
 /// showed, as an instance of an ordinary symbol.
 #[test]
@@ -2312,9 +2339,15 @@ fn a_mapped_graphic_follows_a_renamed_variant() {
     s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
     s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
     s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+    s.edit("Variant record", |d, _| {
+        d.unknown.get_mut(SYMBOL_VARIANTS).unwrap()["Card [0: Star]"]["later"] = json!(true);
+        Ok(())
+    })
+    .unwrap();
     s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
     assert_eq!(symbols(&s), ["Sun", "Dot", "Card", "Card [0: Sun]"]);
     assert_eq!(node(&s, solid).appearance.effects[0].params["graphics"][0]["symbol"], "Card [0: Sun]");
+    assert_eq!(s.doc().unwrap().doc.unknown[SYMBOL_VARIANTS]["Card [0: Sun]"]["later"], json!(true));
 }
 
 /// The variant goes with its last instance, whichever command removes that, and Undo brings both back.

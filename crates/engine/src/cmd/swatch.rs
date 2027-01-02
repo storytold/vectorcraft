@@ -930,9 +930,8 @@ pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
 /// key that was the color of a recolored paint takes the paint's new color. The legend labels in a
 /// pie's wedges take the contrast a redraw gives them where a wedge turned dark or light
 /// ([`follow_wedge_shades`]). Returns the number of changed paints, those labels not counted.
-/// Stored entries are stored again as they were read, except that a brush whose paint changed is
-/// merged into its entry ([`merge_stored`]), so fields the brush definition does not read are kept
-/// at every level. `change` returns true when it changed the paint.
+/// The brushes change as [`edit_brush_library`] does it. `change` returns true when it changed the
+/// paint.
 pub(super) fn map_swatch_paints(d: &mut Document, change: &mut dyn FnMut(&mut Paint) -> bool) -> usize {
     let mut f = |p: &Paint| {
         let mut p = matches!(p, Paint::Solid { .. } | Paint::Gradient(_)).then(|| p.clone())?;
@@ -1010,92 +1009,30 @@ pub(super) fn map_all_paints(d: &mut Document, f: &mut PaintFn) -> usize {
 
 /// Apply `edit` to each brush of the document's library, the stored entries or, with none stored,
 /// the built-in library; `edit` returns how many paints of the brush's art it changed. The library
-/// is stored again only when a brush's paint changed. Stored entries are stored again as they were
-/// read, except that a brush whose paint changed is merged into its entry ([`merge_stored`]), so
-/// fields the brush definition does not read are kept at every level. Returns the number of
-/// changed paints.
+/// is stored again only when a brush's paint changed. The entries stay as they are stored, except
+/// that a brush whose paint changed is written into its entry, which keeps the fields that the brush
+/// doesn't have ([`vectorcraft_brush::update_entry`]). Returns the number of changed paints.
 fn edit_brush_library(d: &mut Document, edit: &mut dyn FnMut(&mut vectorcraft_brush::Brush) -> usize) -> usize {
     use vectorcraft_brush::Brush;
-    // Each stored entry, its brush when it parses, the brush as written before the edit (only
-    // when its paint changed), and whether its paint changed.
-    let mut lib: Vec<(Value, Option<Brush>, Value, bool)> = match d.unknown.get(vectorcraft_brush::DOC_KEY) {
-        Some(v) => v.as_array().into_iter().flatten().map(|e| (e.clone(), Brush::from_json(e.clone()).ok(), Value::Null, false)).collect(),
-        None => {
-            vectorcraft_brush::library(d).into_iter().map(|b| (serde_json::to_value(&b).unwrap_or_default(), Some(b), Value::Null, false)).collect()
-        }
+    // Each entry, and its brush when it can be read.
+    let mut lib: Vec<(Value, Option<Brush>)> = match d.unknown.get(vectorcraft_brush::DOC_KEY) {
+        Some(v) => v.as_array().into_iter().flatten().map(|e| (e.clone(), Brush::from_json(e.clone()).ok())).collect(),
+        None => vectorcraft_brush::library(d).into_iter().map(|b| (serde_json::to_value(&b).unwrap_or_default(), Some(b))).collect(),
     };
     let mut in_brushes = 0;
-    for (_, b, base, changed) in lib.iter_mut() {
-        let Some(b) = b else { continue };
-        let before_edit = serde_json::to_value(&*b).unwrap_or_default();
-        let in_brush = edit(b);
-        *changed = in_brush > 0;
-        if *changed {
-            *base = before_edit;
+    for (entry, was) in &mut lib {
+        let Some(was) = was else { continue };
+        let mut b = was.clone();
+        let in_brush = edit(&mut b);
+        if in_brush > 0 {
+            vectorcraft_brush::update_entry(entry, was, &b);
         }
         in_brushes += in_brush;
     }
     if in_brushes > 0 {
-        let lib = lib
-            .into_iter()
-            .map(|(raw, b, base, changed)| match b.filter(|_| changed) {
-                Some(b) => merge_stored(raw, &base, serde_json::to_value(b).unwrap_or_default()),
-                None => raw,
-            })
-            .collect();
-        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), Value::Array(lib));
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), lib.into_iter().map(|(entry, _)| entry).collect());
     }
     in_brushes
-}
-
-/// `new` (a definition as written after an edit) with the parts of `raw` (its stored entry) that
-/// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
-/// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
-/// `new` leaves out. An array takes the length of `new`, each element merged with the one it was in
-/// `raw`: the one with its `id`, as elements before it may have gone, else the one at the same index.
-/// An element whose `id` is new to the array has none. An object's automatic layer name under its earlier key is dropped when
-/// `base` holds it: a definition with both keys can't be read.
-pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
-    match (raw, new) {
-        (Value::Object(mut raw), Value::Object(new)) => {
-            if base.get("auto_layer_name").is_some() {
-                raw.remove("eps_page_layer");
-            }
-            let mut out = serde_json::Map::new();
-            for (k, v) in new {
-                let v = match raw.remove(&k) {
-                    Some(r) => merge_stored(r, base.get(k.as_str()).unwrap_or(&Value::Null), v),
-                    None => v,
-                };
-                out.insert(k, v);
-            }
-            out.extend(raw.into_iter().filter(|(k, _)| base.get(k.as_str()).is_none()));
-            Value::Object(out)
-        }
-        (Value::Array(mut raw), Value::Array(new)) => {
-            let id = |v: &Value| v.get("id").and_then(Value::as_u64);
-            // Where each id is in `base`, which holds the elements of `raw` in their order; `None` for
-            // an id that several have.
-            let mut places: HashMap<u64, Option<usize>> = HashMap::new();
-            for (i, v) in base.as_array().into_iter().flatten().enumerate() {
-                if let Some(id) = id(v) {
-                    places.entry(id).and_modify(|place| *place = None).or_insert(Some(i));
-                }
-            }
-            let merged = new.into_iter().enumerate().map(|(i, v)| {
-                let place = match id(&v).filter(|_| !places.is_empty()) {
-                    Some(id) => places.get(&id).map(|place| place.unwrap_or(i)),
-                    None => Some(i),
-                };
-                match place.and_then(|i| Some((i, raw.get_mut(i)?))) {
-                    Some((i, r)) => merge_stored(r.take(), base.get(i).unwrap_or(&Value::Null), v),
-                    None => v,
-                }
-            });
-            Value::Array(merged.collect())
-        }
-        (_, new) => new,
-    }
 }
 
 /// The solid colors of the fills and strokes under `nodes` (type runs' fills and strokes included,

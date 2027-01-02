@@ -1116,6 +1116,8 @@ struct NameList {
     /// For each name numbered so far, the number its next copy is looked for from: names are only
     /// added, so the numbers below it stay taken.
     next: HashMap<String, usize>,
+    /// Names that a new entry doesn't take although no entry of the list has them.
+    reserved: HashSet<String>,
     /// How many names have been read or looked up.
     #[cfg(test)]
     reads: Cell<usize>,
@@ -1179,10 +1181,10 @@ impl NameList {
         own.or_else(|| self.candidates(name).find(|&i| same(i)))
     }
 
-    /// The name [`unique_name`] gives a new entry, which `taken` doesn't take either. What `taken`
-    /// takes once it takes from then on.
+    /// The name [`unique_name`] gives a new entry, which is not [`Self::reserved`] and which `taken`
+    /// doesn't take either. What `taken` takes once it takes from then on.
     fn free_name(&mut self, base: &str, taken: impl Fn(&str) -> bool) -> String {
-        let used = |n: &str| self.first(n).is_some() || taken(n);
+        let used = |n: &str| self.first(n).is_some() || self.reserved.contains(n) || taken(n);
         if !used(base) {
             return base.to_string();
         }
@@ -1220,10 +1222,14 @@ impl HeldNames {
         }
     }
 
-    /// The brush library of `d` with its names.
+    /// The brush library of `d` with its names. Those of stored entries that can't be read as brushes are
+    /// reserved ([`vectorcraft_brush::stored_names`]).
     fn brush_library(&mut self, d: &Document) -> (&mut Vec<Brush>, &mut NameList) {
         let library = self.library.get_or_insert_with(|| vectorcraft_brush::library(d));
-        let names = self.brushes.get_or_insert_with(|| NameList::of(library.iter().map(|b| b.name.as_str())));
+        let names = self.brushes.get_or_insert_with(|| NameList {
+            reserved: vectorcraft_brush::stored_names(d).map(str::to_string).collect(),
+            ..NameList::of(library.iter().map(|b| b.name.as_str()))
+        });
         (library, names)
     }
 
