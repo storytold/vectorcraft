@@ -222,27 +222,19 @@ fn drawn_instance(d: &mut Document, inst: &Node, solid: bool) -> Option<Node> {
     let mut art = d.reid_drawn(art);
     art.keep_connector_routes();
     art.extras_mut().perspective = inst.drawn_plane();
-    place_drawn_boxes(&mut art, inst);
+    take_instance_box(&mut art, inst);
     art.stand_in_for(inst);
     d.mark_clipping_replacement(&[inst.id], &mut art);
     note_dropped(wrap_dropped);
     Some(art)
 }
 
-/// Turn the boxes of `art`, the art drawn for instance `inst`, to the box of `inst`, as
-/// [`Document::place_symbol_art_for_angle`] does. An object that the drawing made has an upright box,
-/// which stays, and so do the boxes in the art of an instance in perspective.
-fn place_drawn_boxes(art: &mut Node, inst: &Node) {
-    if inst.projection().is_some() {
-        return;
+/// Give `art`, the art drawn for instance `inst`, the box angle of `inst`. The drawing turns the boxes of
+/// the objects in it ([`effects::outline_art`]). The art of an instance in perspective keeps its own angle.
+fn take_instance_box(art: &mut Node, inst: &Node) {
+    if inst.projection().is_none() {
+        art.bbox_angle = inst.bbox_angle;
     }
-    if let NodeKind::SymbolInstance { xf, .. } = &inst.kind {
-        let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
-        if turn != 0.0 {
-            art.turn_non_upright_boxes(turn);
-        }
-    }
-    art.bbox_angle = inst.bbox_angle;
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
@@ -433,7 +425,7 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incom
     let Some(rest) = left.checked_sub(past_bound(&art, bound)) else { return Ok(None) };
     *left = rest;
     let mut art = d.reid_drawn_with_connectors(art, id);
-    place_drawn_boxes(&mut art, &inst);
+    take_instance_box(&mut art, &inst);
     art.visible = inst.visible;
     art.locked = inst.locked;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;

@@ -173,15 +173,31 @@ fn shape_effects_on_the_instance_run_before_those_of_its_fill() {
     }
 }
 
-/// Reset Bounding Box made the box of a turned instance upright. The box of a path in its art stands at the angle
-/// that it has in the symbol, also when the art is drawn.
+/// Reset Bounding Box made the box of a turned instance upright. The boxes of a path and of a nested instance in its
+/// art stand at the angle that they have in the symbol, also when the art is drawn.
 #[test]
 fn the_art_keeps_the_boxes_of_an_instance_whose_box_was_reset() {
-    let mut member = Node::clone(&square(911, 0.0, 0.0));
-    member.transform(craft_geom::rotate_deg(12.0), false);
-    let angle = member.bbox_angle;
-    assert_ne!(angle, 0.0);
-    let art = Node::group(NodeId(910), vec![Arc::new(member)]);
+    check_boxes_after_reset(12.0);
+}
+
+/// The instance turns its art by 30°, which makes the boxes of objects turned by -30° in the symbol upright.
+#[test]
+fn the_art_keeps_boxes_that_the_turn_of_the_instance_makes_upright() {
+    check_boxes_after_reset(-30.0);
+}
+
+/// Check the boxes in the art of an instance turned by 30° whose box was reset. The symbol holds a path and a
+/// nested instance, both turned by `by` degrees.
+fn check_boxes_after_reset(by: f64) {
+    let inner = NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY };
+    let mut members = [Node::clone(&square(911, 0.0, 0.0)), Node::new(NodeId(912), inner)];
+    for member in &mut members {
+        member.transform(craft_geom::rotate_deg(by), false);
+    }
+    let angle = members[0].bbox_angle;
+    assert!((angle.abs() - by.abs()).abs() < 1e-6, "{angle}");
+    assert!((members[1].bbox_angle - angle).abs() < 1e-6, "the nested instance stands as the path does");
+    let art = Node::group(NodeId(910), members.into_iter().map(Arc::new).collect());
     let mut bare = instance(vec![], vec![]);
     let NodeKind::SymbolInstance { xf, .. } = &mut bare.kind else { panic!("symbol instance") };
     *xf *= craft_geom::rotate_deg(30.0);
@@ -197,11 +213,11 @@ fn the_art_keeps_the_boxes_of_an_instance_whose_box_was_reset() {
             assert_eq!(made.bbox_angle, 0.0, "{what}: {command}");
             let mut angles = vec![];
             made.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::Path { .. }) {
+                if matches!(c.kind, NodeKind::Path { .. } | NodeKind::SymbolInstance { .. }) {
                     angles.push(c.bbox_angle);
                 }
             });
-            assert!(!angles.is_empty() && angles.iter().all(|a| (a - angle).abs() < 1e-6), "{what}: {command}: {angles:?}");
+            assert!(angles.len() >= 2 && angles.iter().all(|a| (a - angle).abs() < 1e-6), "{what}: {command}: {angles:?}, not {angle}");
         }
     }
 }

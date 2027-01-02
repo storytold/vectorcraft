@@ -4585,9 +4585,9 @@ fn set_outline_id(art: &mut Node, id: NodeId) {
 /// effects: type outlined ([`outline_text`], with the art of its inline graphics when `doc` is
 /// given, or `symbol_art` as its outlines), live objects evaluated (type inside them outlined),
 /// a symbol instance as `symbol_art` (the symbol's art, stained as the caller draws it) placed by
-/// the instance's transform (through the symbol's 9-slice guides in `doc`, when it has them), as
-/// the art its members draw when the instance has geometry effects of its own
-/// ([`crate::group::members_as_drawn`]), its Intertwine groups then being plain groups of their
+/// the instance's transform (through the symbol's 9-slice guides in `doc`, when it has them) with its
+/// boxes turned as the instance's own box is, as the art its members draw when the instance has
+/// geometry effects of its own ([`crate::group::members_as_drawn`]), its Intertwine groups then being plain groups of their
 /// art, and its fills and strokes carrying the geometry and raster
 /// effects of the instance's active fill and stroke ([`add_instance_row_effects`]).
 /// `None` for other kinds (images, paths, containers), and for an instance whose art placed
@@ -5041,10 +5041,14 @@ fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, charged:
     }
 }
 
-/// `art`, the art of the symbol named `symbol`, as an instance placed by `xf` shows it, through the
-/// symbol's 9-slice guides in `symbols`. The canvas draws it whatever its visibility, as the instance's
-/// own applies. `None` when the placement limit refuses what the guides cut it into.
-fn placed_art_of(symbols: Option<&Document>, symbol: &str, art: &Node, xf: Affine) -> Option<Node> {
+/// `art`, the art of the symbol that instance `n` shows, where `n` places it, through the symbol's 9-slice
+/// guides in `symbols`. Its boxes turn with the box of `n`, also after Reset Bounding Box
+/// ([`vectorcraft_doc::orient::placed_turn`]), except in perspective. The canvas draws it whatever its
+/// visibility, as the instance's own applies. `None` when the placement limit refuses what the guides
+/// cut it into, and for an object that is no instance.
+fn placed_art_of(symbols: Option<&Document>, n: &Node, art: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    let xf = *xf;
     let mut placed = match symbols {
         Some(d) => place_as_written(d, symbol, art, xf, || art.count_with_masks())?,
         None => {
@@ -5053,6 +5057,10 @@ fn placed_art_of(symbols: Option<&Document>, symbol: &str, art: &Node, xf: Affin
             placed
         }
     };
+    let turn = if n.projection().is_none() { vectorcraft_doc::orient::placed_turn(n.bbox_angle, xf) } else { 0.0 };
+    if turn != 0.0 {
+        placed.turn_boxes(turn);
+    }
     placed.visible = true;
     Some(placed)
 }
@@ -5133,8 +5141,8 @@ fn outlined_art(
                 None => outline_text_with_paint(n, PaintedType::outlines(n), paint, &type_rows.effects())?,
             },
         },
-        NodeKind::SymbolInstance { symbol, xf } => {
-            let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, symbol, symbol_art?, *xf)?)]);
+        NodeKind::SymbolInstance { .. } => {
+            let mut art = Node::group(n.id, vec![Arc::new(placed_art_of(symbols, n, symbol_art?)?)]);
             if evaluates_live {
                 marked_live = live_members_as_art((symbols, paint_doc), n, &mut art, outline, (nodes, shown, reserve));
             }
