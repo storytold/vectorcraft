@@ -805,6 +805,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     studio.install.changed = false;
     let colors = vectorcraft_color::cms::active();
     let mut settings = studio.font_settings();
+    let timestamp = vectorcraft_engine::font_export::export_time(&app.session);
     let lost = report.clone();
     let lost = Box::new(move |app: &mut VectorcraftApp| {
         lost.finish(app, Err(Failure::other(tl_later!("The font could not be installed or removed.").into())), None);
@@ -824,7 +825,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
             }
         } else {
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
-            let built = vectorcraft_color::cms::with_active(colors, || settings.build_font(&doc));
+            let built = vectorcraft_color::cms::with_active(colors, || settings.build_font(&doc, timestamp));
             let built = built.map_err(|error| Failure { error, drawing: true });
             built.and_then(|build| {
                 if job == Job::Compare {
@@ -1089,11 +1090,11 @@ impl Studio {
         (self.family.trim().to_owned(), self.features.style)
     }
 
-    /// The font of these settings in `doc`, built and checked as an export is.
-    fn build_font(&mut self, doc: &vectorcraft_doc::Document) -> Result<Build, String> {
+    /// The font of these settings in `doc`, dated `timestamp`, built and checked as an export is.
+    fn build_font(&mut self, doc: &vectorcraft_doc::Document, timestamp: Option<i64>) -> Result<Build, String> {
         let bearings = self.features.true_type_bearings;
         let letters = self.compile_letters(doc, format_of(bearings))?;
-        Build::new(&letters, &self.family, &self.pairs, self.features.style, bearings)
+        Build::new(&letters, &self.family, &self.pairs, self.features.style, bearings, timestamp)
     }
 }
 
@@ -1182,7 +1183,7 @@ mod tests {
     fn build(panel: &Panel) -> Build {
         let app = panel.app();
         let mut settings = app.ui.font_studio.as_ref().unwrap().font_settings();
-        settings.build_font(&app.session.active().unwrap().doc).unwrap()
+        settings.build_font(&app.session.active().unwrap().doc, None).unwrap()
     }
 
     /// Whether the installed font is the one the window has now.
@@ -1700,7 +1701,7 @@ mod tests {
         settle(&mut panel);
         let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
         other.baseline = Some(600);
-        let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
+        let other = other.build_font(&panel.app().session.active().unwrap().doc, None).unwrap();
         assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         settle(&mut panel);
         assert!(panel.shows(CHANGED));
@@ -1884,7 +1885,7 @@ mod tests {
         assert_eq!(read.len(), 1);
         let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
         other.baseline = Some(600);
-        let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
+        let other = other.build_font(&panel.app().session.active().unwrap().doc, None).unwrap();
 
         let finish = |panel: &Panel, done: super::Done| {
             let take_fresh = || std::mem::take(&mut panel.app().ui.font_studio.as_mut().unwrap().install.fresh);
@@ -2281,7 +2282,7 @@ mod tests {
         assert_eq!(fresh_after_a_scan(&panel), super::Fresh::Same);
         let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
         other.baseline = Some(600);
-        let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
+        let other = other.build_font(&panel.app().session.active().unwrap().doc, None).unwrap();
         assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         assert_eq!(fresh_after_a_scan(&panel), super::Fresh::Unknown);
         settle(&mut panel);

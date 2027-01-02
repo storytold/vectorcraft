@@ -9681,7 +9681,6 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-text",
  "vectorcraft-zip",
- "web-time",
  "write-fonts 0.48.1",
 ]
 

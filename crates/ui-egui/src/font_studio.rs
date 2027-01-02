@@ -33,7 +33,7 @@ use vectorcraft_engine::font_export::{
     MAX_FONT_FEATURE_FILE_BYTES, MAX_IMPORT_GLYPHS, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set,
     character_set_coverage, check_saved_settings, collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage,
     kerning_pairs, proof_font, read_saved_settings, require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample,
-    validate_web_sample, web_package,
+    validate_web_sample, web_package_for_session,
 };
 use vectorcraft_engine::font_metric_guides::GuideSettings;
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
@@ -1218,9 +1218,9 @@ impl Studio {
                 (pdf.bytes, Vec::new())
             } else if ext == "web" {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                (web_package(letters, &self.family, &self.pairs, sample)?, Vec::new())
+                (web_package_for_session(&app.session, letters, &self.family, &self.pairs, sample)?, Vec::new())
             } else {
-                vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
+                vectorcraft_engine::font_export::export_with_warnings_for_session(&app.session, letters, &self.family, &self.pairs, ext)?
             };
             let uid = self.uid;
             // The bytes are already built, so the save does not depend on the active drawing.
