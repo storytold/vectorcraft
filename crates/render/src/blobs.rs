@@ -183,8 +183,8 @@ pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: O
 /// pixels past the frame, and an image pixel can cover any length of the page. `None` where a clip
 /// layer draws it.
 ///
-/// `around` is a clip that the paint is clipped by besides. Where it ends at the frame too, it keeps
-/// the paint from showing past the frame, and the region isn't cut: two edges in one place would
+/// `around` is a clip that the paint is clipped by besides. Where it ends at the frame too, at most
+/// half a point or half a pixel of the output past it, the region isn't cut: two edges in one place would
 /// smooth the image's edge twice. Near the two ends of the region's side, about as far as the region
 /// goes past the frame, `around` may go on. The pieces of a mesh-warped image in a file have such a
 /// clip around them, the outline of the whole image ([`crate::joined_warp_pieces`]), where a piece's
@@ -202,11 +202,14 @@ pub(crate) fn image_clip_area<'a>(
     if inside_frame(im, &region.0, Vec2::new(1e-6, 1e-6)) {
         return Some(Cow::Borrowed(region));
     }
-    let slack = output_slack(view * im.xf);
-    // Just past the frame, where the clip around would show what the region has there.
+    // Half a pixel of the output, and at most one of the image.
+    let half = across_sides(view * im.xf, 0.5);
+    let slack = Vec2::new(half.x.min(1.0), half.y.min(1.0));
+    // The pieces of a mesh-warped image, and so their outline, reach past the image by as much as they overlap.
+    let overlap = across_sides(im.xf, vectorcraft_doc::image_quad::Density::PAGE.overlap);
     let shows = |from: Point, to: Point, side: Vec2, past: f64| {
         around.is_none_or(|around| {
-            let beside = Vec2::new(side.x * slack.x, side.y * slack.y);
+            let beside = Vec2::new(side.x * slack.x.max(overlap.x), side.y * slack.y.max(overlap.y));
             let reach = (im.xf * (from + side * past)).distance(im.xf * from);
             fills_between(around, Line::new(im.xf * (from + beside), im.xf * (to + beside)), 1.5 * reach)
         })
@@ -302,13 +305,12 @@ fn cut_ring(ring: Vec<Point>, depth: impl Fn(Point) -> f64, side: Vec2, shows: S
     if crossings.is_empty() || shown { kept } else { ring }
 }
 
-/// Half a pixel of the output, measured square to the sides of an image drawn with `m`, in the
-/// image's own pixels, and at most one of those: across its left and right sides (`x`), and across
-/// its top and bottom (`y`).
-fn output_slack(m: Affine) -> Vec2 {
+/// A `distance` measured square to the sides of an image that `m` places, in the image's own pixels:
+/// across its left and right sides (`x`), and across its top and bottom (`y`).
+fn across_sides(m: Affine, distance: f64) -> Vec2 {
     let [a, b, c, d, _, _] = m.as_coeffs();
     let det = (a * d - b * c).abs();
-    Vec2::new((0.5 * c.hypot(d) / det).min(1.0), (0.5 * a.hypot(b) / det).min(1.0))
+    Vec2::new(distance * c.hypot(d) / det, distance * a.hypot(b) / det)
 }
 
 /// Is `region` inside image `im`'s frame (within `slack` pixels of the image on each axis)?

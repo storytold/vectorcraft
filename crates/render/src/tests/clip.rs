@@ -196,9 +196,15 @@ fn an_image_keeps_its_edge_where_the_clip_around_its_own_clip_ends() {
             assert_eq!(free.pixel(90, 50), [255, 0, 0, 255], "{side} px, {placed}: the image is drawn");
             for (what, around, rule) in &arounds {
                 let clips = [(rect(frame.inflate(2.0, 2.0)), FillRule::NonZero), (around.clone(), *rule)];
-                let clipped = over_white(&image_in_clips(side, clips, place), AntiAlias::Art);
-                let most = free.pixels.iter().zip(&clipped.pixels).map(|(a, b)| a.abs_diff(*b)).max();
-                assert!(most.is_some_and(|d| d <= 8), "{side} px, {placed}, a clip around that {what}: {most:?}");
+                let mut d = image_in_clips(side, clips, place);
+                // A file's pieces of a warped image are in a knockout group, or in one that isn't.
+                for knockout in [vectorcraft_doc::Knockout::Off, vectorcraft_doc::Knockout::On] {
+                    let outer = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().first_mut().unwrap();
+                    Arc::make_mut(outer).knockout = knockout;
+                    let clipped = over_white(&d, AntiAlias::Art);
+                    let most = free.pixels.iter().zip(&clipped.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(most.is_some_and(|d| d <= 8), "{side} px, {placed}, a clip around that {what}, {knockout:?}: {most:?}");
+                }
             }
         }
     }
