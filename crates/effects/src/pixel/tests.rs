@@ -608,8 +608,8 @@ fn the_distance_of_carried_colors_holds_the_pixels_beside_a_wide_one() {
 
     // A 4 × 4 raster at 5 pt per pixel has a center 10√2 pt from a corner and 10 pt from a side.
     // The 35° spin has an outset of 10√2 - 10 = 4.14 pt and a spin chord of
-    // 20√2 sin(35° / 4) = 4.30 pt. The chord is larger, so 4.30 pt is the old distance.
-    // The 40% zoom uses an outset of 10√2 × (exp(ln(1.4)) - 1) = 5.66 pt as its old distance.
+    // 20√2 sin(35° / 4) = 4.30 pt. The chord is larger, so a spin mixes colors up to 4.30 pt apart.
+    // The 40% zoom has an outset of 10√2 × (exp(ln(1.4)) - 1) = 5.66 pt.
     //
     // In pixels relative to the blur center, spin samples from (1.5, 0.5) at angles from -17.5° to
     // 17.5°. At 13.125° through 17.5° the sample is between the centers at x = 0.5 and 1.5,
@@ -619,9 +619,9 @@ fn the_distance_of_carried_colors_holds_the_pixels_beside_a_wide_one() {
     // a weight greater than 0.03. Best quality takes at least four of its 32 samples in each
     // interval, enough for the output to change even after rounding to a byte.
     //
-    // Both input centers are 5√2 = 7.07 pt from their output centers. The new distance adds
-    // 5√2 pt for interpolation and 5 pt for partial coverage, giving 16.37 pt for spin
-    // and 17.73 pt for zoom.
+    // Both input centers are 5√2 = 7.07 pt from their output centers. The stated distance is the
+    // spin chord or the zoom outset, 5√2 pt for interpolation and 5 pt for partial coverage
+    // together: 16.37 pt for spin and 17.73 pt for zoom.
     let side = 4;
     let bounds = Rect::new(0.0, 0.0, px * side as f64, px * side as f64);
     let coarse = PixelSpace { center: bounds.center(), size: bounds.size().to_vec2(), extent: 0.5 * bounds.width().hypot(bounds.height()), ..wide };

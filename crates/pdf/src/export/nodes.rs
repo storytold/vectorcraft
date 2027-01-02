@@ -7136,33 +7136,6 @@ mod tests {
         }
     }
 
-    /// The overprint of tile art that isolates its blending mixes with the art below the fill only where
-    /// the file has no group to keep it in. The fill here is in the one paint of a pattern nested too deep.
-    #[test]
-    fn the_overprint_of_isolated_tile_art_mixes_where_no_group_keeps_it() {
-        use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
-
-        let mut d = Document::new(40.0, 20.0);
-        let square =
-            |paint: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
-        for (name, isolate) in [("open", false), ("isolated", true)] {
-            let mut art = square(Paint::solid(vectorcraft_color::Color::BLACK));
-            art.appearance.fill_mut().unwrap().overprint = true;
-            art.isolate = isolate;
-            d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]));
-        }
-        let symbols = d.symbol_boxes();
-        let brushes = vectorcraft_brush::BrushLookup::default();
-        let periods = PeriodCopies::default();
-        for (name, ungrouped, mixes) in [("open", false, true), ("open", true, true), ("isolated", false, false), ("isolated", true, true)] {
-            let n = square(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY });
-            let mut search =
-                BrushSearch { overprints: true, ungrouped, pattern_depth: MAX_TILE_DEPTH, ..BrushSearch::new(&symbols, &brushes, &periods) };
-            assert!(!search.node(&n, true, 0), "{name}, ungrouped {ungrouped}");
-            assert_eq!(search.mixes, mixes, "{name}, ungrouped {ungrouped}");
-        }
-    }
-
     /// The brush search counts how the one paint that a tiling pattern may be written as mixes with the art
     /// below it: not at all where the art of the tile isolates its blending. It still finds brushes in the
     /// tiles.

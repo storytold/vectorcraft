@@ -187,19 +187,23 @@ fn a_linked_path_keeps_one_link_and_one_id_when_it_becomes_parts() {
     }
 }
 
-/// Each expansion command preserves the overprint setting of a translucent brushed stroke on its paints.
-/// Its overprinting paints have no isolated groups around them. Expand Brush isolates the group at
-/// 50 percent opacity when the stroke knocks out.
-#[test]
-fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_command() {
-    let commands = [
+/// The commands that replace the selected stroke with the brush "Bar" by its art.
+fn brush_expansions() -> [(&'static str, Value); 5] {
+    [
         ("object.path.outlineStroke", json!({})),
         ("object.expand", json!({"object": false})),
         ("effect.expandAppearance", json!({})),
         ("object.expandBrush", json!({})),
         ("brush.delete", json!({"name": "Bar", "expandStrokes": true})),
-    ];
-    for (command, params) in commands {
+    ]
+}
+
+/// Each expansion command preserves the overprint setting of a translucent brushed stroke on its paints.
+/// Its overprinting paints have no isolated groups around them. Expand Brush isolates the group at
+/// 50 percent opacity when the stroke knocks out.
+#[test]
+fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_command() {
+    for (command, params) in brush_expansions() {
         for overprint in [false, true] {
             let mut s = session();
             let bar = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 4}))["id"].clone();
@@ -242,7 +246,8 @@ fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_comman
     }
 }
 
-/// A translucent overprinting brush draws the same before and after expansion, including when a mark uses Multiply.
+/// A translucent overprinting brush draws the same before and after each expansion command, including when a mark
+/// uses Multiply.
 #[test]
 fn an_overprinting_brush_matches_its_expanded_art() {
     use std::sync::Arc;
@@ -257,7 +262,8 @@ fn an_overprinting_brush_matches_its_expanded_art() {
     let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
     let region = Rect::new(0.0, 0.0, 200.0, 200.0);
     let cases: [(BlendMode, &[bool]); 2] = [(BlendMode::Normal, &[false, true]), (BlendMode::Multiply, &[false])];
-    for (blend, previews) in cases {
+    let runs = cases.into_iter().flat_map(|case| brush_expansions().map(|expansion| (case, expansion)));
+    for ((blend, previews), (command, params)) in runs {
         let mut s = session();
         let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
         let rect = NodeId(rect["id"].as_u64().unwrap());
@@ -279,16 +285,18 @@ fn an_overprinting_brush_matches_its_expanded_art() {
         stroke.brush = Some("Bar".into());
         stroke.overprint = true;
         stroke.opacity = 0.5;
+        run(&mut s, "select.set", json!({"ids": [line.0]}));
         let live = s.doc().unwrap().doc.clone();
 
-        run(&mut s, "object.expandBrush", json!({"ids": [line.0]}));
+        run(&mut s, command, params);
         let expanded = &s.doc().unwrap().doc;
         for &overprint_preview in previews {
             let opts = RenderOptions { background: Some([255; 4]), artboards: false, overprint_preview, ..Default::default() };
             let draw = |doc: &Document| Renderer::new().render_region_with(doc, region, 1.0, &opts);
             let before = draw(&live);
-            assert!(differing(&before, &draw(&backdrop), 2) > 0, "{blend:?}, Overprint Preview {overprint_preview}: the stroke must draw");
-            assert_eq!(differing(&before, &draw(expanded), 2), 0, "{blend:?}, Overprint Preview {overprint_preview}");
+            let case = format!("{command}, {blend:?}, Overprint Preview {overprint_preview}");
+            assert!(differing(&before, &draw(&backdrop), 2) > 0, "{case}: the stroke must draw");
+            assert_eq!(differing(&before, &draw(expanded), 2), 0, "{case}");
         }
     }
 }

@@ -30,7 +30,7 @@ pub(super) fn spin_chord(far: f64, amount: f64) -> f64 {
 }
 
 /// Where Radial Blur's Blur Center `center` (0..1 across and down the object's bounds) lies in the
-/// document:the object's centre at (0.5, 0.5).
+/// document: the object's centre at (0.5, 0.5).
 pub(super) fn blur_center(space: &PixelSpace, center: [f64; 2]) -> Point {
     let shift = Vec2::new((center[0] - 0.5) * space.size.x, (center[1] - 0.5) * space.size.y);
     if shift.x.is_finite() && shift.y.is_finite() { space.center + shift } else { space.center }

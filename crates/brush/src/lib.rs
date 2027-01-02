@@ -3304,7 +3304,7 @@ fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: O
             _ => stroke_pieces(doc, &b, &bp, &st),
         };
         keep_overprint(doc, &mut pieces, &st);
-        out.extend(composited(pieces, &st, should_mark_overprint(doc, &st).then_some(doc)));
+        out.extend(composited(pieces, &st, Some(doc)));
     }
     any.then_some(out)
 }
@@ -3332,18 +3332,24 @@ fn should_mark_overprint(doc: &Document, st: &StrokeLayer) -> bool {
     st.overprint && st.blend == BlendMode::Normal && !st.darkened && doc.brush_plate.is_none()
 }
 
+/// Whether `art`, the pieces that the brush of stroke `st` draws in `doc`, isolates its blending when it has
+/// the opacity or blend mode of the stroke. It does unless [`keep_overprint`] marks the pieces to overprint
+/// and none of them would blend with the art below. Without isolation, the pieces overprint that art.
+pub fn isolates_art(doc: &Document, st: &StrokeLayer, art: &Node) -> bool {
+    !should_mark_overprint(doc, st) || art.blends_through_in(&doc.symbol_boxes())
+}
+
 /// Groups the pieces when the stroke's opacity is below 1 or it uses a blend mode other than Normal.
-/// `overprint_doc` is the document of the pieces when they are marked to overprint, and `None` otherwise.
-/// The group is isolated unless the pieces are marked and none of them would blend with the art below
-/// the group. Without isolation, the pieces overprint that art.
-fn composited(pieces: Vec<Node>, st: &StrokeLayer, overprint_doc: Option<&Document>) -> Vec<Node> {
+/// The group is isolated by [`isolates_art`] when the pieces become objects of `doc`, and always when
+/// `doc` is `None`.
+fn composited(pieces: Vec<Node>, st: &StrokeLayer, doc: Option<&Document>) -> Vec<Node> {
     if st.opacity >= 1.0 && st.blend == BlendMode::Normal {
         return pieces;
     }
     let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
     row.opacity = st.opacity;
     row.blend = st.blend;
-    row.isolate = overprint_doc.is_none_or(|doc| row.blends_through_in(&doc.symbol_boxes()));
+    row.isolate = doc.is_none_or(|doc| isolates_art(doc, st, &row));
     vec![row]
 }
 

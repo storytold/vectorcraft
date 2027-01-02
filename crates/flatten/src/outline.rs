@@ -351,10 +351,25 @@ fn outline_darkened_type(d: &Document, n: &mut Node, left: &mut usize) {
     }
 }
 
+/// Whether the brush art `art` of stroke `st`, which has the opacity of the stroke and the blend mode `blend`,
+/// isolates its blending, as the canvas draws the stroke. The marks of a stroke whose overprint is simulated
+/// blend with the art below, and so do those of a stroke that overprints on a print plate. Other strokes
+/// follow [`vectorcraft_brush::isolates_art`].
+fn isolates_brush_art(d: &Document, st: &StrokeLayer, art: &Node, blend: BlendMode) -> bool {
+    if st.darkened {
+        return false;
+    }
+    let Some(plate) = &d.brush_plate else { return vectorcraft_brush::isolates_art(d, st, art) };
+    let overprints = st.overprint || plate.is_drawn() && vectorcraft_doc::overprint::any_overprints(art);
+    !(overprints && blend == BlendMode::Normal) && art.blends_through_in(&d.symbol_boxes())
+}
+
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
-/// stroke's opacity, blend mode and raster effects, each paint overprinting when the stroke does), or the outline of the stroke (as on the canvas)
-/// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
-/// like the outline, with each spot ink in a part of its own unless [`crate::gradient_inks::in_one_set`]). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
+/// stroke's opacity, blend mode and raster effects, each paint overprinting when the stroke does), or
+/// the outline of the stroke (as on the canvas) filled with the stroke's paint, opacity, blend mode and
+/// effects (a gradient along or across the stroke: gradient meshes in a clip group shaped like the
+/// outline, with each spot ink in a part of its own unless [`crate::gradient_inks::in_one_set`]).
+/// Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
 pub fn outlined_stroke(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
@@ -385,6 +400,9 @@ pub fn outlined_stroke(
         };
         let art = vectorcraft_brush::reid_drawn(d, art);
         let mut art = with_transparency(d, art, st.opacity, blend);
+        if st.opacity < 1.0 || blend != BlendMode::Normal {
+            art.isolate |= isolates_brush_art(d, &st, &art, blend);
+        }
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
@@ -1116,6 +1134,47 @@ mod tests {
         let mut marks = vec![];
         art.walk(&mut |n| marks.extend(n.appearance.fill().map(|f| f.overprint)));
         assert_eq!(marks, [true, false, false]);
+    }
+
+    /// The outlined art of a stroke with an opacity or blend mode isolates its blending where the canvas draws the
+    /// stroke apart from the art below: unless its marks overprint and have no blend mode, or a stroke that
+    /// overprints is simulated or on a print plate. The blend mode is that of the mark, or that of its fill.
+    #[test]
+    fn the_outlined_marks_of_a_translucent_stroke_blend_inside_it_only() {
+        use BlendMode::{Darken, Multiply, Normal};
+        let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(90.0, 50.0)], false));
+        for (case, mark, (opacity, blend), overprint, darkened, plate, isolates) in [
+            ("has marks with a mode", Multiply, (0.5, Normal), true, false, false, true),
+            ("knocks out with such marks", Multiply, (0.5, Normal), false, false, false, true),
+            ("has a mode, as its marks do", Multiply, (1.0, Multiply), false, false, false, true),
+            ("is opaque", Multiply, (1.0, Normal), true, false, false, false),
+            ("overprints", Normal, (0.5, Normal), true, false, false, false),
+            ("knocks out", Normal, (0.5, Normal), false, false, false, true),
+            ("is darkened", Multiply, (0.5, Darken), true, true, false, false),
+            ("knocks out on a plate", Multiply, (0.5, Normal), false, false, true, true),
+        ] {
+            for on_fill in [false, true] {
+                let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0);
+                let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), look);
+                if on_fill {
+                    art.appearance.fill_mut().unwrap().blend = mark;
+                } else {
+                    art.blend = mark;
+                }
+                let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+                let brushes = [Brush { name: "Mark".into(), kind }];
+                let mut d = Document::new(100.0, 100.0);
+                d.brush_plate = plate.then(|| BrushPlate::new(|_| {}, None));
+                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+                stroke.brush = Some("Mark".into());
+                (stroke.opacity, stroke.blend) = (opacity, blend);
+                (stroke.overprint, stroke.darkened) = (overprint, darkened);
+
+                let art = outlined_stroke(&mut d, &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap();
+
+                assert_eq!((art.opacity, art.isolate), (opacity, isolates), "a stroke that {case}, mode on the fill: {on_fill}");
+            }
+        }
     }
 
     /// Type with an ink and a white in the art of a stroke whose overprint is simulated becomes outlines. Each paint of
