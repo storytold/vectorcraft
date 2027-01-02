@@ -1580,7 +1580,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             // While the Home screen covers the document, its selection and view are not shown.
             let shown = !crate::menus::home_covers_document(app);
             if MenuItem::new(tl!("Go To Link").to_string()).enabled(shown).show(ui).ran {
-                crate::panels::links::go_to(app, id);
+                crate::panels::links::go_to(app, id).ok();
             }
             if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(shown && can_edit_original(app, id)).show(ui).ran {
                 LinkAction::EditOriginal.run(app, id, &name);

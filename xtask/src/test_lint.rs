@@ -188,8 +188,11 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
-//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
-//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
+//! - `unread-params`: a command of the engine or of the app's panels whose params text cannot be read, so no
+//!   parameter given to it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
+//! - `undescribed-command`: a command of the app that no params text describes, so no parameter given to it is
+//!   checked ([`undescribed_command`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -634,6 +637,7 @@ mod unbounded_wait;
 mod unchecked_row;
 mod uncut_outline;
 mod undeclared_read;
+mod undescribed_command;
 mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
@@ -742,6 +746,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     UnreadParams,
+    UndescribedCommand,
     UnknownCommand,
     SessionFonts,
     BareRefusal,
@@ -899,6 +904,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::UnreadParams,
+        Rule::UndescribedCommand,
         Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
@@ -1056,6 +1062,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::UnreadParams => "unread-params",
+            Rule::UndescribedCommand => "undescribed-command",
             Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
@@ -1261,6 +1268,9 @@ impl Rule {
             }
             Rule::UnreadParams => {
                 "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
+            }
+            Rule::UndescribedCommand => {
+                "add a row with the id and the `{…}` of its parameters, `{}` for none, to `PANEL_COMMANDS` in `crates/ui-egui/src/menus/panel_commands.rs`, or a row to `UI_COMMANDS`, after which `cargo xtask ui-commands` writes the copy that the rule reads"
             }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
@@ -1937,7 +1947,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let sources = read_all(root, &present)?;
     // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
     // A test of the app can also run a command of the app.
-    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || unknown_command::names_app_ids(p);
     let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
@@ -4495,6 +4505,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(unread_params::hits(&file));
+    hits.extend(undescribed_command::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));

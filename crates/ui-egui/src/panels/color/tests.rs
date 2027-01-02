@@ -658,8 +658,8 @@ fn ui_color_panel_sets_the_panel_or_the_pop_ups() {
     assert_eq!(read(&mut app, json!({"popup": true})), (false, true), "the pop-ups keep theirs");
     let before = (app.ui.color_panel, app.ui.color_popup);
     let toggle = CommandRef::from(ColorPanelCommand::ToggleOptions).id;
-    for command in ["ui.colorPanel", toggle.as_str()] {
-        assert_eq!(app.run(command, json!({"popup": "yes", "options": true})).unwrap_err(), "`popup` must be true or false");
+    for (command, params) in [("ui.colorPanel", json!({"popup": "yes", "options": true})), (toggle.as_str(), json!({"popup": "yes"}))] {
+        assert_eq!(app.run(command, params).unwrap_err(), "`popup` must be true or false", "{command}");
     }
     assert_eq!((app.ui.color_panel, app.ui.color_popup), before, "an error changes nothing");
 }

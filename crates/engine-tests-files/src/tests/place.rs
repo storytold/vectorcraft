@@ -1887,6 +1887,12 @@ fn an_svg_placed_with_crop_is_framed_by_its_viewbox() {
         let id = &r["ids"][0];
         assert!(near(path_bounds(&s, id), Rect::new(140.0, 160.0, 220.0, 260.0)), "{key}: {:?}", path_bounds(&s, id));
         assert!(matches!(node(&s, id).kind, NodeKind::Group { clip: true, .. }), "{key}: clipped to the viewBox");
+        let mut asked = file("glyph.svg", svg);
+        let by_art = s.execute("file.place.info", &asked).unwrap();
+        asked[key] = json!("crop");
+        let framed = s.execute("file.place.info", &asked).unwrap();
+        assert_ne!(by_art["width"], by_art["height"], "{key}: the art is not square");
+        assert_eq!(framed["width"], framed["height"], "{key}: file.place.info tells the size of the square viewBox");
         // A null is an error, except in a step of a saved action, where it counts as left out.
         for (given, saved, by_art) in
             [(json!({}), false, "no key"), (json!({(key): "bounding"}), false, "bounding"), (json!({(key): null}), true, "null in a saved step")]

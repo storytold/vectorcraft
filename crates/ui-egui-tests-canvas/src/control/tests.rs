@@ -515,7 +515,10 @@ fn requests_refuse_a_parameter_that_an_interface_command_does_not_take() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     app.run("view.rotate", json!({"angle": 30})).unwrap();
-    let state = |app: &VectorcraftApp| (app.session.prefs.use_precise_cursors, app.view().unwrap().rotation, app.ui.screen_mode);
+    let state = |app: &VectorcraftApp| {
+        let artboards = app.session.active().unwrap().doc.artboards.len();
+        (app.session.prefs.use_precise_cursors, app.view().unwrap().rotation, app.ui.screen_mode, artboards)
+    };
     let before = state(&app);
     for method in ["engine.execute", "ui.menu.invoke"] {
         for (id, params, refused) in [
@@ -580,6 +583,15 @@ fn requests_refuse_a_parameter_that_an_interface_command_does_not_take() {
             // Commands of panel menus.
             ("ui.layers.showOpacity", json!({"onn": true}), "unknown parameter `onn`; did you mean `on`?"),
             ("ui.actionStudio.playEntry", json!({"id": 1, "twice": true}), "unknown parameter `twice`; the command takes: id"),
+            ("ui.artboards.new", json!({"name": "Back"}), "unknown parameter `name`; the command takes no parameters"),
+            ("ui.links.show", json!({"shw": "missing"}), "unknown parameter `shw`; did you mean `show`?"),
+            (
+                "window.panel.minimize",
+                json!({"panel": "layers", "collapsed": true}),
+                "unknown parameter `collapsed`; the command takes: panel, minimized",
+            ),
+            ("colorPanel.toggle_options", json!({"options": true}), "unknown parameter `options`; the command takes: popup"),
+            ("ui.colorWheel.gamut", json!({"on": true}), "unknown parameter `on`; the command takes no parameters"),
         ] {
             let r = input_request(&mut app, method, json!({"command": id, "params": params}));
             assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method} {id}");
@@ -587,11 +599,11 @@ fn requests_refuse_a_parameter_that_an_interface_command_does_not_take() {
         }
     }
     assert_eq!(state(&app), before, "a refused request changes nothing");
-    for (id, params) in [("view.preciseCursors", Value::Null), ("view.rotateReset", json!({}))] {
+    for (id, params) in [("view.preciseCursors", Value::Null), ("view.rotateReset", json!({})), ("ui.artboards.new", json!({}))] {
         let r = input_request(&mut app, "engine.execute", json!({"command": id, "params": params}));
         assert_eq!(r["ok"], true, "{id}: {r}");
     }
-    assert_eq!(state(&app), (!before.0, 0.0, before.2));
+    assert_eq!(state(&app), (!before.0, 0.0, before.2, before.3 + 1));
 }
 
 /// An interface command that passes its options on to an engine command takes every option that the engine command's

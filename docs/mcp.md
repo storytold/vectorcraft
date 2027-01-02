@@ -2451,8 +2451,8 @@ Recent Colors row, and `true` shows it again; applied colors still join the list
 Mixer of the Fill and Stroke chips (Control bar and Properties panel) and the gradient stop's. With `popup` true,
 `options` and `recentColors` set and answer the pop-ups' own choices, which start shown; without it, or with `false`,
 they are the Color panel's. The gradient stop's pop-up has no Recent Colors row, so `recentColors` does not change it.
-`mode` and `rgbPercent` are the same for both. The menu commands `colorPanel.toggleOptions`
-and `colorPanel.showRecentColors` take `popup` too.
+`mode` and `rgbPercent` are the same for both. The menu commands `colorPanel.toggle_options`
+and `colorPanel.show_recent_colors` take `popup` too.
 `ui.colorPanel {"rgbPercent": true}` shows the Color panel's RGB fields in percent, as a double-click right of an RGB
 field does, and `false` shows them from 0 to 255 again. `ui.colorRgbPercent` (Toggle RGB Percent in the command
 palette and Keyboard Shortcuts) switches between the two and answers true when the fields show in percent.
@@ -5680,8 +5680,11 @@ The engine checks the keys of `params` of every command it runs against the comm
 turn comes, so the edits of the steps before it stay, also with `atomic: true`. The app checks the keys of its own commands
 (`view.*`, `window.*`, `ui.*` and the other commands with `ui: true`) against their descriptions in the same way when
 `command_run`, a step of `command_batch` or `engine.execute` runs one, and its error has no `invalid parameters for …:` in
-front. The options that such a command passes on to an export (`…options as document.exportPdf`) are checked as the export
-checks them. The object the description
+front. This includes the commands that only a panel's menu has and that `command_list` does not return, such as
+`ui.links.show` and `colorPanel.toggle_options`. The error for a parameter that one of them does not take names the
+parameters that it takes, or the one with the most similar name. The options that such a command passes on to an export
+(`…options as document.exportPdf`) are checked as the export checks them. The number in the id of a command such as
+`view.goto3` has no sign and no leading zero: `view.goto03` is no command. The object the description
 starts with, `{x, width?: pt, name?|title?: …}`, names the keys; `?` marks an optional one. A key it doesn't name is
 refused before the command runs:
 
@@ -17369,13 +17372,13 @@ drawing, and canceling the interaction restores that default.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
-The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
-`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show
+The mode-row commands `colorPanel.grayscale_slider`, `colorPanel.rgb_sliders`, `colorPanel.hsb_sliders`,
+`colorPanel.cmyk_sliders` and `colorPanel.web_color_sliders` accept `{"target": "gradientStop"}` to show
 the open popover's selected stop or point in that mode. They edit nothing. `ui.colorPanel` does not accept
 `target`. For example, this request shows the selected stop or point as CMYK:
 
 ```json
-{"name":"run_command","arguments":{"command":"colorPanel.cmykSliders","params":{"target":"gradientStop"}}}
+{"name":"run_command","arguments":{"command":"colorPanel.cmyk_sliders","params":{"target":"gradientStop"}}}
 ```
 
 To convert the stops or points themselves, use the `colorMode` of `paint.editGradient`'s `stop` or of

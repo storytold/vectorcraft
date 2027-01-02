@@ -59,7 +59,7 @@ commands:
   command-params  check the params texts of the engine's commands: fail on a parameter that a command's
                   code reads, or a test gives it, and its text does not list, on a parameter that a
                   command needs and a test leaves out, on an id that a test runs and no command has,
-                  and on a params text that cannot be read
+                  on a params text that cannot be read, and on a command of the app without one
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option

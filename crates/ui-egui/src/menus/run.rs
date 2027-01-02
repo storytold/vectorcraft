@@ -5,11 +5,14 @@ use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::params::{check_file_values, check_keys, check_object, check_passed_options, check_saved_file_values};
 use vectorcraft_ui_dialogs::menus::run::opt_texts;
-pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text};
+pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text, slot_number};
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
-use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::panel_commands::panel_params;
+use super::slots::{
+    first_slot, recent_font_slot, recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot,
+};
 use super::state::{checked, covered_document, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
@@ -97,22 +100,27 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
     }
 }
 
-/// Commands of panel menus that take parameters and are not in [`UI_COMMANDS`], each with its params description.
-const PANEL_COMMANDS: &[(&str, &str)] = &[
-    (vectorcraft_ui_dialogs::panels::layers::controls::RECALL, "{name: string}"),
-    (vectorcraft_ui_dialogs::panels::layers::controls::SHOW_OPACITY, "{on?: bool}"),
-    (crate::panels::action_studio::PLAY_ENTRY, "{id: the id of an entry or a group}"),
-];
-
-/// The params description of the app's own command `id`.
+/// Returns the params description of the app's command `id` from [`UI_COMMANDS`] or [`panel_params`].
+/// An unlisted perspective preset or user library slot uses the description of its [`first_slot`].
 pub(crate) fn ui_params(id: &str) -> Option<&'static str> {
-    let listed = UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3);
-    listed.or_else(|| PANEL_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1))
+    let listed = |id: &str| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3);
+    listed(id).or_else(|| panel_params(id)).or_else(|| listed(&first_slot(id)?))
+}
+
+/// Panics in a debug build when command `id` succeeds without a parameter description.
+pub(crate) fn assert_described(id: &str, result: &Result<Value, String>) {
+    debug_assert!(result.is_err() || is_described(id), "no params text describes `{id}`: add a row to PANEL_COMMANDS in menus/panel_commands.rs");
+}
+
+/// Whether the params of command `id` have a description, as one of the app's own commands ([`ui_params`]), of the engine's
+/// or of a plug-in's.
+pub(super) fn is_described(id: &str) -> bool {
+    ui_params(id).is_some() || vectorcraft_engine::find_command(id).is_some() || vectorcraft_engine::cmd::plugin::is_command_id(id)
 }
 
 /// `params` are an object or null and have only keys that the params description of command `id` names, or the
-/// parameter error naming the one it doesn't (#1442). One of [`UI_COMMANDS`] and [`PANEL_COMMANDS`] is checked against its
-/// description there ([`check_keys`]), the options that it passes on to an export command against those that the export
+/// parameter error naming the one it doesn't (#1442). One of the app's own commands is checked against its description
+/// ([`ui_params`], [`check_keys`]), the options that it passes on to an export command against those that the export
 /// takes ([`check_passed_options`]), and a `path` or another file value of its that is of the wrong type is an error too
 /// ([`check_file_values`]). `file.save` and `file.exportForScreens` take the params of the engine command they run. A
 /// `file.exportAs` without a `path` takes only what Export As opens with ([`check_export_as`]), and `ui.savePdfDialog` only
@@ -658,13 +666,10 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
         },
-        id if id.starts_with("type.recentFont") => {
-            let n: usize = id["type.recentFont".len()..].parse().unwrap_or(0);
-            match n.checked_sub(1).and_then(|i| app.recent_fonts().get(i)).cloned() {
-                Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
-                None => Err("no such recent font".into()),
-            }
-        }
+        id if id.starts_with("type.recentFont") => match recent_font_slot(app, id).cloned() {
+            Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
+            None => Err("no such recent font".into()),
+        },
         "view.edges" => flag(&mut app.ui.view.edges),
         "view.artboards" => flag(&mut app.ui.view.artboards),
         "view.template" => flag(&mut app.ui.view.templates),
