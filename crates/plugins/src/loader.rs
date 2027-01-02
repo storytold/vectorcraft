@@ -23,8 +23,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use web_time::Instant;
-
 use crate::safe_mode::{self, Item};
 use crate::{Error, Result};
 
@@ -150,12 +148,13 @@ impl<T: Send + 'static> Loads<T> {
         let deadline = LOAD_DEADLINE;
         #[cfg(any(test, feature = "test-steady"))]
         let deadline = deadline.max(crate::steady::LOAD_DEADLINE);
-        let origin = Instant::now();
+        // Where there is no clock ([`crate::clock`]) every job takes no time, so none fails its deadline.
+        let origin = crate::clock::now();
         let clock = move || {
-            let now = Instant::now();
+            let now = crate::clock::now();
             #[cfg(any(test, feature = "test-steady"))]
-            let now = now + crate::steady::time_passed();
-            now.duration_since(origin)
+            let now = now.map(|now| now + crate::steady::time_passed());
+            origin.zip(now).map_or(Duration::ZERO, |(at, now)| now.saturating_duration_since(at))
         };
         Self::with(jobs, workers, deadline, Arc::new(clock))
     }

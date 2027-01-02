@@ -751,8 +751,13 @@ app's Presentation Mode, the next frame clears the guides without a `hoverEnd`.
 ## The sandbox
 
 The host is [`wasmi`](https://github.com/wasmi-labs/wasmi), a pure-Rust WebAssembly interpreter (MIT OR Apache-2.0). It
-builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. Limits (`vectorcraft_plugins::Limits`,
-defaults):
+builds for `wasm32-unknown-unknown` too, so plug-ins also run in the web build. The web UI and the separately
+built plug-in worker enable the `vectorcraft-plugins` feature `web-clock` to enforce deadlines with
+`performance.now()`. Other browser embedders must enable it too. On `wasm32-unknown-unknown` without
+`web-clock`, the time limits below do not apply. Cancellation and the instruction, memory, output and
+command-call limits still apply. The first view [defers uncached live effects](#live-effects-while-a-document-opens).
+
+Limits (`vectorcraft_plugins::Limits`, defaults):
 
 | Limit | Default | On violation |
 |---|---|---|
@@ -761,7 +766,7 @@ defaults):
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
-| Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
+| Wall clock (when available) | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
 | Import input | The limit is 128 MiB (`vectorcraft_plugins::import::MAX_INPUT_BYTES`). It does not apply to a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10). | A file over the limit does not open. If it was given by `path`, the host reads at most 128 MiB of it. |
 | Import read | Each `vc_import_read` call can request up to 16 MiB. | A request over the limit returns `-3`. |
@@ -794,7 +799,7 @@ value; a saved preferences file with another value reads as Normal.
 
 ### Live effects while a document opens
 
-While the app draws a document on screen, the live-effect runs of its first view share a 2,000 ms budget
+With a clock, the live-effect runs of a document's first view share a 2,000 ms budget
 (`vectorcraft_plugins::deferred::OPENING_BUDGET_MS`, VectorCraft's own value), measured from the first run. Each run
 takes the lesser of its 5 s limit and what is left of the budget; once the budget is spent no run starts, and a result
 that comes back after it is not used. A stage left out this way, or one that times out, traps, returns output the host
@@ -804,6 +809,16 @@ Deferred Effects (`effect.refreshDeferred`) runs them again with a fresh budget,
 them with the reason (`budget`, `timeout`, `missing`, `failed`, `safeMode`). Each document has its own budget.
 Exports, Expand Appearance and commands run every stage under the 5 s limit. The web build has the same budget,
 measured with the page's `performance.now()`.
+
+On `wasm32-unknown-unknown` without `web-clock`, the first view starts no live-effect plug-ins.
+In Safe Mode, the host reports `safeMode` and skips the cache. Otherwise, it reports `missing` if
+the plug-in is unavailable and `failed` if its parameters are invalid. For stages that pass these
+checks, the host reuses a cached result or keeps the reason for a cached failure.
+
+Without a cached entry, a stage that passes those checks draws its input art and is listed as
+`budget`. Effect › Refresh Deferred Effects retries these stages without a time limit for the refresh or
+for individual calls. Exports and commands also have no per-call deadline. Each call still has
+its own instruction budget and the other [sandbox limits](#the-sandbox).
 
 ### Heavy filters
 
