@@ -5,6 +5,29 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 disallowed-types = [
     { path = "egui::ComboBox", reason = "use craft_ui::ComboBox: egui's combo box menu can't grow back while open (egui#5225)" },
+    # The stock egui widget types that the suite's design lint refuses (craft-libs, crates/design-lint/
+    # clippy.template.toml) and that no code here names. `egui::TextEdit` waits for the test fixtures that still build one.
+    { path = "egui::Button", reason = "use craft_ui::buttons::Button or IconButton", allow-invalid = true },
+    { path = "egui::Checkbox", reason = "use craft_ui::choice::Checkbox", allow-invalid = true },
+    { path = "egui::RadioButton", reason = "use craft_ui::choice::RadioGroup", allow-invalid = true },
+    { path = "egui::DragValue", reason = "use craft_ui::text::NumberField", allow-invalid = true },
+    { path = "egui::Slider", reason = "use craft_ui::value_drag::Slider", allow-invalid = true },
+    { path = "egui::RangeSlider", reason = "use craft_ui::value_drag::RangeSlider", allow-invalid = true },
+    { path = "egui::ProgressBar", reason = "use craft_ui::display::Progress", allow-invalid = true },
+    { path = "egui::Spinner", reason = "use craft_ui::display::Spinner", allow-invalid = true },
+    { path = "egui::Hyperlink", reason = "use craft_ui::buttons::Link", allow-invalid = true },
+    { path = "egui::Link", reason = "use craft_ui::buttons::Link", allow-invalid = true },
+    { path = "egui::Separator", reason = "use craft_ui::display::Divider", allow-invalid = true },
+    { path = "egui::CollapsingHeader", reason = "use craft_ui::sections::Section or craft_ui::list::ListRow", allow-invalid = true },
+    { path = "egui::containers::menu::MenuBar", reason = "use craft_ui::menu::MenuBar", allow-invalid = true },
+    { path = "egui::containers::menu::MenuButton", reason = "use craft_ui::menu::Menu", allow-invalid = true },
+    { path = "egui::containers::menu::SubMenu", reason = "use craft_ui::menu::MenuItem submenus", allow-invalid = true },
+    { path = "egui::containers::menu::SubMenuButton", reason = "use craft_ui::menu::MenuItem submenus", allow-invalid = true },
+    { path = "egui::Tooltip", reason = "use craft_ui::contract::Props::tooltip or craft_ui::contract::Show::show_with_tip", allow-invalid = true },
+    # Stock egui text and containers. `egui::Window` waits for the one test that still opens one.
+    { path = "egui::RichText", reason = "use craft_ui::display::Text (role, shade, tone) or Text::styled spans" },
+    { path = "egui::Label", reason = "use craft_ui::display::Text, or craft_ui::text::SelectableText for text to copy" },
+    { path = "egui::Grid", reason = "use craft_ui::layout_components::Grid, or craft_ui::table::Table for rows to select" },
 ]
 disallowed-macros = [
     { path = "egui::include_image", reason = "egui's image loaders drop and remake images while several windows are open: draw icons with craft_ui, and pictures from a texture" },
@@ -18,14 +41,77 @@ disallowed-methods = [
     { path = "egui::Image::from_uri", reason = "egui's image loaders drop and remake images while several windows are open: use egui::Image::from_texture" },
     { path = "egui::Image::from_bytes", reason = "egui's image loaders drop and remake images while several windows are open: use egui::Image::from_texture" },
     { path = "egui::Ui::image", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use egui::Image::from_texture" },
-    { path = "egui::Button::image", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
-    { path = "egui::Button::image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
-    { path = "egui::Button::opt_image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use Button::new with egui::Image::from_texture" },
-    { path = "egui::Ui::menu_image_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use a MenuButton with egui::Image::from_texture" },
-    { path = "egui::Ui::menu_image_text_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use a MenuButton with egui::Image::from_texture" },
+    { path = "egui::Button::image", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use craft_ui::buttons::Button with `picture` or `picture_face` (a craft_ui::display::Picture of a texture)" },
+    { path = "egui::Button::image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use craft_ui::buttons::Button with `picture` or `picture_face` (a craft_ui::display::Picture of a texture)" },
+    { path = "egui::Button::opt_image_and_text", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use craft_ui::buttons::Button with `picture` or `picture_face` (a craft_ui::display::Picture of a texture)" },
+    { path = "egui::Ui::menu_image_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use craft_ui::menu::Menu" },
+    { path = "egui::Ui::menu_image_text_button", reason = "its source can be an SVG that egui's image loaders remake while several windows are open: use craft_ui::menu::Menu" },
     { path = "std::env::args", reason = "it panics on an argument that is not Unicode, such as the path of a file: use std::env::args_os" },
     { path = "std::net::TcpStream::try_clone", reason = "on Windows child processes inherit the copy (rust-lang/rust#70719) and hold the connection open after it is closed: read and write through one handle (`&TcpStream`, or an `Arc` of it)" },
     { path = "craft_font_store::Index::bundled", allow-invalid = true, reason = "it leaves out the sources the person added and a newer font list: use `FontStore::current_indexes`" },
     { path = "craft_font_manager::index::bundled", allow-invalid = true, reason = "it leaves out the sources the person added and a newer font list: use `FontStore::current_indexes`" },
+    # The stock egui widgets, tooltips and raw colour constructors of the same lint that no code here calls. Its entries
+    # for `egui::Ui::button`, `egui::Ui::separator`, `egui::Response::on_hover_text` and `egui::Color32::from_rgb`,
+    # `from_gray`, `from_rgba_unmultiplied`, `from_rgba_premultiplied` and `from_black_alpha` wait for the sites that are left.
+    # Buttons and toggles -> craft_ui::buttons and craft_ui::choice
+    { path = "egui::Ui::small_button", reason = "use craft_ui::buttons::Button with ControlSize::Sm", allow-invalid = true },
+    { path = "egui::Ui::checkbox", reason = "use craft_ui::choice::Checkbox", allow-invalid = true },
+    { path = "egui::Ui::toggle_value", reason = "use craft_ui::buttons::ToggleButton", allow-invalid = true },
+    { path = "egui::Ui::radio", reason = "use craft_ui::choice::RadioGroup", allow-invalid = true },
+    { path = "egui::Ui::radio_value", reason = "use craft_ui::choice::RadioGroup", allow-invalid = true },
+    { path = "egui::Ui::selectable_label", reason = "use craft_ui::choice::Segmented, ToggleButton or craft_ui::list::ListRow", allow-invalid = true },
+    { path = "egui::Ui::selectable_value", reason = "use craft_ui::choice::Segmented or craft_ui::list::ListRow", allow-invalid = true },
+    # Text and numbers
+    { path = "egui::Ui::text_edit_singleline", reason = "use craft_ui::text::TextField", allow-invalid = true },
+    { path = "egui::Ui::text_edit_multiline", reason = "use craft_ui::text::TextField::lines", allow-invalid = true },
+    { path = "egui::Ui::drag_angle", reason = "use craft_ui::value_drag::AngleDial", allow-invalid = true },
+    { path = "egui::Ui::drag_angle_tau", reason = "use craft_ui::value_drag::AngleDial", allow-invalid = true },
+    # Separators, links, progress
+    { path = "egui::Ui::spinner", reason = "use craft_ui::display::Spinner", allow-invalid = true },
+    { path = "egui::Ui::link", reason = "use craft_ui::buttons::Link", allow-invalid = true },
+    { path = "egui::Ui::hyperlink", reason = "use craft_ui::buttons::Link", allow-invalid = true },
+    { path = "egui::Ui::hyperlink_to", reason = "use craft_ui::buttons::Link", allow-invalid = true },
+    # Disclosure and menus
+    { path = "egui::Ui::collapsing", reason = "use craft_ui::sections::Section or craft_ui::list::ListRow", allow-invalid = true },
+    { path = "egui::Ui::menu_button", reason = "use craft_ui::menu::Menu or MenuBar", allow-invalid = true },
+    # Colour editing
+    { path = "egui::Ui::color_edit_button_srgba", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_hsva", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_srgb", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_rgb", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_srgba_premultiplied", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_srgba_unmultiplied", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_rgba_premultiplied", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::Ui::color_edit_button_rgba_unmultiplied", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_edit_button_srgba", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_edit_button_hsva", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_edit_button_srgb", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_edit_button_rgba", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_edit_button_rgb", reason = "use craft_ui::choice::Swatch with craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_picker_color32", reason = "use craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    { path = "egui::color_picker::color_picker_hsva_2d", reason = "use craft::color_ui::ui::ColorPicker", allow-invalid = true },
+    # Tooltips (stock tooltips are styled but carry no accessible description)
+    { path = "egui::Response::on_hover_text_at_pointer", reason = "use craft_ui::contract::Props::tooltip with TooltipSpec::at(TooltipAt::Pointer)", allow-invalid = true },
+    { path = "egui::Response::on_disabled_hover_text", reason = "use craft_ui::contract::Props::tooltip", allow-invalid = true },
+    { path = "egui::Response::on_hover_ui", reason = "use craft_ui::contract::Show::show_with_tip", allow-invalid = true },
+    { path = "egui::Response::on_hover_ui_at_pointer", reason = "use craft_ui::contract::Show::show_with_tip", allow-invalid = true },
+    { path = "egui::Response::on_disabled_hover_ui", reason = "use craft_ui::contract::Show::show_with_tip", allow-invalid = true },
+    { path = "egui::Response::show_tooltip_text", reason = "use craft_ui::contract::Props::tooltip with TooltipSpec::when(TooltipWhen::Now)", allow-invalid = true },
+    { path = "egui::Response::show_tooltip_ui", reason = "use craft_ui::contract::Show::show_with_tip", allow-invalid = true },
+    # Raw colour constructors -> semantic tokens: let env = Env::of(ui); StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.<group>.<name>).egui()
+    { path = "egui::Color32::from_rgb_additive", reason = "take colours from tokens", allow-invalid = true },
+    { path = "egui::Color32::from_white_alpha", reason = "take colours from tokens (state layers, overlay tokens)", allow-invalid = true },
+    { path = "egui::Color32::from_hex", reason = "take colours from tokens", allow-invalid = true },
+    { path = "egui::Rgba::from_rgb", reason = "take colours from tokens", allow-invalid = true },
+    { path = "egui::Rgba::from_rgba_unmultiplied", reason = "take colours from tokens", allow-invalid = true },
+    # Stock egui text: the shared text components take the theme's type roles and inks and are named in the accessibility
+    # tree. `egui::Ui::label` waits for the test fixtures that still call it.
+    { path = "egui::Ui::colored_label", reason = "use craft_ui::display::Text with a Tone or a Shade", allow-invalid = true },
+    { path = "egui::Ui::heading", reason = "use craft_ui::display::Text with a TypeRole" },
+    { path = "egui::Ui::monospace", reason = "use craft_ui::text::SelectableText::mono or Text with TypeRole::Mono" },
+    { path = "egui::Ui::code", reason = "use craft_ui::text::SelectableText::mono or Text with TypeRole::Mono" },
+    { path = "egui::Ui::small", reason = "use craft_ui::display::Text with a TypeRole" },
+    { path = "egui::Ui::strong", reason = "use craft_ui::display::Text with a TypeRole" },
+    { path = "egui::Ui::weak", reason = "use craft_ui::display::Text with a Shade" },
 ]
 cognitive-complexity-threshold = 30
