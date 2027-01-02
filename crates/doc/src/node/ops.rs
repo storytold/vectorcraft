@@ -2048,7 +2048,7 @@ impl Node {
     /// The most shapes that a fill or stroke of this group or layer can paint, up to 2: 0 for one that holds only
     /// symbol instances and images, 1 for a single path. Anything that can make more shapes counts as 2: an
     /// effect, a clipping path, type, live objects and the fills and strokes of groups in it.
-    pub fn painted_member_shapes(&self) -> usize {
+    pub(crate) fn painted_member_shapes(&self) -> usize {
         fn remade(n: &Node) -> bool {
             let look = &n.appearance;
             n.clips() || n.is_compound_shape() || !look.effects.is_empty() || look.items.iter().any(|i| !i.effects().is_empty())
@@ -2075,6 +2075,33 @@ impl Node {
             found
         }
         if remade(self) { 2 } else { members(self) }
+    }
+
+    /// Whether the members of this group or layer give its fills and strokes a shape to paint. The visible ones
+    /// do, at any depth of the groups in it, and for one that clips its clipping path, shown or hidden. Effects, and the
+    /// fills and strokes of groups in it, give no shape of their own. Images, symbol instances and guides give none, but
+    /// an instance in a compound shape does.
+    pub fn has_member_shapes(&self) -> bool {
+        fn gives(n: &Node, in_compound: bool) -> bool {
+            match &n.kind {
+                NodeKind::Path { path, guide, .. } => !guide && !path.subpaths.is_empty(),
+                NodeKind::Compound { children, .. } => !children.is_empty(),
+                NodeKind::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
+                NodeKind::Image(_) => false,
+                NodeKind::SymbolInstance { .. } => in_compound,
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, in_compound),
+                NodeKind::Envelope { content, .. } => content.iter().any(|c| c.visible && gives(c, in_compound)),
+                _ => n.has_clip_shapes(),
+            }
+        }
+        fn members(n: &Node, in_compound: bool) -> bool {
+            if n.clips() {
+                return n.clipping_path().is_some_and(|clip| clip.has_clip_shapes());
+            }
+            let in_compound = in_compound || n.is_compound_shape();
+            n.clip_members().any(|c| gives(c, in_compound))
+        }
+        members(self, false)
     }
 
     /// Whether the fills and strokes of this object paint the shapes of its members: those of a group or layer do.

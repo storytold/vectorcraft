@@ -753,8 +753,9 @@ pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: 
 /// taken back, an id can name another object with equal effects, so the edit does not go on then.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadEffects {
-    /// The [`steps_undone`](vectorcraft_engine::DocState::steps_undone) of the document.
-    steps_undone: u64,
+    /// The [`steps_undone`](vectorcraft_engine::DocState::steps_undone) of the document. `None` when a named object was only
+    /// in a preview: its id is free once the preview is canceled.
+    steps_undone: Option<u64>,
     /// Whether the edit is of a fill's or stroke's effects.
     rows: bool,
     /// The appearance of each named object, the one the dialog shows first.
@@ -767,8 +768,14 @@ impl ReadEffects {
     fn of(app: &VectorcraftApp, edit_target: &Value) -> Option<Self> {
         let state = app.session.active()?;
         let ids = edit_target["ids"].as_array().into_iter().flatten();
-        let objects = ids.map(|id| Some(state.doc.node(vectorcraft_doc::NodeId(id.as_u64()?))?.appearance.clone())).collect::<Option<_>>()?;
-        Some(Self { steps_undone: state.steps_undone(), rows: edit_target["item"].is_u64(), objects })
+        let confirmed = state.history_document();
+        let (mut objects, mut in_confirmed) = (Vec::new(), true);
+        for id in ids {
+            let id = vectorcraft_doc::NodeId(id.as_u64()?);
+            objects.push(state.doc.node(id)?.appearance.clone());
+            in_confirmed &= confirmed.node(id).is_some();
+        }
+        Some(Self { steps_undone: in_confirmed.then(|| state.steps_undone()), rows: edit_target["item"].is_u64(), objects })
     }
 
     /// The effect at `index` of the list the edit names in the first object, as it was read.
@@ -785,7 +792,7 @@ impl ReadEffects {
         let Some(state) = app.session.active() else { return false };
         let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
         let ids = edit_target["ids"].as_array().map_or(&[][..], Vec::as_slice);
-        state.steps_undone() == self.steps_undone
+        self.steps_undone == Some(state.steps_undone())
             && ids.len() == self.objects.len()
             && ids.iter().zip(&self.objects).all(|(id, read)| {
                 let now = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
@@ -1958,6 +1965,27 @@ mod tests {
         set(&mut app, "size", json!(20));
         ok(&mut app);
         assert_eq!([a, b].map(|node| effects_of(&app, node, None)), before, "OK edited an object after another one's effect was replaced");
+        assert!(asks_to_reopen(&app), "{}", app.ui.status);
+    }
+
+    /// OK leaves an object alone that took the id of the one the dialog read, which only the preview of another dialog had
+    /// drawn, also when the new object has an equal effect.
+    #[test]
+    fn ok_leaves_an_object_that_took_the_id_of_a_previewed_one_alone() {
+        let mut app = app();
+        rect(&mut app, 100);
+        app.run("effect.dialog", json!({"effect": "distort.zigZag"})).unwrap();
+        set(&mut app, "preview", json!(true));
+        effect_frame(&mut app);
+        assert!(app.session.in_interaction(), "the Zig Zag previews");
+        let node = roughened(&mut app);
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "index": 0, "item": null})).unwrap();
+        assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).is_none(), "the canceled preview had the rectangle");
+        assert_eq!(roughened(&mut app), node, "the new rectangle has the freed id");
+        let before = (effects_of(&app, node, None), steps(&app));
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        assert_eq!((effects_of(&app, node, None), steps(&app)), before);
         assert!(asks_to_reopen(&app), "{}", app.ui.status);
     }
 

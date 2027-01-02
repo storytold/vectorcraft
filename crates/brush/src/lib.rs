@@ -2971,16 +2971,8 @@ fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, on_plate: boo
         return false;
     }
     let own_rows = || n.appearance.items.iter().any(|item| item_knocks_out(item, discards_white));
-    // The fills and strokes of a group paint the shapes of its visible members, and those of a clip group the area of its
-    // clipping path, which clips while it is hidden too.
-    let group_rows = || {
-        own_rows()
-            && if n.clips() {
-                n.clipping_path().is_some_and(|clip| clip.has_clip_shapes())
-            } else {
-                n.children().into_iter().flatten().any(|c| c.visible) && n.painted_member_shapes() > 0
-            }
-    };
+    // The fills and strokes of a group paint the shapes of its members.
+    let group_rows = || own_rows() && n.has_member_shapes();
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             return group_rows()

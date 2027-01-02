@@ -5124,6 +5124,56 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         assert_eq!(brush_has_knockout(&group, &discards), visible, "mask member visible: {visible}");
         assert_eq!(art_knocks_out(&group, &discards), visible, "preview, mask member visible: {visible}");
     }
+    // A member that gives the white fill no shape leaves an isolated group beside it one picture.
+    let group = |members: Vec<Node>| Node::group(NodeId(5), members.into_iter().map(Arc::new).collect());
+    let painted = |mut n: Node| {
+        n.appearance.items = vec![fill(&black)];
+        n
+    };
+    let affected = |mut n: Node| {
+        n.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true }];
+        n
+    };
+    let compound_shape = |mut n: Node| {
+        n.extras_mut().compound_shape = true;
+        n
+    };
+    let image = || Node::clone(&linked_art(10.0, 10.0).children().unwrap()[1]);
+    let instance = || Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    let text = |s: &str| Node::new(NodeId(7), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, s, CharStyle::default()))));
+    let bent = |content: Node| {
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let content = vec![Arc::new(content)];
+        let (options, frame) = Default::default();
+        Node::new(NodeId(8), NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame })
+    };
+    let bare = || square(Paint::None);
+    let members = [
+        ("an empty group", group(vec![]), false),
+        ("an empty group with a fill", painted(group(vec![])), false),
+        ("an empty group with an effect", affected(group(vec![])), false),
+        ("a group of an empty group", group(vec![group(vec![])]), false),
+        ("a group of a path", group(vec![bare()]), true),
+        ("a path without points", Node::path(NodeId(9), Default::default(), Appearance::default()), false),
+        ("type", text("A"), true),
+        ("type without characters", text(""), false),
+        ("an image", image(), false),
+        ("an instance", instance(), false),
+        ("a compound shape of an instance", compound_shape(group(vec![instance()])), true),
+        ("a bent image", bent(image()), false),
+        ("a bent path", bent(bare()), true),
+    ];
+    for (what, member, knocks_out) in members {
+        let mut isolated = group(vec![square(black.clone())]);
+        isolated.isolate = true;
+        let mut white_group = group(vec![member]);
+        white_group.appearance.items = vec![fill(&white)];
+        let mut art = group(vec![isolated, white_group]);
+        assert_eq!(brush_has_knockout(&art, &discards), knocks_out, "{what}");
+        darken_overprinting_art(std::slice::from_mut(&mut art), &discards, &|_| false);
+        let whole = if knocks_out { BlendMode::Normal } else { BlendMode::Darken };
+        assert_eq!(art.children().unwrap()[0].blend, whole, "{what}, preview");
+    }
 }
 
 /// A preview draws a brush piece's hidden root and skips its hidden members.

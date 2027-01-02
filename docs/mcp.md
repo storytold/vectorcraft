@@ -13391,9 +13391,10 @@ act on several fills/strokes at once, and `appearance.showAllHidden` makes every
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
 (`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question. OK of
 such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it when what the dialog read in its
-objects is no longer what the confirmed drawing has, or after an undo or a redo while it was open, and so is
-`ui.dialog.confirm` of Edit on the question (control protocol, Effect dialogs). The Color Picker of an effect's color in
-the Appearance panel or the 3D and Materials panel is refused in the same cases.
+objects is no longer what the confirmed drawing has, or after an undo or a redo while it was open, or once
+`symbol.exitEditing` or `text.discardEmpty` took back a step, and so is `ui.dialog.confirm` of Edit on the question
+(control protocol, Effect dialogs). The Color Picker of an effect's color in the Appearance panel or the 3D and Materials
+panel is refused in the same cases.
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within object
 effect lists that are identical or differ only in `onArt`, or within a shared fill or stroke. Copies and moves between
