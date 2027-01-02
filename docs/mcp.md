@@ -11425,6 +11425,11 @@ changed, and their names cannot be used for others. Spaces around a preset's nam
 from the saved preferences, which gets a number when another saved preset has the name already. The saved presets are
 kept with the preferences, and resetting the preferences keeps them.
 
+`view.guides.make {}` (View › Guides › Make Guides) turns the selected paths into guides → `{count}`. It is off with the
+reason "select a path" while the selection holds no path that is neither a guide nor a clipping path.
+`object.shape.convertToShape {}` (Object › Shape › Convert to Shape) is off with that reason while no path or guide path is
+selected, alone or inside a selected group.
+
 `view.guides.release {index?, ids?}` (View › Guides › Release Guides) turns guides into paths → `{count, skipped}`. With
 `index` it releases that ruler guide, and with `ids` it releases those guide paths (and the guide paths inside them).
 Otherwise it releases the selected guide paths and ruler guides, and with no guide selected it releases every guide
@@ -18098,7 +18103,8 @@ or pulls handles out in line with the neighbouring anchors (a smooth anchor with
 are at one point, as in a closed path of two anchors, the handles follow the anchor's curves, or run across them when the
 path turns straight back; `to: "smooth"` of `path.join` and `path.averageJoin` does the same. An anchor with no direction,
 such as a single point, stays as it is. When every anchor already has the requested form, a live shape stays live
-and the command records no undo step. `path.cutAtAnchors {}`
+and the command records no undo step. It is off with the reason "select a path" while no path, guide path or blend is
+selected. `path.cutAtAnchors {}`
 (Cut Path at Selected Anchor Points) cuts there and answers `{ids}`: a closed path opens at the cut, its two ends
 on top of each other, and an open path becomes one path per piece. A clipping path or a key of a blend stays one path
 with a subpath per piece, here and in `path.split`. Each cut leaves one of its two anchors selected,
@@ -18471,6 +18477,8 @@ Splitting the isolated root path into sibling pieces ends that path’s isolatio
 `path.lineCut` and `path.rectCut` keep the pieces of earlier cuts apart in a key of a blend and in a compound clipping
 path, which hold all their pieces in one object. A Line Cut along the edge of an earlier cut can still split
 other selected art that it crosses. When the line splits nothing, the command changes nothing and adds no undo step.
+`path.mirrorCut`, `path.lineCut` and `path.rectCut` are off with the reason "select a path" while no path or compound
+path is selected, alone or inside a selected group. A guide path and a clipping path do not count.
 
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
 `path.joinScrub` and `path.blob` refuse a pen `pressure` outside 0 to 1, a `tiltX` or `tiltY` outside -90 to 90, a
@@ -34590,6 +34598,12 @@ toolbars, after the Knife, and `ui.tool.list` lists it there. A toolbar edited b
 until Reset Toolbar. None has a shortcut; one can be set in Edit › Keyboard Shortcuts › Tools. Each edit is one undo
 step, and an edit that changes nothing makes no step.
 
+`addon.pathtools.setAnchor`, `smooth`, `corner`, `equalize`, `removeKeepShape`, `addPoints`, `close`, `divideDashes`,
+`expandDashes`, `shape.convert`, `shape.reverseSlice` and `shape.duplicateReverseSlice` are off with the reason "select a
+path" while no path is selected, alone or inside a selected group; guides do not count. `tangentCircle`, `commonTangents`
+and `centerline` are off in the same way, and a guide counts for them. For a command that takes `ids`, the objects given
+count instead of the selection.
+
 Tools:
 
 - **Anchor Eraser Brush** (`anchorEraserBrush`): a drag over selected paths runs `addon.pathtools.erase` with the
@@ -35212,8 +35226,8 @@ it with a live Offset Path effect of `offset` points (negative insets), and sele
 (default), `"round"` or `"square"` (corners cut off flat), `miterLimit` 1 to 500 (4; sharp corners). A selected object that
 already has that effect (a Contour made earlier) has its effect changed instead of getting another, so the same call
 adjusts a Contour. The original is kept, and nothing is baked: `effect.expandAppearance` turns a Contour into plain paths.
-Type, images and groups are left alone; with nothing to offset it says "select paths or shapes". One undo step. Result:
-`{ids, created, updated}`.
+Type, images and groups are left alone. The command is off with the reason "select a path" while no path is selected, and
+with only a group of paths selected it says "select paths or shapes". One undo step. Result: `{ids, created, updated}`.
 
 The tool (`contour`) drags a distance from the selected shape's edge, outward to grow and inward to shrink: the press
 changes nothing until the pointer moves, a Contour that already stands at a distance continues from it, Shift rounds to
@@ -36062,7 +36076,8 @@ four pens in HP-GL without a pen table.
 `addon.packaging.setRole` (`{role: cut|crease|partialCut|perforation|none, ids?, overprint?: true}`) gives the role to
 each path, compound path and live shape among the objects (the selection by default), through groups and clip groups.
 Objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and
-counted as skipped, also when `ids` names them. The top stroke is painted with the role's swatch at 100% and shown if
+counted as skipped, also when `ids` names them. The command is off with the reason "select a path" while the objects hold
+no path or compound path; a guide path and a clipping path do not count. The top stroke is painted with the role's swatch at 100% and shown if
 it was hidden, a path without a stroke gets a 1 pt stroke, and the stroke overprints unless `overprint` is false. When
 the document lacks the role's swatch, the command makes it as a global spot swatch in the document's color mode: Cut 100%
 magenta, Crease 100% cyan, Partial Cut 100% yellow and Perforation 50% magenta and 50% cyan (VectorCraft's own defaults).

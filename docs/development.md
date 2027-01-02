@@ -1127,6 +1127,12 @@ A `NumberField` keeps what the user has typed and not entered while its panel sh
 
 The lint fails on a hit of `untargeted-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. In a file that calls `apply_edits`, `apply_event`, `apply_number` or `apply_number_event`, it reports a `NumberField` made with `Bind::given`, and a `fields::size_field`, in a function that names no `edit_target`. It does not report a function that returns the field. It does not find a field without a target in a function that gives one to another field, or a field in a file that calls none of these functions. For a value that is no value of the selection, such as a preference, write `// test-lint: allow untargeted-field <reason>` above the field.
 
+### Commands that are on for a selection they refuse
+
+The check of a `cmd!` row decides whether its menu item is on. With `has_selection`, the item is on for every object, also when the command then answers "select paths". Give a command that works on paths `has_selected_path`, `has_selected_path_or_guide` if it also takes guides, or `has_selected_drawn_path` if it leaves out guides and clipping paths and takes compound paths. The item is then dimmed and says why.
+
+The lint fails on a hit of `late-refusal`, which reads the `cmd!` rows of `crates/engine/src/cmd` that ship. It reports a row with `has_selection` whose run function, in the same file, holds a text that starts with "select" and names paths, shapes or rectangles, or that says "no … selected" about them. It does not report a text about a number of objects, such as "select two closed paths", or a text in a constant or in another function.
+
 ### Menu choices that stay in English
 
 The `label()` of a type outside the interface, such as `Dither::label`, gives an English text. Translate it where a menu or a radio row shows it: `Entry::new(dither, tl!(dither.label()))`.

@@ -155,6 +155,12 @@ fn contour_refuses_what_it_cannot_offset() {
     // Type is not a path to offset.
     s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Hi"})).unwrap();
     let err = s.execute("addon.contour.set", &json!({"offset": 5})).unwrap_err().to_string();
+    assert!(err.contains("select a path"), "{err}");
+    // A group is not offset, whatever it holds.
+    let ids = [rect(&mut s, 50.0, 0.0, 30.0, 30.0), rect(&mut s, 90.0, 0.0, 30.0, 30.0)];
+    select(&mut s, &ids);
+    s.execute("object.group", &json!({})).unwrap();
+    let err = s.execute("addon.contour.set", &json!({"offset": 5})).unwrap_err().to_string();
     assert!(err.contains("select paths or shapes"), "{err}");
 }
 

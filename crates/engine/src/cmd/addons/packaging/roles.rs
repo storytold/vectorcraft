@@ -17,7 +17,7 @@ use super::super::super::graph::{
     graph_line, in_graph, kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_bands,
 };
 use super::super::super::overprint::edit_counted;
-use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
+use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selected_drawn_path, switch_or, text_param};
 use crate::{Result, Session};
 
 use vectorcraft_addons::packaging::roles::{ROLES_KEY, SET_ROLE, carries_unknown_role, give_role, move_unknown_roles, role_paint, unfit_swatch};
@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Packaging Tools"],
             None,
             "{role: cut|crease|partialCut|perforation|none, ids?: [id…] (default: the selection), overprint?: bool (true)} give each path, compound path and live shape among the objects (through groups and clip groups; objects that are locked or hidden, in a locked or hidden group or layer, or on a locked artboard are left out and counted as skipped, even when named in ids) a fold line role: its top stroke is painted with the role's swatch (addon.packaging.roles) at 100% and shown, a path without a stroke gets a 1 pt stroke, and the stroke overprints, or with overprint: false does not. A missing role swatch is made as a global spot swatch (Cut 100% magenta, Crease 100% cyan, Partial Cut 100% yellow, Perforation 50% magenta and 50% cyan, in the document's color mode; named \"Cut 2\" and so on, in the role table too, when a color group or a swatch that can't carry a role, such as a process color that is not global, has the name). none takes the role away: a role stroke keeps the color it shows, no longer linked to the swatch, and stops overprinting. A line keeps its own fold angle (addon.packaging.setFoldAngle) through a role change and through none. A graph keeps the paint and overprint of the stroke for a mark's whole series, and for its axis lines, tick marks and radar rings, when it is drawn again; it keeps no stroke for its Filled Lines bands and its drop shadows, and giving them a role returns their IDs in notKept and a warning that the role is lost when the graph is drawn again. The markers and legend swatch beside Filled Lines bands keep theirs, which becomes the stroke of the series' line when Filled Lines is turned off. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped and counted. One undo step, none when nothing changes → {ids (the objects that can carry a role), changed (the number of target nodes changed), storedChanged (whether stored graph strokes change), skipped, notKept?, warning?}",
-            has_selection,
+            has_role_target,
             set_role
         ),
         cmd!(
@@ -201,6 +201,18 @@ fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize
 /// for it ([`kept_graph_stroke`]). An object outside a graph keeps its own.
 fn loses_stroke(d: &Document, id: NodeId, bands: &mut SeriesBands, counts: &mut SeriesCounts) -> bool {
     in_graph(d, id) && kept_graph_stroke(d, id, bands, counts) != d.node(id).and_then(|n| n.appearance.stroke()).map(|stroke| &stroke.paint)
+}
+
+/// [`has_selected_drawn_path`], or a member of a compound path is selected, also a guide or a clipping
+/// path: the compound path takes the role.
+fn has_role_target(s: &Session) -> std::result::Result<(), String> {
+    has_selected_drawn_path(s).or_else(|why| {
+        let is_member = |st: &crate::DocState, id: NodeId| {
+            matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { .. }))
+                && st.doc.parent_of(id).and_then(|parent| st.doc.node(parent)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
+        };
+        if s.active().is_some_and(|st| st.selection.objects.iter().any(|id| is_member(st, *id))) { Ok(()) } else { Err(why) }
+    })
 }
 
 fn set_role(s: &mut Session, p: &Value) -> Result<Value> {

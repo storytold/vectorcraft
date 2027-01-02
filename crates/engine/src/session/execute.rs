@@ -571,10 +571,11 @@ impl Session {
             && params.get("effect").is_none()
             && params.get("ids").is_none_or(Value::is_null)
             && params.get("id").and_then(Value::as_str).is_some_and(|e| !e.starts_with('$'));
+        // `effect.refreshDeferred` and `links.unembed` look their objects up themselves: they
+        // can also be in the art of a symbol, pattern, brush or opacity mask.
+        let looks_up_ids = matches!(id, "effect.refreshDeferred" | "links.unembed");
         if cmd::params::id_stands_for_ids(spec.params) && !effect_named && self.active().is_some() {
-            // `effect.refreshDeferred` and `links.unembed` look their objects up themselves: they
-            // can also be in the art of a symbol, pattern, brush or opacity mask.
-            if matches!(id, "effect.refreshDeferred" | "links.unembed") {
+            if looks_up_ids {
                 cmd::given_object_ids(params, id)?;
             } else {
                 cmd::given_nodes(self, params, id, TAKES_GUIDE_IDS.contains(&id))?;
@@ -611,6 +612,11 @@ impl Session {
             })
             .flatten();
         if let Err(why) = self.enabled_for_params(spec, id, params, given, select_first.is_some()) {
+            // An id that names no object is the cause to report, under the command's id.
+            let missing = |st: &crate::DocState| given_ids(spec.params, params)?.into_iter().find(|given| st.doc.node(*given).is_none());
+            if let Some(NodeId(given)) = self.active().filter(|_| !looks_up_ids).and_then(missing) {
+                return Err(cmd::bad(id, format!("no such object id {given}")));
+            }
             return Err(EngineError::Disabled(id.to_string(), why));
         }
         // Only top-level commands are journaled (commands that call other commands would otherwise

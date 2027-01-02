@@ -413,6 +413,9 @@
 //! `spliced-plural` also reads code that ships: a message that puts the singular or the plural form of a
 //! word into a sentence, which a translation cannot match as a whole ([`spliced_plural`]).
 //!
+//! `late-refusal` also reads code that ships: a command of the engine that is on for every selection and then
+//! refuses one without a path ([`late_refusal`]).
+//!
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
@@ -571,6 +574,7 @@ mod joined_warning;
 mod kept_box;
 mod kept_renderer;
 mod last_by_name;
+mod late_refusal;
 mod letter_paper;
 mod link_on_ui;
 mod link_time;
@@ -823,6 +827,7 @@ pub enum Rule {
     JoinedWarning,
     ForeignHref,
     SplicedPlural,
+    LateRefusal,
     EnglishLabel,
     TranslatedStatus,
     ClearedCache,
@@ -980,6 +985,7 @@ impl Rule {
         Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
+        Rule::LateRefusal,
         Rule::EnglishLabel,
         Rule::TranslatedStatus,
         Rule::ClearedCache,
@@ -1137,6 +1143,7 @@ impl Rule {
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
+            Rule::LateRefusal => "late-refusal",
             Rule::EnglishLabel => "english-label",
             Rule::TranslatedStatus => "translated-status",
             Rule::ClearedCache => "cleared-cache",
@@ -1495,6 +1502,9 @@ impl Rule {
             Rule::SplicedPlural => {
                 "write two whole sentences, one for 1 and one for other counts, both with the count: `if n == 1 { format!(\"{n} page was left out\") } else { format!(\"{n} pages were left out\") }`. A catalog translates a message as a whole"
             }
+            Rule::LateRefusal => {
+                "give the row `has_selected_path`, or `has_selected_path_or_guide` if the command also takes guides: the menu item is then dimmed and says why. If the command takes other objects too, write a check of its own that knows them"
+            }
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
@@ -1680,7 +1690,7 @@ fn route_gate_changed(
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
 /// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
 /// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
-/// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
+/// `foreign-href`, `spliced-plural`, `late-refusal`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
@@ -1733,6 +1743,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
+            | Rule::LateRefusal
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::LinkOnUi
@@ -4574,6 +4585,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(dropped_edit::hits(&file, inherited_cfgs));
+    hits.extend(late_refusal::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(translated_status::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));

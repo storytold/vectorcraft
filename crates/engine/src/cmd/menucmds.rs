@@ -22,7 +22,7 @@ use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, fileio,
-    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
+    has_doc, has_selected_member, has_selected_path_or_guide, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -188,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Shape"],
             None,
             "{} turn paths that are rectangles (any rotation) or axis-aligned ellipses into live shapes → {converted}",
-            has_selection,
+            has_selected_path_or_guide,
             convert_to_shape
         ),
         cmd!(

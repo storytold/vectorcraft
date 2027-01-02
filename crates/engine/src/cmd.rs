@@ -361,6 +361,34 @@ pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
 }
+/// `holds` is true for a selected object; else the reason is "select a path".
+pub(crate) fn has_selected_path_where(s: &Session, holds: fn(&vectorcraft_doc::Node) -> bool) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let st = s.active().ok_or("no document open")?;
+    if st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).any(holds) { Ok(()) } else { Err("select a path".into()) }
+}
+/// A path or a guide path is selected, or inside a selected group or compound path: commands that
+/// also take the outline of a guide.
+pub fn has_selected_path_or_guide(s: &Session) -> std::result::Result<(), String> {
+    fn holds_path(n: &vectorcraft_doc::Node) -> bool {
+        matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_path(c)))
+    }
+    has_selected_path_where(s, holds_path)
+}
+/// A compound path, or a path that is neither a guide nor a clipping path, is selected or inside
+/// a selected group: the cutting commands and Make Fold Line.
+pub fn has_selected_drawn_path(s: &Session) -> std::result::Result<(), String> {
+    fn holds_drawn_path(n: &vectorcraft_doc::Node) -> bool {
+        use vectorcraft_doc::NodeKind;
+        match &n.kind {
+            NodeKind::Path { guide, clipping, .. } => !guide && !clipping,
+            NodeKind::Compound { .. } => true,
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_drawn_path(c)),
+            _ => false,
+        }
+    }
+    has_selected_path_where(s, holds_drawn_path)
+}
 /// The outermost selected objects in paint order, for commands that act on whole objects.
 /// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
 pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {

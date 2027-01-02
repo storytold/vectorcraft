@@ -19,7 +19,7 @@ use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_poi
 use super::pathops::Beside;
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
-    has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
+    has_selected_path_or_guide, has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
 };
 use crate::EngineError;
 use crate::history::TransformAgain;
@@ -144,7 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is. When every anchor already has the requested form, a live shape stays live and the command records no undo step",
-            has_selection,
+            has_convertible_anchors,
             convert_anchors
         ),
         cmd!(
@@ -3731,6 +3731,15 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2]
     let [a, b] = ends;
     let line = (a.0, a.1) == (b.0, b.1) && subpath(a.0, a.1).is_none_or(|sp| sp.anchors.len() <= 2);
     Ok((!line).then_some((ends, named)))
+}
+
+/// A path, a guide path or a blend is selected: [`convert_anchors`] converts the spine of any blend, also of one
+/// without a path.
+fn has_convertible_anchors(s: &Session) -> std::result::Result<(), String> {
+    has_selected_path_or_guide(s).or_else(|why| {
+        let is_blend = |id: &NodeId| s.active().and_then(|st| st.doc.node(*id)).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
+        if s.active().is_some_and(|st| st.selection.objects.iter().any(is_blend)) { Ok(()) } else { Err(why) }
+    })
 }
 
 fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
