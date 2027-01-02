@@ -1694,10 +1694,19 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
     // No other window saves the library between the look at its file and the deletion.
     let _turn = s.libraries.turn(&id)?;
-    // What another window put in the library since is not deleted unseen. A file that can't be read is deleted too.
-    if let Ok(Some(changes)) = read_changes(s, &id) {
-        let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
-        return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
+    // What another window put in the library since is not deleted unseen. A file that is there but can't be read at all
+    // is kept too: it may hold a library that is still valid. A file that is read and is not a library is deleted, as
+    // it always was when asked; so is a damaged file this window wrote itself, which `read_changes` takes as written.
+    match read_changes(s, &id) {
+        Ok(None) => {}
+        Ok(Some(changes)) => {
+            let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
+            return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
+        }
+        Err(e) if s.libraries.unreadable_file(&id) => {
+            return Err(EngineError::Other(format!("{e}: the library was not deleted, so its file stays")));
+        }
+        Err(_) => {}
     }
     let warnings = s.libraries.delete(&id)?;
     end_edits(s, &id, None);

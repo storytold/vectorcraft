@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use super::super::{EngineError, Result, Session, bad, fileio};
 use super::{
     EditedItem, ItemKind, ItemRef, Libraries, Library, LibraryColor, LibraryGradient, LibraryPattern, LibraryStyle, LibraryTheme, end_edits,
-    library_bytes, open_to_edit, parse_library,
+    library_bytes, open_to_edit, parse_library, parses,
 };
 use crate::store::LockedFile;
 
@@ -44,6 +44,13 @@ impl Libraries {
             return Err(EngineError::Other(format!("{path}: the library's file can't be read, and a change would write over it")));
         }
         Ok((lib, hash))
+    }
+
+    /// Whether the file of library `id` is there but can't be read, or can't be parsed here for want of memory (the
+    /// bytes are too large to read, or the library they hold too large to build), so that it may hold a library that
+    /// is still valid. A file that is read and is not a library is not one of those.
+    pub(super) fn unreadable_file(&self, id: &str) -> bool {
+        self.path(id).is_some_and(|path| !self.file_gone(id) && library_bytes(&path).is_none_or(|bytes| !parses(&bytes)))
     }
 
     /// Library `id` is what its file has from now on, when the file is not the one that was taken over or written

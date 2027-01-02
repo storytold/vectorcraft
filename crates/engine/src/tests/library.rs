@@ -744,6 +744,65 @@ fn a_library_is_not_deleted_while_its_folder_is_missing() {
     assert!(s.libraries.get("Brand").is_some());
 }
 
+/// A library file that is there but can't be read is not deleted: it may hold a library that is still valid. A
+/// file that is read and is not a library is deleted when asked, as it always was.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_that_cannot_be_read_is_not_deleted() {
+    let dir = vectorcraft_testkit::TempDir::new("library-unreadable-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let e = s.execute("library.delete", &json!({"library": "Brand"})).unwrap_err().to_string();
+    assert!(e.contains("can't be read") && e.contains("its file stays"), "{e}");
+    assert!(file.is_dir());
+    assert!(s.libraries.get("Brand").is_some());
+}
+
+/// A file that is read and is not a library is deleted when asked.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_that_is_not_a_library_is_deleted_when_asked() {
+    let dir = vectorcraft_testkit::TempDir::new("library-malformed-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    std::fs::write(&file, b"{").unwrap();
+    run(&mut s, "library.delete", json!({"library": "Brand"}));
+    assert!(!file.exists());
+}
+
+/// A library file that is read, but whose library can't be built here for want of memory, is not deleted: it may hold
+/// a library that is still valid. A byte more than this window wrote makes the file one it doesn't know.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_library_file_too_large_to_build_for_want_of_memory_is_not_deleted() {
+    use crate::cmd::library::MAX_FILE_IN_TEST;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    let dir = vectorcraft_testkit::TempDir::new("library-unbuildable-delete");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let file = dir.join("Brand.vclibrary");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&file, &bytes).unwrap();
+    let len = bytes.len() as u64;
+    let usual = MAX_FILE_IN_TEST.replace(1);
+    // Room to read the file, and not to build the library its values make.
+    let deleted = with_free(Some(SPARE_MEMORY + 2 * len), None, || s.execute("library.delete", &json!({"library": "Brand"})));
+    MAX_FILE_IN_TEST.set(usual);
+    let e = deleted.unwrap_err().to_string();
+    assert!(e.contains("its file stays"), "{e}");
+    assert!(file.exists());
+    assert!(s.libraries.get("Brand").is_some());
+}
+
 /// A new library does not replace the file that another window makes under its name meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
