@@ -4044,7 +4044,7 @@ pub(super) fn on_deep_stack_for_svg_with_files<T: Send>(doc: &Document, work: im
 }
 
 /// A document of its own that places a file in `dir` of a green square in `levels` symbols nested in one another
-/// ([`placing_unread`]), so `levels` is for one document only.
+/// ([`placing_unread`]), so in one `dir` each number of `levels` is for one document only.
 #[cfg(test)]
 pub(super) fn placing_unread_symbols(dir: &std::path::Path, levels: usize, stored: bool) -> Document {
     let (mut file, art) = nested_symbols(levels);
@@ -4062,8 +4062,11 @@ pub(super) fn placing_unread(dir: &std::path::Path, name: &str, file: &Document,
     use vectorcraft_doc::placed_document::key_for;
     use vectorcraft_doc::{ImageBlob, LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
 
-    let bytes = vectorcraft_format::save_file(file);
     let path = dir.join(format!("{name}.vectorcraft"));
+    // Files with the same content share one read. The name of a layer gives each file content of its own.
+    let mut file = file.clone();
+    Arc::make_mut(&mut file.layers[0]).name = Some(path.to_string_lossy().into_owned());
+    let bytes = vectorcraft_format::save_file(&file);
     std::fs::write(&path, &bytes).unwrap();
     let hash = hash_bytes(&bytes);
     let key = key_for(&hash, 1, false, PageBox::Crop);
