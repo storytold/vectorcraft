@@ -889,6 +889,47 @@ fn the_shown_stroke_and_transparency_leave_out_a_graph_designs_art() {
     assert_eq!(shown(&s), (Some(2.0), false, Some(100.0)));
 }
 
+/// The picked points of a gradient mesh selected with a graph design's art show their opacity and take the one that
+/// `transparency.set` gives, in both orders and with an active Appearance row of the art.
+#[test]
+fn picked_mesh_points_take_the_opacity_beside_a_graph_designs_art() {
+    let (mut s, _, _, art, _) = design_art();
+    let made = s.execute("shape.rectangle", &json!({"x": 700, "y": 700, "width": 50, "height": 50})).unwrap();
+    let mesh = NodeId(made["id"].as_u64().unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    s.edit("Looks", |d, _| {
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        d.node_mut(art).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, black, 2.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let opacities = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(mesh).unwrap();
+        let NodeKind::Mesh(grid) = &n.kind else { panic!("expected a gradient mesh") };
+        (n.opacity, grid.points.iter().map(|q| q.opacity).collect::<Vec<_>>())
+    };
+    s.select_tool("mesh", crate::ViewInfo::default()).unwrap();
+    for (picked, active_row) in [([art, mesh], false), ([mesh, art], false), ([art, mesh], true)] {
+        let at = format!("{picked:?}, active row {active_row}");
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 0, "opacity": 0.25})).unwrap();
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        if active_row {
+            let stroke = top_row(&s, art, false);
+            s.execute("appearance.setActiveItem", &json!({"index": stroke})).unwrap();
+            assert_eq!((s.appearance_item(), s.edited_appearance_item()), (Some(stroke), None), "{at}");
+        }
+        s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}]));
+        assert_eq!(s.mesh_points_picked(), Some(vec![(mesh, vec![0])]), "{at}");
+        assert_eq!(s.transparency_info().opacity, Some(25.0), "{at}");
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        assert_eq!(opacities(&s), (1.0, vec![0.5, 1.0, 1.0, 1.0]), "{at}");
+        assert_eq!(s.transparency_info().opacity, Some(50.0), "{at}");
+    }
+
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    assert_eq!(s.mesh_points_picked(), None, "the art alone");
+}
+
 #[test]
 fn an_enclosing_groups_active_row_accepts_an_effect_when_a_selected_child_is_graph_art() {
     let (mut s, graph, _, art, _) = design_art();

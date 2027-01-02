@@ -34224,7 +34224,9 @@ Alt-click and Shift+Alt-click anywhere, are unchanged. On gradient meshes a soli
 Color panel, Swatches or the Eyedropper) recolours just the picked points, and when every target of
 `transparency.set` is a gradient mesh with points picked, its `opacity` fades those points instead of the objects
 (`transparency.info` then shows their opacity, `null` when it differs). Both are one undo step, and neither goes to the
-points while the Appearance panel's active row takes the fill or the opacity. `meshPoints: [{id, index | points:
+points while the Appearance panel's active row takes the fill or the opacity. The art of a graph design in a graph series
+that is selected with the meshes is no target of `transparency.set`, and its active row takes no opacity then.
+`meshPoints: [{id, index | points:
 [index…]}…]` of `paint.setFill`, `paint.lastColor`, `paint.sampleColor` and `transparency.set` names the points in
 place of the picked ones. `meshPoints: []` names none: a color then becomes the fill of the mesh object. The opacity of
 `paint.setFill`, `paint.lastColor` and `paint.sampleColor` goes to that fill, and that of `transparency.set` to the

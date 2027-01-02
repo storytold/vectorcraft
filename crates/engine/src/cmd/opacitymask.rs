@@ -144,6 +144,19 @@ fn mask_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     })
 }
 
+/// The objects that `transparency.set` changes without `ids`, as the Transparency panel shows them: the
+/// [`transparency_targets`] without the art of graph designs drawn in graph series, unless nothing else is selected.
+/// The object whose mask is being edited and type paths are targets in any case.
+pub(crate) fn edited_transparency_targets(s: &Session) -> Result<Vec<NodeId>> {
+    let st = s.doc()?;
+    let ids = transparency_targets(s, &Value::Null)?;
+    if st.doc.mask_edit.is_some() || st.selection.is_type_paths() {
+        return Ok(ids);
+    }
+    let editable = super::appearance::drop_design_art(&st.doc, ids.clone());
+    Ok(if editable.is_empty() { ids } else { editable })
+}
+
 /// The objects that supply the drawn transparency. A compound represents the members it draws.
 pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
@@ -613,14 +626,8 @@ impl Session {
     /// A selected dynamic symbol part supplies its opacity and blend mode. The art of graph designs drawn
     /// in graph series, which `transparency.set` leaves out, is a target only when nothing else is selected.
     pub fn transparency_info(&self) -> TransparencyInfo {
-        match (self.active(), transparency_targets(self, &Value::Null), mask_targets(self, &Value::Null)) {
-            (Some(st), Ok(mut ids), Ok(masked)) => {
-                if st.doc.mask_edit.is_none() && !st.selection.is_type_paths() {
-                    let editable = super::appearance::drop_design_art(&st.doc, ids.clone());
-                    if !editable.is_empty() {
-                        ids = editable;
-                    }
-                }
+        match (self.active(), edited_transparency_targets(self), mask_targets(self, &Value::Null)) {
+            (Some(st), Ok(ids), Ok(masked)) => {
                 let points = self.mesh_points_picked();
                 let mut info = TransparencyInfo::of(&st.doc, ids, &masked).with_mesh_points(&st.doc, points);
                 if st.doc.mask_edit.is_none()

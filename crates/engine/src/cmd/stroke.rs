@@ -966,12 +966,8 @@ impl DocState {
                     read(owner, &mut nodes);
                 }
             }
-            // The edits leave out the art of graph designs, which counts only when nothing else is selected.
-            let mut counts = super::graph::SeriesCounts::default();
-            let kept: Vec<&Node> =
-                nodes.iter().copied().filter(|n| !self.doc.is_graph_design_art_with(n.id, |group| counts.is_group(&self.doc, group))).collect();
-            if !kept.is_empty() {
-                nodes = kept;
+            if !proxy {
+                nodes = without_design_art(&self.doc, nodes);
             }
         }
         let mut strokes = vec![];
@@ -996,6 +992,14 @@ impl DocState {
 /// The width profile of `st`, `None` also for width points that make the plain Uniform stroke.
 fn varied_profile(st: &StrokeLayer) -> Option<&WidthProfile> {
     st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform"))
+}
+
+/// `nodes` without the art of graph designs drawn in graph series, which `stroke.set` leaves out; all of them when they
+/// are all such art.
+fn without_design_art<'a>(d: &Document, nodes: Vec<&'a Node>) -> Vec<&'a Node> {
+    let mut counts = super::graph::SeriesCounts::default();
+    let kept: Vec<&Node> = nodes.iter().copied().filter(|n| !d.is_graph_design_art_with(n.id, |group| counts.is_group(d, group))).collect();
+    if kept.is_empty() { nodes } else { kept }
 }
 
 /// Which values `strokes` do not share and whether any of them has an arrowhead, with `can_align` for whether Align

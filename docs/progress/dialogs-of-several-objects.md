@@ -18,7 +18,8 @@ Quick Action and the Stroke panel go by every selected object that their command
   the highlighted brush, also when it was picked with a Cmd/Ctrl-click or a secondary click.
 - **Quick Actions:** Expand Shape is offered while any selected object is a live shape.
 - **Graph design art:** The Stroke and Transparency panels leave out the art of a graph design in a graph series, as their
-  commands do, unless nothing else is selected. An active Appearance row of that art then does not count either.
+  commands do, unless nothing else is selected. An active Appearance row of that art then does not count either. The picked
+  points of a gradient mesh that is selected with such art show their opacity. The Fill and Stroke proxies count the art.
 
 Tests: `crates/ui-egui/src/dialogs/envelope.rs`, `crates/ui-egui-tests-dialogs/src/dialogs/blend_options.rs`,
 `crates/ui-egui/src/panels/transparency.rs`, `crates/ui-egui/src/panels/brushes/tests.rs`,

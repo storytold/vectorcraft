@@ -3076,6 +3076,25 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
     }
 }
 
+/// The Stroke proxy compares the weight of a graph design's art with those of the other selected objects. The Stroke
+/// panel leaves the art out.
+#[test]
+fn the_stroke_proxy_counts_the_weight_of_a_graph_designs_art() {
+    let (mut s, _, _, art, mark) = design_art();
+    s.edit("Looks", |d, _| {
+        for (id, width) in [(art, 2.0), (mark, 7.0)] {
+            d.node_mut(id).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    for picked in [[art, mark], [mark, art]] {
+        s.execute("select.set", &json!({"ids": picked.map(|id| id.0)})).unwrap();
+        let st = s.active().unwrap();
+        assert_eq!((st.proxy_weight_mixed(), st.stroke_mixed().weight), (true, false), "{picked:?}");
+    }
+}
+
 /// A series drawn with a graph design keeps its fill in an `.ai` file: the columns have it once the design is taken off.
 #[test]
 fn a_fill_under_a_graph_design_is_kept_in_an_ai_file() {
