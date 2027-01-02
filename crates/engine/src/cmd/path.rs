@@ -1871,6 +1871,13 @@ pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
     handle_move(s, p).map(|_| ())
 }
 
+/// How far `path.moveHandles` moves with its params `p`. An error for a distance that the command refuses.
+pub fn handle_move_distance(p: &Value) -> Result<Vec2> {
+    const C: &str = "path.moveHandles";
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if d.x.abs() < 1e9 && d.y.abs() < 1e9 { Ok(d) } else { Err(bad(C, "dx and dy must be finite")) }
+}
+
 /// Reads the params of `path.moveHandles`.
 fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
     const C: &str = "path.moveHandles";
@@ -1881,10 +1888,7 @@ fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
     if list.is_empty() {
         return Err(bad(C, "`handles` is empty"));
     }
-    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
-        return Err(bad(C, "dx and dy must be finite"));
-    }
+    let d = handle_move_distance(p)?;
     let independent = switch_or(p, "independent", false, C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
     if s.script_running() {

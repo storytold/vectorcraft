@@ -105,6 +105,29 @@ fn canceled_undo_groups_and_scopes_count_as_history_restores() {
     s.end_undo_group(false);
 }
 
+/// A canceled undo scope that joined a group counts as a selection change when it puts back another document or another
+/// selection, and not when both are as they were.
+#[test]
+fn a_canceled_scope_counts_a_selection_only_when_it_restores_something() {
+    let (edit, select) = (("object.move", json!({"dx": 5, "dy": 0})), ("select.none", json!({})));
+    for (case, steps, counted) in [("nothing", vec![], 0), ("an edit", vec![edit], 1), ("a selection", vec![select], 1)] {
+        let mut s = session_with_rects(2);
+        s.begin_undo_group();
+        moves(&mut s, 1);
+        let (doc, selection) = (s.docs[0].doc.clone(), s.docs[0].selection.clone());
+        assert_eq!(selection.objects.len(), 2, "{case}: the rectangles are selected");
+        let scope = s.begin_undo_scope().unwrap();
+        for (command, params) in &steps {
+            s.execute(command, params).unwrap();
+        }
+        let selections = s.docs[0].selections;
+        s.end_undo_scope(scope, true);
+        assert_eq!(s.docs[0].selections - selections, counted, "{case}");
+        assert_eq!((&s.docs[0].doc, &s.docs[0].selection), (&doc, &selection), "{case}: the scope is undone");
+        s.end_undo_group(false);
+    }
+}
+
 #[test]
 fn steps_kept_outside_a_command_keep_to_the_shared_budget() {
     let mut s = session_with_rects(50);

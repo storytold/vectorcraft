@@ -439,10 +439,15 @@ enum Destination {
 /// portal, which takes only the name it answered, and the export writes another file, a folder is asked for first
 /// ([`ask_folder`]).
 fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destination) -> Result<Value, String> {
+    let approved = matches!(destination, Destination::Panel { approved: true });
+    // Read before the batch waits for a running save: a version that another program writes meanwhile is not agreed to.
+    let agreed = if approved { io::own_file::own_version_at(app, &path) } else { None };
     let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
     let folders = app.session.web_settings(&p)?.written_folders(&path);
     let mut batch = io::export::OutputBatch::before_encoding(app, &folders);
-    let approved = matches!(destination, Destination::Panel { approved: true });
+    if let Some(version) = agreed {
+        batch.approve_picked(&path, version);
+    }
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
     let snapshot = crate::panels::actions::WriteSnapshot::capture(app);
