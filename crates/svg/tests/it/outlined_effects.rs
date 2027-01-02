@@ -657,6 +657,7 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("another operator", &feathered, feathered.replace(r#"in2="fade" operator="in""#, r#"in2="fade" operator="out""#)),
         ("other mask units", &feathered, feathered.replace("<mask ", r#"<mask maskContentUnits="objectBoundingBox" "#)),
         ("a style on the silhouette", &glowing, glowing.replace("</defs>", "</defs><style>path[pointer-events] { fill: none }</style>")),
+        ("a rule for groups with a filter", &glowing, glowing.replace("</defs>", "</defs><style>g[filter] { opacity: 0 }</style>")),
         ("one filter linked by a character reference", &glowing, glowing.replace("</svg>", &format!("{shared}</svg>"))),
         ("a filter on the group", &glowing, glowing.replace("</defs>", BLUR).replace(&marked, &format!("<g filter=\"url(#more)\" {OUTLINED}="))),
     ] {

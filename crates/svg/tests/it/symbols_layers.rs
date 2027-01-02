@@ -2677,11 +2677,28 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
         ("<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", vec![]),
         ("<symbol id=\"mark\">&u;</symbol>", vec![unused.to_string()]),
         ("<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>", vec![unused.to_string()]),
+        ("<symbol id=\"mark\">&u;</symbol><defs><use href=\"#mark\"/></defs>", vec![]),
+        ("<pattern id=\"mark\" width=\"9\" height=\"9\">&u;</pattern><defs><rect id=\"r\" fill=\"url(#mark)\"/></defs>", vec![]),
     ] {
         let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
         assert_ne!(defined, svg);
         let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
         assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), warnings), "{defs}");
+    }
+    // A definition counts when another one that is drawn links to it.
+    let both = r##"<symbol id="mark">&u;</symbol><defs><symbol id="both"><use href="#mark"/></symbol></defs><use href="#both"/>"##;
+    let (_, w) = vectorcraft_svg::import_with_report(&svg.replace("</g>&u;", &format!("</g>{both}"))).unwrap();
+    assert_eq!(w, ["hidden art was left out: an XML entity shows it elsewhere too"]);
+}
+
+/// A hidden group of an entity that holds nothing to draw is left out without a warning.
+#[test]
+fn an_empty_group_an_entity_hides_in_one_place_gives_no_warning() {
+    let body = "<style>g g{display:none}</style><g>&u;</g>&u;";
+    for (held, count) in [("<g/>", 0), ("<g><g><desc>note</desc></g></g>", 0), ("<g><line x2='9'/></g>", 1)] {
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "{held}">]>{}"#, beside_art(body));
+        let (_, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(w, vec!["hidden art was left out: an XML entity shows it elsewhere too"; count], "{held}");
     }
 }
 

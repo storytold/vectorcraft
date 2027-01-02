@@ -1021,6 +1021,25 @@ fn zero_size_svg_wrappers_count_along_links() {
     }
 }
 
+/// A hidden SVG takes no room from a zero-size one beside it, or in groups beside it.
+#[test]
+fn a_hidden_svg_leaves_room_around_a_deep_zero_size_svg_on_another_branch() {
+    // The root, the nested SVG, its rectangle and the element around that SVG account for the other levels.
+    let groups = MAX_ELEMENT_DEPTH - 4;
+    let hidden = format!(r#"<svg display="none" overflow="visible">{}</svg>"#, rect(16));
+    for (in_groups, beside) in [("", hidden.as_str()), (hidden.as_str(), "")] {
+        let text = svg(&format!(
+            r##"{}{in_groups}<svg id="n" width="0" height="0" overflow="visible">{}</svg>{}<use href="#n" width="20" height="20"/>{beside}"##,
+            "<g>".repeat(groups),
+            rect(8),
+            "</g>".repeat(groups),
+        ));
+        let opened = open(&text, &[]);
+        assert_eq!(widths(&opened.doc).iter().filter(|width| **width == 8).count(), 1, "{beside}");
+        assert_eq!(left_out(&opened.warnings), [""; 0], "{beside}");
+    }
+}
+
 /// Hidden SVGs side by side take one level together, however many there are.
 #[test]
 fn hidden_svgs_side_by_side_leave_room_around_a_zero_size_svg() {

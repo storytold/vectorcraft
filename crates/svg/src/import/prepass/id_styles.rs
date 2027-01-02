@@ -1,4 +1,6 @@
-use super::{Edits, HashMap, HashSet, INHERITED, SHOWN, UNCLIPPED, XNode, css, css_transform, displayed_entities, roxmltree};
+use super::{
+    Edits, HashMap, HashSet, INHERITED, SHOWN, UNCLIPPED, XNode, css, css_transform, displayed_entities, drawing_holders, is_holder, roxmltree,
+};
 use crate::import::budget;
 use crate::{SvgError, chunks};
 
@@ -159,11 +161,17 @@ fn is_displayed_elsewhere<'a>(
         && displayed.get_or_insert_with(|| displayed_entities(xml, &css::Styles::new(xml), |n| is_hidden(n, sheet))).contains(&start)
 }
 
-/// Does usvg leave out any of `nodes`, hidden objects that an entity displays in another place? Not one whose
-/// `style`, which the elements of the entity share, displays it with `edits`, or that only a rule usvg
-/// doesn't read hides. Once the rules have moved, the hidden ones are visible too ([`preserve_within`]).
+/// Does usvg leave out any of `nodes`, hidden objects that an entity displays in another place? Not a group that holds
+/// nothing to draw, nor one whose `style`, which the elements of the entity share, displays it with `edits`, or that
+/// only a rule usvg doesn't read hides. Once the rules have moved, the hidden ones are visible too
+/// ([`preserve_within`]).
 pub(super) fn leaves_out_any(xml: &roxmltree::Document, edits: &Edits, nodes: &[XNode]) -> bool {
     if edits.moved || nodes.is_empty() {
+        return false;
+    }
+    let drawing = drawing_holders(xml);
+    let nodes: Vec<XNode> = nodes.iter().copied().filter(|n| !is_holder(*n) || drawing.contains(&n.id())).collect();
+    if nodes.is_empty() {
         return false;
     }
     let sheet = sheet_of_first_texts(xml);
