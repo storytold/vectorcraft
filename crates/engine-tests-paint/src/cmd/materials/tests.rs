@@ -182,7 +182,14 @@ fn a_material_whose_faces_can_not_be_drawn_either_is_refused() {
         let now = s.doc().unwrap();
         if drawn {
             assert_eq!(reply.unwrap(), json!({"ids": [id.0], "warning": effects::rendered::OPAQUE_ONLY}));
-            assert!(effects::solid_art_in(Some(&now.doc), now.doc.node(id).unwrap()).is_some());
+            let mut faces = Vec::new();
+            effects::solid_art_in(Some(&now.doc), now.doc.node(id).unwrap()).unwrap().walk(&mut |n| {
+                if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first() {
+                    faces.push(f.paint.color().map(|c| c.to_rgb().map(|v| (v * 255.0).round())));
+                }
+            });
+            faces.dedup();
+            assert_eq!(faces, [Some([0.0, 0.0, 255.0])], "each face has the base color of the material");
             assert_eq!(now.history.undo.len(), undo + 1);
         } else {
             let error = reply.unwrap_err().to_string();
