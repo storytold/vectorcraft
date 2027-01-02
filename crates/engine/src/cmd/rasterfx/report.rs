@@ -1596,6 +1596,42 @@ mod tests {
         }
     }
 
+    /// A rasterized symbol of a placed file does not keep the omitted masks of a symbol of the document that
+    /// has its name.
+    #[test]
+    fn a_rasterized_symbol_of_a_placed_file_is_told_from_one_of_the_document_with_its_name() {
+        use super::super::tests::placing;
+
+        let square = |id: u64| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 60.0, 60.0));
+            Node::path(NodeId(id), shape, vectorcraft_doc::Appearance::default_art())
+        };
+        let symbol = |name: &str, art: Node| vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false };
+        let instance = |id: u64, name: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let mut file = Document::new(100.0, 100.0);
+        file.symbols.push(symbol("Badge", square(70)));
+        let mut rasterized = Node::group(NodeId(72), vec![Arc::new(instance(71, "Badge"))]);
+        let effect = vectorcraft_doc::Effect { id: super::super::effects::RASTERIZE.into(), params: serde_json::json!({}), visible: true };
+        rasterized.appearance.effects.push(effect);
+        let (mut doc, _) = placing("engine-report-symbol-name", 68, file, vec![rasterized]);
+        doc.raster_effects_ppi = 300.0;
+        let strip = square(40);
+        doc.symbols.push(symbol("Strip", strip.clone()));
+        let masked = square(41).with_mask(Some(Box::new(OpacityMask::new(instance(42, "Strip"), true))));
+        doc.symbols.push(symbol("Badge", masked));
+        doc.insert(doc.default_layer(), 0, instance(43, "Badge")).unwrap();
+
+        for (omit_masks, expected) in [(true, 0), (false, 1)] {
+            let mut report = FlattenReport::new(Which::Pixel { cmyk: false, filters: false }, &doc);
+            report.staging = true;
+            report.in_definition(false, "Strip", |report| report.record(&doc, &strip, &image(36.0)));
+            let lost = super::super::LostImages::take(&mut report, vectorcraft_render::decode_failures());
+            let mut warnings = vec![];
+            lost.note_resolution_over(&doc, &doc, None, crate::cmd::fileio::HiddenArtwork::Omitted, omit_masks, &mut warnings);
+            assert_eq!(warnings.len(), expected, "without masks {omit_masks}: {warnings:?}");
+        }
+    }
+
     /// A sized copy of a mask's symbol uses the source symbol's placed-file wrapper ids.
     #[test]
     fn a_sized_mask_copy_reports_under_the_source_symbols_objects() {

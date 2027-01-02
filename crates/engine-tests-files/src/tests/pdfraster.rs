@@ -412,10 +412,17 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
 
 /// SVG Tiny has no opacity masks. A mask shows only in the image of a group around the masked object, also
 /// when the object is in a symbol. The image of the masked object itself, or of a fill of the group, leaves
-/// the mask out.
+/// the mask out, and an image in a symbol that nothing shows is not in the file.
 #[test]
 fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
-    for (rasterized, want) in [("group", 1), ("group around a symbol", 1), ("fill of the group", 0), ("masked object", 0), ("nothing", 0)] {
+    for (rasterized, want) in [
+        ("group", 1),
+        ("group around a symbol", 1),
+        ("unused symbol around a symbol", 0),
+        ("fill of the group", 0),
+        ("masked object", 0),
+        ("nothing", 0),
+    ] {
         let mut d = two_wide_artboards();
         let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
         strip.appearance.effects = moved_image();
@@ -428,9 +435,13 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
         if rasterized == "masked object" {
             member.appearance.effects.push(rasterize());
         }
-        if rasterized == "group around a symbol" {
+        if rasterized.ends_with("around a symbol") {
             d.symbols.push(vectorcraft_doc::Symbol { name: "Masked".into(), art: Arc::new(member), dynamic: false });
             member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: Affine::IDENTITY });
+        }
+        if rasterized.starts_with("unused symbol") {
+            let unused = with(Node::group(d.alloc_id(), vec![Arc::new(member.clone())]), rasterize());
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Unused".into(), art: Arc::new(unused), dynamic: false });
         }
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
         if rasterized == "fill of the group" {

@@ -252,6 +252,10 @@ impl LostImages {
     }
 }
 
+/// The symbols (`false`) and patterns (`true`), by name, and the keys of the placed files that art shows, as
+/// [`drawn_definitions`] gives them.
+type Shown = (HashSet<(bool, String)>, HashSet<String>);
+
 /// The art that a format leaves out where it writes vector objects. An object drawn into an image draws it.
 #[derive(Clone, Copy)]
 struct Omitted {
@@ -265,7 +269,15 @@ impl Omitted {
     /// Take this art out of the vector objects of `art`, a document with its placed files mounted, and of its
     /// symbols, patterns and placed files. Those that an object drawn into an image shows keep it.
     fn take_from(self, art: &mut Document) {
-        let (drawn, files) = self.drawn_in_images(art);
+        // What the file shows once this art is gone. Images in other definitions and files are not written.
+        let mut written = art.clone();
+        self.take_except(&mut written, &Default::default());
+        let in_images = self.drawn_in_images(art, &drawn_definitions(&written));
+        self.take_except(art, &in_images);
+    }
+
+    /// [`Self::take_from`], where the symbols, patterns and placed files of `kept` keep this art.
+    fn take_except(self, art: &mut Document, (drawn, files): &Shown) {
         let prune = |root: &mut Arc<Node>, own: bool| {
             if let Some(node) = self.without(root, own) {
                 *root = Arc::new(node);
@@ -285,17 +297,21 @@ impl Omitted {
         }
     }
 
-    /// The symbols, patterns and placed files that the objects of `art` drawn into images show, as
-    /// [`drawn_definitions`] gives them.
-    fn drawn_in_images(self, art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
+    /// The symbols, patterns and placed files that objects drawn into images show: those in the layers of
+    /// `art` and in the symbols, patterns and placed files of `written`.
+    fn drawn_in_images(self, art: &Document, (drawn, files): &Shown) -> Shown {
         let mut images = vec![];
         art.layers.iter().for_each(|root| self.images_in(root, true, &mut images));
-        let definitions = art.symbols.iter().map(|symbol| &symbol.art).chain(art.patterns.iter().flat_map(|pattern| &pattern.art));
-        definitions.for_each(|root| self.images_in(root, false, &mut images));
-        art.placed_files_where(|root| {
-            self.images_in(root, false, &mut images);
-            false
-        });
+        for symbol in art.symbols.iter().filter(|symbol| drawn.contains(&(false, symbol.name.clone()))) {
+            self.images_in(&symbol.art, false, &mut images);
+        }
+        for pattern in art.patterns.iter().filter(|pattern| drawn.contains(&(true, pattern.name.clone()))) {
+            pattern.art.iter().for_each(|root| self.images_in(root, false, &mut images));
+        }
+        // This art names the resources as `art` does.
+        for root in files.iter().filter_map(|key| art.placed_file_art(key)) {
+            self.images_in(&root, false, &mut images);
+        }
         if images.is_empty() {
             return Default::default();
         }
@@ -716,7 +732,8 @@ mod tests {
         }
 
         let near_area = Rect::new(0.0, 0.0, 45.0, 45.0);
-        for (id, file, expected) in [(far, Some(key), vec![]), (near, Some(key), vec![UNDECODED]), (far, None, vec![UNDECODED]), (near, None, vec![])] {
+        for (id, file, expected) in [(far, Some(key), vec![]), (near, Some(key), vec![UNDECODED]), (far, None, vec![UNDECODED]), (near, None, vec![])]
+        {
             let mut warnings = vec![];
             lost_by(id, file, Which::All).note_over(&doc, Some(&[near_area]), HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings, expected, "{id:?} of {file:?}");
