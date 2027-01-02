@@ -1588,3 +1588,51 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: Tiles, def: &Patte
     d.release_moved_connector_ends(&mut art);
     Some(art)
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes;
+    use serde_json::json;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Effect, ImageBlob, LinkInfo, PlacedDocument, placed_document};
+
+    use super::*;
+
+    /// Offset Path draws the square of a placed file past its tile. The file is read before the art is measured.
+    #[test]
+    fn the_art_of_a_tile_is_measured_with_a_placed_file_that_nothing_has_read() {
+        fn load(_: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+            let read = (Document::new(40.0, 40.0), Node::group(NodeId(2), vec![Arc::new(square)]), Rect::new(0.0, 0.0, 40.0, 40.0));
+            (**bytes == b"a square").then_some(read)
+        }
+        placed_document::set_loader(load);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("square.vectorcraft"),
+            key: "unread-square".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 40.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(placed.key.clone(), ImageBlob::new("application/json", b"a square".to_vec()));
+        let mut art = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+        art.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 30}), visible: true });
+        let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let def = PatternDef { tile, ..PatternDef::new("Squares", vec![Arc::new(art)]) };
+        assert!(placed.is_unread(Some(&d)));
+
+        let boxes = painted_boxes(&d, &def);
+
+        assert!(!placed.is_unread(Some(&d)));
+        let [found] = boxes[..] else { panic!("one object has one box: {boxes:?}") };
+        let expected = Rect::new(-20.0, -20.0, 60.0, 60.0);
+        assert!(found.inflate(0.5, 0.5).contains_rect(expected) && expected.inflate(0.5, 0.5).contains_rect(found), "{found}");
+        let offsets = def.offsets_as_drawn(tile, &boxes).unwrap();
+        assert_eq!(offsets.len(), 9, "the tiles around this one draw in it too");
+    }
+}

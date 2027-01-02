@@ -691,13 +691,22 @@ fn painted_boxes(r: &mut Renderer, symbols: &SymbolBoxes, def: &PatternDef) -> V
             exact.push(a);
         }
     }
-    boxes.extend(painted_art_boxes(symbols, &exact));
+    boxes.extend(exact_art_boxes(symbols, &exact));
     boxes
 }
 
 /// The box of what each object of `art` paints with its effects, symbols, placed files and brush art,
-/// for [`PatternDef::offsets_as_drawn`]. A box that is not finite is left out.
+/// for [`PatternDef::offsets_as_drawn`]. The files that effects and live objects in `art` make art of are
+/// read first, as before a tile is drawn. A box that is not finite is left out.
 pub fn painted_art_boxes(symbols: &SymbolBoxes, art: &[&Node]) -> Vec<Rect> {
+    for a in art {
+        crate::placed_document::read_reshaped_files(symbols, a);
+    }
+    exact_art_boxes(symbols, art)
+}
+
+/// [`painted_art_boxes`] with the files as they are read already.
+fn exact_art_boxes(symbols: &SymbolBoxes, art: &[&Node]) -> Vec<Rect> {
     if art.is_empty() {
         return Vec::new();
     }
