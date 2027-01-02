@@ -1,0 +1,1 @@
+The rows of the Symbolism tools in the Tools panel's right-click menu open the options that these tools share, also with a symbol set selected. OK saves them, and it edits the selected symbol sets only when Symbol Set Density changed. The rows of the other tools are described in [tool settings](tool-settings.md).

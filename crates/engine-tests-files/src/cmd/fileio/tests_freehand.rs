@@ -486,7 +486,15 @@ fn a_linked_gray_picture_with_an_alpha_channel_leaves_the_color_off_with_a_warni
     let opaque_gray = |file: &std::path::Path| {
         image::GrayImage::from_pixel(3, 2, image::Luma([90])).save_with_format(file, image::ImageFormat::Png).unwrap();
     };
-    let files: [PictureKind; _] = [("alpha", &write_gray_with_alpha, false), ("opaque", &opaque_gray, true)];
+    let big_tiff = |file: &std::path::Path| {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        let samples = [30_000u16, 40_000].repeat(6).into_iter().flat_map(u16::to_ne_bytes).collect::<Vec<u8>>();
+        let picture = Image::from_raw(3, 2, ChannelLayout::GrayA, SampleType::U16, samples).unwrap();
+        let options = EncodeOptions { tiff_bigtiff: true, ..Default::default() };
+        std::fs::write(file, encode(&picture, Format::Tiff, &options).unwrap()).unwrap();
+    };
+    let files: [PictureKind; _] =
+        [("alpha", &write_gray_with_alpha, false), ("BigTIFF with alpha", &big_tiff, false), ("opaque", &opaque_gray, true)];
     for (what, write, takes) in files {
         for solid in [false, true] {
             let case = format!("{what}, solid white {solid}");
