@@ -563,8 +563,11 @@ fn an_external_form_in_clips_without_area_in_a_tiling_cell_does_not_warn() {
         (format!("{first} /Moved Do"), false),
         ("/Moved Do".to_string(), true),
         // States that the interpreter may not keep, as there are too many or they may be too large.
-        (format!("{} {none} /ExtForm Do", "q ".repeat(4_095)), false),
-        (format!("{} {none} /ExtForm Do", "q ".repeat(4_096)), true),
+        // The interpreter keeps 4,095, with one for the content of the cell and two for each form in it.
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_094)), false),
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_095)), true),
+        (format!("{} {first} /Moved Do", "q ".repeat(4_092)), false),
+        (format!("{} {first} /Moved Do", "q ".repeat(4_093)), true),
         (format!("[1] 0 d q {none} /ExtForm Do Q"), true),
         (format!("[1] 0 d {none} /ExtForm Do"), false),
     ] {

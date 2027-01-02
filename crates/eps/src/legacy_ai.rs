@@ -2500,7 +2500,10 @@ struct Around {
     members_used: bool,
     /// A Pathfinder operation takes in the outlines of objects at 0% opacity.
     clear_used: bool,
-    /// The object is at 0% opacity, or is in one that is, and only its outline is used ([`Self::clear_used`]).
+    /// Crop Marks go around the objects, those that are hidden or at 0% opacity and images included.
+    marked: bool,
+    /// The object does not show, as it or one around it is hidden or at 0% opacity, and only its outline is used
+    /// ([`Self::clear_used`], [`Self::marked`]).
     clear: bool,
 }
 
@@ -2542,10 +2545,11 @@ impl WrittenObjects<'_> {
     fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
         while let Some((n, around, root)) = self.left.pop() {
             // Ruler guides are kept in the document's native copy only.
-            // A Pathfinder operation takes in no hidden objects and no images.
-            let taken_in = (n.visible || root) && !matches!(n.kind, NodeKind::Image(_));
+            // A Pathfinder operation takes in no hidden objects and no images. Crop Marks go around all of them.
+            let taken_in = around.marked || ((n.visible || root) && !matches!(n.kind, NodeKind::Image(_)));
             let clear_used = around.clear_used && taken_in;
-            let left_out = LeftOut { hidden: !root && !around.with_hidden, clear: !clear_used };
+            let hidden = !n.visible && !root && !around.with_hidden;
+            let left_out = LeftOut { hidden: hidden && !around.marked, clear: !clear_used && !around.marked };
             if n.is_ruler_guide() || left_out.has(&n) || (around.clear && !taken_in) {
                 continue;
             }
@@ -2557,7 +2561,8 @@ impl WrittenObjects<'_> {
                 redrawn,
                 members_used: around.members_used || uses_members(&n),
                 clear_used: clear_used || vectorcraft_effects::has_pathfinder(&n),
-                clear: around.clear || n.opacity <= 0.0,
+                marked: around.marked || vectorcraft_effects::has_crop_marks(&n),
+                clear: around.clear || hidden || n.opacity <= 0.0,
                 ..around
             };
             // The members of a compound path give it their outlines and are not painted themselves.
@@ -2641,7 +2646,7 @@ impl WrittenObjects<'_> {
     /// Adds the art of the pattern that `paint` is of.
     fn add_pattern(&mut self, paint: &Paint, around: Around) {
         if let Paint::Pattern { pattern, .. } = paint {
-            self.add(ShownArt::Pattern(pattern.clone()), Around { placed: true, clear_used: false, ..around });
+            self.add(ShownArt::Pattern(pattern.clone()), Around { placed: true, clear_used: false, marked: false, ..around });
         }
     }
 
@@ -2669,7 +2674,7 @@ impl WrittenObjects<'_> {
         let Some((brush, stroke)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
         if s.opacity > 0.0 {
             let path = || if around.redrawn { None } else { n.stroke_path() };
-            let inside = Around { with_hidden: false, redrawn: true, placed: true, clear_used: false, ..around };
+            let inside = Around { with_hidden: false, redrawn: true, placed: true, clear_used: false, marked: false, ..around };
             for (tile, art) in brush.drawn_art(n, &stroke, path) {
                 if self.strokes.insert((s.brush_placement.clone(), name.clone(), tile, inside)) {
                     self.left.push((Arc::new(art.clone()), inside, true));

@@ -783,9 +783,8 @@ impl<'a, 'b> Group<'a, 'b> {
     /// and the other shapes make regions.
     ///
     /// Areas that take too many regions, or whose regions can't be made, become an image each, of the
-    /// boxes of their dividers. The areas that reach the most shapes do first. When all of them as images
-    /// are not enough, the shapes that meet along a clipping path stay whole too, and the areas are tried
-    /// again from the start. `None` when that is not enough either.
+    /// boxes of their dividers. The areas that reach the most shapes do first. `None` when all of them as
+    /// images are not enough.
     fn divided(&self, d: &Division, contact: &Contact) -> Result<Option<FlatGroup>, Cancelled> {
         // A clipped image needs its regions, and the fill of a clipping path that stays can't be cut.
         let can_box = !self.clip_art && !self.o.clip_complex_regions && !d.wraps && d.replaced == d.areas.len();
@@ -794,7 +793,7 @@ impl<'a, 'b> Group<'a, 'b> {
         let most = self.o.region_limit().filter(|_| !every_region());
         let most = most.map(|limit| limit.saturating_mul(d.areas.len()).clamp(DIVIDED_REGIONS.0, DIVIDED_REGIONS.1));
         let mut boxed = vec![false; d.areas.len()];
-        let mut edges = self.cut_together(d)?;
+        let edges = self.cut_together(d)?;
         let mut count = 0;
         loop {
             cancel::check()?;
@@ -807,16 +806,11 @@ impl<'a, 'b> Group<'a, 'b> {
             if let Some(regions) = self.regions(&cut, most) {
                 return self.in_parts(d, (cut, &boxed), &regions).map(Some);
             }
-            // Areas become images first, and then the shapes that meet along a clipping path stay whole.
-            if can_box && count < largest.len() {
-                count = (count * 8).clamp(1, largest.len());
-                largest[..count].iter().for_each(|&area| boxed[area] = true);
-            } else if std::mem::take(&mut edges).is_empty() {
+            if !can_box || count == largest.len() {
                 return Ok(None);
-            } else {
-                boxed.fill(false);
-                count = 0;
             }
+            count = (count * 8).clamp(1, largest.len());
+            largest[..count].iter().for_each(|&area| boxed[area] = true);
         }
     }
 

@@ -1337,8 +1337,8 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
     let own = def.art_bounds();
     // The canvas lists its tiles by the boxes of all that the art paints, raster effects included.
-    // The boxes here include those effects too, with less room for a blur. Outline mode leaves the
-    // effects out.
+    // The boxes here include those effects too, a blur as far as the canvas draws it. Outline mode
+    // leaves the effects out.
     let outside = |b: &Rect| !def.tile.contains_rect(*b) && own.is_none_or(|own| !own.contains_rect(*b));
     let painted: Vec<Rect> = if s.opts.outline {
         bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
@@ -4569,6 +4569,33 @@ mod tests {
             let (s, p) = (Selection::default(), paint());
             let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.0)).map(|c| c.to_hex());
             assert_eq!((at(165.0), at(175.0)), (None, Some("#00ff00".into())), "moved by {by} pt");
+        }
+    }
+
+    /// A blur in the tile reaches as far in the count of tile positions as on the canvas. Past the limit on them
+    /// the canvas draws no art that an effect moves into another tile, and the sample gives no color there.
+    #[test]
+    fn a_blur_past_the_tile_limit_leaves_out_moved_art_as_the_canvas_does() {
+        use craft_geom::Rect;
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        // Of a tile of 1 pt, a blur of 200 pt takes 407 positions each way by its size and 607 as it is
+        // drawn. The limit is 250,000 in all, which is 500 each way.
+        for (radius, moved_in) in [(100, Some("#ff0000".to_string())), (200, None)] {
+            let (mut d, id) = doc_with_rect();
+            let half = |color, effect: &str, params| {
+                let mut n = (*filled_rect(Rect::new(0.0, 0.0, 0.5, 1.0), Paint::solid(color))).clone();
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+                Arc::new(n)
+            };
+            let blurred = half(Color::rgb(0.0, 1.0, 0.0), "blur.gaussian", json!({"radius": radius}));
+            let moved = half(Color::rgb(1.0, 0.0, 0.0), "distort.transform", json!({"moveH": 5.5}));
+            let mut def = vectorcraft_doc::PatternDef::new("Moved", vec![blurred, moved]);
+            def.tile = Rect::new(0.0, 0.0, 1.0, 1.0);
+            d.patterns.push(def);
+            d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Moved"));
+            let (s, p) = (Selection::default(), paint());
+            let at = |x: f64| sample_color_at(&cx(&d, &s, &p), Point::new(x, 155.5)).map(|c| c.to_hex());
+            assert_eq!((at(165.25), at(165.75)), (Some("#00ff00".into()), moved_in), "a blur of {radius} pt");
         }
     }
 

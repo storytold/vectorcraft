@@ -30,10 +30,11 @@ fn fill_bars_together(style: &CharStyle) -> bool {
     (style.underline || style.strikethrough) && see_through_character_fill(style)
 }
 
-/// Whether a see-through fill overlaps across PDF text objects or their fallback outlines.
+/// Whether a see-through fill of `glyphs`, those of one run of `all`, overlaps across PDF text objects or their
+/// fallback outlines. A space written after a word ends its text object ([`RunGlyphs::space_after`]).
 fn fill_spans_overlap<'g>(
     style: &CharStyle,
-    (glyphs, clusters): (impl Iterator<Item = (usize, &'g PositionedGlyph)>, &ClusterParts),
+    (glyphs, all): (impl Iterator<Item = (usize, &'g PositionedGlyph)>, &RunGlyphs),
     layout: &TextLayout,
     markers: &[Option<&ListMarker>],
     text: &str,
@@ -42,6 +43,7 @@ fn fill_spans_overlap<'g>(
     if !see_through_character_fill(style) {
         return false;
     }
+    let clusters = &all.clusters;
     let mut group: Option<(TextGroup, &PositionedGlyph)> = None;
     let mut index = 0; // Group zero is the single path that fills the fallback outlines.
     let mut marker_chars = None;
@@ -57,7 +59,7 @@ fn fill_spans_overlap<'g>(
         let Some(upem) = (!source.characters.is_empty()).then(|| upem(g)).flatten().filter(|&upem| has_a_text_size(g, upem)) else {
             return Some((0, g));
         };
-        let replaced = clusters.replacement(g, text).map(|_| g.byte);
+        let replaced = all.replacement(g, source.hyphen, text).map(|_| g.byte);
         let (next, _) = TextGroup::of(g, upem, marker, source.hyphen, replaced);
         let first = match group {
             Some((first, last)) if first.position(next, clusters, Some(last), g).is_some() => first,
@@ -66,7 +68,7 @@ fn fill_spans_overlap<'g>(
                 next
             }
         };
-        group = Some((first, g));
+        group = all.space_after(gi).is_none().then_some((first, g));
         Some((index, g))
     });
     split_run_fills_overlap(grouped)
@@ -419,7 +421,7 @@ impl Exporter<'_> {
         let colored = glyphs.of(run).any(|(_, g)| paints_itself(g));
         let joined = fill_bars_together(style)
             || text.is_some_and(|text| {
-                fill_spans_overlap(style, (glyphs.of(run), &glyphs.clusters), layout, markers, text, |g| {
+                fill_spans_overlap(style, (glyphs.of(run), glyphs), layout, markers, text, |g| {
                     looks_as_laid_out(g).then(|| self.font(g.font_id)).flatten().map(|(_, upem)| upem)
                 })
             });
@@ -972,6 +974,7 @@ impl Exporter<'_> {
         // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
         let own_both = fill_stroke_text(n, t, &layout, placed).filter(|_| plain);
         let own_fill = see_through_fill(n, t, &layout).filter(|_| plain && own_both.is_none());
+        // Type in a tile has no tags, so it is written without spaces between its words.
         let glyphs = RunGlyphs::new(&layout, t.runs.len());
         // They paint the outlines of the lines that are left out of the text.
         let left_out = if own_both.is_some() || own_fill.is_some() {
@@ -1011,7 +1014,7 @@ impl Exporter<'_> {
             .filter(|(i, run)| {
                 let joined = fill_bars_together(&run.style)
                     || text.as_deref().is_some_and(|text| {
-                        fill_spans_overlap(&run.style, (glyphs.of(*i), &glyphs.clusters), &layout, &markers, text, |g| {
+                        fill_spans_overlap(&run.style, (glyphs.of(*i), &glyphs), &layout, &markers, text, |g| {
                             looks_as_laid_out(g).then(|| embedded(g.font_id)).flatten()
                         })
                     });
@@ -1849,11 +1852,19 @@ mod tests {
         last.outline = first.outline.clone();
         let face = FontDb::global().face_by_id(first.font_id).unwrap();
         let upem = face.units_per_em();
-        let overlaps = |middle: &PositionedGlyph| {
+        // `space_after`: the glyph that a tagged paragraph has a space after.
+        let overlaps_with = |middle: &PositionedGlyph, space_after: Option<usize>| {
             let glyphs = [first, middle, &last].into_iter().enumerate();
-            fill_spans_overlap(&style, (glyphs, &ClusterParts::default()), &layout, &[], "H-H-\u{2010}", |_| Some(upem))
+            let place = SpacePlace { raise: 0.0, gap: 0.0, left: false, stretch: 1.0 };
+            let spaces = space_after.map(|gi| HashMap::from([(gi, place)]));
+            let all = RunGlyphs { clusters: ClusterParts::default(), spaces, ..RunGlyphs::new(&layout, 1) };
+            fill_spans_overlap(&style, (glyphs, &all), &layout, &[], "H-H-\u{2010}", |_| Some(upem))
         };
+        let overlaps = |middle: &PositionedGlyph| overlaps_with(middle, None);
         assert!(!overlaps(&middle), "translations keep glyphs in one text object");
+        for (gi, separate) in [(0, true), (1, true), (2, false)] {
+            assert_eq!(overlaps_with(&middle, Some(gi)), separate, "a space after glyph {gi}");
+        }
 
         let mut changed = middle.clone();
         changed.xf *= Affine::rotate(0.5);
@@ -1875,17 +1886,18 @@ mod tests {
         let t = TextObject::point(Point::ORIGIN, "A", style.clone());
         let mut layout = vectorcraft_text::layout(FontDb::global(), &t);
         let upem = FontDb::global().face_by_id(layout.glyphs[0].font_id).unwrap().units_per_em();
-        let overlaps = |layout: &TextLayout, clusters: &ClusterParts| {
-            fill_spans_overlap(&style, (layout.glyphs.iter().enumerate(), clusters), layout, &[], "A-\u{2010}", |_| Some(upem))
+        let overlaps = |layout: &TextLayout| {
+            let all = RunGlyphs::new(layout, 1);
+            fill_spans_overlap(&style, (layout.glyphs.iter().enumerate(), &all), layout, &[], "A-\u{2010}", |_| Some(upem))
         };
         let step = 0.75e-6;
         let first = PositionedGlyph { xf: Affine::rotate(step), ..layout.glyphs[0].clone() };
         let last = PositionedGlyph { xf: Affine::rotate(2.0 * step), ..first.clone() };
         layout.glyphs = vec![PositionedGlyph { xf: Affine::IDENTITY, ..first.clone() }, first.clone(), last.clone()];
-        assert!(overlaps(&layout, &ClusterParts::new(&layout)), "parts turned too far apart have text objects of their own");
+        assert!(overlaps(&layout), "parts turned too far apart have text objects of their own");
 
         layout.glyphs = vec![first, last];
-        assert!(!overlaps(&layout, &ClusterParts::new(&layout)), "a cluster that fits in one text object paints once");
+        assert!(!overlaps(&layout), "a cluster that fits in one text object paints once");
     }
 
     #[test]

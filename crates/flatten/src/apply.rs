@@ -12751,10 +12751,10 @@ mod tests {
         assert_eq!(flat.areas.len(), 1, "the image of the bars");
     }
 
-    /// When the paths touching along a clip cannot make regions together, they stay whole and a
-    /// separate see-through square still makes a region.
+    /// When the paths touching along a clip cannot make regions together, the group becomes one image. As whole
+    /// paths, each would show the soft edge of the clip once.
     #[test]
-    fn retrying_without_shared_clip_edges_keeps_separate_regions() {
+    fn paths_along_one_clip_without_regions_become_an_image() {
         let mut d = Document::new(1000.0, 600.0);
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let bars = |down| {
@@ -12766,7 +12766,6 @@ mod tests {
             PathData::new(subpaths.collect())
         };
         let pair = [false, true].map(|down| Arc::new(Node::path(d.alloc_id(), bars(down), look.clone())));
-        let whole = HashSet::from(pair.each_ref().map(Arc::as_ptr));
         let group = Node::group(d.alloc_id(), pair.into());
         let clip = shapes::rectangle(Rect::new(0.0, 0.0, 549.9, 549.9));
         let clipped = clip_group(&mut d, clip, FillRule::NonZero, group);
@@ -12779,10 +12778,9 @@ mod tests {
 
         let flat = flatten_group(group_of(&plain, &stays, &names), &o).unwrap();
 
-        assert_eq!(flat.whole.intersection(&whole).count(), 2, "both paths with bars stay whole");
-        assert!(flat.areas.is_empty());
-        let regions: Vec<_> = flat.regions.iter().filter(|(_, fill)| !fill.whole).filter_map(|(path, _)| path.bounds()).collect();
-        assert_eq!(regions, [square]);
+        assert_eq!((flat.whole.len(), flat.regions.len(), flat.areas.len()), (0, 0, 1), "whole objects, regions and images");
+        let image = flat.areas[0].rect;
+        assert!(image.contains_rect(square) && image.contains_rect(Rect::new(1.0, 1.0, 549.0, 549.0)), "{image:?}");
     }
 
     /// A coarse image elsewhere in the group does not extend a nearby fine image into the clipping paint.

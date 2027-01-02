@@ -680,7 +680,7 @@ struct NestedClip {
     ctm: Affine,
     /// The box round what the clips leave. `None`: none is set.
     bounds: Option<Rect>,
-    /// How many states are saved, those round the forms that are open included.
+    /// How many states are saved, those round the open forms and the open content streams included.
     saves: usize,
     /// How many clips are set, the boxes of those forms included.
     clips: usize,
@@ -689,19 +689,25 @@ struct NestedClip {
 }
 
 impl NestedClip {
+    /// The content stream of a pattern cell or a glyph begins. The interpreter saves the state there.
+    fn in_stream() -> Self {
+        Self { saves: 1, ..Self::default() }
+    }
+
     /// The state is saved. `false`: the interpreter may skip that.
     fn save(&mut self) -> bool {
         self.saves += 1;
         !self.unmeasured && !may_skip_save(self.saves, self.clips)
     }
 
-    /// A form with `matrix` is drawn: its content begins in a saved state, in the box of the form. `false`: as for
-    /// [`Self::save`].
+    /// A form with `matrix` is drawn. The interpreter saves the state for the form and again for its content
+    /// stream, which begins in the box of the form. `false`: as for [`Self::save`].
     fn enter_form(&mut self, matrix: Affine) -> bool {
-        let kept = self.save();
+        let form = self.save();
         self.ctm *= matrix;
         self.clips += 1;
-        kept
+        let stream = self.save();
+        form && stream
     }
 }
 
@@ -768,6 +774,13 @@ struct ImageState<'p> {
     mask: Option<MaskSelection>,
     text_mode: i64,
     tiling: [TilingPaint<'p>; 2],
+}
+
+impl ImageState<'_> {
+    /// The state at the start of the content stream of a pattern cell or a glyph ([`NestedClip::in_stream`]).
+    fn in_stream() -> Self {
+        Self { clip: NestedClip::in_stream(), ..Self::default() }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2617,7 +2630,7 @@ impl<'p> Walker<'_, 'p> {
         let previous = self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: HashSet::new() });
         let resources = Resources::from_scope(Some(pattern.dict().get::<Dict<'_>>(b"Resources").unwrap_or_default()), parent.clone());
         let mut spaces = ScopedImageSpaces { mixed: previous.map_or_else(HashSet::new, |read| read.images), ..Default::default() };
-        self.scan_nested_stream(pattern, &resources, depth, &mut spaces, ImageState::default());
+        self.scan_nested_stream(pattern, &resources, depth, &mut spaces, ImageState::in_stream());
         self.out.note_nested_reading(NestedArt::Cell(key), !spaces.cut);
         self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: spaces.mixed });
     }
@@ -2938,7 +2951,7 @@ impl<'p> Walker<'_, 'p> {
                 continue;
             }
             let mut spaces = ScopedImageSpaces::default();
-            let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
+            let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::in_stream());
             if !spaces.mixed.is_empty() {
                 self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
             }

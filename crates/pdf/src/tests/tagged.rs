@@ -1292,6 +1292,25 @@ fn area(text: &str, hyphenate: bool) -> TextObject {
     t
 }
 
+/// The space after a word ends a text object of a tagged file. See-through characters that overlap across it are
+/// filled as outlines, so that the overlap is no darker than in a file without tags.
+#[test]
+fn see_through_words_that_overlap_across_a_space_are_filled_as_outlines() {
+    for (stop, fill_opacity, outlined) in [(0.0, 0.5, true), (100.0, 0.5, false), (0.0, 1.0, false)] {
+        let st = CharStyle { size: 48.0, tracking: -1000.0, fill_opacity, ..style() };
+        let mut t = TextObject::point(Point::new(20.0, 80.0), "H\tH", st);
+        t.para.tabs = vec![TabStop { position: stop, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let at = |byte: usize| layout.glyphs.iter().find(|g| g.byte == byte).unwrap().origin.x;
+        assert!((at(2) - at(0) - stop).abs() < 1.0, "the second letter is at the tab stop: {} and {}", at(0), at(2));
+        let d = type_object(t);
+        // Text rendering mode 3 writes the characters without paint, beside the filled outlines.
+        let unpainted = |pdf: &[u8]| String::from_utf8_lossy(pdf).contains("3 Tr");
+        assert!(!unpainted(&untagged(&d)), "without tags, stop at {stop}, opacity {fill_opacity}");
+        assert_eq!(unpainted(&tagged(&d, json!({}))), outlined, "with tags, stop at {stop}, opacity {fill_opacity}");
+    }
+}
+
 /// The spaces of a tagged paragraph are in its content, also where a line or paragraph break, a tab or
 /// a list marker is all that sets two words apart. A space that is typed there is the only one.
 #[test]

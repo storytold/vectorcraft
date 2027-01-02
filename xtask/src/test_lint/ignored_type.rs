@@ -39,6 +39,9 @@ const COMMANDS: [&str; 4] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs
 /// The methods that pass on a `None`.
 const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
 
+/// The methods of a JSON value that give `None` for a value of another type.
+const VALUE_READERS: [&str; 9] = ["as_array", "as_bool", "as_f64", "as_i64", "as_null", "as_number", "as_object", "as_str", "as_u64"];
+
 /// The methods that take a `None` for a param that was left out.
 const FALLBACKS: [&str; 11] =
     ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "or", "or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
@@ -410,9 +413,12 @@ fn preserves_none(file: &File, m: &[u8], (from, to): Span, param: &Param, depth:
         let open = skip_turbofish(&m[..to], skip_ws(&m[..to], end));
         let Some(close) = matching(&m[..to], open).filter(|_| m[at] == b'.' && m[open] == b'(') else { return false };
         let method = &m[name..end];
-        let reads = method.starts_with(b"as_") || method == b"and_then" && reads_type(file.src[open + 1..close].trim_ascii());
+        let value = VALUE_READERS.iter().any(|reader| reader.as_bytes() == method);
+        let reads = value || method == b"and_then" && reads_type(file.src[open + 1..close].trim_ascii());
         let alternate = typed && matches!(method, b"or" | b"or_else") && preserves_none(file, m, (open + 1, close), param, depth + 1);
-        if !reads && !alternate && !ADAPTERS.iter().any(|adapter| adapter.as_bytes() == method) {
+        // A borrow of the `Option` checks no type and keeps a `None`.
+        let borrows = matches!(method, b"as_ref" | b"as_deref");
+        if !reads && !alternate && !borrows && !ADAPTERS.iter().any(|adapter| adapter.as_bytes() == method) {
             return false;
         }
         typed |= reads;
@@ -826,6 +832,11 @@ mod tests {
             ("|| p[\"mode\"].as_bool().map(|b| label(b).unwrap_or(\"on\"))", 0),
             ("|| { p[\"mode\"].as_bool().map(|b| label(b).unwrap_or(\"on\")) }", 0),
             ("|| { p[\"mode\"].as_bool().map(name).or(Some(\"on\")) }", 1),
+            // A borrow of the `Option` does not check the type of the value.
+            ("|| p.get(\"mode\").map(|_| \"on\")", 1),
+            ("|| p.get(\"mode\").as_ref().map(|_| \"on\")", 1),
+            ("|| p[\"mode\"].as_bool().as_ref().map(|_| \"on\")", 0),
+            ("|| p.get(\"mode\").as_ref().and_then(Value::as_bool).map(name)", 0),
             ("|| p[\"mode\"].as_bool().map(name).or(None).or_else(|| p[\"mode\"].as_i64().map(number_name))", 0),
             ("|| p[\"mode\"].as_bool().map(name).or_else(|| p[\"mode\"].as_i64().map(number_name).or(Some(\"on\")))", 1),
         ] {

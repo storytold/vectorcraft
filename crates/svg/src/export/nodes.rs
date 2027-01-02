@@ -143,12 +143,17 @@ impl Writer<'_> {
     /// How deep the art written since [`Self::start_art_nesting`] gave `around` nests, in a definition used
     /// `at` a position.
     pub(super) fn end_art_nesting(&mut self, around: EnclosingArt, at: ArtPosition) -> ArtNesting {
+        self.cut_symbols += u32::from(self.art_cut);
+        self.art_nesting_since(around, at)
+    }
+
+    /// [`Self::end_art_nesting`] for art that is no definition of its own, as masks are.
+    fn art_nesting_since(&mut self, around: EnclosingArt, at: ArtPosition) -> ArtNesting {
         let nesting = ArtNesting {
             cut_at: self.art_cut.then_some((at.symbols, at.inlines)),
             symbols: self.symbol_reach.saturating_sub(at.symbols),
             inlines: self.inline_reach.saturating_sub(at.inlines),
         };
-        self.cut_symbols += u32::from(self.art_cut);
         let EnclosingArt(symbols, inlines, cut) = around;
         self.symbol_reach = self.symbol_reach.max(symbols);
         self.inline_reach = self.inline_reach.max(inlines);
@@ -1494,6 +1499,11 @@ struct WrittenMasks {
     /// The symbol art that defining them placed ([`Writer::symbol_nodes`]), charged again for
     /// each use, so that the art after them is written as it was the first time.
     nodes: u64,
+    /// How deep the symbols and inline graphics in the masks nest, noted again for each use, so that a
+    /// definition that uses masks without art nested too deep counts as one without it.
+    art: ArtNesting,
+    /// How many patterns are in one another in the masks ([`Writer::pattern_reach`]), noted again for each use.
+    patterns: u32,
 }
 
 /// What [`WrittenMasks`] were written for, enough to tell the same object written again.
@@ -1526,15 +1536,23 @@ pub(super) struct MaskLog {
 impl MaskLog {
     /// The masks of `of`, from the element being written again, or as `define` writes them.
     fn masks(w: &mut Writer, of: Masked, define: impl FnOnce(&mut Writer) -> Vec<Option<String>>) -> std::sync::Arc<WrittenMasks> {
+        let (at, nest) = (w.art_position(true), w.pattern_nest);
         let masks = if let Some(known) = w.masks.again.pop_front().filter(|k| k.of == of) {
             w.symbol_nodes = w.symbol_nodes.saturating_add(known.nodes);
+            w.note_art_nesting(known.art, at);
+            w.pattern_reach = w.pattern_reach.max(nest + known.patterns);
             known
         } else {
             // Out of step with the element: the rest of the shape defines its own masks.
             w.masks.again.clear();
             let before = w.symbol_nodes;
+            let reach = std::mem::replace(&mut w.pattern_reach, nest);
+            let around = w.start_art_nesting();
             let ids = define(w);
-            std::sync::Arc::new(WrittenMasks { of, ids, nodes: w.symbol_nodes.saturating_sub(before) })
+            let art = w.art_nesting_since(around, at);
+            let patterns = w.pattern_reach - nest;
+            w.pattern_reach = w.pattern_reach.max(reach);
+            std::sync::Arc::new(WrittenMasks { of, ids, nodes: w.symbol_nodes.saturating_sub(before), art, patterns })
         };
         w.masks.written.push(masks.clone());
         masks
@@ -4793,10 +4811,13 @@ impl Writer<'_> {
         }
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter or inside an `<a>`, the shape's own
-        // holds the same copies and uses its masks.
+        // holds the same copies and uses its masks. The element did not take one that lacks nested art which
+        // fits here.
         let same_context = |w: &&WrittenSymbol| w.nesting.serves(nest) && w.in_mask.is_none_or(|m| m == in_mask);
         let same = || defs[1 - variant].iter().chain(&defs[variant]).filter(same_context);
-        let first = self.masks.copies_again.and_then(|_| same().find(|w| w.sampled.serves(&sizes)).or_else(|| same().next()));
+        let fits = |w: &&WrittenSymbol| w.art.serves(at);
+        let taken = || same().filter(fits);
+        let first = self.masks.copies_again.and_then(|_| taken().find(|w| w.sampled.serves(&sizes)).or_else(|| taken().next()));
         let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
         let resized = text_left && same().any(|w| !w.sampled.serves(&sizes));
         // Nested instances multiply the appearances a symbol is defined with, and the sizes and turns
@@ -6379,6 +6400,115 @@ mod symbol_copy_tests {
             doc.node_mut(id).expect("the group").knockout = vectorcraft_doc::Knockout::Off;
             let plain = enough(&doc);
             assert!(knockout * 2 > plain * 3, "grouped: {grouped}, {knockout} with knockout, {plain} without");
+        }
+    }
+
+    /// Adds the symbol "Mark", a clear contour gradient under a square with `mask` as its opacity mask, and
+    /// returns [`filtered_mark`].
+    fn add_mark(doc: &mut Document, mask: Node) -> Node {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let clear = |at, color| GradientStop { opacity: 0.0, ..GradientStop::new(at, color) };
+        let gradient = Gradient::new(GradientKind::Contour, vec![clear(0.0, Color::BLACK), clear(1.0, Color::WHITE)]);
+        let filled = |doc: &mut Document, size: f64, paint| {
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::basic(paint, Paint::None, 0.0))
+        };
+        let contour = filled(doc, 50.0, Paint::Gradient(Box::new(GradientPaint::new(gradient))));
+        let masked = filled(doc, 30.0, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(contour), Arc::new(masked)]);
+        add_symbol(doc, "Mark", art);
+        filtered_mark(doc)
+    }
+
+    /// A knockout group with an SVG filter, a white square under a see-through instance of "Mark". The symbol
+    /// is written once for the filter and once for the knockout shape of the instance, which uses the masks
+    /// of the first.
+    fn filtered_mark(doc: &mut Document) -> Node {
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), white);
+        let mark = see_through(doc.alloc_id(), "Mark", Affine::IDENTITY);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(mark)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        let xml = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true });
+        group
+    }
+
+    /// The masks of a symbol that is used as deep as symbols may nest lack the symbol in them. The
+    /// definitions written there serve no instance on the page, neither as they are nor by their masks.
+    #[test]
+    fn masks_without_their_nested_symbol_are_not_used_where_it_fits() {
+        const DEEPEST: u32 = 3;
+        // How often a masked object uses a mask without art.
+        let empty = |svg: &str| -> usize {
+            let masks = svg.split("<mask id=\"").skip(1).filter_map(|m| m.split("</mask>").next()?.split_once('"'));
+            masks.filter(|(_, art)| !art.contains("<use")).map(|(id, _)| svg.matches(&format!("mask=\"url(#{id})\"")).count()).sum()
+        };
+        let written = |deep: bool, page: Option<bool>| {
+            let mut doc = Document::new(300.0, 200.0);
+            let art = square(&mut doc);
+            add_symbol(&mut doc, "Square", art);
+            let mask = placed(doc.alloc_id(), "Square", Affine::IDENTITY);
+            let mut nested = add_mark(&mut doc, mask);
+            for level in 0..DEEPEST {
+                let name = format!("Level {level}");
+                add_symbol(&mut doc, &name, nested);
+                nested = placed(doc.alloc_id(), &name, Affine::IDENTITY);
+            }
+            let on_page = page.map(|knocked| if knocked { filtered_mark(&mut doc) } else { placed(doc.alloc_id(), "Mark", Affine::IDENTITY) });
+            let layer = doc.layers[0].id;
+            for n in deep.then_some(nested).into_iter().chain(on_page) {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let limits = super::super::Limits { bytes: None, symbols: DEEPEST };
+            let svg = super::super::write(&doc, &doc, &Default::default(), None, "", (None, None), limits).0.svg;
+            // Only the square has a stroke.
+            let counts = (svg.matches("<symbol ").count(), svg.matches("stroke=\"").count(), empty(&svg));
+            (svg, counts)
+        };
+        let (svg, (symbols, squares, cut)) = written(true, None);
+        assert_eq!((symbols, squares), (DEEPEST as usize + 2, 0), "{svg}");
+        assert!(cut > 0, "{svg}");
+        for knocked in [false, true] {
+            let (svg, (_, squares, none_cut)) = written(false, Some(knocked));
+            assert_eq!((squares, none_cut), (1, 0), "on the page alone, in a knockout group: {knocked}, {svg}");
+            let (svg, (_, squares, still_cut)) = written(true, Some(knocked));
+            assert_eq!((squares, still_cut), (1, cut), "after the deep one, in a knockout group: {knocked}, {svg}");
+        }
+    }
+
+    /// A mask holds as many patterns in one another as tiles may nest. In a tile, which is one more, its symbol is
+    /// written again with the innermost pattern as one color, though a definition on the page uses that mask.
+    #[test]
+    fn a_definition_counts_the_patterns_in_the_masks_that_it_uses_again() {
+        use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING, pattern_paint};
+        for (on_page, in_tile) in [(true, false), (false, true), (true, true)] {
+            let mut doc = Document::new(300.0, 200.0);
+            let filled = |doc: &mut Document, size: f64, paint| {
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::basic(paint, Paint::None, 0.0))
+            };
+            let mut paint = Paint::solid(Color::BLACK);
+            for level in 0..MAX_TILE_DEPTH {
+                let name = format!("Dots {level}");
+                let art = filled(&mut doc, 10.0, paint);
+                doc.patterns.push(vectorcraft_doc::PatternDef::new(&name, vec![Arc::new(art)]));
+                paint = pattern_paint(&name);
+            }
+            let mask = filled(&mut doc, 30.0, paint);
+            let group = add_mark(&mut doc, mask);
+            let mark = placed(doc.alloc_id(), "Mark", Affine::IDENTITY);
+            let mut tile = vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(mark)]);
+            tile.tile = Rect::new(0.0, 0.0, 50.0, 50.0);
+            doc.patterns.push(tile);
+            let fill = filled(&mut doc, 100.0, pattern_paint("Marks"));
+            let layer = doc.layers[0].id;
+            for n in on_page.then_some(group).into_iter().chain(in_tile.then_some(fill)) {
+                doc.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let limits = super::super::Limits { bytes: None, symbols: MAX_SYMBOL_NEST };
+            let out = super::super::write(&doc, &doc, &Default::default(), None, "", (None, None), limits).0;
+            let cut = out.warnings.iter().any(|w| w == NESTED_WARNING);
+            assert_eq!(cut, in_tile, "on the page: {on_page}, in a tile: {in_tile}, {:?}", out.warnings);
         }
     }
 

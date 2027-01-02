@@ -547,13 +547,13 @@ fn shown_box_in(drawn: &Drawn, shown: &Node, a: Affine, m: Measure) -> Option<Re
 pub struct ArtAndPainted {
     /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
     pub art: Option<Rect>,
-    /// The box with what they paint, as [`bounds_in_with`] gives for Use Preview Bounds.
+    /// The box with what they paint, a blur as far as the renderer draws it ([`raster_paint_in`]).
     pub painted: Option<Rect>,
 }
 
 /// The [`ArtAndPainted`] boxes of `n`.
 pub fn art_and_painted_bounds(symbols: &SymbolBoxes, n: &Node) -> ArtAndPainted {
-    let (drawn, a) = (Drawn::new(symbols), Affine::IDENTITY);
+    let (drawn, a) = (Drawn { blurs: BlurReach::Drawn, ..Drawn::new(symbols) }, Affine::IDENTITY);
     let m = Measure { preview: true, glyphs: false };
     let art = drawn.next().drawn_art(n);
     let shown = art.as_ref().unwrap_or(n);
@@ -4670,6 +4670,26 @@ mod tests {
             let boxes: Vec<_> = individual_box_bounds_with(&doc, &ids, measure, square).collect();
             let separate = ids.map(|id| (id, box_bounds_with(&doc, &[id], measure, square).unwrap()));
             assert_eq!(boxes, separate);
+        }
+    }
+
+    /// The painted box takes in a blur as far as the renderer draws it, one and a half times its size, farther than
+    /// Use Preview Bounds does.
+    #[test]
+    fn the_painted_box_takes_in_a_blur_as_far_as_it_is_drawn() {
+        let doc = Document::new(400.0, 300.0);
+        let symbols = doc.symbol_boxes();
+        let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), black);
+        n.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 20}), visible: true });
+        let right = |b: Option<Rect>| b.unwrap().x1;
+        for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
+            let boxes = art_and_painted_bounds(&symbols, &n);
+            assert!((right(boxes.art) - 10.0).abs() < 1e-6, "{boxes:?}");
+            assert!((right(boxes.painted) - 40.0).abs() < 1e-6, "{boxes:?}");
+            assert_eq!(boxes.painted, raster_paint_in(&symbols, &n, Affine::IDENTITY));
+            let preview = bounds_in_with(&symbols, &n, Affine::IDENTITY, Measure { preview: true, glyphs: false });
+            assert!((right(preview) - 30.0).abs() < 1e-6, "{preview:?}");
         }
     }
 

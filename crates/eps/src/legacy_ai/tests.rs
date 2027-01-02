@@ -8794,11 +8794,13 @@ fn data_of_a_clip_without_an_outline_gives_a_warning_where_its_marks_or_strokes_
 /// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
 /// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
 /// pattern gives none, and neither does data on a clear object that is hidden or without such an effect, nor on an
-/// image in a clear group, which the effect leaves out.
+/// image in a clear group, which the effect leaves out. Crop Marks go around all of these objects, so data on each
+/// of them gives a warning there.
 #[test]
-fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in() {
+fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_or_crop_marks_take_it_in() {
+    let (merge, marks) = (Some("pathfinder.subtract"), Some("cropMarks"));
     for holder in ["none", "none, hidden", "a group that holds an image", "an instance that makes it clear", "a clear instance"] {
-        for (merged, tiled) in [(true, false), (true, true), (false, false)] {
+        for (used_by, tiled) in [(merge, false), (merge, true), (marks, false), (marks, true), (None, false)] {
             let mut doc = noted_resources();
             let back = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
             let fill = if tiled { vectorcraft_doc::pattern::pattern_paint("Dots") } else { red() };
@@ -8827,11 +8829,31 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in(
                 }
             }
             let mut group = Node::group(doc.alloc_id(), vec![Arc::new(back), Arc::new(front)]);
-            if merged {
-                group.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
-            }
-            assert_eq!(data_warned(doc, group), merged && !tiled && !hidden && !image, "holder: {holder}, merged: {merged}, tiled: {tiled}");
+            group.appearance.effects.extend(used_by.map(|id| effect(id, serde_json::json!({}))));
+            let taken_in = used_by == marks || (used_by == merge && !hidden && !image);
+            assert_eq!(data_warned(doc, group), taken_in && !tiled, "holder: {holder}, used by: {used_by:?}, tiled: {tiled}");
         }
+    }
+}
+
+/// Crop Marks go around a hidden member of a group that the file leaves out, so data on it gives a warning there. Its
+/// paint is not in the file, so data in its pattern gives none.
+#[test]
+fn data_of_a_hidden_object_gives_a_warning_where_crop_marks_go_around_it() {
+    for (marked, tiled, warned) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let mut doc = noted_resources();
+        let shown = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
+        let fill = if tiled { vectorcraft_doc::pattern::pattern_paint("Dots") } else { red() };
+        let mut hidden = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 90.0, 40.0)), fill, Paint::None);
+        hidden.visible = false;
+        if !tiled {
+            hidden.edit_attrs(|a| a.note = "Cut twice".into());
+        }
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(hidden)]);
+        group.appearance.effects.extend(marked.then(|| effect("cropMarks", serde_json::json!({}))));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "marked: {marked}, tiled: {tiled}");
     }
 }
 
