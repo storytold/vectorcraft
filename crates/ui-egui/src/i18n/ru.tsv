@@ -9826,7 +9826,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 	Colorize	Тонировать
 	Colors	Цвета
 	Colors:	Цвета:
-	Column Graph Tool	Инструмент «Гистограмма»
+	Column Graph Tool	Инструмент «Столбчатая диаграмма»
 	Columns	Столбцы
 	Columns:	Столбцы:
 	Column…	Столбец…
@@ -11077,7 +11077,7 @@ file-filter	Templates	Шаблоны
 	Unavailable	Недоступно
 	Add a source	Добавить источник
 	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Добавленные вами источники никто не проверяет: добавляйте только те индексы, которым доверяете. Каждый шрифт всё равно сверяется со своим индексом перед использованием.
-	Added. It downloads once downloads are allowed.	Добавлено. Источник скачается, когда скачивание будет разрешено.
+	Added. It downloads once downloads are allowed.	Источник добавлен. Скачивание начнётся после получения разрешения.
 	Allow downloads to update	Чтобы обновить, разрешите скачивание
 	Changed since added	Изменён после добавления
 	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Индекс по этому адресу отличается от того, который был скачан отсюда в первый раз. Проверьте источник, прежде чем устанавливать из него шрифты.
@@ -11107,7 +11107,7 @@ file-filter	Templates	Шаблоны
 	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Выключено: кнопка «Установить» также копирует шрифты в системную папку шрифтов, для всех приложений. Уже установленные шрифты сохраняют свою настройку.
 	From each font's source, only when you install or preview a font.	Из источника каждого шрифта и только когда вы устанавливаете или просматриваете шрифт.
 	Downloads are off	Скачивание выключено
-	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Образец неустановленного шрифта появится, когда вы откроете его просмотр. Пока вы не разрешите скачивание, ничего не скачивается.
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Чтобы увидеть образец неустановленного шрифта, откройте его просмотр. Скачивание выполняется только с вашего разрешения.
 	{what}: {error}	{what}: {error}
 	Filters are narrowing the list. Clear them to search every font.	Фильтры сужают список. Очистите их, чтобы искать среди всех шрифтов.
 @plural	Filters: {n} on|Filters: {n} on	Фильтры: включён {n}|Фильтры: включено {n}|Фильтры: включено {n}
@@ -11117,16 +11117,16 @@ file-filter	Templates	Шаблоны
 	Fonts you install from Browse go here, for every Craft app.	Здесь появляются шрифты, установленные на вкладке «Обзор». Они доступны всем приложениям Craft.
 	Installed from {source}	Установлено из источника {source}
 	The {source} family of this name is installed. Install offers to replace it.	Семейство с этим именем установлено из источника {source}. Кнопка «Установить» предложит заменить его.
-	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Шрифты из хранилища шрифтов используют все приложения Craft. Системные шрифты добавляются и удаляются средствами самой системы.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Шрифты из хранилища доступны во всех приложениях Craft. Для установки и удаления системных шрифтов используйте средства операционной системы.
 	Nothing is installed until you allow downloads.	Пока вы не разрешите скачивание, ничего не устанавливается.
 	Can't open the font list	Не удаётся открыть список шрифтов
 	The list on this computer is damaged. Your installed fonts still work.	Список на этом компьютере повреждён. Установленные шрифты по-прежнему работают.
-	A newer font list couldn't be used in full, so the list in use stays.	Более новый список шрифтов не удалось использовать полностью, поэтому остаётся текущий.
+	A newer font list couldn't be used in full, so the list in use stays.	Не удалось полностью применить обновлённый список шрифтов. Продолжает использоваться текущий список.
 	A newer font list needs an app update.	Для более нового списка шрифтов нужно обновить приложение.
 	A newer font list failed its check, so it wasn't used.	Более новый список шрифтов не прошёл проверку и не используется.
 	The font list offered is older than the one in use, so it wasn't used.	Предложенный список шрифтов старее текущего и поэтому не используется.
-	Couldn't check for a newer font list. Showing the built-in list.	Не удалось проверить, есть ли более новый список шрифтов. Показан встроенный список.
-	Couldn't check for a newer font list. Showing the list from {date}.	Не удалось проверить, есть ли более новый список шрифтов. Показан список от {date}.
+	Couldn't check for a newer font list. Showing the built-in list.	Не удалось проверить наличие обновлений списка шрифтов. Отображается встроенный список.
+	Couldn't check for a newer font list. Showing the list from {date}.	Не удалось проверить наличие обновлений списка шрифтов. Отображается список от {date}.
 	Loading fonts…	Загрузка шрифтов…
 	Looking for installed fonts…	Поиск установленных шрифтов…
 	More options for {family}	Другие действия для {family}
@@ -11397,7 +11397,7 @@ file-filter	Templates	Шаблоны
 	Gridline every:	Линия сетки каждые:
 	Grids In Back	Сетки на заднем плане
 	Group	Сгруппировать
-	Group Selection Tool	Инструмент «Выделение группы»
+	Group Selection Tool	Инструмент «Групповое выделение»
 	Guides	Направляющие
 	Guides & Grid	Направляющие и сетка
 	H Spacing:	Интервал по горизонтали:
@@ -11708,14 +11708,14 @@ file-filter	Templates	Шаблоны
 	Join the lines of each paragraph	Соединять строки каждого абзаца
 	Join Tool	Инструмент «Соединение»
 	Justification…	Выключка…
-	Justify all lines	Выключить все строки
-	Align Text to Top	Выровнять по верху
+	Justify all lines	Выровнять все строки по ширине
+	Align Text to Top	Выровнять по верхнему краю
 	Center Text Vertically	Выровнять по середине
-	Align Text to Bottom	Выровнять по низу
+	Align Text to Bottom	Выровнять по нижнему краю
 	Justify Text Vertically	Выключка по вертикали
-	Justify with last line aligned center	Выключить с последней строкой по центру
-	Justify with last line aligned left	Выключить с последней строкой по левому краю
-	Justify with last line aligned right	Выключить с последней строкой по правому краю
+	Justify with last line aligned center	Выровнять по ширине, последнюю строку по центру
+	Justify with last line aligned left	Выровнять по ширине, последнюю строку по левому краю
+	Justify with last line aligned right	Выровнять по ширине, последнюю строку по правому краю
 	Keep a link to an image file instead of only embedding it	Сохранять связь с файлом изображения вместо простого внедрения
 	Keep both sides the same width	Сохранять одинаковую ширину обеих сторон
 	Keep Formatting	Сохранять форматирование
@@ -13817,7 +13817,7 @@ digits	Malayalam	Малаялам
 	Square	Квадрат
 	Squeeze…	Сжатие…
 	Stacked Bar Graph Tool	Инструмент «Линейчатая диаграмма с накоплением»
-	Stacked Column Graph Tool	Инструмент «Гистограмма с накоплением»
+	Stacked Column Graph Tool	Инструмент «Столбчатая диаграмма с накоплением»
 	Stair Step	Ступенчатый
 	Standard Ligatures	Стандартные лигатуры
 	Standard Vertical Roman Alignment	Стандартное вертикальное римское выравнивание
@@ -14697,25 +14697,25 @@ axis	Both	Оба
 	Some scripts were not listed	Некоторые сценарии не показаны
 	The Scripts folder cannot be read	Не удалось прочитать папку Scripts
 	Loading scripts…	Загрузка сценариев…
-	The Scripts folder is still being read	Папка Scripts ещё читается
+	The Scripts folder is still being read	Чтение содержимого папки Scripts ещё не завершено
 @msg	the script's run is no longer available	выполнение скрипта больше недоступно
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	неудавшаяся команда изменила шаги отмены, которые не удалось восстановить, поэтому скрипт остановлен
 @msg	a recovery copy could not be written, so the script was not run	не удалось записать копию для восстановления, поэтому скрипт не выполнен
 @msg	Script file access denied	Доступ к файлу скрипта запрещен
-@msg	Script file exceeds 8 MiB	Файл скрипта больше 8 МиБ
+@msg	Script file exceeds 8 MiB	Размер файла, с которым работает сценарий, превышает 8 МиБ
 @msg	Script file is not open	Файл скрипта не открыт
 @msg	Script file cannot be decoded	Не удается декодировать файл скрипта
 @msg	Script file is not a regular file	Файл скрипта не является обычным файлом
 @msg	Script file does not exist	Файл скрипта не существует
 @msg	Script file could not be read	Не удалось прочитать файл скрипта
 @msg	Script folder has more than 2,048 entries	В папке скрипта больше 2048 элементов
-@msg	Script file open mode must be r, w, e or a	Режим открытия файла скрипта должен быть r, w, e или a
+@msg	Script file open mode must be r, w, e or a	Сценарий может открыть файл только в режиме r, w, e или a
 @msg	Script files cannot be opened in another application	Файлы скрипта нельзя открыть в другом приложении
-@msg	Script file access is unavailable on the web	Доступ к файлам скрипта в веб-версии недоступен
+@msg	Script file access is unavailable on the web	Веб-версия не поддерживает доступ сценариев к файлам
 @msg	Script has 256 files open	У скрипта открыто 256 файлов
-@msg	Script file path exceeds 32,767 characters	Путь к файлу скрипта длиннее 32 767 символов
+@msg	Script file path exceeds 32,767 characters	Длина пути к файлу, указанного сценарием, превышает 32 767 символов
 @msg	Script folder mask takes too many steps to match	Сопоставление маски папки скрипта требует слишком много шагов
-@msg	the script opened more file data than one run may open (32 MiB)	скрипт открыл больше данных файлов, чем может открыть один запуск (32 МиБ)
+@msg	the script opened more file data than one run may open (32 MiB)	сценарий открыл больше данных файлов, чем разрешено за один запуск (32 МиБ)
 @msg	File.seek: takes a position and a mode	File.seek: принимает позицию и режим
 @msg	vc.run: give a command id, as a string	vc.run: укажите идентификатор команды в виде строки
 @msg	vc.run: takes a command id and an object of parameters	vc.run: принимает идентификатор команды и объект параметров
@@ -14813,9 +14813,9 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	vc.document{place} is too large for a script	vc.document{place} слишком велик для скрипта
 @msg	vc.log: the log of this run is full	vc.log: журнал этого запуска заполнен
 @msg	this function's script run has ended	запуск скрипта этой функции завершён
-@msg	the script made more host calls than one run may make	скрипт сделал больше вызовов хоста, чем разрешено одному запуску
-@msg	the script passed more data to and from commands than one run may pass	скрипт передал командам и получил от них больше данных, чем разрешено одному запуску
-@msg	the script added more objects and data to the documents than one run may add	скрипт добавил в документы больше объектов и данных, чем разрешено одному запуску
+@msg	the script made more host calls than one run may make	сценарий превысил допустимое количество вызовов хоста за один запуск
+@msg	the script passed more data to and from commands than one run may pass	сценарий превысил допустимый объём обмена данными с командами за один запуск
+@msg	the script added more objects and data to the documents than one run may add	сценарий добавил в документы больше объектов и данных, чем разрешено за один запуск
 @msg	{what}: the object is not a File or a Folder	{what}: объект не является ни File, ни Folder
 @msg	{what}: the count must be a finite number, 0 or more	{what}: количество должно быть конечным числом, 0 или больше
 @msg	File.seek: the position must be a finite number	File.seek: позиция должна быть конечным числом
@@ -14851,19 +14851,19 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	Copied the script report	Отчёт о сценарии скопирован
 @msg	Script file access denied: {path}	Доступ скрипта к файлам запрещён: {path}
 @msg	Script file access to the app's own folders is not allowed	Скрипту не разрешён доступ к собственным папкам приложения
-@msg	Script file cannot encode the text	Файл скрипта не может закодировать текст
+@msg	Script file cannot encode the text	Сценарию не удалось закодировать текст для записи в файл
 @msg	Script file could not be written	Не удалось записать файл скрипта
-@msg	Script file dialogs need a person to answer them	Для ответа на файловые диалоги скрипта нужен человек
+@msg	Script file dialogs need a person to answer them	Диалоговые окна сценария для работы с файлами требуют участия пользователя
 @msg	Script file is not open for writing	Файл скрипта не открыт для записи
 @msg	Script file name is already in use	Имя файла скрипта уже используется
-@msg	Script file name must be a name without a folder	Имя файла скрипта должно быть именем без папки
-@msg	Script file permission can be kept only for a script run from a file	Разрешение на файлы можно сохранить только для скрипта, запущенного из файла
-@msg	Script file permission could not be saved	Не удалось сохранить разрешение скрипта на файлы
+@msg	Script file name must be a name without a folder	Имя файла, указанное сценарием, не должно содержать путь к папке
+@msg	Script file permission can be kept only for a script run from a file	Разрешение на доступ к файлам можно сохранить только для сценария, запущенного из файла
+@msg	Script file permission could not be saved	Не удалось сохранить разрешение сценария на доступ к файлам
 @msg	Script folder is not empty	Папка скрипта не пуста
 @msg	Script files cannot make aliases	Файлы скрипта не могут создавать псевдонимы
-@msg	Script file hidden setting cannot be changed	Нельзя изменить параметр скрытости файла скрипта
+@msg	Script file hidden setting cannot be changed	Сценарию не удалось изменить атрибут файла «Скрытый»
 @msg	{name}: a file dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: файловый диалог нельзя открыть внутри обратного вызова встроенной функции, геттера, преобразования или файла, который выполняет $.evalFile; вызовите его из собственного кода скрипта
-@msg	the script wrote more file data than one run may write (32 MiB)	скрипт записал больше данных файлов, чем может записать один запуск (32 MiB)
+@msg	the script wrote more file data than one run may write (32 MiB)	сценарий превысил допустимый объём записи данных в файлы за один запуск (32 МиБ)
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` для файлового диалога скрипта должен быть одним из: once, always, deny, stop
 @msg	choose a file or folder first, or deny	сначала выберите файл или папку либо откажите
 @msg	the script file permissions could not be saved: {e}	не удалось сохранить разрешения скриптов на файлы: {e}
@@ -15782,7 +15782,7 @@ variable-list-end	{0}, {1}	{0} и {1}
 	A file dialog is open: choose there first	Открыто окно выбора файла: сначала сделайте выбор в нём
 	The document was closed while its file dialog was open	Документ был закрыт, пока было открыто его окно выбора файла
 	The dialog was closed before its file dialog answered	Диалоговое окно было закрыто до того, как ответило его окно выбора файла
-	Shaper	Shaper
+	Shaper	Формообразование
 	Expand Shaper Group	Разобрать группу Shaper
 	Release Shaper Group	Освободить группу Shaper
 	Remove from Shaper Group	Удалить из группы Shaper
