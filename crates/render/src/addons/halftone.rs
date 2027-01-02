@@ -327,12 +327,16 @@ fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mo
     let tmp = holding(doc, nodes);
     let mut r = Renderer::for_pictures();
     let (w, h) = region_pixels(region, scale);
-    let px = if mono {
-        let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
-        r.render_region_with(&tmp, region, scale, &white).pixels
-    } else {
-        r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, three_d_draft: draft, ..Default::default() })
-    };
+    // The sample's pixel coordinates are not the root picture's coordinates.
+    // Attribute refusals conservatively to that root raster or definition.
+    let px = crate::placed_document::refusal::with_uncertain_reach(|| {
+        if mono {
+            let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
+            r.render_region_with(&tmp, region, scale, &white).pixels
+        } else {
+            r.render_region_inks(&tmp, region, scale, &RenderOptions { skip_templates: true, three_d_draft: draft, ..Default::default() })
+        }
+    });
     Samples::new(px, (w as usize, h as usize), region, scale, mono, invert)
 }
 

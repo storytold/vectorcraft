@@ -23,6 +23,7 @@ use crate::definitions::DefinitionHashes;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::made_art::MadeArt;
 use crate::pattern::with_nesting;
+use crate::placed_document::Expansions;
 use crate::thin::Outline;
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
@@ -588,6 +589,7 @@ impl Renderer {
         let painted = chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(_))).then(content.painted).flatten();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, painted, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        let placement_start = self.placed_expanded.snapshot();
         let charged = feathers_loose_art(content, &chain).then(|| (self.made_art(), self.draw_work()));
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id and effects.
         let owner = kept_image_owner(content.node, content.kept.map_or(0, |kept| kept.effects));
@@ -606,6 +608,13 @@ impl Renderer {
             charged.and_then(|charged| self.feather_art(&frame, content, &chain, (&pm, &grid, charged), paint))
         };
         self.tile_side = tile;
+        // The final silhouette may sample the same live art again. Do that
+        // within the raster's measured work, not after it has been finalized.
+        let snapped = if effects::render_allowance::refused() || matches!(grid, SourceGrid::Filtered) {
+            None
+        } else {
+            self.chain_letters_outline(&frame, content, &chain, &space, &grid, &placement_start)
+        };
         let charge = self.end_raster_work(content, work);
         let warnings = warnings.warnings().in_raster(raster_room);
         let contours = self.stats.contours_since(contours);
@@ -629,7 +638,7 @@ impl Renderer {
             channels: Some(channels),
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
-        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art));
+        self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw, art, snapped));
         separate_pixels(separated, pm.data_as_u8_slice_mut());
         if let Some(plate) = plate {
             plate.show_rgb_pixels(&mut pm);
@@ -1672,11 +1681,17 @@ impl Renderer {
             let plan = Frame { opts, ..*draw.plan };
             let output = Frame { opts, ..*draw.output };
             let draw = PixelDraw { plan: &plan, output: &output, ..*draw };
+            let placement_start = r.placed_expanded.snapshot();
             let before = feathers_loose_art(&content, chain).then(|| (r.made_art(), r.draw_work()));
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             let art = before.and_then(|before| r.feather_art(&output, &content, chain, (&pm, &grid, before), paint));
-            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art));
+            let snapped = if effects::render_allowance::refused() || matches!(grid, SourceGrid::Filtered) {
+                None
+            } else {
+                r.chain_letters_outline(&output, &content, chain, draw.space, &grid, &placement_start)
+            };
+            r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage, art, snapped));
             opts.plans_coverage().then_some(pm)
         });
         coverage.unwrap_or_else(|| Pixmap::new(draw.size.0, draw.size.1))
@@ -1725,6 +1740,7 @@ impl Renderer {
         chain: &[&RasterFx],
         space: &effects::PixelSpace,
         grid: &SourceGrid,
+        placement_start: &Expansions,
     ) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
         let source = match (grid, chain.first()) {
@@ -1737,7 +1753,17 @@ impl Renderer {
         let drawn = letters.seen.get().or(letters.grid).unwrap_or(source);
         letters.seen.set(Some(drawn));
         let clips = |fx: &&RasterFx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask);
-        chain.iter().any(clips).then(|| self.letters_outline(frame, content, drawn)).flatten()
+        if !chain.iter().any(clips) {
+            return None;
+        }
+        // Like the inner-glow outline, this repeats the content drawn on the
+        // picture's grid. Reuse its visits without refunding distinct work or
+        // making earlier siblings' visits available again.
+        let painted = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(placement_start);
+        let outline = self.letters_outline(frame, content, drawn);
+        self.placed_expanded.finish_repeat(&painted);
+        outline
     }
 
     /// Apply the stack's pixel effects in order on the source or Rasterize image. `art` is that of
@@ -1749,7 +1775,7 @@ impl Renderer {
         chain: &[&RasterFx],
         space: &effects::PixelSpace,
         pm: &mut Pixmap,
-        (grid, mut coverage, mut art): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>),
+        (grid, mut coverage, mut art, snapped): (SourceGrid, ChainCoverage<'_>, Option<Pixmap>, Option<Arc<(BezPath, FillRule)>>),
     ) {
         if matches!(grid, SourceGrid::Filtered) {
             return;
@@ -1759,7 +1785,6 @@ impl Renderer {
         let tight = space.painted.map(|painted| spread_over_paint(content, chain, painted));
         // What the content covers after the effects run so far: Rasterize makes its image over it.
         let mut bounds = content.bounds.unwrap_or(content.reach);
-        let snapped = self.chain_letters_outline(frame, content, chain, space, &grid);
         // The silhouette Feather and Create Clipping Mask clip to: the content's, or after a Rasterize
         // on white without a clipping mask, its image.
         let mut image_outline: Option<BezPath> = None;

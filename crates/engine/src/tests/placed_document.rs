@@ -3083,11 +3083,11 @@ fn print_warns_of_placement_refusals_only_on_the_selected_artboard() {
     let dir = Folder::new("nested-placement-print-scope");
     let mut host = nested_placements_on_second_artboard(&dir);
     let warning = crate::cmd::rasterfx::NESTED_PLACEMENT_LIMIT;
-    for (range, expected) in [("1", 0), ("2", 1)] {
+    for (range, expected, pages) in [("1", 0, 1), ("2", 1, 1), ("1-2", 1, 2)] {
         let before = vectorcraft_render::refused_placed_expansions();
         let result = host.execute("file.print", &json!({"format": "pdf", "settings": {"artboards": "range", "range": range}})).unwrap();
         assert_ne!(vectorcraft_render::refused_placed_expansions(), before, "whole-document preparation reached the drawing limit");
-        assert_eq!(result["pages"], 1);
+        assert_eq!(result["pages"], pages);
         assert!(!result["dataBase64"].as_str().unwrap().is_empty(), "the selected page prints");
         let count = result["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(warning)).count();
         assert_eq!(count, expected, "only artboard 2 prints an affected raster: {}", result["warnings"]);

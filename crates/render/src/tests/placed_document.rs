@@ -6112,8 +6112,17 @@ fn halftone_sampling_spends_the_same_placement_work_on_each_draw() {
 /// consume one allowance rather than one for each pass.
 #[test]
 fn feathered_halftone_group_shares_its_outline_placement_work() {
+    halftone_group_shares_its_outline_placement_work("stylize.feather", serde_json::json!({"radius": 3}));
+}
+
+#[test]
+fn clipped_rasterized_halftone_group_shares_its_outline_placement_work() {
+    halftone_group_shares_its_outline_placement_work("rasterize", serde_json::json!({"clippingMask": true, "background": "transparent"}));
+}
+
+fn halftone_group_shares_its_outline_placement_work(effect: &str, params: serde_json::Value) {
     let _serial = serial();
-    let d = doc_with("placement-budget-feathered-halftone", b"wide 3");
+    let d = doc_with(&format!("placement-budget-{effect}-halftone"), b"wide 3");
     let d = remade(d, |d, placed| {
         let square = Arc::new(Node::path(
             d.alloc_id(),
@@ -6128,13 +6137,9 @@ fn feathered_halftone_group_shares_its_outline_placement_work() {
             params: serde_json::json!({"frequency": 6, "clip": false}),
             visible: true,
         });
-        let mut feather = Node::group(d.alloc_id(), vec![Arc::new(halftone)]);
-        feather.appearance.effects.push(vectorcraft_doc::Effect {
-            id: "stylize.feather".into(),
-            params: serde_json::json!({"radius": 3}),
-            visible: true,
-        });
-        feather
+        let mut parent = Node::group(d.alloc_id(), vec![Arc::new(halftone)]);
+        parent.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        parent
     });
     let d = d.with_placed_art();
     let opts = RenderOptions { progressive_placed: false, ..Default::default() };
@@ -6146,7 +6151,44 @@ fn feathered_halftone_group_shares_its_outline_placement_work() {
     assert!(crate::addons::halftone::SAMPLED.get() - sampled >= 2, "both the outline and content sampled the halftone");
     assert_eq!(placed_document::refused_placed_expansions(), before, "three placements fit in the frame allowance of four");
     let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
-    placed_document::PLACEMENT_LIMIT.set(limit);
     assert_eq!(placed_document::refused_placed_expansions(), before, "a warm frame does not refuse any placement either");
     assert_eq!(warm.pixels, cold.pixels);
+
+    // The same actual render must still refuse work with fewer admissions
+    // than its three distinct nested placements, including on a warm renderer.
+    placed_document::PLACEMENT_LIMIT.set(2);
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before, "the measured region cannot bypass the hard placement cap");
+}
+
+/// A halftone sample starts its own renderer at sample-local pixel zero,
+/// but its placement refusal belongs to the root image's selected sheet.
+#[test]
+fn halftone_placement_refusal_is_observed_on_the_selected_right_sheet() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-halftone-right-sheet", b"wide 3");
+    let d = remade(d, |d, mut placed| {
+        let NodeKind::PlacedDocument(p) = &mut Arc::make_mut(&mut placed).kind else { panic!("expected a linked document") };
+        p.xf = Affine::translate((100.0, 0.0)) * p.xf;
+        let mut halftone = Node::group(d.alloc_id(), vec![placed]);
+        halftone.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        halftone
+    });
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+    let before = placed_document::refused_placed_expansions();
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    let (_, observed) = placed_document::with_refusal_areas(vec![Rect::new(100.0, 0.0, 200.0, 100.0)], || {
+        Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts)
+    });
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the live halftone really sampled");
+    assert!(placed_document::refused_placed_expansions() > before, "the sample actually reached the hard limit");
+    assert!(observed, "the selected right sheet contains the sample's refused placement");
 }

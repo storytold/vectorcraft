@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
@@ -1351,14 +1352,14 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
     let _reads = pages.use_prepared_placed_reads();
-    let native_warnings = std::cell::Cell::new(Vec::new());
+    let native_warnings = Mutex::new(Vec::new());
     let native = || {
         super::native::ai_native(cmd, &edited, &native_options, base).map(|(bytes, warnings)| {
-            native_warnings.set(warnings);
+            *native_warnings.lock().unwrap_or_else(PoisonError::into_inner) = warnings;
             bytes
         })
     };
-    let carries_editing = std::cell::Cell::new(false);
+    let carries_editing = AtomicBool::new(false);
     let private = || {
         let Some((version, embed_profiles)) = editing_copy else { return Ok(None) };
         // The art with placed files resolved as the pages draw them, also when the pages are blank.
@@ -1384,23 +1385,31 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
         {
             resolved_warnings.push(warning.into());
         }
-        carries_editing.set(true);
+        carries_editing.store(true, Ordering::Relaxed);
         Ok(Some((data, resolved_warnings)))
     };
-    let (bytes, notes) = super::pdf::encode_carrying(cmd, &pages, &params, native, private)?;
+    // Blank pages are shallow, but the editing copy draws `edited` with its placed files resolved after this check, so the
+    // deep-thread decision for a file without PDF content is made on `edited` itself.
+    let (bytes, notes) = if pdf_compatible {
+        super::pdf::encode_carrying(cmd, &pages, &params, native, private)?
+    } else {
+        let (native, private) = (native, private);
+        crate::cmd::rasterfx::on_deep_stack_refusing(&edited, || super::pdf::encode_carrying(cmd, &pages, &params, native, private))
+            .map_err(crate::EngineError::Other)??
+    };
     let mut enc = Encoded::one_with_notes(bytes, notes);
     // The editing copy holds all of the art, whatever the pages show.
-    enc.warnings.extend(if carries_editing.get() {
+    enc.warnings.extend(if carries_editing.load(Ordering::Relaxed) {
         placed_warnings
     } else {
         super::pdf::page_preview_warnings(cmd, &pages, &params, &placed_warnings)?
     });
-    for warning in native_warnings.into_inner() {
+    for warning in native_warnings.into_inner().unwrap_or_else(PoisonError::into_inner) {
         crate::cmd::place::document::add_copy_warning(&mut enc.warnings, warning);
     }
     // A note on the options: `pdfCompatible: false` writes blank pages.
     if !pdf_compatible {
-        enc.setting_notes.push(if carries_editing.get() { NOT_PDF_COMPATIBLE_EDITING } else { NOT_PDF_COMPATIBLE }.to_string());
+        enc.setting_notes.push(if carries_editing.load(Ordering::Relaxed) { NOT_PDF_COMPATIBLE_EDITING } else { NOT_PDF_COMPATIBLE }.to_string());
     }
     Ok(enc)
 }

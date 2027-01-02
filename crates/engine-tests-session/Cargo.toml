@@ -26,7 +26,7 @@ bundled-fonts = []
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit"] }
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit", "deep-thread-fails"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-flatten = { workspace = true, features = ["test-access"] }

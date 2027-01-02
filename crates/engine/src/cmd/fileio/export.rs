@@ -1169,30 +1169,29 @@ fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, al
     false
 }
 
-/// Whether preparing raster effects of the source art reaching these printed regions refuses
-/// any nested placement. The complete effects and their used resources must be kept, even when
-/// only their raster padding reaches a region. Do not add warnings from this diagnostic draw.
+/// Whether an actual refused placement during print preparation reaches a printed region.
+/// Effects whose reach cannot be established by source culling must remain whole. Repeat
+/// the original preparation, not a cropped portion with a different expansion budget;
+/// the observer attributes refusals to the regions actually rendered or shared definitions.
+/// The diagnostic draw must not add warnings to the original print.
 pub(crate) fn nested_placement_refusal_over(doc: &Document, regions: &[craft_geom::Rect], set: &vectorcraft_pdf::PrintSettings) -> bool {
     if regions.is_empty() {
         return false;
     }
     let carried = vectorcraft_render::carry::carried();
     let cut = vectorcraft_brush::strokes_cut();
-    let artwork = raster_art_over_any(doc, regions);
-    let used = without_unused_resources(&artwork, HiddenArtwork::Omitted);
-    let artwork = used.as_ref().unwrap_or(&artwork);
-    let refused = vectorcraft_render::refused_placed_expansions();
-    let flatten = || super::super::rasterfx::flatten_raster_effects_for_print(artwork, set);
-    vectorcraft_render::without_rasterize_band_fallbacks(|| {
-        without_lobe_fallback(|| {
-            if set.output.mode == vectorcraft_pdf::OutputMode::Separations {
-                vectorcraft_render::effects::keeping_spot_blends(flatten)
-            } else {
-                flatten()
-            }
+    let flatten = || super::super::rasterfx::flatten_raster_effects_for_print(doc, set);
+    let (_, drew_refusal) = observe_prepared_placements(doc, regions, HiddenArtwork::Omitted, || {
+        vectorcraft_render::without_rasterize_band_fallbacks(|| {
+            without_lobe_fallback(|| {
+                if set.output.mode == vectorcraft_pdf::OutputMode::Separations {
+                    vectorcraft_render::effects::keeping_spot_blends(flatten)
+                } else {
+                    flatten()
+                }
+            })
         })
     });
-    let drew_refusal = vectorcraft_render::refused_placed_expansions() != refused;
     carried.set();
     vectorcraft_brush::restore_strokes_cut(cut);
     drew_refusal
@@ -1256,6 +1255,10 @@ pub(super) fn nested_placement_warning_over(
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
 /// empty region list checks the whole document.
+///
+/// Scope: it flattens with [`crate::cmd::rasterfx::flatten_raster_effects`] on the thread that calls it, so it is
+/// called only from a job already on a deep thread where its document needs one (the print job of `compose`, which
+/// refuses the job where no such thread can be started).
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
     band_fallback_over(doc, regions, regions, HiddenArtwork::Omitted, None, crate::cmd::rasterfx::flatten_raster_effects)
 }
