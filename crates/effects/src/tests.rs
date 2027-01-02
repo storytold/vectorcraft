@@ -10,6 +10,7 @@ mod envelopeimages;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
+mod mirrored;
 mod offsetfx;
 mod onart;
 mod painted;
@@ -85,6 +86,121 @@ fn instance_xs(n: &Node, out: &mut Vec<f64>) {
 
 fn square() -> PathData {
     shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))
+}
+
+/// The path that the SVG path data `d` draws.
+pub(crate) fn svg_path(d: &str) -> PathData {
+    PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap())
+}
+
+/// A square with 1000 pt sides and an anchor at every point along them, and above its top side at x = 10 a loop
+/// with 0.5 pt sides, which is part of the same outline. The loop winds `against` the square or as it does.
+pub(crate) fn square_with_small_loop(against: bool) -> PathData {
+    let along = || (0..1000).map(f64::from);
+    let sides = along().map(|k| (k, 0.0)).chain(along().map(|k| (1000.0, k)));
+    let sides = sides.chain(along().map(|k| (1000.0 - k, 1000.0))).chain(along().map(|k| (0.0, 1000.0 - k)));
+    let mut points: Vec<Point> = sides.map(Point::from).collect();
+    let mut around = [(10.0, -0.5), (9.5, -0.5), (9.5, 0.0)];
+    if !against {
+        around.reverse();
+    }
+    points.splice(11..11, around.into_iter().chain([(10.0, 0.0)]).map(Point::from));
+    PathData::single(SubPath::polyline(&points, true))
+}
+
+/// A comb of 2000 teeth, 100 pt high and side by side on a strip of 2000 × 20 pt. Each corner of a tooth has a height
+/// of its own. The outline does not cross itself.
+pub(crate) fn comb_with_teeth_of_many_heights() -> PathData {
+    let teeth = (0..=4000).map(|k| (f64::from(k) * 0.5, f64::from(k % 2) * 100.0 + f64::from(k) * 0.01));
+    let points: Vec<Point> = teeth.chain([(2000.0, -20.0), (0.0, -20.0)]).map(Point::from).collect();
+    PathData::single(SubPath::polyline(&points, true))
+}
+
+/// A solid black fill.
+pub(crate) fn black_fill() -> vectorcraft_doc::AppearanceItem {
+    vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)))
+}
+
+/// The paths of all path objects in `n`.
+pub(crate) fn paths_in(n: &vectorcraft_doc::Node) -> Vec<PathData> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        if let vectorcraft_doc::NodeKind::Path { path, .. } = &c.kind {
+            out.push(path.clone());
+        }
+    });
+    out
+}
+
+/// The copies are squares with an anchor in the middle of the top side, or open curves for the effects that do
+/// nothing to a closed path with straight sides.
+#[test]
+fn joining_effects_reshape_two_copies_differently_from_the_same_subpaths_apart() {
+    let corners = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    let square = |x: f64| SubPath::polyline(&corners.map(|(dx, y)| Point::new(x + dx, y)), true);
+    let curve = |x: f64| {
+        let mut curve = SubPath::polyline(&[Point::new(x, 40.0), Point::new(x + 40.0, 40.0)], false);
+        curve.anchors[0].h_out = Point::new(x, 0.0);
+        curve.anchors[1].h_in = Point::new(x + 40.0, 0.0);
+        curve
+    };
+    let cases = [
+        ("addon.path.addAnchors", json!({"count": 2})),
+        ("addon.path.close", json!({})),
+        ("addon.path.dashes", json!({"dash1": 12, "gap1": 6})),
+        ("addon.path.extend", json!({"startLength": 5, "endLength": 5})),
+        ("addon.path.retract", json!({})),
+        ("addon.path.reverse", json!({})),
+        ("addon.path.simplify", json!({"tolerance": 8})),
+        ("addon.path.smooth", json!({})),
+        ("addon.path.split", json!({"anchors": "corner"})),
+        ("convertToShape.ellipse", json!({"relative": true, "extraW": 6, "extraH": 8})),
+        ("convertToShape.rectangle", json!({"relative": true, "extraW": -12, "extraH": 8})),
+        ("convertToShape.roundedRectangle", json!({"relative": true, "extraW": 6, "extraH": 8, "radius": 4})),
+        ("distort.freeDistort", json!({"corners": [[0, 0], [1.3, 0], [1, 1], [0, 1]]})),
+        ("distort.puckerBloat", json!({"amount": 20})),
+        ("distort.roughen", json!({"size": 12, "detail": 15})),
+        ("distort.transform", json!({"rotate": 30})),
+        ("distort.tweak", json!({"h": 14, "v": 12})),
+        ("distort.twist", json!({"angle": 45})),
+        ("distort.zigZag", json!({"size": 3, "ridges": 3})),
+        ("path.offsetPath", json!({"offset": -6})),
+        ("path.outlineObject", json!({})),
+        ("path.outlineStroke", json!({"width": 8})),
+        ("stylize.roundCorners", json!({"radius": 6})),
+        ("stylize.scribble", json!({})),
+        ("warp.arc", json!({"bend": 35})),
+        ("warp.arcLower", json!({"bend": 35})),
+        ("warp.arcUpper", json!({"bend": 35})),
+        ("warp.arch", json!({"bend": 35})),
+        ("warp.bulge", json!({"bend": 35})),
+        ("warp.fish", json!({"bend": 35})),
+        ("warp.fisheye", json!({"bend": 35})),
+        ("warp.flag", json!({"bend": 35})),
+        ("warp.inflate", json!({"bend": 35})),
+        ("warp.rise", json!({"bend": 35})),
+        ("warp.shellLower", json!({"bend": 35})),
+        ("warp.shellUpper", json!({"bend": 35})),
+        ("warp.squeeze", json!({"bend": 35})),
+        ("warp.twist", json!({"bend": 35})),
+        ("warp.wave", json!({"bend": 35})),
+    ];
+    let rows: std::collections::BTreeSet<&str> = cases.iter().map(|(id, _)| *id).collect();
+    let geometry: std::collections::BTreeSet<&str> = effect_catalog().iter().map(|e| e.id).filter(|id| is_geometry(id)).collect();
+    assert_eq!(rows, geometry, "each geometry effect has a row");
+    for (id, params) in cases {
+        let effect = fx(id, params);
+        let open = matches!(id, "addon.path.close" | "addon.path.extend" | "addon.path.retract");
+        let copies = [0.0, 35.0].map(|x| if open { curve(x) } else { square(x) });
+        let path = PathData::new(copies.to_vec());
+        let bounds = path.bounds().unwrap();
+        let apply = |path: &PathData| apply_geometry(std::slice::from_ref(&effect), path, bounds);
+        let together = apply(&path);
+        // Outline Object changes only type.
+        assert!(together != path || id == "path.outlineObject", "{id} changes the copies");
+        let apart = PathData::new(copies.into_iter().flat_map(|copy| apply(&PathData::single(copy)).subpaths).collect());
+        assert_eq!(crate::geometry::joins_copies([&effect]), together != apart, "{id}");
+    }
 }
 
 fn run(id: &str, params: Value, p: &PathData) -> PathData {
@@ -887,12 +1003,12 @@ fn stacked_transform_copies_stay_within_the_anchor_budget() {
     let mut path = square();
     let mut counts = vec![];
     for _ in 0..3 {
-        path = crate::distort::transform_within(&path, b, &p, 0, 100);
+        path = crate::distort::transform_within(&path, b, &p, 0, 100, false);
         counts.push(path.anchor_count());
     }
     assert_eq!(counts, [100, 100, 100], "25 squares, then no room for a copy of them");
     // Within the budget every copy is made, and the effect's own budget takes a thousand copies.
-    assert_eq!(crate::distort::transform_within(&square(), b, &json!({"copies": 24}), 0, 100).subpaths.len(), 25);
+    assert_eq!(crate::distort::transform_within(&square(), b, &json!({"copies": 24}), 0, 100, false).subpaths.len(), 25);
     assert_eq!(run("distort.transform", p, &square()).subpaths.len(), 1001);
 }
 

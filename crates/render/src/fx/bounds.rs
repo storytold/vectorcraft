@@ -2108,7 +2108,7 @@ fn plain_live_paths(n: &Node) -> bool {
 
 /// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
 /// counts as drawing some. The art of each symbol is searched once for `symbols`.
-fn draws_type(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(super) fn draws_type(symbols: &SymbolBoxes, n: &Node) -> bool {
     let mut draws = false;
     n.walk(&mut |c| {
         draws |= match &c.kind {
@@ -2128,17 +2128,19 @@ fn outline_view() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 
-/// Does an effect of `n` or of one of its visible fills and strokes paint by the size of `n`'s box,
-/// also where the art in it paints nothing: Rasterize and SVG filters, which make an image over the
-/// box, Radial Blur, whose center is a place in the box, and an inverted Vector Halftone without Clip
-/// to Art, which fills the box with dots?
-fn sizes_image(n: &Node) -> bool {
+/// Does one of `fx` paint by the size of the box of its object, also where the art in it paints nothing:
+/// Rasterize and SVG filters, which make an image over the box, and Radial Blur, whose center is a place in
+/// the box?
+pub(super) fn paints_by_box(fx: &[effects::RasterFx]) -> bool {
     use effects::pixel::PixelFx;
-    let images = |fx: &[Effect]| {
-        effects::raster_effects(fx)
-            .iter()
-            .any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. })))
-    };
+    fx.iter().any(|e| matches!(e, effects::RasterFx::Rasterize(_) | effects::RasterFx::Pixel(PixelFx::Svg(_) | PixelFx::RadialBlur { .. })))
+}
+
+/// Does an effect of `n` or of one of its visible fills and strokes paint by the size of `n`'s box,
+/// also where the art in it paints nothing ([`paints_by_box`])? An inverted Vector Halftone without Clip
+/// to Art does too, as it fills the box with dots.
+fn sizes_image(n: &Node) -> bool {
+    let images = |fx: &[Effect]| paints_by_box(&effects::raster_effects(fx));
     images(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| i.visible() && images(i.effects()))
         || effects::addons::halftone::Halftone::of(n).is_some_and(|h| h.invert && !h.clip)
@@ -5393,7 +5395,7 @@ fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&No
 
 /// Whether `test` accepts `n` or an object in it, the art of the symbols its instances show included
 /// ([`art_holds`]).
-fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
+pub(super) fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
     test(n)
         || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
         || n.children().is_some_and(|c| c.iter().any(|c| node_holds(symbols, kind, c, test)))

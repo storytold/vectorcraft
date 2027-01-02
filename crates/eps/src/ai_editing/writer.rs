@@ -3141,7 +3141,7 @@ impl<'a> Writer<'a> {
     /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
         let mask_taken_out = self.mask_taken_out;
-        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
+        let _apart = (vectorcraft_effects::TypeOnOnePath::separate(), vectorcraft_effects::JoinedCopies::separate());
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());

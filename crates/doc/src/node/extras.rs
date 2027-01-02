@@ -118,6 +118,9 @@ pub struct ImageMarks {
     /// geometry effects around it. Its Rasterize image is made of that art, and its Transform effects
     /// place the image as they place that of the object the art is of.
     pub placed_art: bool,
+    /// The object is type that is to become one image with its painted frame or path. The evaluated art of a
+    /// symbol instance holds it as type.
+    pub with_frame: bool,
     /// The blend mode that the pixels of the object's raster effects are drawn with: that of the fill
     /// or stroke the object is made of. Its shadows and glows are drawn with their own.
     pub blend: vectorcraft_color::BlendMode,
@@ -133,6 +136,7 @@ impl Default for ImageMarks {
             items_stay: false,
             cuts_to_stroke: false,
             placed_art: false,
+            with_frame: false,
             blend: Default::default(),
         }
     }

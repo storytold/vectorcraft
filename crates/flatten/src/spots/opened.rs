@@ -154,7 +154,7 @@ impl Opening<'_> {
             let was_visible = mask.art.visible;
             let mut art = mask.drawn_art();
             let root = Arc::make_mut(&mut art);
-            let _shapes = effects::TypeOnOnePath::separate();
+            let _apart = (effects::TypeOnOnePath::separate(), effects::JoinedCopies::separate());
             self.open(root, false, Faces::default(), next);
             root.visible = was_visible;
             if let Some(mask) = n.extras_mut().mask.as_mut() {

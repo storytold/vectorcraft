@@ -11,7 +11,7 @@ use vectorcraft_doc::Appearance;
 use vectorcraft_doc::MAX_SYMBOL_NODES;
 use vectorcraft_doc::symbol_overrides::instance_art;
 
-use super::nodes::{Snapping, raster_ppi_bits, resolved_art};
+use super::nodes::{Snapping, clip_region, raster_ppi_bits, resolved_art};
 use super::{Affine, AntiAlias, Arc, BezPath, FillRule, Frame, Node, NodeKind, RenderOptions, Renderer, SymbolBoxes, effects, fx, lru};
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, SnappedClipEntry, art_in_type_grid, art_in_view, text_snap};
 use crate::node_checks::{holds_painted_parts, holds_white_image, paints_past_clip, place, rasterizes_on_white, rasterizes_row_on_white, shows_type};
@@ -155,7 +155,7 @@ impl Renderer {
             let rows = fx::Rows::drawn(f.opts.solid_dashes);
             let mut snap = Snapping { frame: Some(f), placed, slice_boxes: Some(&boxes), painted: true, rows, ..grids };
             match self.snapped_type(&mut snap, (art, a), grid).filter(|_| snap.left.is_some()) {
-                Some(shape) => effects::clip_outline_for_output(&effects::without_carried_marks(&shape)).map(Arc::new),
+                Some(shape) => clip_region(&effects::without_carried_marks(&shape)),
                 None => self.clip_of(doc, a),
             }
         });

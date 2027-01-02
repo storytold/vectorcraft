@@ -43,6 +43,20 @@ pub(super) enum Mixing {
     Opaque,
 }
 
+/// The document that is exported and what its file keeps, for the questions that staging asks of each object.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub doc: &'a Document,
+    pub which: Which,
+    pub mixing: Mixing,
+}
+
+impl<'a> Target<'a> {
+    pub fn of(doc: &'a Document, report: &FlattenReport) -> Self {
+        Self { doc, which: report.which, mixing: report.mixing }
+    }
+}
+
 pub(super) struct FlattenReport {
     pub which: Which,
     /// What the file keeps of the way that art mixes.
@@ -195,6 +209,8 @@ pub(super) struct LiveRasterBudget {
     pub pixels: u64,
     /// The remaining placements of staged images in the exported art.
     pub placements: usize,
+    /// [`FlattenReport::which`].
+    pub which: Which,
     /// [`FlattenReport::clips`].
     pub clips: bool,
     /// [`FlattenReport::mixing`].
@@ -413,6 +429,7 @@ impl FlattenReport {
                 images: super::effects::MAX_IMAGE_DRAWS,
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
+                which,
                 clips: true,
                 mixing: Mixing::Kept,
                 inks: which == Which::All,

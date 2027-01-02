@@ -108,7 +108,7 @@ fn a_group_blend_mode_applies_again_to_the_non_isolated_result() {
 }
 
 /// A new symbol of `d` named `name` with art `art`, and an instance of it in place.
-fn instance_of(d: &mut Document, name: &str, art: Node) -> Node {
+pub(super) fn instance_of(d: &mut Document, name: &str, art: Node) -> Node {
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
 }

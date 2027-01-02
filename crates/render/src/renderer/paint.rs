@@ -68,10 +68,10 @@ impl Renderer {
         self.hairline > 1.0 && f.opts.anti_alias == crate::AntiAlias::None
     }
 
-    /// `path` with its thin shapes a pixel thick under the transform `view` where frame `f` shows them
-    /// ([`Self::shows_thin`]), and the rule that fills it.
+    /// `path`, its parts [turned one way](Outline::turned), with its thin shapes a pixel thick under the
+    /// transform `view` where frame `f` shows them ([`Self::shows_thin`]), and the rule that fills it.
     pub(crate) fn widened<'p>(&self, view: Affine, f: &Frame, path: Cow<'p, BezPath>, outline: Outline) -> (Cow<'p, BezPath>, FillRule) {
-        if self.shows_thin(f) { crate::thin::shown(view, path, outline) } else { (path, outline.rule()) }
+        if self.shows_thin(f) { crate::thin::shown(view, path, outline) } else { (outline.turned(path), outline.rule()) }
     }
 
     /// Fill `path` with the paint and the transform of `ctx`, its thin shapes with smooth edges where frame
@@ -95,10 +95,11 @@ impl Renderer {
         self.fill_counted(ctx, &path, made);
     }
 
-    /// Count `path` and clip to it. Where frame `f` shows thin shapes ([`Self::shows_thin`]), the edges of the
-    /// clip are smooth when it has one, or when all that it clips is a `thin_line` along its edge: hard edges
-    /// would cut that to a whole pixel or to nothing.
+    /// Count `path` and clip to it, its parts [turned one way](Outline::turned). Where frame `f` shows thin
+    /// shapes ([`Self::shows_thin`]), the edges of the clip are smooth when it has one, or when all that it
+    /// clips is a `thin_line` along its edge: hard edges would cut that to a whole pixel or to nothing.
     fn push_counted_clip(&mut self, ctx: &mut RenderContext, f: &Frame, path: &BezPath, outline: Outline, thin_line: bool, made: bool) {
+        let path: &BezPath = &outline.turned(Cow::Borrowed(path));
         let view = *ctx.transform();
         let smooth = match (self.shows_thin(f), thin_line) {
             (false, _) => None,
@@ -139,7 +140,7 @@ impl Renderer {
             ctx.set_transform(Affine::IDENTITY);
             ctx.set_paint(f.editor_paint([0, 0, 0, 255]));
             ctx.set_fill_rule(fill_rule(rule));
-            ctx.fill_path(&screen);
+            ctx.fill_path(&Outline::Fill(rule).turned(Cow::Owned(screen)));
         }
         self.hairline(ctx, f, p.line(), [0, 0, 0, 255]);
     }
@@ -525,7 +526,7 @@ impl Renderer {
             ctx.set_paint(peniko::Color::BLACK);
             if self.thin_side(f, xf, st, width) {
                 // Hard edges would leave all or nothing of a side in a pixel.
-                let fine = crate::thin::finely(*ctx.transform(), &self.banded(bp));
+                let fine = crate::thin::finely(*ctx.transform(), &Outline::Fill(rule).turned(self.banded(bp)));
                 ctx.set_fill_rule(fill_rule(rule));
                 crate::thin::with_smooth_edges(ctx, true, |ctx| self.fill_counted(ctx, &fine, made));
             } else {

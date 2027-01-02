@@ -16677,6 +16677,8 @@ With `removeUnpainted`, a Divide effect of the clipping path or of a group in it
 path, compound shape or type that takes part as the path such a fill paints. A nested group with a geometry effect, or inside
 one with such an effect, a blend, an envelope, a repeat or another live object, does not pass its fill on there: its
 members go by their own fills. A Divide effect of that group itself still keeps the pieces its fill paints.
+Expand Appearance and Expand leave an object in a group with such an effect as it is when the objects they would make of
+it would change what the effect draws (see [Expand Appearance](#expand-appearance)).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
@@ -17097,8 +17099,17 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When a group, layer or blend whose members knock each other out has such a
-shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
+glow replaces the object with the image). When each copy that a Transform effect makes has the shadow or glow, of the
+object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With the
+white background of the Document Raster Effects Settings, one image holds all raster effects of an object where the white
+of an image for each copy, fill or stroke would cover the object's paint. That image lies under all copies, fills and
+strokes when it holds only shadows and outer glows, and otherwise it replaces the object. Shadows and glows in an image
+under the object do not show on the object's own paint, although the canvas draws them there. White covers nothing in the
+Multiply, Darken and Color Burn modes, so shadows and glows that all use the same one of these modes keep an image for
+each copy, fill and stroke. With Clipping Mask on, so do shadows of full opacity without blur that opaque fills and strokes
+cast: they cover the white that lies under them. PDF and SVG export, which make an image for each blend mode, treat the
+fills and strokes of a path, compound path or type in the same way (VectorCraft's own rule). When a group, layer or blend whose members knock
+each other out has such a shadow or glow of its own, its members go in a knockout group of their own above the image, except in a layer with
 sublayers or with a clipping path that paints, and in a live group such as a graph or a Live Paint group: there the
 image is one of the members that knock each other out. The pieces of any other object never knock each other out, so the object
 stays one element of a knockout group around it. When a fill or stroke of a path, compound path or type has a blend mode, or
@@ -17208,7 +17219,8 @@ Expand and legacy `.ai` export report this reason too.
 A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
-or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
+or `object.path.outlineStroke` outline them (#3089). Expand Appearance and Object → Expand keep Transform copies on
+one path when a later geometry effect reshapes the copies together. Object → Expand… in the menus is dimmed while the selection has
 an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
 `object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step. When a path's stroke is too complex to outline, `object.path.outlineStroke` and
@@ -17248,6 +17260,20 @@ When a compound shape, or a group around it, is selected, `object.path.outlineSt
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
 a line that has to add an area to the shape.
+
+In a group or layer with a visible Pathfinder effect other than Trap, or with a visible Vector Bevel, Expand Appearance
+leaves an object as it is when its art would change what that effect draws, with a warning, or an error when nothing else
+expands. A path with a fill and a stroke takes part in the effect as one shape, while an object for its fill and one for
+its stroke would take part as two. An object also stays when its art has other shapes, such as the image of a blur or the
+art of a brush, and when its art has other colors, such as those of a color adjustment. In Add, Intersect, Exclude,
+Subtract and Minus Back, the fills, strokes and colors count only for the object that gives the result its appearance: the
+one at the back in Subtract, and the one in front in the others. Hard Mix and Soft Mix take only the top fill of an
+object, so a path with one fill and strokes expands there, unless the fill or a stroke has an opacity or a blend mode of
+its own. `object.expand` leaves the same objects, and it leaves the strokes, gradient fills and pattern fills of
+everything in such a group while the effect stays live. No object stays for this reason in a compound shape, which takes
+only the areas of its members. `object.path.outlineStroke` outlines the strokes of an object in such a group, and each
+outline then takes part in the effect as an object of its own. To get the shapes that the effect draws as objects, expand
+the group or layer with the effect (VectorCraft's own rule).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.expandAppearance","params":{"ids":[12]}}}
@@ -17712,7 +17738,8 @@ a stroke, a gradient fill or a pattern fill that nothing else in the selection h
 only their art or that group holds it, which Fill and Stroke reach only with `object` on;
 `strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
 expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
-leaves to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents,
+leaves to keep the faces of a 3D effect around the selection, or what a Pathfinder or Vector Bevel effect around it draws,
+do not count, nor do the symbol instances, placed documents,
 blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around
 them stays), and
 `object.mesh.create` on a gradient-filled object colours the mesh points as the gradient paints them, with the colors Object › Expand gives them.
@@ -23808,7 +23835,9 @@ effects such as shadows, glows, blurs and feathers. The settings are `resolution
 (the document's `rgb`/`cmyk`, `grayscale` or `bitmap`),
 `background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
 the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
-nearer end) and `preserveSpotColors` (below). When the document's `bitmap` model is applied to an effect image,
+nearer end) and `preserveSpotColors` (below). The canvas draws effects without the white background. Expand Appearance
+above describes the one image that an object gets where the white of several images would cover its paint. When the
+document's `bitmap` model is applied to an effect image,
 pixels drawn on white become black or white. On a transparent background, dark pixels with at least 50% alpha
 become opaque black and the rest become transparent. The description of Effect › Rasterize below explains when
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
@@ -24175,6 +24204,14 @@ it stores the effect, with the Transform effects between the two, on the Transfo
 `_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
 effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
 the box. Keep this key when reapplying parameters returned by `effect.list`.
+
+The [Transform effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html)
+makes copies of the object, and where copies overlap, VectorCraft paints them by these rules of its own. A fill covers
+the whole area of its copies, also where a copy that `reflectX` or `reflectY` mirrors overlaps another. A fill that uses
+the even-odd rule and has a Transform effect with copies of its own has holes where the copies overlap. A clipping path,
+a compound shape and the fill of a group take in the same area. Dashes, arrowheads, a width profile, a brush and a
+gradient along a stroke run the other way on a mirrored copy. Each copy of an object with a stroke aligned to the inside
+or the outside has a stroke of its own. On the canvas and in expanded art, the copies look alike.
 
 ## Linked images
 
@@ -26258,10 +26295,18 @@ artboard. A clipping path in the art has to clip all of it: a group of two clipp
 A path, compound path or type with a raster effect is one image in an EMF, WMF or PICT, in the colors of the canvas, when
 one of its fills or strokes mixes with the object's own art below it in a way that the file cannot hold. That is a
 blending mode, a colored shadow or outer glow with a blending mode, or partial opacity, which an EMF holds in images and
-gradients only. WMF and PICT write images over white, so there a raster effect of a fill or stroke over other art of the
-object counts too, except the shadow of an opaque fill that covers that art. An object whose only raster effects are
-shadows and outer glows under all of its art keeps its fills and strokes, which are written as described above. A warning
-says when a blending mode does not reach the art behind the object.
+in gradients other than contour gradients only. WMF and PICT write images over white, so there a raster effect of a fill
+or stroke over other art of the object counts too, except the shadow of an opaque fill that covers that art. A path,
+compound path or type whose only raster effects are shadows and outer glows under all of its art keeps its fills and
+strokes, which are written as described above. A warning says when a blending mode does not apply to the art behind the
+object.
+
+A group or layer is such an image too, with its members, when it or one of its own fills and strokes has a raster effect
+and one of those fills and strokes mixes with the members or with another one. The image has the size of the group at the
+document's raster effects resolution, or at that of a Rasterize effect on the group or on one of its fills and strokes
+when that is finer. A group without a raster effect keeps its vector art, and a warning names the lost
+blending modes and opacity. A group too large for an image at that resolution gets one at a lower resolution. When the
+image cannot be made, the members are written as objects of their own, with the warnings about what is lost.
 
 The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
 instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances

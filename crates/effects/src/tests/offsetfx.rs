@@ -9,18 +9,16 @@ use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::{close, fx};
+use super::{close, fx, svg_path as path};
 use crate::offset::kept::OFFSETS_MADE;
 use crate::{GeomContext, apply_geometry_with, offset_filled};
 
 /// Two squares that wind alike, one inside the other.
 const NESTED: &str = "M10 10h80v80h-80zM30 30h40v40h-40z";
+/// The two squares with the inner one turned around, which is a hole by both rules.
+const RING: &str = "M10 10h80v80h-80zM30 30v40h40v-40z";
 /// A five-pointed star whose lines cross.
 const STAR: &str = "M50 10L73.51 82.36L11.96 37.64L88.04 37.64L26.49 82.36Z";
-
-fn path(d: &str) -> PathData {
-    PathData::from_bezpath(&BezPath::from_svg(d).unwrap())
-}
 
 /// The Offset Path effect on `d` filled by `rule`.
 fn effect(d: &str, rule: FillRule, offset: f64) -> BezPath {
@@ -69,8 +67,7 @@ fn an_inset_is_not_cut_along_edges_inside_the_fill() {
 #[test]
 fn a_path_whose_edges_all_show_is_offset_as_it_is() {
     let circle = "M80 50C80 66.57 66.57 80 50 80C33.43 80 20 66.57 20 50C20 33.43 33.43 20 50 20C66.57 20 80 33.43 80 50Z";
-    let ring = "M10 10h80v80h-80zM30 30v40h40v-40z";
-    for d in [circle, ring, &format!("{circle}M100 0h20v20h-20z")] {
+    for d in [circle, RING, &format!("{circle}M100 0h20v20h-20z")] {
         for rule in [FillRule::NonZero, FillRule::EvenOdd] {
             for delta in [2.0, -2.0] {
                 let p = path(d);
@@ -153,22 +150,23 @@ fn a_kept_offset_is_still_reported_as_incomplete() {
     assert_eq!(OFFSETS_MADE.get() - before, 1);
 }
 
-/// `d` filled by the even-odd rule, with a stroke of its own alone.
-fn stroked(d: &str) -> Node {
+/// `d` filled by `rule`, with a stroke of its own alone.
+fn stroked(d: &str, fill_rule: FillRule) -> Node {
     let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 1.0));
     let mut n = Node::path(NodeId(2), path(d), Appearance { items: vec![stroke], ..Appearance::default() });
     let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
-    *rule = FillRule::EvenOdd;
+    *rule = fill_rule;
     n
 }
 
 /// Copies that a Transform effect makes before Offset Path are offset as one area, whichever of the
-/// object, its stroke and its group the two effects are on, and a hole they don't cover stays.
+/// object, its stroke and its group the two effects are on, mirrored or not and by both fill rules, and a
+/// hole they don't cover stays.
 #[test]
 fn overlapping_transform_copies_are_offset_together() {
     let offset = fx("path.offsetPath", json!({"offset": 2}));
-    let art = |d: &str, copy: Effect, where_: &str| {
-        let mut n = stroked(d);
+    let art = |d: &str, rule: FillRule, copy: Effect, where_: &str| {
+        let mut n = stroked(d, rule);
         let mut group = Node::group(NodeId(1), vec![]);
         match where_ {
             "the object" => n.appearance.effects = vec![copy, offset.clone()],
@@ -194,11 +192,15 @@ fn overlapping_transform_copies_are_offset_together() {
         out
     };
     for where_ in ["the object", "the object and its stroke", "its stroke", "the object and its group", "its group"] {
-        let copy = |by: f64| fx("distort.transform", json!({"moveH": by, "copies": 1}));
-        let out = art("M0 0h20v20h-20z", copy(10.0), where_);
-        assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{where_}: {out:?}");
-        let out = art(NESTED, copy(200.0), where_).to_bezpath();
-        assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0], "{where_}: the hole and its copy stay");
+        for (rule, mirror) in [(FillRule::EvenOdd, false), (FillRule::EvenOdd, true), (FillRule::NonZero, false), (FillRule::NonZero, true)] {
+            let what = format!("{where_}, {rule:?}, mirrored: {mirror}");
+            let copy = |by: f64| fx("distort.transform", json!({"moveH": by, "reflectX": mirror, "copies": 1}));
+            let out = art("M0 0h20v20h-20z", rule, copy(10.0), where_);
+            assert!(out.subpaths.len() == 1 && close(out.subpaths[0].area().abs(), 34.0 * 24.0, 0.1), "{what}: {out:?}");
+            let holed = if rule == FillRule::EvenOdd { NESTED } else { RING };
+            let out = art(holed, rule, copy(200.0), where_).to_bezpath();
+            assert_eq!([50.0, 250.0].map(|x| out.winding(Point::new(x, 50.0))), [0, 0], "{what}: the hole and its copy stay");
+        }
     }
 }
 

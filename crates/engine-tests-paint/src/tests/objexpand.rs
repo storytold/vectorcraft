@@ -3865,6 +3865,37 @@ fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
 }
 
 #[test]
+fn a_brush_with_color_jitter_in_the_tile_art_colors_every_tile_alike() {
+    // The brush takes the color of each leaf from the path's points, and everything else is fixed. The
+    // canvas draws the pattern's art once, so the leaves have the same colors in each tile.
+    let drawn = |options: Value| {
+        let mut s = session();
+        let tile = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 12, "height": 12}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"none": true}));
+        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+        run(&mut s, "brush.apply", json!({"name": "Leaves"}));
+        run(&mut s, "brush.options", json!({"name": "Leaves", "params": options}));
+        run(&mut s, "object.pattern.make", json!({"ids": [tile], "name": "Leaves", "width": 60, "height": 60, "edit": false}));
+        run(&mut s, "select.set", json!({"ids": [tile]}));
+        run(&mut s, "edit.clear", json!({}));
+        run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Leaves"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let before = render(&s);
+        (s, before)
+    };
+    let fixed = json!(["fixed", "fixed", "fixed", "fixed"]);
+    let (_, plain) = drawn(json!({"modes": fixed}));
+    for (jitter, most) in [("hue_jitter", 120), ("saturation_jitter", 80), ("brightness_jitter", 80)] {
+        let (mut s, before) = drawn(json!({"modes": fixed, jitter: most}));
+        let colored = differing(&plain, &before, 64);
+        assert!(colored > 200, "{jitter}: the leaves have other colors: {colored} pixels differ");
+        expand_to_tiles(&mut s);
+        assert_eq!(differing(&before, &render(&s), 64), 0, "{jitter}: every tile as on the canvas");
+    }
+}
+
+#[test]
 fn a_path_set_to_random_by_its_own_brush_options_draws_every_tile_alike() {
     // The brush scatters at fixed values; the tile path's own settings (Options of Selected
     // Object) make it scatter at random, so the expanded tiles must still match the canvas.

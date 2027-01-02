@@ -885,6 +885,7 @@ pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2, pla
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::paths_in as paths;
     use craft_geom::{Homography, Point, shapes};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
@@ -963,16 +964,6 @@ mod tests {
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         );
         Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true })
-    }
-
-    fn paths(n: &Node) -> Vec<craft_geom::PathData> {
-        let mut out = vec![];
-        n.walk(&mut |c| {
-            if let NodeKind::Path { path, .. } = &c.kind {
-                out.push(path.clone());
-            }
-        });
-        out
     }
 
     /// Whether any object in `n` has a pattern fill, and whether any has a stroke that paints.

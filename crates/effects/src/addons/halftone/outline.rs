@@ -711,12 +711,9 @@ mod tests {
     };
 
     use super::*;
+    use crate::tests::black_fill as fill;
 
     const UNBRUSHED: BrushPieces = &|_, _, _| None;
-
-    fn fill() -> AppearanceItem {
-        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))
-    }
 
     fn stroke(width: f64) -> AppearanceItem {
         AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width))

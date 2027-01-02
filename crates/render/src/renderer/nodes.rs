@@ -18,6 +18,7 @@ use crate::live::painted_straight;
 use crate::node_checks::{
     holds_measured_three_d, holds_named_art, holds_type_path_three_d, holds_white_image, measures_symbol_art, measures_three_d,
 };
+use crate::one_way::one_way;
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::text_geom::snapped_outline;
 use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
@@ -113,6 +114,13 @@ fn shaping_members(n: &Node) -> impl Iterator<Item = (usize, &Arc<Node>)> {
 /// ([`Document::inline_resolved_art`]). `None` when it holds none or their bounds are current.
 pub(super) fn resolved_art(doc: &Document, a: &Arc<Node>, inlines: &InlineSizes) -> Option<Arc<Node>> {
     if inlines.is_empty() { None } else { doc.inline_resolved_art(a) }
+}
+
+/// The region that `art` clips by where it is drawn, its separate parts [turned one way](one_way), and the
+/// rule that fills it ([`effects::clip_outline_for_output`]).
+pub(super) fn clip_region(art: &Node) -> Option<Arc<(BezPath, FillRule)>> {
+    let (path, rule) = effects::clip_outline_for_output(art)?;
+    Some(Arc::new((one_way(Cow::Owned(path)).into_owned(), rule)))
 }
 
 /// How many output pixels past its bounds the widened strokes of an object smaller than a quarter
@@ -899,7 +907,7 @@ impl Renderer {
         let inlines = InlineSizes::of(doc, a);
         let art = resolved_art(doc, a, &inlines);
         let art = art.as_deref().unwrap_or(a);
-        let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(art).map(Arc::new));
+        let (region, fallback) = effects::stroke::with_lobe_fallback(|| clip_region(art));
         let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0)) + inlines.bytes();
         self.clips.insert(key, (a.clone(), region.clone(), fallback, text, inlines), bytes, self.stamp);
         region
@@ -937,7 +945,7 @@ impl Renderer {
         let mut snap = Snapping::new(&symbols, Some(&grids));
         let snapped = if live { self.snapped_type(&mut snap, (art, a), grid).filter(|_| snap.left.is_some()) } else { None };
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| match &snapped {
-            Some(snapped) => effects::clip_outline_for_output(snapped).map(Arc::new),
+            Some(snapped) => clip_region(snapped),
             None => self.clip_of(doc, a),
         });
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
@@ -1473,7 +1481,7 @@ impl Renderer {
         if !effects::render_allowance::take_image(u64::from(w) * u64::from(h)) {
             return None;
         }
-        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
+        let _apart = (vectorcraft_effects::TypeOnOnePath::separate(), vectorcraft_effects::JoinedCopies::separate());
         self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
@@ -1809,8 +1817,8 @@ impl Renderer {
         }
         let outline = f.opts.outline;
         let (opacity, blend) = self.object_composite(f, n);
-        // Whether this container's children knock each other out.
-        let knockout = !outline && n.knocks_out(self.knockout);
+        // Whether this container's children, or the steps of this blend object, knock each other out.
+        let knockout = !outline && n.members_knock_out(self.knockout) && self.can_show_knockout(f, n);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(f.symbols, n);
@@ -1823,6 +1831,16 @@ impl Renderer {
         }
         self.knockout = enclosing;
         self.stats.drawn += 1;
+    }
+
+    /// Whether the objects in `n`, which knock each other out, can show it. The opaque steps of a
+    /// blend object can't. The steps of a blend that is evaluated again in every frame count as
+    /// translucent here, and [`Self::draw_live_body`] looks at them once they are made.
+    fn can_show_knockout(&mut self, f: &Frame, n: &Node) -> bool {
+        match self.live_root.clone().filter(|a| std::ptr::eq(&**a, n)) {
+            Some(a) if matches!(a.kind, NodeKind::Blend { .. }) => self.steps_show_knockout(f, &a),
+            _ => true,
+        }
     }
 
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
