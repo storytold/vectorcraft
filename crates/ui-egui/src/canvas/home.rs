@@ -93,7 +93,7 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     // Learn follows the presets, which stand right under New and Open as in production 0.24.1.
     let start = StartScreen::column_with_recent_views(&mut app.ui.home_view, &recent)
         .title(tl!("Welcome to VectorCraft"))
-        .subtitle(tl!("Vector illustration — fast, open, scriptable."))
+        .subtitle(tl!("Vector illustration that's fast, open, and scriptable."))
         .new_label(tl!("New file"))
         .open_label(tl!("Open"))
         .max_recent(6)
