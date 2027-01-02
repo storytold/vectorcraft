@@ -159,7 +159,7 @@ use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
-use vectorcraft_engine::cmd::swatchlib;
+use vectorcraft_engine::cmd::swatchlib::{self, UserLibraries};
 
 use super::color_context::OwnerProfiles;
 use super::host::{HeldOptions, open_held_with};
@@ -1460,12 +1460,14 @@ struct Steps {
     /// The fields the dialog opened with (or had when its steps were dropped), until the pump has
     /// read the art and the history starts ([`Work::begin`]).
     opened: Option<Snapshot>,
+    /// The count of renamed and deleted swatch libraries that the steps follow.
+    libraries: u64,
 }
 
 impl Steps {
     /// Steps of a dialog that opened with the fields `opened` and has not read the art yet.
     fn opened(opened: Snapshot) -> Self {
-        Steps { history: EditHistory::new(&opened), settled: opened.clone(), opened: Some(opened) }
+        Steps { history: EditHistory::new(&opened), settled: opened.clone(), opened: Some(opened), libraries: 0 }
     }
 
     /// The history from `base` on, with nothing to undo or redo.
@@ -1508,19 +1510,44 @@ impl Steps {
         if back { self.history.can_undo() || self.pending(d) } else { self.history.can_redo() && !self.pending(d) }
     }
 
-    /// Gives the fields that changes are told from the library that their limit is now
-    /// ([`follow_library`]), so that a rename is no step.
+    /// After a library was renamed or deleted, gives every step and the fields that changes are told
+    /// from the library that their limit is now ([`follow_library`]), so that a rename is no step.
+    /// Neighboring steps that are the same then become one.
     fn follow_library(&mut self, app: &VectorcraftApp) {
-        follow_library(app, &mut self.settled, false);
-        if let Some(opened) = &mut self.opened {
-            follow_library(app, opened, true);
+        let changes = app.session.swatch_libraries.changes();
+        if changes == self.libraries {
+            return;
+        }
+        self.libraries = changes;
+        let mut old = self.history.clone();
+        let mut now = self.settled.clone();
+        let mut back = 0;
+        while old.step(&mut now, Step::Undo) {
+            back += 1;
+        }
+        let mut values = vec![now.clone()];
+        while old.step(&mut now, Step::Redo) {
+            values.push(now.clone());
+        }
+        for fields in values.iter_mut().chain([&mut self.settled]).chain(&mut self.opened) {
+            follow_library(app, fields, true);
+        }
+        let Some(first) = values.first() else { return };
+        self.history = EditHistory::new(first).with_budget(MAX_STEP_BYTES, snapshot_size);
+        let mut redo = 0;
+        for (i, (before, after)) in values.iter().zip(values.iter().skip(1)).enumerate() {
+            self.history.record(&EditEvent::set(Mixed::Same(before.clone()), after.clone(), Arc::from(TITLE), None));
+            redo += usize::from(i >= back && before != after);
+        }
+        let mut now = values.pop().unwrap_or_default();
+        for _ in 0..redo {
+            self.history.step(&mut now, Step::Undo);
         }
     }
 
-    /// Undo Changes (`back`) or Redo Changes on `d`: give it the fields of the step before or after,
-    /// limited to the library of that step under its name now ([`follow_library`]).
+    /// Undo Changes (`back`) or Redo Changes on `d`: give it the fields of the step before or after.
     /// Returns false when there is none.
-    fn step(&mut self, app: &VectorcraftApp, d: &mut Fields, back: bool) -> bool {
+    fn step(&mut self, d: &mut Fields, back: bool) -> bool {
         if self.opened.is_some() {
             return false;
         }
@@ -1529,7 +1556,6 @@ impl Steps {
         if !self.history.step(&mut now, if back { Step::Undo } else { Step::Redo }) {
             return false;
         }
-        follow_library(app, &mut now, true);
         for k in STEP_FIELDS.iter().chain(&STEP_MARKS) {
             match now.get(*k) {
                 Some(v) => d.fields.insert(k.to_string(), v.clone()),
@@ -1656,7 +1682,7 @@ impl Work {
         }
         self.steps.take_restart(&mut self.fields);
         if let Some(back) = filed.step {
-            self.steps.step(app, &mut self.fields, back);
+            self.steps.step(&mut self.fields, back);
         }
         if let Some(sb) = filed.randomize {
             randomize(app, &mut self.fields, sb);
@@ -1856,7 +1882,7 @@ pub(crate) fn step(app: &mut VectorcraftApp, back: bool) -> Result<Value, String
     let mut work = dialogs.with(|host| host.get_mut_by_id::<RecolorDialog>(id).map(RecolorDialog::take_work)).ok_or(NOT_OPEN)?;
     // Fields set since the last frame take effect first, as the next frame would give them.
     work.begin(app);
-    let changed = work.steps.step(app, &mut work.fields, back);
+    let changed = work.steps.step(&mut work.fields, back);
     if changed {
         work.filed.edited = None;
         sync_weights(app, &mut work.fields);
@@ -6669,6 +6695,9 @@ mod tests {
         assert_eq!((rc.field("limitTo"), rc.rows()), (brand.clone(), edited.clone()));
         let (undo_now, redo_now, _) = internal_history(&rc);
         assert_eq!((undo_now, redo_now), (undo, redo), "a rename is no step");
+        // The former id is another library's now, which the steps don't go to.
+        rc.app().run("swatch.library.save", json!({"user": true, "name": "One"})).unwrap();
+        rc.settled();
 
         for (back, rows) in [(true, &reduced), (false, &edited)] {
             assert_eq!(step(&mut rc.app(), back).unwrap()["changed"], json!(true));
@@ -6700,6 +6729,32 @@ mod tests {
             assert_eq!((rc.field("limitTo"), &rc.rows()), (Some(json!("")), rows));
             assert!(can(&rc, false), "the frame after a step records none");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A deletion with a step to redo keeps that step. It is no step itself when the art without the
+    /// limit gives the same rows.
+    #[test]
+    fn a_deleted_limit_library_that_changes_no_row_is_no_step() {
+        let dir = vectorcraft_testkit::temp_dir("recolor-limit-same-rows");
+        let (rc, _, edited) = limited_to_one(&dir);
+        let mut d = rc.fields();
+        let mut steps = Steps::opened(snapshot(&d));
+        steps.opened = None;
+        let first = d.fields.insert("rows".into(), json!([])).unwrap();
+        steps.note(&d);
+        assert!(steps.step(&mut d, true));
+        assert_eq!((d.fields.get("rows"), rows(&d)), (Some(&first), edited));
+
+        rc.app().run("swatch.library.delete", json!({"library": "One"})).unwrap();
+        follow_library(&rc.app(), &mut d.fields, false);
+        steps.follow_library(&rc.app());
+        assert_ne!(d.fields.get(REDUCED), Some(&reduce_params(&d)), "the art is to be reduced again");
+        d.fields.insert(REDUCED.into(), reduce_params(&d));
+        steps.note(&d);
+        assert!(!steps.history.can_undo(), "the same rows are no step");
+        assert!(steps.step(&mut d, false));
+        assert_eq!((rows(&d), d.str("limitTo")), (vec![], String::new()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

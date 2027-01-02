@@ -14472,7 +14472,8 @@ The Undo Changes and Redo Changes buttons beside the Color Theme Picker (`ui.rec
 back and forward one color edit made in the open dialog; Undo Changes has nothing to undo after the dialog is opened
 again ([Recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/modify-colors/recolor-options-overview.html)).
 A step restores the rows, `colors`, `method`, the Preserve options, `limitTo`, `rule`, `globalAdjust`, `themePicks`
-and `weights`, and the art previews the result. Both commands return `{changed, canUndo, canRedo}` and are an error
+and `weights`, and the art previews the result. When the library of `limitTo` was renamed since, a step restores its new
+id, and when it was deleted, a step restores the rows without a limit. Both commands return `{changed, canUndo, canRedo}` and are an error
 when Recolor Artwork is not open. VectorCraft's own rules: the dialog's history is separate from the document's undo
 history, which changes when OK records the recolor as one undo step and when a color group is saved (below); Cancel
 discards the history with the edits. A change is one step once the pointer is released, so a drag on the wheel, a
