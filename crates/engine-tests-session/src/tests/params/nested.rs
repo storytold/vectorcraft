@@ -144,7 +144,8 @@ fn a_parameter_the_effect_plugin_does_not_declare_is_refused() {
     let [(apply, with_old), ..] = effect_calls(&effect, &json!({"old": 2}));
     assert!(s.execute(apply, &with_old).is_err_and(|e| e.to_string().contains("`params.old`")), "a new effect has no stored value");
     s.execute("effect.setParams", &json!({"index": 0, "params": {"amount": 5, "old": 2}})).unwrap();
-    assert_eq!(stored(&s.doc().unwrap().doc)["amount"].as_f64(), Some(5.0));
+    let kept = stored(&s.doc().unwrap().doc);
+    assert_eq!((kept["amount"].as_f64(), kept["old"].as_f64()), (Some(5.0), Some(2.0)));
     for (command, call) in effect_calls(&effect, &json!({"amout": 4})) {
         s.replay(command, &call).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
