@@ -298,6 +298,7 @@ mod tests {
         s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": [ids[1].0]})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true, "ids": [ids[2].0]})).unwrap();
         let member = made(&mut s, "path.create", json!({"d": "M100 100H140V140H100Z"}));
+        s.execute("paint.setStroke", &json!({"ids": [member.0], "color": "#000000"})).unwrap();
         s.execute("stroke.set", &json!({"ids": [member.0], "weight": 4})).unwrap();
         let group = made(&mut s, "object.group", json!({"ids": [member.0]}));
         let mut doc = document(&s);
