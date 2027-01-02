@@ -1,5 +1,5 @@
-//! The params description of each built-in command is parsed once per process; the answers read
-//! from it are those of parsing it where they are used.
+//! The params description of a built-in command is parsed when something first asks for it, once per
+//! process; the answers read from it are those of parsing it where they are used.
 
 use std::hint::black_box;
 
@@ -54,6 +54,22 @@ fn a_built_in_description_is_not_parsed_again() {
     // Without the table each command parses its description where it is used.
     uncached(|| run(&mut s));
     assert!(PARSES.get() > command_specs().len());
+}
+
+/// The first commands of a process parse the descriptions they need, not those of every command.
+#[test]
+fn commands_parse_only_the_descriptions_they_need() {
+    // The descriptions that the tests beside this one asked for are kept and would not be counted.
+    if !crate::tests::in_own_process("tests::params_cache::commands_parse_only_the_descriptions_they_need") {
+        return;
+    }
+    let mut s = Session::new();
+    PARSES.set(0);
+    s.execute("file.new", &json!({"width": 200, "height": 200, "created": null})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.move", &json!({"ids": [id], "dx": 1})).unwrap();
+    let (parsed, all) = (PARSES.get(), command_specs().len());
+    assert!(parsed * 10 < all, "{parsed} of {all} descriptions parsed");
 }
 
 /// A description that isn't a built-in command's, even with the same words (a plug-in's), is parsed
