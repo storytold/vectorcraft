@@ -244,7 +244,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     (
         "ui.shortcutHalo",
         "Shortcut Halo",
-        "Alt+Q",
+        "",
         "{open?: bool} open (true), close (false), or toggle (omitted) the configurable radial Shortcut Halo overlay at the cursor",
     ),
     (

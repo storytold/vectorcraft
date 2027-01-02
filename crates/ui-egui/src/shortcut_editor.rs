@@ -1141,7 +1141,7 @@ const NEEDS_A_PARAM: [&str; 91] = [
 /// selection, Color Picker… opens for the proxy in front, Brush Options… for the selected path's
 /// brush, Layer Options for the highlighted rows, and Rotate View asks for the angle that its menu
 /// items give.
-pub(crate) const KEY_ONLY_UI: [&str; 17] = [
+pub(crate) const KEY_ONLY_UI: [&str; 18] = [
     "ui.rename",
     "ui.colorPicker",
     "ui.newSwatch",
@@ -1157,6 +1157,7 @@ pub(crate) const KEY_ONLY_UI: [&str; 17] = [
     "ui.bulletsAndNumbering",
     "ui.missingFontsDialog",
     "ui.findFontsInFolder",
+    "ui.shortcutHalo",
     "ui.shortcutHalo.settings",
     "view.rotate",
 ];

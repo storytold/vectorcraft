@@ -21,7 +21,7 @@ use crate::custom_toolbars::{icons as cmd_icons, items as cmd_items};
 use crate::i18n::fmt as i18n_fmt;
 use crate::icons::ToolIcons;
 
-/// Command id that toggles or opens Shortcut Halo at the cursor (default: `Alt+Q`).
+/// Command id that toggles or opens Shortcut Halo at the cursor (unassigned by default).
 pub const CMD_OPEN: &str = "ui.shortcutHalo";
 /// Command id that toggles the **Shortcut Halo Settings** panel.
 pub const CMD_SETTINGS: &str = "ui.shortcutHalo.settings";
@@ -586,13 +586,12 @@ fn keymap_key_to_egui(key: craft::keymap::Key) -> Option<egui::Key> {
 }
 
 fn active_shortcut_keys(app: &VectorcraftApp) -> Vec<egui::Key> {
-    let texts: Vec<String> = match app.shortcut_overrides.get(CMD_OPEN) {
-        Some(list) => list.iter().filter(|s| !s.trim().is_empty()).cloned().collect(),
-        None => vec!["Alt+Q".to_owned()],
+    let Some(list) = app.shortcut_overrides.get(CMD_OPEN) else {
+        return Vec::new();
     };
     let mut keys = Vec::new();
-    for text in texts {
-        if let Ok(trigger) = crate::shortcut_editor::parse_trigger(&text)
+    for text in list.iter().filter(|s| !s.trim().is_empty()) {
+        if let Ok(trigger) = crate::shortcut_editor::parse_trigger(text)
             && let Some(chord) = trigger.chord()
             && let Some(key) = keymap_key_to_egui(chord.key)
             && !keys.contains(&key)
@@ -776,9 +775,11 @@ pub(crate) fn escape(app: &mut VectorcraftApp) -> bool {
 fn active_shortcut_label(app: &VectorcraftApp) -> String {
     if let Some(list) = app.shortcut_overrides.get(CMD_OPEN) {
         let joined: Vec<&str> = list.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).collect();
-        return if joined.is_empty() { tl!("Unassigned").to_owned() } else { joined.join(", ") };
+        if !joined.is_empty() {
+            return joined.join(", ");
+        }
     }
-    "Alt+Q".to_owned()
+    tl!("Unassigned").to_owned()
 }
 
 fn cursor_or_center(app: &VectorcraftApp) -> Pos2 {

@@ -828,6 +828,7 @@ fn a_key_runs_a_ui_command_whose_params_are_all_optional() {
         assert!(
             dialog_kind(&app).is_some()
                 || !app.ui.status.is_empty()
+                || (id == crate::shortcut_halo::CMD_OPEN && app.shortcut_halo.open)
                 || (id == crate::shortcut_halo::CMD_SETTINGS && crate::panel_docking::visible(&app, crate::shortcut_halo::PANEL_ID)),
             "{id}: the key opens a dialog or reports why not"
         );
