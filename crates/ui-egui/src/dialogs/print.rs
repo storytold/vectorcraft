@@ -154,8 +154,8 @@ struct Open {
     preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
-    /// The printer Setup… ran for with its answer (`print.printerSetup`), until the rows show it.
-    setup_sheet: Option<(String, Value)>,
+    /// The answer of Setup…, until the rows show it.
+    setup_sheet: Option<SetupSheet>,
     /// The printer whose driver options the Printer Options section lists (`None`: none yet).
     listed: Option<String>,
     options_pending: Option<String>,
@@ -550,11 +550,56 @@ fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Val
     }
 }
 
+/// What Setup… changed of the paper, and the rows it changes as they were when it closed.
+struct SetupSheet {
+    /// The printer chosen in the dialog.
+    printer: String,
+    /// The answer of `print.printerSetup`.
+    sheet: Value,
+    /// [`paper_rows`] then.
+    paper: Value,
+    /// [`turn_rows`] then.
+    turn: Value,
+}
+
+impl SetupSheet {
+    /// Leaves the paper or the orientation out of the answer when its rows changed since Setup… closed: the later
+    /// choice stays.
+    fn keep_later(&mut self, fields: &DialogFields) {
+        let Some(sheet) = self.sheet.as_object_mut() else { return };
+        if paper_rows(fields) != self.paper {
+            sheet.retain(|key, _| !matches!(key.as_str(), "width" | "height" | "custom"));
+        }
+        if turn_rows(fields) != self.turn {
+            sheet.remove("landscape");
+        }
+    }
+}
+
+/// [`SetupSheet::keep_later`] with the rows as they are now, while an answer of Setup… waits to be shown.
+fn keep_later_rows(dialogs: &WindowDialogs, open: &mut Open) {
+    if let Some(setup) = &mut open.setup_sheet {
+        on(dialogs, |p| setup.keep_later(p.fields()));
+    }
+}
+
+/// The Size row, with Width and Height when it is Custom.
+fn paper_rows(fields: &DialogFields) -> Value {
+    let media = fields.text("media");
+    if media == Some(Media::Custom.id()) { json!([media, fields.number("width"), fields.number("height")]) } else { json!([media]) }
+}
+
+/// The Orientation and Auto-Rotate rows.
+fn turn_rows(fields: &DialogFields) -> Value {
+    json!([fields.text("orientation"), fields.bool("autoRotate")])
+}
+
 /// Shows what Setup… changed of the paper in the rows on the frame after it; dropped when another printer is chosen by
-/// then. Done pressed meanwhile keeps the new rows. Print pressed meanwhile keeps the rows it was pressed on, so it is
-/// refused until the new preview was seen. → the new Size choice.
+/// then. A paper or an orientation chosen in the rows meanwhile stays ([`SetupSheet::keep_later`]). Done pressed
+/// meanwhile keeps the new rows. Print pressed meanwhile keeps the rows it was pressed on, so it is refused until the
+/// new preview was seen. → the new Size choice.
 fn show_setup_sheet(ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, d: &mut Drained) -> Option<String> {
-    let (_, sheet) = open.setup_sheet.take().filter(|(printer, _)| *printer == d.printer)?;
+    let sheet = open.setup_sheet.take().filter(|setup| setup.printer == d.printer)?.sheet;
     let ppd = matches!(&open.ppd.1, Some(Ok(info)) if info["pageSizes"].as_array().is_some_and(|sizes| !sizes.is_empty()));
     // While the driver is asked for its papers, the list still holds the printer before it, so a built-in paper or
     // Custom takes the size.
@@ -577,11 +622,12 @@ fn show_setup_sheet(ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Ope
 
 /// Setup…: opens the settings of `printer`, the one `chosen` in the dialog, and keeps the paper and orientation changed
 /// there for the next frame to show.
-fn run_setup(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut Open, printer: &str, chosen: &str) {
+fn run_setup(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs, open: &mut Open, printer: &str, chosen: &str) {
     match app.run("print.printerSetup", json!({ "printer": printer })) {
         Ok(Value::Null) => {}
         Ok(sheet) => {
-            open.setup_sheet = Some((chosen.to_string(), sheet));
+            let Some((paper, turn)) = on(dialogs, |p| (paper_rows(p.fields()), turn_rows(p.fields()))) else { return };
+            open.setup_sheet = Some(SetupSheet { printer: chosen.to_string(), sheet, paper, turn });
             ctx.request_repaint();
         }
         Err(e) => app.status(e),
@@ -1083,6 +1129,8 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     for event in std::mem::take(&mut d.events) {
         apply_preset_event(app, dialogs, open, &mut d.settings, event);
     }
+    // Before the pump itself changes the paper rows for a new list of sizes.
+    keep_later_rows(dialogs, open);
     // Another printer, or its driver's answer arriving: the Size list becomes the driver's paper sizes. A preset can
     // choose a size the list lacks, so the Size row is read after the preset events and the list is made again to
     // hold it.
@@ -1263,7 +1311,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         }
     }
     if let Some(printer) = &d.setup {
-        run_setup(app, ctx, open, printer, &d.printer);
+        run_setup(app, ctx, dialogs, open, printer, &d.printer);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
     let submitting = d.ok.as_ref().is_some_and(|answer| matches!(answer.finish, PrintFinish::Print));

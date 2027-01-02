@@ -289,7 +289,8 @@ struct RowDetail {
 
 /// The text under each row's name: the folders of the linked files ([`row_folders`]) and the places of the embedded
 /// images. An image also shows its position when another image of its name has the same holder, and images that still
-/// read the same are numbered from the front: `1/2`, `2/2`. A place reads `Embedded: …` when a linked file has the name.
+/// read the same are numbered from the front: `1/2`, `2/2`. A single image whose place ends in such a number, after the
+/// place of another image of its name, is numbered too: `1/1`. A place reads `Embedded: …` when a linked file has the name.
 fn row_details(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
     let mut details = row_folders(rows);
     let linked: HashSet<&str> = rows.iter().filter(|row| row.place.is_none()).map(|row| row.name.as_str()).collect();
@@ -304,15 +305,30 @@ fn row_details(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
         let shown = position.map_or_else(|| place.holder.clone(), |position| format!("{}, {position}", place.holder));
         same.entry((name, shown)).or_default().push((place.order, at));
     }
+    // A symbol can have a name that reads as a numbered image of another holder. A number of its own tells it apart.
+    let numbered: HashSet<(&str, String)> = same
+        .iter()
+        .filter(|((name, shown), images)| images.len() > 1 || unnumbered(shown).is_some_and(|base| same.contains_key(&(*name, base.to_owned()))))
+        .map(|(key, _)| key.clone())
+        .collect();
     for ((name, shown), mut images) in same {
+        let numbered = numbered.contains(&(name, shown.clone()));
         let shown = if linked.contains(name) { format!("{} {shown}", crate::i18n::colon(tl!("Embedded"))) } else { shown };
         images.sort_unstable_by_key(|&(order, _)| Reverse(order));
         for (i, &(_, at)) in images.iter().enumerate() {
-            let shown = if images.len() > 1 { format!("{shown}, {}/{}", i + 1, images.len()) } else { shown.clone() };
+            let shown = if numbered { format!("{shown}, {}/{}", i + 1, images.len()) } else { shown.clone() };
             details[at] = Some(RowDetail { whole: shown.clone(), shown });
         }
     }
     details
+}
+
+/// `text` without the number of [`row_details`] at its end (`, 1/2`); `None` when it has none.
+fn unnumbered(text: &str) -> Option<&str> {
+    let (base, number) = text.rsplit_once(", ")?;
+    let (place, count) = number.split_once('/')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (digits(place) && digits(count)).then_some(base)
 }
 
 /// The folder each row shows: `None` for a row whose name no other row has, and for one without a known folder.
@@ -732,6 +748,30 @@ mod tests {
             "Embedded: Mark, 2/2",
             "Embedded: Mark, 1/2",
         ];
+        assert_eq!(shown, expected);
+    }
+
+    /// Symbols can be named as the numbers read: no two images of one name show the same text.
+    #[test]
+    fn an_image_in_a_symbol_named_like_a_number_has_its_own_text() {
+        let image = |name: &str, holder: &str, order: usize| LinkRow {
+            name: name.into(),
+            place: Some(ImagePlace { holder: holder.into(), position: None, order }),
+            ..LinkRow::default()
+        };
+        let rows = [
+            image("x.png", "Pair", 9),
+            image("x.png", "Pair", 8),
+            image("x.png", "Pair, 1/2", 7),
+            image("x.png", "Pair, 1/2, 1/1", 6),
+            image("x.png", "Single, 1/2", 5),
+            image("x.png", "Pair, a/2", 4),
+            // The same holder of an image with another name is not mistaken for anything.
+            image("y.png", "Pair, 1/2", 3),
+            image("y.png", "Other", 2),
+        ];
+        let shown: Vec<_> = row_details(&rows).into_iter().map(|detail| detail.unwrap().shown).collect();
+        let expected = ["Pair, 1/2", "Pair, 2/2", "Pair, 1/2, 1/1", "Pair, 1/2, 1/1, 1/1", "Single, 1/2", "Pair, a/2", "Pair, 1/2", "Other"];
         assert_eq!(shown, expected);
     }
 

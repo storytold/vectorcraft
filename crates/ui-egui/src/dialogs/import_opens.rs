@@ -148,7 +148,8 @@ fn offer_with_limit(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, p
     Ok(asks)
 }
 
-/// Check the waiting budget before copying or retaining another full-file buffer.
+/// Check the waiting budget before copying or retaining another full-file buffer. A file whose copy has no
+/// room in memory is refused ([`FileBytes::try_shared`]).
 fn wait_for_bytes(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&str>, p: &Value, limit: usize) -> Result<(), String> {
     let len = file.bytes().len();
     let full = || tl!("Too many file bytes are waiting for import options. Finish an import and open the file again.").to_string();
@@ -158,7 +159,7 @@ fn wait_for_bytes(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pat
     if file.copies_to_shared() && source::free_memory().is_some() {
         source::need_memory(len as u64).map_err(|e| e.to_string())?;
     }
-    let shared = file.to_shared();
+    let shared = file.try_shared(name).map_err(|e| e.to_string())?;
     if shared.capacity() > len && !app.import_opens.queued_bytes_fit(shared.capacity(), limit) {
         return Err(full());
     }

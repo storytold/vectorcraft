@@ -47,6 +47,45 @@ fn missing_fonts_are_asked_about_after_the_missing_links() {
     assert!(!is_open::<MissingFontsDialog>(&app));
 }
 
+/// The question about fonts waits while the file picked for one missing link is read, and then until the question
+/// about the next missing link is answered.
+#[test]
+fn missing_fonts_wait_for_the_questions_after_a_replacement_that_is_read() {
+    use crate::dialogs::missing_links::{MissingLinksDialog, drive};
+    let root = folder("after-replacement");
+    let mut app = app_for(&root);
+    let (doc, other) = (root.join("doc.vectorcraft"), root.join("other.png"));
+    let pictures = ["a.png", "b.png"].map(|name| root.join(name));
+    std::fs::write(&other, png()).unwrap();
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for picture in &pictures {
+        std::fs::write(picture, png()).unwrap();
+        app.session.execute("file.place", &json!({"path": picture.to_string_lossy()})).unwrap();
+    }
+    app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type", "font": "No Such Font Family"})).unwrap();
+    app.session.execute("document.save", &json!({"path": doc.to_string_lossy()})).unwrap();
+    for picture in &pictures {
+        std::fs::remove_file(picture).unwrap();
+    }
+    app.run("file.close", json!({})).unwrap();
+    open(&mut app, &doc);
+    assert!(is_open::<MissingLinksDialog>(&app), "the first missing link is asked about");
+    crate::tests_background::threaded_in_window(&mut app);
+    app.set_place_off_the_ui_thread(true);
+    drive::answer::<MissingLinksDialog>(&mut app, &[("path", json!(other))], true);
+    pump(&mut app);
+    assert!(app.placing.answers_link_questions(), "the replacement is not in place yet");
+    assert!(!is_open::<MissingFontsDialog>(&app), "the fonts wait for the replacement");
+    crate::placing::wait(&mut app);
+    crate::placing::poll(&mut app);
+    pump(&mut app);
+    assert!(is_open::<MissingLinksDialog>(&app), "the second missing link is asked about");
+    assert!(!is_open::<MissingFontsDialog>(&app), "the fonts wait for the second link");
+    cancel_others(&mut app);
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"), "Missing Fonts after the linked files");
+}
+
 #[test]
 fn the_documents_fonts_folder_is_offered_and_searched_off_the_ui_thread() {
     let root = folder("package");

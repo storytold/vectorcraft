@@ -837,7 +837,9 @@ fn offer_read(
     place: Option<&Value>,
 ) -> bool {
     let Some(info) = drawing_info(name, FileSource::Borrowed(file.bytes())) else { return false };
-    show(app, name, Drawing::new(Held::Bytes(file.to_shared()), origin), path, place, &info, None)
+    // Without the memory to hold the file, the loader says why it can't be read.
+    let Ok(bytes) = file.try_shared(name) else { return false };
+    show(app, name, Drawing::new(Held::Bytes(bytes), origin), path, place, &info, None)
 }
 
 /// [`offer`] of `file`, opened at `path` and left on disk, to open it. The dialog's previews and OK read it

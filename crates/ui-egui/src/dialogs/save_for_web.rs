@@ -443,6 +443,9 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destinat
     let folders = app.session.web_settings(&p)?.written_folders(&path);
     let mut batch = io::export::OutputBatch::before_encoding(app, &folders);
     let approved = matches!(destination, Destination::Panel { approved: true });
+    if approved {
+        batch.approve_picked(&path);
+    }
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
     let snapshot = crate::panels::actions::WriteSnapshot::capture(app);

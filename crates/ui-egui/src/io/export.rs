@@ -2193,6 +2193,12 @@ impl OutputBatch {
         Self { own_file: before_files(app, paths), ..Self::engine_files() }
     }
 
+    /// Notes that a person just agreed in the save panel to replace the file at `path`, before [`Self::check_own_file`]
+    /// takes the files: the version there now may be replaced, a later one not ([`OwnTarget::approve`]).
+    pub(crate) fn approve_picked(&mut self, path: &str) {
+        self.own_file.approve(path);
+    }
+
     /// A batch whose files replace the ones at their paths through `stream`.
     pub(crate) fn streaming(stream: SharedStreamFn) -> Self {
         Self { stream: Some(stream), ..Self::default() }

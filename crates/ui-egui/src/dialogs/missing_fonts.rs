@@ -585,7 +585,8 @@ fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
 
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
 /// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
-/// a panel in an icon column's flyout does not count) open the dialog of the first queued document
+/// a panel in an icon column's flyout does not count) and no answer about linked files still being read
+/// ([`crate::placing::Placing::answers_link_questions`]) open the dialog of the first queued document
 /// that can be asked about ([`askable`]), is still open and still misses fonts.
 /// When a document font read finishes, refresh the open dialog and queue the other finished documents.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
@@ -610,6 +611,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
     follow_open(app);
     stop_when_closed(app);
     while !app.dialog_has_keys()
+        && !app.placing.answers_link_questions()
         && let Some(uid) = askable(app).first().copied()
     {
         app.ui.pending_fonts.retain(|queued| *queued != uid);

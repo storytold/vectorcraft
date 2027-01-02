@@ -632,6 +632,62 @@ mod tests {
         assert!(refused(&mut app), "a version after the answer");
     }
 
+    /// An automated Save for Web opens a save panel, and the person agrees there to replace the document's file, which
+    /// another program changed: the image replaces that version. The path named without a panel is refused.
+    #[test]
+    fn a_web_image_replaces_the_changed_file_that_the_save_panel_asked_about() {
+        for picked in [true, false] {
+            let folder = vectorcraft_testkit::TempDir::new("own-file-web-panel");
+            let own = folder.join("own.gif").to_string_lossy().into_owned();
+            let services = crate::Services {
+                exists: Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists())),
+                write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
+                ..crate::Services::default()
+            };
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+            let picker = crate::tests_picks::scripted(&mut app);
+            app.session.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+            app.session.execute("document.save", &json!({"path": own, "format": "svg"})).unwrap();
+            std::fs::write(&own, "another program's version").unwrap();
+            let mut params = json!({"format": "gif"});
+            if !picked {
+                params["path"] = json!(own);
+            }
+            let asked = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveForWeb", params));
+            if picked {
+                assert_eq!(asked, Ok(json!({"pending": "fileDialog"})));
+                picker.answer_saved(&own, None);
+                let ctx = app.ui_ctx.clone().unwrap();
+                crate::tests_picks::poll(&mut app, &ctx);
+                assert!(std::fs::read(&own).unwrap().starts_with(b"GIF89a"), "{}", app.ui.status);
+            } else {
+                assert!(asked.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
+                assert_eq!(std::fs::read(&own).unwrap(), b"another program's version");
+            }
+        }
+    }
+
+    /// The save panel's answer counts for the version that was there then: a batch takes that one and no later one.
+    #[test]
+    fn a_batch_replaces_the_version_picked_in_the_save_panel_and_no_later_one() {
+        use super::super::export::OutputBatch;
+        let folder = vectorcraft_testkit::TempDir::new("own-file-batch-panel");
+        let own = folder.join("own.svg").to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own})).unwrap();
+        std::fs::write(&own, "another program's version").unwrap();
+        let mut batch = crate::file_asks::as_automated(&mut app, true, |app| OutputBatch::before_encoding(app, std::slice::from_ref(&own)));
+        let refused = |batch: &mut OutputBatch| {
+            batch.check_own_file(std::iter::once(own.as_str())).is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK))
+        };
+        assert!(refused(&mut batch), "nobody agreed");
+        batch.approve_picked(&own);
+        assert!(!refused(&mut batch), "the approved version");
+        std::fs::write(&own, "a later version").unwrap();
+        assert!(refused(&mut batch), "a version after the answer");
+    }
+
     /// A save that compared the document's file replaces the version it compared and the one that the app wrote last, and
     /// no other. Without a version that the app knows, it replaces the one it compared alone.
     #[test]
