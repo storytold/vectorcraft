@@ -184,7 +184,10 @@ impl Document {
             setting(values(docs, compare, |d| d.print_setup.iter(), |v| json_bytes(v))),
             setting(text_values(docs, compare, |d| std::iter::once(&d.title))),
         ];
-        each.push(shared(&self.swatches, &newer.swatches, |s| setting((swatches_bytes(s), 0))));
+        each.push(shared(&self.swatches, &newer.swatches, |s| {
+            let used = size_of_val(s.as_slice());
+            Collection { list: ALLOC + used, used, values: swatches_bytes(s) - ALLOC - used, same: 0 }
+        }));
         each.push(shared(&self.swatch_groups, &newer.swatch_groups, |g| {
             whole(g, g.iter().map(|g: &SwatchGroup| g.name.capacity() + swatches_bytes(&g.swatches)).sum())
         }));
@@ -1344,6 +1347,19 @@ mod tests {
         after.extra.insert("small".into(), "y".into());
         let added = before.added_bytes(&after);
         assert!((1..1_000).contains(&added), "{added} bytes for the small setting");
+    }
+
+    /// An edited swatch counts no place of the palette again, and a new swatch counts one.
+    #[test]
+    fn an_edited_swatch_does_not_count_the_palette_again() {
+        let swatch = Swatch { name: String::new(), paint: Paint::None, global: false, spot: false };
+        let mut before = doc_with_rects(1).clone();
+        *before.swatches = vec![swatch.clone(); 1_000];
+        let mut after = before.clone();
+        after.swatches[500].global = true;
+        assert_eq!(before.added_bytes(&after), 0);
+        after.swatches.push(swatch);
+        assert_eq!(before.added_bytes(&after), size_of::<Swatch>());
     }
 
     /// What an edit takes out of one list or setting hides nothing that it adds to another.
