@@ -159,7 +159,7 @@ use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
-use vectorcraft_engine::cmd::swatchlib::{self, UserLibraries};
+use vectorcraft_engine::cmd::swatchlib;
 
 use super::color_context::OwnerProfiles;
 use super::host::{HeldOptions, open_held_with};
@@ -1407,9 +1407,19 @@ fn snapshot(d: &Fields) -> Snapshot {
 /// Gives the dialog's values `fields` the library that their limit is now, after the library was
 /// renamed (its new id) or deleted (no limit). The mark of the reduction ([`REDUCED`]) follows a rename,
 /// so the rows stay. After a deletion it follows only with `keep_rows`, and [`sync`] otherwise reduces
-/// the art again without the limit.
+/// the art again without the limit. The picked swatches of the rows follow a renamed library too, and
+/// keep the id of a deleted one.
 fn follow_library(app: &VectorcraftApp, fields: &mut Snapshot, keep_rows: bool) {
     let now = |limit: &Value| library_panel::manage::limit_now(app, limit.as_str()?);
+    for list in ["rows", SAVED_ROWS] {
+        for row in fields.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(library) = row.get_mut(SWATCH).and_then(|swatch| swatch.get_mut("library"))
+                && let Some(id) = now(library).filter(|id| !id.is_empty())
+            {
+                *library = id.into();
+            }
+        }
+    }
     if let Some(limit) = fields.get_mut("limitTo")
         && let Some(id) = now(limit)
     {
@@ -1420,6 +1430,19 @@ fn follow_library(app: &VectorcraftApp, fields: &mut Snapshot, keep_rows: bool) 
     {
         *limit = id.into();
     }
+}
+
+/// Brings the open Recolor Artwork and its steps up to date with a swatch library that was just renamed
+/// or deleted ([`follow_library`]), before another library can take the former id.
+pub(crate) fn follow_libraries(app: &VectorcraftApp) {
+    let Some(id) = app.color_dialogs.recolor.as_ref().map(|open| open.id) else { return };
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        if let Some(d) = host.get_mut_by_id::<RecolorDialog>(id) {
+            follow_library(app, &mut d.fields.fields, false);
+            d.steps.follow_library(app);
+        }
+    });
 }
 
 /// Leave Undo Changes and Redo Changes no step to go to, after another color group is selected or
@@ -1460,14 +1483,12 @@ struct Steps {
     /// The fields the dialog opened with (or had when its steps were dropped), until the pump has
     /// read the art and the history starts ([`Work::begin`]).
     opened: Option<Snapshot>,
-    /// The count of renamed and deleted swatch libraries that the steps follow.
-    libraries: u64,
 }
 
 impl Steps {
     /// Steps of a dialog that opened with the fields `opened` and has not read the art yet.
     fn opened(opened: Snapshot) -> Self {
-        Steps { history: EditHistory::new(&opened), settled: opened.clone(), opened: Some(opened), libraries: 0 }
+        Steps { history: EditHistory::new(&opened), settled: opened.clone(), opened: Some(opened) }
     }
 
     /// The history from `base` on, with nothing to undo or redo.
@@ -1514,11 +1535,6 @@ impl Steps {
     /// from the library that their limit is now ([`follow_library`]), so that a rename is no step.
     /// Neighboring steps that are the same then become one.
     fn follow_library(&mut self, app: &VectorcraftApp) {
-        let changes = app.session.swatch_libraries.changes();
-        if changes == self.libraries {
-            return;
-        }
-        self.libraries = changes;
         let mut old = self.history.clone();
         let mut now = self.settled.clone();
         let mut back = 0;
@@ -1533,16 +1549,18 @@ impl Steps {
             follow_library(app, fields, true);
         }
         let Some(first) = values.first() else { return };
-        self.history = EditHistory::new(first).with_budget(MAX_STEP_BYTES, snapshot_size);
+        // The budget counts only the steps to undo, so it applies once the steps to redo are back.
+        let mut history = EditHistory::new(first).with_budget(usize::MAX, snapshot_size);
         let mut redo = 0;
         for (i, (before, after)) in values.iter().zip(values.iter().skip(1)).enumerate() {
-            self.history.record(&EditEvent::set(Mixed::Same(before.clone()), after.clone(), Arc::from(TITLE), None));
+            history.record(&EditEvent::set(Mixed::Same(before.clone()), after.clone(), Arc::from(TITLE), None));
             redo += usize::from(i >= back && before != after);
         }
         let mut now = values.pop().unwrap_or_default();
         for _ in 0..redo {
-            self.history.step(&mut now, Step::Undo);
+            history.step(&mut now, Step::Undo);
         }
+        self.history = history.with_budget(MAX_STEP_BYTES, snapshot_size);
     }
 
     /// Undo Changes (`back`) or Redo Changes on `d`: give it the fields of the step before or after.
@@ -1656,8 +1674,8 @@ impl Work {
     /// Reads the art for fields set since the last frame, as the next frame would; the first time,
     /// the steps start ([`seed`]).
     fn begin(&mut self, app: &mut VectorcraftApp) {
+        // A library picked from a list shown before its rename or deletion.
         follow_library(app, &mut self.fields.fields, false);
-        self.steps.follow_library(app);
         let baseline = self.steps.opened.take().map(|opened| seed(app, &self.fields, &opened));
         sync(app, &mut self.fields);
         sync_theme(app, &mut self.fields);
@@ -6690,14 +6708,17 @@ mod tests {
         let (mut rc, reduced, edited) = limited_to_one(&dir);
         let (undo, redo, _) = internal_history(&rc);
         rc.app().run("swatch.library.rename", json!({"library": "One", "name": "Brand"})).unwrap();
+        let picked = |library: &str| json!([{"swatch": {"name": "Ink", "library": library}}, {"swatch": {"name": "Ink", "library": "document"}}]);
+        let mut d = Fields::new(json!({"rows": picked("user/One.vcswatches"), SAVED_ROWS: picked("user/One.vcswatches")}));
+        follow_library(&rc.app(), &mut d.fields, false);
+        assert_eq!(Value::Object(d.fields), json!({"rows": picked("user/Brand.vcswatches"), SAVED_ROWS: picked("user/Brand.vcswatches")}));
+        // The former id is another library's before the next frame, and the dialog doesn't go to it.
+        rc.app().run("swatch.library.save", json!({"user": true, "name": "One"})).unwrap();
         rc.settled();
         let brand = Some(json!("user/Brand.vcswatches"));
         assert_eq!((rc.field("limitTo"), rc.rows()), (brand.clone(), edited.clone()));
         let (undo_now, redo_now, _) = internal_history(&rc);
         assert_eq!((undo_now, redo_now), (undo, redo), "a rename is no step");
-        // The former id is another library's now, which the steps don't go to.
-        rc.app().run("swatch.library.save", json!({"user": true, "name": "One"})).unwrap();
-        rc.settled();
 
         for (back, rows) in [(true, &reduced), (false, &edited)] {
             assert_eq!(step(&mut rc.app(), back).unwrap()["changed"], json!(true));
@@ -6744,7 +6765,7 @@ mod tests {
         let first = d.fields.insert("rows".into(), json!([])).unwrap();
         steps.note(&d);
         assert!(steps.step(&mut d, true));
-        assert_eq!((d.fields.get("rows"), rows(&d)), (Some(&first), edited));
+        assert_eq!((d.fields.get("rows"), super::rows(&d)), (Some(&first), edited));
 
         rc.app().run("swatch.library.delete", json!({"library": "One"})).unwrap();
         follow_library(&rc.app(), &mut d.fields, false);
@@ -6754,7 +6775,7 @@ mod tests {
         steps.note(&d);
         assert!(!steps.history.can_undo(), "the same rows are no step");
         assert!(steps.step(&mut d, false));
-        assert_eq!((rows(&d), d.str("limitTo")), (vec![], String::new()));
+        assert_eq!((super::rows(&d), d.str("limitTo")), (vec![], String::new()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -217,8 +217,9 @@ pub(crate) fn changes_libraries(id: &str) -> bool {
 /// Brings what names a library by its id up to date with the libraries renamed and deleted in this
 /// session. A renamed library's panel, its settings, its place in every workspace and the Color
 /// Guide's limit take the new id. A deleted library's panel closes, its settings and its place in every
-/// workspace go, also when it was persistent, and the limit is none. Nothing is done while there is no
-/// rename or deletion that [`crate::state::UiState::library_changes_followed`] doesn't count.
+/// workspace go, also when it was persistent, and the limit is none. The open Recolor Artwork follows
+/// too ([`crate::dialogs::recolor::follow_libraries`]). Nothing is done while there is no rename or
+/// deletion that [`crate::state::UiState::library_changes_followed`] doesn't count.
 pub(crate) fn follow(app: &mut VectorcraftApp) {
     let changes = kinds().map(|k| (k.user)(app).changes());
     if app.ui.library_changes_followed == changes {
@@ -250,6 +251,7 @@ pub(crate) fn follow(app: &mut VectorcraftApp) {
     if let Some(now) = limit_now(app, &app.ui.color_guide_limit) {
         app.ui.color_guide_limit = now;
     }
+    crate::dialogs::recolor::follow_libraries(app);
 }
 
 /// What the limit `limit` of the Color Guide or Recolor Artwork, the id of a swatch library, is after
