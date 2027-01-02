@@ -95,21 +95,27 @@ fn a_drag_that_turns_a_parametric_shape_evaluates_its_effects_once() {
     assert_a_drag_evaluates_once(turned, "addon.pathtools.shape.set", &steps);
 }
 
-/// A drag of single anchors together with an object selected whole evaluates the whole object once.
+/// A drag of single anchors together with an object selected whole evaluates the whole object once. Set Bounds also
+/// measures trial sizes of an object that is aligned to the pixel grid, and these evaluate nothing.
 #[test]
 fn a_drag_of_anchors_and_an_object_evaluates_the_effects_of_the_object_once() {
-    let with_anchor = || {
+    fn with_anchor(aligned: bool) -> Session {
         let mut s = session();
         let whole = s.doc().unwrap().selection.objects[0].0;
+        if aligned {
+            s.execute("object.setPixelAligned", &json!({"ids": [whole]})).unwrap();
+        }
         let path = s.execute("path.create", &json!({"d": "M70 70 L90 70 L90 90"})).unwrap()["id"].clone();
         s.execute("select.set", &json!({"ids": [whole]})).unwrap();
         s.execute("select.anchors", &json!({"id": path, "anchors": [[0, 0]], "mode": "add"})).unwrap();
         let selection = &s.doc().unwrap().selection;
         assert_eq!((selection.objects.len(), selection.anchors.len()), (2, 1), "one object is selected by its anchor");
         s
-    };
+    }
     let steps = [0.1, 0.2, 0.3].map(|slant| json!({"matrix": [1, 0, slant, 1, 0, 0], "anchors": true}));
-    assert_a_drag_evaluates_once(with_anchor, "object.transform", &steps);
+    assert_a_drag_evaluates_once(|| with_anchor(false), "object.transform", &steps);
+    let steps = [60, 70, 80].map(|width| json!({"width": width}));
+    assert_a_drag_evaluates_once(|| with_anchor(true), "object.setBounds", &steps);
 }
 
 /// Changing the source of a copy preview releases the cached gradients for its previous copies.

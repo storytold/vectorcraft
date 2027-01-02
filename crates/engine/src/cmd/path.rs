@@ -733,7 +733,7 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
                 canvas: Affine::translate(d),
                 frames: &frames,
                 corners: &HashMap::new(),
-                gradients: &mut DrawnGradients::default(),
+                gradients: None,
             };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
         }
@@ -1023,7 +1023,7 @@ pub(crate) fn transform_anchors(
         let corners = if xf.with_translation(Vec2::ZERO) == Affine::IDENTITY { HashMap::new() } else { doc.corner_placements(whole.iter().copied()) };
         let mut snapped = false;
         for (by, part) in &parts {
-            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames, corners: &corners, gradients: &mut gradients };
+            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames, corners: &corners, gradients: Some(&mut gradients) };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
         if let Some(before) = before_extent {
@@ -1046,7 +1046,8 @@ pub(crate) fn transform_anchors(
 /// When `xf` is a move and `interpolate` is on, the handles of each segment with one moved end
 /// are re-mapped ([`move_interpolating_handles`]). A path with rounded Live Corners keeps them
 /// ([`transform_live_corner_anchors`]), and `live_sel` follows its anchors when the recut changes
-/// them, except for the paths in `plain`, which are edited anchor by anchor.
+/// them, except for the paths in `plain`, which are edited anchor by anchor. The result is for a measurement: fitted
+/// gradients do not get the places where the effects draw them.
 pub(super) fn transform_selected(
     doc: &mut Document,
     sel: &Selection,
@@ -1057,7 +1058,7 @@ pub(super) fn transform_selected(
     interpolate: bool,
 ) -> Result<bool> {
     let corners = doc.corner_placements(sel.whole());
-    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new(), corners: &corners, gradients: &mut DrawnGradients::default() };
+    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new(), corners: &corners, gradients: None };
     transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
 }
 
@@ -1074,7 +1075,7 @@ pub(super) fn move_drawn(doc: &mut Document, live_sel: &mut Selection, d: Vec2, 
             canvas: Affine::translate(d),
             frames: &frames,
             corners: &HashMap::new(),
-            gradients: &mut DrawnGradients::default(),
+            gradients: None,
         };
         transform_selected_in_frame(doc, part, live_sel, &BTreeSet::new(), motion, Scaling::default(), interpolate)?;
     }
@@ -1086,8 +1087,9 @@ struct SelectionTransform<'a> {
     canvas: Affine,
     frames: &'a HashMap<NodeId, Affine>,
     corners: &'a HashMap<NodeId, Affine>,
-    /// The gradients of the objects selected whole.
-    gradients: &'a mut DrawnGradients,
+    /// The gradients of the objects selected whole. `None` for a move, which keeps their fit, and for a copy of the
+    /// document that is only measured.
+    gradients: Option<&'a mut DrawnGradients>,
 }
 
 fn transform_selected_in_frame(
@@ -1095,7 +1097,7 @@ fn transform_selected_in_frame(
     sel: &Selection,
     live_sel: &mut Selection,
     plain: &BTreeSet<NodeId>,
-    motion: SelectionTransform<'_>,
+    mut motion: SelectionTransform<'_>,
     sc: Scaling,
     interpolate: bool,
 ) -> Result<bool> {
@@ -1141,7 +1143,11 @@ fn transform_selected_in_frame(
             }
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
-                if let Some(n) = motion.gradients.node(doc, *id, xf, sc, true) {
+                let whole = match motion.gradients.as_deref_mut() {
+                    Some(gradients) => gradients.node(doc, *id, xf, sc, true),
+                    None => doc.node_mut(*id),
+                };
+                if let Some(n) = whole {
                     if let Some(placement) = motion.corners.get(id) {
                         n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                     }
