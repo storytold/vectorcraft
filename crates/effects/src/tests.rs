@@ -108,6 +108,14 @@ pub(crate) fn square_with_small_loop(against: bool) -> PathData {
     PathData::single(SubPath::polyline(&points, true))
 }
 
+/// A comb of 2000 teeth, 100 pt high and side by side on a strip of 2000 × 20 pt. Each corner of a tooth has a height
+/// of its own. The outline does not cross itself.
+pub(crate) fn comb_with_teeth_of_many_heights() -> PathData {
+    let teeth = (0..=4000).map(|k| (f64::from(k) * 0.5, f64::from(k % 2) * 100.0 + f64::from(k) * 0.01));
+    let points: Vec<Point> = teeth.chain([(2000.0, -20.0), (0.0, -20.0)]).map(Point::from).collect();
+    PathData::single(SubPath::polyline(&points, true))
+}
+
 /// A solid black fill.
 pub(crate) fn black_fill() -> vectorcraft_doc::AppearanceItem {
     vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)))

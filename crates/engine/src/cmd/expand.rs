@@ -1841,13 +1841,15 @@ impl FillEffects {
     /// Does path `l` keep its fills because Expand Appearance left it for an effect around it, because it is in a
     /// compound shape ([`only_shapes`]), because the art of its fill would change the faces of a 3D effect
     /// ([`KeptFaces::keeps_fills`]), or because a Pathfinder or Vector Bevel effect takes its shapes
-    /// ([`KeptShapes::keep`])? `own_fill` tells whether it has a fill to expand.
+    /// ([`KeptShapes::keep_if`])? `own_fill` tells whether it has a fill to expand. The fills that its effects paint
+    /// expand too ([`painted_fills`]).
     fn stays(&mut self, d: &Document, l: &Node, own_fill: bool) -> bool {
         let painted = own_fill || vectorcraft_render::effects::has_painted_effects(l);
+        let expands = || own_fill || painted_fills(d, &d.leaf_with_open_fills_hidden(l)).fill;
         self.objects.held.contains(&l.id)
             || (painted && only_shapes(d, l))
-            || (own_fill && (self.faces.keeps_fills(d, l, l.id) || self.shapes.keep(d, l)))
-            || (painted && self.shapes.take(d, l))
+            || (own_fill && self.faces.keeps_fills(d, l, l.id))
+            || (painted && self.shapes.keep_if(d, l, expands))
     }
 
     /// Does type `n` stay type? It does in an object that Expand Appearance left for an effect around it, and

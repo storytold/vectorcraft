@@ -52,8 +52,8 @@ pub struct GeomContext<'a> {
     /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
     /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
     pub ran: Option<craft_geom::Affine>,
-    /// Whether what runs later takes the copies that a Transform effect makes as one area ([`joins_area`]).
-    /// `None` when no later effect decides it.
+    /// Whether the later effects in the same list take the copies that a Transform effect makes as one area
+    /// ([`joins_area`]). `None` when none of them decides it.
     pub joined: Option<bool>,
 }
 
@@ -279,14 +279,22 @@ pub(crate) fn joins_area<'a>(later: impl IntoIterator<Item = &'a Effect>, stroke
 /// clipping path and a Pathfinder operation. A path without paint can have the fill of a group around it.
 /// The copies must then wind alike. `false` when a stroke shows which way they run ([`shows_direction`]),
 /// unless an Offset Path takes the copies before that stroke is drawn along them ([`joins_area`]), and when
-/// `ctx` has no appearance to go by.
+/// `ctx` has no appearance to go by. The first later effect that decides counts: one in the same list
+/// ([`GeomContext::joined`]), then one on the fill or stroke that is drawn along the object's path, then one on a
+/// group around it ([`crate::raster::LaterGroups::joined`]).
 fn fills_copies_together(ctx: &GeomContext) -> bool {
+    use crate::raster::LaterGroups;
     if ctx.rule != FillRule::NonZero {
         return false;
     }
+    if let Some(joined) = ctx.joined {
+        return joined;
+    }
     let region = crate::reshape::PathShapes::on();
     let clips = ctx.source.is_some_and(Node::is_clipping_path);
-    if let Some(joined) = ctx.joined.or_else(|| (region && clips).then_some(true)) {
+    // No effects of fills and strokes come between: these are such effects, none draws, or the path is taken without them.
+    let groups_next = region || ctx.item.is_some() || ctx.appearance.is_none_or(|a| !a.items.iter().any(crate::draws));
+    if groups_next && let Some(joined) = LaterGroups::joined(ctx.stroke).or_else(|| (region && clips).then_some(true)) {
         return joined;
     }
     let Some(appearance) = ctx.appearance else { return false };
@@ -301,7 +309,7 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
     let mut takes_area = region || clips || !appearance.items.iter().any(crate::draws);
     for item in appearance.items.iter().filter(|i| crate::draws(i)) {
         let stroke = if let AppearanceItem::Stroke(s) = item { Some(s) } else { ctx.stroke };
-        takes_area |= match (joins_area(item.effects(), stroke), item) {
+        takes_area |= match (joins_area(item.effects(), stroke).or_else(|| LaterGroups::joined(stroke)), item) {
             // An Offset Path makes its outline anew.
             (Some(true), _) => true,
             (Some(false), _) => return false,
@@ -1330,7 +1338,7 @@ fn run(
             .map(|(m, _)| m);
         let ctx = GeomContext {
             rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule },
-            joined: joins_area(fx.iter().skip(at + 1).copied(), ctx.stroke).or(ctx.joined).or_else(|| crate::raster::LaterGroups::joined(ctx.stroke)),
+            joined: joins_area(fx.iter().skip(at + 1).copied(), ctx.stroke).or(ctx.joined),
             ..*ctx
         };
         let place = StepAt { list: ctx.item, again, part: false, effect: at };

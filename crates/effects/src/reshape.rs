@@ -116,7 +116,8 @@ fn splits_brushes(effects: &[Effect]) -> bool {
 /// likewise, the even-odd rule leaves holes where copies overlap, and a partly transparent or
 /// blended fill or stroke paints overlapping copies twice (#5920). The non-zero rule leaves a hole
 /// where a part of one copy overlaps a part of another that winds the other way
-/// ([`crate::winding::winds_both_ways`]). A stroke inside or outside a closed path keeps to one side
+/// ([`crate::winding::winds_both_ways`]). A path for which that is not known has separate copies
+/// too. A stroke inside or outside a closed path keeps to one side
 /// of all that the path fills, so one path of every copy has it at twice its weight, or not at all,
 /// where copies overlap. These two do not split a fill or stroke that reshapes all copies together
 /// ([`reshapes_copies`]), nor one whose copies a later Offset Path takes as one area (`joined`,
@@ -134,7 +135,7 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_br
     one.opacity() < 1.0
         || one.blend() != Default::default()
         || match one {
-            AppearanceItem::Fill(_) => rule != FillRule::NonZero || (!together && crate::winding::winds_both_ways(path)),
+            AppearanceItem::Fill(_) => rule != FillRule::NonZero || (!together && crate::winding::winds_both_ways(path) != Some(false)),
             AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || takes_heads(path, s) || (!together && paints_one_side(path, s)),
         }
 }
@@ -12252,7 +12253,7 @@ impl Step<'_> {
 
     /// [`GeomContext::joined`] of this effect on a path with `stroke`.
     fn joined(&self, stroke: Option<&StrokeLayer>) -> Option<bool> {
-        crate::geometry::joins_area(self.later.iter().copied(), stroke).or_else(|| crate::raster::LaterGroups::joined(stroke))
+        crate::geometry::joins_area(self.later.iter().copied(), stroke)
     }
 }
 

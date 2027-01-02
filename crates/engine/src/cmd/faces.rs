@@ -139,8 +139,14 @@ impl KeptShapes {
     /// Does path `l` of `d` keep the fills or strokes that it has to expand, because such an effect takes its
     /// shapes? Notes that one did.
     pub(super) fn keep(&mut self, d: &Document, l: &Node) -> bool {
+        self.keep_if(d, l, || true)
+    }
+
+    /// Does such an effect take the shapes of path `l` of `d`? Notes that a path kept fills or strokes when `expands`
+    /// tells that `l` has some to expand.
+    pub(super) fn keep_if(&mut self, d: &Document, l: &Node, expands: impl FnOnce() -> bool) -> bool {
         let keeps = self.take(d, l);
-        self.found |= keeps;
+        self.found = self.found || (keeps && expands());
         keeps
     }
 }

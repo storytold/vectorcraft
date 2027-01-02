@@ -316,7 +316,7 @@ pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
 /// is no room for one ([`vectorcraft_doc::live::with_copy_room`]). With copies, the result has no
 /// subpath without anchors ([`drop_empty_subpaths`]). A mirrored copy winds the other way than the one
 /// before it. With `alike` it is turned around, so that the non-zero rule fills the copies as one area, unless
-/// the parts of `path` wind both ways themselves ([`crate::winding::winds_both_ways`]).
+/// the parts of `path` wind both ways themselves or can do so ([`crate::winding::winds_both_ways`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize, alike: bool) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -347,7 +347,7 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         }
         out.subpaths.extend(cur.subpaths.iter().cloned());
     }
-    if alike && m.determinant() < 0.0 && !crate::winding::winds_both_ways(path) {
+    if alike && m.determinant() < 0.0 && crate::winding::winds_both_ways(path) == Some(false) {
         crate::winding::turn_every_other(&mut out, cur.subpaths.len());
     }
     out

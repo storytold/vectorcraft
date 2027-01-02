@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Effect, ImageObject, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TRACE_NAME, TextKind, TextObject,
+    Appearance, AppearanceItem, CharStyle, Effect, ImageObject, Node, NodeKind, RepeatSpec, StrokeLayer, Symbol, SymbolOverride, TRACE_NAME,
+    TextKind, TextObject,
 };
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
@@ -1183,8 +1184,17 @@ fn a_path_stays_where_the_effect_around_it_takes_its_fill_in_another_way() {
     let clear = filled(|a| a.fill_mut().unwrap().opacity = 0.5);
     let recolored = filled(|a| a.fill_mut().unwrap().effects.push(effect("adjust.hueSaturation", json!({"hue": 120}))));
     let larger = filled(|a| a.fill_mut().unwrap().effects.push(effect("path.offsetPath", json!({"offset": 4}))));
+    let stroked = |change: fn(&mut StrokeLayer)| {
+        let mut n = stroked_square(100, true);
+        change(n.appearance.stroke_mut().unwrap());
+        n
+    };
+    let recolored_stroke = stroked(|st| st.effects.push(effect("adjust.hueSaturation", json!({"hue": 120}))));
+    let clear_stroke = stroked(|st| st.opacity = 0.5);
     let (hard, soft, bevel) = ("pathfinder.hardMix", "pathfinder.softMix", "stylize.vectorBevel");
     for (what, n, stays, expands) in [
+        ("a recolored stroke", recolored_stroke, vec!["pathfinder.add"], vec![hard, soft]),
+        ("a stroke at 50%", clear_stroke, vec![hard, soft], vec![]),
         ("two fills", two_fills, vec![hard, soft], vec!["pathfinder.subtract"]),
         ("a fill at 50%", clear, vec![hard, soft, bevel], vec!["pathfinder.add"]),
         ("a recolored fill", recolored, vec![hard, soft], vec!["pathfinder.add", bevel]),
@@ -1198,6 +1208,34 @@ fn a_path_stays_where_the_effect_around_it_takes_its_fill_in_another_way() {
             assert!(reply["warning"].is_null(), "{what}, {id}: {reply}");
         }
     }
+}
+
+/// An Outline Stroke effect that works on the art of a path paints the stroke as a fill. In a group with an Add effect
+/// the path keeps a gradient in that fill, and Object › Expand tells so, alone and beside a gradient that expands. A
+/// plain color leaves nothing to expand.
+#[test]
+fn expand_tells_when_an_effect_around_a_path_keeps_the_gradient_that_its_own_effect_paints() {
+    let gradient = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let outlined = |stroke: Paint| {
+        let mut n = stroked_square(100, true);
+        n.appearance.stroke_mut().unwrap().paint = stroke;
+        n.appearance.effects.push(effect("path.outlineStroke", json!({"onArt": true, "width": 10.0})));
+        n
+    };
+    let params = || json!({"object": false, "fill": true, "stroke": false, "steps": 4});
+    stays_for(OPERATION, &mut in_front(outlined(gradient()), "pathfinder.add"), "object.expand", params(), "a gradient");
+    let plain = outlined(Paint::solid(Color::rgb8(255, 0, 0)));
+    stays_for("nothing to expand", &mut in_front(plain, "pathfinder.add"), "object.expand", params(), "a plain color");
+
+    let mut other = Node::clone(&square(300, 140.0, 140.0));
+    other.appearance.set_fill(gradient());
+    let group = group_with("pathfinder.add", vec![green_square(201), Arc::new(outlined(gradient()))]);
+    let mut s = holding(vec![group, other.clone()], &[100, 300]);
+    let held = node(&s, NodeId(200));
+    let reply = run(&mut s, "object.expand", params());
+    assert!(warns_of_operation(&reply), "{reply}");
+    assert!(node(&s, NodeId(200)) == held, "the path in the group stays");
+    assert!(s.doc().unwrap().doc.node(NodeId(300)).is_none_or(|n| *n != other), "the other gradient expands");
 }
 
 /// The other selected objects expand beside one that stays for the effect around it.

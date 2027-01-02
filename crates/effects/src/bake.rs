@@ -3720,13 +3720,13 @@ fn gives_other_paint(doc: &Document, n: &Node, taken: &TakenPaint, made: MadeArt
 
 /// Does a Pathfinder or Vector Bevel effect around `n` that takes `taken` draw `item`, a fill or stroke of `n`,
 /// in another way when an object has it alone? Its shadow or glow is an image then, which the effect leaves out.
-/// Its color adjustments are in its color then. A mix otherwise takes the color without them, and a Vector Bevel
-/// takes the adjusted color without the other effects. The object also has the opacity and blend mode of `item`
-/// ([`hoists_blend`]), which a mix and the facets of a bevel leave out.
+/// Its color adjustments are in its color then. A mix otherwise takes the color of a fill without them, and no color
+/// of a stroke. A Vector Bevel takes the adjusted color without the other effects. The object also has the opacity
+/// and blend mode of `item` ([`hoists_blend`]), which a mix and the facets of a bevel leave out.
 fn looks_different_alone(n: &Node, item: &AppearanceItem, taken: &TakenPaint) -> bool {
     let counts = |e: &Effect| match taken {
         TakenPaint::All | TakenPaint::Of(_) => crate::is_raster(&e.id),
-        TakenPaint::TopFills => crate::is_adjustment(&e.id),
+        TakenPaint::TopFills => item.is_fill() && crate::is_adjustment(&e.id),
         TakenPaint::Facets => !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id),
     };
     let by_object = matches!(taken, TakenPaint::TopFills | TakenPaint::Facets);

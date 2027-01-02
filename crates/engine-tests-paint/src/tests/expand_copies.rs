@@ -766,6 +766,37 @@ fn overlapping_copies_look_like_objects_in_their_places() {
     }
 }
 
+/// An Outline Stroke effect on a dashed stroke draws the dashes along each copy of the object before the Offset Path
+/// effect of the group around it. The dash of the mirrored copy is where it is on an object of its own.
+#[test]
+fn a_mirrored_copy_keeps_its_dashes_where_the_stroke_is_outlined_before_the_group_offsets_it() {
+    let shown = |places: &[Value]| {
+        let mut s = session();
+        let ids: Vec<NodeId> = places
+            .iter()
+            .map(|place| {
+                let id = painted_square(&mut s, true);
+                // One dash, along a part of the first side.
+                run(&mut s, "stroke.set", json!({"ids": [id.0], "dash": [25, 200]}));
+                let item = painted_item(&s, id, true);
+                apply_effect(&mut s, id, Some(item), "path.outlineStroke", json!({}));
+                apply_effect(&mut s, id, None, "distort.transform", place.clone());
+                id
+            })
+            .collect();
+        select(&mut s, &ids);
+        let group = made(&mut s, "object.group", json!({}));
+        apply_effect(&mut s, group, None, "path.offsetPath", json!({"offset": 3}));
+        render(&s)
+    };
+    let one = red_pixels(&shown(&[json!({"moveV": 0})]));
+    let objects = shown(&[json!({"moveV": 0}), json!({"moveV": 60, "reflectX": true})]);
+    assert!(one > 100, "the dash shows in {one} red pixels");
+    assert!(red_pixels(&objects) > one + 100, "the dash of the mirrored object shows too");
+    let off = differing(&objects, &shown(&[json!({"moveV": 60, "reflectX": true, "copies": 1})]));
+    assert!(off < 20, "{off} pixels off the objects");
+}
+
 /// A fill, a group, a clipping path and a compound shape take the copies on a path as one area. Mirrored copies
 /// fill that area without a hole.
 #[test]
