@@ -261,12 +261,12 @@ fn former_ids(libraries: &dyn UserLibraries) -> Vec<LibraryChange> {
 }
 
 /// Gives the limit of the Color Guide and of an open Recolor Artwork that is swatch library `id` the
-/// value `now`: another id, or empty for none.
+/// value `now`: another id, or empty for none ([`crate::dialogs::recolor::follow_change`]).
 fn follow_limits(app: &mut VectorcraftApp, id: &str, now: &str) {
     if app.ui.color_guide_limit == id {
         app.ui.color_guide_limit = now.to_string();
     }
-    crate::dialogs::recolor::follow_limit(app, id, now);
+    crate::dialogs::recolor::follow_change(app, id, now);
 }
 
 /// Closes the panel of deleted library `id` of `k` and drops its settings and its place in every

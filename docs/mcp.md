@@ -14472,7 +14472,8 @@ The Undo Changes and Redo Changes buttons beside the Color Theme Picker (`ui.rec
 back and forward one color edit made in the open dialog; Undo Changes has nothing to undo after the dialog is opened
 again ([Recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/modify-colors/recolor-options-overview.html)).
 A step restores the rows, `colors`, `method`, the Preserve options, `limitTo`, `rule`, `globalAdjust`, `themePicks`
-and `weights`, and the art previews the result. Both commands return `{changed, canUndo, canRedo}` and are an error
+and `weights`, and the art previews the result. When the library of `limitTo` was renamed since, a step restores its new
+id, and when it was deleted, a step restores the rows without a limit. Both commands return `{changed, canUndo, canRedo}` and are an error
 when Recolor Artwork is not open. VectorCraft's own rules: the dialog's history is separate from the document's undo
 history, which changes when OK records the recolor as one undo step and when a color group is saved (below); Cancel
 discards the history with the edits. A change is one step once the pointer is released, so a drag on the wheel, a
@@ -14709,7 +14710,8 @@ design's art uses included, are drawn again with it.
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User
 Defined from then on; until the app quits, commands given its loaded id use the copy → `{library, name, count, path, copied}` (`copied: false`
-when the folder already held the same file). Without a user library folder the command is disabled.
+when the folder already held the same file). A name that several libraries have is an error, which lists their ids.
+Without a user library folder the command is disabled.
 These commands refuse a parameter of the wrong form with an error that names it: `library`, `apply`, `path`, `data`,
 `dataBase64`, `format` and `name` must be strings, `names` must be a list of names, and `focus`, `replace` and `user`
 must be true or false. `graphicStyle.saveLibrary` checks `path`, `name`, `names` and `user` the same way,
@@ -14733,7 +14735,8 @@ the spaces around it, and no other library of the kind may have it, compared wit
 library, with `-` for the characters a file name can't have. A `.vcswatches`, `.vcstyles` or `.gpl` file holds the
 library's name, which changes in the file, and the rest of the file stays as it is. Any other library is named after its
 file, so the returned `name` is the one its file could take. A file name is cut to 240 bytes. No other file is replaced. `renamed` is `false` when the
-library has that name already. Until the app quits, the former id finds the renamed library.
+library has that name already. Until the app quits, the former id finds the renamed library, unless another library takes
+that id. From then on the id finds the other library, also for a rename or a deletion, so use the returned `library` id.
 
 Delete takes `{library, sha256?}`, deletes the library's file and returns `{library, name, deleted}`. It can't be undone.
 Swatches, brushes, symbols and styles that documents already use stay. `deleted` is `false` when the file was gone
