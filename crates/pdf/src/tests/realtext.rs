@@ -778,6 +778,48 @@ fn letters_drawn_one_by_one_open_with_their_ligatures_off() {
     }
 }
 
+/// A letter in the form that the font's ligature features give it keeps that form beside letters that the file draws
+/// one by one, in the same word and in another one. Where the font gives the form only after a ligature, it goes
+/// with the ligature, and the import notes that.
+#[test]
+fn a_form_of_the_ligature_features_stays_beside_letters_drawn_one_by_one() {
+    use crate::import_forms::LOST_FORMS_NOTE;
+    use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, with_features};
+    const ALONE: &str = "Ligature Formtest Sans";
+    const AFTER: &str = "Ligature Aftertest Sans";
+    let db = FontDb::global();
+    let (joins, form) = (Substitution::Ligature("fi", 'F'), Substitution::Single(&[('a', 'A')]));
+    let names = (ALONE, "Regular", "Version 1.000", "LigatureFormtestSans-Regular");
+    db.add_font(with_features(SOURCE_SANS, names, &[(b"clig", &[1]), (b"liga", &[0])], &[joins, form]).unwrap());
+    let names = (AFTER, "Regular", "Version 1.000", "LigatureAftertestSans-Regular");
+    db.add_font(with_features(SOURCE_SANS, names, &[(b"liga", &[0, 1])], &[joins, Substitution::After('F', "a", 2), form]).unwrap());
+    let open = |d: &Document| import_with_report(&pdf(d, false).bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    let notes = |warnings: &[String]| warnings.iter().filter(|note| *note == LOST_FORMS_NOTE).count();
+
+    let gid = |family: &str, c: char| FontDb::global().face(family, "Regular").unwrap().glyph_for(c);
+    let rows: [&[(&str, &str)]; 2] = [&[("fi", "-liga"), ("a", "")], &[("fi ", "-liga"), ("a", ""), ("n", "-liga")]];
+    for runs in rows {
+        let d = doc(vec![featured_type(ALONE, 0.0, runs)]);
+        assert!(drawn_glyphs(&d).iter().any(|((_, glyph), _)| *glyph == gid(ALONE, 'A')), "{runs:?}: the letter has its form");
+        let report = open(&d);
+        let found = featured(&report.document);
+        let found: Vec<(&str, &str)> = found.iter().map(|(text, features)| (text.as_str(), features.as_str())).collect();
+        assert_eq!(found, runs);
+        assert_same_glyphs(&d, &report.document, &format!("{runs:?}"));
+        assert_eq!(notes(&report.warnings), 0, "{runs:?}: {:?}", report.warnings);
+    }
+
+    let mut t = featured_type(AFTER, 0.0, &[("fi", "-liga"), ("a", "")]);
+    t.runs[1].style.glyph_alternate = Some(FontDb::global().face(AFTER, "Regular").unwrap().choice('a', gid(AFTER, 'A')));
+    let d = doc(vec![t]);
+    let drawn: Vec<u32> = drawn_glyphs(&d).into_iter().map(|((_, glyph), _)| glyph).collect();
+    assert_eq!(drawn, ['f', 'i', 'A'].map(|c| gid(AFTER, c)));
+    let report = open(&d);
+    let opened: Vec<u32> = drawn_glyphs(&report.document).into_iter().map(|((_, glyph), _)| glyph).collect();
+    assert_eq!(opened, ['f', 'i', 'a'].map(|c| gid(AFTER, c)));
+    assert_eq!(notes(&report.warnings), 1, "{:?}", report.warnings);
+}
+
 /// Letterspaced type has no ligatures, and it opens with its letterspacing alone. Only close to the smallest
 /// letterspacing that turns them off does the feature come with it.
 #[test]

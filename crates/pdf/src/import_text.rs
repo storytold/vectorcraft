@@ -26,7 +26,7 @@ use vectorcraft_doc::{
 use vectorcraft_text::{FontMatch, PositionedGlyph, TextLayout, ligatures_suppressed_by};
 
 use crate::import_fonts::FileProgram;
-use crate::import_forms::{DrawnForm, set_forms, unchecked_forms};
+use crate::import_forms::{DrawnForm, forms_in_place, set_forms, unchecked_forms};
 use crate::import_lines::EVEN_TRACKING;
 use crate::import_reach::GlyphInk;
 use crate::import_syllables;
@@ -3070,8 +3070,6 @@ impl TextLine {
         place_paints(&mut t);
         let (forms, apart) = placed_forms(self.forms, &facts.read_spaces, order.as_deref());
         facts.lost_forms = !set_forms(&mut t, &forms);
-        // A form without a place may still be one that the line draws. Each form then needs a glyph of its own.
-        facts.unchecked_forms = if apart.is_empty() { unchecked_forms(&t, forms) } else { forms.into_values().chain(apart).collect() };
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -3095,9 +3093,14 @@ impl TextLine {
             length: path_length.unwrap_or(length),
             gaps,
             syllables: None,
+            forms,
             back: Affine::IDENTITY,
         };
-        space_line(&mut t, &s);
+        let parted = space_line(&mut t, &s);
+        // A form without a place may still be one that the line draws. A line with letters set apart may not draw a
+        // form that its font gives with the ligatures. Each form then needs a glyph of its own.
+        facts.unchecked_forms =
+            if parted || !apart.is_empty() { s.forms.values().cloned().chain(apart).collect() } else { unchecked_forms(&t, &s.forms) };
         // Set in a font the file carries for a family that isn't available: spaced again once that
         // font is kept with the document ([`keep_file_fonts`]).
         if self.file_font {
@@ -3255,6 +3258,7 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
     let mut read_runs: Vec<TextRun> = Vec::with_capacity(s.runs.len());
     let mut from = None;
     let mut slots = Vec::with_capacity(s.slots.len());
+    let mut forms = BTreeMap::new();
     let mut read_in = Vec::with_capacity(s.slots.len());
     // The bytes read so far, and how many fewer the text takes than it did as drawn.
     let (mut bytes, mut fewer) = (0, 0);
@@ -3289,6 +3293,9 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
             }
         }
         from = Some(run);
+        if let Some(form) = s.forms.remove(&i) {
+            forms.insert(slots.len(), form);
+        }
         slots.push(*slot);
         read_in.push(*drawn_in.get(i)?);
     }
@@ -3297,6 +3304,7 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
     }
     s.runs = read_runs;
     s.slots = slots;
+    s.forms = forms;
     s.syllables = Some(
         read_in
             .chunk_by(|a, b| a.is_some() && a == b)
@@ -3333,6 +3341,9 @@ pub(crate) struct Spacing {
     /// syllables has one slot, at its first character ([`in_reading_order`]): how many characters the
     /// glyph that starts at each character shows, as [`glyph_characters`](Self::glyph_characters).
     syllables: Option<Vec<usize>>,
+    /// The forms that the file draws characters in, each by the index of its first character in
+    /// [`runs`](Self::runs).
+    forms: BTreeMap<usize, Arc<DrawnForm>>,
     /// From where the file set the type to where it was set over a stand-in for its font
     /// ([`DrawnLine::place`]).
     back: Affine,
@@ -3385,8 +3396,8 @@ fn undrawn_end(t: &TextObject, end: usize, visible: usize) -> usize {
 /// gets spacing of its own where it needs some ([`place_in_column`]). Its ligatures are the file's too:
 /// those of a font kept with the document ([`drawn_ligatures`]), and in horizontal type none of an installed
 /// font where the file draws each letter with a glyph of its own ([`letters_apart`]). Its bounds are laid
-/// out too.
-fn space_line(t: &mut TextObject, s: &Spacing) {
+/// out too. It returns whether it set such letters apart.
+fn space_line(t: &mut TextObject, s: &Spacing) -> bool {
     let db = vectorcraft_text::FontDb::global();
     t.runs = s.runs.clone();
     let on_path = !matches!(t.kind, TextKind::Point);
@@ -3402,12 +3413,13 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     let mut laid = vectorcraft_text::layout(db, &point(t));
     let mut apart = None;
     if !t.vertical
-        && let Some((runs, unjoined, letters)) = letters_apart(t, &glyphs, &laid)
+        && let Some((runs, unjoined, letters)) = letters_apart(t, &glyphs, &laid, &s.forms)
     {
         t.runs = runs;
         laid = unjoined;
         apart = Some(letters);
     }
+    let parted = apart.is_some();
     let place = |along: &Vec<f64>| {
         if s.syllables.is_some() {
             place_syllables(&point(t), s, along, &laid)
@@ -3423,7 +3435,7 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
             None => runs,
         };
         t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { placed.bounds });
-        return;
+        return parted;
     }
     if t.vertical
         && t.file_fonts.is_some()
@@ -3431,7 +3443,7 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     {
         t.runs = runs;
         t.cached_bounds = Some(placed.bounds);
-        return;
+        return parted;
     }
     let plain = t.plain_text();
     let undrawn = s.undrawn.checked_sub(1).and_then(|last| plain.char_indices().rev().nth(last)).map_or(plain.len(), |(byte, _)| byte);
@@ -3462,6 +3474,7 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     if let Some(apart) = apart {
         t.runs = apart.left_to_tracking(std::mem::take(&mut t.runs));
     }
+    parted
 }
 
 /// Spaces `t`, vertical type whose characters have no tracking, as [`space_line`] does, from glyphs that the
@@ -3489,6 +3502,7 @@ pub(crate) fn space_column(t: &mut TextObject, glyphs: &[(std::ops::Range<usize>
         length,
         gaps: vec![],
         syllables: None,
+        forms: BTreeMap::new(),
         back: Affine::IDENTITY,
     };
     space_line(t, &s);
@@ -4120,11 +4134,17 @@ fn letters_in_ligatures(chars: &[(usize, char)], glyphs: &[usize]) -> Vec<bool> 
 /// glyph of its own and the font joins them, and their layout as point type. The glyph that starts at each
 /// character shows `glyphs` characters ([`Spacing::glyph_characters`]), and `laid` is the layout of `t` as
 /// point type. In a font that draws none of the line's ligatures in the file, ligatures are off for the whole
-/// line; else for the words that have such letters, except for the letters of the ligatures drawn. `None` when
+/// line; else for the words that have such letters, except for the letters of the ligatures drawn. They stay on
+/// for the characters of those `forms` ([`Spacing::forms`]) that the font gives with its ligatures. `None` when
 /// no letters are to be set apart, also where the font joins them in any case, as Arabic fonts do with some.
 /// Fonts kept with the document have features of their own for this ([`drawn_ligatures`]), and the ligatures of
 /// a font that is not installed are not known.
-fn letters_apart(t: &TextObject, glyphs: &[usize], laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout, LettersApart)> {
+fn letters_apart(
+    t: &TextObject,
+    glyphs: &[usize],
+    laid: &TextLayout,
+    forms: &BTreeMap<usize, Arc<DrawnForm>>,
+) -> Option<(Vec<TextRun>, TextLayout, LettersApart)> {
     let chars: Vec<(usize, char)> = t.plain_text().char_indices().collect();
     if chars.len() != glyphs.len() || t.runs.iter().any(|r| r.inline.is_some()) {
         return None;
@@ -4169,7 +4189,7 @@ fn letters_apart(t: &TextObject, glyphs: &[usize], laid: &TextLayout) -> Option<
     }
     let shared = letters_in_ligatures(&chars, glyphs);
     let ligated: HashSet<(&str, &str)> = fonts.iter().zip(&shared).filter(|(_, shared)| **shared).map(|((font, _), _)| *font).collect();
-    let off: Vec<bool> = fonts
+    let mut off: Vec<bool> = fonts
         .iter()
         .enumerate()
         .map(|(i, (font, already))| !already && !shared[i] && joining.get(font) == Some(&true) && (in_word[i] || !ligated.contains(font)))
@@ -4177,14 +4197,28 @@ fn letters_apart(t: &TextObject, glyphs: &[usize], laid: &TextLayout) -> Option<
     if !off.contains(&true) {
         return None;
     }
-    let runs = with_features(&t.runs, |i, list| {
-        if off.get(i) == Some(&true) {
-            list.insert(0, NO_LIGATURES.to_owned());
+    let set = |off: &[bool]| {
+        let runs = with_features(&t.runs, |i, list| {
+            if off.get(i) == Some(&true) {
+                list.insert(0, NO_LIGATURES.to_owned());
+            }
+        });
+        let apart = TextObject { runs, kind: TextKind::Point, ..t.clone() };
+        let placed = vectorcraft_text::layout(db, &apart);
+        (apart.runs, placed)
+    };
+    let (mut runs, mut placed) = set(&off);
+    let drawn = |layout: &TextLayout| forms_in_place(layout, chars.iter().map(|(byte, _)| *byte), forms);
+    let kept = drawn(&placed);
+    let set_apart = |form: &std::ops::Range<usize>| joined.iter().any(|letters| letters.start < form.end && form.start < letters.end);
+    let lost: Vec<_> = drawn(laid).into_iter().filter(|form| !kept.contains(form) && !set_apart(form)).collect();
+    if !lost.is_empty() {
+        for form in lost {
+            off.get_mut(form)?.fill(false);
         }
-    });
-    let apart = TextObject { runs, kind: TextKind::Point, ..t.clone() };
-    let placed = vectorcraft_text::layout(db, &apart);
-    (joined_letters(&chars, glyphs, &placed).len() < all.len()).then_some((apart.runs, placed, LettersApart { joined, off }))
+        (runs, placed) = set(&off);
+    }
+    (joined_letters(&chars, glyphs, &placed).len() < all.len()).then_some((runs, placed, LettersApart { joined, off }))
 }
 
 /// `own` (each character's spacing, points, measured from the file's widths) kept on course: laid
@@ -4928,6 +4962,7 @@ mod tests {
             length: f64::NAN,
             gaps: vec![],
             syllables: None,
+            forms: BTreeMap::new(),
             back: Affine::IDENTITY,
         }
     }

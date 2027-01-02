@@ -348,6 +348,16 @@ enum Setting {
     Glyph,
 }
 
+/// The glyphs of the cluster that starts at each character of a line, by their index in its `layout`, where the
+/// characters start at the bytes `starts` of its text.
+fn clusters(layout: &TextLayout, starts: impl Iterator<Item = usize>) -> Vec<Vec<usize>> {
+    let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, g) in layout.glyphs.iter().enumerate().filter(|(_, g)| g.len > 0) {
+        at.entry(g.byte).or_default().push(i);
+    }
+    starts.map(|byte| at.remove(&byte).unwrap_or_default()).collect()
+}
+
 /// What a layout draws for the characters of a line.
 struct Drawn {
     layout: TextLayout,
@@ -361,11 +371,7 @@ impl Drawn {
     fn of(t: &TextObject) -> Self {
         let level = TextObject { kind: TextKind::Point, xf: Affine::IDENTITY, ..t.clone() };
         let layout = vectorcraft_text::layout(FontDb::global(), &level);
-        let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (i, g) in layout.glyphs.iter().enumerate().filter(|(_, g)| g.len > 0) {
-            at.entry(g.byte).or_default().push(i);
-        }
-        let clusters = level.plain_text().char_indices().map(|(byte, _)| at.remove(&byte).unwrap_or_default()).collect();
+        let clusters = clusters(&layout, level.plain_text().char_indices().map(|(byte, _)| byte));
         Self { layout, clusters }
     }
 
@@ -627,8 +633,26 @@ fn may_reorder(t: &TextObject) -> bool {
 /// Those of the `forms` of line `t` that [`set_forms`] does not check: the forms that default features
 /// supply, in a line with a character that may be drawn out of reading order. The features give them only
 /// once the line is in reading order.
-pub(crate) fn unchecked_forms(t: &TextObject, forms: BTreeMap<usize, Arc<DrawnForm>>) -> Vec<Arc<DrawnForm>> {
-    if may_reorder(t) { forms.into_values().filter(|form| form.by_default).collect() } else { vec![] }
+pub(crate) fn unchecked_forms(t: &TextObject, forms: &BTreeMap<usize, Arc<DrawnForm>>) -> Vec<Arc<DrawnForm>> {
+    if may_reorder(t) { forms.values().filter(|form| form.by_default).cloned().collect() } else { vec![] }
+}
+
+/// The characters of those of `forms`, the forms of a line by the index of their first character, that its `layout`
+/// draws in their place. The characters of the line start at the bytes `starts` of its text.
+pub(crate) fn forms_in_place(
+    layout: &TextLayout,
+    starts: impl Iterator<Item = usize>,
+    forms: &BTreeMap<usize, Arc<DrawnForm>>,
+) -> Vec<std::ops::Range<usize>> {
+    if forms.is_empty() {
+        return vec![];
+    }
+    let clusters = clusters(layout, starts);
+    let drawn = |(&start, form): (&usize, &Arc<DrawnForm>)| {
+        let glyphs = clusters.get(start)?.iter().filter_map(|i| layout.glyphs.get(*i));
+        glyphs.map(|glyph| form.is(glyph)).eq([true]).then(|| start..start + form.characters())
+    };
+    forms.iter().filter_map(drawn).collect()
 }
 
 /// Does line `t` draw all of `forms`, in any place on it? Each of them needs a glyph of its own.
@@ -894,7 +918,7 @@ mod tests {
             }
             assert!(set_forms(&mut t, &contextual), "{text}");
             assert_eq!(t.runs, before, "{text}");
-            assert_eq!(unchecked_forms(&t, contextual.clone()).len(), usize::from(text != "ab"), "{text}");
+            assert_eq!(unchecked_forms(&t, &contextual).len(), usize::from(text != "ab"), "{text}");
         }
         let before_b = &contextual[&0];
         for (text, count, drawn) in [
@@ -904,7 +928,7 @@ mod tests {
             ("aba \u{0915}\u{093F}", 2, false),
         ] {
             let t = line(SUBSTITUTIONS_IN_TEXT_FAMILY, text, &[]);
-            let unchecked = unchecked_forms(&t, (0..count).map(|i| (i, before_b.clone())).collect());
+            let unchecked = unchecked_forms(&t, &(0..count).map(|i| (i, before_b.clone())).collect());
             assert_eq!((unchecked.len(), draws_forms(&t, &unchecked)), (count, drawn), "{text:?}");
         }
 
