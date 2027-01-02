@@ -10,7 +10,7 @@
 //! them from the one cache entry. A group that does not test the app names its targets one by one,
 //! and nothing of the app is built ([`Selection::with_app`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
@@ -137,6 +137,23 @@ fn checked(names: &[&str]) -> Result<(), String> {
     }
     let selections = selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>();
     shards::check_features(None, &members, &selections)
+}
+
+/// The names of the workspace crates that a build of the crates `built` compiles, with their own names.
+/// With `tests` it is a build of their tests, which also uses their dev-dependencies. `meta` is
+/// `cargo metadata`'s output.
+pub fn compiled<'a>(meta: &'a Value, built: &[&str], tests: bool) -> BTreeSet<&'a str> {
+    let packages = || meta["packages"].as_array().into_iter().flatten();
+    let named: HashMap<&str, &Value> = packages().filter_map(|p| Some((p["name"].as_str()?, p))).collect();
+    let mut reached = BTreeSet::new();
+    let mut open: Vec<&str> = named.keys().copied().filter(|name| built.contains(name)).collect();
+    while let Some(name) = open.pop() {
+        let Some(package) = named.get(name).filter(|_| reached.insert(name)) else { continue };
+        let dev = tests && built.contains(&name);
+        let used = package["dependencies"].as_array().into_iter().flatten().filter(|d| dev || d["kind"] != "dev");
+        open.extend(used.filter_map(|d| d["name"].as_str()));
+    }
+    reached
 }
 
 /// The workspace member [`APP`]; `meta` is `cargo metadata`'s output.
@@ -319,8 +336,6 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     const CI: &str = include_str!("../../.github/workflows/ci.yml");
@@ -357,21 +372,6 @@ mod tests {
         }
     }
 
-    /// The workspace crates that a build of the tests of `tested` compiles. A dev-dependency counts
-    /// only for the crates that are tested.
-    fn compiled<'a>(meta: &'a Value, tested: &'a [String]) -> BTreeSet<&'a str> {
-        let packages: BTreeMap<&str, &Value> = meta["packages"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p)).collect();
-        let mut reached: BTreeSet<&str> = BTreeSet::new();
-        let mut open: Vec<&str> = tested.iter().map(String::as_str).collect();
-        while let Some(name) = open.pop() {
-            let Some(package) = packages.get(name).filter(|_| reached.insert(name)) else { continue };
-            let dev = tested.iter().any(|t| t == name);
-            let used = package["dependencies"].as_array().unwrap().iter().filter(|d| dev || d["kind"] != "dev");
-            open.extend(used.filter_map(|d| d["name"].as_str()));
-        }
-        reached
-    }
-
     /// The jobs' build times depend on this: the unit tests of the two large crates build apart from
     /// their test crates, three of the groups do not wait for the library of vectorcraft-ui-egui, and
     /// one of the three does not wait for the library of vectorcraft-engine either.
@@ -379,11 +379,11 @@ mod tests {
     fn the_large_crates_have_groups_of_their_own_and_other_groups_do_not_compile_them() {
         let (meta, _) = real();
         let names = |group: &str| assigned(group).unwrap().into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let compiled = |group: &str| compiled(&meta, &names(group).iter().map(String::as_str).collect::<Vec<_>>(), true);
         assert_eq!((names("engine"), names("interface")), (vec!["vectorcraft-engine".to_owned()], vec!["vectorcraft-ui-egui".to_owned()]));
-        assert!(compiled(&meta, &names("interface-tests")).contains("vectorcraft-ui-egui"));
+        assert!(compiled("interface-tests").contains("vectorcraft-ui-egui"));
         for group in ["engine", "engine-tests", "formats"] {
-            let tested = names(group);
-            let compiled = compiled(&meta, &tested);
+            let compiled = compiled(group);
             assert!(compiled.contains("vectorcraft-doc") && !compiled.contains("vectorcraft-ui-egui"), "{group}: {compiled:?}");
             assert_eq!(compiled.contains("vectorcraft-engine"), group != "formats", "{group}: {compiled:?}");
         }
