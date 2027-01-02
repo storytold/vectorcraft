@@ -110,8 +110,9 @@ impl Code<'_> {
     }
 
     /// The translated texts that `span`, used at `at`, can be, each as its places: where it is translated, and then
-    /// where it is passed on. `span` is read as the value of the local that it names, as that argument of each call of
-    /// the function whose parameter it names, or as an expression. `way` is what has been followed up to here.
+    /// where it is passed on, which includes each use of a local or a parameter on the way and the parameter lists.
+    /// `span` is read as the value of the local that it names, as that argument of each call of the function whose
+    /// parameter it names, or as an expression. `way` is what has been followed up to here.
     fn translated(&self, span: Span, at: usize, way: &[Step]) -> Vec<Vec<usize>> {
         let (from, to) = unborrowed(self.m, span);
         let text = norm(&self.m[from..to]);
@@ -119,22 +120,36 @@ impl Code<'_> {
         let name = copies.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
         let bound = plain_local(name).then(|| binding(self.m, &self.all, name, at)).flatten();
         let value = match bound {
-            Some((_, Some(Source::Let(value)))) => Some(value),
-            Some((place, None)) => some_value(self.m, place, name),
+            Some((place, Some(Source::Let(value)))) => Some((place, value)),
+            Some((place, None)) => some_value(self.m, place, name).map(|value| (place, value)),
             _ => None,
         };
-        if let Some(value) = value.filter(|value| value.0 < at) {
-            return passed_on(self.translated(value, value.0, way), value.0);
+        if let Some((place, value)) = value.filter(|(_, value)| value.0 < at) {
+            return passed_on(self.translated(value, value.0, way), &[place, value.0, from]);
         }
         match bound {
             Some((_, Some(Source::Param(callee, index)))) if !way.contains(&(callee, Some(index))) => {
                 let way = [way, [(callee, Some(index))].as_slice()].concat();
                 let calls = calls_of(self.file, &self.all, callee).into_iter();
-                let given = calls.filter_map(|(call, arguments)| Some((call, *arguments.get(index)?)));
-                given.flat_map(|(call, text)| passed_on(self.translated(text, call, &way), call)).collect()
+                let given = calls.filter_map(|(call, arguments)| {
+                    let text = self.translated(*arguments.get(index)?, call, &way);
+                    // The order of the arguments decides which one the parameter gets.
+                    let starts = arguments.iter().map(|argument| skip_ws(self.m, argument.0));
+                    Some(passed_on(text, &[call].into_iter().chain(starts).collect::<Vec<_>>()))
+                });
+                let texts = given.flatten().collect();
+                passed_on(texts, &[self.parameter_lines(callee), vec![from]].concat())
             }
             _ => Some(self.in_expression((from, to), way)).filter(|places| !places.is_empty()).into_iter().collect(),
         }
+    }
+
+    /// A place in each line of the parameter list of `callee`: a change of any of them can give a parameter another
+    /// argument of the calls.
+    fn parameter_lines(&self, callee: usize) -> Vec<usize> {
+        let (open, close) = self.all[callee].list;
+        let starts = (open..close).filter(|&at| at == open || self.m[at - 1] == b'\n');
+        starts.map(|at| skip_ws(self.m, at)).filter(|&at| at < close).collect()
     }
 
     /// Where the expression `span` is translated, by itself or in the functions of the file that it calls.
@@ -168,8 +183,10 @@ impl Code<'_> {
         let (from, to) = code_of(self.m, own);
         let leaves =
             |&at: &usize| holder(&self.all, at) == Some(callee) && unnamed(self.m, &self.all, at).is_none() && !in_async_block(self.m, from, at);
-        let early = words(self.m, b"return", from, to).into_iter().filter(leaves).map(|at| return_value(self.m, at, to));
-        early.chain([(block_tail_start(self.m, from, to), to)]).flat_map(|value| self.translated(value, value.0, &way).concat()).collect()
+        let early = words(self.m, b"return", from, to).into_iter().filter(leaves).map(|at| (return_value(self.m, at, to), Some(at)));
+        let tail = ((block_tail_start(self.m, from, to), to), None);
+        let texts = early.chain([tail]).map(|(value, at)| passed_on(self.translated(value, value.0, &way), at.as_slice()));
+        texts.flat_map(|texts| texts.concat()).collect()
     }
 
     /// Whether the function or the closure returns a text. A closure that does not name its return type can return one.
@@ -187,10 +204,10 @@ impl Code<'_> {
     }
 }
 
-/// `texts` with `place`, which passes each of them on.
-fn passed_on(mut texts: Vec<Vec<usize>>, place: usize) -> Vec<Vec<usize>> {
+/// `texts` with the places `by`, which pass each of them on.
+fn passed_on(mut texts: Vec<Vec<usize>>, by: &[usize]) -> Vec<Vec<usize>> {
     for places in &mut texts {
-        places.push(place);
+        places.extend(by);
     }
     texts
 }
@@ -501,13 +518,151 @@ mod tests {
             "    crate::i18n::fmt(tl!(\"{name} is open\"), &[(\"name\", name)])\n",
             "}\n",
         );
-        for (src, lines) in
-            [(src, vec![2, 4]), (branches, vec![2, 3, 5]), (block, vec![2, 6, 9, 10]), (choices, vec![2, 4, 7]), (functions, vec![2, 4, 7, 10, 13])]
-        {
-            let hits = hits_in("crates/ui-egui/src/closed.rs", src);
-            assert_eq!(hits.len(), 1, "{src}");
-            let counting: Vec<usize> = (1..=src.lines().count()).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
-            assert_eq!(counting, lines, "{src}");
+        for (src, lines) in [
+            (src, vec![2, 4]),
+            (branches, vec![2, 3, 5]),
+            (block, vec![2, 6, 9, 10]),
+            (choices, vec![2, 4, 7]),
+            (functions, vec![2, 4, 6, 7, 10, 13]),
+        ] {
+            assert_eq!(counting(src), lines, "{src}");
         }
+    }
+
+    /// The lines of `src`, a file of the interface with one hit, whose change counts for the hit.
+    fn counting(src: &str) -> Vec<usize> {
+        let hits = hits_in("crates/ui-egui/src/closed.rs", src);
+        assert_eq!(hits.len(), 1, "{src}");
+        (1..=src.lines().count()).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect()
+    }
+
+    #[test]
+    fn a_change_of_the_line_that_uses_a_translated_local_counts() {
+        let early = concat!(
+            "fn close(app: &mut App) {\n",
+            "    app.status(label(app));\n",
+            "}\n",
+            "fn label(app: &App) -> String {\n",
+            "    let english = \"Ready\";\n",
+            "    let translated = tl!(\"No document\");\n",
+            "    if app.busy() {\n",
+            "        return translated.into();\n",
+            "    }\n",
+            "    english.into()\n",
+            "}\n",
+        );
+        let tail = concat!(
+            "fn close(app: &mut App) {\n",
+            "    app.status(label(app));\n",
+            "}\n",
+            "fn label(app: &App) -> &'static str {\n",
+            "    let english = \"Ready\";\n",
+            "    let translated = tl!(\"No document\");\n",
+            "    log(english);\n",
+            "    translated\n",
+            "}\n",
+        );
+        let optional = concat!(
+            "fn close(app: &mut App) {\n",
+            "    let refusal = first.then(|| tl!(\"No document\"));\n",
+            "    log(app);\n",
+            "    if let Some(reason) = refusal {\n",
+            "        app.status(\n",
+            "            reason,\n",
+            "        );\n",
+            "    }\n",
+            "}\n",
+        );
+        // The `return` is on another line than the translation.
+        let wrapped = concat!(
+            "fn close(app: &mut App) {\n",
+            "    app.status(label(app));\n",
+            "}\n",
+            "fn label(app: &App) -> String {\n",
+            "    if app.busy() {\n",
+            "        return crate::i18n::fmt(\n",
+            "            tl!(\"{name} is open\"),\n",
+            "            &[(\"name\", app.name())],\n",
+            "        );\n",
+            "    }\n",
+            "    \"Ready\".into()\n",
+            "}\n",
+        );
+        // The `let` is on another line than its value.
+        let bound = concat!(
+            "fn close(app: &mut App) {\n",
+            "    let reason =\n",
+            "        tl!(\"No document\");\n",
+            "    log(app);\n",
+            "    app.status(reason);\n",
+            "}\n",
+        );
+        for (src, lines) in [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7]), (bound, &[2, 3, 5])]
+        {
+            assert_eq!(counting(src), lines, "{src}");
+        }
+        for (src, english) in
+            [(early, early.replace("return translated", "return english")), (tail, tail.replace("    translated\n", "    english\n"))]
+        {
+            assert_ne!(src, english);
+            assert_eq!(lines_in(&english), [0; 0], "{english}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_parameters_that_a_translation_goes_through_counts() {
+        let function = concat!(
+            "fn tell(\n",
+            "    app: &mut App,\n",
+            "    then: &str,\n",
+            "    first: &str,\n",
+            ") {\n",
+            "    app.status(first);\n",
+            "}\n",
+            "fn close(app: &mut App) {\n",
+            "    tell(app, \"Ready\", tl!(\"No document\"));\n",
+            "}\n",
+        );
+        let closure = concat!(
+            "fn close(app: &mut App) {\n",
+            "    let tell = |\n",
+            "        then: &str,\n",
+            "        first: &str,\n",
+            "    | {\n",
+            "        app.status(first);\n",
+            "    };\n",
+            "    tell(\"Ready\", tl!(\"No document\"));\n",
+            "}\n",
+        );
+        let used = concat!(
+            "fn tell(app: &mut App, text: &str) {\n",
+            "    app.status(\n",
+            "        text,\n",
+            "    );\n",
+            "}\n",
+            "fn close(app: &mut App) {\n",
+            "    tell(app, tl!(\"No document\"));\n",
+            "}\n",
+        );
+        let arguments = concat!(
+            "fn tell(app: &mut App, first: &str, then: &str) {\n",
+            "    app.status(first);\n",
+            "}\n",
+            "fn close(app: &mut App) {\n",
+            "    tell(\n",
+            "        app,\n",
+            "        tl!(\"No document\"),\n",
+            "        \"Ready\",\n",
+            "    );\n",
+            "}\n",
+        );
+        for (src, lines) in
+            [(function, [1, 2, 3, 4, 6, 9].as_slice()), (closure, &[2, 3, 4, 6, 8]), (used, &[1, 2, 3, 7]), (arguments, &[1, 2, 5, 6, 7, 8])]
+        {
+            assert_eq!(counting(src), lines, "{src}");
+        }
+        let swapped = function.replace("    then: &str,\n    first: &str,\n", "    first: &str,\n    then: &str,\n");
+        assert_ne!(function, swapped);
+        assert_eq!(lines_in(&swapped), [0; 0]);
     }
 }
