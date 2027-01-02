@@ -30,7 +30,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, PaintUi, Politeness, Props as _, Show as _, ShowContainer as _, WrapWidth};
 use craft::ui::dialog::{
-    DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
+    DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field, whole_number,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::Row;
@@ -232,7 +232,11 @@ fn active(state: &GridState) -> (usize, usize) {
 /// Picks cell `to`; `false` when the sheet has no such cell or it is the blank one.
 fn select(state: &mut GridState, to: (usize, usize)) -> bool {
     let (Ok(row), Ok(column)) = (u32::try_from(to.0), u32::try_from(to.1)) else { return false };
-    with_space(|space| state.selection.select(CellAt::new(row, column), space))
+    with_space(|space| {
+        // The selection takes a column past the last one. It answers whether it changed, so the cell that is picked
+        // already gives `false` there.
+        column < space.column_count() && (state.selection.select(CellAt::new(row, column), space) || active(state) == to)
+    })
 }
 
 /// The sheet's cells from the `graph.setData` query: the series in the first row, each category's
@@ -349,15 +353,21 @@ fn paste_block(sheet: &mut Sheet, at: (usize, usize), text: &str) {
     }
 }
 
-/// Keeps what a field set on the sheet may hold within the sheet's size.
-fn limit(sheet: &mut Sheet) {
-    sheet.grid.truncate(MAX_ROWS);
-    for row in &mut sheet.grid {
-        row.truncate(MAX_COLS);
+/// Why `field` can't take `value` when it has more rows, columns or digits than the sheet can have. A value of another kind
+/// is left to the field's own check.
+fn past_the_sheet(field: &str, value: &Value) -> Option<String> {
+    let over = |n: &Value, most: u64| whole_number::<u64>(n).is_some_and(|n| n > most);
+    let number = |most: u64| over(value, most).then(|| format!("{}: it takes at most {most}", FieldRefusal::Rejects(value).message(field)));
+    let list = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    match field {
+        "width" => number(MAX_WIDTH),
+        "decimals" => number(MAX_DECIMALS),
+        "grid" => (list.len() > MAX_ROWS || list.iter().filter_map(Value::as_array).any(|row| row.len() > MAX_COLS))
+            .then(|| format!("`grid` takes at most {MAX_ROWS} rows and {MAX_COLS} columns")),
+        "widths" => (list.len() > MAX_COLS || list.iter().any(|n| over(n, MAX_WIDTH)))
+            .then(|| format!("`widths` takes at most {MAX_COLS} widths of at most {MAX_WIDTH} digits")),
+        _ => None,
     }
-    sheet.widths.truncate(MAX_COLS);
-    sheet.width = sheet.width.min(MAX_WIDTH);
-    sheet.decimals = sheet.decimals.map(|d| d.min(MAX_DECIMALS));
 }
 
 /// The entry box's text into its cell.
@@ -845,12 +855,15 @@ impl StackDialog for GraphDataDialog {
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let rejected = |value: &Value| FieldRefusal::Rejects(value).message(field);
+        if let Some(reason) = past_the_sheet(field, &value) {
+            return Err(reason);
+        }
         match field {
             "sel" => {
-                let at = value.as_array().and_then(|a| match a.as_slice() {
-                    [r, c] => Some((usize::try_from(r.as_u64()?).ok()?, usize::try_from(c.as_u64()?).ok()?)),
+                let at = match value.as_array().map(Vec::as_slice) {
+                    Some([r, c]) => whole_number(r).zip(whole_number(c)),
                     _ => None,
-                });
+                };
                 let at = at.ok_or_else(|| rejected(&value))?;
                 if !select(&mut self.state, at) {
                     return Err(rejected(&value));
@@ -859,10 +872,9 @@ impl StackDialog for GraphDataDialog {
                 load(&self.sheet, &self.state, &mut self.entry);
             }
             "entry" => self.entry.text = clean(value.as_str().ok_or_else(|| rejected(&value))?),
-            "width" => set_width(&mut self.sheet, value.as_u64().ok_or_else(|| rejected(&value))?),
+            "width" => set_width(&mut self.sheet, whole_number(&value).ok_or_else(|| rejected(&value))?),
             _ => {
                 set_serde_field(&mut self.sheet, field, value)?;
-                limit(&mut self.sheet);
                 load(&self.sheet, &self.state, &mut self.entry);
             }
         }
@@ -958,13 +970,49 @@ mod tests {
         assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
     }
 
-    /// A refused selection keeps the typed text out of the cells.
+    /// A refused selection keeps the picked cell, and keeps the typed text out of the cells.
     #[test]
     fn a_refused_selection_does_not_enter_the_typed_text() {
         let app = sheet_with_typed_text();
-        let grid = read(&app, |d| d.sheet.grid.clone());
-        assert!(set_field(&app, "sel", json!([4_294_967_296_u64, 0])).is_err());
-        assert_eq!(read(&app, |d| (d.entry.text.clone(), d.sheet.grid.clone())), ("typed".to_owned(), grid));
+        let held = || read(&app, |d| (active(&d.state), d.entry.text.clone(), d.sheet.grid.clone()));
+        let before = held();
+        assert_eq!(before.1, "typed");
+        let past = [json!([4_294_967_296_u64, 0]), json!([MAX_ROWS, 1]), json!([1, MAX_COLS])];
+        for cell in past.into_iter().chain([json!([0, 0]), json!([0.5, 1]), json!([1]), json!([1, 1, 1]), json!(1)]) {
+            assert_eq!(set_field(&app, "sel", cell.clone()), Err(FieldRefusal::Rejects(&cell).message("sel")));
+            assert_eq!(held(), before, "{cell}");
+        }
+    }
+
+    /// `sel` takes the cell that is picked already.
+    #[test]
+    fn the_picked_cell_can_be_picked_again() {
+        let app = sheet_with_typed_text();
+        for cell in [[1, 1], [1, 1], [2, 1]] {
+            assert_eq!(set_field(&app, "sel", json!(cell)), Ok(()), "{cell:?}");
+            assert_eq!(read(&app, |d| active(&d.state)), (cell[0], cell[1]));
+        }
+    }
+
+    /// The sheet takes as many rows and columns as a graph can have. It refuses more, and keeps its cells and widths.
+    #[test]
+    fn a_grid_or_widths_past_the_sheet_are_refused() {
+        let app = sheet_with_typed_text();
+        let before = read(&app, |d| d.sheet.clone());
+        let grid = format!("`grid` takes at most {MAX_ROWS} rows and {MAX_COLS} columns");
+        let widths = format!("`widths` takes at most {MAX_COLS} widths of at most {MAX_WIDTH} digits");
+        for (field, value, reason) in [
+            ("grid", json!([vec!["1"; MAX_COLS + 1]]), &grid),
+            ("grid", json!(vec![["1"]; MAX_ROWS + 1]), &grid),
+            ("widths", json!(vec![5; MAX_COLS + 1]), &widths),
+            ("widths", json!([null, MAX_WIDTH + 1]), &widths),
+        ] {
+            assert_eq!(set_field(&app, field, value), Err(reason.clone()));
+            assert_eq!(read(&app, |d| d.sheet.clone()), before, "{field}");
+        }
+        set_field(&app, "grid", json!([vec!["1"; MAX_COLS]])).unwrap();
+        set_field(&app, "widths", json!(vec![5; MAX_COLS])).unwrap();
+        assert_eq!(read(&app, |d| (d.sheet.grid[0].len(), d.sheet.widths.len())), (MAX_COLS, MAX_COLS));
     }
 
     #[test]

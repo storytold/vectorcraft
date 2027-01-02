@@ -41,7 +41,7 @@ use craft::behavior::{CancelReason, Mixed};
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, whole_number};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -258,11 +258,7 @@ fn target(app: &VectorcraftApp, id: u64, indices: &Value) -> Result<Resolved, St
     let st = app.session.active().and_then(|s| s.doc.node(NodeId(id))).and_then(|n| n.appearance.stroke()).ok_or(NONE)?;
     let points = st.profile.as_ref().map_or(&[][..], |p| &p.points[..]);
     let list = indices.as_array().filter(|a| !a.is_empty()).ok_or(NONE)?;
-    let mut picked = list
-        .iter()
-        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < points.len()))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(NONE)?;
+    let mut picked = list.iter().map(|v| whole_number::<usize>(v).filter(|i| *i < points.len())).collect::<Option<Vec<_>>>().ok_or(NONE)?;
     picked.sort_unstable();
     picked.dedup();
     // The other half of each discontinuous point, paired as `stroke.widthPoint.set` pairs them.
@@ -833,13 +829,13 @@ pub(crate) fn open_from_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Valu
 }
 
 fn open_with(app: &mut VectorcraftApp, p: &Value, select_on_change: bool) -> Result<Value, String> {
-    let id = p.get("id").and_then(Value::as_u64).ok_or("give the path `id`")?;
+    let id = p.get("id").and_then(whole_number).ok_or("give the path `id`")?;
     let active = app.session.active().ok_or("no document")?;
     let document = (active.uid, active.reverts);
     let id = vectorcraft_tools::distort::stroke_owner(&active.doc, NodeId(id)).0;
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
     let mut index = match p.get("index").filter(|v| !v.is_null()) {
-        Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or("no such width point")?),
+        Some(v) => Some(whole_number(v).ok_or("no such width point")?),
         None => None,
     };
     if ["index", "indices", "t"].iter().filter(|key| given(key)).count() > 1 {

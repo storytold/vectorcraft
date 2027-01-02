@@ -165,6 +165,23 @@ fn deleting_a_set_closes_its_batch_dialog() {
     assert!(is_open::<BatchDialog>(&app), "the Batch dialog of a kept set stays open");
 }
 
+/// `ui.batchDialog` opens Batch on the set and the action that indexes with a zero fraction name. An index with a
+/// fraction is an error and opens no dialog.
+#[test]
+fn batch_opens_on_indexes_with_a_zero_fraction() {
+    let mut app = app_with_sets();
+    let error = app.run("ui.batchDialog", json!({"set": 1.0, "action": 0.5})).unwrap_err();
+    assert_eq!(error, "`action` must be a whole number of 0 or more");
+    assert_eq!(open_kind(&app), None);
+
+    app.run("ui.batchDialog", json!({"set": 1.0, "action": 1.0})).unwrap();
+    assert!(is_open::<BatchDialog>(&app));
+    let fields = app.dialogs().unwrap().with(|host| host.open_dialogs().pop().unwrap().fields.unwrap());
+    assert_eq!(fields["set"], 1);
+    assert_eq!(fields["action"], 1);
+    assert_eq!(fields["actionName"], "Nudge Again");
+}
+
 /// Reset Actions on the built-in set as it comes still makes it current when no set is, and
 /// changes nothing once it is current.
 #[test]

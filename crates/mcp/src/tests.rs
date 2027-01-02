@@ -2163,6 +2163,8 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     let after_rect = |last: Value| json!({"events": [{"kind": "down", "x": 10, "y": 10}, {"kind": "drag", "x": 60, "y": 60}, {"kind": "up", "x": 60, "y": 60}, last]});
     for (method, params, key) in [
         ("ui.render", json!({"artboard": "0"}), "artboard"),
+        ("ui.render", json!({"artboard": 0.5}), "artboard"),
+        ("ui.render", json!({"artboard": 9_007_199_254_740_992.0}), "artboard"),
         ("ui.render", json!({"scale": "2"}), "scale"),
         ("ui.render", json!({"traceViews": 1}), "traceViews"),
         ("ui.screenshot", json!({"data": "yes", "path": "x.png"}), "data"),
@@ -2280,7 +2282,7 @@ fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
 
 /// `ui.render` draws the artboard's background color behind its art, without the color of another
 /// artboard that overlaps it, and leaves out the temporary layer of symbol editing: every pixel is
-/// a PNG export's.
+/// a PNG export's. The artboard's index can be written with a zero fraction.
 #[test]
 fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
     const RED: [u8; 3] = [255, 0, 0];
@@ -2300,13 +2302,14 @@ fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
         h.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
     }
     let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
-    let render = |h: &mut Headless, board: u32| pixels(&h.call("ui.render", json!({"artboard": board})).unwrap()["pngBase64"]);
-    let first = render(&mut h, 0);
+    let render = |h: &mut Headless, board: Value| pixels(&h.call("ui.render", json!({"artboard": board})).unwrap()["pngBase64"]);
+    let first = render(&mut h, json!(0));
     assert_eq!(first.get_pixel(2, 2).0, RED, "the first artboard's color");
     assert_eq!(first.get_pixel(10, 10).0, [0, 0, 0], "the instance over it");
     assert_eq!(first.get_pixel(45, 30).0, RED, "neither the editing layer nor the second artboard's color");
-    let second = render(&mut h, 1);
+    let second = render(&mut h, json!(1));
     assert_eq!(second.get_pixel(2, 2).0, BLUE, "the second artboard's color");
+    assert!(render(&mut h, json!(1.0)) == second, "the second artboard by an index with a zero fraction");
     for (board, drawn) in [(0, &first), (1, &second)] {
         let p = json!({"format": "png", "background": "white", "artboard": board});
         let exported = pixels(&h.session.execute("document.export", &p).unwrap()["dataBase64"]);

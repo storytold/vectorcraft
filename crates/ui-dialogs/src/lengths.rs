@@ -26,10 +26,19 @@ pub fn unit_kind(unit: Unit) -> UnitKind {
     }
 }
 
+/// The unit of a bare number in a field that shows `shown` while Numbers Without Units Are Points is on: points in a
+/// picas field. None where the number is in the field's own unit.
+pub fn bare_unit(shown: UnitKind) -> Option<UnitKind> {
+    (shown == UnitKind::Picas).then_some(UnitKind::Points)
+}
+
 /// `lengths` with `bare_points` (Numbers Without Units Are Points) applied: a bare number in a picas
 /// field counts as points.
 pub fn bare_points(lengths: LengthUnits, on: bool) -> LengthUnits {
-    if on && lengths.shown == UnitKind::Picas { lengths.bare_in(UnitKind::Points) } else { lengths }
+    match bare_unit(lengths.shown) {
+        Some(unit) if on => lengths.bare_in(unit),
+        _ => lengths,
+    }
 }
 
 /// Lengths stored in points and shown in `unit`, a bare number read as Numbers Without Units Are Points says.

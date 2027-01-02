@@ -699,6 +699,51 @@ fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
     }
 }
 
+/// A marker drag or an X field edit over paragraphs with the same indents records the marker's place on the ruler, as
+/// one over mixed indents does, so the action puts the marker there in paragraphs with other indents and list levels.
+/// The marker put at the same place again runs nothing.
+#[test]
+fn an_action_records_a_marker_position_over_paragraphs_with_the_same_indents() {
+    type Edit = fn(&mut VectorcraftApp);
+    fn type_marker(app: &mut VectorcraftApp, marker: RulerItem, position: f64) {
+        app.ui.tabs_panel.marker = Some(marker);
+        type_position(app, position);
+    }
+    let first_line = (json!({"typeSelection": true, "firstLinePosition": 70.0}), (10.0, 60.0), [(0.0, 70.0), (40.0, 30.0), (5.0, 29.0)]);
+    let left = (json!({"typeSelection": true, "leftIndentPosition": 60.0}), (60.0, -44.0), [(60.0, -60.0), (60.0, -28.0), (24.0, -19.0)]);
+    let moved = json!({"typeSelection": true, "leftIndentPosition": 50.0, "moveFirstLine": true});
+    let both = (moved, (50.0, 6.0), [(50.0, 0.0), (50.0, -8.0), (14.0, 0.0)]);
+    let drags: [Edit; 3] =
+        [|app| edit_ruler(app, |v| upper_to(v, 70.0)), |app| edit_ruler(app, |v| lower_to(v, 60.0)), |app| edit_ruler(app, |v| move_box(v, 40.0))];
+    let typed: [Edit; 2] = [|app| type_marker(app, RulerItem::FirstLine, 70.0), |app| type_marker(app, RulerItem::Hanging, 60.0)];
+    let cases = drags.into_iter().zip([first_line.clone(), left.clone(), both]).chain(typed.into_iter().zip([first_line, left]));
+    for (edit, (recorded, set, played)) in cases {
+        let (mut app, _, b) = mixed_indents_app();
+        let area = json!({"width": 300, "height": 100});
+        let c = app.run("text.create", json!({"x": 10, "y": 400, "text": "six\nseven", "area": area})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [c], "leftIndent": 10, "firstLineIndent": 6})).unwrap();
+        app.run("select.set", json!({"ids": [c]})).unwrap();
+        let (undo, start) = (undo_steps(&app), app.session.journal.len());
+        edit(&mut app);
+        assert_eq!(indents_of(&app, c), [set, set], "{recorded}");
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps, [("text.setFormat".to_string(), recorded.clone())]);
+        assert_eq!(undo_steps(&app), undo + 1);
+        let (node, para, span) = current_para(&app).unwrap();
+        let targets = indent_targets(&app, &node);
+        let ran = app.session.journal.len();
+        set_marker(&mut app, IndentMarker::Lower, set.0, &para, span, &targets, false);
+        set_marker(&mut app, IndentMarker::Upper, set.0 + set.1, &para, span, &targets, false);
+        assert_eq!((app.session.journal.len(), undo_steps(&app)), (ran, undo + 1), "{recorded}: the markers are there already");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.replay(&steps[0].0, &steps[0].1).unwrap();
+        assert_eq!(indents_of(&app, b), played, "{recorded}");
+        // A step that holds the indents themselves gives them to every paragraph.
+        app.session.replay("text.setFormat", &json!({"typeSelection": true, "leftIndent": 60.0, "firstLineIndent": -44.0})).unwrap();
+        assert_eq!(indents_of(&app, b), [(60.0, -44.0); 3]);
+    }
+}
+
 /// The X field of a selected indent marker sets the marker's absolute position: the first-line
 /// marker moves the first line alone, the left marker keeps the first line where it is.
 #[test]
@@ -710,6 +755,25 @@ fn selected_marker_position_field_sets_its_absolute_position() {
     app.ui.tabs_panel.marker = Some(RulerItem::Hanging);
     type_position(&mut app, 40.0);
     assert_eq!(indent_values(&app, 0), (40.0, 40.0));
+}
+
+/// An X typed back to where the marker started gives the paragraphs their indents back and adds no undo step.
+#[test]
+fn typing_the_starting_marker_position_clears_the_preview_without_undo() {
+    for (marker, original, moved) in [(RulerItem::FirstLine, 36.0, (24.0, 56.0)), (RulerItem::Hanging, 24.0, (80.0, -44.0))] {
+        let mut app = indent_app(24.0, 12.0);
+        app.ui.tabs_panel.marker = Some(marker);
+        let start = position_start(&mut app).unwrap();
+        let undo = undo_steps(&app);
+        let indents = |app: &VectorcraftApp| [indent_values(app, 0), indent_values(app, 1)];
+        let before = indents(&app);
+
+        preview_position(&mut app, &start, 80.0, Live::Dragging);
+        assert_eq!(indents(&app), [moved, moved]);
+        preview_position(&mut app, &start, original, Live::Released);
+        assert_eq!(indents(&app), before);
+        assert_eq!(undo_steps(&app), undo);
+    }
 }
 
 /// A ruler edit that changes no value sends nothing: no undo step, and the selection stays.

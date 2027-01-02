@@ -2199,7 +2199,7 @@ The older names below remain listed because existing workflows use them.
 | `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step; failures set `isError`. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
 | `list_documents` | No arguments. Returns `{documents: [{index, title, dirty}], activeIndex}` in the current session's tab order, using zero-based indices for `document.activate`. Titles are the displayed tab titles, not file paths. The list is empty and `activeIndex` is null when no documents are open. Read-only and available headless or connected to the desktop. Also available through the `document.list` command |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
-| `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
+| `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0), both also with a zero fraction such as `1.0`, and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
 | `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_inspect`'s `perf` gives timings in milliseconds. `frameMs` is the last presented UI pass, with plug-in event handlers, and `renderMs` and `fps` are the canvas render time and the frame rate. The other fields describe the main window's last finished frame: `inputMs` is the work before its passes (the menu refresh and the commands the frame before fired that its passes did not run, such as those of the in-window menus, buttons, the palette and a floating document window's keys), which `frameMs` leaves out; `dockMs` is the panel area in its last pass (`panel_docking::show`: the docked and floating panels and the canvas group); `canvasMs` is every document canvas drawn in its last pass, with each floating document window counted by its own last pass; `passes` counts its UI passes, `passesMs` adds up the time the UI took in each of them (input handling, layout, the commands of the main window's keys that ran in that pass, and the plug-in event handlers after the pass), discarded passes included, and `discardReasons` lists each request the UI made in those passes to discard a pass as `file:line reason`, a request that egui's pass limit denied included. A pass that dispatched a key press to its command, or a tool key's release or repeat that changed the tool, asks to discard itself with the reason `app commands ran`, also when the command then changed nothing, so that egui draws the pass again with the command's result; when egui's pass limit denies it, the next frame shows the result. A rerun that the interface framework asks for after the UI is counted in `passes` but is not listed. `inputRuns` counts the times the work before a frame ran since the app started, and `accesskit` says whether the frame's last pass built an accessibility tree. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
 
 `ui_inspect` (and the control channel's `ui.inspect`) also returns `pluginRuns`,
@@ -2589,7 +2589,8 @@ For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted
 `ui.dialog.set` returns an error for a value that a field cannot use, and every field keeps its value. A number outside
 its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
 "`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid. A color in Swatch Options, New Swatch,
-the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part.
+the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part. A field that
+takes a whole number also accepts it with a zero fraction, such as `4.0`.
 
 A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
 The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
@@ -12380,19 +12381,23 @@ already walks Image Trace. Short agent entry points:
   `effect.setParams` step gives an `angle` without `scribbleAngle: "clockwise"` or an `amount` without
   `puckerBloatAmount: "half"`, or has either word with an unknown value, also without an `angle` or `amount`. These
   are the values of the steps in the app, before saving converts them as described below: an applied `amount` of -100
-  is -200 in a file of a lower version. Older builds refuse version 15 files. Other files with a `paint.setFill`,
+  is -200 in a file of a lower version. Files with a `text.setFormat` step whose `leftIndentPosition` or
+  `firstLinePosition` is non-null use version 15 too. Older builds refuse version 15 files. Other files with a `paint.setFill`,
   `paint.lastColor`, `paint.sampleColor`,
   `transparency.set`, `library.use` or `swatch.library.add` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
-  the file. Other files with an
+  the file. Other files with a `paint.editGradient`, `attributes.set` or `object.setOverprint` step whose
+  `recordedTypePath` is true also use version 14. Steps with `typePaths: true` for named targets require version 14.
+  Other files with an
   `object.repeater.make` step whose `createMode` is non-null use version 13,
   so older builds refuse the file instead of filling another object. Other files with an `object.*` step whose `repeaterExtentDefault` (without
   `repeaterExtent`), `resizeChangesCount`, `resizeChangesCountDefault` or `data.geometry.resizeChangesCount` is non-null
   use version 12, so older builds refuse the file instead of ignoring the choice. Files with a Window menu step use
   version 12 too, and other files with a step whose `dialog` is true use version 11, so older builds refuse the file.
-  Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Versions 9, 10, 12, 13, 14 and 15 count excluded steps and steps inside `command.batch` or `action.batch`.
+  Other files with an `object.repeater.make` step whose `data` is non-null, or with a step of another command whose
+  `recordedTypePath` is true, use version 10. Other files with an `edit.clear` step that has `meshPoints`
+  use version 9. Versions 8, 9, 10, 12, 13, 14 and 15 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
-  top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
+  top object envelopes. Other files with a `paint.editGradient` step whose `typePath` is true use version 8 too. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
   version 5, files with Select Object steps and neither use version 4, files with stops and none
@@ -13410,10 +13415,10 @@ only the targets that have a Warp there, so that Warps of different styles are e
 that index with named targets and the `item` and `aligned` its caller gave. When `item` is omitted and a row is active,
 it sends the captured row edit above instead (`aligned: true` and `itemFallback: true`), whatever `aligned` its caller
 gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it keeps no row, and its OK runs
-`svgFilter.apply` on the selection with the filter's name. Opened with `index`, it also sends that index and the `item`
-and `aligned` its caller gave; with no `item`, `svgFilter.apply` reads the active row at OK. Opened without
-`index`, it sends the name alone, so a given `item` or `aligned` is not used. In an edit with `itemFallback: true`, a captured
-row's or a named row's, the
+`svgFilter.apply` on the selection with the filter's name and the `index`, `item` and `aligned` its caller gave. With
+no `index`, that adds the filter. With no `item`, `svgFilter.apply` reads the active row at OK. A dialog that adds an
+effect runs `effect.apply` with the `item` and `aligned` its caller gave. In an edit with
+`itemFallback: true`, a captured row's or a named row's, the
 matching effect can also be the effect with the same ID
 at the original index if that position fits between exact matches. The fallback only picks the row: a target whose
 row has neither an equal effect nor that same-ID effect is left out. With `aligned: true`, `effect.lightingPreset`
@@ -17991,10 +17996,11 @@ listed before Rasterize. The object's or group's own Transform effect without co
 `origin` of a filter on a path's fill or stroke moves with the path when that Transform effect has Transform Objects on
 and Scale Strokes & Effects or Transform Patterns on, and Scale Strokes & Effects scales its `scale`. The Transform
 effect of a group or layer that holds a path does the same, without copies, to the path's own filter and to the filter
-of each copy of the path. `ui.svgFilterDialog {}` opens Apply
-SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs; for
-a row shared by several selected objects whose appearances differ, OK runs `svgFilter.apply` with `aligned: true`.
-`ui.importSvgFilter {}` picks an SVG file and imports its filters.
+of each copy of the path. `ui.svgFilterDialog {index?, item?, aligned?}` opens Apply SVG Filter (New, Edit, Delete,
+Import…). With `index`, it edits the filter at that effect index. Without `index`, it adds a filter to the appearance
+row at `item`, or to the object's own effects when `item` is null. Omitting `item` uses the active Appearance row if
+there is one. Opened from the Appearance panel for a row shared by several selected objects whose appearances differ,
+its OK runs `svgFilter.apply` with `aligned: true`. `ui.importSvgFilter {}` picks an SVG file and imports its filters.
 
 The canvas, raster export, printing and PDF draw the filter with the object as its source graphic, its user space
 starting at `origin` (`[x, y]` in points, `[0, 0]` by default) with its units `scale` points (1 by default), its
@@ -22552,8 +22558,8 @@ Character Style Options interprets bare size, leading and baseline shift values 
 `document.switchUnits` (Cmd/Ctrl+Alt+Shift+U) sets the active document's units to the next unit in the order a
 right-click on a ruler lists them (Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters,
 Yards, Feet, then Points again), in one undo step, and replies `{units}`.
-With `numbersWithoutUnitsArePoints` on (the default), a bare `12` in a pica field means 12 pt. With it off, a bare
-`12` means 12 picas. Entries such as `2p6`, `1p`, and `12 mm` keep their explicit units. Fields in other units
+With `numbersWithoutUnitsArePoints` on (the default), a bare `12` in a pica field means 12 pt, in X, Y, W and H of the
+Transform panel, the Properties panel and the Control bar too. With it off, a bare `12` means 12 picas. Entries such as `2p6`, `1p`, and `12 mm` keep their explicit units. Fields in other units
 use their displayed unit for bare numbers. The Preferences dialog enables the option when a unit choice or
 workspace override uses picas.
 With `transformUnitSteps` on (Units › Smaller Steps for X, Y, W and H in Large Units, off by default), the step
@@ -31696,11 +31702,12 @@ level included. The first line stays where it is, or moves by as much with `move
 where the first line starts, whatever the left indent. An indent that would go past 1296 points either way stops there.
 The call fails and changes nothing when it gives `leftIndentPosition` with `leftIndent` or `firstLineIndent`,
 `firstLinePosition` with `firstLineIndent` or with `moveFirstLine: true`, or `moveFirstLine: true` without
-`leftIndentPosition`. The Tabs panel's indent markers use these positions when the paragraphs they move have indents or
-list levels of their own: a drag sends them inside a `command.batch` that names the undo step after the marker, and the
-X field previews `text.setFormat` itself. A recorded action therefore puts the marker at the same place in the
-paragraphs that are selected when it plays. An action recorded earlier with `paragraphIndents` still changes the
-paragraphs it names.
+`leftIndentPosition`. The left indent and first-line indent markers of the Tabs panel use these positions, so a recorded
+action puts the marker at the same place in the paragraphs that are selected when it plays. The right indent marker sends
+`rightIndent`. A drag of a marker sends `text.setFormat` itself when every paragraph gets the same new indent. Otherwise it
+sends it inside a `command.batch` that names the undo step after the marker. The X field previews `text.setFormat`
+itself. An action recorded earlier with `leftIndent` or `firstLineIndent` still gives the paragraphs those indents, and
+one with `paragraphIndents` still changes the paragraphs it names.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"ids":[12],"firstLinePosition":36}}}

@@ -30,7 +30,7 @@ use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
 use craft::theme::{ModelValues, Srgba};
-use craft::ui::dialog::{DialogId, DialogResult, DrawnColors, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DrawnColors, StackDialog, dialog_id, whole_number};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::requests::ColorRequest;
 use craft_geom::Point;
@@ -893,8 +893,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     let artboard = match p.get("artboard") {
         None | Some(Value::Null) => None,
         Some(v) => {
-            let index = v.as_u64().and_then(|i| usize::try_from(i).ok());
-            let found = index.and_then(|i| {
+            let found = whole_number::<usize>(v).and_then(|i| {
                 let st = app.session.active()?;
                 let board = st.doc.artboards.get(i)?;
                 Some((st.uid, st.reverts, board.id, board.color.unwrap_or(Color::WHITE)))

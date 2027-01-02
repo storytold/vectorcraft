@@ -111,8 +111,9 @@
 //! Color Groups list is shown), `groupAction` (`save`, `new` or `delete`: the list's buttons,
 //! checked as the field is set and run by the next frame, or by OK first). Setting `group` to a color group's name selects it in the list, and null
 //! selects none. Changing `colors`, a preserve flag or `limitTo` reduces the rows again (and drops
-//! `weights`). The controls `__sel` (the selected rows), `__seed` (Randomize's seed) and
-//! `__saveGroup` (the New Color Group menu's `all` or `prominent`) can be set too.
+//! `weights`). The controls `__sel` (the selected rows; an index past the rows selects nothing),
+//! `__seed` (Randomize's seed) and `__saveGroup` (the New Color Group menu's `all` or `prominent`)
+//! can be set too.
 
 pub(crate) mod edit_tab;
 #[cfg(test)]
@@ -135,7 +136,9 @@ use craft::ui::contract::{
     Bind, CanvasGesture, CollectionEvent, ColumnSpec, EditResponse, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _,
     ShowContainer as _, Trigger,
 };
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::dialog::{
+    DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id, read_json, whole_number,
+};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
@@ -236,15 +239,6 @@ impl Fields {
         Self { fields: fields.as_object().cloned().unwrap_or_default() }
     }
 
-    /// Field `k` as a number: a number as it is, a string as a length in points; `d` otherwise.
-    pub(crate) fn f64(&self, k: &str, d: f64) -> f64 {
-        match self.fields.get(k) {
-            Some(Value::Number(n)) => n.as_f64().unwrap_or(d),
-            Some(Value::String(s)) => vectorcraft_doc::Unit::Points.parse(s).unwrap_or(d),
-            _ => d,
-        }
-    }
-
     /// Field `k` as text: a string as it is, another value as JSON, empty when missing.
     pub(crate) fn str(&self, k: &str) -> String {
         match self.fields.get(k) {
@@ -309,6 +303,15 @@ impl Open {
     }
 }
 
+/// What `colors` of `ui.recolorDialog` gives: a count of new colors, or the list of colors to assign.
+fn given_colors(p: &Value) -> Result<(Option<u64>, Vec<Color>), String> {
+    let refused = || "`colors` must be a count of at least 1 or a list of colors".to_string();
+    match p.get("colors") {
+        Some(Value::Array(list)) => Ok((None, list.iter().map(color_value).collect::<Option<_>>().ok_or_else(refused)?)),
+        count => Ok((super::recolor_preset::count(count).map_err(|_| refused())?, vec![])),
+    }
+}
+
 /// Open Recolor Artwork (`ui.recolorDialog {colors?, library?, group?, preset?}`) on the selected
 /// art and, with `group`, on that colour group: art is reduced to as many rows as the group has
 /// colours, which become their new colours; without art the rows are the group's colours. `colors`
@@ -341,7 +344,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     // Colours alone (no art, no group) become a new colour group.
     let new_group = !art && group.is_none();
-    if new_group && !matches!(p.get("colors"), Some(Value::Array(cs)) if cs.iter().any(|c| color_value(c).is_some())) {
+    let (count, colors) = given_colors(p)?;
+    if new_group && colors.is_empty() {
         return Err("select artwork (or a colour group) to recolor".into());
     }
     let limit = library_param(app, p)?;
@@ -356,13 +360,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    let assign: Vec<Value> = match (&group_colors, p.get("colors")) {
-        (Some(cs), _) => cs.iter().map(key).collect(),
-        (None, Some(Value::Array(cs))) => cs.iter().filter_map(color_value).map(|c| key(&c)).collect(),
-        _ => vec![],
-    };
-    let count = match p.get("colors").and_then(Value::as_u64) {
-        Some(n) => json!(n.max(1)),
+    let assign: Vec<Value> = group_colors.unwrap_or(colors).iter().map(key).collect();
+    let count = match count {
+        Some(n) => json!(n),
         None if !assign.is_empty() => json!(assign.len()),
         None => Value::Null,
     };
@@ -1201,7 +1201,19 @@ fn in_group(row: &Value) -> bool {
 
 /// The seed for the next Randomize: one past the last, held at `u64::MAX`.
 fn next_seed(d: &Fields) -> u64 {
-    (d.f64("__seed", 0.0) as u64).saturating_add(1)
+    d.fields.get("__seed").and_then(Value::as_u64).unwrap_or(0).saturating_add(1)
+}
+
+/// `value` as the dialog holds `field`, or why the field can't take it. `colors` takes a count of at least 1 or null,
+/// `__sel` a list of row indices and `__seed` a whole number. They hold integers, which the rows and `recolor.apply` read.
+fn held_value(field: &str, value: Value) -> Result<Value, String> {
+    let refused = || FieldRefusal::Rejects(&value).message(field);
+    Ok(match field {
+        "colors" => json!(super::recolor_preset::count(Some(&value))?),
+        "__sel" => json!(read_json::<Vec<usize>>(&value).map_err(|_| refused())?),
+        "__seed" => json!(whole_number::<u64>(&value).ok_or_else(refused)?),
+        _ => value,
+    })
 }
 
 fn selection(d: &Fields) -> Vec<usize> {
@@ -2106,8 +2118,9 @@ impl RecolorDialog {
 
     /// `ui.dialog.set`: a field the dialog holds, `preview`, `groupAction` or one of the
     /// [`SETTABLE`] controls, as the dialog's own control sets it. A name no color group has, a
-    /// Color Groups button that can't run ([`check_group_action`]) and a `groupStorage` that is not a
-    /// bool are refused, and the dialog stays as it was.
+    /// Color Groups button that can't run ([`check_group_action`]), a `groupStorage` that is not a
+    /// bool and a number field that can't take the value ([`held_value`]) are refused, and the
+    /// dialog stays as it was.
     fn set_field(&mut self, field: &str, value: Value) -> Result<(), String> {
         let known =
             if field.starts_with("__") { SETTABLE.contains(&field) } else { self.fields.fields.contains_key(field) || UNSET_FIELDS.contains(&field) };
@@ -2120,6 +2133,7 @@ impl RecolorDialog {
             GROUP_STORAGE if !value.is_boolean() => return Err(format!("`{GROUP_STORAGE}` must be true or false")),
             _ => {}
         }
+        let value = held_value(field, value)?;
         // Visibility and display choices do not replace the color projection being dragged.
         // Keep its Cancel source while leaving those newer choices in effect.
         if !matches!(field, "preview" | FIND | "display") {
@@ -5837,6 +5851,38 @@ mod tests {
         rc.confirm().unwrap();
         assert_eq!(fill_hex(&rc, purple), "#ffff00");
         assert_eq!(undo_len(&rc.app()), undo + 1, "one undo step");
+    }
+
+    /// The count of Colors, the picked rows and Randomize's seed can be written with a zero fraction, and the dialog keeps
+    /// integers. A value that a field can't use is an error, and the open dialog keeps its fields.
+    #[test]
+    fn a_color_count_a_picked_row_and_a_seed_can_have_a_zero_fraction() {
+        let mut app = app(100);
+        square(&mut app, 10.0, "#ff0000");
+        square(&mut app, 40.0, "#0000ff");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"colors": 1.0}));
+        assert_eq!(rc.field("colors"), Some(json!(1)));
+        for colors in [json!(1.5), json!(0), json!(-1), json!("2"), json!(["#ff0000", "not a color"])] {
+            let refused = rc.app().run("ui.recolorDialog", json!({"colors": colors})).unwrap_err();
+            assert_eq!(refused, "`colors` must be a count of at least 1 or a list of colors", "{colors}");
+            assert_eq!(rc.field("colors"), Some(json!(1)), "{colors}");
+        }
+        rc.set("colors", json!(2.0)).unwrap();
+        rc.set("__sel", json!([1.0])).unwrap();
+        rc.set("__seed", json!(7.0)).unwrap();
+        for colors in [json!(1.5), json!(0), json!("2")] {
+            assert_eq!(rc.set("colors", colors), Err("`colors` must be a count of at least 1".into()));
+        }
+        for (field, value) in [("__sel", json!([0.5])), ("__sel", json!(0)), ("__seed", json!(1.5)), ("__seed", json!("7"))] {
+            assert_eq!(rc.set(field, value.clone()), Err(FieldRefusal::Rejects(&value).message(field)));
+        }
+        assert_eq!((rc.field("colors"), rc.field("__sel")), (Some(json!(2)), Some(json!([1]))));
+        assert_eq!(next_seed(&rc.fields()), 8);
+        rc.set("__seed", json!(u64::MAX - 1)).unwrap();
+        assert_eq!(next_seed(&rc.fields()), u64::MAX, "a large seed keeps every digit");
+        rc.set("colors", json!(null)).unwrap();
+        assert_eq!(rc.field("colors"), Some(Value::Null), "Auto");
     }
 
     /// A row that takes a new color takes the colors it shares with other rows, so the bar reads

@@ -4,6 +4,7 @@ use super::handlers::{
     screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
+use crate::headless::whole;
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
@@ -425,7 +426,7 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let max = max_side(a)?.unwrap_or(1024);
     let index = match a.get("artboard") {
         None => 0,
-        Some(v) => v.as_u64().ok_or("`artboard` must be a 0-based artboard index")?,
+        Some(v) => whole(v).ok_or("`artboard` must be a 0-based artboard index")?,
     };
     let trace_views = trace_views(a)?;
     let doc = b.call("document.inspect", json!({"depth":0}))?;

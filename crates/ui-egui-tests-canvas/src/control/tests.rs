@@ -253,6 +253,7 @@ fn render_takes_the_artboard_asked_for() {
         (json!({}), [64, 64]),
         (json!({"artboard": 0}), [64, 64]),
         (json!({"artboard": 1}), [96, 48]),
+        (json!({"artboard": 1.0}), [96, 48]),
         (json!({"artboard": 1, "scale": 0.5}), [48, 24]),
     ] {
         let r = request("ui.render", params.clone());
@@ -262,6 +263,7 @@ fn render_takes_the_artboard_asked_for() {
     assert!(request("ui.render", json!({"artboard": 2}))["error"].is_string());
     for (params, key) in [
         (json!({"artboard": "1"}), "artboard"),
+        (json!({"artboard": 0.5}), "artboard"),
         (json!({"artboard": -1}), "artboard"),
         (json!({"scale": "0.5"}), "scale"),
         (json!({"traceViews": 1}), "traceViews"),

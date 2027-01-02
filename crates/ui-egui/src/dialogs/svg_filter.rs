@@ -14,10 +14,11 @@
 //! The code of a filter longer than 64 KB names its pictures `picture-1`, `picture-2` and so on in place
 //! of their data URLs, which Save puts back.
 //!
-//! Fields: `selected` (a filter's name), `code` (the code being edited), `editing` (`""`, `"new"`
-//! or the name of the filter being edited), `__action` (the button pressed, run once by [`pump`]),
-//! `__list` (the filters listed, pushed by [`pump`]), and with an applied effect `__index`,
-//! `__item`, `__aligned` and `missing` (the name of a deleted filter the effect names).
+//! The dialog fields hold the selected filter name in `selected`, its draft code in `code`, and
+//! the name being edited, `"new"`, or `""` in `editing`. The [`pump`] runs the button press in
+//! `__action` once and publishes the filters in `__list`. The dialog holds an explicit appearance
+//! target in `__item` and `__aligned`. An applied effect also supplies `__index` and, if its filter
+//! was deleted, the filter's name in `missing`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -290,12 +291,13 @@ fn code_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
     shown.output
 }
 
-/// `ui.svgFilterDialog {index?, item?, aligned?}`: open Apply SVG Filter for the active document; with
-/// `index`, for the applied SVG filter at `index` of `item` (null: the object's effects; `aligned`: rows the
-/// selected objects share, as the Appearance panel lists them for a mixed selection): the
-/// document's filter of its name selected, or the default of its name when the effect draws with
-/// the default's code or with nothing; when neither has its name, the name shown above the list if
-/// the filter was deleted, or else its code open as a new filter.
+/// Opens Apply SVG Filter for the active document. The `item` field targets an appearance row,
+/// or the object's own effects when null. Omitting `item` uses the active Appearance row if there is one.
+/// With `aligned`, `item` and `index` are rows that the selected objects share, as the Appearance panel
+/// lists them for a mixed selection. With `index`, the dialog edits the applied filter at that effect
+/// index. It selects the document's filter of that name or the matching default. If the filter was
+/// deleted, the dialog shows its name above the list. If the effect carries custom code without a
+/// matching filter, the dialog opens its code as a new filter.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if p.get("aligned").is_some_and(|value| !value.is_boolean()) {
         return Err("`aligned` must be a boolean".into());
@@ -303,15 +305,16 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document open")?;
     let source = Arc::new(Opening { document: doc.uid, reverts: doc.reverts, pictures: Mutex::default() });
     let mut fields = json!({ "selected": "", "code": "", "editing": "", "__action": "" });
-    if let Some(k) = p.get("index").and_then(Value::as_u64) {
+    let item = super::effect::given_item(p)?;
+    if let Some(k) = crate::menus::opt_index(p, "index")? {
         let mut q = json!({});
-        for key in ["item", "aligned"] {
-            if let Some(v) = p.get(key) {
+        for (key, value) in [("item", item.as_ref()), ("aligned", p.get("aligned"))] {
+            if let Some(v) = value {
                 q[key] = v.clone();
             }
         }
         let applied = app.session.appearance_effect_target(&q).map(|(_, fx)| fx.to_vec()).unwrap_or_default();
-        let e = applied.get(k as usize).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).ok_or_else(|| format!("no SVG filter at index {k}"))?;
+        let e = applied.get(k).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).ok_or_else(|| format!("no SVG filter at index {k}"))?;
         let name = e.params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let xml = e.params.get("xml").and_then(Value::as_str).unwrap_or_default().to_string();
         let held = app.session.active().is_some_and(|st| st.doc.svg_filters.iter().any(|f| f.name == name));
@@ -329,13 +332,12 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             fields["editing"] = json!("new");
         }
         fields["__index"] = json!(k);
-        // As given: `null` is the object's own effects, and none is the active item's.
-        if let Some(item) = p.get("item") {
-            fields["__item"] = item.clone();
-        }
-        if let Some(aligned) = p.get("aligned") {
-            fields["__aligned"] = aligned.clone();
-        }
+    }
+    if let Some(item) = item {
+        fields["__item"] = item;
+    }
+    if let Some(aligned) = p.get("aligned") {
+        fields["__aligned"] = aligned.clone();
     }
     fields[LISTING] = listing(app);
     let pairs = fields.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), field_value(v.clone())));
@@ -363,8 +365,8 @@ fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
     ParamDialog::new(KIND, heading(), params).values(Bind::bound(fields)).ok_enabled(ok).ok_reason(Label::from(tl!("Select an SVG filter")))
 }
 
-/// OK: the selected filter to the selection, or in the applied effect's place. A default the
-/// document holds no copy of is copied into it in the same undo step.
+/// Applies the selected filter to its appearance target. An index replaces an applied effect.
+/// Applying a default filter also copies it into the document if needed, in the same undo step.
 fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
     let name = text(fields, SELECTED);
     if !filters(app).0.iter().any(|f| f.filter.name == name) {
@@ -373,10 +375,10 @@ fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String
     let mut p = json!({ "name": name });
     if let Some(k) = json_field(fields, "__index").and_then(|v| v.as_u64()) {
         p["index"] = json!(k);
-        for (key, field) in [("item", "__item"), ("aligned", "__aligned")] {
-            if let Some(v) = json_field(fields, field) {
-                p[key] = v;
-            }
+    }
+    for (key, field) in [("item", "__item"), ("aligned", "__aligned")] {
+        if let Some(v) = json_field(fields, field) {
+            p[key] = v;
         }
     }
     app.run("svgFilter.apply", p).map(|_| ())
@@ -733,6 +735,77 @@ mod tests {
         reopen(&mut app);
         assert_eq!(fields(&app)[EDITING], "new");
         assert!(fields(&app)[CODE].as_str().unwrap().contains("id=\"Kept\""));
+    }
+
+    /// A new filter goes to the object's own effects with `item: null`, to the row that `item` names, and to the active
+    /// Appearance row without `item`.
+    #[test]
+    fn adding_a_filter_uses_the_requested_appearance_target() {
+        for (command, opening) in [
+            ("ui.svgFilterDialog", json!({})),
+            ("ui.svgFilterDialog", json!({"index": null})),
+            ("effect.dialog", json!({"effect": "svg.filter"})),
+            ("effect.dialog", json!({"effect": "svg.filter", "index": null})),
+        ] {
+            for (item, target) in [(Some(Value::Null), None), (Some(json!(1.0)), Some(1)), (None, Some(0))] {
+                let mut app = app();
+                app.run("svgFilter.define", json!({"xml": SHIFT})).unwrap();
+                let id = vectorcraft_doc::NodeId(rect(&mut app));
+                app.run("paint.setFill", json!({"color": "#ffffff"})).unwrap();
+                app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+                app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+
+                let mut params = opening.clone();
+                if let Some(item) = item {
+                    params["item"] = item;
+                }
+                app.run(command, params).unwrap();
+                answer_dialog(&mut app, dialog_id(KIND), &[(SELECTED, json!("Shift"))], true);
+                assert_eq!(open_dialogs(&app).len(), 0);
+
+                let appearance = &app.session.doc().unwrap().doc.node(id).unwrap().appearance;
+                for index in [None, Some(0), Some(1)] {
+                    let effects = appearance.effects_at(index).unwrap();
+                    let names: Vec<_> = effects.iter().map(|effect| (effect.id.as_str(), effect.params["name"].as_str())).collect();
+                    let expected = [("svg.filter", Some("Shift"))];
+                    assert_eq!(
+                        names.as_slice(),
+                        if index == target { expected.as_slice() } else { &[] },
+                        "{command}: target {target:?}, stack {index:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A new filter goes to the fill that `item` names in each selected object, and with `aligned: true` only to that
+    /// fill of the first object and to those equal to it.
+    #[test]
+    fn a_new_filter_leaves_an_unequal_row_alone_only_with_aligned() {
+        for (command, opening) in [("ui.svgFilterDialog", json!({})), ("effect.dialog", json!({"effect": "svg.filter"}))] {
+            for aligned in [false, true] {
+                let mut app = app();
+                app.run("svgFilter.define", json!({"xml": SHIFT})).unwrap();
+                let [other, first] = [(); 2].map(|()| rect(&mut app));
+                for (node, color) in [(other, "#336699"), (first, "#ffffff")] {
+                    app.run("paint.setFill", json!({"ids": [node], "color": color})).unwrap();
+                }
+                app.run("select.set", json!({"ids": [first, other]})).unwrap();
+
+                let mut params = opening.clone();
+                params["item"] = json!(0);
+                params["aligned"] = json!(aligned);
+                app.run(command, params).unwrap();
+                answer_dialog(&mut app, dialog_id(KIND), &[(SELECTED, json!("Shift"))], true);
+
+                let doc = &app.session.doc().unwrap().doc;
+                let filters = [first, other].map(|node| {
+                    let node = doc.node(vectorcraft_doc::NodeId(node)).unwrap();
+                    node.appearance.effects_at(Some(0)).unwrap().len()
+                });
+                assert_eq!(filters, [1, usize::from(!aligned)], "{command}: aligned {aligned}");
+            }
+        }
     }
 
     #[test]

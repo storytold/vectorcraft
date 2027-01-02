@@ -54,7 +54,7 @@ use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Gap, LeastWidth, Pad, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
     Sizing, SpaceAction, SweepApply, SweepStep, ToggleColumn, announce,
 };
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, read_json};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::CellAlign;
@@ -548,8 +548,8 @@ fn document_folder(app: &VectorcraftApp, fields: &Map<String, Value>) -> Option<
 }
 
 /// Whether a field of [`SETTABLE`] accepts the given JSON value before applying it: a value of the field's type and, for a
-/// field with a list of values, one of them. `settings` maps writable screen format ids to objects or null.
-/// `counterStart`, `folders` and the preset name of `exportPreset` are checked where they are applied.
+/// field with a list of values, one of them. `settings` maps writable screen format ids to objects or null. `assets`,
+/// `layers`, `counterStart`, `folders` and the preset name of `exportPreset` are checked where they are applied.
 fn accepts_field_value(field: &str, value: &Value) -> bool {
     match field {
         "tab" => value.as_str().is_some_and(|tab| TABS.contains(&tab)),
@@ -562,7 +562,6 @@ fn accepts_field_value(field: &str, value: &Value) -> bool {
         "range" | "folder" | "prefix" | "name" | "exportPreset" | "__savePreset" => value.is_string(),
         "openLocation" | "documentFolder" | "subfolders" | "includeBleed" | "includeArtboardFill" | "artboardSize" => value.is_boolean(),
         "boards" => value.as_array().is_some_and(|boards| boards.iter().all(Value::is_boolean)),
-        "assets" | "layers" => value.as_array().is_some_and(|ids| ids.iter().all(Value::is_u64)),
         "formats" => value.as_array().is_some_and(|rows| rows.iter().all(is_format_row)),
         // A preset can hold null for a format, which stands for no settings.
         "settings" => value.as_object().is_some_and(|settings| {
@@ -2011,6 +2010,10 @@ impl StackDialog for ExportForScreensDialog {
                 return Err(FieldRefusal::Rejects(&value).message(field));
             };
             self.fields.insert(field.into(), counter);
+        } else if matches!(field, "assets" | "layers") {
+            // Kept as integers, which the tabs and the export read.
+            let ids: Vec<u64> = read_json(&value).map_err(|_| FieldRefusal::Rejects(&value).message(field))?;
+            self.fields.insert(field.into(), json!(ids));
         } else if field == "folders" {
             if !value.as_str().is_some_and(|mode| screen_extended::set_folders(&mut self.fields, mode)) {
                 return Err(FieldRefusal::Rejects(&value).message(field));

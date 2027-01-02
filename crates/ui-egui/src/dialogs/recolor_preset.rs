@@ -6,6 +6,7 @@
 //! Fields: `limitTo` (a library id, `"document"` for the document's swatches, `""` for None), as
 //! Recolor Artwork's.
 
+use craft::ui::dialog::whole_number;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
@@ -62,11 +63,11 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The preset's count of new colors: none for Color Library, else at least 1.
-fn count(v: Option<&Value>) -> Result<Option<u64>, String> {
+/// The count of new colors that `v` gives: none for null and for a missing value, else at least 1.
+pub(super) fn count(v: Option<&Value>) -> Result<Option<u64>, String> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(n) => n.as_u64().filter(|n| *n >= 1).map(Some).ok_or_else(|| "`colors` must be a count of at least 1".into()),
+        Some(n) => whole_number::<u64>(n).filter(|n| *n >= 1).map(Some).ok_or_else(|| "`colors` must be a count of at least 1".into()),
     }
 }
 
@@ -76,6 +77,20 @@ mod tests {
     use vectorcraft_engine::Session;
 
     use super::*;
+
+    /// A count written with a zero fraction reaches Recolor Artwork when the preset's OK opens it.
+    #[test]
+    fn recolor_preset_passes_a_whole_color_count_to_recolor_artwork() {
+        let mut app = super::super::tests::app();
+        let shape = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"ids": [shape["id"]], "color": "#ff0000"})).unwrap();
+        app.run("select.set", json!({"ids": [shape["id"]]})).unwrap();
+        app.run("ui.recolorDialog", json!({"preset": true, "colors": 2.0})).unwrap();
+
+        assert!(super::super::tests::confirm(&mut app));
+        assert!(app.color_dialogs.recolor.is_some());
+        assert_eq!(super::super::tests::fields(&app)["colors"], json!(2));
+    }
 
     #[test]
     fn recolor_preset_does_not_open_artwork_in_another_drawing() {

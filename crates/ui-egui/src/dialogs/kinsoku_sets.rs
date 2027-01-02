@@ -21,7 +21,7 @@ use std::borrow::Borrow;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, whole_number};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -230,10 +230,11 @@ impl KinsokuDialog {
         self.selected.min(count.saturating_sub(1))
     }
 
-    /// Fills the category fields from the set picked.
+    /// Keeps the selection within the list and fills the category fields from the selected set.
     fn load(&mut self) {
         let list = self.list();
-        let set = list.get(self.index(list.len()));
+        self.selected = self.index(list.len());
+        let set = list.get(self.selected);
         for (text, key) in self.cats.iter_mut().zip(CATEGORIES) {
             *text = set.map(|s| category_text(s, key)).unwrap_or_default();
         }
@@ -530,8 +531,9 @@ impl StackDialog for KinsokuDialog {
                 self.load();
             }
             "selected" => {
-                let i = value.as_u64().ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
-                self.pick(usize::try_from(i).unwrap_or(usize::MAX));
+                let rows = self.list().len().max(1);
+                let i = whole_number::<usize>(&value).filter(|i| *i < rows).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
+                self.pick(i);
             }
             "name" => {
                 let to = text_of(field, &value)?;

@@ -14,7 +14,7 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{
     Bind, CollectionEvent, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id, whole_number};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow};
@@ -637,7 +637,7 @@ impl StackDialog for FindFontDialog {
     fn set_json_field(&mut self, _ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         let refuse = || FieldRefusal::Rejects(&value).message(field);
         match field {
-            "selected" => self.selected = value.as_u64().map(|i| i as usize).filter(|i| *i < self.used.len()).ok_or_else(refuse)?,
+            "selected" => self.selected = whole_number::<usize>(&value).filter(|i| *i < self.used.len()).ok_or_else(refuse)?,
             "family" => self.family = value.as_str().ok_or_else(refuse)?.to_string(),
             "style" => self.style = value.as_str().ok_or_else(refuse)?.to_string(),
             "selectionOnly" => self.selection_only = value.as_bool().ok_or_else(refuse)?,

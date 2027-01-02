@@ -375,6 +375,39 @@ mod tests {
         assert_eq!(effects_of(&app, recoloured, Some(0)), other, "a fill in another colour is not the row that was named");
     }
 
+    /// A new effect goes to the fill that `item` names in each selected object. With `aligned: true`, it goes to that
+    /// fill of the first object and to the fills equal to it, and not to one in another color. Add New, answered to the
+    /// question about an effect that is there already, adds it to the same fills.
+    #[test]
+    fn a_new_effect_leaves_an_unequal_row_alone_only_with_aligned() {
+        for (aligned, asked) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = app();
+            let [recolored, equal, first] = [10, 80, 140].map(|x| rect(&mut app, x));
+            app.run("paint.setFill", json!({"ids": [recolored], "color": "#336699"})).unwrap();
+            if asked {
+                app.run("effect.apply", json!({"ids": [first, equal, recolored], "effect": "blur.gaussian", "item": 0})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [first, equal, recolored]})).unwrap();
+            let mut p = json!({"effect": "blur.gaussian", "item": 0});
+            if aligned {
+                p["aligned"] = json!(true);
+            }
+            let opened = app.run("effect.dialog", p).unwrap();
+            if asked {
+                assert_eq!(opened, json!({"pending": "effectExists"}));
+                let (ctx, question) = (app.ui_ctx().clone().unwrap(), id(&app));
+                app.dialogs().unwrap().with(|h| {
+                    h.set_json_field(&ctx, question, "choice", json!("alternate")).unwrap();
+                    assert!(h.confirm_by_id(&ctx, question));
+                });
+                effect_frame(&mut app);
+            }
+            ok(&mut app);
+            let added = [first, equal, recolored].map(|node| effects_of(&app, node, Some(0)).len() - usize::from(asked));
+            assert_eq!(added, [1, 1, usize::from(!aligned)], "aligned {aligned}, asked {asked}");
+        }
+    }
+
     /// Warp Options, opened from the Effect menu or for a named row, edits the Warp each object has at the index of
     /// the one it found, whatever its style, and not another effect that an object has there.
     #[test]

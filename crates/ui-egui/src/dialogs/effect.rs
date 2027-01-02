@@ -83,7 +83,8 @@ pub(crate) struct Open {
     read: Option<ReadEffects>,
     /// The item the command names: the edited effect's, or the one the caller gave.
     item: Option<Value>,
-    /// A shared row of a mixed selection: OK edits each object's own copy.
+    /// The caller named a row that the selected objects share: OK edits each object's own copy of it, or adds a new
+    /// effect to it there.
     aligned: bool,
     /// The values the command's absent keys stand for, as the rows show them: the stored ones for
     /// an edit, the effect's defaults for a new effect.
@@ -251,9 +252,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     check_target(app, id)?;
     // The list the effect goes to: `item` as given, else the active item's (the object's without
     // one). A new effect keeps `item` unresolved, so `effect.apply` targets each object as usual.
-    let given = p.get("item").cloned();
+    let given = given_item(p)?;
     let target = given.clone().unwrap_or_else(|| json!(app.session.appearance_item()));
-    let (edit_target, applied) = target_effects(app, p);
+    let (edit_target, applied) = target_effects(app, p, given.as_ref());
     let target = edit_target.get("item").cloned().unwrap_or(target);
     let mut open = Open {
         id: DialogId::NULL,
@@ -276,9 +277,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         recorded: RecordedColors::default(),
         off_art: false,
     };
-    match p.get("index").and_then(Value::as_u64) {
+    match crate::menus::opt_index(p, "index")? {
         Some(k) => {
-            let k = k as usize;
             let e = applied.get(k).ok_or_else(|| format!("no effect at index {k}"))?;
             if e.id != id {
                 return Err(format!("effect {k} is `{}`, not `{id}`", e.id));
@@ -301,7 +301,6 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
                     if super::warp_effect::is_warp(id) {
                         keep_warps_at(app, &mut open.edit_target, k);
                     } else {
-                        open.aligned = true;
                         open.edit_target["aligned"] = json!(true);
                         if open.edit_target["item"].is_u64() {
                             open.edit_target["itemFallback"] = json!(true);
@@ -435,11 +434,17 @@ pub(super) fn update_action_studio_effect(
     app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(outer) })).map(|_| ())
 }
 
+/// The `item` that `p` gives: an appearance row's index, or null for the object's own effects. None when `p` leaves it out.
+pub(super) fn given_item(p: &Value) -> Result<Option<Value>, String> {
+    let item = crate::menus::opt_index(p, "item")?;
+    Ok(p.get("item").map(|_| json!(item)))
+}
+
 /// The function returns target parameters and effects at `item` (an index or null).
 /// An omitted `item` uses the active row.
-fn target_effects(app: &VectorcraftApp, p: &Value) -> (Value, Vec<vectorcraft_doc::Effect>) {
+fn target_effects(app: &VectorcraftApp, p: &Value, item: Option<&Value>) -> (Value, Vec<vectorcraft_doc::Effect>) {
     let mut params = json!({"aligned": p.get("aligned").and_then(Value::as_bool).unwrap_or(false)});
-    if let Some(item) = p.get("item") {
+    if let Some(item) = item {
         params["item"] = item.clone();
     }
     app.session.appearance_effect_target(&params).map(|(target, effects)| (target, effects.to_vec())).unwrap_or_else(|| (json!({}), vec![]))
@@ -901,8 +906,8 @@ pub(crate) fn take_warp_style(id: &str, fields: &DialogFields, params: &mut Map<
 }
 
 /// The command an effect dialog's OK runs with `params`: `effect.setParams` on the applied effect `index` (found by
-/// `edit_target`; `aligned` edits each object's own copy of a shared row), else `effect.apply` of `effect` to `item`.
-/// `style` is the Warp style the user chose.
+/// `edit_target`), else `effect.apply` of `effect` to `item`. With `aligned`, it takes each object's own copy of a
+/// shared row. `style` is the Warp style the user chose.
 pub(super) fn command_for(
     effect: &str,
     item: Option<&Value>,
@@ -932,6 +937,9 @@ pub(super) fn command_for(
     let mut p = json!({"effect": effect, "params": params});
     if let Some(item) = item {
         p["item"] = item.clone();
+    }
+    if aligned {
+        p["aligned"] = json!(true);
     }
     ("effect.apply", p)
 }

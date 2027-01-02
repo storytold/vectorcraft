@@ -4,7 +4,7 @@
 
 use std::{ops::Range, sync::Arc};
 
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, whole_number};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
@@ -170,7 +170,7 @@ fn open_with_spacing(
 ) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
-        Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
+        Some(value) => Some(whole_number::<u64>(&value).ok_or("`__doc` must be a document id")?),
     };
     let fixed = match params.remove("__params") {
         Some(_) if command == "object.repeat.options" => {
@@ -1717,16 +1717,17 @@ mod tests {
         }
     }
 
-    /// The choices this dialog lists for Rasterize, Create Gradient Mesh and Repeat Options are the
-    /// values their commands take (#8020, #7991): each one runs, and every language with complete
+    /// A dialog scoped by an integer or zero-fraction document ID confirms only in its opening document.
     #[test]
     fn document_scoped_dialog_confirms_only_in_its_opening_document() {
-        for (scoped, switch) in [(true, false), (true, true), (false, true)] {
+        for (scoped, switch, float_id) in [(true, false, false), (true, true, false), (true, true, true), (false, true, false)] {
             let mut app = windowed();
             app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
             let mut params = json!({"x": 10, "y": 10, "width": 20, "height": 20}).as_object().unwrap().clone();
             if scoped {
-                params.insert("__doc".into(), json!(app.session.active().unwrap().uid));
+                let uid = app.session.active().unwrap().uid;
+                let document = if float_id { json!(uid as f64) } else { json!(uid) };
+                params.insert("__doc".into(), document);
             }
             open(&mut app, "shape.rectangle", "Rectangle", params).unwrap();
             pump(&mut app);
@@ -1754,6 +1755,21 @@ mod tests {
         }
     }
 
+    /// The document id can be written with a zero fraction: OK draws in that document.
+    #[test]
+    fn document_scoped_dialog_takes_an_id_with_a_zero_fraction() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let params = json!({"x": 10, "y": 10, "width": 20, "height": 20, "__doc": uid as f64}).as_object().unwrap().clone();
+        open(&mut app, "shape.rectangle", "Rectangle", params).unwrap();
+        pump(&mut app);
+        answer_ok(&mut app);
+        assert_eq!(app.session.active().unwrap().selection.objects.len(), 1, "the new rectangle is selected");
+    }
+
+    /// The choices this dialog lists for Rasterize, Create Gradient Mesh and Repeat Options are the
+    /// values their commands take (#8020, #7991): each one runs, and every language with complete
     /// menus has a row for each label.
     #[test]
     fn choice_fields_list_the_values_their_commands_take() {
