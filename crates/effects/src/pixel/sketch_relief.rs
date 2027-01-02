@@ -29,6 +29,22 @@ const LEVEL: f64 = 1.0 / 255.0;
 /// How far (points) from a pixel Note Paper and Plaster read the slope that shades it.
 pub(super) const NEAR: f64 = 1.0;
 
+/// How many pixels a softening looks across at any size: each of its three boxes can take a share of
+/// the pixel beside a pixel.
+pub(super) const SOFT_PIXELS: f64 = 3.0;
+
+/// How many pixels Bas Relief looks across at any size: two softenings, and the slope between them,
+/// which lies between the pixels on either side.
+pub(super) const RELIEF_PIXELS: f64 = 2.0 * SOFT_PIXELS + 1.0;
+
+/// How many pixels Note Paper looks across at any size: it reads the surface between the pixels
+/// around a place, and evens the surface in the same way.
+pub(super) const PAPER_PIXELS: f64 = 2.0;
+
+/// How many pixels Plaster looks across at any size: two softenings, the slope, and the pixels around
+/// the place that lights it.
+pub(super) const PLASTER_PIXELS: f64 = 2.0 * SOFT_PIXELS + 2.0;
+
 /// A gray `v` (0..1) at the coverage of `p`.
 pub(super) fn paint(p: &mut [u8; 4], v: f64) {
     let v = if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 1.0 };

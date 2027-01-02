@@ -58,7 +58,7 @@ pub(super) fn run(app: &mut VectorcraftApp, event: &ManagerEvent, current: &str)
             // The one above it takes its place ([Default] above the first saved one).
             Ok(rows(app).get(preset_manager::above(i, 1)).map(|row| row.name.clone()))
         }
-        ManagerAction::Import => preset_manager::import(app, KEY, "print.presets.import", "Print presets", PRESET_EXTS),
+        ManagerAction::Import => preset_manager::import(app, KEY, "print.presets.import", "print presets", "Print presets", PRESET_EXTS),
         ManagerAction::Export => preset_manager::export(app, "print.presets.export", PRESET_FORMAT, current),
     }
 }

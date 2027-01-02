@@ -201,7 +201,8 @@ fn an_import_shows_the_unknown_options_of_the_file() {
     pump(&mut app, &ctx);
 
     assert_eq!(selected(&app, flattener_presets::KEY), Some(json!("Press")));
-    assert!(app.ui.status.contains("`overprintMode`"), "{}", app.ui.status);
+    let status = &app.ui.status;
+    assert!(status.contains("Press") && status.contains("`overprintMode`"), "{status}");
 }
 
 /// Selecting the same preset while a rename is queued keeps later edits on the renamed preset.

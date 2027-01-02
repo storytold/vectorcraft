@@ -515,6 +515,9 @@ fn filters_carry_colors_as_far_as_the_art_beside_them_changes_them() {
     let bounds = Rect::new(0.0, 0.0, w as f64, h as f64);
     for (id, params) in [
         ("artistic.smudgeStick", json!({"intensity": 0})),
+        ("artistic.smudgeStick", json!({"intensity": 10})),
+        ("artistic.filmGrain", json!({"intensity": 10})),
+        ("brushStrokes.darkStrokes", json!({})),
         ("artistic.sponge", json!({})),
         ("artistic.paintDaubs", json!({})),
         ("artistic.paletteKnife", json!({})),
@@ -555,12 +558,52 @@ fn the_distance_of_carried_colors_follows_the_raster_grid() {
     let carries = |id: &str, line: f64| fx(id, json!({})).carries(b, line);
     assert!((carries("pixelate.colorHalftone", 2.0) - 2.0 * carries("pixelate.colorHalftone", 1.0)).abs() < 1e-9);
     assert_eq!((carries("video.deinterlace", 1.0), carries("video.deinterlace", 3.0)), (2.0, 6.0));
-    for id in ["pixelate.mezzotint", "artistic.filmGrain", "texture.grain", "texture.texturizer", "video.ntscColors"] {
+    for id in ["pixelate.mezzotint", "texture.grain", "texture.texturizer", "video.ntscColors"] {
         assert_eq!(carries(id, 1.0), 0.0, "{id}");
     }
     // The whole object's pieces and tones decide these.
-    for id in ["artistic.cutout", "artistic.fresco", "artistic.watercolor", "sketch.chrome"] {
+    for id in ["artistic.cutout", "artistic.fresco", "artistic.watercolor", "sketch.chrome", "brushStrokes.inkOutlines", "brushStrokes.sumiE"] {
         assert_eq!(carries(id, 1.0), 100.0, "{id}");
+    }
+    // Intensity lightens a share of the object's tones.
+    let lightened = |id: &str, intensity: f64| fx(id, json!({"intensity": intensity})).carries(b, 1.0);
+    assert_eq!([0.0, 1.0].map(|i| lightened("artistic.filmGrain", i)), [0.0, 100.0]);
+    let near = lightened("artistic.smudgeStick", 0.0);
+    assert!(near > 0.0 && near < 50.0, "{near}");
+    assert_eq!(lightened("artistic.smudgeStick", 1.0), 100.0);
+}
+
+/// In pixels five points wide the slopes and the softenings of the Sketch filters read the pixels beside
+/// a pixel, and the distance that the filter names holds them.
+#[test]
+fn the_distance_of_carried_colors_holds_the_pixels_beside_a_wide_one() {
+    let (w, h, px) = (40, 20, 5.0);
+    let bounds = Rect::new(0.0, 0.0, px * w as f64, px * h as f64);
+    let wide = PixelSpace {
+        to_doc: Affine::scale(px),
+        px,
+        center: bounds.center(),
+        size: bounds.size().to_vec2(),
+        extent: 0.5 * bounds.width().hypot(bounds.height()),
+        ..space(w, h)
+    };
+    for (id, params) in
+        [("sketch.basRelief", json!({"detail": 15, "smoothness": 1})), ("sketch.notePaper", json!({})), ("sketch.plaster", json!({"smoothness": 1}))]
+    {
+        let effect = fx(id, params);
+        // Gray rows, black and white by turns in the column beside the right half in one of the two.
+        let drawn = |beside: [u8; 2]| {
+            let mut out = image(w, h, |x, y| grey(if x + 1 == w / 2 { beside[y / 4 % 2] } else { 40 + 160 * (y / 4 % 2) as u8 }));
+            effect.apply(&mut out, w, h, &wide);
+            out
+        };
+        let (one, other) = (drawn([0, 255]), drawn([255, 0]));
+        let changed = (w / 2..w).filter(|x| (0..h).any(|y| at(&one, w, *x, y) != at(&other, w, *x, y))).max();
+        // From the middle of the last pixel that changes to the column.
+        let far = px * (changed.map_or(0, |x| x + 1 - w / 2) as f64 - 0.5);
+        let carries = RasterFx::Pixel(effect.clone()).carries_on(bounds, crate::PixelGrid { px, line: 1.0 });
+        assert!(far > 0.0, "{id}: the column changes the pixels beside it");
+        assert!(far <= carries, "{id} changes pixels {far} points away and says {carries}");
     }
 }
 

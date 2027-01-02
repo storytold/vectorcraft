@@ -807,6 +807,7 @@ impl PixelFx {
     /// ([`Self::outset`]), or within the object's shape. The filters that take their colors or tones
     /// from all of the object carry them across it.
     pub fn carries(&self, bounds: Rect, line: f64) -> f64 {
+        let whole = bounds.width().max(bounds.height()).max(0.0);
         match *self {
             PixelFx::RadialBlur { amount, zoom: false, center, .. } => {
                 let (far, _) = blur::center_reach(bounds, center);
@@ -815,9 +816,11 @@ impl PixelFx {
             PixelFx::RadialBlur { zoom: true, .. } | PixelFx::Svg(_) => self.outset(bounds),
             // The flat colors of Cutout's pieces, the tones that Fresco and Watercolor spread by how much
             // of the object has them, and the places that Chrome mirrors.
-            PixelFx::Cutout { .. } | PixelFx::Fresco { .. } | PixelFx::Watercolor { .. } | PixelFx::Chrome { .. } => {
-                bounds.width().max(bounds.height()).max(0.0)
-            }
+            PixelFx::Cutout { .. } | PixelFx::Fresco { .. } | PixelFx::Watercolor { .. } | PixelFx::Chrome { .. } => whole,
+            // The tones that turn black and white, or that Intensity lightens, depend on how much of the
+            // object has them.
+            PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => whole,
+            PixelFx::SmudgeStick { intensity, .. } | PixelFx::FilmGrain { intensity, .. } if intensity > 0.0 => whole,
             PixelFx::SmudgeStick { stroke, .. } => paint::smudge_reach(stroke),
             PixelFx::BasRelief { detail, smoothness, .. } => sketch_relief::relief_carry(detail, smoothness),
             PixelFx::NotePaper { .. } => sketch_relief::NEAR,
@@ -833,9 +836,6 @@ impl PixelFx {
             PixelFx::Reticulation { .. } => sketch::reticulation_carry(),
             PixelFx::Charcoal { thickness, detail, .. } => sketch_ink::charcoal_carry(thickness, detail),
             PixelFx::Photocopy { detail, .. } => 3.0 * sketch_ink::copy_surroundings(detail),
-            PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
-            PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
-            PixelFx::SumiE { width, pressure, .. } => brushstrokes::sumi_carry(width, pressure),
             // Without depth there are neither cracks nor relief.
             PixelFx::Craquelure { depth, .. } if depth <= 0.0 => 0.0,
             PixelFx::AccentedEdges { .. }
@@ -993,8 +993,9 @@ impl PixelFx {
     /// of the Sketch filters are pixels where a pixel is wider than a point, as in a view zoomed out.
     /// Glowing Edges' lines read a further pixel in part, and Glass, Ocean Ripple, Crystallize,
     /// Pointillize, Stained Glass and Patchwork take the pixel that holds a point, whose center lies up
-    /// to half a pixel farther each way. Glowing Edges and Diffuse Glow work on tones that the coverage
-    /// a few pixels away decides ([`paper::TONE_PIXELS`]).
+    /// to half a pixel farther each way. The softenings and slopes of the other Sketch filters take in
+    /// the pixels beside a pixel ([`sketch_relief::SOFT_PIXELS`]). Glowing Edges and Diffuse Glow work on
+    /// tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
     pub fn pixels_around(&self) -> f64 {
         match *self {
             PixelFx::Crystallize { .. } | PixelFx::Pointillize { .. } | PixelFx::StainedGlass { .. } | PixelFx::Patchwork { .. } => {
@@ -1004,6 +1005,14 @@ impl PixelFx {
             PixelFx::DiffuseGlow { glow, .. } if glow > 0.0 => paper::TONE_PIXELS,
             PixelFx::Glass { distortion, .. } if distortion > 0.0 => std::f64::consts::FRAC_1_SQRT_2,
             PixelFx::OceanRipple { magnitude, .. } if magnitude > 0.0 => std::f64::consts::FRAC_1_SQRT_2,
+            PixelFx::BasRelief { .. } => sketch_relief::RELIEF_PIXELS,
+            PixelFx::NotePaper { .. } => sketch_relief::PAPER_PIXELS,
+            PixelFx::Plaster { .. } => sketch_relief::PLASTER_PIXELS,
+            PixelFx::TornEdges { .. }
+            | PixelFx::HalftonePattern { .. }
+            | PixelFx::ConteCrayon { .. }
+            | PixelFx::GraphicPen { .. }
+            | PixelFx::Photocopy { .. } => sketch_relief::SOFT_PIXELS,
             PixelFx::Reticulation { .. } => sketch::MEDIAN_MARKS,
             // The tones spread by a mark before the strokes are drawn.
             PixelFx::ChalkCharcoal { .. } => 1.0 + sketch::MARKS_AROUND,
