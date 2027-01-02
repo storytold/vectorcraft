@@ -695,6 +695,7 @@ fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity_in_a_group_with_
     use vectorcraft_render::effects::new_effect;
 
     let transform = || Some(new_effect("distort.transform", &json!({"moveH": 5})).unwrap());
+    let copy = || Some(new_effect("distort.transform", &json!({"moveH": 5, "copies": 1})).unwrap());
     let shadow = || Some(new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5, "blur": 2})).unwrap());
     let warp = || Some(new_effect("warp.arc", &json!({"bend": 10})).unwrap());
     for (case, opacity, effect, want) in [
@@ -703,6 +704,7 @@ fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity_in_a_group_with_
         ("a group in a group with a Transform", 1.0, transform(), 1),
         ("a group in a group with a Transform", 0.0, transform(), 0),
         ("a knockout group with a Transform", 0.0, transform(), 1),
+        ("a group with a Transform that makes a copy", 0.0, copy(), 1),
         ("a group with a shadow", 0.0, shadow(), 0),
         ("a group with a Warp", 0.0, warp(), 1),
         ("a group with a fill", 0.0, None, 1),
