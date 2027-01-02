@@ -8393,6 +8393,47 @@ fn a_marquee_searches_nearby_edges_of_a_long_mask() {
     assert!(work > 0 && work < 3000, "{work} box and winding checks");
 }
 
+/// A search of the boxes stops when its steps run out or when its caller has enough.
+#[test]
+fn a_search_of_boxes_stops_at_its_limit() {
+    let row = (0..100u32).map(|i| (Rect::new(f64::from(i), 0.0, f64::from(i) + 0.5, 1.0), i)).collect();
+    let index = BoxIndex::new(row).unwrap();
+    let search = |rect: Rect, mut steps: usize, most: usize| {
+        let mut found = Vec::new();
+        let ended = index.visit_within(rect, &mut steps, &mut |&i| {
+            found.push(i);
+            found.len() < most
+        });
+        found.sort_unstable();
+        (ended, found)
+    };
+    let all = Rect::new(0.0, 0.0, 100.0, 1.0);
+    assert_eq!(search(all, 1000, 1000), (true, (0..100).collect::<Vec<u32>>()));
+    assert_eq!(search(Rect::new(41.0, 0.0, 42.0, 1.0), 1000, 1000), (true, vec![41, 42]));
+    assert_eq!(search(all, 1000, 3).1.len(), 3);
+    let (ended, found) = search(all, 10, 1000);
+    assert!(!ended && !found.is_empty() && found.len() < 100, "{} found in ten steps", found.len());
+}
+
+/// Boxes without a height, or without a width, are halved along the line they lie on. A search for one of 1024 looks at
+/// both halves of seven parts and at the eight boxes of the last one.
+#[test]
+fn boxes_on_one_line_are_halved_along_it() {
+    for across in [true, false] {
+        let place = |i: u32| {
+            let at = f64::from(i * 7 % 1024);
+            if across { Rect::new(at, 3.0, at + 0.5, 3.0) } else { Rect::new(3.0, at, 3.0, at + 0.5) }
+        };
+        let index = BoxIndex::new((0..1024).map(|i| (place(i), i)).collect()).unwrap();
+        MARQUEE_REGION_WORK.set(0);
+        let mut found = vec![];
+        index.visit(place(100), &mut |&i| found.push(i));
+        assert_eq!(found, [100]);
+        let work = MARQUEE_REGION_WORK.get();
+        assert!(work > 0 && work < 60, "boxes side by side: {across}, {work} looked at");
+    }
+}
+
 /// Offscreen and empty paths skip mask work; candidates in one query share a boundary build.
 #[test]
 fn clipped_marquee_culls_paths_before_building_shared_boundaries() {

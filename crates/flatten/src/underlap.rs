@@ -284,7 +284,7 @@ impl SharedPixels {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Point, SubPath, Vec2};
+    use craft_geom::{Anchor, Point, SubPath, Vec2};
 
     use super::*;
 
@@ -441,10 +441,12 @@ mod tests {
         }
     }
 
-    fn with_hole(outer: PathData, hole: &PathData) -> PathData {
+    /// `outer` with the outline `hole` cut out of it.
+    fn with_hole(mut outer: PathData, hole: &PathData) -> PathData {
         let mut turned = hole.clone();
         turned.reverse();
-        PathData::new(outer.subpaths.into_iter().chain(turned.subpaths).collect())
+        outer.subpaths.extend(turned.subpaths);
+        outer
     }
 
     /// A hole whose sides meet under the region that fills it is gone, with its anchors. One that is
@@ -779,6 +781,79 @@ mod tests {
         assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
     }
 
+    /// A gentle curve 40 points wide, and the direction across it.
+    fn arch(t: f64) -> (Point, Vec2) {
+        let (x, y) = (40.0 * t, 3.0 * t * (1.0 - t));
+        let slope = 3.0 * (1.0 - 2.0 * t) / 40.0;
+        (Point::new(x, y), Vec2::new(-slope, 1.0) / slope.hypot(1.0))
+    }
+
+    /// The area between two copies of the part `t` of [`arch`], moved up by `up.0` and `up.1`.
+    fn step(t: (f64, f64), up: (f64, f64)) -> PathData {
+        let [from, to] = [t.0, t.1].map(|t| arch(t).0);
+        let tangent = |t: f64| Vec2::new(40.0, 3.0 * (1.0 - 2.0 * t)) * ((to.x - from.x) / 120.0);
+        let (after, before) = (from + tangent(t.0), to - tangent(t.1));
+        let [low, high] = [up.0, up.1].map(|y| Vec2::new(0.0, y));
+        PathData::single(SubPath::new(
+            vec![
+                Anchor::with_handles(from + low, from + low, after + low),
+                Anchor::with_handles(to + low, before + low, to + low),
+                Anchor::with_handles(to + high, to + high, before + high),
+                Anchor::with_handles(from + high, after + high, from + high),
+            ],
+            true,
+        ))
+    }
+
+    /// The steps of a blend go a point under those after them, and less where the last one ends before
+    /// that. Beside an opaque object that touches the last step, all of them go a point.
+    #[test]
+    fn the_steps_of_a_blend_go_under_the_ones_after_them() {
+        let mut regions: Vec<_> = (0..5).map(|i| step((0.0, 1.0), (0.4 * f64::from(i), 0.4 * f64::from(i + 1)))).collect();
+        regions.push(step((0.25, 0.5), (2.0, 5.0)));
+        let mut areas = Areas::new(regions.iter().map(|path| (path, 0)), 0, INSIDE);
+        for (k, free) in [1.0, 0.95, 0.55, 0.15, 0.0].into_iter().enumerate() {
+            let wide = areas.extended(k, &regions[k], &mut { MAX_WORK }).unwrap();
+            for (t, depth) in [(0.375, 1.0), (0.12, free), (0.8, free)] {
+                let (p, out) = arch(t);
+                let at = |away: f64| p + Vec2::new(0.0, 0.4 * (k + 1) as f64) + out * away;
+                let [inside, outside] = [at(depth - 0.04), at(depth + 0.04)];
+                assert!(holds(&wide, inside.x, inside.y) && !holds(&wide, outside.x, outside.y), "step {k} at {t} goes {depth} points");
+            }
+        }
+    }
+
+    /// Each of 400 slanted steps of a blend takes about as much work as each of 100 does, although the bounds of
+    /// all of them overlap. The last ones have too little over them to go under it.
+    #[test]
+    fn the_steps_of_a_long_blend_take_work_in_proportion() {
+        let side = |i: i32| (0..=100).map(move |k| 2.0 * f64::from(k)).map(move |y| Point::new(0.5 * f64::from(i) + y, y));
+        let slanted = |i: i32| PathData::single(SubPath::polyline(&side(i).chain(side(i + 1).rev()).collect::<Vec<_>>(), true));
+        let work_for = |n: i32| {
+            let regions: Vec<_> = (0..n).map(slanted).collect();
+            let mut areas = Areas::new(regions.iter().map(|path| (path, 0)), 0, INSIDE);
+            let mut work = MAX_WORK;
+            let found = regions.iter().enumerate().filter(|(k, path)| areas.extended(*k, path, &mut work).is_some()).count();
+            assert!(found >= regions.len() - 4, "{found} of {n} steps go under others");
+            (MAX_WORK - work) / regions.len()
+        };
+        let (few, many) = (work_for(100), work_for(400));
+        assert!(4 * many < 5 * few, "{few} for each of 100, {many} for each of 400");
+    }
+
+    /// A rectangle of `size` points with the outlines `holes` cut out of it.
+    fn around<'a>(size: f64, holes: impl IntoIterator<Item = &'a PathData>) -> PathData {
+        holes.into_iter().fold(rect(0.0, 0.0, size, size), with_hole)
+    }
+
+    /// `back` extended under `over`, and the work that takes.
+    fn under(back: &PathData, over: &[PathData]) -> (PathData, usize) {
+        let mut areas = Areas::new([back].into_iter().chain(over).map(|path| (path, 0)), 1, INSIDE);
+        let mut work = MAX_WORK;
+        let wide = areas.extended(0, back, &mut work).unwrap();
+        (wide, MAX_WORK - work)
+    }
+
     /// What a region with many small ones on it takes grows with their number: neither its lines nor
     /// the regions on it are compared with every stretch of its edges.
     #[test]
@@ -786,23 +861,76 @@ mod tests {
         let work_for = |n: i32| {
             let dots: Vec<_> = (0..n * n)
                 .map(|i| (4.0 * f64::from(i % n) + 2.0, 4.0 * f64::from(i / n) + 2.0))
-                .map(|(x, y)| shapes::ellipse(Rect::new(x - 1.0, y - 1.0, x + 1.0, y + 1.0)))
+                .map(|(x, y)| shapes::ellipse(Rect::new(x - 1.25, y - 1.25, x + 1.25, y + 1.25)))
                 .collect();
-            let holes = dots.iter().map(|dot| {
-                let mut hole = dot.clone();
-                hole.reverse();
-                hole
-            });
             let size = 4.0 * f64::from(n);
-            let back = PathData::new([rect(0.0, 0.0, size, size)].into_iter().chain(holes).flat_map(|p| p.subpaths).collect());
-            let mut areas = Areas::new([&back].into_iter().chain(&dots).map(|path| (path, 0)), 1, INSIDE);
-            let mut work = MAX_WORK;
-            let wide = areas.extended(0, &back, &mut work).unwrap();
-            assert!(holds(&wide, 2.9, 2.0) && holds(&wide, size - 2.9, size - 2.0), "it goes under the dots");
-            (MAX_WORK - work) / dots.len()
+            let (wide, work) = under(&around(size, &dots), &dots);
+            assert!(holds(&wide, 3.1, 2.0) && holds(&wide, size - 3.1, size - 2.0), "it goes under the dots");
+            work / dots.len()
         };
         let (few, many) = (work_for(10), work_for(40));
         assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
+    }
+
+    /// A hole keeps the part of its outline around what its sides don't reach, around an opening in the
+    /// region that fills it, along a gap beside that region, and around a slit at its end. The slit is so
+    /// thin that the region around it is also what lies beyond each of its edges.
+    #[test]
+    fn a_hole_stays_open_where_the_region_around_it_does_not_reach() {
+        let (wide_hole, hole) = (rect(48.0, 48.0, 52.0, 52.0), rect(49.1, 40.0, 50.9, 60.0));
+        let with_opening = with_hole(hole.clone(), &rect(49.95, 49.0, 50.05, 51.0));
+        let beside_a_gap = rect(49.13, 40.0, 50.9, 60.0);
+        let slit = [(50.015, 60.0), (50.015, 62.0), (49.985, 62.0), (49.985, 60.0)];
+        let with_slit = polygon([(49.1, 60.0), (49.1, 40.0), (50.9, 40.0), (50.9, 60.0)].into_iter().chain(slit));
+        for (name, hole, over, open, covered) in [
+            ("a wide hole", &wide_hole, &wide_hole, (50.0, 50.0), (48.5, 50.0)),
+            ("an opening", &hole, &with_opening, (50.0, 50.0), (49.5, 42.0)),
+            ("a gap", &hole, &beside_a_gap, (49.115, 50.0), (49.5, 50.0)),
+            ("a slit", &with_slit, &hole, (50.0, 61.0), (49.5, 50.0)),
+        ] {
+            let (wide, _) = under(&around(100.0, [hole]), std::slice::from_ref(over));
+            assert!(!holds(&wide, open.0, open.1), "{name}: {wide:?}");
+            assert!(holds(&wide, covered.0, covered.1), "{name}: {wide:?}");
+        }
+    }
+
+    /// A cut in a part of the region that lies in a narrow hole stays open, also one that is too thin to
+    /// have nothing beyond its edges.
+    #[test]
+    fn a_thin_cut_in_an_island_in_a_narrow_hole_stays_open() {
+        let (hole, island) = (rect(49.1, 40.0, 50.9, 60.0), rect(49.6, 45.0, 50.4, 55.0));
+        let (mut cut, mut inside) = (rect(49.985, 48.0, 50.015, 52.0), island.clone());
+        cut.reverse();
+        inside.reverse();
+        let joined = |parts: Vec<PathData>| PathData::new(parts.into_iter().flat_map(|p| p.subpaths).collect());
+        let (wide, _) = under(&joined(vec![around(100.0, [&hole]), island, cut]), &[joined(vec![hole, inside])]);
+        assert!(!holds(&wide, 50.0, 50.0), "{wide:?}");
+        assert!(holds(&wide, 49.25, 50.0) && holds(&wide, 49.7, 50.0), "{wide:?}");
+    }
+
+    /// A narrow part of a region is not taken for a hole: it stays, and goes under the region around it.
+    #[test]
+    fn a_narrow_part_of_a_region_inside_another_stays() {
+        let part = rect(49.5, 40.0, 50.5, 60.0);
+        let (wide, _) = under(&part, &[around(100.0, [&part])]);
+        assert!(holds(&wide, 50.0, 50.0) && holds(&wide, 48.6, 50.0), "{wide:?}");
+    }
+
+    /// A narrow hole takes less work than one that keeps a part of its outline, for which each edge
+    /// looks at what lies ahead of it.
+    #[test]
+    fn a_narrow_hole_closes_without_looking_ahead() {
+        let work_for = |size: f64| {
+            let holes: Vec<_> = (0..400)
+                .map(|i| (4.0 * f64::from(i % 20) + 2.0, 4.0 * f64::from(i / 20) + 2.0))
+                .map(|(x, y)| rect(x - size / 2.0, y - size / 2.0, x + size / 2.0, y + size / 2.0))
+                .collect();
+            let (wide, work) = under(&around(80.0, &holes), &holes);
+            (wide.subpaths.len(), work)
+        };
+        let ((closed, less), (open, more)) = (work_for(1.9), work_for(2.1));
+        assert_eq!((closed, open), (1, 401));
+        assert!(2 * less < more, "{less} for narrow holes, {more} for wider ones");
     }
 
     /// A disc that only just goes under the ring around it keeps all of its own paint: the straight
