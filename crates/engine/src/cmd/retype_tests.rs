@@ -1540,6 +1540,51 @@ fn a_reply_says_when_near_matching_ran_out_of_comparisons() {
     }
 }
 
+/// The error gives the count checked, then the limits and the hidden families.
+#[test]
+fn an_error_says_what_the_limits_left_out_with_or_without_a_hidden_font() {
+    const LIMITS: &str = "; processing limit reached, some shapes or image parts were omitted; installed fonts not fully compared: 3";
+    const NO_MATCH: &str = "Retype: no selected shape matches a glyph of an available font (7 checked)";
+    let hidden = ["Sample Sans", "Sample Serif"].map(crate::cmd::compositefonts::hidden_family_text).join("; ");
+    for (limited, limits) in [(false, ""), (true, LIMITS)] {
+        let error = |families: &[&str]| {
+            let installed = super::installed::Installed { skipped: if limited { 3 } else { 0 }, ..Default::default() };
+            super::nothing_set(&super::Retyped {
+                lines: vec![],
+                unmatched: vec![NodeId(1), NodeId(2)],
+                letters_unmatched: 5,
+                not_read: vec![],
+                truncated: limited,
+                installed,
+                hidden: families.iter().map(|family| family.to_string()).collect(),
+            })
+        };
+        assert_eq!(error(&["Sample Serif", "Sample Sans"]).to_string(), format!("{NO_MATCH}{limits}; {hidden}"));
+        assert_eq!(error(&[]).to_string(), format!("{NO_MATCH}{limits}"));
+    }
+}
+
+/// The reply names the hidden families when a shape or an image letter stays as it is, and not when all became type.
+#[test]
+fn retype_warns_of_hidden_families_when_shapes_or_image_letters_stay() {
+    let families = ["Sample Sans", "Sample Serif"];
+    let warnings = families.map(crate::cmd::compositefonts::hidden_family_text);
+    for (unmatched, letters_unmatched, expected) in
+        [(vec![NodeId(1)], 0, warnings.as_slice()), (vec![], 1, warnings.as_slice()), (vec![NodeId(1)], 1, warnings.as_slice()), (vec![], 0, &[])]
+    {
+        let retyped = super::Retyped {
+            lines: vec![],
+            unmatched,
+            letters_unmatched,
+            not_read: vec![],
+            truncated: false,
+            installed: Default::default(),
+            hidden: families.map(str::to_string).into_iter().collect(),
+        };
+        assert_eq!(retyped.warnings().as_slice(), expected, "{:?}, {letters_unmatched}", retyped.unmatched);
+    }
+}
+
 #[test]
 fn shared_face_retry_only_indexes_the_highest_ranked_faces() {
     use vectorcraft_text::{FontDb, FontFace, retype::RetypeIndex};

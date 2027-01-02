@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, Shape, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_brush::{Brush, BrushLookup, Known};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     AppearanceItem, Digits, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject, TextRun,
@@ -19,6 +21,7 @@ use vectorcraft_render::effects::MeasuredClips;
 use vectorcraft_render::effects::clips_partly;
 use vectorcraft_text::TextLayout;
 
+use super::compositefonts::{hidden_family_text, named_family};
 use super::fileio::{HeldArt, HiddenArtwork};
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -36,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols, patterns and brushes in scope included: all of the document's, a pattern swatch or brush that nothing paints with and the art of graph designs included, or those the selected objects show through their instances, paints, brushed strokes and 3D effects, where an Art brush and the tiles of a Pattern brush that are not corner tiles draw only the type in their patterns and opacity masks, and a 3D effect draws the symbols on faces the viewer sees; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
             has_doc,
             fonts
         ),
@@ -45,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style), warningDetails?: [each warning by itself]}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems, and so is a family whose own name a composite font of the document has, which hides that font; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols, patterns and brushes in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances, paints, brushed strokes and 3D effects, where an Art brush and the tiles of a Pattern brush that are not corner tiles draw only the type in their patterns and opacity masks, and a 3D effect draws the symbols on faces the viewer sees; every instance of a symbol and every object a pattern or brush paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, brush's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style), warningDetails?: [each warning by itself]}",
             has_doc,
             replace
         ),
@@ -54,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Text by Font",
             [],
             None,
-            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0) and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch that nothing paints, a graph design's art or a layer's mask selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
+            "{family, style?, scope?: \"document\" (default) | {artboards: [index, …] (0-based whole numbers)} | {layers: [id, …] (layers or sublayers)}} select the text objects using the font, the instances of the symbols whose art uses it, the text whose inline graphics draw such a symbol, the objects painted with a pattern or brush whose art uses it (by a visible fill or stroke whose opacity is above 0, a stroke wider than 0, those of the frame or path of type included; a Scatter, Art or Pattern brush draws its art in place of the stroke's paint, an Art brush and the tiles of a Pattern brush that are not corner tiles only the type in their patterns and opacity masks), the objects with a visible 3D effect that draws such a symbol on a face the viewer sees and the objects whose opacity mask uses it (in type that is not hidden or locked in that art), that are not hidden or locked, in a hidden or locked group or layer, or on a locked artboard; a pattern swatch or brush that nothing paints with, a graph design's art or a layer's mask selects nothing; with scope, only those on one of the artboards (as All on Active Artboard takes them: their bounds overlap it or their center is on it) or in one of the layers → {count}",
             has_doc,
             select_font
         ),
@@ -242,12 +245,18 @@ fn inline_decorated(t: &TextObject, ruby: &HashSet<*const TextRun>, r: &TextRun)
     ruby.contains(&std::ptr::from_ref(r))
 }
 
-/// The patterns that the fills and strokes `n` draws name (of a text object, also those of its
-/// characters): those that [`paints`] holds for, and the character paints of the runs that draw
-/// (as [`drawn_runs`] finds them: not the overset runs of area type or type on a path) where they
-/// draw (as [`drawn_run_paints`] says).
+/// The patterns that the fills and strokes of `n` that [`paints`] holds for name, and those of its characters
+/// ([`character_patterns`]). Those of the frame or path of type are left out.
 fn paint_patterns(n: &Node) -> Vec<&str> {
-    let mut out: Vec<&str> = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect();
+    let own = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint()));
+    own.chain(character_patterns(n)).collect()
+}
+
+/// The patterns that the characters of type `n` draw with: those of the character paints of the runs that
+/// draw (as [`drawn_runs`] finds them: not the overset runs of area type or type on a path) where they draw
+/// (as [`drawn_run_paints`] says).
+fn character_patterns(n: &Node) -> Vec<&str> {
+    let mut out = vec![];
     if let NodeKind::Text(t) = &n.kind
         && t.runs.iter().flat_map(run_paints).any(|p| pattern_name(p).is_some())
     {
@@ -255,6 +264,136 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
         out.extend(drawn_runs(t).into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
     }
     out
+}
+
+/// The fills and strokes that `n` draws: those that [`paints`] holds for, those of the frame or path of type
+/// included. A guide draws none, and an image only those with an effect that gives them a shape.
+fn drawn_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let type_path = drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter());
+    let rows = n.appearance.items.iter().chain(type_path);
+    rows.filter(move |i| paints(i) && !n.is_guide() && (!image || vectorcraft_doc::overprint::image_row_draws(i)))
+}
+
+/// The strokes that `n` draws with a brush of its document: those of its [`drawn_rows`] that have a paint.
+/// Those with the brush of a placed file are left out.
+fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
+    drawn_rows(n).filter(|i| !i.paint().is_none()).filter_map(|i| match i {
+        AppearanceItem::Stroke(s) if s.brush.is_some() && s.brush_placement.is_none() => Some(s),
+        _ => None,
+    })
+}
+
+/// A tile of a brush.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Tile {
+    /// The name of the brush.
+    brush: String,
+    /// The number of the tile ([`Brush::numbered_art`]).
+    number: usize,
+    /// The places, in the order of [`art_texts`], of the text objects of its art that strokes draw. Empty until
+    /// [`Resources::expand`] fills it.
+    texts: BTreeSet<u64>,
+}
+
+impl Tile {
+    fn new(brush: &Brush, number: usize) -> Self {
+        Self { brush: brush.name.clone(), number, texts: BTreeSet::new() }
+    }
+
+    /// The text objects of `art`, the stored art of the tile, that strokes draw.
+    fn drawn_texts<'a>(&self, art: &'a Node) -> Vec<ArtText<'a>> {
+        let mut texts = vec![];
+        art_texts(art, true, &mut texts);
+        (0..).zip(texts).filter(|(place, _)| self.texts.contains(place)).map(|(_, text)| text).collect()
+    }
+}
+
+/// The children of `n` that draw by themselves: none of a compound path, which draws their outlines with its
+/// own fills and strokes.
+fn drawing_children(n: &Node) -> &[Arc<Node>] {
+    match &n.kind {
+        NodeKind::Compound { .. } => &[],
+        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+    }
+}
+
+/// The path that stroke `s` of `n` follows as it is stored: that of a path or compound path, or the frame or
+/// path of type when `s` is a stroke of its appearance, which has no visible effects. `None` for any other
+/// stroke.
+fn stored_stroke_path(n: &Node, s: &StrokeLayer) -> Option<craft_geom::BezPath> {
+    let NodeKind::Text(t) = &n.kind else { return n.stroke_path() };
+    let type_path = drawn_type_path_appearance(n).filter(|a| !a.effects.iter().any(|e| e.visible))?;
+    let own = type_path.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(stroke) if std::ptr::eq(stroke, s)));
+    own.then(|| t.type_path_outline())?.map(|path| path.to_bezpath())
+}
+
+/// The brushes of document `d`, for the walks that go from a stroke to the art of its brush.
+struct Brushes<'d> {
+    d: &'d Document,
+    library: BrushLookup,
+}
+
+impl<'d> Brushes<'d> {
+    fn of(d: &'d Document) -> Self {
+        Self { d, library: BrushLookup::default() }
+    }
+
+    /// The patterns that `n` draws with: those of its [`drawn_rows`] and of its characters
+    /// ([`character_patterns`]). A brush with art of its own draws that art in place of the paint of its stroke.
+    fn patterns_of<'n>(&self, n: &'n Node) -> Vec<&'n str> {
+        let has_art = |s: &StrokeLayer| self.library.stroke(self.d, s).is_some_and(|brush| brush.has_art());
+        let rows = drawn_rows(n).filter(|i| !matches!(i, AppearanceItem::Stroke(s) if has_art(s)));
+        rows.filter_map(|i| pattern_name(i.paint())).chain(character_patterns(n)).collect()
+    }
+
+    /// The tiles that the brushed stroke `s` of `n` can draw ([`Brush::drawn_art`]).
+    fn drawn_by(&self, n: &Node, s: &StrokeLayer) -> Vec<Tile> {
+        let Some(brush) = s.brush.as_deref().and_then(|name| self.library.get(self.d, name)) else { return vec![] };
+        brush.drawn_art(n, s, || stored_stroke_path(n, s)).into_iter().map(|(number, _)| Tile::new(&brush, number)).collect()
+    }
+
+    /// Every tile of the brushes, each with its art as strokes draw it ([`Brush::shown_art`]).
+    fn shown(&self) -> Vec<(Tile, Node)> {
+        let mut known = Known::new();
+        let mut out = vec![];
+        for brush in vectorcraft_brush::library(self.d) {
+            for (number, art) in brush.numbered_art() {
+                if let Some(art) = brush.shown_art(self.d, (number, art), &mut known) {
+                    out.push((Tile::new(&brush, number), art));
+                }
+            }
+        }
+        out
+    }
+
+    /// The art of `tile` as strokes draw it ([`Brush::shown_art`]). The id of each text object in it is the
+    /// object's place in the stored art, in the order of [`art_texts`].
+    fn shown_tile(&self, tile: &Tile, known: &mut Known) -> Option<Node> {
+        let brush = self.library.get(self.d, &tile.brush)?;
+        let (_, art) = brush.numbered_art().into_iter().find(|(number, _)| *number == tile.number)?;
+        let mut art = art.clone();
+        let mut place = 0;
+        each_text_node_mut(&mut art, true, &mut |n, _| {
+            n.id = NodeId(place);
+            place += 1;
+        });
+        brush.shown_art(self.d, (tile.number, &art), known)
+    }
+}
+
+/// Adds the ids of the text objects that `n` draws, also in opacity masks, to `out`. The members of a
+/// compound path draw nothing by themselves ([`drawing_children`]). Hidden and locked text counts.
+fn drawn_text_ids(n: &Node, out: &mut BTreeSet<u64>) {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        out.insert(n.id.0);
+    }
+    if let Some(m) = n.extras().mask.as_deref() {
+        drawn_text_ids(&m.art, out);
+    }
+    for c in drawing_children(n) {
+        drawn_text_ids(c, out);
+    }
 }
 
 /// The symbols that the inline graphics in the type of `n` draw (as [`drawn_runs`] finds them: not
@@ -268,98 +407,234 @@ fn inline_symbols(n: &Node) -> Vec<&str> {
     }
 }
 
-/// Symbols and patterns, by name: those whose art is in scope.
+/// The symbols that `n` draws on the face of a 3D effect: that of an instance, or those of the inline graphics of
+/// type.
+fn mapped_symbols(n: &Node) -> Vec<&str> {
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { vec![symbol] } else { inline_symbols(n) }
+}
+
+/// The patterns that `n` draws on the face of a 3D effect: those of the fills and strokes of a path, a compound
+/// path or type, and of its characters. A brushed stroke draws there with its paint.
+fn mapped_patterns(n: &Node) -> impl Iterator<Item = &str> {
+    let shape = matches!(n.kind, NodeKind::Path { clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+    drawn_rows(n)
+        .filter(move |i| shape && !matches!(i, AppearanceItem::Stroke(s) if !s.width.is_finite()))
+        .filter_map(|i| pattern_name(i.paint()))
+        .chain(character_patterns(n))
+}
+
+/// The symbols for which `wanted` holds whose art the 3D effects of `n` and of the type path it draws put on
+/// faces the viewer sees. The shapes of the effects are worked out only when one of these symbols is named.
+fn face_symbols(d: &Document, n: &Node, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, drawn_graphic_symbols};
+    let named = |a: &vectorcraft_doc::Appearance| appearance_graphic_symbols(a).iter().any(|name| wanted(name));
+    if !named(&n.appearance) && !drawn_type_path_appearance(n).is_some_and(named) {
+        return vec![];
+    }
+    let mut symbols = drawn_graphic_symbols(d, n);
+    symbols.retain(|name| wanted(name));
+    symbols
+}
+
+/// Symbols and patterns, by name, and tiles of brushes: those whose art is in scope.
 #[derive(Clone, Debug, Default)]
 struct Resources {
+    /// The symbols drawn as instances and inline graphics, whose art shows all it draws.
     symbols: BTreeSet<String>,
+    /// The symbols drawn on the faces of 3D effects. Their art shows its type, its inline graphics, its instances
+    /// and its pattern paints, and not its effects, brush art and opacity masks.
+    mapped: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    tiles: BTreeSet<Tile>,
 }
 
 impl Resources {
+    /// The symbols, patterns and brush tiles of a document whose art shows type for which `uses` holds
+    /// ([`reaches`]), also through the instances, patterns, brushed strokes and opacity masks it holds. The
+    /// pattern being edited is left out: its art is on the editing layer.
+    fn using(brushes: &Brushes<'_>, uses: &impl Fn(&TextObject) -> bool) -> Self {
+        let d = brushes.d;
+        let mut found = Self::default();
+        let tiles = brushes.shown();
+        loop {
+            let reached = |art: &Node| reaches(art, uses, &found, brushes, false);
+            let symbols = d.symbols.iter().filter(|sym| !found.symbols.contains(&sym.name) && reached(&sym.art));
+            let mapped = d.symbols.iter().filter(|sym| !found.mapped.contains(&sym.name) && reaches_mapped(&sym.art, uses, &found));
+            let patterns = d
+                .patterns
+                .iter()
+                .filter(|p| !pattern_being_edited(d, &p.name) && !found.patterns.contains(&p.name) && p.art.iter().any(|a| reached(a)));
+            let drawn = tiles.iter().filter(|(tile, art)| !found.tiles.contains(tile) && reaches(art, uses, &found, brushes, true));
+            let more = Self {
+                symbols: symbols.map(|sym| sym.name.clone()).collect(),
+                mapped: mapped.map(|sym| sym.name.clone()).collect(),
+                patterns: patterns.map(|p| p.name.clone()).collect(),
+                tiles: drawn.map(|(tile, _)| tile.clone()).collect(),
+            };
+            if more.is_empty() {
+                return found;
+            }
+            found.symbols.extend(more.symbols);
+            found.mapped.extend(more.mapped);
+            found.patterns.extend(more.patterns);
+            found.tiles.extend(more.tiles);
+        }
+    }
+
+    /// Whether there is no resource in scope.
+    fn is_empty(&self) -> bool {
+        self.symbols.is_empty() && self.mapped.is_empty() && self.patterns.is_empty() && self.tiles.is_empty()
+    }
+
+    /// The tile `number` of the brush `name`, when it is one of them.
+    fn tile(&self, name: &str, number: usize) -> Option<&Tile> {
+        self.tiles.iter().find(|tile| tile.number == number && tile.brush == name)
+    }
+
+    /// Whether `n` itself shows one of them: it is an instance of the symbol, or its type has an inline
+    /// graphic of it, or a 3D effect draws it on a face, or a fill or stroke it draws names the pattern or
+    /// can draw the tile. What its opacity mask shows doesn't count.
+    fn shown_by(&self, n: &Node, brushes: &Brushes<'_>) -> bool {
+        let with_tile = |s: &&StrokeLayer| self.tiles.iter().any(|tile| s.brush.as_ref() == Some(&tile.brush));
+        matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
+            || inline_symbols(n).into_iter().any(|sym| self.symbols.contains(sym))
+            || brushes.patterns_of(n).into_iter().any(|p| self.patterns.contains(p))
+            || brushed_strokes(n).filter(with_tile).any(|s| brushes.drawn_by(n, s).iter().any(|tile| self.tiles.contains(tile)))
+            || !face_symbols(brushes.d, n, |sym| self.mapped.contains(sym)).is_empty()
+    }
+
     /// Adds what `n` itself shows: the symbol of an instance, the symbols of the inline graphics in
-    /// its type, the patterns its paints name, and what the art of its opacity mask shows (not
-    /// hidden or locked objects of that art).
-    fn add_own(&mut self, n: &Node) {
+    /// its type, the symbols its 3D effects draw on faces the viewer sees, the patterns its paints name, the
+    /// tiles its brushed strokes can draw, and what the art of its opacity mask shows (not hidden or locked
+    /// objects of that art).
+    fn add_own(&mut self, n: &Node, brushes: &Brushes<'_>) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             self.symbols.insert(symbol.clone());
         }
         self.symbols.extend(inline_symbols(n).into_iter().map(str::to_string));
-        self.patterns.extend(paint_patterns(n).into_iter().map(str::to_string));
+        self.mapped.extend(face_symbols(brushes.d, n, |_| true));
+        self.patterns.extend(brushes.patterns_of(n).into_iter().map(str::to_string));
+        self.tiles.extend(brushed_strokes(n).flat_map(|s| brushes.drawn_by(n, s)));
         if let Some(m) = n.extras().mask.as_deref() {
-            self.add(&m.art);
+            self.add(&m.art, brushes);
         }
     }
 
     /// Adds what `n` and its descendants show, leaving out hidden or locked objects and what they
     /// hold.
-    fn add(&mut self, n: &Node) {
+    fn add(&mut self, n: &Node, brushes: &Brushes<'_>) {
         if !n.visible || n.locked {
             return;
         }
-        self.add_own(n);
-        for c in n.children().map(Vec::as_slice).unwrap_or_default() {
-            self.add(c);
+        self.add_own(n, brushes);
+        for c in drawing_children(n) {
+            self.add(c, brushes);
         }
     }
 
-    /// Adds what the art of the symbols and patterns named shows, until nothing more is added; each
-    /// symbol and pattern is read once, so art that shows itself ends. The variant that an instance with
-    /// a replaced nested symbol draws counts as its symbol, which holds the type.
-    fn expand(&mut self, d: &Document) {
+    /// Adds the symbols and patterns that `n` and its descendants draw on the face of a 3D effect
+    /// ([`mapped_symbols`], [`mapped_patterns`]), leaving out hidden or locked objects and what they hold.
+    fn add_mapped(&mut self, n: &Node) {
+        if !n.visible || n.locked {
+            return;
+        }
+        self.mapped.extend(mapped_symbols(n).into_iter().map(str::to_string));
+        self.patterns.extend(mapped_patterns(n).map(str::to_string));
+        for c in drawing_children(n) {
+            self.add_mapped(c);
+        }
+    }
+
+    /// Adds what the art of the symbols, patterns and brush tiles shows, visiting each resource once.
+    /// Keeps the tiles that draw text and records the positions of the drawn text in each tile.
+    /// Counts a variant of a symbol as its base symbol.
+    fn expand(&mut self, brushes: &Brushes<'_>) {
+        let d = brushes.d;
         let mut symbols: Vec<String> = self.symbols.iter().cloned().collect();
+        let mut mapped: Vec<String> = self.mapped.iter().cloned().collect();
         let mut patterns: Vec<String> = self.patterns.iter().cloned().collect();
+        let mut tiles: Vec<Tile> = self.tiles.iter().cloned().collect();
+        let mut with_type = BTreeSet::new();
+        let mut known = Known::new();
         let boxes = d.symbol_boxes();
-        while !symbols.is_empty() || !patterns.is_empty() {
+        while !symbols.is_empty() || !mapped.is_empty() || !patterns.is_empty() || !tiles.is_empty() {
             let mut more = Resources::default();
             for name in symbols.drain(..) {
                 if let Some(sym) = boxes.symbol(&name) {
-                    more.add(&sym.art);
+                    more.add(&sym.art, brushes);
+                }
+            }
+            for name in mapped.drain(..) {
+                if let Some(sym) = boxes.symbol(&name) {
+                    more.add_mapped(&sym.art);
                 }
             }
             for name in patterns.drain(..) {
                 for art in d.pattern(&name).map(|p| p.art.as_slice()).unwrap_or_default() {
-                    more.add(art);
+                    more.add(art, brushes);
+                }
+            }
+            for mut tile in tiles.drain(..) {
+                if let Some(art) = brushes.shown_tile(&tile, &mut known) {
+                    more.add(&art, brushes);
+                    drawn_text_ids(&art, &mut tile.texts);
+                    if !tile.texts.is_empty() {
+                        with_type.insert(tile);
+                    }
                 }
             }
             symbols.extend(more.symbols.into_iter().filter(|name| self.symbols.insert(name.clone())));
+            mapped.extend(more.mapped.into_iter().filter(|name| self.mapped.insert(name.clone())));
             patterns.extend(more.patterns.into_iter().filter(|name| self.patterns.insert(name.clone())));
+            tiles.extend(more.tiles.into_iter().filter(|tile| self.tiles.insert(tile.clone())));
         }
+        self.tiles = with_type;
         let variants = VariantLookup::default();
         self.symbols = self.symbols.iter().map(|name| variants.base_symbol(d, name).to_string()).collect();
+        self.mapped = self.mapped.iter().map(|name| variants.base_symbol(d, name).to_string()).collect();
     }
 
-    /// The symbols and patterns of `self` that are not in `other`.
+    /// The symbols, patterns and brush tiles of `self` that are not in `other`.
     fn difference(&self, other: &Self) -> Self {
         Self {
             symbols: self.symbols.difference(&other.symbols).cloned().collect(),
+            mapped: self.mapped.difference(&other.mapped).filter(|name| !other.symbols.contains(*name)).cloned().collect(),
             patterns: self.patterns.difference(&other.patterns).cloned().collect(),
+            tiles: self.tiles.difference(&other.tiles).cloned().collect(),
         }
     }
 }
 
-/// The symbols and patterns that the selected objects of `s` show: those of the instances among
-/// them and their descendants and the patterns their paints name (also in the art of their
-/// opacity masks), and those that the art of these symbols and patterns shows through objects that
-/// are not hidden or locked, nor in a hidden or locked group of the art. Returned as (all of them,
-/// those shown by objects the Selection tool can reach: not hidden or locked, as
+/// The symbols, patterns and brush tiles that the selected objects of `s` show: those of the instances among
+/// them and their descendants, the symbols their 3D effects draw on faces, the patterns their paints name and
+/// the tiles their brushed strokes can draw
+/// (also in the art of their opacity masks), and those that the art of these symbols, patterns and tiles
+/// shows through objects that are not hidden or locked, nor in a hidden or locked group of the art. The
+/// members of a compound path show none: the compound path's own fills and strokes paint them. Returned
+/// as (all of them, those shown by objects the Selection tool can reach: not hidden or locked, as
 /// `Document::editable` says).
 fn selected_art(s: &Session, selected: Option<&[NodeId]>) -> Result<(Resources, Resources)> {
     let st = s.doc()?;
+    let brushes = Brushes::of(&st.doc);
     let (mut all, mut open) = (Resources::default(), Resources::default());
     let editable = st.doc.editable();
+    let members = super::docinfo::compound_members(st.doc.layers.iter().map(|l| &**l));
     for id in selected.unwrap_or(&st.selection.objects) {
         if let Some(n) = st.doc.node(*id) {
             n.walk(&mut |c| {
-                all.add_own(c);
+                if members.contains(&std::ptr::from_ref(c)) {
+                    return;
+                }
+                all.add_own(c, &brushes);
                 if editable(c.id) {
-                    open.add_own(c);
+                    open.add_own(c, &brushes);
                 }
             });
         }
     }
     drop(editable);
-    all.expand(&st.doc);
-    open.expand(&st.doc);
+    all.expand(&brushes);
+    open.expand(&brushes);
     Ok((all, open))
 }
 
@@ -370,15 +645,34 @@ pub(super) type ArtText<'a> = (NodeId, &'a TextObject, bool);
 /// Adds the text objects of `n` and its descendants, the art of their opacity masks included, to
 /// `out`; each is open when `open` holds and [`ArtText`] says so.
 fn art_texts<'a>(n: &'a Node, open: bool, out: &mut Vec<ArtText<'a>>) {
+    collect_art_texts(n, open, true, out);
+}
+
+/// [`art_texts`], with the art of the opacity masks only when `masks` is set.
+fn collect_art_texts<'a>(n: &'a Node, open: bool, masks: bool, out: &mut Vec<ArtText<'a>>) {
     let open = open && n.visible && !n.locked;
     if let NodeKind::Text(t) = &n.kind {
         out.push((n.id, &**t, open));
     }
-    if let Some(m) = n.extras().mask.as_deref() {
-        art_texts(&m.art, open, out);
+    if masks && let Some(m) = n.extras().mask.as_deref() {
+        collect_art_texts(&m.art, open, masks, out);
     }
     for c in n.children().map(Vec::as_slice).unwrap_or_default() {
-        art_texts(c, open, out);
+        collect_art_texts(c, open, masks, out);
+    }
+}
+
+/// Calls `f` on each text node in the order and with the open flag of [`art_texts`].
+fn each_text_node_mut(n: &mut Node, open: bool, f: &mut impl FnMut(&mut Node, bool)) {
+    let open = open && n.visible && !n.locked;
+    if matches!(n.kind, NodeKind::Text(_)) {
+        f(n, open);
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        each_text_node_mut(Arc::make_mut(&mut m.art), open, f);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        each_text_node_mut(Arc::make_mut(c), open, f);
     }
 }
 
@@ -394,19 +688,31 @@ fn mask_texts<'a>(d: &'a Document, masked: &[(NodeId, bool)]) -> Vec<ArtText<'a>
     out
 }
 
-/// The text objects in the art of `d`'s symbols, patterns and graph designs (with `only`, of the
-/// symbols and patterns it names, a pattern's art read once however many objects it paints, and of
-/// no graph design: the marks a graph draws with one are objects of the graph), opacity masks in
-/// that art included. The symbol and the pattern being edited are left out: their art is on the
+/// The text objects in the art of `d`'s symbols, patterns, brushes and graph designs (with `only`, of
+/// the symbols, patterns and brush tiles it names, the art of a pattern or tile read once however many
+/// objects it paints, of a tile only the type that strokes draw, and of no graph design: the marks a graph
+/// draws with one are objects of the graph), opacity masks in that art included, but for the symbols that `only`
+/// has just on the faces of 3D effects ([`Resources::mapped`]). `brushes` are those of `d` with type in their art
+/// ([`StoredArt::read_with_type`]). The symbol and the pattern being edited are left out: their art is on the
 /// editing layer. So are the variants of dynamic symbols, whose type is their symbol's.
-fn resource_texts<'a>(d: &'a Document, only: Option<&Resources>) -> Vec<ArtText<'a>> {
+fn resource_texts<'a>(d: &'a Document, brushes: &'a StoredArt, only: Option<&Resources>) -> Vec<ArtText<'a>> {
     let mut out = vec![];
-    for s in d.listed_symbols().filter(|s| !being_edited(d, &s.name) && only.is_none_or(|o| o.symbols.contains(&s.name))) {
-        art_texts(&s.art, true, &mut out);
+    for s in d.listed_symbols().filter(|s| !being_edited(d, &s.name)) {
+        let full = only.is_none_or(|o| o.symbols.contains(&s.name));
+        if full || only.is_some_and(|o| o.mapped.contains(&s.name)) {
+            collect_art_texts(&s.art, true, full, &mut out);
+        }
     }
     for p in d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name) && only.is_none_or(|o| o.patterns.contains(&p.name))) {
         for art in &p.art {
             art_texts(art, true, &mut out);
+        }
+    }
+    for (name, number, art) in brushes.roots() {
+        match only.map(|o| o.tile(name, number)) {
+            Some(None) => {}
+            Some(Some(tile)) => out.extend(tile.drawn_texts(art)),
+            None => art_texts(art, true, &mut out),
         }
     }
     if only.is_none() {
@@ -428,33 +734,33 @@ pub(super) fn symbol_texts<'a>(d: &'a Document, only: Option<&BTreeSet<String>>)
     out.into_iter().map(|(_, t, open)| (t, open)).collect()
 }
 
-/// Whether `n` or a descendant (the art of their opacity masks included) holds a text object for
+/// Whether `n` or a descendant (with `masks`, the art of their opacity masks included) holds a text object for
 /// which `wants(text, open)` holds, open as [`ArtText`] says.
-fn wanted(n: &Node, open: bool, wants: &impl Fn(&TextObject, bool) -> bool) -> bool {
+fn wanted(n: &Node, open: bool, masks: bool, wants: &impl Fn(&TextObject, bool) -> bool) -> bool {
     let open = open && n.visible && !n.locked;
     matches!(&n.kind, NodeKind::Text(t) if wants(t, open))
-        || n.extras().mask.as_deref().is_some_and(|m| wanted(&m.art, open, wants))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| wanted(c, open, wants)))
+        || (masks && n.extras().mask.as_deref().is_some_and(|m| wanted(&m.art, open, masks, wants)))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| wanted(c, open, masks, wants)))
 }
 
-/// Calls `f` on each text object of `n` and its descendants (the art of their opacity masks
-/// included) for which `wants(text, open)` holds; only the nodes on the way to such text are
-/// copied.
-fn edit_art(n: &mut Node, open: bool, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
+/// Calls `f` on each text object of `n` and its descendants (with `masks`, the art of their opacity masks
+/// included) for which `wants(text, open)` holds; only the nodes on the way to such text are copied.
+fn edit_art(n: &mut Node, open: bool, masks: bool, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
     let open = open && n.visible && !n.locked;
     if let NodeKind::Text(t) = &mut n.kind
         && wants(t, open)
     {
         f(t);
     }
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && wanted(&m.art, open, wants)
+    if masks
+        && let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && wanted(&m.art, open, masks, wants)
     {
-        edit_art(Arc::make_mut(&mut m.art), open, wants, f);
+        edit_art(Arc::make_mut(&mut m.art), open, masks, wants, f);
     }
     for c in n.children_mut().into_iter().flatten() {
-        if wanted(c, open, wants) {
-            edit_art(Arc::make_mut(c), open, wants, f);
+        if wanted(c, open, masks, wants) {
+            edit_art(Arc::make_mut(c), open, masks, wants, f);
         }
     }
 }
@@ -463,15 +769,15 @@ fn edit_art(n: &mut Node, open: bool, wants: &impl Fn(&TextObject, bool) -> bool
 /// finds them) for which `wants(text, open)` holds. Masks without such text are left as they are.
 fn edit_mask_texts(d: &mut Document, masked: &[(NodeId, bool)], wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
     for (id, open) in masked {
-        if d.node(*id).and_then(|n| n.extras().mask.as_deref()).is_some_and(|m| wanted(&m.art, *open, wants))
+        if d.node(*id).and_then(|n| n.extras().mask.as_deref()).is_some_and(|m| wanted(&m.art, *open, true, wants))
             && let Some(m) = d.node_mut(*id).and_then(|n| n.extras_if_any()).and_then(|e| e.mask.as_mut())
         {
-            edit_art(Arc::make_mut(&mut m.art), *open, wants, f);
+            edit_art(Arc::make_mut(&mut m.art), *open, true, wants, f);
         }
     }
 }
 
-/// Calls `f` on each text object in the art of `d`'s symbols, patterns and graph designs (as
+/// Calls `f` on each text object in the art of `d`'s symbols, patterns, brushes and graph designs (as
 /// [`resource_texts`] finds them) for which `wants(text, open)` holds. Art without such text is left as it is.
 fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
     let symbol = d.symbol_edit.as_ref().map(|e| e.symbol.clone());
@@ -479,37 +785,64 @@ fn edit_resource_texts(d: &mut Document, only: Option<&Resources>, wants: &impl 
     // A variant takes its symbol's type again after the edit.
     let variants: BTreeSet<String> = d.variant_bases().into_keys().collect();
     for s in &mut d.symbols {
+        let full = only.is_none_or(|o| o.symbols.contains(&s.name));
         if symbol.as_ref() != Some(&s.name)
             && !variants.contains(&s.name)
-            && only.is_none_or(|o| o.symbols.contains(&s.name))
-            && wanted(&s.art, true, wants)
+            && (full || only.is_some_and(|o| o.mapped.contains(&s.name)))
+            && wanted(&s.art, true, full, wants)
         {
-            edit_art(Arc::make_mut(&mut s.art), true, wants, f);
+            edit_art(Arc::make_mut(&mut s.art), true, full, wants, f);
         }
     }
     for p in &mut d.patterns {
         if pattern.as_ref() != Some(&p.name) && only.is_none_or(|o| o.patterns.contains(&p.name)) {
             for art in &mut p.art {
-                if wanted(art, true, wants) {
-                    edit_art(Arc::make_mut(art), true, wants, f);
+                if wanted(art, true, true, wants) {
+                    edit_art(Arc::make_mut(art), true, true, wants, f);
                 }
             }
         }
     }
     if only.is_none() {
-        for g in d.graph_designs.iter_mut().filter(|g| wanted(&g.art, true, wants)) {
-            edit_art(Arc::make_mut(&mut g.art), true, wants, f);
+        for g in d.graph_designs.iter_mut().filter(|g| wanted(&g.art, true, true, wants)) {
+            edit_art(Arc::make_mut(&mut g.art), true, true, wants, f);
         }
     }
+    edit_brush_texts(d, only, wants, f);
+}
+
+/// [`edit_resource_texts`] for the art of `d`'s brushes alone. The stored brushes without such text stay
+/// as they are stored.
+fn edit_brush_texts(d: &mut Document, only: Option<&Resources>, wants: &impl Fn(&TextObject, bool) -> bool, f: &mut impl FnMut(&mut TextObject)) {
+    let Ok(()) = StoredArt::read_with_type(d).edit(d, |name, number, art| {
+        match only.map(|o| o.tile(name, number)) {
+            None if wanted(art, true, true, wants) => edit_art(Arc::make_mut(art), true, true, wants, f),
+            Some(Some(tile)) if tile.drawn_texts(art).iter().any(|(_, t, open)| wants(t, *open)) => {
+                let mut place = 0;
+                each_text_node_mut(Arc::make_mut(art), true, &mut |n, open| {
+                    if tile.texts.contains(&place)
+                        && let NodeKind::Text(t) = &mut n.kind
+                        && wants(t, open)
+                    {
+                        f(t);
+                    }
+                    place += 1;
+                });
+            }
+            _ => {}
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
 }
 
 /// Every text object of `d` outside the objects of its layers: in the opacity masks of the
-/// objects on its layers, and in the art of its symbols, patterns and graph designs (as
-/// [`mask_texts`] and [`resource_texts`] find them, each mask's text open).
-pub(super) fn art_texts_of(d: &Document) -> Vec<ArtText<'_>> {
+/// objects on its layers, and in the art of its symbols, patterns, brushes and graph designs (as
+/// [`mask_texts`] and [`resource_texts`] find them, each mask's text open). `brushes` are those of `d`
+/// with type in their art ([`StoredArt::read_with_type`]).
+pub(super) fn art_texts_of<'a>(d: &'a Document, brushes: &'a StoredArt) -> Vec<ArtText<'a>> {
     let masked = masked_objects(d);
     let mut out = mask_texts(d, &masked);
-    out.extend(resource_texts(d, None));
+    out.extend(resource_texts(d, brushes, None));
     out
 }
 
@@ -554,9 +887,9 @@ pub(super) fn run_fonts(r: &TextRun) -> Vec<UsedFont> {
     }
 }
 
-/// The fonts (family, style, version) the type in the layers, symbols, patterns and graph designs of
-/// `d` is drawn in, the type in opacity masks included, a composite font's parts in place of its
-/// name ([`run_fonts`]).
+/// The fonts (family, style, version) the type in the layers, symbols, patterns, brushes and graph
+/// designs of `d` is drawn in, the type in opacity masks included, a composite font's parts in place of
+/// its name ([`run_fonts`]).
 pub(super) fn used_fonts(d: &Document) -> BTreeSet<UsedFont> {
     let mut fonts = art_fonts(d, &[]);
     for g in &d.graph_designs {
@@ -565,14 +898,16 @@ pub(super) fn used_fonts(d: &Document) -> BTreeSet<UsedFont> {
     fonts
 }
 
-/// The fonts (family, style, version) of the type in the layers, symbols and patterns of `d` and
-/// in `art` (art read from a file, its resources in `d`), the type in opacity masks included. The
+/// The fonts (family, style, version) of the type in the layers, symbols, patterns and brushes of `d`
+/// and in `art` (art read from a file, its resources in `d`), the type in opacity masks included. The
 /// pattern being edited is read from the editing layer only. Graph designs are left out: the marks
 /// the graphs draw with them are objects of the art.
 pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
     let mut fonts = BTreeSet::new();
     let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
-    for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(art) {
+    let brushes = StoredArt::read_with_type(d);
+    let in_brushes = brushes.roots().map(|(_, _, art)| &**art);
+    for n in d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(in_brushes).chain(art) {
         add_fonts(n, &mut fonts);
     }
     fonts
@@ -4033,7 +4368,7 @@ impl Session {
 
 /// What Replace Font looks at: the text objects in scope that the Selection tool can reach and
 /// those it can't, the objects with an opacity mask (each with whether it can reach them), and the
-/// symbols and patterns whose art is in scope (`None`: all of the document's, and its graph
+/// symbols, patterns and brushes whose art is in scope (`None`: all of the document's, and its graph
 /// designs) with those shown only by hidden or locked objects of the selection.
 struct ReplaceScope {
     ids: Vec<NodeId>,
@@ -4041,12 +4376,14 @@ struct ReplaceScope {
     masked: Vec<(NodeId, bool)>,
     resources: Option<Resources>,
     closed: Resources,
+    /// The document's brushes with type in their art, in scope or not.
+    brushes: StoredArt,
 }
 
 impl ReplaceScope {
     fn read(s: &Session, selection_only: bool, selected: Option<&[NodeId]>) -> Result<Self> {
-        // With selectionOnly: the symbols and patterns the selection shows; those shown only by
-        // hidden or locked objects keep their type, counted in `skipped`.
+        // With selectionOnly: the symbols, patterns and brushes the selection shows; those shown only
+        // by hidden or locked objects keep their type, counted in `skipped`.
         let (resources, closed) = if selection_only {
             let (all, open) = selected_art(s, selected)?;
             let closed = all.difference(&open);
@@ -4059,24 +4396,27 @@ impl ReplaceScope {
         let (texts, masked) = scope(s, selection_only, selected)?;
         let (ids, other): (Vec<NodeId>, Vec<NodeId>) = texts.into_iter().partition(|id| editable(*id));
         let masked = masked.into_iter().map(|id| (id, editable(id))).collect();
-        Ok(Self { ids, other, masked, resources, closed })
+        Ok(Self { ids, other, masked, resources, closed, brushes: StoredArt::read_with_type(d) })
     }
 
-    /// The text objects in the art of opacity masks, symbols, patterns and graph designs in scope.
-    fn art<'a>(&self, d: &'a Document) -> Vec<ArtText<'a>> {
+    /// The text objects in the art of opacity masks, symbols, patterns, brushes and graph designs in scope.
+    fn art<'a>(&'a self, d: &'a Document) -> Vec<ArtText<'a>> {
         let mut texts = mask_texts(d, &self.masked);
-        texts.extend(resource_texts(d, self.resources.as_ref()));
+        texts.extend(resource_texts(d, &self.brushes, self.resources.as_ref()));
         texts
     }
 
     /// The text objects in scope set in a font `uses` matches that Replace Font leaves as they are:
     /// those the Selection tool can't reach, hidden or locked text in art, and the text of the
-    /// symbols and patterns shown only by hidden or locked objects of the selection.
+    /// symbols, patterns and brushes shown only by hidden or locked objects of the selection.
     fn skipped(&self, d: &Document, uses: &impl Fn(&TextObject) -> bool) -> Vec<NodeId> {
         let mut ids: Vec<NodeId> = self.other.iter().copied().filter(|id| text(d, *id).is_some_and(uses)).collect();
-        ids.extend(self.art(d).into_iter().filter(|(_, t, open)| !open && uses(t)).map(|(id, ..)| id));
-        if !self.closed.symbols.is_empty() || !self.closed.patterns.is_empty() {
-            ids.extend(resource_texts(d, Some(&self.closed)).into_iter().filter(|(_, t, _)| uses(t)).map(|(id, ..)| id));
+        let art = self.art(d);
+        ids.extend(art.iter().filter(|(_, t, open)| !open && uses(t)).map(|(id, ..)| *id));
+        if !self.closed.is_empty() {
+            let seen: HashSet<_> = art.iter().map(|(id, t, _)| (*id, std::ptr::from_ref(*t))).collect();
+            let closed = resource_texts(d, &self.brushes, Some(&self.closed));
+            ids.extend(closed.into_iter().filter(|(id, t, _)| !seen.contains(&(*id, std::ptr::from_ref(*t))) && uses(t)).map(|(id, ..)| id));
         }
         ids
     }
@@ -4087,13 +4427,14 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let d = &s.doc()?.doc;
     let db = vectorcraft_text::FontDb::global();
     let _lent = db.lend_document_composite_fonts(&d.composite_fonts);
-    // The type in the art of the opacity masks of the objects in scope, and of the symbols and
-    // patterns in scope: all of them and the graph designs, or those the selection shows.
+    // The type in the art of the opacity masks of the objects in scope, and of the symbols, patterns
+    // and brushes in scope: all of them and the graph designs, or those the selection shows.
     let resources = if selected.is_some() { Some(selected_art(s, selected)?.0) } else { None };
+    let brushes = StoredArt::read_with_type(d);
     let mut texts: Vec<&TextObject> = ids.iter().filter_map(|id| text(d, *id)).collect();
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
-    texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
+    texts.extend(resource_texts(d, &brushes, resources.as_ref()).into_iter().map(|(_, t, _)| t));
     let mut found = BTreeMap::<UsedFont, InventoryFont<'_>>::new();
     for t in texts {
         let mut seen = BTreeSet::new();
@@ -4207,11 +4548,34 @@ fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut
     }
 }
 
+/// The family and the style that `p` gives for `k`. A style that is null counts as left out, and so does any
+/// value that is not a string while a saved step plays.
 fn font_param(p: &Value, k: &str, c: &str) -> Result<(String, Option<String>)> {
     let v = p.get(k).ok_or_else(|| bad(c, format!("missing `{k}`")))?;
     let family =
         v.get("family").and_then(Value::as_str).filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(c, format!("`{k}.family` is required")))?;
-    Ok((family.to_string(), v.get("style").and_then(Value::as_str).map(str::to_string)))
+    let style = if v["style"].is_null() { None } else { super::recorded_text(v, "style", c)? };
+    Ok((family.to_string(), style.map(str::to_string)))
+}
+
+/// The family name that type set in `font` takes, and whether it names a composite font ([`named_family`]).
+/// `None` when the font isn't available. It is an error of `command` when a composite font hides the family
+/// ([`refuse_hidden_family`]).
+pub(super) fn family_to_set(db: &vectorcraft_text::FontDb, font: &str, style: &str, command: &str) -> Result<Option<(String, bool)>> {
+    let named = named_family(db, font, style);
+    if let Some((family, false)) = &named {
+        refuse_hidden_family(db, family, command)?;
+    }
+    Ok(named)
+}
+
+/// Refuses `family`, the own name of a font that is not a composite font, when a composite font has that
+/// name: type that names it is set in the composite font, which hides the font.
+pub(super) fn refuse_hidden_family(db: &vectorcraft_text::FontDb, family: &str, command: &str) -> Result<()> {
+    if db.composite_font(family).is_none() {
+        return Ok(());
+    }
+    Err(bad(command, hidden_family_text(family)))
 }
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4221,8 +4585,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let db = vectorcraft_text::FontDb::global();
     // Any name of the family (ヒラギノ角ゴシック) is stored as its own name (Hiragino Sans), and a
     // composite font as its own name.
-    let composite = db.composite_font(&tf).is_some();
-    let Some(tf) = db.stored_family(&tf, ts.as_deref().unwrap_or("Regular")) else {
+    let _fonts = super::compositefonts::lend_active(s, db);
+    let Some((tf, composite)) = family_to_set(db, &tf, ts.as_deref().unwrap_or("Regular"), C)? else {
         return Err(font_unavailable(C, format!("font family `{tf}` is not available")));
     };
     let matches = |st: &vectorcraft_doc::CharStyle| {
@@ -4244,8 +4608,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Only text the Selection tool can reach changes: not hidden or locked, in a hidden or locked
     // group or layer, or on a locked artboard. The text left in the font is counted. The type in
-    // the opacity masks of the objects in scope, and in the art of the symbols and patterns in
-    // scope (all of them and the graph designs, or those the selection shows), changes too, unless
+    // the opacity masks of the objects in scope, and in the art of the symbols, patterns and brushes
+    // in scope (all of them and the graph designs, or those the selection shows), changes too, unless
     // it, a group around it in the art or the object whose mask holds it is hidden or locked.
     let selection_only = recorded_switch_or(p, "selectionOnly", false, C)?;
     let uses = |t: &TextObject| t.runs.iter().any(|r| matches(&r.style));
@@ -4312,18 +4676,30 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `n` or a descendant that is not hidden or locked, nor in a hidden or locked group,
-/// shows type in a font `uses` matches: text set in it, an instance of a symbol in `found`, an
-/// inline graphic of a symbol in `found`, a paint naming a pattern in `found`, or such type in the
-/// art of its opacity mask.
-fn reaches(n: &Node, uses: &impl Fn(&TextObject) -> bool, found: &Resources) -> bool {
+/// shows type in a font `uses` matches: text set in it, a symbol, pattern or brush tile in `found`
+/// ([`Resources::shown_by`]), or such type in the art of its opacity mask. Of the members of a compound path
+/// only the text objects in them and in their masks count, as in [`art_texts`], and with `in_tile`, for the
+/// art of a brush tile, none do ([`Tile::drawn_texts`]).
+fn reaches(n: &Node, uses: &impl Fn(&TextObject) -> bool, found: &Resources, brushes: &Brushes<'_>, in_tile: bool) -> bool {
+    let in_members = || n.children().is_some_and(|members| members.iter().any(|c| wanted(c, true, true, &|t, open| open && uses(t))));
     n.visible
         && !n.locked
         && (matches!(&n.kind, NodeKind::Text(t) if uses(t))
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if found.symbols.contains(symbol))
-            || inline_symbols(n).into_iter().any(|sym| found.symbols.contains(sym))
-            || paint_patterns(n).into_iter().any(|p| found.patterns.contains(p))
-            || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, uses, found))
-            || n.children().is_some_and(|ch| ch.iter().any(|c| reaches(c, uses, found))))
+            || found.shown_by(n, brushes)
+            || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, uses, found, brushes, in_tile))
+            || drawing_children(n).iter().any(|c| reaches(c, uses, found, brushes, in_tile))
+            || (!in_tile && matches!(n.kind, NodeKind::Compound { .. }) && in_members()))
+}
+
+/// [`reaches`] for art on the face of a 3D effect, which draws the symbols and patterns of [`mapped_symbols`] and
+/// [`mapped_patterns`].
+fn reaches_mapped(n: &Node, uses: &impl Fn(&TextObject) -> bool, found: &Resources) -> bool {
+    n.visible
+        && !n.locked
+        && (matches!(&n.kind, NodeKind::Text(t) if uses(t))
+            || mapped_symbols(n).into_iter().any(|sym| found.mapped.contains(sym))
+            || mapped_patterns(n).any(|p| found.patterns.contains(p))
+            || drawing_children(n).iter().any(|c| reaches_mapped(c, uses, found)))
 }
 
 /// What Replace Font says when it left text in the font that it can't reach.
@@ -4344,41 +4720,27 @@ fn select_font(s: &mut Session, p: &Value) -> Result<Value> {
             .any(|r| r.style.font_family.eq_ignore_ascii_case(&family) && style.as_ref().is_none_or(|x| r.style.font_style.eq_ignore_ascii_case(x)))
     };
     let mut hits: Vec<NodeId> = ids.into_iter().filter(|id| editable(*id) && text(d, *id).is_some_and(uses)).collect();
-    // The symbols and patterns whose art uses the font in type that is not hidden or locked, nor in
-    // a hidden or locked group of the art, also through the instances, patterns and opacity masks
-    // it holds. The pattern being edited is left out: its art is on the editing layer.
-    let mut found = Resources::default();
-    loop {
-        let symbols: Vec<String> = d
-            .symbols
-            .iter()
-            .filter(|sym| !found.symbols.contains(&sym.name) && reaches(&sym.art, &uses, &found))
-            .map(|sym| sym.name.clone())
-            .collect();
-        let patterns: Vec<String> = d
-            .patterns
-            .iter()
-            .filter(|p| !pattern_being_edited(d, &p.name) && !found.patterns.contains(&p.name) && p.art.iter().any(|a| reaches(a, &uses, &found)))
-            .map(|p| p.name.clone())
-            .collect();
-        if symbols.is_empty() && patterns.is_empty() {
-            break;
-        }
-        found.symbols.extend(symbols);
-        found.patterns.extend(patterns);
-    }
+    // The symbols, patterns and brush tiles whose art uses the font in type that is not hidden or locked,
+    // nor in a hidden or locked group of the art.
+    let brushes = Brushes::of(d);
+    let found = Resources::using(&brushes, &uses);
     // The objects the Selection tool can reach that show such type: the instances of those
-    // symbols, the text whose inline graphics draw them, the objects that those patterns paint,
-    // and the objects whose opacity mask holds it (not layers, which the Selection tool doesn't
-    // select).
+    // symbols, the text whose inline graphics draw them, the objects that those patterns and tiles
+    // paint (a compound path and not its members), and the objects whose opacity mask holds it (not
+    // layers, which the Selection tool doesn't select).
     let masked: HashSet<NodeId> = masked.into_iter().collect();
-    if !found.symbols.is_empty() || !found.patterns.is_empty() || !masked.is_empty() {
+    if !found.is_empty() || !masked.is_empty() {
         let texts: HashSet<NodeId> = hits.iter().copied().collect();
+        let members = super::docinfo::compound_members(d.layers.iter().map(|l| &**l));
+        let no_art = Resources::default();
         d.walk(&mut |n: &Node| {
-            let shows = matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if found.symbols.contains(symbol))
-                || inline_symbols(n).into_iter().any(|sym| found.symbols.contains(sym))
-                || paint_patterns(n).into_iter().any(|p| found.patterns.contains(p))
-                || (masked.contains(&n.id) && n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, &found)));
+            let member = members.contains(&std::ptr::from_ref(n));
+            let painted = !member && found.shown_by(n, &brushes);
+            // The mask of a member counts only with the text objects in it, as in `text.fonts` and
+            // `text.replaceFont` for a selection ([`selected_art`]).
+            let in_art = if member { &no_art } else { &found };
+            let in_mask = || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, in_art, &brushes, false));
+            let shows = painted || (masked.contains(&n.id) && in_mask());
             if shows && !n.is_layer() && !texts.contains(&n.id) && editable(n.id) {
                 hits.push(n.id);
             }
@@ -4682,6 +5044,7 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_brush::BrushKind;
     use vectorcraft_doc::CharStyle;
 
     use super::*;
@@ -6137,6 +6500,861 @@ mod tests {
         assert_eq!(pattern_families(&s, "Dots"), ["Inter"]);
     }
 
+    /// A scatter brush `name` made of one text for each font of `fonts`, with no object of it left on the
+    /// layers.
+    fn type_brush(s: &mut Session, name: &str, fonts: &[&str]) {
+        let mut ids = vec![];
+        for (i, font) in fonts.iter().enumerate() {
+            let text = json!({"x": 10, "y": 20 + 20 * i, "text": "Ab", "font": font});
+            ids.push(s.execute("text.create", &text).unwrap()["id"].clone());
+        }
+        s.execute("brush.new", &json!({"type": "scatter", "name": name, "ids": ids})).unwrap();
+        s.execute("edit.clear", &json!({"ids": ids})).unwrap();
+    }
+
+    /// The brush and the font family of the first run of each text in the art of the stored brushes.
+    fn brush_families(s: &Session) -> Vec<(String, String)> {
+        let brushes = StoredArt::read_with_type(&s.doc().unwrap().doc);
+        let mut out = vec![];
+        for (name, _, art) in brushes.roots() {
+            let mut texts = vec![];
+            art_texts(art, true, &mut texts);
+            out.extend(texts.iter().map(|(_, t, _)| (name.to_string(), t.runs[0].style.font_family.clone())));
+        }
+        out
+    }
+
+    /// Find Font, Missing Fonts and Document Info list the type in brushes, also in those that nothing
+    /// paints with. Find selects the objects that a drawn stroke paints with the brush, and Change changes the
+    /// open type of the brush, in one undo step. Replace Missing Fonts changes its hidden type too. An entry of
+    /// the library that does not read as a brush stays as it is stored.
+    #[test]
+    fn find_font_reaches_the_type_in_brushes() {
+        const LOST: &str = "Brush Only Family";
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        type_brush(&mut s, "Tags", &[LOST, LOST]);
+        type_brush(&mut s, "Unused", &["Source Serif 4"]);
+        assert_eq!(font_rows(&mut s, json!({})), [(LOST.to_string(), 2, 2), ("Source Serif 4".to_string(), 1, 1)]);
+        let missing = s.execute("text.missingFonts", &json!({})).unwrap();
+        assert_eq!((missing["count"].as_u64(), missing["fonts"][0]["family"].as_str()), (Some(1), Some(LOST)), "{missing}");
+        let info = s.execute("document.info", &json!({"category": "fonts"})).unwrap();
+        let uses: Vec<_> = info["fontUses"].as_array().unwrap().iter().map(|f| (f["font"].as_str().unwrap(), f["uses"].as_u64().unwrap())).collect();
+        assert_eq!(uses, [("Brush Only Family Regular", 2), ("Source Serif 4 Regular", 1)]);
+
+        let find = |s: &mut Session| s.execute("select.font", &json!({"family": LOST})).unwrap()["count"].as_u64();
+        assert_eq!(find(&mut s), Some(0), "nothing paints with the brush");
+        let mut painted = vec![];
+        for y in [20, 60] {
+            painted.push(s.execute("shape.rectangle", &json!({"x": 0, "y": y, "width": 50, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        }
+        s.execute("brush.apply", &json!({"name": "Tags", "ids": painted})).unwrap();
+        assert_eq!(find(&mut s), Some(2));
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(painted[0]), NodeId(painted[1])]);
+        let odd = json!({"name": "Odd", "type": "unknown"});
+        s.edit("Hide a text and add an entry", |d, _| {
+            StoredArt::read_with_type(d).edit(d, |name, _, art| {
+                if name == "Tags" {
+                    let texts = Arc::make_mut(art).children_mut().unwrap();
+                    Arc::make_mut(&mut texts[1]).visible = false;
+                }
+                Ok::<(), crate::EngineError>(())
+            })?;
+            d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut).unwrap().insert(0, odd.clone());
+            Ok(())
+        })
+        .unwrap();
+        // A stroke that draws nothing shows no brush.
+        let drawn = s.doc().unwrap().doc.node(NodeId(painted[1])).unwrap().appearance.stroke().unwrap().clone();
+        let undrawn = [
+            ("hidden", StrokeLayer { visible: false, ..drawn.clone() }),
+            ("at no opacity", StrokeLayer { opacity: 0.0, ..drawn.clone() }),
+            ("without a paint", StrokeLayer { paint: Paint::None, ..drawn.clone() }),
+            ("of no width", StrokeLayer { width: 0.0, ..drawn }),
+        ];
+        let none: [(String, u64, u64); 0] = [];
+        for (what, stroke) in undrawn {
+            s.edit("Change the stroke", |d, _| {
+                *d.node_mut(NodeId(painted[1])).unwrap().appearance.stroke_mut().unwrap() = stroke.clone();
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [painted[1]]})).unwrap();
+            assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), none, "a stroke {what}");
+            assert_eq!(find(&mut s), Some(1), "a stroke {what}");
+            assert_eq!(s.doc().unwrap().selection.objects, [NodeId(painted[0])], "a stroke {what}");
+        }
+
+        // Only the selection: the brushes the selected objects paint with.
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [(LOST.to_string(), 2, 2)]);
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let before = steps(&s);
+        let change = |selection_only: bool| json!({"from": {"family": LOST}, "to": {"family": "Inter"}, "selectionOnly": selection_only});
+        let reply =
+            |runs: u64, skipped: u64| json!({"runs": runs, "skipped": skipped, "warning": REPLACE_SKIPPED, "warningDetails": [REPLACE_SKIPPED]});
+        let families = |tags: [&str; 2]| {
+            [("Tags", tags[0]), ("Tags", tags[1]), ("Unused", "Source Serif 4")].map(|(name, family)| (name.to_string(), family.to_string()))
+        };
+        assert_eq!(s.execute("text.replaceFont", &change(true)).unwrap(), reply(1, 1));
+        assert_eq!(steps(&s), before + 1);
+        assert_eq!(brush_families(&s), families(["Inter", LOST]));
+        // Only the hidden type is left, so Change All changes nothing.
+        assert_eq!(s.execute("text.replaceFont", &change(false)).unwrap(), reply(0, 1));
+        assert_eq!(steps(&s), before + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(brush_families(&s), families([LOST, LOST]));
+        // The brush of a locked object keeps its type.
+        s.execute("select.set", &json!({"ids": [painted[0]]})).unwrap();
+        s.execute("object.lock", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [painted[0]]})).unwrap();
+        assert_eq!(s.execute("text.replaceFont", &change(true)).unwrap(), reply(0, 2));
+
+        assert_eq!(s.execute("addon.cleanup.replaceFonts", &json!({"font": "Inter"})).unwrap()["runs"], 2);
+        assert_eq!(brush_families(&s), families(["Inter", "Inter"]));
+        assert_eq!(s.execute("text.missingFonts", &json!({})).unwrap()["count"], 0);
+        assert_eq!(s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY][0], odd);
+    }
+
+    /// Find Font follows a brush to the type of a symbol in its art, and the fill and stroke of a type frame
+    /// to the type of their pattern and brush.
+    #[test]
+    fn find_font_follows_the_paint_of_a_type_frame_and_the_symbols_in_a_brush() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Source Serif 4"})).unwrap()["id"].clone();
+        let mark = s.execute("symbol.new", &json!({"name": "Mark", "ids": [text]})).unwrap()["id"].clone();
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Marks", "ids": [mark]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [mark]})).unwrap();
+        let tile = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "JetBrains Mono"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Tiles", "edit": false})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [tile]})).unwrap();
+        let area = json!({"x": 20, "y": 50, "text": "Text", "font": "Inter", "area": {"width": 80, "height": 60}});
+        let frame = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        s.edit("Paint the type frame", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(frame).unwrap().kind else { panic!("not type") };
+            let fill = vectorcraft_doc::pattern::pattern_paint("Tiles");
+            let mut look = vectorcraft_doc::Appearance::basic(fill, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            look.stroke_mut().unwrap().brush = Some("Marks".into());
+            t.type_path_paint = Some(Box::new(look));
+            Ok(())
+        })
+        .unwrap();
+        for family in ["Source Serif 4", "JetBrains Mono"] {
+            assert_eq!(s.execute("select.font", &json!({"family": family})).unwrap()["count"], 1, "{family}");
+            assert_eq!(s.doc().unwrap().selection.objects, [frame], "{family}");
+        }
+        let all = ["Inter", "JetBrains Mono", "Source Serif 4"].map(|family| (family.to_string(), 1, 1));
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), all);
+        // A brush with art of its own draws that art in place of the pattern that paints its stroke.
+        for (brush, count) in [(Some("Marks"), 0), (None, 1)] {
+            s.edit("Paint the stroke with the pattern", |d, _| {
+                let NodeKind::Text(t) = &mut d.node_mut(frame).unwrap().kind else { panic!("not type") };
+                let look = t.type_path_paint.as_mut().unwrap();
+                look.fill_mut().unwrap().paint = Paint::None;
+                let stroke = look.stroke_mut().unwrap();
+                stroke.paint = vectorcraft_doc::pattern::pattern_paint("Tiles");
+                stroke.brush = brush.map(str::to_string);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.execute("select.font", &json!({"family": "JetBrains Mono"})).unwrap()["count"], count, "{brush:?}");
+        }
+    }
+
+    /// Find Font lists, selects and changes the type of a symbol that a 3D effect draws on a face: for an object
+    /// with the effect, on the object itself, its fill or its stroke, for area type with the effect on its type
+    /// path, and for an instance of a symbol that holds such an object. A face that is turned away, a symbol moved
+    /// off its face or into the hole that a stroke leaves, and a hidden effect show no type.
+    #[test]
+    fn find_font_reaches_the_symbols_that_3d_effects_draw_on_faces() {
+        let cases: [(&str, (&str, f64), bool, usize); _] = [
+            ("an object", ("front", 0.0), true, 1),
+            ("an object", ("front", 500.0), true, 0),
+            ("an object", ("back", 0.0), true, 0),
+            ("an object", ("front", 0.0), false, 0),
+            ("a fill", ("front", 0.0), true, 1),
+            ("a fill", ("front", 0.0), false, 0),
+            ("a stroke", ("front", 40.0), true, 1),
+            ("a stroke", ("front", 0.0), true, 0),
+            ("a type path", ("front", 0.0), true, 1),
+            ("a symbol instance", ("front", 0.0), true, 1),
+        ];
+        for (on, (face, x), visible, count) in cases {
+            let case = format!("{on}, {face} face, moved by {x}, visible: {visible}");
+            let made = |r: Value| r["id"].as_u64().unwrap();
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+            let label = made(s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "JetBrains Mono"})).unwrap());
+            let mark = made(s.execute("symbol.new", &json!({"name": "Mark", "ids": [label]})).unwrap());
+            s.execute("edit.clear", &json!({"ids": [mark]})).unwrap();
+            let shape = if on == "a type path" {
+                let area = json!({"x": 100, "y": 100, "text": "Text", "font": "Inter", "area": {"width": 80, "height": 60}});
+                s.execute("text.create", &area)
+            } else {
+                s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60}))
+            };
+            let mut id = made(shape.unwrap());
+            s.edit("Draw the symbol on a face", |d, _| {
+                let graphic = json!({"symbol": "Mark", "face": face, "x": x, "y": 0.0, "scale": 100.0, "rotation": 0.0});
+                let params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "graphics": [graphic]});
+                let effect = Effect { visible, ..vectorcraft_render::effects::new_effect("threeD.extrude", &params).unwrap() };
+                let n = d.node_mut(NodeId(id)).unwrap();
+                if let NodeKind::Text(t) = &mut n.kind {
+                    let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0);
+                    look.effects.push(effect);
+                    t.type_path_paint = Some(Box::new(look));
+                    return Ok(());
+                }
+                let look = &mut n.appearance;
+                let effects = match on {
+                    "a fill" => &mut look.fill_mut().unwrap().effects,
+                    "a stroke" => &mut look.stroke_mut().unwrap().effects,
+                    _ => &mut look.effects,
+                };
+                effects.push(effect);
+                Ok(())
+            })
+            .unwrap();
+            if on == "a symbol instance" {
+                id = made(s.execute("symbol.new", &json!({"name": "Box", "ids": [id]})).unwrap());
+            }
+            s.execute("select.none", &json!({})).unwrap();
+            assert_eq!(s.execute("select.font", &json!({"family": "JetBrains Mono"})).unwrap()["count"], count, "{case}");
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            let rows = font_rows(&mut s, json!({"selectionOnly": true}));
+            let listed: Vec<(u64, u64)> =
+                rows.iter().filter(|(family, ..)| family == "JetBrains Mono").map(|(_, runs, objects)| (*runs, *objects)).collect();
+            assert_eq!(listed, vec![(1, 1); count], "{case}");
+            let change = json!({"from": {"family": "JetBrains Mono"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+            assert_eq!(s.execute("text.replaceFont", &change).unwrap()["runs"], count, "{case}");
+        }
+    }
+
+    /// The font that the tests of art on the face of a 3D effect look for.
+    const PANEL_FONT: &str = "JetBrains Mono";
+
+    fn panel_text(s: &mut Session, font: &str) -> u64 {
+        s.execute("text.create", &json!({"x": 15, "y": 35, "text": "Ab", "font": font})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    fn panel_rectangle(s: &mut Session, x: u64) -> u64 {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 80, "height": 60})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// The instance that takes the place of the objects `ids`, which become the symbol `name`.
+    fn panel_symbol(s: &mut Session, name: &str, ids: &[u64]) -> u64 {
+        s.execute("symbol.new", &json!({"name": name, "ids": ids})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// A rectangle whose 3D effect draws `symbol` on its front face.
+    fn panel_extrude(s: &mut Session, x: u64, symbol: &str) -> u64 {
+        let id = panel_rectangle(s, x);
+        let params = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "graphics": [{"symbol": symbol, "face": "front"}]});
+        let effect = vectorcraft_render::effects::new_effect("threeD.extrude", &params).unwrap();
+        s.edit("Map the symbol", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+        id
+    }
+
+    fn panel_with_inner_instance(s: &mut Session) -> u64 {
+        let text = panel_text(s, PANEL_FONT);
+        panel_symbol(s, "Inner", &[text])
+    }
+
+    fn panel_with_inline_graphic(s: &mut Session) -> u64 {
+        let inner = panel_with_inner_instance(s);
+        s.execute("edit.clear", &json!({"ids": [inner]})).unwrap();
+        let text = panel_text(s, "Inter");
+        s.execute("text.insertInline", &json!({"id": text, "at": 1, "symbol": "Inner"})).unwrap();
+        text
+    }
+
+    /// Adds the pattern "Tiles" with type in [`PANEL_FONT`].
+    fn panel_pattern(s: &mut Session) {
+        let tile = panel_text(s, PANEL_FONT);
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Tiles", "edit": false})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [tile]})).unwrap();
+    }
+
+    fn panel_with_pattern_fill(s: &mut Session) -> u64 {
+        panel_pattern(s);
+        let id = panel_rectangle(s, 10);
+        s.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [id]})).unwrap();
+        id
+    }
+
+    /// A line with the brush "Marks".
+    fn panel_brushed_line(s: &mut Session) -> u64 {
+        let id = s.execute("shape.line", &json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("brush.apply", &json!({"name": "Marks", "ids": [id]})).unwrap();
+        id
+    }
+
+    fn panel_with_brushed_pattern_stroke(s: &mut Session) -> u64 {
+        panel_pattern(s);
+        let stamp = panel_rectangle(s, 10);
+        s.execute("brush.new", &json!({"type": "scatter", "name": "Marks", "ids": [stamp]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [stamp]})).unwrap();
+        let id = panel_brushed_line(s);
+        s.edit("Set the stroke pattern", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().appearance.stroke_mut().unwrap().paint = vectorcraft_doc::pattern::pattern_paint("Tiles");
+            Ok(())
+        })
+        .unwrap();
+        id
+    }
+
+    fn panel_with_type_brush(s: &mut Session) -> u64 {
+        type_brush(s, "Marks", &[PANEL_FONT]);
+        panel_brushed_line(s)
+    }
+
+    fn panel_with_inner_effect(s: &mut Session) -> u64 {
+        let inner = panel_with_inner_instance(s);
+        s.execute("edit.clear", &json!({"ids": [inner]})).unwrap();
+        panel_extrude(s, 10, "Inner")
+    }
+
+    fn panel_with_mask(s: &mut Session) -> u64 {
+        let id = panel_rectangle(s, 10);
+        let text = panel_text(s, PANEL_FONT);
+        mask_with(s, id, text);
+        id
+    }
+
+    /// From an object whose 3D effect draws a symbol on a face, Find Font reaches the type that the symbol's art
+    /// draws there: not that of its effects, brush art and opacity masks, which it reaches from an instance of the
+    /// symbol. An instance draws a brush in place of the pattern of its stroke, and a face draws the pattern.
+    #[test]
+    fn find_font_reads_mapped_art_without_its_effects_or_masks() {
+        type PanelArt = fn(&mut Session) -> u64;
+        let cases: [(&str, PanelArt, [usize; 2]); _] = [
+            ("type", |s| panel_text(s, PANEL_FONT), [1, 1]),
+            ("a nested symbol instance", panel_with_inner_instance, [1, 1]),
+            ("an inline graphic", panel_with_inline_graphic, [1, 1]),
+            ("a pattern fill", panel_with_pattern_fill, [1, 1]),
+            ("a brushed stroke with a pattern", panel_with_brushed_pattern_stroke, [1, 0]),
+            ("a brush with type", panel_with_type_brush, [0, 1]),
+            ("an inner 3D effect", panel_with_inner_effect, [0, 1]),
+            ("an opacity mask", panel_with_mask, [0, 1]),
+        ];
+        let change = json!({"from": {"family": PANEL_FONT}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        for (case, build, counts) in cases {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let art = build(&mut s);
+            let instance = panel_symbol(&mut s, "Panel", &[art]);
+            let mapped = panel_extrude(&mut s, 125, "Panel");
+
+            let found = s.execute("select.font", &json!({"family": PANEL_FONT})).unwrap();
+            let mut selected = s.doc().unwrap().selection.objects.clone();
+            selected.sort_unstable();
+            let mut expected: Vec<_> = [mapped, instance].into_iter().zip(counts).filter(|&(_, count)| count > 0).map(|(id, _)| NodeId(id)).collect();
+            expected.sort_unstable();
+            assert_eq!(found["count"], expected.len(), "{case}");
+            assert_eq!(selected, expected, "{case}");
+
+            for ((carrier, id), count) in [("mapped face", mapped), ("symbol instance", instance)].into_iter().zip(counts) {
+                s.execute("select.set", &json!({"ids": [id]})).unwrap();
+                let rows: Vec<_> =
+                    font_rows(&mut s, json!({"selectionOnly": true})).into_iter().filter(|(family, ..)| family == PANEL_FONT).collect();
+                assert_eq!(rows, vec![(PANEL_FONT.to_string(), 1, 1); count], "{case}, {carrier}");
+                assert_eq!(s.execute("text.replaceFont", &change).unwrap()["runs"], count, "{case}, {carrier}");
+                if count > 0 {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Change reaches the type of a symbol from the face that draws it, also when a locked instance of the symbol is
+    /// selected too. Only the type in the symbol's opacity mask, which just the instance shows, is counted as skipped.
+    #[test]
+    fn replace_font_skips_only_the_mask_of_a_locked_instance_with_mapped_art() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let text = panel_text(&mut s, PANEL_FONT);
+        let masked = panel_with_mask(&mut s);
+        let instance = panel_symbol(&mut s, "Panel", &[text, masked]);
+        let mapped = panel_extrude(&mut s, 125, "Panel");
+
+        s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+        s.execute("object.lock", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [mapped, instance]})).unwrap();
+        let change = json!({"from": {"family": PANEL_FONT}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        let r = s.execute("text.replaceFont", &change).unwrap();
+        assert_eq!((r["runs"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{r}");
+
+        let panel = s.doc().unwrap().doc.symbol("Panel").unwrap();
+        let mut texts = vec![];
+        art_texts(&panel.art, true, &mut texts);
+        let families: Vec<_> = texts.iter().map(|(_, text, _)| text.runs[0].style.font_family.as_str()).collect();
+        assert_eq!(families, ["Source Sans 3", PANEL_FONT]);
+    }
+
+    /// Find Font goes from a stroke to the pattern that paints the art of its brush, and a change of the
+    /// selection changes the type of that pattern.
+    #[test]
+    fn find_font_reaches_the_pattern_in_the_art_of_a_brush() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+        let tile = id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "JetBrains Mono"})).unwrap());
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Tiles", "edit": false})).unwrap();
+        let bar = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 10})).unwrap());
+        s.edit("Add a brush", |d, _| {
+            let mut art = Node::clone(d.node(bar).unwrap());
+            art.appearance.fill_mut().unwrap().paint = vectorcraft_doc::pattern::pattern_paint("Tiles");
+            let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+            vectorcraft_brush::append(d, &[Brush { name: "Filled".into(), kind }]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [tile.0, bar.0]})).unwrap();
+        let line = id(&s.execute("shape.line", &json!({"x1": 10, "y1": 50, "x2": 180, "y2": 50})).unwrap());
+        s.execute("brush.apply", &json!({"name": "Filled", "ids": [line.0]})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "JetBrains Mono"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [line]);
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("JetBrains Mono".to_string(), 1, 1)]);
+        let change = json!({"from": {"family": "JetBrains Mono"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": 1}));
+        let mut texts = vec![];
+        art_texts(&s.doc().unwrap().doc.pattern("Tiles").unwrap().art[0], true, &mut texts);
+        let families: Vec<&str> = texts.iter().map(|(_, t, _)| t.runs[0].style.font_family.as_str()).collect();
+        assert_eq!(families, ["Source Sans 3"]);
+    }
+
+    /// Selection-scoped font commands reach the type in the opacity masks of the objects an Art brush
+    /// bends. Document-wide font commands reach the type in the entire brush definition.
+    #[test]
+    fn find_font_changes_only_the_masked_type_of_a_selected_art_brush() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+        let bar = s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Add a brush", |d, _| {
+            let [mut text, mut bar] = [text, bar].map(|id| Node::clone(d.node(NodeId(id)).unwrap()));
+            bar.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text.clone(), true)));
+            let mut loose_mask = text.clone();
+            loose_mask.id = d.alloc_id();
+            let NodeKind::Text(t) = &mut loose_mask.kind else { panic!("not type") };
+            t.runs.push(t.runs[0].clone());
+            t.runs[0].style.font_family = "JetBrains Mono".into();
+            text.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(loose_mask, true)));
+            let art = Node::group(d.alloc_id(), vec![Arc::new(bar), Arc::new(text)]);
+            let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::append(d, &[Brush { name: "Bent".into(), kind }]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [text]})).unwrap();
+        s.execute("brush.apply", &json!({"name": "Bent", "ids": [bar]})).unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "JetBrains Mono"})).unwrap()["count"], 0);
+        assert_eq!(s.execute("select.font", &json!({"family": "Inter"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(bar)]);
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Inter".to_string(), 1, 1)]);
+        assert_eq!(font_rows(&mut s, json!({})), [("Inter".to_string(), 3, 3), ("JetBrains Mono".to_string(), 1, 1)]);
+        let change = json!({"from": {"family": "JetBrains Mono"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": 0}));
+        for (selection_only, runs, loose_font) in [(true, 1, "Inter"), (false, 2, "Source Sans 3")] {
+            let change = json!({"from": {"family": "Inter"}, "to": {"family": "Source Sans 3"}, "selectionOnly": selection_only});
+            assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": runs}));
+            let families = ["Source Sans 3", loose_font, "JetBrains Mono"];
+            assert_eq!(brush_families(&s), families.map(|family| ("Bent".to_string(), family.to_string())));
+        }
+    }
+
+    /// A Scatter brush draws its art without an instance that draws a brushed stroke. Find and a change of the
+    /// selection leave out the type in the opacity mask of such an instance, and the document's list has it.
+    #[test]
+    fn find_font_skips_the_mask_of_an_instance_a_scatter_brush_leaves_out() {
+        use vectorcraft_brush::Scatter;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+        let text = id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Inter"})).unwrap());
+        let mask = id(&s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Mask", "font": "JetBrains Mono"})).unwrap());
+        let line = id(&s.execute("shape.line", &json!({"x1": 10, "y1": 80, "x2": 180, "y2": 80})).unwrap());
+        s.edit("Add a scatter brush", |d, _| {
+            let [text, mask, mut brushed] = [text, mask, line].map(|id| Node::clone(d.node(id).unwrap()));
+            brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            d.symbols.push(Symbol { name: "Brushed".into(), art: Arc::new(brushed), dynamic: false });
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
+            instance.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            let art = Node::group(d.alloc_id(), [instance, text].map(Arc::new).into());
+            let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+            vectorcraft_brush::append(d, &[Brush { name: "Tags".into(), kind }]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [text.0, mask.0]})).unwrap();
+        s.execute("brush.apply", &json!({"name": "Tags", "ids": [line.0]})).unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "JetBrains Mono"})).unwrap()["count"], 0);
+        assert_eq!(s.execute("select.font", &json!({"family": "Inter"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [line]);
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Inter".to_string(), 1, 1)]);
+        assert_eq!(font_rows(&mut s, json!({})), [("Inter".to_string(), 1, 1), ("JetBrains Mono".to_string(), 1, 1)]);
+        for (family, runs) in [("JetBrains Mono", 0), ("Inter", 1)] {
+            let change = json!({"from": {"family": family}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+            assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": runs}));
+        }
+        assert_eq!(
+            brush_families(&s),
+            [("Tags", "JetBrains Mono"), ("Tags", "Source Sans 3")].map(|(name, family)| (name.to_string(), family.to_string()))
+        );
+    }
+
+    /// A stroke of an image draws its brush only with an effect that gives the stroke a shape, and a guide draws
+    /// no stroke. Find and the list of the selection leave out the brush of a stroke that draws nothing.
+    #[test]
+    fn find_font_leaves_out_the_brush_of_an_image_stroke_without_a_shape() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        type_brush(&mut s, "Tags", &["Source Serif 4"]);
+        let line = s.execute("shape.line", &json!({"x1": 10, "y1": 50, "x2": 180, "y2": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("brush.apply", &json!({"name": "Tags", "ids": [line]})).unwrap();
+        let [shaped, plain] = s
+            .edit("Add two images and make the line a guide", |d, _| {
+                let line = d.node_mut(NodeId(line)).unwrap();
+                let NodeKind::Path { guide, .. } = &mut line.kind else { panic!("not a path") };
+                *guide = true;
+                let plain = line.appearance.clone();
+                let mut shaped = plain.clone();
+                let effect = Effect { id: "convertToShape.rectangle".into(), params: json!({}), visible: true };
+                shaped.stroke_mut().unwrap().effects.push(effect);
+                d.images.insert("image".into(), ImageBlob::new("image/png", vec![1]));
+                Ok([shaped, plain].map(|appearance| {
+                    let xf = craft_geom::Affine::IDENTITY;
+                    let image =
+                        ImageObject { key: "image".into(), width: 20, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+                    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+                    n.appearance = appearance;
+                    let id = n.id;
+                    d.insert(d.default_layer(), usize::MAX, n).unwrap();
+                    id
+                }))
+            })
+            .unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [shaped]);
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Source Serif 4".to_string(), 1, 1)]);
+        s.execute("select.set", &json!({"ids": [plain.0]})).unwrap();
+        let none: [(String, u64, u64); 0] = [];
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), none);
+    }
+
+    /// Change refuses a style that is not a string, for the old font and for the new one. The type, the brushes
+    /// and the undo history stay. A style that is null counts as left out, and so does any other value that is
+    /// not a string in a saved step.
+    #[test]
+    fn replace_font_refuses_a_style_that_is_not_a_string() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        type_brush(&mut s, "Tags", &["Inter"]);
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Inter"})).unwrap()["id"].as_u64().unwrap());
+        let change = |side: &str, style: Value| {
+            let mut change = json!({"from": {"family": "Inter"}, "to": {"family": "Source Sans 3"}});
+            change[side]["style"] = style;
+            change
+        };
+        let families = |family: &str| [("Tags".to_string(), family.to_string())];
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        for side in ["from", "to"] {
+            let error = s.execute("text.replaceFont", &change(side, json!(false))).unwrap_err().to_string();
+            assert!(error.contains("`style` must be a string"), "{side}: {error}");
+            let st = s.doc().unwrap();
+            assert_eq!(text(&st.doc, id), text(&before, id), "{side}");
+            assert_eq!(st.doc.unknown[vectorcraft_brush::DOC_KEY], before.unknown[vectorcraft_brush::DOC_KEY], "{side}");
+            assert_eq!(st.history.undo.len(), steps, "{side}");
+        }
+        assert_eq!(s.execute("text.replaceFont", &change("from", Value::Null)).unwrap(), json!({"runs": 2}));
+        assert_eq!(brush_families(&s), families("Source Sans 3"));
+        let back = json!({"from": {"family": "Source Sans 3", "style": false}, "to": {"family": "Inter"}});
+        let was = s.set_replaying(true);
+        let saved = s.execute("text.replaceFont", &back);
+        s.set_replaying(was);
+        assert_eq!(saved.unwrap(), json!({"runs": 2}), "a saved step");
+        assert_eq!(brush_families(&s), families("Inter"));
+    }
+
+    /// Find Font and selection-scoped font changes reach the corner tiles of a brushed type path
+    /// whose own appearance adds corners.
+    #[test]
+    fn find_font_reaches_corner_tiles_of_a_type_path_with_effects() {
+        use craft_geom::{Point, SubPath};
+        use vectorcraft_brush::PatternBrush;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let label = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Source Serif 4"})).unwrap()["id"].as_u64().unwrap();
+        let tile = s.execute("shape.rectangle", &json!({"x": 10, "y": 8, "width": 20, "height": 16})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 0, "y": 0, "text": "Text", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Brush a type path", |d, _| {
+            let [mask, side] = [label, tile].map(|id| Node::clone(d.node(NodeId(id)).unwrap()));
+            let mut corner = side.clone();
+            corner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner), ..Default::default() });
+            vectorcraft_brush::append(d, &[Brush { name: "Corners".into(), kind }]);
+
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(text)).unwrap().kind else { panic!("not type") };
+            let points = [Point::new(10.0, 80.0), Point::new(180.0, 80.0)];
+            let path = PathData::single(SubPath::polyline(&points, false));
+            t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+            let mut paint = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            paint.stroke_mut().unwrap().brush = Some("Corners".into());
+            paint.effects.push(Effect { id: "distort.zigZag".into(), params: json!({"size": 8, "ridges": 3, "points": "corner"}), visible: true });
+            t.type_path_paint = Some(Box::new(paint));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [label, tile]})).unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(text)]);
+        let families = ["Inter", "Source Serif 4"].map(|family| (family.to_string(), 1, 1));
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), families);
+        let change = json!({"from": {"family": "Source Serif 4"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": 1}));
+        assert_eq!(brush_families(&s), [("Corners".to_string(), "Source Sans 3".to_string())]);
+    }
+
+    /// A Pattern brush draws the type in its corner tiles and not the type in its side tile. No stroke draws the
+    /// opacity mask of a compound path's member. Find and a change of the selection reach only the drawn type.
+    #[test]
+    fn find_font_reaches_the_type_in_corner_tiles_and_not_the_masks_of_compound_members() {
+        use vectorcraft_brush::{PatternBrush, Scatter};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+        let texts = ["Inter", "Source Serif 4", "JetBrains Mono"]
+            .map(|font| id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": font})).unwrap()));
+        let bars = [10, 14].map(|x| id(&s.execute("shape.rectangle", &json!({"x": x, "y": 80, "width": 20, "height": 10})).unwrap()));
+        s.execute("select.set", &json!({"ids": bars.map(|bar| bar.0)})).unwrap();
+        let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.edit("Add brushes", |d, _| {
+            let [side, corner, mask] = texts.map(|text| Node::clone(d.node(text).unwrap()));
+            let mut shape = Node::clone(d.node(compound).unwrap());
+            let member = Arc::make_mut(&mut shape.children_mut().unwrap()[0]);
+            member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let [side, corner] = [side, corner].map(|text| Node::group(d.alloc_id(), vec![Arc::new(shape.clone()), Arc::new(text)]));
+            let brushes = [
+                ("Copies", BrushKind::Scatter(Scatter { art: corner.clone(), ..Default::default() })),
+                ("Corners", BrushKind::Pattern(PatternBrush { side, outer_corner: Some(corner), ..Default::default() })),
+            ];
+            vectorcraft_brush::append(d, &brushes.map(|(name, kind)| Brush { name: name.into(), kind }));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [texts[0].0, texts[1].0, texts[2].0, compound.0]})).unwrap();
+
+        for name in ["Copies", "Corners"] {
+            let square = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 90, "height": 90})).unwrap());
+            s.execute("brush.apply", &json!({"name": name, "ids": [square.0]})).unwrap();
+            for (family, drawn) in [("Inter", 0), ("JetBrains Mono", 0), ("Source Serif 4", 1)] {
+                assert_eq!(s.execute("select.font", &json!({"family": family})).unwrap()["count"], drawn, "{name}: {family}");
+            }
+            s.execute("select.set", &json!({"ids": [square.0]})).unwrap();
+            assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Source Serif 4".to_string(), 1, 1)], "{name}");
+            for (family, runs) in [("Inter", 0), ("JetBrains Mono", 0), ("Source Serif 4", 1)] {
+                let change = json!({"from": {"family": family}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+                assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": runs}), "{name}: {family}");
+            }
+            s.execute("edit.clear", &json!({"ids": [square.0]})).unwrap();
+        }
+        let families = [
+            ("Copies", "JetBrains Mono"),
+            ("Copies", "Source Sans 3"),
+            ("Corners", "JetBrains Mono"),
+            ("Corners", "Inter"),
+            ("Corners", "JetBrains Mono"),
+            ("Corners", "Source Sans 3"),
+        ];
+        assert_eq!(brush_families(&s), families.map(|(name, family)| (name.to_string(), family.to_string())));
+    }
+
+    /// A brush in the opacity mask of a compound path's member is not drawn, and Find Font doesn't count it for
+    /// the member. It counts in the mask of the compound path itself. A text object in either mask counts. The same
+    /// holds for a compound path in the art of a symbol or a pattern.
+    #[test]
+    fn find_font_leaves_out_brushes_in_the_mask_of_a_compound_member() {
+        use vectorcraft_brush::Scatter;
+
+        let cases = ["layer", "symbol", "pattern"].into_iter().flat_map(|place| [(place, true), (place, false)]);
+        for (place, on_member) in cases {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+            let texts = ["Source Serif 4", "JetBrains Mono"]
+                .map(|font| id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": font})).unwrap()));
+            let bars = [10, 14].map(|x| id(&s.execute("shape.rectangle", &json!({"x": x, "y": 80, "width": 20, "height": 10})).unwrap()));
+            s.execute("select.set", &json!({"ids": bars.map(|bar| bar.0)})).unwrap();
+            let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            let line = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 10})).unwrap());
+            let mut masked = compound;
+            s.edit("Add a mask", |d, _| {
+                let [in_brush, in_mask] = texts.map(|text| Node::clone(d.node(text).unwrap()));
+                let kind = BrushKind::Scatter(Scatter { art: in_brush, ..Default::default() });
+                vectorcraft_brush::append(d, &[Brush { name: "Copies".into(), kind }]);
+                let mut brushed = Node::clone(d.node(line).unwrap());
+                let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+                look.stroke_mut().unwrap().brush = Some("Copies".into());
+                brushed.appearance = look.into();
+                let art = Node::group(d.alloc_id(), vec![Arc::new(brushed), Arc::new(in_mask)]);
+                if on_member {
+                    masked = d.node(compound).unwrap().children().unwrap()[0].id;
+                }
+                d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                Ok(())
+            })
+            .unwrap();
+            s.execute("edit.clear", &json!({"ids": [texts[0].0, texts[1].0, line.0]})).unwrap();
+            // The object that Find selects, and the one whose selection lists the fonts.
+            let (shows, selected) = match place {
+                "symbol" => {
+                    let instance = id(&s.execute("symbol.new", &json!({"name": "Masked", "ids": [compound.0]})).unwrap());
+                    (instance, instance)
+                }
+                "pattern" => {
+                    s.execute("object.pattern.make", &json!({"ids": [compound.0], "name": "Masked", "edit": false})).unwrap();
+                    s.execute("edit.clear", &json!({"ids": [compound.0]})).unwrap();
+                    let square = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 90, "height": 90})).unwrap());
+                    s.edit("Fill with the pattern", |d, _| {
+                        let paint = vectorcraft_doc::pattern::pattern_paint("Masked");
+                        d.node_mut(square).unwrap().appearance = vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0).into();
+                        Ok(())
+                    })
+                    .unwrap();
+                    (square, square)
+                }
+                _ => (masked, compound),
+            };
+
+            for (family, found) in [("Source Serif 4", !on_member), ("JetBrains Mono", true)] {
+                let count = s.execute("select.font", &json!({"family": family})).unwrap()["count"].clone();
+                assert_eq!(count, usize::from(found), "{place}, {family}, on a member: {on_member}");
+                if found {
+                    assert_eq!(s.doc().unwrap().selection.objects, [shows], "{place}, {family}");
+                }
+                // The selection's own list agrees with what Find selects.
+                s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
+                let listed = font_rows(&mut s, json!({"selectionOnly": true})).iter().any(|(name, ..)| name == family);
+                assert_eq!(listed, found, "{place}, {family}, on a member: {on_member}");
+            }
+        }
+    }
+
+    /// Find Font and selection-scoped font changes follow a symbol instance to the brush its art uses.
+    #[test]
+    fn find_font_reaches_a_brush_used_by_a_symbol() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        type_brush(&mut s, "Tags", &["Source Serif 4"]);
+        let line = s.execute("shape.line", &json!({"x1": 10, "y1": 50, "x2": 180, "y2": 50})).unwrap()["id"].clone();
+        s.execute("brush.apply", &json!({"name": "Tags", "ids": [line]})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Tagged Line", "ids": [line]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        assert_eq!(s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"], 1);
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(instance)]);
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("Source Serif 4".to_string(), 1, 1)]);
+        let change = json!({"from": {"family": "Source Serif 4"}, "to": {"family": "Source Sans 3"}, "selectionOnly": true});
+        assert_eq!(s.execute("text.replaceFont", &change).unwrap(), json!({"runs": 1}));
+        assert_eq!(brush_families(&s), [("Tags".to_string(), "Source Sans 3".to_string())]);
+    }
+
+    /// Find, and a change of the selection, go from a stroke to what it draws of its brush. They leave out the
+    /// type in the art of an Art brush, a tile of a Pattern brush that the path, the compound path or the type
+    /// frame does not use, the brush of a stroke in the art and the brush of a compound path's member. The
+    /// document's list and Change All take them all.
+    #[test]
+    fn find_font_leaves_out_what_a_stroke_does_not_draw_of_its_brush() {
+        use vectorcraft_brush::{ArtBrush, PatternBrush, Scatter};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        type_brush(&mut s, "Tags", &["Source Serif 4"]);
+        let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
+        let tile = id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "JetBrains Mono"})).unwrap());
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Tiles", "edit": false})).unwrap();
+        let text = id(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Ab", "font": "Inter"})).unwrap());
+        let bar = id(&s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 10})).unwrap());
+        s.edit("Add brushes", |d, _| {
+            let [text, bar] = [text, bar].map(|id| Node::clone(d.node(id).unwrap()));
+            let (mut filled, mut stroked) = (bar.clone(), bar.clone());
+            filled.appearance.fill_mut().unwrap().paint = vectorcraft_doc::pattern::pattern_paint("Tiles");
+            stroked.appearance.stroke_mut().unwrap().brush = Some("Tags".into());
+            let with_type = Node::group(d.alloc_id(), vec![Arc::new(bar.clone()), Arc::new(text)]);
+            let brushes = [
+                ("Bent", BrushKind::Art(ArtBrush { art: with_type, ..Default::default() })),
+                ("Ends", BrushKind::Pattern(PatternBrush { side: bar, start: Some(filled), ..Default::default() })),
+                ("Nested", BrushKind::Scatter(Scatter { art: stroked, ..Default::default() })),
+            ];
+            vectorcraft_brush::append(d, &brushes.map(|(name, kind)| Brush { name: name.into(), kind }));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [tile.0, text.0, bar.0]})).unwrap();
+        let mut painted = vec![];
+        for (i, name) in ["Bent", "Ends", "Nested"].into_iter().enumerate() {
+            let closed = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 10 + 40 * i, "width": 50, "height": 20})).unwrap());
+            s.execute("brush.apply", &json!({"name": name, "ids": [closed.0]})).unwrap();
+            painted.push(closed.0);
+        }
+        let [outer, inner] = [json!({"x": 40, "y": 130, "width": 50, "height": 30}), json!({"x": 50, "y": 135, "width": 20, "height": 10})]
+            .map(|params| id(&s.execute("shape.rectangle", &params).unwrap()));
+        s.execute("select.set", &json!({"ids": [outer.0, inner.0]})).unwrap();
+        let compound = id(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.execute("brush.apply", &json!({"name": "Ends", "ids": [compound.0]})).unwrap();
+        painted.push(compound.0);
+        // The compound path's own stroke draws its members, and not the strokes that they keep.
+        s.edit("Brush a member", |d, _| {
+            let member = Arc::make_mut(&mut d.node_mut(compound).unwrap().children_mut().unwrap()[0]);
+            let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            member.appearance = look.into();
+            member.appearance.stroke_mut().unwrap().brush = Some("Tags".into());
+            Ok(())
+        })
+        .unwrap();
+
+        let area = json!({"x": 110, "y": 50, "text": "Frame", "font": "Source Sans 3", "area": {"width": 80, "height": 60}});
+        let frame = id(&s.execute("text.create", &area).unwrap());
+        s.edit("Brush the type frame", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(frame).unwrap().kind else { panic!("not type") };
+            let mut paint = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            paint.stroke_mut().unwrap().brush = Some("Ends".into());
+            // A hidden effect leaves the frame as it is.
+            paint.effects.push(Effect { id: "distort.zigZag".into(), params: json!({}), visible: false });
+            t.type_path_paint = Some(Box::new(paint));
+            Ok(())
+        })
+        .unwrap();
+        let open = id(&s.execute("shape.line", &json!({"x1": 120, "y1": 10, "x2": 180, "y2": 10})).unwrap());
+        s.execute("brush.apply", &json!({"name": "Ends", "ids": [open.0]})).unwrap();
+
+        for (family, shown) in [("Inter", vec![]), ("JetBrains Mono", vec![open]), ("Source Serif 4", vec![])] {
+            assert_eq!(s.execute("select.font", &json!({"family": family})).unwrap()["count"], shown.len(), "{family}");
+            assert_eq!(s.doc().unwrap().selection.objects, shown, "{family}");
+        }
+        s.execute("select.set", &json!({"ids": painted})).unwrap();
+        let none: [(String, u64, u64); 0] = [];
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), none);
+        let change = |selection_only: bool| json!({"from": {"family": "Inter"}, "to": {"family": "Source Sans 3"}, "selectionOnly": selection_only});
+        assert_eq!(s.execute("text.replaceFont", &change(true)).unwrap(), json!({"runs": 0}));
+        painted.push(open.0);
+        s.execute("select.set", &json!({"ids": painted})).unwrap();
+        assert_eq!(font_rows(&mut s, json!({"selectionOnly": true})), [("JetBrains Mono".to_string(), 1, 1)]);
+
+        let all = ["Inter", "JetBrains Mono", "Source Sans 3", "Source Serif 4"].map(|family| (family.to_string(), 1, 1));
+        assert_eq!(font_rows(&mut s, json!({})), all);
+        assert_eq!(s.execute("text.replaceFont", &change(false)).unwrap(), json!({"runs": 1}));
+        let families = [("Tags", "Source Serif 4"), ("Bent", "Source Sans 3")].map(|(name, family)| (name.to_string(), family.to_string()));
+        assert_eq!(brush_families(&s), families);
+    }
+
     /// The font families of the first runs of the text in the art of the document's graph designs.
     fn design_families(s: &Session) -> Vec<String> {
         let mut out = vec![];
@@ -6640,7 +7858,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let bounds = |s: &Session| art_texts_of(&s.doc().unwrap().doc).iter().map(|(_, t, _)| t.cached_bounds).collect::<Vec<_>>();
+        let no_brushes = StoredArt::default();
+        let bounds = |s: &Session| art_texts_of(&s.doc().unwrap().doc, &no_brushes).iter().map(|(_, t, _)| t.cached_bounds).collect::<Vec<_>>();
         assert_eq!(bounds(&s), [Some(stale), Some(stale)]);
         s.execute("text.rescanFonts", &json!({})).unwrap();
         let after = bounds(&s);
@@ -6686,7 +7905,8 @@ mod tests {
         .unwrap();
         let nested = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            art_texts_of(d).iter().flat_map(|(_, t, _)| t.runs.iter().filter_map(|r| r.inline.as_ref().map(|a| a.bounds))).collect::<Vec<_>>()
+            let texts = art_texts_of(d, &no_brushes);
+            texts.iter().flat_map(|(_, t, _)| t.runs.iter().filter_map(|r| r.inline.as_ref().map(|a| a.bounds))).collect::<Vec<_>>()
         };
         assert_eq!(nested(&s), [shrunk]);
         s.execute("text.rescanFonts", &json!({})).unwrap();

@@ -2345,6 +2345,60 @@ fn stored_brush_art_owner_names_a_repeated_name_as_listed() {
     assert_eq!(names, ["Dots", "Dots 2"]);
 }
 
+/// The brushes with type in their art, an opacity mask's art included, are read with the names that the
+/// Brushes panel lists. An edit writes only the entries whose stored art changes, which the measured bounds
+/// of type are not part of, and such an entry keeps the fields that a brush does not read. The other entries
+/// stay as stored, also one that does not read as a brush. An edit that fails writes nothing.
+#[test]
+fn an_edit_of_the_stored_art_writes_only_what_it_changed() {
+    use stored_art::StoredArt;
+    let mut d = Document::new(100.0, 100.0);
+    let dots = |art: Node| Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let letters = || type_art(Paint::solid(Color::BLACK), Paint::None);
+    d.unknown.insert(DOC_KEY.into(), serde_json::to_value([dots(rect_art(10.0, 4.0))]).unwrap());
+    assert!(StoredArt::read_with_type(&d).is_empty());
+    let mut masked = rect_art(10.0, 4.0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    d.unknown.insert(DOC_KEY.into(), serde_json::to_value([dots(rect_art(10.0, 4.0)), dots(letters()), dots(masked)]).unwrap());
+    let list = d.unknown.get_mut(DOC_KEY).and_then(serde_json::Value::as_array_mut).unwrap();
+    let unread = json!({ "enabled": true });
+    for entry in &mut list[1..] {
+        entry["futureSetting"] = unread.clone();
+        entry["art"]["futureArtData"] = unread.clone();
+    }
+    list.insert(0, json!({ "name": "Odd", "type": "unknown" }));
+    let stored = d.unknown[DOC_KEY].clone();
+
+    let brushes = StoredArt::read_with_type(&d);
+    assert_eq!(brushes.roots().map(|(name, tile, _)| (name, tile)).collect::<Vec<_>>(), [("Dots 2", 0), ("Dots 3", 0)]);
+    let measured = brushes.edit(&mut d, |_, _, art| {
+        if let NodeKind::Text(t) = &mut Arc::make_mut(art).kind {
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, 1.0, 1.0));
+        }
+        Ok::<(), &str>(())
+    });
+    assert_eq!((measured, &d.unknown[DOC_KEY]), (Ok(()), &stored));
+
+    let rename = |art: &mut Arc<Node>| Arc::make_mut(art).name = Some("changed".into());
+    let failed = StoredArt::read_with_type(&d).edit(&mut d, |name, _, art| {
+        rename(art);
+        if name == "Dots 3" { Err("stopped") } else { Ok(()) }
+    });
+    assert_eq!((failed, &d.unknown[DOC_KEY]), (Err("stopped"), &stored));
+
+    let renamed = StoredArt::read_with_type(&d).edit(&mut d, |name, _, art| {
+        if name == "Dots 3" {
+            rename(art);
+        }
+        Ok::<(), &str>(())
+    });
+    assert_eq!(renamed, Ok(()));
+    let (now, was) = (d.unknown[DOC_KEY].as_array().unwrap(), stored.as_array().unwrap());
+    assert_eq!((now.len(), &now[..3]), (4, &was[..3]));
+    assert_eq!((&now[3]["futureSetting"], &now[3]["art"]["futureArtData"]), (&unread, &unread));
+    assert_eq!(library(&d)[2].art()[0].name.as_deref(), Some("changed"));
+}
+
 /// `is_bristle` and `is_listed` answer as `find` does: a repeated name goes by its first brush, the numbered name by
 /// the later one, and a name the library does not have is no Bristle brush.
 #[test]
@@ -4882,6 +4936,67 @@ fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
     assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
 }
 
+/// [`Brush::shown_art`] keeps of the art what strokes draw: of a scatter brush everything but an instance that
+/// draws with a brush, and of an art brush only the path. The path keeps the type in its opacity mask, and its
+/// stroke is a plain one.
+#[test]
+fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(20.0, 20.0);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let mut path = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), look);
+    doc.symbols.push(Symbol { name: "Brushed".into(), art: Arc::new(path.clone()), dynamic: false });
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: Affine::IDENTITY });
+    let letters = || type_art(Paint::solid(Color::BLACK), Paint::None);
+    path.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    let art = Node::group(NodeId(0), [path, letters(), instance.clone()].map(Arc::new).into());
+    let scatter = Brush { name: "s".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) };
+    let is_type = |n: &Node| matches!(n.kind, NodeKind::Text(_));
+    for (brush, members) in [(scatter, vec![false, true]), (art_brush(art.clone(), ArtScale::Stretch), vec![false])] {
+        let shown = brush.shown_art(&doc, (0, &art), &mut Known::new()).unwrap();
+        let kept = shown.children().unwrap();
+        assert_eq!(kept.iter().map(|n| is_type(n)).collect::<Vec<_>>(), members, "{}", brush.name);
+        assert_eq!(kept[0].appearance.stroke().unwrap().brush, None, "{}", brush.name);
+        assert!(is_type(&kept[0].extras().mask.as_ref().unwrap().art), "{}", brush.name);
+    }
+    let type_only = art_brush(letters(), ArtScale::Stretch);
+    let instance_only = Brush { name: "instance".into(), kind: BrushKind::Scatter(Scatter { art: instance, ..Default::default() }) };
+    // An upright line has no extent along a stroke that takes the art from left to right.
+    let mut upright = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (0.0, 10.0).into()), Appearance::default());
+    upright.extras_mut().mask = Some(Box::new(OpacityMask::new(letters(), true)));
+    let side = PatternBrush { side: upright.clone(), start: Some(rect_art(4.0, 4.0)), ..Default::default() };
+    let thin_side = Brush { name: "side".into(), kind: BrushKind::Pattern(side) };
+    for brush in [type_only, instance_only, art_brush(upright, ArtScale::Stretch), thin_side] {
+        for tile in brush.numbered_art() {
+            assert!(brush.shown_art(&doc, tile, &mut Known::new()).is_none(), "{}", brush.name);
+        }
+    }
+    // A tile without a width, or with a repeat frame without an area, is left out by itself.
+    let line = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (0.0, 10.0).into()), Appearance::default());
+    let flat = Rect::new(0.0, 0.0, 4.0, 0.0);
+    let narrow = Rect::new(0.0, 0.0, 0.0, 4.0);
+    let tile = || Some(rect_art(4.0, 4.0));
+    let all = PatternBrush { side: rect_art(4.0, 4.0), outer_corner: tile(), inner_corner: tile(), start: tile(), end: tile(), ..Default::default() };
+    for (case, pattern, left) in [
+        ("every tile", all.clone(), vec![0, 1, 2, 3, 4]),
+        ("side frame", PatternBrush { side_frame: Some(narrow), ..all.clone() }, vec![]),
+        ("outer corner frame", PatternBrush { outer_corner_frame: Some(narrow), ..all.clone() }, vec![0, 2, 3, 4]),
+        ("inner corner frame", PatternBrush { inner_corner_frame: Some(flat), ..all.clone() }, vec![0, 1, 3, 4]),
+        ("outer corner art", PatternBrush { outer_corner: Some(line.clone()), ..all.clone() }, vec![0, 2, 3, 4]),
+        ("start frame", PatternBrush { start_frame: Some(flat), ..all.clone() }, vec![0, 1, 2, 4]),
+        ("end art", PatternBrush { end: Some(line), ..all }, vec![0, 1, 2, 3]),
+    ] {
+        let brush = Brush { name: case.into(), kind: BrushKind::Pattern(pattern) };
+        let shown = brush.numbered_art().into_iter().filter(|tile| brush.shown_art(&doc, *tile, &mut Known::new()).is_some());
+        assert_eq!(shown.map(|(number, _)| number).collect::<Vec<_>>(), left, "{case}");
+    }
+    let mut clear = art.clone();
+    clear.opacity = 0.0;
+    assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, (0, &clear), &mut Known::new()).is_none(), "art at no opacity");
+}
+
 /// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
 /// with brightness jitter the darkest that a copy can have.
 #[test]
@@ -4951,8 +5066,8 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
 }
 
 /// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, also in a symbol, so the
-/// copies along the path decide and not its tile. Like other art, they count as ink past a limit. Where effects can change
-/// the path, the tile counts too.
+/// copies along the path decide and not its tile. Like other art, they count as ink past a limit. Where visible effects can
+/// change the path, the tile counts too.
 #[test]
 fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Symbol};
@@ -5004,6 +5119,8 @@ fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites()
     for (distance, size, want) in [(5.0, 50.0, true), (10.0, 50.0, false), (10.0, 200.0, true)] {
         assert_eq!(marks_overprint(&brush(&hidden, distance, size), &offset, 1.0), want, "an effect, steps of {distance} pt, {size}%");
     }
+    offset.appearance.effects[0].visible = false;
+    assert!(!marks_overprint(&brush(&hidden, 5.0, 50.0), &offset, 1.0), "a hidden effect leaves the path as it is stored");
     // White sides, with the blend at the corners. The path without a corner has more sides than are looked at.
     let (outer_corner, colorization) = (Some(blend(&hidden, 10.0)), Colorization::None);
     let sides = PatternBrush { side: shown.clone(), outer_corner, colorization, ..Default::default() };
@@ -7694,16 +7811,15 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
         ] {
             let what = format!("{what}, corners {corners:?}, {sources:?}");
             let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
-            let numbers = |n: &Node| brush.drawn_art(n, &stroke(1.0), || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
-            let drawn = numbers(&n);
+            let numbers = |n: &Node, st: &StrokeLayer| brush.drawn_art(n, st, || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+            let drawn = numbers(&n, &stroke(1.0));
             assert_eq!([3, 4].map(|i| drawn.contains(&i)), [ends; 2], "{what}: the start and the end");
             let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
             let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
             assert_eq!(drawn, seen, "{what}");
             let dash = Some(vectorcraft_doc::Dash { pattern: vec![5.0, 5.0], ..Default::default() });
             let dashed = StrokeLayer { dash, ..stroke(1.0) };
-            let shown: Vec<usize> = brush.drawn_art(&n, &dashed, || n.stroke_path()).into_iter().map(|(i, _)| i).collect();
-            assert_eq!(shown, seen, "{what}, with dashes");
+            assert_eq!(numbers(&n, &dashed), seen, "{what}, with dashes");
             assert_eq!(art_colors(&stroke_pieces(&doc, &brush, path, &dashed)), pieces, "{what}, with dashes");
             // The path as a placed file that is reflected shows it, where its turns go the other way.
             let flip = Affine::scale_non_uniform(-1.0, 1.0);
@@ -7712,7 +7828,28 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
             assert_eq!(shown, seen, "{what}, reflected with its file");
             assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
             n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
-            assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");
+            assert_eq!(numbers(&n, &stroke(1.0)).len(), brush.numbered_art().len(), "{what}, with an effect");
+            n.appearance.effects[0].visible = false;
+            assert_eq!(numbers(&n, &stroke(1.0)), seen, "{what}, with a hidden effect");
+        }
+    }
+}
+
+/// A path that is one anchor, or whose anchors are all at one place, draws no art of a brush, and
+/// [`Brush::drawn_art`] gives none.
+#[test]
+fn a_path_without_a_length_draws_no_art() {
+    let doc = Document::new(1.0, 1.0);
+    let mut anchor = BezPath::new();
+    anchor.move_to((10.0, 10.0));
+    let scatter = BrushKind::Scatter(Scatter { art: rect_art(4.0, 4.0), ..Default::default() });
+    let pattern = BrushKind::Pattern(PatternBrush { side: rect_art(4.0, 4.0), ..Default::default() });
+    let [scatter, pattern] = [("s", scatter), ("p", pattern)].map(|(name, kind)| Brush { name: name.into(), kind });
+    for brush in [scatter, art_brush(rect_art(4.0, 4.0), ArtScale::Stretch), pattern] {
+        for (path, drawn) in [(&anchor, 0), (&line(10.0, 10.0, 10.0, 10.0), 0), (&line(10.0, 10.0, 90.0, 10.0), 1)] {
+            let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+            assert_eq!(brush.drawn_art(&n, &stroke(1.0), || Some(path.clone())).len(), drawn, "{}: {path:?}", brush.name);
+            assert_eq!(stroke_pieces(&doc, &brush, path, &stroke(1.0)).is_empty(), drawn == 0, "{}: {path:?}", brush.name);
         }
     }
 }
@@ -7750,7 +7887,8 @@ fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
 }
 
 /// The tiles that a pattern brush can draw along a path hold the art that the stroke draws from them: no
-/// start and end tiles on a closed path, also when its stroke has dashes, and no type.
+/// start and end tiles on a closed path, also when its stroke has dashes, and the type of a corner tile but
+/// not that of a tile that is bent.
 #[test]
 fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
     let gray = |gray: u8| Color::rgb8(gray, gray, gray);
@@ -7758,9 +7896,13 @@ fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
         let look = Appearance::basic(Paint::solid(gray(shade)), Paint::None, 0.0);
         Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
     };
-    let label = type_art(Paint::solid(gray(200)), Paint::None);
+    let labeled = |shade: u8, label: u8| {
+        let label = type_art(Paint::solid(gray(label)), Paint::None);
+        Node::group(NodeId(0), vec![Arc::new(tile(shade)), Arc::new(label)])
+    };
     let tiles = PatternBrush {
-        side: Node::group(NodeId(0), vec![Arc::new(tile(10)), Arc::new(label)]),
+        side: labeled(10, 200),
+        outer_corner: Some(labeled(60, 210)),
         start: Some(tile(110)),
         end: Some(tile(160)),
         colorization: Colorization::None,
@@ -7780,8 +7922,8 @@ fn the_tiles_along_a_path_are_those_that_its_stroke_draws() {
     };
     for (what, path, dashed, want) in [
         ("open", line(0.0, 0.0, 100.0, 0.0), false, vec![10, 110, 160]),
-        ("closed", closed.clone(), false, vec![10]),
-        ("closed with dashes", closed, true, vec![10]),
+        ("closed", closed.clone(), false, vec![10, 60, 210]),
+        ("closed with dashes", closed, true, vec![10, 60, 210]),
     ] {
         let mut stroke = stroke(1.0);
         stroke.brush = Some("Tiles".into());

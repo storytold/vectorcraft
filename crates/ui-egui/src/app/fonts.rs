@@ -43,13 +43,15 @@ impl VectorcraftApp {
             "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" if reply["fontChanged"] == true => given(),
             // The command reads its family without the spaces around it.
             "text.keepFont" if reply["fontChanged"] == true => given().map(|font| font.trim().to_string()),
-            // The family the text now carries: any name of it is stored as its own name. The name given stands for a
-            // composite font that a later step of the batch took out of use, by switching documents for one.
+            // The family the text now carries: any name of it is stored as its own name, which the command refuses for
+            // a font that a composite font hides. The name given stands for a composite font that a later step of the
+            // batch took out of use, by switching documents for one.
             "text.replaceFont" if reply["runs"].as_u64().is_some_and(|n| n > 0) => {
                 let to = &params["to"];
                 to["family"].as_str().map(|family| {
                     let style = to["style"].as_str().unwrap_or("Regular");
-                    vectorcraft_text::FontDb::global().stored_family(family, style).unwrap_or_else(|| family.to_string())
+                    let named = vectorcraft_engine::cmd::compositefonts::named_family(vectorcraft_text::FontDb::global(), family, style);
+                    named.map_or_else(|| family.to_string(), |(family, _)| family)
                 })
             }
             _ => None,

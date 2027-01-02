@@ -1,7 +1,9 @@
 //! The art of the stored brushes (a scatter or art brush's art, a pattern brush's tiles) as stored
 //! art of the document ([`Document::mounted_art`]): set on the document while a command looks it up
 //! by id or changes it, then written back into the library entries whose art changed. The Links
-//! panel finds the images and placed documents in that art this way.
+//! panel finds the images and placed documents in that art this way. A command that goes through
+//! the art without ids reads its roots ([`StoredArt::roots`]) and changes them
+//! ([`StoredArt::edit`]), as the font commands do for the type in it.
 
 use std::sync::Arc;
 
@@ -11,8 +13,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use crate::{Brush, BrushKind, DOC_KEY, update_entry, update_entry_with_copy};
 
 /// A projection of the art in a document's stored brush library: the brushes whose art holds images
-/// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), or
-/// all of them ([`StoredArt::read_all`]).
+/// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), those
+/// whose art holds type ([`StoredArt::read_with_type`]), or all of them ([`StoredArt::read_all`]).
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -79,6 +81,22 @@ fn holds_graph(n: &Node) -> bool {
     found
 }
 
+/// Whether `n` or its subtree, opacity-mask art included, holds type.
+fn holds_type(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= matches!(c.kind, NodeKind::Text(_)));
+    found
+}
+
+/// Whether `stored`, a stored brush library or a part of one, holds an object written as type.
+fn writes_type(stored: &Value) -> bool {
+    match stored {
+        Value::Object(fields) => fields.get("type").and_then(Value::as_str) == Some("text") || fields.values().any(writes_type),
+        Value::Array(items) => items.iter().any(writes_type),
+        _ => false,
+    }
+}
+
 impl StoredArt {
     /// The brushes of `doc`'s stored library whose art holds an image or a placed document (opacity
     /// masks included). An entry that does not read as a brush is left out, and so is left as it
@@ -100,6 +118,15 @@ impl StoredArt {
     /// designs that the document's graphs name.
     pub fn read_with_graphs(doc: &Document) -> Self {
         Self::read_where(doc, |n| holds_files(n) || holds_graph(n))
+    }
+
+    /// [`Self::read`] for the brushes whose art holds type (opacity masks included), such as the font
+    /// commands look through. No brush is read from a library that holds no type.
+    pub fn read_with_type(doc: &Document) -> Self {
+        if !doc.unknown.get(DOC_KEY).is_some_and(writes_type) {
+            return Self::default();
+        }
+        Self::read_where(doc, holds_type)
     }
 
     /// The brushes of `doc`'s stored library with a root of art that `wanted` holds for.
@@ -138,7 +165,8 @@ impl StoredArt {
 
     /// Gives the objects of the stored brushes' art that holds images or placed documents ids of
     /// their own in `doc`'s library, as [`Self::mount`] gives them, and writes the brushes whose
-    /// ids changed back. Does nothing while art is set on `doc` ([`Document::mounted_art`]).
+    /// ids changed back. Their entries keep the fields that a brush does not read. Does nothing while
+    /// art is set on `doc` ([`Document::mounted_art`]).
     pub fn persist_ids(doc: &mut Document) {
         if !doc.mounted_art.is_empty() {
             return;
@@ -153,6 +181,32 @@ impl StoredArt {
     /// The selected projection contains no stored brush art.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Each root of the art, with the name that the Brushes panel lists its brush under and the number of
+    /// the tile it is ([`Brush::numbered_art`]).
+    pub fn roots(&self) -> impl Iterator<Item = (&str, usize, &Arc<Node>)> {
+        self.entries.iter().flat_map(|e| {
+            e.brush.numbered_art().into_iter().zip(&e.art).map(|((tile, _), (art, owner))| {
+                let name = owner.get("name").and_then(Value::as_str).unwrap_or_default();
+                (name, tile, art)
+            })
+        })
+    }
+
+    /// Calls `f` with each of the [`Self::roots`] to change, and writes the brushes whose art it changed into
+    /// the library of `doc`, the document the art was read from: each into its entry, found as
+    /// [`Self::write_back`] finds it. The fields of that entry that a brush does not read stay, and so do the
+    /// other entries, those that don't read as a brush included. An error of `f` leaves the library as it is.
+    pub fn edit<E>(self, doc: &mut Document, mut f: impl FnMut(&str, usize, &mut Arc<Node>) -> Result<(), E>) -> Result<(), E> {
+        let mut edited = vec![];
+        for (name, tile, art) in self.roots() {
+            let mut art = Arc::clone(art);
+            f(name, tile, &mut art)?;
+            edited.push(art);
+        }
+        self.write(doc, edited);
+        Ok(())
     }
 
     /// Sets the art on `doc` as [`Document::mounted_art`], each object with an id of its own
@@ -192,16 +246,26 @@ impl StoredArt {
 
     /// [`Self::write_back`] without giving ids to the art of brushes added meanwhile.
     fn write_entries(self, doc: &mut Document) {
-        let mut mounted = std::mem::take(&mut doc.mounted_art).into_iter();
+        let mounted = std::mem::take(&mut doc.mounted_art).into_iter().map(|(n, _)| n).collect();
+        self.write(doc, mounted);
+    }
+
+    /// Writes `art`, the [`Self::roots`] in their order as they are now, into the library of `doc`, as
+    /// [`Self::write_back`] says. A brush that is stored the same as before keeps its entry: the measured
+    /// bounds of type are not stored.
+    fn write(self, doc: &mut Document, art: Vec<Arc<Node>>) {
+        let mut art = art.into_iter();
         let mut changed = vec![];
         for mut e in self.entries {
-            let now: Vec<Arc<Node>> = mounted.by_ref().take(e.art.len()).map(|(n, _)| n).collect();
+            let now: Vec<Arc<Node>> = art.by_ref().take(e.art.len()).collect();
             if now.len() != e.art.len() || now.iter().zip(&e.art).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
                 continue;
             }
             let numbered = e.numbered.take().map_or_else(|| e.brush.clone(), |art| e.with_art(art));
             let brush = e.with_art(now);
-            changed.push((e, numbered, brush));
+            if serde_json::to_value(&e.brush).ok() != serde_json::to_value(&brush).ok() {
+                changed.push((e, numbered, brush));
+            }
         }
         let Some(list) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut) else { return };
         for (Entry { slot, raw, brush: was, .. }, numbered, brush) in changed {

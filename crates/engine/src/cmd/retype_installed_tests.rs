@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Shape};
 use serde_json::json;
+use vectorcraft_doc::CompositeFont;
 use vectorcraft_text::retype::{RetypeIndex, Script, shape_key};
 use vectorcraft_text::{FontDb, FontFace};
 
@@ -704,6 +705,61 @@ fn a_run_away_from_the_list_hands_in_the_loaded_faces_that_match_with_the_instal
     assert_eq!((found.installed.read, found.installed.skipped), (1, 0));
 }
 
+/// A search reads no file of an installed font whose family name a composite font has, and finds the next font
+/// with the same glyphs.
+#[test]
+fn an_installed_font_that_a_composite_font_hides_is_not_read() {
+    let (db, _) = installed("hidden", &["Retype Copy H1", "Retype Copy H2"]);
+    let shapes = glyphs(&db, "k");
+    let refs: Vec<&BezPath> = shapes.iter().collect();
+    let _fonts = db.lend_document_composite_fonts(&[CompositeFont::new("retype copy h1", "Inter", "Regular")]);
+    let found = search(&db, &refs, false).unwrap();
+    let families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
+    assert_eq!(families, ["Retype Copy H2"]);
+    assert_eq!((found.read, found.skipped), (1, 0));
+    assert!(unloaded(&db, "Retype Copy H1"));
+}
+
+/// An installed font that is not loaded is named as hidden only when the installed fonts are searched, and it stays
+/// unloaded. A loaded one is named in both cases.
+#[test]
+fn a_hidden_installed_family_is_named_without_loading_its_font() {
+    const UNLOADED: &str = "Retype Copy H3";
+    const LOADED: &str = "Source Sans 3";
+    let (db, _) = installed("hidden-families", &[UNLOADED]);
+    let _fonts = db.lend_document_composite_fonts(&[UNLOADED, LOADED].map(|name| CompositeFont::new(name, "Inter", "Regular")));
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let hidden = vectorcraft_doc::cancel::scope(&token, None, || super::hidden_families(&db, true));
+    assert!(matches!(hidden, Err(crate::EngineError::Cancelled)));
+    assert!(unloaded(&db, UNLOADED));
+    for (search_installed, families) in [(false, vec![LOADED]), (true, vec![UNLOADED, LOADED])] {
+        let hidden = super::hidden_families(&db, search_installed).unwrap();
+        assert_eq!(hidden.iter().map(String::as_str).collect::<Vec<_>>(), families, "installed: {search_installed}");
+    }
+    assert!(unloaded(&db, UNLOADED));
+}
+
+/// A run away from the command leaves out the loaded and the installed fonts that the composite fonts of its own
+/// document hide. The composite fonts that the database holds, those of the documents in front, hide none.
+#[test]
+fn a_run_away_from_the_command_uses_the_composite_fonts_of_its_document() {
+    let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+    *d.composite_fonts = ["Source Sans 3", "Retype Copy D1"].map(|name| CompositeFont::new(name, "Inter", "Regular")).to_vec();
+    let doc = Arc::new(d);
+    for (tag, command, fonts) in [("hidden-run", "type.retype", Some(vec![])), ("hidden-list-run", "type.retypeFonts", None)] {
+        let (db, _) = installed(tag, &["Retype Copy D1", "Retype Copy D2"]);
+        // The bundled Source Sans 3 is loaded, and has the same glyphs as the copies.
+        let shapes = whole(glyphs(&db, "Rx"));
+        assert!(db.set_composite_font(&CompositeFont::new("Retype Copy D2", "Inter", "Regular")));
+        let faces = super::Faces::Of { doc: doc.clone(), fonts };
+        let search = super::RetypeSearch { work: None, command, doc: 1, shapes, faces, tolerance: 0.0, script: None };
+        let found = search.run_in(&db).unwrap();
+        let families: Vec<&str> = found.installed.faces.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(families, ["Retype Copy D2"], "{command}");
+    }
+}
+
 #[test]
 fn faces_a_list_turns_down_are_loaded_and_take_no_place() {
     let (db, _) = installed("listed", &["Retype Copy R", "Retype Copy S", "Retype Copy T"]);
@@ -1216,6 +1272,29 @@ fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     handed_for("type.retype", uid).hand_in(&mut s);
     let _ = s.execute("type.retype", &json!({"installed": false}));
     assert!(s.retype_hand_off.is_none());
+}
+
+/// What a search found is not used once the document has a composite font that hides one of the fonts found.
+#[test]
+fn what_a_search_found_is_not_used_once_the_document_hides_a_font_of_it() {
+    let (db, _) = installed("handed-hidden", &["Retype Copy Q"]);
+    let face = db.face("Retype Copy Q", "Regular").unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let doc = s.doc().unwrap().uid;
+    for hidden in [false, true] {
+        if hidden {
+            s.edit("Add a composite font", |d, _| {
+                d.composite_fonts.push(CompositeFont::new("Retype Copy Q", "Inter", "Regular"));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let installed = super::Installed { faces: vec![face.clone()], ..Default::default() };
+        super::RetypeFound { read: None, command: "type.retypeFonts", doc, script: None, installed }.hand_in(&mut s);
+        let used = super::handed(&mut s, "type.retypeFonts", None);
+        assert_eq!(used.map(|found| found.faces.len()), (!hidden).then_some(1), "hidden: {hidden}");
+    }
 }
 
 /// The installed fonts a search for one script reads are not those another one reads, so a command

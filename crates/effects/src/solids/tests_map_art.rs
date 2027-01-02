@@ -683,6 +683,7 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
         for (id, params) in cases {
             let n = object(id, params);
             assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id} {}", n.appearance.effects[0].params);
+            assert_eq!(crate::drawn_graphic_symbols(&d, &n), vec!["Mark"; usize::from(drawn)], "{id} {}", n.appearance.effects[0].params);
             assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
         }
     }
@@ -708,6 +709,7 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
     let effects = std::mem::take(&mut on_fill.appearance.effects);
     on_fill.appearance.fill_mut().unwrap().effects = effects.clone();
     assert!(crate::draws_mapped_symbols(&d, &on_fill), "the effect on the fill");
+    assert_eq!(crate::drawn_graphic_symbols(&d, &on_fill), ["Mark"], "the effect on the fill");
     let mut frame = Appearance::basic(Paint::solid(GREEN), Paint::None, 0.0);
     frame.effects = effects;
     let mut text = vectorcraft_doc::TextObject::point(Point::new(0.0, 0.0), "", vectorcraft_doc::CharStyle::default());
@@ -715,11 +717,14 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
     text.type_path_paint = Some(Box::new(frame));
     let mut text = Node::new(NodeId(8), NodeKind::Text(Box::new(text)));
     assert!(crate::draws_mapped_symbols(&d, &text), "the effect on the type path");
+    assert_eq!(crate::drawn_graphic_symbols(&d, &text), ["Mark"], "the effect on the type path");
     let NodeKind::Text(t) = &mut text.kind else { panic!("type fixture") };
     t.type_path_paint.as_mut().unwrap().effects.clear();
     for (surface, drawn) in [(1, true), (2, false), (99, false)] {
         text.appearance.effects = object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface, "Mark")})).appearance.effects.clone();
         assert_eq!(crate::draws_mapped_symbols(&d, &text), drawn, "the effect on the type with a painted path, surface {surface}");
+        let symbols = crate::drawn_graphic_symbols(&d, &text);
+        assert_eq!(symbols, vec!["Mark"; usize::from(drawn)], "the effect on the type with a painted path, surface {surface}");
     }
 }
 

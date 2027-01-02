@@ -392,6 +392,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `stored-family` also reads code that ships: the own name of a font's family taken without the check for a
+//! composite font of that name ([`stored_family`]).
+//!
 //! `kept-box` also reads code that ships: a command that puts art in the place of an object and does not
 //! keep the box of the envelopes around it ([`kept_box`]).
 //!
@@ -621,6 +624,7 @@ mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
 mod stale_path;
+mod stored_family;
 mod subset;
 mod symbol_size;
 mod tag_count;
@@ -819,6 +823,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    StoredFamily,
     KeptBox,
     JoinedWarning,
     ForeignHref,
@@ -976,6 +981,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::StoredFamily,
         Rule::KeptBox,
         Rule::JoinedWarning,
         Rule::ForeignHref,
@@ -1133,6 +1139,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::StoredFamily => "stored-family",
             Rule::KeptBox => "kept-box",
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
@@ -1483,6 +1490,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::StoredFamily => {
+                "take the name from `family_to_set` in `crates/engine/src/cmd/fonts.rs`, which refuses a font that a composite font hides. Where the name is only compared or shown, take it from `named_family` in `crates/engine/src/cmd/compositefonts.rs`, which says whether it is a composite font's"
+            }
             Rule::KeptBox => {
                 "run the edit in `Document::keep_envelope_sources` with the objects that it replaces, as in `s.edit(label, |d, sel| d.keep_envelope_sources(&ids, |d| replace(d, sel)))`. If the edit leaves the bounds of the objects as they are, or a function in another file keeps the box, say so in an allow comment"
             }
@@ -1679,7 +1689,7 @@ fn route_gate_changed(
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
 /// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
-/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
+/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `stored-family`, `kept-box`, `joined-warning`,
 /// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
@@ -1729,6 +1739,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::StoredFamily
             | Rule::KeptBox
             | Rule::JoinedWarning
             | Rule::ForeignHref
@@ -4568,6 +4579,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(stored_family::hits(&file, inherited_cfgs));
     hits.extend(kept_box::hits(&file, inherited_cfgs));
     hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));

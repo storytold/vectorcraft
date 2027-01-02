@@ -19,6 +19,7 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::retype::{MAX_FACES, NearKey, RetypeIndex, Script, encoded_glyphs_in, is_plain, shape_key};
 use vectorcraft_text::{FontDb, FontFace, InstalledFace};
 
+use super::super::compositefonts::hides_family;
 use super::super::{EngineError, Result, Session, bad};
 use super::fonts::Hit;
 use super::outside::{self, ByFace};
@@ -236,13 +237,40 @@ fn listed_letters<'a>(letters: &[&'a BezPath]) -> Letters<'a> {
     Letters::new(letters, super::image::DEFAULT_TOLERANCE, true)
 }
 
-/// The installed faces not loaded yet ([`FontDb::unloaded_installed_faces`]) that a search reads:
-/// with `script`, those of the families it reads ([`Script::reads`]). A cancel stops it before the
-/// first family and between families.
+/// Whether type can be set in the font of `f`, an installed one, by its family name: no composite font has that
+/// name. The composite fonts are those that the commands lend for the document.
+pub(super) fn is_usable(db: &FontDb, f: &FontFace) -> bool {
+    db.composite_font(&f.family).is_none()
+}
+
+/// The loaded faces that type can be set in ([`is_usable`]).
+pub(super) fn usable_faces(db: &FontDb) -> Vec<Arc<FontFace>> {
+    let mut faces = db.loaded_faces();
+    faces.retain(|f| is_usable(db, f));
+    faces
+}
+
+/// The families of the loaded faces that composite fonts hide and, with `installed`, those of the hidden installed
+/// faces that are not loaded ([`is_usable`]). It loads no font.
+pub(super) fn hidden_families(db: &FontDb, installed: bool) -> Result<BTreeSet<String>> {
+    let mut hidden: BTreeSet<String> = db.loaded_faces().iter().filter(|f| !is_usable(db, f)).map(|f| f.family.clone()).collect();
+    if installed {
+        let unloaded = db.unloaded_installed_faces();
+        // Canceled work gets no installed faces before their first scan ends: that list is not the answer.
+        vectorcraft_doc::cancel::check()?;
+        hidden.extend(unloaded.into_iter().map(|f| f.family).filter(|family| db.composite_font(family).is_some()));
+    }
+    Ok(hidden)
+}
+
+/// The installed faces not loaded yet ([`FontDb::unloaded_installed_faces`]) that a search reads: those
+/// whose family name no composite font has ([`is_usable`]) and, with `script`, those of the families it
+/// reads ([`Script::reads`]). A cancel stops it before the first family and between families.
 pub(super) fn unloaded(db: &FontDb, script: Option<Script>) -> Result<Vec<InstalledFace>> {
     let mut faces = db.unloaded_installed_faces();
     // Canceled work gets no installed faces before their first scan ends: that list is not the answer.
     vectorcraft_doc::cancel::check()?;
+    faces.retain(|f| db.composite_font(&f.family).is_none());
     if let Some(script) = script {
         let mut reads: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         for f in &faces {
@@ -268,7 +296,7 @@ pub(super) fn loaded_rest(db: &FontDb, shapes: &[&BezPath], compared: &[u32]) ->
     Ok(loaded_rest_for(db, &whole(shapes), &[], 0.0, compared)?.0)
 }
 
-/// The loaded faces that are not among `compared` (those past the [`MAX_FACES`] a Retype compares
+/// The [`usable_faces`] that are not among `compared` (those past the [`MAX_FACES`] a Retype compares
 /// first) that one of `shapes` that is not plain ([`is_plain`]) is found in at `tolerance`
 /// ([`found_in`]), indexed [`MAX_FACES`] at a time: the faces of the glyphs it matches. The glyphs of
 /// a split shape may be spread over those groups and the faces of `beside` (the indexes of faces
@@ -285,7 +313,7 @@ pub(super) fn loaded_rest_for(db: &FontDb, shapes: &[Sought], beside: &[&RetypeI
         return Ok((out, done, vec![], false));
     }
     let mut spent = false;
-    let rest: Vec<Arc<FontFace>> = db.loaded_faces().into_iter().filter(|f| !compared.contains(&f.id())).collect();
+    let rest: Vec<Arc<FontFace>> = usable_faces(db).into_iter().filter(|f| !compared.contains(&f.id())).collect();
     // The earlier groups' indexes that hold glyphs of the shapes, while a split shape is not found
     // yet: the latest [`MAX_KEPT_GROUPS`].
     let mut kept: Vec<RetypeIndex> = vec![];
@@ -1070,6 +1098,15 @@ impl Faces {
             Faces::Of { doc, fonts: None } => super::fonts::listed_faces(db, doc, script),
         }
     }
+
+    /// The composite fonts of the document the faces are picked in, which hide installed fonts.
+    fn composite_fonts(&self) -> &[vectorcraft_doc::CompositeFont] {
+        match self {
+            #[cfg(test)]
+            Faces::Given(_) => &[],
+            Faces::Of { doc, .. } => &doc.composite_fonts,
+        }
+    }
 }
 
 /// A shape a [`RetypeSearch`] compares, as `type.retype` matches it ([`super::shape_parts`]): its
@@ -1175,13 +1212,16 @@ fn installed_scans(db: &FontDb) -> u64 {
 /// What a search limited to `script` (none for every one) found for the active document of `s`,
 /// handed in for `command` ([`RetypeFound`]). A search for another script read other fonts, and
 /// `type.retype` searches only for the letters no loaded font matches, at its own tolerance, while the
-/// commands that list fonts search for all of them: such a result is not used. It is taken whatever it was
-/// made for, so it is used once.
+/// commands that list fonts search for all of them: such a result is not used. Nor is one with a font that a
+/// composite font of the document hides, which the document did not have at the search. It is taken whatever
+/// it was made for, so it is used once.
 pub(super) fn handed(s: &mut Session, command: &str, script: Option<Script>) -> Option<Installed> {
     let found = s.retype_hand_off.take()?;
-    let doc = s.doc().ok()?.uid;
+    let st = s.doc().ok()?;
     let converts = |command: &str| command == "type.retype";
-    (converts(found.command) == converts(command) && found.doc == doc && found.script == script).then_some(found.installed)
+    let fits = converts(found.command) == converts(command) && found.doc == st.uid && found.script == script;
+    let hidden = |f: &Arc<FontFace>| hides_family(&st.doc, &f.family);
+    (fits && !found.installed.faces.iter().any(hidden)).then_some(found.installed)
 }
 
 /// Whether a search can reuse the shapes of `ids`. Their enclosing layer objects are unchanged
@@ -1423,6 +1463,7 @@ impl RetypeSearch {
     /// The loaded and installed faces that match the worker's `pieces`, with the tolerance the letters
     /// traced from images are matched at, or else the search's own shapes.
     fn search_fonts(&self, db: &FontDb, pieces: Option<(&[super::Piece], f64)>) -> Result<Installed> {
+        let _fonts = db.lend_document_composite_fonts(self.faces.composite_fonts());
         let picked = self.faces.get(db, self.script);
         if self.command != "type.retype" {
             let (shapes, letters) = match pieces {
@@ -1496,8 +1537,8 @@ impl RetypeSearch {
         // The loaded faces past the ones compared first, then the installed fonts for what
         // none of them matches; the command takes both from what is handed in.
         let compared: Vec<u32> = picked.iter().map(|f| f.id()).collect();
-        // Every face loaded now is compared, among the first ones or with the rest.
-        let scanned: Vec<u32> = compared.iter().copied().chain(db.loaded_faces().iter().map(|f| f.id())).collect();
+        // Every usable face loaded now is compared, among the first ones or with the rest.
+        let scanned: Vec<u32> = compared.iter().copied().chain(usable_faces(db).iter().map(|f| f.id())).collect();
         // A split shape's glyphs may be spread over the faces compared first and the others.
         // Near matching spends an index's comparison budget, so with a tolerance the faces
         // compared first are indexed again for each search that has a split shape to look for.

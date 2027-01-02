@@ -284,9 +284,9 @@ fn linked_page_fonts(mut files: Vec<LinkedFile>, placed: &BTreeMap<ShownLink, Pl
 }
 
 /// The fonts of the type on `pages` of the PDF, `.ai` or EPS file `name` (`bytes`, found at
-/// `path`), and on the placed documents that art holds (an EPS file whose bytes a legacy `.ai` or
-/// EPS file includes), [`MAX_NESTED_PAGES`] deep; none for other files. A PDF is read without a copy
-/// of it.
+/// `path`), and on the placed documents that the art and its symbols, patterns, brushes and graph designs
+/// hold (an EPS file whose bytes a legacy `.ai` or EPS file includes), [`MAX_NESTED_PAGES`] deep; none for
+/// other files. A PDF is read without a copy of it.
 fn page_fonts(name: &str, bytes: &Arc<Vec<u8>>, path: &str, pages: &PlacedPages) -> Result<BTreeSet<super::fonts::UsedFont>> {
     nested_page_fonts(name, bytes, path, pages, 0)
 }
@@ -311,11 +311,11 @@ fn nested_page_fonts(name: &str, bytes: &Arc<Vec<u8>>, path: &str, pages: &Place
                 continue;
             }
             let mut inner = Vec::new();
-            let patterns = a.doc.patterns.iter().flat_map(|p| p.art.iter().map(|n| &**n));
-            for n in a.doc.layers.iter().map(|l| &**l).chain(a.doc.symbols.iter().map(|s| &*s.art)).chain(patterns).chain(&a.nodes) {
+            super::links::with_brush_art(&a.doc).visit_placed(|_, p| inner.push(p.clone()));
+            for n in &a.nodes {
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let vectorcraft_doc::NodeKind::PlacedDocument(p) = &n.kind {
-                        inner.push(p.clone());
+                        inner.push((**p).clone());
                     }
                 });
             }

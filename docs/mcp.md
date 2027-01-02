@@ -8244,10 +8244,26 @@ through `$`:
   `justification` (a `Justification` value, set with `text.setStyle`; the Auto alignment new type has reads as `LEFT`,
   or `RIGHT` in a right-to-left paragraph, and setting a value replaces it), `firstLineIndent`, `leftIndent`, `rightIndent`,
   `spaceBefore` and `spaceAfter` (-1296 to 1296 pt, set with `text.setFormat`). `app.textFonts`
-  (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
-  `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
-  the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation`, `TextAntialias`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`,
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists the composite fonts of the active document, each
+  with the style `Regular`, and every style of every other family in the font menu, with
+  `length`, `[i]`, `index(key)` and `getByName(name)`. The list is made once in a run, for the document that
+  is active when the script first reads an entry, the length or a name of it, or the `textFont` of type. Reading
+  `app.textFonts` alone does not make it.
+  Fonts that the script reads from type are added to the list.
+  `getByName` looks up `name` as a PostScript name, comparing letters and digits alone. It searches bundled and
+  installed fonts and fonts used from an open document's own files. If no PostScript name matches, it searches the
+  composite fonts of the document that is active at the call and the
+  list for a family and style that match `name` when joined by a space. When several fonts have that family
+  and style, the composite font of the active document comes first and a composite font of another document last.
+  A `TextFont` represents a family and a style. When several versions share those two names, `getByName` returns
+  the version the family and style resolve to. A `TextFont` has `family`, `style` and `name`, its PostScript name.
+  A composite font takes its `name` from its Kanji part's font. A font that is not installed takes its `name` from
+  its family and style with spaces removed and a hyphen between them.
+  Assigning a range its own `textFont` leaves it as it is. Changing `textFont` throws an error, and the text keeps its
+  font, when the name of the font gives another font in the text's document. This happens with an installed or embedded
+  font when a composite font of the document has its family name and so hides it. It also happens with a composite font
+  of another document when the text's document has no composite font of its name and another font has the name. The
+  enumerations `TextType`, `TextOrientation`, `TextAntialias`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`,
   `UPPERCASE`) hold strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
@@ -25359,9 +25375,13 @@ unsaved one is an error) into `folder/name` (default name `<document> Folder`): 
 files in `Links/` (relinked: the packaged document points at the copies; the open one doesn't change), the fonts its
 type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead, and so
 is a font used from a document's own Fonts folder when its file is outside the automation read roots) and
-`<document> Report.txt`. A placed `.vectorcraft` document is packaged with its own linked files and fonts, relinked to
-the copies (each file copied once); one that can't be read is copied as it is, one with a part that can't be used is
-written without that part when its links are relinked, and a cycle of placed documents or one
+`<document> Report.txt`. Package also copies fonts used on the placed pages of a linked PDF, `.ai` or EPS file.
+It includes fonts from PDF, `.ai` and EPS files placed by that file's art, symbols, patterns, brushes and graph
+designs when the placed file holds their bytes or Package finds them through its links. Package skips font collection
+for a nested file that the placed file keeps only as a preview. A placed `.vectorcraft` document is packaged with its
+own linked files and fonts, relinked to the copies (each file copied once); one that can't be read is copied as it is,
+one with a part that can't be used is written without that part when its links are relinked, and a cycle of placed
+documents or one
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
 would replace the document, one of its linked files (the document's own folder, say) or the file the document was read
 from when reading it left things out is an error, and nothing is written; when a packaged file's path comes to lead to
@@ -25376,13 +25396,13 @@ result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entr
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
 embeddedImages, repeats), `fonts` (the fonts the document's type uses, the type in opacity masks and in the art of
-its symbols, pattern swatches and graph designs included, type in a composite font giving the fonts of the parts its
+its symbols, pattern swatches, brushes and graph designs included, type in a composite font giving the fonts of the parts its
 characters fall in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
 `fontUses` (`[{font, type, uses}]`: each font of `fonts`, in order, as the fonts
 category's rows give it, such as `TrueType; 2 uses`: `type` is `truetype` or `opentype` by the outlines of the face
 the type is drawn in (`glyf`, or `CFF` or `CFF2`), `unknown` for a font not installed in the family and style it
 names; `uses` is the number of text objects set in the font, each counted once however many of its runs use it, the
-type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it), `fontDetails`
+type in a mask or in a symbol's, pattern's, brush's or graph design's art once however many objects show it), `fontDetails`
 (`[{font, match, family, style, file, embedding}]`: each font of `fonts`, in order, as the fontDetails category's rows give it: `match` is `exact`, `style` (a style the family lacks, shown in
 `family` `style`), `missingWithFallback` (not installed, shown in `family` `style`) or `missing`; `file` is the face's
 file name, null for a built-in face; `embedding` is `allowed`, `editing`, `previewPrint` or `forbidden`, null when no
@@ -30275,7 +30295,15 @@ A composite font taken out of the document leaves its type naming it, and the ty
 installed font of that name. Composite fonts are saved with the document. When a document opens with a composite font
 that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
 font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
-installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
+installed font of that name is available again once the document's composite font is taken out. Until then,
+`text.replaceFont` (for the font in `to`), `text.compareFonts`, `text.keepFont`, `addon.cleanup.replaceFonts` and
+`addon.type.fontSheet` refuse the installed font also by its other names, such as its PostScript name, with
+`` `<name>` is also the name of a composite font of the document, which hides that font ``. Scripts refuse it with the
+same message when they set it as `textFont`. `type.retype` compares no shape with a hidden font. When an outline or
+an image letter stays as it is, the `warning` of the reply names the hidden fonts with that message. When nothing becomes
+type, the error ends with the same text, after the number of shapes checked and what the limits left out. With
+`installed` false, only the hidden fonts that are loaded are named. `type.retypeFonts` and `type.retypeScan` leave hidden
+fonts out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 
@@ -30289,13 +30317,26 @@ The `warnings` field of `library.use` is a separate list
 of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
-name, and the type keeps its style. `text.fonts` lists a composite font by its name. Its `status` is the worst among the parts
-that draw its base text and Ruby readings. `missingGlyphs` counts the distinct characters those parts' fonts lack.
+name. The type keeps its style unless `to` of `text.replaceFont` names a style. `text.fonts` lists a composite font by
+its name. Its `status` is the worst among the parts that draw its base text and Ruby readings. `missingGlyphs` counts the
+distinct characters those parts' fonts lack.
 In any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in.
 A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right
 to left when the font has the one that mirrors it.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
+
+`select.font`, and `text.fonts` and `text.replaceFont` with `selectionOnly`, follow a brushed stroke to the art that it
+can draw of its brush. A Scatter brush draws the type in its art, and a Pattern brush draws the type in its corner
+tiles. Of an Art brush and of the other tiles of a Pattern brush, a stroke draws only the type in their patterns and
+opacity masks. A Pattern brush draws only the tiles that the path uses, and no brush draws the opacity mask of a compound
+path's member. They also follow the visible 3D effects of an object, of its type path and of its fills and strokes to the
+symbols that the effects draw on faces the viewer sees. A symbol moved off a flat face is not drawn, and a symbol on a
+curved surface or side counts wherever its offset puts it. A face shows the type in the symbol's art, in its inline
+graphics, in the symbols it places and in the patterns of its fills and strokes, and not the type that only effects, brush
+art or opacity masks of that art show. Without `selectionOnly`,
+`text.fonts` lists all type that is stored in the brushes, and `text.replaceFont` changes it, but for hidden or locked
+type, which it counts in `skipped`.
 
 `type.compositeFonts.export {path?, names?, fonts?}` writes the document's composite fonts (all, or those `names`
 lists), or the `fonts` given, to a `.vccomposite` file; without `path` it returns the file's text as `data`. Fonts
@@ -30960,7 +31001,8 @@ default threshold, letter grouping, eligibility and processing bounds as `type.r
 matched whole at its default image tolerance. Each letter in an image's other ink is compared with all of these fonts
 and with the installed fonts the search found, 96 at a time, also after a font matches it. The original artwork stays unchanged.
 When two versions of a font are loaded,
-only the version its family and style name gives is compared, which is the version that choosing the font sets. The
+only the version its family and style name gives is compared, which is the version that choosing the font sets. A font
+that a composite font of the document hides is not listed. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
 `{fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installed}`: `matched` is the number of shapes the
@@ -31059,7 +31101,8 @@ at once.
 
 When Type › Retype makes text and leaves something out, the status bar gives the counts of the reply: the shapes left as
 they were (`unmatched`), the image letters not matched (`imageLettersUnmatched`), the images not read (`imagesNotRead`)
-and the installed fonts not fully compared (`installed.skipped`). It also says when `truncated` is true.
+and the installed fonts not fully compared (`installed.skipped`). It also says when `truncated` is true, and shows each
+entry of `warningDetails`, which names a font that a composite font of the document hides.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"installed":false}}}
@@ -32504,7 +32547,8 @@ chosen font, so text that mixed fonts uses one family. With Enable Missing Glyph
 lacks stay in the font they had when that font has them. Ruby readings follow their base characters' font. A thread
 takes the font in all its frames. Both commands fail when the object is not a text object, when neither it nor any frame
 of its thread holds text, when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is
-new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable, or
+new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable,
+when a composite font of the document has the name of the font's family, which hides that font, or
 when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the copies beside the text
 on the canvas until one is clicked, or kept with Enter while it has the focus, or the comparison is canceled. Without
 parameters it opens Type › Compare Fonts….
@@ -32518,7 +32562,7 @@ parameters it opens Type › Compare Fonts….
 ```
 
 `text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
-swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
+swatches, its brushes and its graph designs, the type in opacity masks included, and that aren't available as named:
 `{fonts: [{family, style, status, resolved, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
 `substitute`, as in `text.fonts`. `type1` is the font's PostScript name when it is installed only as a Type 1 file
 (`.pfb`, `.pfa`, `.t1`), which VectorCraft can't read. CSS generic families such as `sans-serif`, which no font file provides, and names
@@ -34512,8 +34556,9 @@ lands where it was drawn.
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
-  type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
-  including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
+  type in the art of the document's symbols, pattern swatches, brushes and graph designs and in opacity masks is replaced
+  too, including hidden or locked type and the type in disabled masks. Type that a font embedded in the file draws keeps
+  its PostScript name when its family is available. Type drawn in a composite font part whose font is
   unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
   part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
   composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
@@ -36485,7 +36530,7 @@ the fonts can be compared on the artboard or printed.
 | `size` | the sample's size, pt 1…1296 (12) |
 | `sizes` | a list of 1 to 8 different point sizes from 1 to 1296. When given, it replaces `size`. Each family gets the sample in each size. |
 | `filter` | only the families whose name contains this text, in any case; empty: every family |
-| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. Giving both is an error, even with an empty `filter` |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. An installed font whose family has the name of a composite font of the document is refused, because the composite font hides it. Giving both is an error, even with an empty `filter` |
 | `allStyles` | false; true: one entry for each style of each family |
 | `labels` | true; false: the sample alone |
 | `columns` | whole number 1…50 (2) |

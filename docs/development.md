@@ -1030,6 +1030,12 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Fonts that a composite font hides
+
+Type that names a family is set in the document's composite font of that name when it has one. An installed font of the same name is then hidden: a command that stores the family's own name for it, for example after it was given the PostScript name, sets the type in the composite font.
+
+`stored-family` reads the code that ships, outside `crates/text`, and reports a call of `FontDb::stored_family`, which gives the own name of a family. A command that sets type takes the name from `family_to_set` in `crates/engine/src/cmd/fonts.rs`, which refuses a hidden font. Code that only compares or shows the name takes it from `named_family` in `crates/engine/src/cmd/compositefonts.rs`, which also says whether the name is a composite font's. The rule does not find a family name that is read from a face: check such a name with `hides_family` before storing it. Where neither helper fits, write `// test-lint: allow stored-family <reason>` on the line above.
+
 ### Art that replaces an object in an envelope
 
 An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.

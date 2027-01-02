@@ -174,6 +174,36 @@ fn package_reads_a_placed_eps_files_type_for_copy_fonts() {
     assert_eq!(listed(&r), 1, "the pattern's included file's font: {r}");
 }
 
+/// With Copy Fonts on, Package reads the type of an EPS file that a placed EPS file holds only in the art of a
+/// brush or in a graph design of the document it carries.
+#[test]
+fn package_reads_the_type_of_files_in_the_brushes_and_graph_designs_of_a_placed_file() {
+    let dir = Folder::new("package-placed-stored-art-fonts");
+    let typed =
+        "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 60 60\n%%EndComments\n/Courier findfont 12 scalefont setfont 10 10 moveto (Hi) show\n%%EOF\n";
+    let inner = dir.file("art/inner.eps");
+    write(&inner, typed.as_bytes());
+    for (holder, command, params) in
+        [("brush", "brush.new", json!({"type": "scatter", "name": "Stamps"})), ("design", "graph.design", json!({"new": "Stamps"}))]
+    {
+        let mut art = session();
+        let id = place(&mut art, &inner);
+        run(&mut art, "select.set", json!({"ids": [id.0]}));
+        run(&mut art, command, params);
+        run(&mut art, "edit.clear", json!({"ids": [id.0]}));
+        run(&mut art, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+        let outer = dir.file(&format!("art/{holder}.eps"));
+        // Without the linked files, the document in the EPS file has only a preview of the inner file.
+        run(&mut art, "document.export", json!({"path": outer, "format": "eps", "includeLinkedFiles": true}));
+        let mut s = session();
+        place(&mut s, &outer);
+        save(&mut s, &dir.file(&format!("{holder}.vectorcraft")));
+        let r = run(&mut s, "file.package", json!({"folder": dir.file("out"), "copyLinks": false, "copyFonts": true}));
+        let listed = r["fonts"].as_u64().unwrap() + r["skippedFonts"].as_array().unwrap().len() as u64;
+        assert_eq!(listed, 1, "{holder}: {r}");
+    }
+}
+
 /// `dir/art/badge.ai`, saved without its PDF part, its art placing each of `pics` (600 × 300 px,
 /// with a 2×1 preview) → its path.
 fn ai_placing(dir: &Folder, pics: &[&str]) -> String {

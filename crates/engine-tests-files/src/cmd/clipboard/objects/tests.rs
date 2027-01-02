@@ -1,3 +1,4 @@
+use super::super::Clipboard;
 use super::{Requirement, from_objects, requirement};
 use craft_geom::{Affine, Point, Rect, shapes};
 use craft_objects::model::{
@@ -5,12 +6,26 @@ use craft_objects::model::{
     Paint as CoPaint, Paragraph, Run, Solid, Story, StoryId, SubPath, Text,
 };
 use craft_objects::{Limits, Payload, bundle};
+use serde_json::json;
 use vectorcraft_doc::{CharStyle, NodeKind, TextKind};
 
 #[test]
 fn requirement_recognizes_the_clipboard_writers_names() {
     assert_eq!(requirement("vectorcraft_effects"), Some(Requirement::Effects));
     assert_eq!(requirement("outer_glow"), None);
+}
+
+/// The area type "Ink" in `font` with the attributes `attrs`, as it is pasted.
+fn pasted_ink(font: Font, attrs: CharAttrs) -> Clipboard {
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![font];
+    payload.stories =
+        vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
+    let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap()).0
 }
 
 /// A character stroke's weight pastes within the range the style commands take.
@@ -20,15 +35,7 @@ fn a_pasted_character_strokes_weight_is_kept_in_range() {
     for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
         let mut attrs = CharAttrs::new(FontId(0), 12.0);
         attrs.stroke_width = weight;
-        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
-        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
-        payload.stories =
-            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
-        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
-        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
-        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
-        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let clip = pasted_ink(Font::new(CharStyle::default().font_family, "Regular"), attrs);
         let mut styles = vec![];
         for n in &clip.nodes {
             n.walk(&mut |c| {
@@ -41,6 +48,28 @@ fn a_pasted_character_strokes_weight_is_kept_in_range() {
         assert_eq!(style.stroke_width, want);
         assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
     }
+}
+
+/// Type pasted in an installed font that a composite font of the document hides names the installed font by
+/// another spelling, and the reply reports the new name.
+#[test]
+fn pasted_type_names_a_font_that_a_composite_font_hides_by_another_spelling() {
+    const NAME: &str = "CF Payload";
+    const POSTSCRIPT: &str = "CFPayload";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::named_copy(true, (NAME, "Regular", "1.0", POSTSCRIPT)).unwrap());
+    let mut doc = vectorcraft_doc::Document::new(200.0, 200.0);
+    doc.composite_fonts.push(vectorcraft_doc::CompositeFont::new(NAME, "Source Sans 3", "Regular"));
+    let mut s = crate::Session::new();
+    s.add_document(doc, None);
+    let mut font = Font::new(NAME, "Regular");
+    font.postscript_name = Some(POSTSCRIPT.into());
+    s.clipboard = pasted_ink(font, CharAttrs::new(FontId(0), 12.0));
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(reply["ids"][0].as_u64().unwrap());
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.font_family, POSTSCRIPT);
+    assert_eq!(reply["renamed"], json!([{"kind": "compositeFont", "from": NAME, "to": POSTSCRIPT}]), "{reply}");
 }
 
 /// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
