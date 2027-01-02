@@ -869,11 +869,12 @@ fn unused(s: &mut Session, p: &str) -> Vec<String> {
 
 /// Select All Unused: `charStyle.unused` and `paraStyle.unused` list, in panel order and without an
 /// undo step, the styles no text uses, never the Normal style. Type in a symbol, an opacity mask, a
-/// graph design, a pattern tile or a brush's art counts, as type in the layers does.
+/// graph design, a pattern tile, the tile that canceling pattern editing puts back or a brush's art
+/// counts, as type in the layers does.
 #[test]
 fn unused_styles_are_those_no_text_uses_wherever_the_text_is() {
     let (mut s, id) = session_with_text("Used");
-    let names = ["Spare", "Used", "Symbol", "Mask", "Design", "Pattern", "Brush", "Also spare"];
+    let names = ["Spare", "Used", "Symbol", "Mask", "Design", "Pattern", "Brush", "Original", "Also spare"];
     for p in ["charStyle", "paraStyle"] {
         for n in names {
             s.execute(&format!("{p}.new"), &json!({"name": n, "attrs": {}})).unwrap();
@@ -910,6 +911,13 @@ fn unused_styles_are_those_no_text_uses_wherever_the_text_is() {
     let art = styled(&mut s, "Brush");
     s.execute("brush.new", &json!({"type": "art", "name": "Lettering"})).unwrap();
     clear(&mut s, art);
+    let before_editing = styled(&mut s, "Original");
+    s.edit("Keep the tile as it was", |d, _| {
+        let original = vectorcraft_doc::PatternDef::new("Editing", vec![d.remove(before_editing).unwrap()]);
+        d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+        Ok(())
+    })
+    .unwrap();
     let undo = s.doc().unwrap().history.undo.len();
     for p in ["charStyle", "paraStyle"] {
         assert_eq!(unused(&mut s, p), ["Spare", "Also spare"], "{p}");
@@ -917,9 +925,19 @@ fn unused_styles_are_those_no_text_uses_wherever_the_text_is() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     let list = s.execute("charStyle.list", &json!({})).unwrap();
     let uses = |name: &str| list["styles"].as_array().unwrap().iter().find(|x| x["name"] == name).unwrap()["uses"].as_u64();
-    for name in ["Symbol", "Mask", "Design", "Pattern", "Brush"] {
+    for name in ["Symbol", "Mask", "Design", "Pattern", "Brush", "Original"] {
         assert_eq!(uses(name), Some(1), "{name}");
     }
+    // The tile that canceling puts back counts once while it is the stored one.
+    s.edit("Store the tile", |d, _| {
+        let original = d.pattern_edit.as_ref().and_then(|edit| edit.original.clone()).unwrap();
+        d.patterns.push(original);
+        Ok(())
+    })
+    .unwrap();
+    let list = s.execute("charStyle.list", &json!({})).unwrap();
+    let original = list["styles"].as_array().unwrap().iter().find(|style| style["name"] == "Original").unwrap();
+    assert_eq!(original["uses"], 1);
 }
 
 /// `charStyle.delete` and `paraStyle.delete` take `names` and delete them in one undo step; text

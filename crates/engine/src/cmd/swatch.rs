@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             ["Window", "Swatches"],
             None,
-            "{} → {names: [the swatches nothing uses, in panel order]}: a colour is used when a paint links to it or an unlinked paint, gradient stop or mesh point has its colour; a gradient when a gradient links to it or has its stops; a pattern when it fills or strokes anything (art, symbols, pattern tiles, graphic styles, the art of brushes that strokes use, and the hidden pieces of a Shaper group count); a swatch that an effect's settings or a stored fold line role (addon.packaging.setRoleSwatch) name, or that a used tint or gradient swatch links to; a color, spot or process, when an image placed from a DCS file that the art shows has a spot plate of its name; every spot color while the art shows a linked image's preview because its file has not been read. None is never listed",
+            "{} → {names: [the swatches nothing uses, in panel order]}: a colour is used when a paint links to it or an unlinked paint, gradient stop or mesh point has its colour; a gradient when a gradient links to it or has its stops; a pattern when it fills or strokes anything (art, symbols, pattern tiles, the tile that pattern editing's Cancel puts back, graphic styles, the art of brushes that strokes use, and the hidden pieces of a Shaper group count); a swatch that an effect's settings or a stored fold line role (addon.packaging.setRoleSwatch) name, or that a used tint or gradient swatch links to; a color, spot or process, when an image placed from a DCS file that the art shows has a spot plate of its name; every spot color while the art shows a linked image's preview because its file has not been read. None is never listed",
             has_doc,
             swatch_unused
         ),
@@ -1608,8 +1608,7 @@ fn unused_swatches(d: &Document) -> Vec<bool> {
     let lib = vectorcraft_brush::library(d);
     let brush_art = super::brushsym::used_brush_art(d, &lib);
     brush_art.iter().for_each(|n| visit_node_paints(n, &mut paint));
-    let trees = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.graph_designs.iter().map(|g| &g.art));
-    let trees: Vec<&vectorcraft_doc::Node> = trees.chain(d.patterns.iter().flat_map(|p| &p.art)).map(|n| &**n).chain(brush_art).collect();
+    let trees: Vec<&vectorcraft_doc::Node> = d.art_roots().map(|n| &**n).chain(brush_art).collect();
     // An effect can name swatches in its settings, as Duotone's tones do.
     let mut effect_texts: HashSet<&str> = HashSet::new();
     // The document's fold line roles name the swatches that their next lines are painted with.

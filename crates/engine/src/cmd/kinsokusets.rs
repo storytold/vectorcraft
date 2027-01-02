@@ -60,13 +60,11 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Call `f` with every node in `d`'s layers (opacity masks included), symbols, graph designs,
-/// pattern tiles and brush art, the trees [`each_node_with_text_mut`] reaches.
+/// pattern tiles and brush art, the trees [`each_node_with_text_mut`] reaches. Two copies of one tile
+/// ([`Document::counted_art_roots`]) are one.
 fn each_node(d: &Document, f: &mut impl FnMut(&Node)) {
     let brushes = vectorcraft_brush::library(d);
-    let trees = d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(d.graph_designs.iter().map(|g| &*g.art));
-    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-    let trees = trees.chain(patterns.flat_map(|p| p.art.iter().map(|a| &**a))).chain(brushes.iter().flat_map(|b| b.art()));
-    for tree in trees {
+    for tree in d.counted_art_roots().map(|root| &**root).chain(brushes.iter().flat_map(|b| b.art())) {
         vectorcraft_doc::swatches::walk_with_masks(tree, &mut |n| f(n));
     }
 }

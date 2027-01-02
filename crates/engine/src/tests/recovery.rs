@@ -411,3 +411,28 @@ fn an_area_whose_lock_file_another_app_just_made_can_be_locked() {
     drop(hold);
     assert!(matches!(FolderStore::lock_area(&dir), Ok(Lock::Held(_))));
 }
+
+/// A recovery folder whose name is not valid Unicode is checked by its own path. The text made from the name
+/// names another folder, which holds no copies, and a caller that may read only that one is not shown the place.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn a_recovery_folder_whose_name_is_not_text_is_checked_by_its_own_path() {
+    use crate::file_access::{AutomationRoots, confine};
+    #[cfg(unix)]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"recovery-\xff".to_vec());
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let base = crate::tests_links::Folder::new("recovery-name-not-text");
+    let (folder, other) = (base.0.join(&name), base.0.join(&*name.to_string_lossy()));
+    for dir in [&folder, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(FolderStore::new(folder.clone())));
+    assert_eq!(cmd::recovery::own_folders(&s), Ok(vec![folder.clone()]));
+    let [may_read_it, may_read_the_other] = [&folder, &other].map(|root| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || s.execute("file.recovery.list", &json!({}))).unwrap()["location"].clone()
+    });
+    assert_eq!((may_read_it, may_read_the_other), (json!(folder.to_string_lossy()), serde_json::Value::Null));
+}

@@ -1317,17 +1317,17 @@ impl FontDb {
 
     /// Establish document ownership before layout; unrelated blobs never enter the font cache.
     pub fn bind_document_file_fonts(&self, doc: &mut vectorcraft_doc::Document) -> Vec<String> {
-        let vectorcraft_doc::Document { layers, symbols, graph_designs, patterns, pattern_edit, images, .. } = doc;
-        let trees = layers.iter_mut().chain(symbols.iter_mut().map(|s| &mut s.art)).chain(graph_designs.iter_mut().map(|g| &mut g.art));
-        let patterns = patterns.iter_mut().chain(pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
+        // The fonts are read among the images while the art changes.
+        let images = std::mem::take(&mut doc.images);
         let mut warnings = vec![];
-        for root in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|n| has_file_fonts(n)) {
+        for root in doc.art_roots_mut().filter(|n| has_file_fonts(n)) {
             for note in self.bind_node_file_fonts(Arc::make_mut(root), &|key| images.get(key)) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }
             }
         }
+        doc.images = images;
         warnings
     }
 

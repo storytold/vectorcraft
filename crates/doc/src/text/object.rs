@@ -1133,14 +1133,7 @@ impl crate::Document {
     /// paragraph styles. It recurses through the art: call it on a document no deeper than
     /// [`crate::depth::MAX_DEPTH`].
     pub fn keep_values_in_range(&mut self) {
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
+        for root in self.art_roots_mut() {
             std::sync::Arc::make_mut(root).keep_values_in_range();
         }
         self.keep_style_dimensions_in_range();

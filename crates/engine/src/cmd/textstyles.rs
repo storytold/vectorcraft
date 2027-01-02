@@ -704,7 +704,7 @@ fn text_mut(d: &mut Document, id: NodeId) -> Option<&mut vectorcraft_doc::TextOb
 }
 
 /// How many runs (char) or paragraphs (para) use each style, by style name (`None`: the Normal
-/// style). Type in the art (opacity masks included), symbols, graph designs, pattern tiles and the
+/// style). Type in the document's art ([`Document::counted_art_roots`], opacity masks included) and the
 /// art of brushes counts.
 fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, usize> {
     uses_where(d, kind, |_, _, _| true)
@@ -720,9 +720,7 @@ fn uses_where(
     let mut n = std::collections::HashMap::new();
     let mut count = |name: &Option<String>| *n.entry(name.clone()).or_insert(0) += 1;
     let brushes = vectorcraft_brush::library(d);
-    let trees = d.layers.iter().map(|l| &**l).chain(d.symbols.iter().map(|s| &*s.art)).chain(d.graph_designs.iter().map(|g| &*g.art));
-    let trees = trees.chain(d.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).chain(brushes.iter().flat_map(|b| b.art()));
-    for tree in trees {
+    for tree in d.counted_art_roots().map(|root| &**root).chain(brushes.iter().flat_map(|b| b.art())) {
         vectorcraft_doc::swatches::walk_with_masks(tree, &mut |node| {
             if let NodeKind::Text(t) = &node.kind {
                 match kind {

@@ -954,14 +954,15 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     let fields = fields_of(app).ok_or("Cut is not open")?;
     let connection = connection(&catalog, &fields)?;
     let p = params(&catalog, &fields);
-    let file = match &connection {
-        vectorcraft_cut::device::Connection::File { path } => Some(path.to_string_lossy().into_owned()),
+    let path = match &connection {
+        vectorcraft_cut::device::Connection::File { path } => Some(path.as_path()),
         _ => None,
     };
     // Checked here, on the thread whose access is in force, before the send's own thread opens it.
-    if let Some(file) = &file {
-        vectorcraft_engine::file_access::check_write(file)?;
+    if let Some(path) = path {
+        vectorcraft_engine::file_access::check_write(path)?;
     }
+    let file = path.map(|path| path.to_string_lossy().into_owned());
     let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p));
     let (plan, program) = made.map_err(|e| e.to_string())?;
     let source = file.as_ref().and_then(|_| fileio::lossy_source(app.session.doc().ok()?, &json!({})));

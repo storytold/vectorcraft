@@ -278,10 +278,9 @@ pub fn can_search_current_folder(st: &DocState) -> bool {
 /// The Fonts folder next to the file `beside`, absolute: a folder, not a link to one, that may be
 /// read. None on the web.
 fn fonts_folder(beside: Option<&str>) -> Option<PathBuf> {
-    let folder = Path::new(beside?).parent()?.join("Fonts");
-    let folder = super::fileio::absolute_path(&folder.to_string_lossy());
+    let folder = super::fileio::absolute_path_of(&Path::new(beside?).parent()?.join("Fonts"));
     let here = crate::file_access::check_read(&folder).is_ok() && std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir());
-    here.then(|| PathBuf::from(folder))
+    here.then_some(folder)
 }
 
 /// The fonts (family, style, version) the type of `d` is set in, its composite fonts' parts
@@ -1018,7 +1017,7 @@ mod tests {
         std::fs::remove_file(&fonts).unwrap();
         std::fs::rename(dir.join("kept"), &fonts).unwrap();
 
-        assert!(confine(Some(&swapped.roots), || crate::file_access::check_read(&swapped.path.to_string_lossy())).is_ok());
+        assert_eq!(confine(Some(&swapped.roots), || crate::file_access::check_read(&swapped.path)), Ok(()));
         assert!(!confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
         assert!(fontfiles::may_copy(&face));
         let inside = swapped.search.faces_of(&swapped.path, &[0], &mut 0).unwrap();

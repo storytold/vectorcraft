@@ -170,7 +170,7 @@ impl Progress {
             return (Some(folder), self.error().map(str::to_string));
         }
         // A path that isn't valid text is never shown: its lossy form names another file.
-        let readable = |p: &Path| p.to_str().is_some_and(|p| crate::file_access::check_read(p).is_ok());
+        let readable = |p: &Path| p.to_str().is_some() && crate::file_access::check_read(p).is_ok();
         self.hits.retain(|(path, _)| readable(path));
         if readable(Path::new(given)) && (self.folder.as_os_str().is_empty() || readable(&self.folder)) {
             (Some(folder), self.error().map(str::to_string))
@@ -307,8 +307,8 @@ pub(crate) fn start_in(
         return Err("searching a folder isn't available on the web".into());
     }
     // The walkers follow no links, so a folder automation may read holds all they read.
-    crate::file_access::check_read(&folder.to_string_lossy())?;
-    // The check above reads a lossy string: under roots, a path it would alter names another folder.
+    crate::file_access::check_read(&folder)?;
+    // Under roots, nothing found in a folder whose path isn't valid text is shown ([`Progress::keep_readable`]).
     if folder.to_str().is_none() && crate::file_access::current().is_some() {
         return Err("automation path rejected: the folder's name isn't valid text".into());
     }
@@ -577,9 +577,7 @@ impl Shared {
             queue.push((path, depth + 1));
         }
         // The home folder is added by a rule, not picked: it needs the picked folder's authority.
-        let home = rules
-            .home_below(&listed)
-            .filter(|h| !rules.is_refused(h) && self.scope.clone().run(|| crate::file_access::check_read(&h.to_string_lossy())).is_ok());
+        let home = rules.home_below(&listed).filter(|h| !rules.is_refused(h) && self.scope.clone().run(|| crate::file_access::check_read(h)).is_ok());
         {
             let mut w = self.lock();
             w.files += files;

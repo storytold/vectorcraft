@@ -50,6 +50,24 @@ fn avif_material_maps_are_refused() {
     assert!(e.contains("read AVIF images"), "{e}");
 }
 
+/// A texture in a folder whose name is not Unicode gives an error. The folder that has the changed text of that
+/// name is another one, and its texture is not read instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_texture_path_that_is_not_unicode_reads_no_other_file() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let directory = vectorcraft_testkit::TempDir::new("material-path-not-unicode");
+    let [folder, other] = [std::ffi::OsStr::from_bytes(b"maps\xff"), "maps\u{fffd}".as_ref()].map(|name| directory.join(name));
+    for (folder, bytes) in [(&folder, b"own"), (&other, b"not")] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("color.png"), bytes).unwrap();
+    }
+    assert_eq!(super::relative(&other, "color.png").unwrap(), b"not");
+    let error = super::relative(&folder, "color.png").unwrap_err();
+    assert!(error.contains("color.png"), "{error}");
+}
+
 /// The messages `source`, a script played with `actions`, logged.
 #[cfg(not(target_arch = "wasm32"))]
 fn script_log(s: &mut Session, source: &str, actions: &Value) -> Vec<Value> {

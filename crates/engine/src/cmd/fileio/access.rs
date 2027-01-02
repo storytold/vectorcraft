@@ -10,9 +10,9 @@ use vectorcraft_plugins::import::{self, Mode};
 
 /// `path` checked for reading against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_read(path: &str) -> Result<()> {
+pub(crate) fn may_read(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     #[cfg(test)]
-    touch(path);
+    touch(path.as_ref());
     crate::file_access::check_read(path).map_err(EngineError::Other)
 }
 
@@ -24,9 +24,9 @@ static TOUCHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 static RECORDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-fn touch(path: &str) {
+fn touch(path: &std::path::Path) {
     if RECORDING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-        TOUCHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string());
+        TOUCHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_string_lossy().into_owned());
     }
 }
 
@@ -347,7 +347,7 @@ pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: b
 
 /// `path` checked for writing against the automation roots in force.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn may_write(path: &str) -> Result<()> {
+pub(crate) fn may_write(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
@@ -771,14 +771,14 @@ pub(crate) fn can_read(_: &str, _: u64) -> bool {
 
 /// Whether the open `file` and the one at `path` are still the file whose metadata was `before`.
 #[cfg(not(target_arch = "wasm32"))]
-fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &str) -> bool {
+fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &(impl AsRef<std::path::Path> + ?Sized)) -> bool {
     [file.metadata().ok(), file_metadata(path)].iter().flatten().filter(|now| same_hash_source(before, now)).count() == 2
 }
 
 /// The SHA-256 of the file at `path`, which is not held whole. `None` when it isn't a regular file, is
 /// larger than the command's read limit, changes while it is read or can't be read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
+pub(crate) fn file_sha256(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<[u8; 32]> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
@@ -810,7 +810,7 @@ pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
 
 /// No file: the browser has none on disk.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn file_sha256(_: &str) -> Option<[u8; 32]> {
+pub(crate) fn file_sha256(_: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<[u8; 32]> {
     None
 }
 
@@ -849,18 +849,37 @@ pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> 
     Ok(false)
 }
 
-/// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
-/// regular file (a folder, a pipe, a device) is refused, also through a link.
+/// The first `max` bytes of the file at `path` (all of it when it is shorter), in a buffer without spare
+/// room. Anything but a regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
+    read_opened_head(path, max, |_| ()).map(|(bytes, ())| bytes)
+}
+
+/// [`read_file_head`] with the stamp that the open file had before any of it was read ([`source_stamp`]).
+/// By the end of the read, another file can be at the path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_file_head_stamped(path: &str, max: usize) -> Result<(Vec<u8>, Option<crate::SourceStamp>)> {
+    read_opened_head(path, max, open_file_stamp)
+}
+
+/// [`read_file_head`] with what `opened` gives for the open file before any of it is read.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_opened_head<T>(path: &str, max: usize, opened: impl FnOnce(&std::fs::File) -> T) -> Result<(Vec<u8>, T)> {
     use std::io::Read;
     may_read(path)?;
-    if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
+    let metadata = std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !metadata.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
+    // Reading grows the buffer only when the file is longer than its size says.
+    let len = usize::try_from(metadata.len()).map_or(max, |len| len.min(max));
     let mut out = vec![];
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    Ok(out)
+    out.try_reserve_exact(len).map_err(|_| EngineError::Other(format!("{path}: {}", SourceError::Memory)))?;
+    let file = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let stamp = opened(&file);
+    file.take(max as u64).read_to_end(&mut out).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    Ok((out, stamp))
 }
 
 /// Writes the file at `path`, which a command's params name, unless a read-only file is there
@@ -1085,7 +1104,7 @@ fn write_checked(
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
-            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            let checked = crate::file_access::check_write_unrecorded(opened);
             checked.map_err(std::io::Error::other)
         };
         vectorcraft_format::write_atomic_checked_with(path, fill, allowed, before_replace)
@@ -1150,7 +1169,7 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
 /// Whether the limits in force allow `path` to be read ([`crate::file_access::check_read`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn readable(path: &std::path::Path) -> bool {
-    path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok())
+    crate::file_access::check_read(path).is_ok()
 }
 
 /// `why` the file at `path` could not be opened, with the copies that a save cut short left of a file of
@@ -1302,7 +1321,7 @@ pub(super) fn write_save_file_noted(
         *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
     }
     written.map_err(|e| save_write_error(path, e))?;
-    let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    let writable = |file: &std::path::Path| crate::file_access::check_write_unrecorded(file).is_ok();
     vectorcraft_format::remove_unfinished(std::path::Path::new(path), readable, writable);
     Ok(())
 }
@@ -1348,9 +1367,10 @@ pub(super) fn write_save_file_noted(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn create_dir(path: &str) -> Result<()> {
+pub(crate) fn create_dir(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
     may_write(path)?;
-    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    let path = path.as_ref();
+    std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))
 }
 
 /// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
@@ -1394,7 +1414,7 @@ fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
-            let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+            let checked = crate::file_access::check_write_unrecorded(opened);
             checked.map_err(std::io::Error::other)
         })
     };
@@ -1510,16 +1530,32 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
 /// [`file_stamp`] with the modification time as the file system gives it, for a file a document was
 /// converted from ([`crate::SourceFile::stamp_of`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
-    let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
-    let stamp = crate::SourceStamp::of(&m);
-    // As [`file_stamp`] gives it, which links keep.
+pub(crate) fn source_stamp(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<crate::SourceStamp> {
+    source_stamp_from(&file_metadata(path)?, || vectorcraft_doc::source::file_id(path.as_ref()))
+}
+
+/// [`source_stamp`] of an open file.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_file_stamp(file: &std::fs::File) -> Option<crate::SourceStamp> {
+    source_stamp_from(&file.metadata().ok()?, || vectorcraft_doc::source::open_file_id(file))
+}
+
+/// The stamp of the regular file with `metadata`. `id` gives the number of the file, which a stamp has on
+/// Windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_stamp_from(metadata: &std::fs::Metadata, id: impl FnOnce() -> Option<vectorcraft_doc::source::FileId>) -> Option<crate::SourceStamp> {
+    if !metadata.is_file() {
+        return None;
+    }
+    let stamp = crate::SourceStamp::of(metadata);
+    let file = cfg!(windows).then(id).flatten();
+    // Links keep the modification time in milliseconds since the Unix epoch.
     let ms = stamp.modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
-    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), ..stamp })
+    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), file, ..stamp })
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
+pub(crate) fn source_stamp(_: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<crate::SourceStamp> {
     None
 }
 
@@ -1533,7 +1569,7 @@ pub(crate) fn file_created(path: &str) -> Option<u64> {
 
 /// The file system's metadata of `path`, following links (when automation may read it).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_metadata(path: &str) -> Option<std::fs::Metadata> {
+pub(crate) fn file_metadata(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<std::fs::Metadata> {
     may_read(path).ok()?;
     std::fs::metadata(path).ok()
 }
@@ -1547,10 +1583,16 @@ pub(crate) fn file_created(_: &str) -> Option<u64> {
 /// that fails).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn absolute_path(path: &str) -> String {
-    if std::path::Path::new(path).is_absolute() {
-        return path.to_string();
+    absolute_path_of(std::path::Path::new(path)).to_string_lossy().into_owned()
+}
+
+/// [`absolute_path`] of a path that may not be valid text.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn absolute_path_of(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The file to open for `stored`, a path or `file:` URL stored in a document (a linked file, an
@@ -1700,6 +1742,11 @@ pub(crate) fn absolute_path(path: &str) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn absolute_path_of(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(target_arch = "wasm32")]
 fn no_fs(path: &str) -> EngineError {
     EngineError::Other(format!("{path}: no file system here (pass dataBase64 to open; omit the path to get dataBase64)"))
 }
@@ -1711,6 +1758,11 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn read_file_head_stamped(path: &str, _: usize) -> Result<(Vec<u8>, Option<crate::SourceStamp>)> {
     Err(no_fs(path))
 }
 
@@ -1735,8 +1787,8 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn create_dir(path: &str) -> Result<()> {
-    Err(no_fs(path))
+pub(crate) fn create_dir(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
+    Err(no_fs(&path.as_ref().to_string_lossy()))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1795,6 +1847,19 @@ mod tests {
         assert_eq!(read(0, 16, 16, 18, b"ab").as_deref(), Ok(b"xxxxxxxxxxxxxxxxab".as_slice()));
         assert_eq!(read(0, 16, 4, 16, b"abcdefghijkl").as_deref(), Ok(b"xxxxabcdefghijkl".as_slice()));
         assert_eq!(read(0, 16, 16, 16, b"").as_deref(), Ok(b"xxxxxxxxxxxxxxxx".as_slice()));
+    }
+
+    /// The start of a file, or all of it, is read into a buffer of its length.
+    #[test]
+    fn the_start_of_a_file_is_read_without_spare_room() {
+        let dir = vectorcraft_testkit::TempDir::new("access-file-head");
+        let path = dir.join("art.bin");
+        std::fs::write(&path, [7_u8; 100]).unwrap();
+        let read = |max| {
+            let bytes = read_file_head(path.to_str().unwrap(), max).unwrap();
+            (bytes.len(), bytes.capacity())
+        };
+        assert_eq!([read(1_000), read(100), read(50)], [(100, 100), (100, 100), (50, 50)]);
     }
 
     /// A file another app puts at the path as soon as a save is in place is not described as the
@@ -1958,7 +2023,7 @@ mod tests {
         std::fs::remove_dir(out.join("x")).unwrap();
         std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
         let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
-        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
+        assert_eq!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real)), Ok(()), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
         let _ = std::fs::remove_dir_all(base);

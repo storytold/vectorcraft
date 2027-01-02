@@ -872,7 +872,8 @@ pub(crate) fn keep_time_read(link: &mut LinkInfo, read: Option<crate::SourceStam
 
 fn keep_time_read_with(link: &mut LinkInfo, read: Option<crate::SourceStamp>, current: impl FnOnce(&str) -> Option<crate::SourceStamp>) {
     let time = read.filter(|stamp| link.size == Some(stamp.size)).and_then(|stamp| stamp.link_time);
-    if link.modified.is_some() && (link.modified != time || current(&link.path) != read) {
+    let unchanged = |path: &str| current(path).zip(read).is_some_and(|(now, read)| now.unchanged_since(&read));
+    if link.modified.is_some() && (link.modified != time || !unchanged(&link.path)) {
         link.modified = None;
     }
 }
@@ -6399,9 +6400,8 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // Each name it takes is checked against the automation roots in force. The folder is the
     // document's, so a refusal names it and the file as the request may see them.
     let create = |to: &Path| {
-        let to_text = to.to_string_lossy();
-        crate::file_access::check_write(&to_text).map_err(|e| {
-            let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
+        crate::file_access::check_write(to).map_err(|e| {
+            let e = fileio::naming_in_error(EngineError::Other(e), &to.to_string_lossy());
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
@@ -6413,10 +6413,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
     // A name is looked up when it or the folder may be written or read. Reading is enough: the same file
     // there is used, which writes nothing.
     let may_look = |to: &Path| {
-        [dir, to]
-            .into_iter()
-            .map(Path::to_string_lossy)
-            .any(|path| crate::file_access::check_write_unguarded(&path).is_ok() || crate::file_access::check_read(&path).is_ok())
+        [dir, to].into_iter().any(|path| crate::file_access::check_write_unguarded(path).is_ok() || crate::file_access::check_read(path).is_ok())
     };
     match fileio::copy_new(source, dir, may_look, create, same) {
         Ok(Some(fileio::Placed::Copied(to))) => Ok((to.to_string_lossy().into_owned(), true)),
@@ -7835,7 +7832,7 @@ fn writable_folder(path: &str) -> Result<()> {
 fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
-        crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::file_access::check_write(to).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), |_| true, create, |_, _| false) {
@@ -8678,7 +8675,13 @@ mod tests {
             }
             set_time(&path, 1_700_000_005, 0);
             assert_eq!(time(stamp), None, "{name}: replaced since the read");
-            assert_eq!(time(crate::SourceFile::stamp_of(&path)), Some(1_700_000_005_000), "{name}: read again");
+            let stamp = crate::SourceFile::stamp_of(&path);
+            assert_eq!(time(stamp), Some(1_700_000_005_000), "{name}: read again");
+            let other = dir.file("other");
+            write(&other, &bytes);
+            set_time(&other, 1_700_000_005, 0);
+            std::fs::rename(&other, &path).unwrap();
+            assert_eq!(time(stamp), None, "{name}: replaced by a file of the same size and time");
         }
     }
 

@@ -134,6 +134,11 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fileio/access.rs", &[("metadata_of_written", 1)], "the file was just written"),
     ("crates/engine/src/cmd/fileio/action_batch.rs", &[("create", 1), ("check_unchanged", 2)], "the caller checks the path of the error log"),
     (
+        "crates/engine/src/cmd/fileio/own_file.rs",
+        &[("write_atomic", 2)],
+        "the apps' own writers check the path first, and the other path is the document's own file",
+    ),
+    (
         "crates/engine/src/cmd/fileio/action_batch.rs",
         &[
             ("check", 3),
@@ -150,7 +155,7 @@ const DIRECT: &[Direct<'_>] = &[
         "compares files so that a batch replaces none of its sources",
     ),
     ("crates/engine/src/cmd/fileio/dxfimport.rs", &[("existing_file_identity", 2)], "compares the files of external references"),
-    ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 3)], "compares destinations; each write checks its path"),
+    ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 2)], "compares destinations; each write checks its path"),
     (
         "crates/engine/src/cmd/fileio/load.rs",
         &[("identity", 3), ("links_in", 1), ("real_file", 3)],

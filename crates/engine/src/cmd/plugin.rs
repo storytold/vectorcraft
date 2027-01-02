@@ -2131,11 +2131,7 @@ fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
     let file = std::path::Path::new(path);
     let opened = opened_check(crate::file_access::ScopeHandle::capture());
     let bytes = if registry::is_js_package(file) {
-        let allow = |script: &std::path::Path| match script.to_str() {
-            Some(script) => crate::file_access::check_read(script),
-            None => Err(format!("automation path rejected: {} isn't valid text", script.display())),
-        };
-        registry::read_js_package_bound(file, &allow, &opened).map_err(err)?
+        registry::read_js_package_bound(file, &crate::file_access::check_read, &opened).map_err(err)?
     } else {
         let bound = |f: &std::fs::File| registry::check_opened(&opened, f, file);
         crate::store::read_capped_checked(file, limits.max_module_bytes as u64, bound).map_err(EngineError::Other)?
@@ -2662,19 +2658,7 @@ fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::P
     let scope = crate::file_access::ScopeHandle::capture_now();
     let check_opened = opened_check(scope.clone());
     let opened = move |path: Option<&std::path::Path>| check_opened(path).map_err(mark_folder_denial);
-    let allow = move |f: &std::path::Path| {
-        scope
-            .clone()
-            .run(|| match f.to_str() {
-                Some(f) => crate::file_access::check_read(f),
-                // A lossy name would check another file than the one loaded, so such a file loads only
-                // where no read is checked: without roots and outside a script's command.
-                None if crate::file_access::current().is_some() => Err(format!("automation path rejected: {} isn't valid text", f.display())),
-                None if crate::file_access::in_script_command() => Err(format!("Script file access denied: {} isn't valid text", f.display())),
-                None => Ok(()),
-            })
-            .map_err(mark_folder_denial)
-    };
+    let allow = move |f: &std::path::Path| scope.clone().run(|| crate::file_access::check_read(f)).map_err(mark_folder_denial);
     // The modules start loading once the loads queued before them are done.
     let listed = match only {
         Some(file) => registry::FolderLoad::list_file(file, allow, opened),
@@ -3091,8 +3075,9 @@ pub(crate) fn clear_folder_failure(path: &Path) {
 /// the id it installed with, or why it didn't.
 fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = Path::new(file);
-    let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
-    let of_folder = |last: &str| Path::new(last) == Path::new(&folder);
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let folder = parent.display().to_string();
+    let of_folder = |last: &str| Path::new(last) == parent;
     let before = last_folder().get().1.clone().filter(|(last, ..)| of_folder(last));
     let load = start_folder_files(s, &folder, Some(path), None);
     let report = s.finish_plugin_load(PluginLoad::Folder(load));

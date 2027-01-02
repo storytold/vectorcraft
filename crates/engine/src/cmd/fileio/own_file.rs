@@ -34,7 +34,7 @@ pub struct OwnFile {
 }
 
 /// The stamp of the file at `path` now, also where automation may not read. `None` when no file is there.
-fn current(path: &str) -> Option<SourceStamp> {
+fn current(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<SourceStamp> {
     crate::file_access::unconfined(|| source_stamp(path))
 }
 
@@ -186,31 +186,36 @@ impl OwnFile {
     /// Refuses a write over the file when another program changed it since this version
     /// ([`Self::changed`]).
     pub fn check(&self) -> Result<()> {
-        if self.changed() { Err(EngineError::ChangedOnDisk) } else { Ok(()) }
+        self.check_at(&self.path)
     }
 
     /// [`Self::check`] for a write to `path`, which led to this file before: another program may have put
     /// another file there since, for example in the place of a hard link.
-    pub fn check_at(&self, path: &str) -> Result<()> {
-        Self { path: path.to_string(), ..self.clone() }.check()
+    pub fn check_at(&self, path: &(impl AsRef<std::path::Path> + ?Sized)) -> Result<()> {
+        if self.changed_at(path.as_ref()) { Err(EngineError::ChangedOnDisk) } else { Ok(()) }
     }
 
     /// Whether another program changed the file since this version. A file that is gone, or that has
     /// the same contents under another time, has not changed. Neither has one that automation may not
     /// write: the writer refuses it, and no answer tells the state of the file.
     pub fn changed(&self) -> bool {
-        // Automation may write to a folder that it may not read: only the comparison leaves this function.
-        self.changed_from(|| crate::file_access::unconfined(|| file_sha256(&self.path)))
+        self.changed_at(self.path.as_ref())
     }
 
-    /// [`Self::changed`] with the SHA-256 that `contents` takes of the file now; `None` when it can't, or
+    /// [`Self::changed`] for the file at `path`.
+    fn changed_at(&self, path: &std::path::Path) -> bool {
+        // Automation may write to a folder that it may not read: only the comparison leaves this function.
+        self.changed_from(path, || crate::file_access::unconfined(|| file_sha256(path)))
+    }
+
+    /// [`Self::changed_at`] with the SHA-256 that `contents` takes of the file now; `None` when it can't, or
     /// when the file changes meanwhile.
-    fn changed_from(&self, contents: impl FnOnce() -> Option<[u8; 32]>) -> bool {
+    fn changed_from(&self, path: &std::path::Path, contents: impl FnOnce() -> Option<[u8; 32]>) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::file_access::check_write_unrecorded(&self.path).is_err() {
+        if crate::file_access::check_write_unrecorded(path).is_err() {
             return false;
         }
-        let Some(now) = current(&self.path) else { return false };
+        let Some(now) = current(path) else { return false };
         let Some(stamp) = self.stamp else { return true };
         if !self.unverified && now == stamp && now.id.is_some() && now.id == stamp.id {
             return false;
@@ -223,7 +228,7 @@ impl OwnFile {
                 return digest != contents;
             }
             // Another program can have written the file while it was read.
-            if current(&self.path).is_none_or(|later| later != now || later.id != now.id) {
+            if current(path).is_none_or(|later| later != now || later.id != now.id) {
                 return true;
             }
         }
@@ -404,13 +409,39 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
 /// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.to_string_lossy();
-    if may_replace(&name).map_err(std::io::Error::other)? {
-        return super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
+    // A path without Unicode text can lead to the document's own file through a symbolic link in either path.
+    // When both paths resolve to the same target, the writer uses the document's path and follows its links.
+    let followed = if path.to_str().is_none() { path.canonicalize().ok() } else { None };
+    let file = followed.as_ref().and_then(|_| WRITING.with_borrow(|writing| writing.as_ref().map(|writing| writing.file.clone())));
+    let target = file.as_ref().and_then(|file| std::path::Path::new(file.path()).canonicalize().ok());
+    let own = file.as_ref().filter(|_| target == followed).map(OwnFile::path);
+    // Another hard link to the document's own file gets the bytes itself, after the same comparison.
+    let identity = |path: &Option<std::path::PathBuf>| entry_identity(path.as_deref()?);
+    let linked = file.as_ref().filter(|_| own.is_none() && identity(&followed).is_some_and(|id| identity(&target) == Some(id)));
+    let name = own.or_else(|| followed.as_deref().unwrap_or(path).to_str());
+    if let Some(name) = name
+        && may_replace(name).map_err(std::io::Error::other)?
+    {
+        return super::write_file_with(name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
     }
-    let writable = || super::access::refuse_read_only_file(&name, path).map_err(std::io::Error::other);
+    let name = path.to_string_lossy();
+    let same = || linked.map_or(Ok(()), |file| file.check_at(path));
+    let writable = || super::access::refuse_read_only_file(&name, path).and_then(|()| same()).map_err(std::io::Error::other);
     writable()?;
-    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
+    let copied = std::cell::Cell::new(None);
+    let before_replace = BeforeReplace { check: writable, own: linked.is_some(), copied: &copied };
+    let written = vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), before_replace);
+    // Content that is copied into a hard link is also the content of the document's own file, unless another
+    // file is there by now.
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let (Some(file), Some(metadata)) = (linked, copied.take())
+    {
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
+        if crate::file_access::unconfined(|| file_sha256(file.path())) == Some(digest) {
+            replaced(file.path(), &metadata, digest);
+        }
+    }
+    written
 }
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
@@ -735,8 +766,8 @@ mod tests {
         let path = folder.join("own.svg").to_string_lossy().into_owned();
         std::fs::write(&path, b"ours").unwrap();
         let written = OwnFile::just_written(&path, file_sha256(&path).unwrap()).unwrap();
-        assert!(!written.changed_from(|| None));
-        assert!(written.changed_from(|| {
+        assert!(!written.changed_from(path.as_ref(), || None));
+        assert!(written.changed_from(path.as_ref(), || {
             std::fs::write(&path, "another program's version").unwrap();
             None
         }));
@@ -1036,6 +1067,130 @@ mod tests {
         let (written, placed) = comparing_own_file(OwnFile::now(&path), &path, || write_atomic(std::path::Path::new(&path), b"later"));
         written.unwrap();
         assert_eq!(placed.unwrap().digest, file_sha256(&path));
+    }
+
+    /// The document's file can have the name that the text of another path shows for what is not Unicode.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_path_that_is_not_unicode_does_not_stand_for_the_documents_file() {
+        #[cfg(windows)]
+        let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        #[cfg(not(windows))]
+        let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode");
+        let (mut s, _) = saved(&folder).unwrap();
+        let other = folder.join(&name);
+        let own = other.to_string_lossy().into_owned();
+        s.execute("document.save", &json!({"path": own})).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &own, || write_atomic(&other, b"ours"));
+        written.unwrap();
+        assert!(placed.is_none(), "the document's file was not written");
+        assert_eq!(std::fs::read(&other).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&own).unwrap(), before);
+    }
+
+    /// A symbolic link whose name is not Unicode leads to the document's file: a version that another program
+    /// wrote stays, and the app's own is replaced and noted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_that_is_not_unicode_leads_to_the_documents_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-link");
+        let (s, path) = saved(&folder).unwrap();
+        let link = folder.join(std::ffi::OsStr::from_bytes(b"link\xff.svg"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let write = || write_atomic(&link, b"ours").map_err(|e| e.to_string());
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, write);
+        assert_eq!(written, Ok(()));
+        assert_eq!(placed.unwrap().digest, file_sha256(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        let file = OwnFile::now(&path);
+        std::fs::write(&path, "another program's version").unwrap();
+        let (refused, placed) = comparing_own_file(file, &path, write);
+        assert_eq!(refused, Err(EngineError::ChangedOnDisk.to_string()));
+        assert!(placed.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
+    }
+
+    /// A hard link to the document's file whose name is not Unicode: a version that another program wrote stays
+    /// there. A write over a version that the document knows replaces the link and leaves the document's file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hard_link_that_is_not_unicode_keeps_another_programs_version() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-hard-link");
+        let (s, path) = saved(&folder).unwrap();
+        let link = folder.join(std::ffi::OsStr::from_bytes(b"link\xff.svg"));
+        std::fs::hard_link(&path, &link).unwrap();
+        let theirs = "another program's version";
+        std::fs::write(&path, theirs).unwrap();
+        let write = || write_atomic(&link, b"ours").map_err(|e| e.to_string());
+        let (refused, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, write);
+        assert_eq!(refused, Err(EngineError::ChangedOnDisk.to_string()));
+        assert!(placed.is_none());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), theirs);
+
+        let (written, placed) = comparing_own_file(OwnFile::now(&path), &path, write);
+        assert_eq!(written, Ok(()));
+        assert!(placed.is_none(), "the document's file was not written");
+        assert_eq!(std::fs::read(&link).unwrap(), b"ours");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    }
+
+    /// Where the folder refuses the rename, the content is copied into a hard link whose name is not Unicode,
+    /// and so into the document's file. The next write through the link knows that version.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_into_a_hard_link_that_is_not_unicode_is_the_documents_version() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-copied");
+        let (s, path) = saved(&folder).unwrap();
+        let link = folder.join(std::ffi::OsStr::from_bytes(b"link\xff.svg"));
+        std::fs::hard_link(&path, &link).unwrap();
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, || {
+            vectorcraft_format::refuse_next_rename();
+            write_atomic(&link, b"first").and_then(|()| write_atomic(&link, b"second"))
+        });
+        written.unwrap();
+        let placed = placed.unwrap();
+        assert_eq!(placed.path(), path);
+        assert_eq!(placed.digest, file_sha256(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&link).unwrap(), b"second");
+    }
+
+    /// A document that was opened through a link is also compared when the write gets the path of the link's target.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_documents_link_leads_to_a_file_whose_name_is_not_unicode() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let folder = vectorcraft_testkit::TempDir::new("own-file-not-unicode-target");
+        let (_, path) = saved(&folder).unwrap();
+        let target = folder.join(std::ffi::OsStr::from_bytes(b"target\xff.svg"));
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        let write = || write_atomic(&target, b"ours");
+        let (written, placed) = comparing_own_file(s.active().unwrap().own_file(), &path, write);
+        written.unwrap();
+        let placed = placed.unwrap();
+        assert_eq!(placed.path(), path);
+        assert_eq!(placed.digest, file_sha256(&path));
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours");
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+
+        std::fs::write(&target, b"another program's version").unwrap();
+        let (refused, placed) = comparing_own_file(Some(placed), &path, write);
+        let error = refused.unwrap_err();
+        assert!(matches!(error.get_ref().and_then(|e| e.downcast_ref::<EngineError>()), Some(EngineError::ChangedOnDisk)));
+        assert!(placed.is_none());
+        assert_eq!(std::fs::read(&target).unwrap(), b"another program's version");
     }
 
     /// An app's own write through a hard link to the file leaves the file that another program puts in the

@@ -186,14 +186,7 @@ impl Document {
 
     /// Does any Twist effect sit where [`Document::negate_twist_angles`] negates them?
     fn has_twist(&self) -> bool {
-        let mut roots = self
-            .layers
-            .iter()
-            .chain(self.symbols.iter().map(|s| &s.art))
-            .chain(self.graph_designs.iter().map(|g| &g.art))
-            .chain(self.patterns.iter().flat_map(|p| p.art.iter()))
-            .chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| p.art.iter()));
-        roots.any(|r| node_has_twist(r))
+        self.art_roots().any(|r| node_has_twist(r))
             || self.graphic_styles.iter().any(|g| appearance_has_twist(&g.appearance))
             || self.unknown.get(BRUSHES_KEY).is_some_and(json_has_twist)
     }
@@ -202,14 +195,7 @@ impl Document {
     /// swatches and the pattern definition that pattern editing's Cancel puts back (opacity-mask
     /// art and Shaper edits included), in the graphic styles and in the brush definitions.
     fn negate_twist_angles(&mut self) {
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
+        for root in self.art_roots_mut() {
             negate_node(root);
         }
         if self.graphic_styles.iter().any(|g| appearance_has_twist(&g.appearance)) {

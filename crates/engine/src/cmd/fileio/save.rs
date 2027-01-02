@@ -163,7 +163,7 @@ pub fn templates_dialog_folder(prefs: &Prefs) -> Option<String> {
     if !folder.is_dir() {
         // Best effort: a folder that can't be made (or automation may not write) leaves the
         // nearest one that exists.
-        let _ = super::create_dir(&folder.to_string_lossy());
+        let _ = super::create_dir(&folder);
     }
     folder.ancestors().find(|a| a.is_dir()).map(|a| a.to_string_lossy().into_owned()).or_else(home_folder)
 }
@@ -1635,6 +1635,8 @@ impl SaveJob {
     /// files is named with them, also where the whole document's file does too.
     pub fn encode(&self) -> Result<Encoded> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        // The pages are measured before they are drawn, with the same files read.
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         let _layouts = vectorcraft_text::OutputLayouts::begin();
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;

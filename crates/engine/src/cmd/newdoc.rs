@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Profile",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; an error when its file is a link or a folder, which file.new does not read either; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; an error when its file is a link or a folder, which file.new does not read either, or when the folder's path is not valid Unicode; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
             always,
             edit_profile
         ),
@@ -1047,7 +1047,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let applied = profile.is_some();
     let (mut d, links_from, warnings) = match profile {
-        Some(p) => (settings.document_from_profile(p.doc), Some(p.file), p.warnings),
+        Some(p) => (settings.document_from_profile(p.doc), p.file, p.warnings),
         None => (settings.document(), None, vec![]),
     };
     d.grid = s.prefs.grid();
@@ -1171,8 +1171,9 @@ const PROFILE_DENIED: &str = "the request may not read the New Document profiles
 /// A profile's file as [`Session::read_profile`] read it.
 struct ReadProfile {
     doc: Document,
-    /// The file's path, which its links' relative paths name places from.
-    file: String,
+    /// The file's path, which its links' relative paths name places from. `None` when the path is not
+    /// valid Unicode: the text made from it names another file.
+    file: Option<String>,
     /// A warning for each color profile the file carries that can't be used.
     warnings: Vec<String>,
 }
@@ -1251,29 +1252,30 @@ impl Session {
         self.profile_path(name).map_or(ProfileFile::None, |p| profile_file(&p))
     }
 
-    /// Profile `name`'s document, its file's path and a warning for each color profile the file
-    /// carries that can't be used: `None` when it has no file (the shipped profile, the defaults),
-    /// the reason when the request being served may not read it, or its file is a link or a folder,
-    /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
-    /// reads. Its linked files are read with its own color settings, which a new document made from it
-    /// has too, or with those of the document in front when what is read goes `into_front`.
+    /// Profile `name`'s document, its file's path ([`ReadProfile::file`]) and a warning for each
+    /// color profile the file carries that can't be used: `None` when it has no file (the shipped
+    /// profile, the defaults), the reason when the request being served may not read it, or its file
+    /// is a link or a folder, can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native
+    /// document VectorCraft reads. Its linked files are read with its own color settings, which a new
+    /// document made from it has too, or with those of the document in front when what is read goes
+    /// `into_front`.
     fn read_profile(&self, name: &str, into_front: bool) -> Result<Option<ReadProfile>> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
-        let file = path.to_string_lossy().to_string();
+        let file = path.to_str().map(str::to_owned);
         // Checked before the file is looked for, so a request that may not read the folder learns
         // nothing of its files, nor where the folder is.
         // A script's gate does not apply to reads of the app's own folder; the automation roots in
         // force still do.
         let denied = |_| PROFILE_DENIED.to_string();
         let read = crate::file_access::app_folder_read(|| {
-            crate::file_access::check_read(&file).map_err(denied)?;
+            crate::file_access::check_read(&path).map_err(denied)?;
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 // A link is refused: the script's gate does not check where it leads.
                 Ok(m) if !crate::store::is_plain(&m) => return Err(crate::store::NOT_PLAIN.to_string()),
                 _ => {}
             }
-            crate::file_access::check_read(&file).map_err(denied)?;
+            crate::file_access::check_read(&path).map_err(denied)?;
             // Read without following a link, so a link put in the file's place since the check
             // above is refused too.
             crate::store::read_capped_plain(&path, MAX_PROFILE_BYTES).map(Some)
@@ -1288,7 +1290,7 @@ impl Session {
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
         let links = crate::file_access::app_folder_read(|| {
-            let base = super::links::LinkBase::file(Some(&file));
+            let base = super::links::LinkBase::file(file.as_deref());
             if into_front {
                 super::links::resolve(&mut doc, base, false, false)
             } else {
@@ -1313,8 +1315,7 @@ fn shipped_profile(s: &Session, name: &str) -> Document {
 
 /// `path` when the request being served may read it.
 fn shown(path: &std::path::Path) -> Option<String> {
-    let path = path.to_string_lossy().to_string();
-    crate::file_access::check_read(&path).is_ok().then_some(path)
+    crate::file_access::check_read(path).is_ok().then(|| path.to_string_lossy().into_owned())
 }
 
 fn list_profiles(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1350,8 +1351,7 @@ fn profile_error(msg: String, path: &str) -> super::EngineError {
 /// The file of profile `name` for `cmd` to change, checked against the request's write access.
 fn writable_profile(s: &Session, name: &str, cmd: &str) -> Result<std::path::PathBuf> {
     let path = s.profile_path(name).ok_or_else(|| bad(cmd, "New Document profiles need the preferences folder, which this run doesn't have"))?;
-    let file = path.to_string_lossy();
-    crate::file_access::check_write(&file).map_err(|e| profile_error(e, &file))?;
+    crate::file_access::check_write(&path).map_err(|e| profile_error(e, &path.to_string_lossy()))?;
     Ok(path)
 }
 
@@ -1360,8 +1360,11 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let file = writable_profile(s, name, C)?;
     let path = file.to_string_lossy().to_string();
-    // document.open reads it next: a profile it can't open is not written either.
-    crate::file_access::check_read(&path).map_err(|e| profile_error(e, &path))?;
+    // document.open reads it next, by its path as text: a profile it can't open is not written either.
+    crate::file_access::check_read(&file).map_err(|e| profile_error(e, &path))?;
+    if file.to_str().is_none() {
+        return Err(profile_error(format!("{path}: the folder's path is not valid Unicode"), &path));
+    }
     match profile_file(&file) {
         ProfileFile::Plain => {}
         // file.new does not read a link or a folder, so it is not opened as the profile either.
@@ -1511,13 +1514,7 @@ fn convert_profile_to_mode(profile: &mut Document, mode: ColorMode) {
         let old = profile.graphic_styles[index].clone();
         let next = vectorcraft_doc::Appearance::default_art_for_mode(mode);
         if old.appearance != next {
-            for art in profile
-                .layers
-                .iter_mut()
-                .chain(profile.symbols.iter_mut().map(|s| &mut s.art))
-                .chain(profile.graph_designs.iter_mut().map(|g| &mut g.art))
-                .chain(profile.patterns.iter_mut().flat_map(|p| &mut p.art))
-            {
+            for art in profile.art_roots_mut() {
                 update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
             }
             profile.graphic_styles[index].appearance = next;

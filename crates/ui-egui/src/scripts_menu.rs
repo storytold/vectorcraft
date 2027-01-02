@@ -456,8 +456,8 @@ pub fn is_folder(children: &[Node]) -> bool {
 pub fn readable(p: &Value) -> bool {
     let field = |key: &str| p.get(key).and_then(Value::as_str);
     let path = match field("script") {
-        Some(script) => state().root.as_deref().map(|root| below(root, script).to_string_lossy().into_owned()),
-        None => field("path").map(str::to_string),
+        Some(script) => state().root.as_deref().map(|root| below(root, script)),
+        None => field("path").map(PathBuf::from),
     };
     path.is_some_and(|path| vectorcraft_engine::file_access::check_read(&path).is_ok())
 }

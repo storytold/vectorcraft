@@ -37,14 +37,7 @@ pub(crate) fn natural_size(d: &Document, name: &str) -> (f64, f64) {
 /// designs and brushes, their opacity masks, and graphic styles. With `bases`, the document's before
 /// the rename, the areas of Repeater templates keep the art they take by the symbol's name.
 pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-    let trees = d
-        .layers
-        .iter_mut()
-        .chain(d.symbols.iter_mut().map(|sym| &mut sym.art))
-        .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
-        .chain(patterns.flat_map(|p| p.art.iter_mut()));
-    for art in trees {
+    for art in d.art_roots_mut() {
         if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
             *art = Arc::new(renamed);
         }

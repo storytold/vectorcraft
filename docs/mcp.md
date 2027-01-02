@@ -3392,7 +3392,8 @@ undo step; with Global Edit on, the other members keep their colors), `swatch.un
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
 its ink or a linked image shows its preview because its file has not been read, and a swatch while a stroke uses a
 brush whose art is painted with it, a hidden piece of a Shaper group has it, an effect's settings or a stored fold
-line role name it, or a used tint or gradient swatch links to it), `swatch.makeGradient {names, name?}` (creates a
+line role name it, a used tint or gradient swatch links to it, or the tile that pattern editing's Cancel puts back uses
+it), `swatch.makeGradient {names, name?}` (creates a
 linear gradient swatch with evenly spaced stops from two or more distinct, non-reserved solid-colour swatches in order
 — duplicates are dropped keeping first occurrence and `[None]`/`[Registration]` are rejected — preserving global/spot
 links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept;
@@ -22952,7 +22953,8 @@ start every document with the defaults.
   `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them. A profile whose file is a link or a folder gives an error instead.
+  them. The command gives an error and writes nothing when the profile's file is a link or a folder, or when the path
+  of the folder is not valid Unicode.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
   `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
   folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.
@@ -29948,9 +29950,11 @@ take Hard. An unknown key, a null value, a name used twice, a `from` the documen
 character fail the call and change nothing. The built-in None, Hard and Soft are not stored and can't be changed. → `{sets}`.
 
 `type.kinsokuSets.list` returns the sets with how many paragraphs (`paragraphs`), paragraph styles (`styles`) and graphs
-(`graphs`, in the paragraph attributes a graph keeps for its labels) use each. `type.kinsokuSets.base {base: "hard"|"soft"|"none"|name, name?}` returns the categories a new set based on a
-built-in or custom set starts with: Hard and Soft list the characters they keep off a line's start and end, the East
-Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; None lists nothing.
+(`graphs`, in the paragraph attributes a graph keeps for its labels) use each. The tile that pattern editing's Cancel
+puts back counts when it differs from the stored one. `type.kinsokuSets.base {base: "hard"|"soft"|"none"|name, name?}`
+returns the categories a new set based on a built-in or custom set starts with: Hard and Soft list the characters they
+keep off a line's start and end, the East Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs;
+None lists nothing.
 
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
@@ -31714,7 +31718,8 @@ text already has succeeds and returns its `ids`, but records no edit and no undo
 
 `text.tabs.get {start?}` and `paraStyle.new` / `paraStyle.redefine {id, start?}` read the
 paragraph at `start`; `paraStyle.list` counts paragraphs as uses, and `charStyle.list` counts runs; both count the type in
-the layers, opacity masks, symbols, graph designs, pattern tiles and the art of brushes. `charStyle.unused` and
+the layers, opacity masks, symbols, graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back,
+when it differs from the stored one) and the art of brushes. `charStyle.unused` and
 `paraStyle.unused` (Select All Unused in the Character Styles and Paragraph Styles panel menus) list the styles with no
 uses, in panel order and never the Normal style, and the panel highlights them; `charStyle.delete` and
 `paraStyle.delete` take `{names}` to delete several styles in one undo step. `charStyle.load` and `paraStyle.load`

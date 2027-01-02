@@ -523,8 +523,10 @@ impl ExistingFile {
         let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
         let written = |ext: &str| super::screens::writes_at_path(ext) || template(ext) || matches!(ext, "html" | "map");
         self.names.iter().any(|name| {
-            let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
-            same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
+            let mut beside = path.clone().into_os_string();
+            beside.push(".");
+            beside.push(name.extension().unwrap_or_default());
+            same_file(name, Path::new(&beside))
         }) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
             || self.is_named_after(&path)
     }
@@ -554,7 +556,7 @@ impl ExistingFile {
             Some(name) => vec![folder.join(name)],
             None => {
                 // The packages of a folder that can't be looked through are not known, and one may link to the file.
-                if crate::file_access::check_read(&folder.to_string_lossy()).is_err() {
+                if crate::file_access::check_read(&folder).is_err() {
                     return true;
                 }
                 let entries = match std::fs::read_dir(&folder) {
@@ -1425,7 +1427,7 @@ impl KeptFiles {
     /// a link to it there. A target that is not there yet counts as written by the batch from then on.
     fn check(&self, path: &std::path::Path, own: Option<&std::path::Path>, own_target: Option<&std::path::Path>) -> std::result::Result<(), String> {
         let mut targets = vec![path.to_path_buf()];
-        targets.extend(crate::file_access::resolve(&path.to_string_lossy()).ok());
+        targets.extend(crate::file_access::resolve(path).ok());
         let mut new = Vec::new();
         for target in &targets {
             let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { continue };
@@ -1627,7 +1629,7 @@ fn play_steps(s: &mut Session, run: &Run<'_>, places: &[usize], source: &str, na
         && let Some(folder) = run.dest_folder
         && let Some((path, id)) = web_folders.pending
         && file_identity(&path) == Some(id)
-        && super::may_write(&path.to_string_lossy()).is_ok()
+        && super::may_write(&path).is_ok()
         && std::fs::remove_dir(&path).is_ok()
     {
         for name in names_in_destination(&path, Path::new(folder)) {
@@ -2348,7 +2350,7 @@ fn existing_outputs(folder: &str, mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
         // A link is an entry of the folder checked above, whatever it leads to; the file access
         // checks a write to it as it is written.
         let link = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
-        link || check_write_unguarded(&path.to_string_lossy()).is_ok() && path.exists()
+        link || check_write_unguarded(path).is_ok() && path.exists()
     });
     paths
 }
@@ -2645,10 +2647,7 @@ fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut Ha
         if (!nested && ((pass.reserved)(&name) || written.contains(&name))) || !existing_outputs(folder, vec![path.clone()]).is_empty() {
             continue;
         }
-        if step.get("fileAccess") != Some(&Value::Bool(false))
-            && super::may_write(&path.to_string_lossy()).is_ok()
-            && super::create_dir(folder).is_ok()
-        {
+        if step.get("fileAccess") != Some(&Value::Bool(false)) && super::may_write(&path).is_ok() && super::create_dir(folder).is_ok() {
             match std::fs::create_dir(&path) {
                 Ok(()) => {
                     folders.pending = file_identity(&path).map(|id| (path.clone(), id));
@@ -2695,7 +2694,7 @@ fn rewrite_paths<'a>(
         // Skip an existing file Batch may write in the destination folder that an earlier
         // step wrote, also through a link or under another spelling of its name.
         let leads_to_written = |path: &Path| {
-            if crate::file_access::check_write_unguarded(&path.to_string_lossy()).is_err() {
+            if crate::file_access::check_write_unguarded(path).is_err() {
                 return false;
             }
             let Some(identity) = file_identity(path) else { return false };
@@ -3398,6 +3397,20 @@ mod tests {
         }
         let files = collect_files(&root.to_string_lossy(), true, 0).unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
+    }
+
+    /// A file has the name of an export's path with an extension added, also when that extension is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_beside_a_path_is_found_by_an_extension_that_is_not_unicode() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = vectorcraft_testkit::TempDir::new("extension-not-unicode");
+        let beside = |name: &str| {
+            let file = root.join(std::ffi::OsStr::from_bytes(b"art.\xff"));
+            std::fs::write(&file, b"x").unwrap();
+            ExistingFile::at(&file).unwrap().is_beside_path(&json!({"path": root.join(name).to_string_lossy()}))
+        };
+        assert_eq!(["art", "other"].map(beside), [true, false]);
     }
 
     /// Each missing file has one line, also when its name ends another missing file's name.

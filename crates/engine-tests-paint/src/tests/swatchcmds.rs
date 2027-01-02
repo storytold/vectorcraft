@@ -417,6 +417,39 @@ fn unused_matches_links_tints_colors_gradients_and_patterns_exactly() {
     }
 }
 
+/// While a pattern is edited, the tile that Cancel puts back uses its swatches: those of its fills and those
+/// that the settings of its effects name.
+#[test]
+fn the_tile_that_canceling_pattern_editing_puts_back_uses_its_swatches() {
+    use vectorcraft_doc::{PatternDef, PatternEdit};
+
+    let mut s = session();
+    for (name, color) in [("Filled", "#123456"), ("Toned", "#654321")] {
+        run(&mut s, "swatch.new", json!({"name": name, "color": color, "global": true}));
+    }
+    let tile = rect_filled(&mut s, json!({"swatch": "Filled"}));
+    s.edit("Keep the tile as it was", |d, _| {
+        let mut art = d.remove(tile).unwrap();
+        let toned = vectorcraft_doc::Effect { id: "addon.color.duotone".into(), params: json!({"tones": [{"swatch": "Toned"}]}), visible: true };
+        std::sync::Arc::make_mut(&mut art).appearance.effects.push(toned);
+        let original = PatternDef::new("Editing", vec![art]);
+        d.pattern_edit = Some(PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+        Ok(())
+    })
+    .unwrap();
+    let listed = |s: &mut Session| {
+        let names = run(s, "swatch.unused", json!({}))["names"].clone();
+        ["Filled", "Toned"].map(|name| names.as_array().unwrap().contains(&json!(name)))
+    };
+    assert_eq!(listed(&mut s), [false, false]);
+    s.edit("Leave pattern editing", |d, _| {
+        d.pattern_edit = None;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(listed(&mut s), [true, true]);
+}
+
 /// Art painted with a gradient swatch's stops uses the swatch only when its midpoints are drawn with
 /// the swatch's curve.
 #[test]

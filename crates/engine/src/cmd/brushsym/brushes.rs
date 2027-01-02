@@ -280,9 +280,7 @@ fn brush_art_mut(b: &mut Brush) -> Vec<&mut Node> {
 /// (type paths, Shaper edits and opacity masks included), symbols, graph designs, pattern tiles and the
 /// tiles that pattern editing's Cancel puts back, graphic styles and the art of the brushes in `lib`.
 fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Option<&str>) {
-    let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-    for n in trees.chain(patterns.flat_map(|p| &mut p.art)) {
+    for n in d.art_roots_mut() {
         if holds_brush(n, from) {
             set_brush_in(Arc::make_mut(n), from, to);
         }
@@ -666,9 +664,7 @@ pub(crate) fn referenced_brush_names(d: &Document, lib: &[Brush]) -> impl Iterat
 /// The names referenced outside brush definitions, including names in graphic styles.
 fn document_stroke_brushes(d: &Document) -> Vec<String> {
     let mut names = vec![];
-    let trees = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.graph_designs.iter().map(|g| &g.art));
-    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-    trees.chain(patterns.flat_map(|p| &p.art)).for_each(|n| art_brushes(n, &mut names));
+    d.art_roots().for_each(|n| art_brushes(n, &mut names));
     d.graphic_styles.iter().for_each(|g| stroke_brushes(&g.appearance.items, &mut names));
     names
 }

@@ -553,6 +553,33 @@ fn swatch_edits_keep_an_image_with_alpha_out_of_process_colors() {
     assert!(colorize(&s, id).is_some());
 }
 
+/// The same holds for an image in the tile that Cancel puts back while a pattern is edited.
+#[test]
+fn swatch_edits_keep_an_image_in_the_original_tile_out_of_process_colors() {
+    use vectorcraft_doc::{PatternDef, PatternEdit};
+
+    for (alpha, refused) in [(true, true), (false, false)] {
+        let mut s = session();
+        let id = image(&mut s, "gray", gray(alpha));
+        s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        s.edit("Keep the tile as it was", |d, _| {
+            let original = PatternDef::new("Editing", vec![d.remove(id).unwrap()]);
+            d.pattern_edit = Some(PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute("swatch.edit", &json!({"name": "Ink", "spot": false}));
+        assert_eq!(result.is_err(), refused, "alpha {alpha}: {result:?}");
+        assert_eq!(s.doc().unwrap().doc == before, refused, "alpha {alpha}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + usize::from(!refused), "alpha {alpha}");
+        if let Err(e) = result {
+            assert!(e.to_string().contains("a process color can't colorize a grayscale image with transparency"), "{e}");
+        }
+    }
+}
+
 /// With the Appearance panel's active item on a fill of the image, the paint goes to that fill.
 #[test]
 fn the_active_fill_item_takes_the_paint_instead() {

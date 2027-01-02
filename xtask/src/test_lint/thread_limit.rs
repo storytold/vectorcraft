@@ -34,6 +34,7 @@ use super::flow::{
     Callable, Source, Span, arguments, callables, called, holder, import_lines, is_method, locals, path_start, runs, source, unborrowed, unnamed,
     value_of, value_runs,
 };
+use super::name_scopes::binders;
 use super::shared_process::Scope;
 use super::{
     File, Hit, Rule, calls_at, closure_body_start, closure_param_patterns, closure_params_end, crate_of, in_regions, is_ident, is_test_file, mask,
@@ -202,7 +203,7 @@ fn scoped(m: &[u8], all: &[Callable], limits: &Limits) -> Vec<(usize, Scoped)> {
         let Some(own) = holder(all, from) else { continue };
         let called = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).map(|(_, name, _)| name);
         // The statement that sets the limit reads the value of it, and so does the setter that ends the code.
-        let given = locals(m, (statement_end(m, from).min(to), to)).into_iter().filter(|(at, name)| at + name.len() < to).map(|(_, name)| name);
+        let given = values(m, (statement_end(m, from).min(to), to)).into_iter().filter(|(at, name)| at + name.len() < to).map(|(_, name)| name);
         let runs: Vec<usize> = called.chain(given).filter_map(|name| all[own].params.iter().position(|param| *param == name)).collect();
         if !runs.is_empty() {
             found.push((own, Scoped { folder: limits[&limit].folder.clone(), runs }));
@@ -532,13 +533,20 @@ fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (
     };
     let calls = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method);
     let call = calls.filter_map(leads).find(|away| happens(file, all, away.at, (from, to), 0));
-    // `each(later)` gives the closure to something that can run it.
+    // `each(later)` gives the closure or the function to something that can run it.
     let given = |(at, name): (usize, String)| {
         let runs = || value_runs(file, all, (at, at + name.len()), 0).into_iter().any(|run| happens(file, all, run, (from, to), 0));
         through(&name, at, called(file, all, &name, at)).filter(|_| runs())
     };
-    let closure = |(_, name): &(usize, String)| all.iter().any(|c| c.scope.is_some() && c.name == *name);
-    call.or_else(|| locals(m, (from, to)).into_iter().filter(closure).find_map(given))
+    call.or_else(|| values(m, (from, to)).into_iter().find_map(given))
+}
+
+/// The [`locals`] in the code whose value it uses: without the names that the pattern of a `let` or the parameters of a
+/// closure bind.
+fn values(m: &[u8], span: Span) -> Vec<(usize, String)> {
+    let binders = binders(m);
+    let declared = |name: &str, at: usize| binders.let_declares(name.as_bytes(), at) || binders.closure_declares(name.as_bytes(), at);
+    locals(m, span).into_iter().filter(|(at, name)| !declared(name, *at)).collect()
 }
 
 /// Whether the code at `at` runs in the code `span`: for a closure or a function that is written there, where
@@ -730,6 +738,9 @@ mod tests {
             "let inner = || open(&b);\n    let later = || inner();\n    later();\n    TEST_MAX.set(old);",
             "fn later() {\n        open(&[]);\n    }\n    later();\n    TEST_MAX.set(old);",
             "let r = list.iter().map(|b| open(b)).count();\n    TEST_MAX.set(old);",
+            // A function that another one can run, also one whose name a closure has in a block.
+            "fn later() {\n        open(&[]);\n    }\n    each(later);\n    TEST_MAX.set(old);",
+            "fn later() {\n        open(&[]);\n    }\n    {\n        let later = || read(&b, 0);\n        each(later);\n    }\n    each(later);\n    TEST_MAX.set(old);",
         ];
         for body in bad {
             assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")).len(), 1, "{body}");
@@ -740,9 +751,33 @@ mod tests {
             "let later = || open(&b);\n    TEST_MAX.set(old);\n    each(later);",
             "let inner = || open(&b);\n    let later = || inner();\n    TEST_MAX.set(old);\n    later();",
             "fn later() {\n        open(&[]);\n    }\n    TEST_MAX.set(old);\n    later();",
+            "fn later() {\n        open(&[]);\n    }\n    TEST_MAX.set(old);\n    each(later);",
+            "fn later() {\n        open(&[]);\n    }\n    {\n        let later = || read(&b, 0);\n        each(later);\n    }\n    TEST_MAX.set(old);\n    each(later);",
+            // A `let` gives the name of the function to another value.
+            "fn later() {\n        open(&[]);\n    }\n    let later = 42;\n    each(later);\n    TEST_MAX.set(old);",
+            "fn later() {\n        open(&[]);\n    }\n    let (later, _) = pair();\n    each(later);\n    TEST_MAX.set(old);",
+            "fn later() {\n        open(&[]);\n    }\n    if let Some(later) = kept() {\n        each(later);\n    }\n    TEST_MAX.set(old);",
         ];
         for body in good {
             assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_of_a_closure_is_no_use_of_the_function_with_its_name() {
+        let found = |code: &str| {
+            let test = format!("#[test]\nfn t() {{\n    let old = TEST_MAX.replace(2);\n    {code}\n    TEST_MAX.set(old);\n}}\n");
+            hits_in(&format!("fn later() {{\n    open(&[]);\n}}\n{test}")).len()
+        };
+        for (code, expected) in [
+            ("let near = |later| later + 1;\n    near(1);", 0),
+            ("let near = |(later, n): (u8, u8)| n;\n    near((1, 2));", 0),
+            ("list.iter().map(|later| later + 1).count();", 0),
+            // The argument is the function.
+            ("each(later);", 1),
+            ("let near = |n: u8| each(later);\n    near(1);", 1),
+        ] {
+            assert_eq!(found(code), expected, "{code}");
         }
     }
 
@@ -812,6 +847,11 @@ mod tests {
         };
         assert_eq!(hits_in(&own("check(n);")), []);
         assert_eq!(hits_in(&own("TEST_MAX.set(n);")).len(), 1);
+        // The function has run the closure before the limit is set, and a `let` uses the name of the parameter again.
+        let before = "fn within(n: usize, f: impl Fn()) {\n    f();\n    let old = TEST_MAX.replace(n);\n    let f = 3;\n    \
+                      TEST_MAX.set(old);\n}\n#[test]\nfn t() {\n    within(2, || open(&b));\n}\n";
+        assert_eq!(hits_in(before), []);
+        assert_eq!(hits_in(&before.replace("let f = 3;", "f();")).len(), 1);
     }
 
     #[test]

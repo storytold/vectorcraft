@@ -383,6 +383,16 @@
 //! `path-slash` also reads code that ships: a path of the file system whose `\` becomes `/` on every
 //! system, though only Windows writes `\` between names ([`path_slash`]).
 //!
+//! `lossy-check` also reads code that ships: a check whether a path may be read or written, or a function of
+//! `std` that opens a file or makes a path, that is given the text of a path, which names another file when the
+//! path is not valid Unicode ([`lossy_check`]).
+//!
+//! `output-reads` also reads code that ships: an export that measures its art and then encodes it without an
+//! `OutputReads` over both, so a linked file that changes between them is read twice ([`output_reads`]).
+//!
+//! `art-walk` also reads code that ships: a chain of iterators that lists the art of a document by hand where
+//! `Document::art_roots` gives all of it ([`art_walk`]).
+//!
 //! `data-link` also reads code that ships: a link in SVG that is taken for a `data:` URL only when it
 //! starts with `data:` in that spelling ([`data_link`]).
 //!
@@ -501,6 +511,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod art_walk;
 mod asserted;
 mod bare_decoder;
 mod bare_refusal;
@@ -577,6 +588,7 @@ mod link_time;
 mod loaded;
 mod local_tag_length;
 mod loops;
+mod lossy_check;
 mod lost_setting;
 mod member_id;
 mod memo;
@@ -591,6 +603,7 @@ mod name_scopes;
 mod nested_mask;
 mod next_version;
 mod os_paths;
+mod output_reads;
 mod paired_search;
 mod panel_dialog;
 mod parallel;
@@ -814,6 +827,9 @@ pub enum Rule {
     UncheckedRow,
     DroppedRange,
     PathSlash,
+    LossyCheck,
+    OutputReads,
+    ArtWalk,
     DataLink,
     LostSetting,
     ParamInEdit,
@@ -971,6 +987,9 @@ impl Rule {
         Rule::UncheckedRow,
         Rule::DroppedRange,
         Rule::PathSlash,
+        Rule::LossyCheck,
+        Rule::OutputReads,
+        Rule::ArtWalk,
         Rule::DataLink,
         Rule::LostSetting,
         Rule::ParamInEdit,
@@ -1128,6 +1147,9 @@ impl Rule {
             Rule::UncheckedRow => "unchecked-row",
             Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
+            Rule::LossyCheck => "lossy-check",
+            Rule::OutputReads => "output-reads",
+            Rule::ArtWalk => "art-walk",
             Rule::DataLink => "data-link",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
@@ -1474,6 +1496,15 @@ impl Rule {
                 "return the error, or give it as a warning in the reply. If the command goes on when there is nothing to do, compare the error with that one and leave out no other. If no error of the call matters to the user, say why in an allow comment"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
+            Rule::LossyCheck => {
+                "give the check or the function of `std` the path itself, as in `check_read(&path)`: they take a `Path` as well as a text. Where only text can be passed on, refuse the path with `to_str().ok_or(…)?`. Keep `to_string_lossy` and `display` for messages and for what the user is shown"
+            }
+            Rule::OutputReads => {
+                "keep `let _output = OutputReads::begin();` over the measuring and the encoding, or `OutputReads::go_on(&read)` over an encoding that runs later or on another thread. If the caller keeps one, say so in an allow comment"
+            }
+            Rule::ArtWalk => {
+                "start from `Document::art_roots` or `art_roots_mut`, which also give the art that pattern editing's Cancel puts back. If a part of the art is left out on purpose or has to be told apart, say which in an allow comment"
+            }
             Rule::DataLink => {
                 "ask `vectorcraft_effects::dataurl::is_data_url`: letter case, spaces before the scheme, tabs and line breaks don't matter in a URL. If the program wrote the URL itself, say so in an allow comment"
             }
@@ -1678,8 +1709,8 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
-/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
-/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
+/// `effect-param-read`, `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `lossy-check`,
+/// `output-reads`, `art-walk`, `data-link`, `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
 /// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
@@ -1724,6 +1755,9 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::UncheckedRow
             | Rule::DroppedRange
             | Rule::PathSlash
+            | Rule::LossyCheck
+            | Rule::OutputReads
+            | Rule::ArtWalk
             | Rule::DataLink
             | Rule::LostSetting
             | Rule::ParamInEdit
@@ -4565,6 +4599,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));
     hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
+    hits.extend(lossy_check::hits(&file, inherited_cfgs));
+    hits.extend(output_reads::hits(&file, inherited_cfgs));
+    hits.extend(art_walk::hits(&file, inherited_cfgs));
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));

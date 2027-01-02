@@ -7,7 +7,7 @@
 
 use super::build::{MAX_PLACED_DEPTH, PlacedMoves};
 use super::{Arc, Document, Node, NodeId, NodeKind};
-use crate::import::file_fonts::{document_art, remeasure};
+use crate::import::file_fonts::remeasure;
 use std::collections::HashMap;
 use vectorcraft_doc::text::{resolve_symbol_wrap, symbol_wrap_copy_units};
 use vectorcraft_doc::{TextObject, swatches::walk_with_masks};
@@ -26,7 +26,7 @@ pub(super) fn lay_out_again(t: &mut TextObject) {
 /// lays out?
 pub(super) fn any_wraps(doc: &Document) -> bool {
     let mut wraps = false;
-    document_art(doc).for_each(|root| walk_with_masks(root, &mut |n| wraps |= n.extras().wrap.is_some()));
+    doc.art_roots().for_each(|root| walk_with_masks(root, &mut |n| wraps |= n.extras().wrap.is_some()));
     wraps
 }
 

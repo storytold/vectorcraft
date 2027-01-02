@@ -17,7 +17,7 @@
 //! the preview with a warning when it can't be ([`full_documents`]).
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,8 +28,8 @@ use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::nested_reads::{Drawing, Resolving};
 use vectorcraft_doc::placed_document::{
-    MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
-    read, read_cached_same_file, reads_revision, saved_preview, unread_links,
+    LinkedFile, MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for,
+    link_folder, read, read_cached_same_file, reads_revision, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -417,7 +417,11 @@ std::thread_local! {
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
     pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// Runs once while this thread reads the next linked file ([`read_linked_file`]).
+    /// Runs once when this thread has checked the size of the next linked file and has not opened it yet
+    /// ([`read_linked_file`]).
+    static BEFORE_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once when this thread has the bytes of the next linked file and the read has not ended yet
+    /// ([`read_linked_file`]).
     static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -471,7 +475,7 @@ pub(crate) fn count_brush_cut_on_link_read<T>(encode: impl FnOnce() -> T) -> T {
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
 /// when only the preview is stored, [`vectorcraft_doc::placed_document::set_file_reader`]).
-pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Arc<Vec<u8>>> {
     // The stored path is followed as stored paths are, but with no document to share a network
     // folder with: a file on another computer is never read here, even one resolving refused
     // (which leaves the stored path in place), so embedding or exporting can't connect to it.
@@ -480,33 +484,28 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
         return None;
     }
-    // Taken before the file is read, so that a change during the read makes it out of date. Its age is too:
-    // a write during a long read can give the file the same time.
-    let stamp = p.link.hash.as_ref().and_then(|_| fileio::file_stamp(&path));
-    let settled = stamp.is_some_and(|(_, written)| super::super::links::settled(written).is_some());
-    if let (Some(expected), Some(stamp)) = (&p.link.hash, stamp)
+    if let Some(expected) = &p.link.hash
         && vectorcraft_doc::placed_document::skips_known_files()
-        && is_other_file(&path, stamp, expected)
+        && fileio::file_stamp(&path).is_some_and(|stamp| is_other_file(&path, stamp, expected))
     {
         return None;
     }
-    let bytes = read_linked_file(&path)?;
-    let hash = std::cell::OnceCell::new();
-    let fingerprint = || hash.get_or_init(|| hash_bytes(&bytes));
-    let size = bytes.len() as u64;
+    let file = linked_file(&path)?;
+    let fingerprint = || file.fingerprint();
+    let size = file.bytes.len() as u64;
     super::super::links::watch_output_hash(&path, size, || fingerprint().clone());
     let same = p.link.hash.as_ref().is_none_or(|expected| {
         vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, || fingerprint().clone());
         expected == fingerprint()
     });
     if !same {
-        if let Some(stamp) = stamp {
-            note_other_file(&path, (stamp, settled), fingerprint());
-        }
+        note_other_file(&path, (size, file.modified), fingerprint());
     } else {
         forget_other_file(&path, fingerprint);
+        // An object that shows another page of the file has a key of its own and asks for the file again.
+        vectorcraft_doc::placed_document::keep_file_for_output(&path, || file.for_output());
     }
-    same.then_some(bytes)
+    same.then_some(file.bytes)
 }
 
 /// A file's size and modification time in milliseconds ([`fileio::file_stamp`]).
@@ -526,12 +525,11 @@ fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
     files.get(path).is_some_and(|(at, hash)| *at == stamp && hash != expected)
 }
 
-/// Note that the file read at `path`, which had the stamp `stamp` before the read, has the fingerprint
-/// `hash`. `settled`: whether the stamp tells a later change, since the file was then written long enough
-/// ago ([`super::super::links::settled`]). The file is not noted without that.
-fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) {
+/// Notes that the file read at `path` has the fingerprint `hash`. The stamp is its size and the time that
+/// tells a later change ([`FileRead::modified`]). Without that time, the file is not noted.
+fn note_other_file(path: &str, stamp: FileStamp, hash: &str) {
     let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    if !settled {
+    if stamp.1.is_none() {
         files.remove(path);
         return;
     }
@@ -556,8 +554,8 @@ fn forget_other_file<'a>(path: &str, hash: impl FnOnce() -> &'a String) {
     }
 }
 
-/// Whether the file at `path` was read for the output being made on this thread
-/// ([`vectorcraft_doc::placed_document::OutputReads`]) and `expected` is false for its size and its
+/// Whether this caller read the file at `path` for the output being made on this thread
+/// ([`vectorcraft_doc::placed_document::path_hash_for_output`]) and `expected` is false for its size and its
 /// fingerprint: reading it again gives the same file.
 fn other_file_for_output(path: &str, expected: impl FnOnce(u64, &str) -> bool) -> bool {
     let Some((size, hash)) = vectorcraft_doc::placed_document::path_hash_for_output(path) else { return false };
@@ -568,10 +566,39 @@ fn other_file_for_output(path: &str, expected: impl FnOnce(u64, &str) -> bool) -
     true
 }
 
-/// The bytes of the linked file at `path`, when it can be read and is no longer than its [`file_room`].
-/// One output tries a path where there is none once
-/// ([`vectorcraft_doc::placed_document::OutputReads`]).
-fn read_linked_file(path: &str) -> Option<Vec<u8>> {
+/// A linked file as it was read ([`linked_file`]).
+struct FileRead {
+    bytes: Arc<Vec<u8>>,
+    /// The fingerprint of the bytes, once it is known.
+    hash: OnceCell<String>,
+    /// [`LinkedFile::modified`].
+    modified: Option<u64>,
+}
+
+impl FileRead {
+    fn fingerprint(&self) -> &String {
+        self.hash.get_or_init(|| hash_bytes(&self.bytes))
+    }
+
+    /// The file as an output keeps it ([`vectorcraft_doc::placed_document::keep_file_for_output`]).
+    fn for_output(&self) -> LinkedFile {
+        LinkedFile { bytes: self.bytes.clone(), hash: self.fingerprint().clone(), modified: self.modified }
+    }
+}
+
+/// The linked file at `path` as this caller read it for the output being made on this thread
+/// ([`vectorcraft_doc::placed_document::file_read_for_output`]), else as it is now.
+fn linked_file(path: &str) -> Option<FileRead> {
+    match vectorcraft_doc::placed_document::file_read_for_output(path) {
+        Some(LinkedFile { bytes, hash, modified }) => Some(FileRead { bytes, hash: hash.into(), modified }),
+        None => read_linked_file(path),
+    }
+}
+
+/// The linked file at `path` as it is now, when it can be read and is no longer than its [`file_room`].
+/// A path that this caller could not read is not tried again for the same output
+/// ([`vectorcraft_doc::placed_document::path_failed_for_output`]).
+fn read_linked_file(path: &str) -> Option<FileRead> {
     use vectorcraft_doc::placed_document::{note_path_failed_for_output, path_failed_for_output};
 
     if let Some(max) = path_failed_for_output(path) {
@@ -579,12 +606,7 @@ fn read_linked_file(path: &str) -> Option<Vec<u8>> {
         return None;
     }
     #[cfg(test)]
-    {
-        LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
-        if let Some(run) = DURING_LINKED_READ.take() {
-            run();
-        }
-    }
+    LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
     let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
     let failed = || {
@@ -595,9 +617,25 @@ fn read_linked_file(path: &str) -> Option<Vec<u8>> {
         failed();
         return None;
     }
+    #[cfg(test)]
+    if let Some(run) = BEFORE_LINKED_READ.take() {
+        run();
+    }
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes = fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
-    (bytes.len() <= max).then_some(bytes)
+    let (bytes, stamp) = fileio::read_file_head_stamped(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
+    #[cfg(test)]
+    if let Some(run) = DURING_LINKED_READ.take() {
+        run();
+    }
+    if bytes.len() > max {
+        return None;
+    }
+    // The stamp is that of the file that was opened. When the file at the path has another one after the read,
+    // the opened file was changed or replaced, and its time may not be that of these bytes.
+    let unchanged =
+        |stamp: &crate::SourceStamp| stamp.size == bytes.len() as u64 && fileio::source_stamp(path).is_some_and(|now| now.unchanged_since(stamp));
+    let modified = stamp.filter(unchanged).and_then(|stamp| stamp.link_time);
+    Some(FileRead { bytes: Arc::new(bytes), hash: OnceCell::new(), modified })
 }
 
 /// A VectorCraft document, or a PDF or `.ai` file, read for placing linked.
@@ -2111,10 +2149,9 @@ fn load_placed_file(
     let budget = AtomicUsize::new(vectorcraft_doc::placed_document::MAX_PLACED_READS);
     let remaining = remaining.unwrap_or(&budget);
     let (link, bytes) = if preview.is_proxy() {
-        let (path, bytes) = verified_placed_file(p, preview, base, search, remaining, exhausted)?;
-        let verified = super::super::links::link_info(&path, &bytes);
-        let link = LinkInfo { path, hash: verified.hash, size: verified.size, modified: verified.modified, ..p.link.clone() };
-        (link, Arc::new(bytes))
+        let (path, file) = verified_placed_file(p, preview, base, search, remaining, exhausted)?;
+        let link = LinkInfo { path, hash: Some(file.hash), size: Some(file.bytes.len() as u64), modified: file.modified, ..p.link.clone() };
+        (link, file.bytes)
     } else {
         (p.link.clone(), preview.bytes.clone())
     };
@@ -2242,13 +2279,13 @@ fn finish_placed_file<'c>(
 fn verified_copy_paths<'a, 'c: 'a>(
     copies: impl Iterator<Item = &'c PlacedDocument> + Send + 'a,
     mut tried: HashSet<String>,
-    bytes: &'a [u8],
+    bytes: &'a Arc<Vec<u8>>,
     base: LinkBase<'a>,
     remaining: &'a AtomicUsize,
     limited: &'a AtomicBool,
 ) -> impl Iterator<Item = String> + 'a {
     use super::super::links::{places, watch_output_file, watch_output_hash};
-    use vectorcraft_doc::placed_document::note_path_hash_for_output;
+    use vectorcraft_doc::placed_document::{keep_file_for_output, note_path_hash_for_output};
 
     let hash = OnceLock::new();
     copies
@@ -2265,17 +2302,19 @@ fn verified_copy_paths<'a, 'c: 'a>(
             if other_file_for_output(&candidate, |size, read| size == bytes.len() as u64 && read == shared()) {
                 return Some(None);
             }
-            let Some(copy) = read_linked_file(&candidate) else { return Some(None) };
-            let verified = copy == bytes;
+            let Some(copy) = linked_file(&candidate) else { return Some(None) };
+            let verified = copy.bytes == *bytes;
             // A rejected copy can become eligible while keeping the same file metadata.
             // All verified copies share the fingerprint of the enclosing document.
+            let fingerprint = || {
+                let hash = if verified { shared() } else { copy.fingerprint() };
+                hash.clone()
+            };
+            let size = copy.bytes.len() as u64;
+            note_path_hash_for_output(&candidate, size, fingerprint);
+            watch_output_hash(&candidate, size, fingerprint);
             if verified {
-                watch_output_hash(&candidate, copy.len() as u64, || shared().clone());
-            } else {
-                let read = std::cell::OnceCell::new();
-                let other = || read.get_or_init(|| hash_bytes(&copy)).clone();
-                note_path_hash_for_output(&candidate, copy.len() as u64, other);
-                watch_output_hash(&candidate, copy.len() as u64, other);
+                keep_file_for_output(&candidate, || LinkedFile { bytes: bytes.clone(), hash: fingerprint(), modified: copy.modified });
             }
             Some(verified.then_some(candidate))
         })
@@ -2289,8 +2328,9 @@ fn verified_placed_file(
     search: OutputSearch,
     remaining: &AtomicUsize,
     exhausted: &mut bool,
-) -> Option<(String, Vec<u8>)> {
+) -> Option<(String, LinkedFile)> {
     use super::super::links::{follow_from, matches_image_key, unread_preview_key, watch_output_hash};
+    use vectorcraft_doc::placed_document::{keep_file_for_output, note_path_hash_for_output};
 
     let original = follow_from(&p.link.path, base.doc, base.doc, fileio::document_path);
     let unread =
@@ -2307,15 +2347,19 @@ fn verified_placed_file(
         if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
             continue;
         }
-        let Some(bytes) = read_linked_file(&path) else { continue };
-        let hash = hash_bytes(&bytes);
-        watch_output_hash(&path, bytes.len() as u64, || hash.clone());
-        vectorcraft_doc::placed_document::note_path_hash_for_output(&path, bytes.len() as u64, || hash.clone());
-        if p.link.hash.as_ref().is_none_or(|h| h == &hash)
+        let Some(file) = linked_file(&path).map(|file| file.for_output()) else { continue };
+        let size = file.bytes.len() as u64;
+        watch_output_hash(&path, size, || file.hash.clone());
+        note_path_hash_for_output(&path, size, || file.hash.clone());
+        if p.link.hash.as_ref().is_none_or(|h| h == &file.hash)
             && ((unread && original.as_deref() == Some(path.as_str()))
-                || matches_image_key(&p.key, &document_key(&fileio::file_name(&path), &bytes, hash, p.page(), p.bounding, p.page_box)))
+                || matches_image_key(
+                    &p.key,
+                    &document_key(&fileio::file_name(&path), &file.bytes, file.hash.clone(), p.page(), p.bounding, p.page_box),
+                ))
         {
-            return Some((path, bytes));
+            keep_file_for_output(&path, || file.clone());
+            return Some((path, file));
         }
     }
     *exhausted = search != OutputSearch::Primary && base.alternate.is_some_and(|alternate| alternate.limited.load(Ordering::Relaxed));
@@ -2774,7 +2818,7 @@ mod tests {
     }
 
     /// A copy of a linked file with other bytes is read once while an output is made, and again for the
-    /// next one. The search for a file that it can be reads it.
+    /// next one. The search for a file that it can be reads it, and then it stays as it was read.
     #[test]
     fn a_copy_that_differs_is_read_once_in_an_output() {
         let dir = Folder::new("differing-copy");
@@ -2793,17 +2837,347 @@ mod tests {
         // How many copies have the bytes `wanted`, and how often the copy was read.
         let search = |wanted: &[u8]| {
             LINKED_TRIES.take();
+            let wanted = Arc::new(wanted.to_vec());
             let (remaining, limited) = (AtomicUsize::new(100), AtomicBool::new(false));
             let copies = std::iter::once(&copy);
-            let found = verified_copy_paths(copies, HashSet::new(), wanted, LinkBase::file(None), &remaining, &limited).count();
+            let found = verified_copy_paths(copies, HashSet::new(), &wanted, LinkBase::file(None), &remaining, &limited).count();
             (found, LINKED_TRIES.take().iter().filter(|tried| std::path::Path::new(tried).is_file()).count())
         };
 
         let output = OutputReads::begin();
         assert_eq!([b"first", b"third"].map(|wanted| search(wanted)), [(0, 1), (0, 0)]);
         assert_eq!(search(b"other"), (1, 1));
+        std::fs::write(&path, b"later").unwrap();
+        assert_eq!(search(b"other"), (1, 0), "the copy stays as it was read");
         drop(output);
         assert_eq!(search(b"first"), (0, 1), "the next output reads it");
+    }
+
+    /// A placed document that links to the file at `path` and stores no fingerprint of it.
+    fn linked_to(path: &str) -> PlacedDocument {
+        PlacedDocument {
+            link: LinkInfo::new(path),
+            key: path.into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        }
+    }
+
+    /// What a caller that may read only the files in `folder` gets when it reads `placed`'s file again. A
+    /// [`crate::Session`] has to be there, which registers how the document model asks what may be read.
+    fn read_in(folder: &std::path::Path, placed: &PlacedDocument) -> Option<String> {
+        let roots = crate::file_access::AutomationRoots::new(&[folder], &[]).unwrap();
+        let bytes = crate::file_access::confine(roots.as_ref(), || super::read_file_again(placed))?;
+        Some(String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    /// Writes `bytes` to the file at `path`, and gives it the time `seconds` after the Unix epoch.
+    fn write_at(path: &str, bytes: &[u8], seconds: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+    }
+
+    /// Once the bytes of the next linked file have been read, puts another file in its place at `path`: one
+    /// that holds `bytes` and has the time `seconds` after the Unix epoch.
+    fn replace_during_the_next_read(path: &str, bytes: &[u8], seconds: u64) {
+        let (path, other, bytes) = (path.to_owned(), format!("{path}.new"), bytes.to_vec());
+        super::DURING_LINKED_READ.set(Some(Box::new(move || {
+            write_at(&other, &bytes, seconds);
+            std::fs::rename(&other, &path).unwrap();
+        })));
+    }
+
+    /// A placed document in an output links to the file that was read for it with the time that the file had
+    /// then, also once another file of the same size has taken its place. When that happens before the read
+    /// ends, the link has no time.
+    #[test]
+    fn a_link_in_an_output_keeps_the_time_of_the_file_that_was_read() {
+        let _clock = crate::cmd::links::test_clock::at(1_000_000_100_000);
+        super::with_linked_preview(|s| {
+            let doc = &s.doc().unwrap().doc;
+            let link = |doc: &Document| {
+                let mut found = None;
+                doc.visit_stored(|n, _| {
+                    if let NodeKind::PlacedDocument(p) = &n.kind {
+                        found = Some(p.link.clone());
+                    }
+                });
+                found.expect("the placed document")
+            };
+            let path = link(doc).path;
+            let prepared = || link(&super::full_documents(doc, LinkBase::file(None)).0);
+            let bytes = std::fs::read(&path).unwrap();
+            let mut other = bytes.clone();
+            *other.last_mut().unwrap() ^= 1;
+
+            write_at(&path, &bytes, 1_000_000_000);
+            let output = OutputReads::begin();
+            let first = prepared();
+            assert_eq!(first.modified, Some(1_000_000_000_000));
+            write_at(&path, &other, 1_000_000_010);
+            assert_eq!(prepared(), first);
+            drop(output);
+
+            write_at(&path, &bytes, 1_000_000_000);
+            replace_during_the_next_read(&path, &other, 999_999_990);
+            let _output = OutputReads::begin();
+            let replaced = prepared();
+            assert_eq!(std::fs::read(&path).unwrap(), other, "the file was replaced during the read");
+            assert_eq!(replaced, LinkInfo { modified: None, ..first });
+        });
+    }
+
+    /// The file that an output keeps has the time of its own read, for the document model and for the search
+    /// for a copy too. It has none when another file of the same size takes its place before the read ends,
+    /// also when that file has the same time.
+    #[test]
+    fn a_file_kept_for_an_output_has_the_time_of_its_read() {
+        use vectorcraft_doc::placed_document::file_read_for_output;
+
+        let _clock = crate::cmd::links::test_clock::at(1_000_000_100_000);
+        let dir = Folder::new("kept-file-time");
+        let path = dir.file("card.pdf");
+        let placed = linked_to(&path);
+        let wanted = Arc::new(b"shown".to_vec());
+        let (remaining, limited) = (AtomicUsize::new(100), AtomicBool::new(false));
+        let as_copy = || {
+            let copies = std::iter::once(&placed);
+            let found = verified_copy_paths(copies, HashSet::new(), &wanted, LinkBase::file(None), &remaining, &limited).next();
+            assert!(found.is_some(), "the copy has the same bytes");
+        };
+        let again = || assert_eq!(super::read_file_again(&placed).as_ref(), Some(&wanted));
+        for (what, read) in [("read again", &again as &dyn Fn()), ("a copy", &as_copy)] {
+            // The time of the file that takes its place, when one does, and the time of the kept file.
+            for (other, time) in [(None, Some(1_000_000_000_000)), (Some(999_999_990), None), (Some(1_000_000_000), None)] {
+                write_at(&path, &wanted, 1_000_000_000);
+                if let Some(seconds) = other {
+                    replace_during_the_next_read(&path, b"other", seconds);
+                }
+                let _output = OutputReads::begin();
+                read();
+                let at = crate::cmd::fileio::document_path(&path, None).unwrap();
+                let kept = file_read_for_output(&at).expect("the output keeps the file");
+                assert_eq!((&kept.bytes, kept.modified), (&wanted, time), "{what}, replaced by a file of the time {other:?}");
+            }
+        }
+    }
+
+    /// An output keeps the bytes without a time when another file of the same size is at the path only while
+    /// the file is opened and read. A 3D effect's settings then read the file that is back at the path.
+    #[test]
+    fn a_file_that_is_there_only_during_a_read_leaves_no_time() {
+        use vectorcraft_doc::placed_document::file_read_for_output;
+
+        let _clock = crate::cmd::links::test_clock::at(1_000_000_100_000);
+        let dir = Folder::new("there-only-during-read");
+        std::fs::create_dir(dir.file("shown")).unwrap();
+        std::fs::create_dir(dir.file("other")).unwrap();
+        let path = dir.file("shown/card.pdf");
+        write_at(&path, b"shown", 1_000_000_000);
+        write_at(&dir.file("other/card.pdf"), b"other", 1_000_000_010);
+        let placed = linked_to(&path);
+
+        // The folders are renamed, which leaves the change time of the files as it is on Unix.
+        let rename = |moves: [(&str, &str); 2]| -> Box<dyn FnOnce()> {
+            let moves = moves.map(|(from, to)| (dir.file(from), dir.file(to)));
+            Box::new(move || {
+                for (from, to) in moves {
+                    std::fs::rename(from, to).unwrap();
+                }
+            })
+        };
+        let swap_for_read = || {
+            super::BEFORE_LINKED_READ.set(Some(rename([("shown", "away"), ("other", "shown")])));
+            super::DURING_LINKED_READ.set(Some(rename([("shown", "other"), ("away", "shown")])));
+        };
+
+        let output = OutputReads::begin();
+        swap_for_read();
+        assert_eq!(super::read_file_again(&placed).unwrap().as_slice(), b"other");
+        let at = crate::cmd::fileio::document_path(&path, None).unwrap();
+        let kept = file_read_for_output(&at).expect("the output keeps the file");
+        assert_eq!(kept.bytes.as_slice(), b"other");
+        assert_eq!(kept.modified, None);
+        assert!(super::BEFORE_LINKED_READ.take().is_none());
+        assert!(super::DURING_LINKED_READ.take().is_none());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"shown");
+        drop(output);
+
+        let _known = KnownFiles::skip();
+        let shown = PlacedDocument { link: LinkInfo { hash: Some(super::hash_bytes(b"shown")), ..placed.link }, ..placed };
+        swap_for_read();
+        assert_eq!(super::read_file_again(&shown), None);
+        assert_eq!(super::read_file_again(&shown).unwrap().as_slice(), b"shown");
+    }
+
+    /// Where only some folders may be read, a symbolic link that leads nowhere is refused. An output that read
+    /// the file through it before shows those bytes, and the next one does not find the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_stays_for_its_output_once_the_link_leads_nowhere() {
+        // A session registers how the document model asks what may be read.
+        let _session = crate::Session::new();
+        let dir = Folder::new("kept-through-link");
+        let target = dir.file("target.pdf");
+        let path = dir.file("card.pdf");
+        std::fs::write(&target, b"shown").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let placed = linked_to(&path);
+        let roots = crate::file_access::AutomationRoots::new(&[dir.0.as_path()], &[]).unwrap();
+        crate::file_access::confine(roots.as_ref(), || {
+            let output = OutputReads::begin();
+            let bytes = super::read_file_again(&placed).unwrap();
+            assert_eq!(bytes.as_slice(), b"shown");
+            std::fs::remove_file(&target).unwrap();
+            assert!(crate::file_access::check_read(&path).is_err());
+            assert_eq!(super::read_file_again(&placed), Some(bytes));
+            drop(output);
+            assert_eq!(super::read_file_again(&placed), None);
+        });
+    }
+
+    /// A symbolic link that an output read a file through can lead to another file later. A caller that may
+    /// read the same folders still gets the first file. One that may read another folder gets the file that the
+    /// link leads to then, or none when the placed document shows the first file by its fingerprint.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_stays_only_for_the_caller_that_read_it() {
+        let _session = crate::Session::new();
+        let dir = Folder::new("kept-for-its-caller");
+        let open = dir.0.join("open");
+        std::fs::create_dir(&open).unwrap();
+        let (first, other, path) = (dir.file("first.pdf"), dir.file("open/other.pdf"), dir.file("open/card.pdf"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        for (hash, elsewhere) in [(None, Some("other")), (Some(super::hash_bytes(b"first")), None)] {
+            let placed = PlacedDocument { link: LinkInfo { hash, ..LinkInfo::new(path.as_str()) }, ..linked_to(&path) };
+            std::os::unix::fs::symlink(&first, &path).unwrap();
+            let _output = OutputReads::begin();
+            let before = read_in(&dir.0, &placed);
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let shown = [before, read_in(&open, &placed), read_in(&dir.0, &placed)];
+            assert_eq!(shown.each_ref().map(Option::as_deref), [Some("first"), elsewhere, Some("first")]);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// In one output, a caller gets again what it read at a path, and nothing again where it could read
+    /// nothing. Another caller, which may read other folders, reads the file that is there then.
+    #[test]
+    fn a_path_in_an_output_is_read_for_each_caller() {
+        let _session = crate::Session::new();
+        let dir = Folder::new("read-by-caller");
+        for folder in ["open", "closed"] {
+            std::fs::create_dir(dir.file(folder)).unwrap();
+        }
+        let path = dir.file("open/card.pdf");
+        // The file that the placed document shows, when it stores a fingerprint. The folder that the first caller
+        // may read. The file that is there for that caller, and the one that is there after that. What the first
+        // caller, one that may read only the folder of the file, and the first one again get.
+        let rows = [
+            (None, ".", ["first", "other"], [Some("first"), Some("other"), Some("first")]),
+            (Some("first"), ".", ["first", "other"], [Some("first"), None, Some("first")]),
+            (Some("first"), ".", ["other", "first"], [None, Some("first"), None]),
+            (None, "closed", ["first", "first"], [None, Some("first"), None]),
+        ];
+        for (shown, folder, [before, after], wanted) in rows {
+            let hash = shown.map(|bytes| super::hash_bytes(bytes.as_bytes()));
+            let placed = PlacedDocument { link: LinkInfo { hash, ..LinkInfo::new(path.as_str()) }, ..linked_to(&path) };
+            let read = |folder: &str| read_in(&dir.0.join(folder), &placed);
+            let _output = OutputReads::begin();
+            std::fs::write(&path, before).unwrap();
+            let first = read(folder);
+            std::fs::write(&path, after).unwrap();
+            let got = [first, read("open"), read(folder)];
+            assert_eq!(got.each_ref().map(Option::as_deref), wanted, "{shown:?} shown, {folder} read, {before} and then {after}");
+        }
+    }
+
+    /// A caller that may read any file while a setting is on is given nothing for an output while the setting is off,
+    /// also not what it read for that output before. A caller that may read no file is not given it either. Once the
+    /// setting is on again, the output gives the first caller its first read again. A file is not kept for the output
+    /// when the setting is turned off before the read ends. The document model still has the bytes of such a file at
+    /// hand for a caller that may read its path.
+    #[test]
+    fn what_an_output_read_is_given_only_while_its_setting_is_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_doc::placed_document::full_bytes;
+
+        use crate::file_access::{AutomationRoots, confine};
+
+        type Read = fn(&PlacedDocument, &ImageBlob) -> Option<Arc<Vec<u8>>>;
+
+        // A session registers how the document model reads files and asks what may be read.
+        let _session = crate::Session::new();
+        let dir = Folder::new("read-by-a-setting");
+        let on = Arc::new(AtomicBool::new(true));
+        let setting = on.clone();
+        let (any, none) = (AutomationRoots::any_file(move || setting.load(Ordering::SeqCst)), AutomationRoots::none());
+        let turn = |to: bool| on.store(to, Ordering::SeqCst);
+        let mut preview = ImageBlob::new("image/png", vec![1]);
+        preview.proxy = Some(preview.bytes.clone());
+        // How the file is read, whether the setting is turned off before the first read ends, and what the first caller
+        // is given once the setting is on again and the file is another one.
+        let rows: [(&str, Read, bool, &str); _] = [
+            ("the file", |placed, _| super::read_file_again(placed), false, "first"),
+            ("the file", |placed, _| super::read_file_again(placed), true, "other"),
+            ("the bytes", full_bytes, false, "first"),
+            ("the bytes", full_bytes, true, "first"),
+        ];
+        for (i, (what, read, during, again)) in rows.into_iter().enumerate() {
+            let path = dir.file(&format!("card-{i}.pdf"));
+            let placed = linked_to(&path);
+            let given = |roots: &Arc<AutomationRoots>| {
+                let bytes = confine(Some(roots), || read(&placed, &preview))?;
+                Some(String::from_utf8(bytes.to_vec()).unwrap())
+            };
+            turn(true);
+            std::fs::write(&path, "first").unwrap();
+            let _output = OutputReads::begin();
+            if during {
+                let setting = on.clone();
+                super::DURING_LINKED_READ.set(Some(Box::new(move || setting.store(false, Ordering::SeqCst))));
+            }
+            let first = given(&any);
+            assert!(super::DURING_LINKED_READ.take().is_none(), "{what}: the file was read");
+            turn(false);
+            let off = [given(&any), given(&none)];
+            assert_eq!(off, [None, None], "{what}, turned off before the read ends: {during}");
+            std::fs::write(&path, "other").unwrap();
+            turn(true);
+            let got = [first, given(&any)];
+            assert_eq!(got.each_ref().map(Option::as_deref), [Some("first"), Some(again)], "{what}, turned off before the read ends: {during}");
+        }
+    }
+
+    /// Objects that show different pages of one linked file show one read of it in an output, also when the
+    /// file is removed in between and when the links store no fingerprint. The next output looks for the file.
+    #[test]
+    fn the_pages_of_a_file_in_an_output_show_one_read_of_it() {
+        let dir = Folder::new("pages-of-one-read");
+        let path = dir.file("cards.pdf");
+        let bytes = Arc::new(b"two pages".to_vec());
+        for hash in [Some(super::hash_bytes(&bytes)), None] {
+            let page = |page: u32| PlacedDocument {
+                link: LinkInfo { page: Some(page), hash: hash.clone(), ..LinkInfo::new(path.as_str()) },
+                key: format!("pages-of-one-read-{page}"),
+                ..linked_to(&path)
+            };
+            std::fs::write(&path, bytes.as_slice()).unwrap();
+            let output = OutputReads::begin();
+            let first = super::read_file_again(&page(1));
+            std::fs::remove_file(&path).unwrap();
+            let second = super::read_file_again(&page(2));
+            drop(output);
+            let next = super::read_file_again(&page(2));
+            assert_eq!([first, second, next], [Some(bytes.clone()), Some(bytes.clone()), None], "{hash:?}");
+        }
     }
 
     /// A linked file that was replaced by another one is not read again for a 3D effect's settings while
@@ -2833,7 +3207,7 @@ mod tests {
         // The bytes that the document gets, and how often the file was opened.
         let read_again = |p: &PlacedDocument| {
             LINKED_TRIES.take();
-            let bytes = super::read_file_again(p);
+            let bytes = super::read_file_again(p).map(|bytes| bytes.to_vec());
             (bytes, LINKED_TRIES.take().len())
         };
         let shown = linked(b"shown");

@@ -326,7 +326,8 @@ fn relative(root: &Path, name: &str) -> formats::ReadResult<Vec<u8>> {
     if !real.starts_with(&root) {
         return Err("Material texture reference leaves its source folder".into());
     }
-    read_bounded(&real.to_string_lossy(), formats::MAX_BYTES).map_err(|e| e.to_string())
+    let real = real.to_str().ok_or_else(|| format!("{}: the path is not Unicode text", real.display()))?;
+    read_bounded(real, formats::MAX_BYTES).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

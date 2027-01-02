@@ -578,6 +578,16 @@ impl Document {
             .chain(self.mounted_art.iter().map(|(n, _)| n))
     }
 
+    /// [`Self::art_roots`] to count what the art uses: the original of the pattern being edited is left
+    /// out while the stored pattern has the same art.
+    pub fn counted_art_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let edit = self.pattern_edit.as_ref();
+        let stored = edit.and_then(|edit| self.pattern(&edit.pattern));
+        let original = edit.and_then(|edit| edit.original.as_ref()).filter(|original| stored.is_some_and(|stored| stored.art == original.art));
+        let left_out = original.map(|original| original.art.as_ptr_range());
+        self.art_roots().filter(move |root| !left_out.as_ref().is_some_and(|art| art.contains(&std::ptr::from_ref::<Arc<Node>>(root))))
+    }
+
     /// [`Self::art_roots`], to change.
     pub fn art_roots_mut(&mut self) -> impl Iterator<Item = &mut Arc<Node>> {
         self.layers
@@ -672,6 +682,7 @@ impl Document {
                 decimals + w.max(h).max(1.0).log10().ceil() as i32
             })
             .collect();
+        // test-lint: allow art-walk each symbol has its own number of decimals
         let roots = self
             .layers
             .iter_mut()
@@ -703,14 +714,7 @@ impl Document {
                 *live = None;
             }
         };
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
+        for root in self.art_roots_mut() {
             edit_branches_where(root, &is_star, &mut plain);
         }
         if let Some(brushes) = self.unknown.get_mut("brushes") {

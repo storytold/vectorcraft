@@ -2854,9 +2854,9 @@ mod tests {
         placed::set_file_reader(|pd| {
             LINKED_FILE_READS.with(|n| n.set(n.get() + 1));
             if pd.key == "eyedropper-reopened-page" {
-                return (!DENY_LINKED_READS.with(std::cell::Cell::get)).then(|| b"eyedropper-loadable-page".to_vec());
+                return (!DENY_LINKED_READS.with(std::cell::Cell::get)).then(|| Arc::new(b"eyedropper-loadable-page".to_vec()));
             }
-            Some(pd.key.as_bytes().to_vec())
+            Some(Arc::new(pd.key.as_bytes().to_vec()))
         });
         placed::set_read_check(|path| !path.contains("denied") && !DENY_LINKED_READS.with(std::cell::Cell::get));
         placed::set_scope_capture(|| {

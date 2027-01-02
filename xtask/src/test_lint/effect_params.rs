@@ -12,8 +12,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::command_params::{Params, listed_keys, object};
 use super::command_specs::{constant_names, constants, text_of};
-use super::flow::{Callable, Source, Span, arguments, callables, source, unborrowed};
-use super::{calls_at, contains, is_ident, is_test_file, mask, matching, skip_ws, split_args};
+use super::flow::{Callable, Source, Span, arguments, callables, called, source, unborrowed};
+use super::{File, calls_at, contains, is_ident, is_test_file, mask, matching, skip_ws, split_args};
 
 /// The string constants of a file. `None` for a constant whose value is not read.
 type Texts = HashMap<String, Option<String>>;
@@ -26,8 +26,9 @@ struct Code<'a> {
 }
 
 /// Where a closure that gives an `EffectInfo` takes the id, the text and the defaults.
-struct Maker<'a> {
-    closure: &'a Callable,
+struct Maker {
+    /// The index of the closure in the callables of the file.
+    closure: usize,
     id: usize,
     params: usize,
     defaults: usize,
@@ -48,10 +49,14 @@ pub(super) fn listed(files: &[(String, String)]) -> Params {
     let mut found = Params::new();
     for code in codes.iter().filter(|code| contains(&code.m, b"EffectInfo")) {
         let all = callables(&code.m);
-        let makers: Vec<Maker> = all.iter().filter_map(|closure| maker(&code.m, closure)).collect();
+        let makers: Vec<Maker> = (0..all.len()).filter_map(|own| maker(&code.m, &all, own)).collect();
+        let file = File::new(code.path, code.src);
         for (at, name, method) in calls_at(&code.m, 0, code.m.len()) {
-            let in_scope = |maker: &&Maker| maker.closure.name == name && maker.closure.scope.is_some_and(|(from, to)| from <= at && at <= to);
-            let Some(maker) = makers.iter().find(in_scope).filter(|_| !method) else { continue };
+            if method || !makers.iter().any(|maker| all[maker.closure].name == name) {
+                continue;
+            }
+            let run = called(&file, &all, &name, at);
+            let Some(maker) = makers.iter().find(|maker| run.contains(&maker.closure)) else { continue };
             let args = arguments(&code.m, at);
             let (Some(&id), Some(&params), Some(&defaults)) = (args.get(maker.id), args.get(maker.params), args.get(maker.defaults)) else {
                 continue;
@@ -75,9 +80,10 @@ fn read<'a>(path: &'a str, src: &'a str) -> Option<Code<'a>> {
     Some(Code { path, src, m, texts })
 }
 
-fn maker<'a>(m: &[u8], closure: &'a Callable) -> Option<Maker<'a>> {
-    closure.scope.filter(|_| contains(&m[closure.body.0..=closure.body.1], b"EffectInfo"))?;
-    let at = |name: &str| closure.params.iter().position(|p| p == name);
+fn maker(m: &[u8], all: &[Callable], closure: usize) -> Option<Maker> {
+    let Callable { params, body, scope, .. } = &all[closure];
+    scope.filter(|_| contains(&m[body.0..=body.1], b"EffectInfo"))?;
+    let at = |name: &str| params.iter().position(|p| p == name);
     Some(Maker { closure, id: at("id")?, params: at("params")?, defaults: at("defaults")? })
 }
 
@@ -180,5 +186,28 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             ("warp.twist", "bend horizontal style"),
         ];
         assert_eq!(found, expected.map(|(id, keys)| (id.to_owned(), keys.to_owned())), "unread defaults and a constant with two values are left out");
+    }
+
+    /// Each call goes to the `g` that stands for the name there.
+    #[test]
+    fn a_closure_that_hides_another_one_takes_its_own_arguments() {
+        let src = r#"
+pub fn effect_catalog() -> Vec<EffectInfo> {
+    let g = |id, label, params, defaults| EffectInfo { id, label, params, defaults };
+    let first = g("first", "First…", "{size: pt}", json!({"cap": true}));
+    {
+        let g = |id, label, params, defaults| noted(id, label, params, defaults);
+        g("noted", "Noted…", "{size: pt}", json!({}));
+    }
+    let outer = g("outer", "Outer…", "{depth: pt}", json!({}));
+    let g = |defaults, params, label, id| EffectInfo { id, label, params, defaults };
+    vec![first, outer, g(json!({"bend": 1}), "{radius: pt}", "Second…", "second")]
+}
+"#;
+        let files = [("crates/effects/src/catalog.rs".to_owned(), src.to_owned())];
+        let mut found: Vec<(String, String)> =
+            listed(&files).into_iter().map(|(id, keys)| (id, keys.into_iter().collect::<Vec<_>>().join(" "))).collect();
+        found.sort();
+        assert_eq!(found, [("first", "cap size"), ("outer", "depth"), ("second", "bend radius")].map(|(id, keys)| (id.to_owned(), keys.to_owned())));
     }
 }
