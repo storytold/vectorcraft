@@ -52,7 +52,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "pdfCompatible",
         ty: "boolean",
         default: "true",
-        description: "also carry a PDF of every artboard, for apps that read PDF (a larger file)",
+        description: "also carry a PDF of every artboard, for apps that read PDF (a larger file); left out with a warning when the document is nested too deeply to make one",
     },
 ];
 
@@ -217,6 +217,9 @@ const PUCKER_BLOAT_LIMITED: &str =
 const HALFTONE_LIMITED: &str =
     "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
 
+/// The warning of a file without the PDF copy that Create PDF-Compatible File asks for ([`pdf_copy`]).
+pub(crate) const NO_PDF_COPY: &str = "the file was saved without its PDF copy for other apps: the document is nested too deeply to make one here, since no thread with more stack room could be started. Save again later to add the copy";
+
 /// The warning of a file with something beyond the canvas, which opening it removes or resets.
 pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
 /// The warning of a file whose version can't hold a Mojikumi set of the document.
@@ -294,7 +297,8 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
         // Every artboard as PDF pages (no editing data: the file is the native document), dated by
         // the document's File Info, so the same document and dates give the same bytes.
         let at = drawn.metadata.modified.or(drawn.metadata.created);
-        so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), base, at)?.0);
+        let pdf = super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), base, at);
+        so.pdf = pdf_copy(pdf.map(|(bytes, _)| bytes), &mut warnings)?;
     }
     drop(drawn);
     let native = match full {
@@ -313,6 +317,20 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
     warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
     Ok(warnings)
+}
+
+/// The PDF copy of a native file. A copy that is refused because the document needs a deep thread and none could
+/// be started is left out with a warning in `warnings`, since the native data holds the whole document without it.
+/// Any other error is returned.
+fn pdf_copy(made: Result<Vec<u8>>, warnings: &mut Vec<String>) -> Result<Option<Vec<u8>>> {
+    match made {
+        Ok(pdf) => Ok(Some(pdf)),
+        Err(e) if crate::cmd::rasterfx::refused_for_stack(&e) => {
+            warnings.push(NO_PDF_COPY.to_owned());
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `doc` with its path geometry rounded to `decimals` places, as [`vectorcraft_format::save_to`]
@@ -447,4 +465,28 @@ pub fn with_compression_pref(prefs: &crate::Prefs, p: &Value) -> Value {
         o.insert("compress".into(), Value::Bool(prefs.use_compression));
     }
     q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the refusal for want of a deep thread leaves the PDF copy out of a native file. A canceled save and every
+    /// other error still end the save, without a warning.
+    #[test]
+    fn only_a_missing_deep_thread_leaves_the_pdf_copy_out() {
+        let refusal = || EngineError::Other(vectorcraft_doc::depth::NoDeepStack.to_string());
+        let mut warnings = vec![];
+        assert_eq!(pdf_copy(Err(refusal()), &mut warnings).unwrap(), None);
+        assert_eq!(warnings, [NO_PDF_COPY]);
+
+        for e in [EngineError::Cancelled, EngineError::Other("the disk is full".into()), bad("document.save", refusal().to_string())] {
+            let (text, mut warnings) = (e.to_string(), vec![]);
+            assert_eq!(pdf_copy(Err(e), &mut warnings).unwrap_err().to_string(), text);
+            assert!(warnings.is_empty(), "{text}: {warnings:?}");
+        }
+        let mut warnings = vec![];
+        assert_eq!(pdf_copy(Ok(vec![1, 2]), &mut warnings).unwrap(), Some(vec![1, 2]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
 }

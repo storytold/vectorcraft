@@ -4076,6 +4076,12 @@ pub(in crate::cmd) fn on_deep_stack_refusing<T: Send>(doc: &Document, work: impl
     on_deep_stack_or_refuse(deep, work).map_err(|e| e.to_string())
 }
 
+/// Whether `e` is the refusal of [`on_deep_stack_refusing`]: the work did not run, because it needs a deep thread and
+/// none could be started.
+pub(in crate::cmd) fn refused_for_stack(e: &crate::EngineError) -> bool {
+    matches!(e, crate::EngineError::Other(why) if *why == vectorcraft_doc::depth::NoDeepStack.to_string())
+}
+
 /// [`on_deep_stack_refusing`] for an export that returns its result: an export that needs a deep stack and can't get one
 /// is an error for the PDF writer, which makes no output then.
 fn on_deep_stack_for_pdf<T: Send>(
