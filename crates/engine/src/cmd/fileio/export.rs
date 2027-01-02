@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, ChangedMasks, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::rendered::{members_rendered_warning_in, places_rendered_members, rendered_warnings, renders};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
@@ -471,24 +471,34 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
 /// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
 /// when it is hidden.
 fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
-    fn has_mask(n: &Node) -> bool {
-        n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
-    }
-    fn show_masks(n: &mut Arc<Node>) {
-        if !has_mask(n) {
-            return;
-        }
-        let n = Arc::make_mut(n);
-        if n.extras().mask.is_some() {
-            let mask = &mut n.extras_mut().mask;
-            mask.take_if(|m| m.disabled);
-            if let Some(m) = mask
-                && let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&m.art), HiddenArtwork::Omitted)
+    shown_node_with_masks(node, hidden, &mut ChangedMasks::default())
+}
+
+/// [`shown_node`] for one of several objects. Objects that share the art of a mask still share it in the
+/// results, which `masks` keeps for all of them.
+fn shown_node_with_masks(node: &Arc<Node>, hidden: HiddenArtwork, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+    fn show_masks(n: &Node, masks: &mut ChangedMasks) -> Option<Node> {
+        let mut out = None;
+        if let Some(mask) = &n.extras().mask {
+            let mut copy = n.clone();
+            if mask.disabled {
+                copy.extras_mut().mask = None;
+            } else if let Some(art) = masks.changed(&mask.art, |art, masks| {
+                shown_node_with_masks(&vectorcraft_doc::symbol_overrides::root_shown(art), HiddenArtwork::Omitted, masks)
+            }) && let Some(mask) = copy.extras_mut().mask.as_mut()
             {
-                m.art = art;
+                mask.art = art;
+            }
+            out = Some(copy);
+        }
+        for (i, child) in n.children().into_iter().flatten().enumerate() {
+            if let Some(changed) = show_masks(child, masks)
+                && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
+            {
+                *slot = Arc::new(changed);
             }
         }
-        n.children_mut().into_iter().flatten().for_each(show_masks);
+        out
     }
     let mut shown = resource_reference_art(node, hidden)?;
     if hidden != HiddenArtwork::Included
@@ -496,7 +506,9 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     {
         shown = Arc::new(changed);
     }
-    show_masks(&mut shown);
+    if let Some(changed) = show_masks(&shown, masks) {
+        shown = Arc::new(changed);
+    }
     Some(shown)
 }
 
@@ -504,17 +516,20 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
 /// the whole document. Visible clipping paths stay with their groups, and disabled opacity masks come off.
 /// The symbols and patterns keep the art that the file can show.
 pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
-    let shown = |art: &[Arc<Node>]| -> Vec<Arc<Node>> { art.iter().filter_map(|n| shown_node(n, hidden)).collect() };
+    let mut masks = ChangedMasks::default();
+    let shown = |art: &[Arc<Node>], masks: &mut ChangedMasks| -> Vec<Arc<Node>> {
+        art.iter().filter_map(|n| shown_node_with_masks(n, hidden, masks)).collect()
+    };
     let mut out =
         if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
-    out.layers = shown(&out.layers);
+    out.layers = shown(&out.layers, &mut masks);
     for symbol in &mut out.symbols {
-        if let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden) {
+        if let Some(art) = shown_node_with_masks(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden, &mut masks) {
             symbol.art = art;
         }
     }
     for pattern in &mut out.patterns {
-        pattern.art = shown(&pattern.art);
+        pattern.art = shown(&pattern.art, &mut masks);
     }
     out
 }
@@ -2275,6 +2290,11 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
 
 /// Keep artwork that reaches any requested export region.
 fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut vectorcraft_render::Renderer, crop: ArtboardCrop) -> Document {
+    /// The address of a mask's art, and the bits of the corners of the regions it is cropped to.
+    type MaskRegions = (*const Node, Vec<[u64; 4]>);
+    /// The art of each mask and what is left of it in the regions.
+    type KeptMasks = HashMap<MaskRegions, (Arc<Node>, Option<Arc<Node>>)>;
+
     fn reaches(
         n: &Arc<Node>,
         symbols: &SymbolBoxes,
@@ -2326,6 +2346,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         regions: &[craft_geom::Rect],
         renderer: &mut vectorcraft_render::Renderer,
         crop: ArtboardCrop,
+        masks: &mut KeptMasks,
     ) -> Option<Arc<Node>> {
         if matches!(crop, ArtboardCrop::Shown) && regions.is_empty() {
             return None;
@@ -2357,31 +2378,48 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             });
             let member_regions = inside.as_deref().unwrap_or(regions);
             let masked = if painted { regions } else { member_regions };
-            *children = children
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, member_regions, renderer, crop) })
-                .collect();
+            *children =
+                children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, member_regions, renderer, crop, masks) }
+                    })
+                    .collect();
             let shows = plain_layer || children.len() > skipped;
-            return shows.then(|| mask_kept(Arc::new(container), symbols, masked, renderer, crop));
+            return if shows { mask_kept(Arc::new(container), symbols, masked, renderer, crop, masks) } else { None };
         }
-        reaches(n, symbols, regions, renderer, crop).then(|| mask_kept(n.clone(), symbols, regions, renderer, crop))
+        if reaches(n, symbols, regions, renderer, crop) { mask_kept(n.clone(), symbols, regions, renderer, crop, masks) } else { None }
     }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
-    /// [`ArtboardCrop::Shown`]. The mask of an object whose effects move or reshape it, which move its
-    /// mask too, stays whole.
+    /// [`ArtboardCrop::Shown`]. `None` when its mask has no art there and hides what is outside that art.
+    /// The mask of an object whose effects move or reshape it, which move its mask too, stays whole.
+    /// `masks` keeps the cropped art of each mask, which the objects that share the mask share too.
     fn mask_kept(
         mut n: Arc<Node>,
         symbols: &SymbolBoxes,
         regions: &[craft_geom::Rect],
         renderer: &mut vectorcraft_render::Renderer,
         crop: ArtboardCrop,
-    ) -> Arc<Node> {
+        masks: &mut KeptMasks,
+    ) -> Option<Arc<Node>> {
         if !matches!(crop, ArtboardCrop::Shown) || vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
-            return n;
+            return Some(n);
         }
-        let Some(art) = n.extras().mask.as_ref().map(|m| vectorcraft_doc::symbol_overrides::root_shown(&m.art)) else { return n };
-        let left = kept(&art, symbols, regions, renderer, crop);
+        let Some(mask) = &n.extras().mask else { return Some(n) };
+        let key: MaskRegions = (Arc::as_ptr(&mask.art), regions.iter().map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits)).collect());
+        let left = if let Some((_, left)) = masks.get(&key) {
+            left.clone()
+        } else {
+            let art = vectorcraft_doc::symbol_overrides::root_shown(&mask.art);
+            let left = kept(&art, symbols, regions, renderer, crop, masks);
+            // The stored art keeps its address reserved for this cache entry.
+            masks.insert(key, (mask.art.clone(), left.clone()));
+            left
+        };
+        if left.is_none() && !mask.disabled && mask.clip && !mask.invert {
+            return None;
+        }
         let mut extras = Arc::make_mut(&mut n).extras_mut();
         match left {
             Some(art) => {
@@ -2392,11 +2430,12 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             None => extras.mask = None,
         }
         drop(extras);
-        n
+        Some(n)
     }
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();
-    d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop)).collect());
+    let mut masks = KeptMasks::new();
+    d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop, &mut masks)).collect());
     d
 }
 

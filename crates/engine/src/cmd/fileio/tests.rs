@@ -1788,6 +1788,80 @@ fn masked_page(look: &str, sublayer: Sublayer) -> vectorcraft_doc::Document {
     doc
 }
 
+/// Objects that share the art of an opacity mask share it in the shown art too. In nested masks a copy for
+/// each object doubles the art at each level.
+#[test]
+fn shown_art_preserves_sharing_in_nested_opacity_masks() {
+    use craft_geom::{Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+
+    const LEVELS: usize = 16;
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = |doc: &mut vectorcraft_doc::Document| {
+        let path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))
+    };
+    let mut art = square(&mut doc);
+    let leaf = art.id;
+    for _ in 0..LEVELS {
+        art.visible = false;
+        let mask = OpacityMask::new(art, true);
+        let children = [mask.clone(), mask].into_iter().map(|mask| Arc::new(square(&mut doc).with_mask(Some(Box::new(mask))))).collect();
+        art = Node::group(doc.alloc_id(), children);
+    }
+    doc.insert(doc.default_layer(), 0, art).unwrap();
+
+    let board = [doc.artboards[0].rect];
+    for regions in [board.as_slice(), &[]] {
+        let shown = shown_art(&doc, regions, HiddenArtwork::Omitted);
+        let mut level = &shown.layers[0].children().unwrap()[0];
+        for depth in 0..LEVELS {
+            let [first, second] = level.children().unwrap().as_slice() else { panic!("expected two paths at level {depth}") };
+            let first_art = &first.extras().mask.as_ref().unwrap().art;
+            let second_art = &second.extras().mask.as_ref().unwrap().art;
+            assert!(Arc::ptr_eq(first_art, second_art), "mask art at level {depth}");
+            assert!(first_art.visible, "the root of the mask art at level {depth}");
+            level = first_art;
+        }
+        assert_eq!(level.id, leaf);
+    }
+}
+
+/// An object on the artboard shows nothing there when its clipping opacity mask lies beside the artboard. It
+/// shows without the mask when the mask is inverted, disabled or does not clip.
+#[test]
+fn shown_art_drops_objects_hidden_by_an_opacity_mask_outside_the_artboard() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    let square = |doc: &mut vectorcraft_doc::Document, x| {
+        let path = shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))
+    };
+    let mask = OpacityMask::new(square(&mut doc, 110.0), true);
+    let cases = [(true, false, false, false), (true, true, false, true), (true, false, true, true), (false, false, false, true)];
+    let cases = cases.map(|(clip, invert, disabled, stays)| {
+        let mut object = square(&mut doc, 10.0);
+        let id = object.id;
+        let mask = OpacityMask { clip, invert, disabled, ..mask.clone() };
+        object.extras_mut().mask = Some(Box::new(mask));
+        doc.insert(doc.default_layer(), usize::MAX, object).unwrap();
+        (clip, invert, disabled, stays, id)
+    });
+    let shown = shown_art(&doc, &[doc.artboards[0].rect], HiddenArtwork::Omitted);
+    for (clip, invert, disabled, stays, id) in cases {
+        let object = shown.node(id);
+        assert_eq!(object.is_some(), stays, "clip {clip}, invert {invert}, disabled {disabled}");
+        if let Some(object) = object {
+            assert!(object.extras().mask.is_none(), "the mask with clip {clip}, invert {invert}, disabled {disabled}");
+        }
+    }
+}
+
 /// Turns the template layers of `doc` into ordinary layers whose Print option is off.
 fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Document {
     let is_template = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Layer { template: true, .. });
