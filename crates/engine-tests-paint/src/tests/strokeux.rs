@@ -25,6 +25,12 @@ fn select(s: &mut Session, ids: &[NodeId]) {
     run(s, "select.set", json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
 }
 
+/// A weight step that the command refuses for the value of its `orNewArt`.
+fn refused_step(s: &mut Session) {
+    let err = s.execute("stroke.weightUp", &json!({"orNewArt": "yes"})).unwrap_err().to_string();
+    assert!(err.contains("`orNewArt` must be true or false"), "{err}");
+}
+
 /// A stroke option of the wrong type is refused, named, before anything changes: the options beside it, the
 /// weight for new art and the undo history stay as they were.
 #[test]
@@ -186,7 +192,7 @@ fn a_weight_step_of_the_selection_sets_up_new_art() {
     run(&mut s, "stroke.set", json!({"weight": 3}));
     run(&mut s, "stroke.weightUp", json!({}));
     assert_eq!(s.paint.stroke_width, 4.0, "both are 4 pt");
-    assert!(s.execute("stroke.weightUp", &json!({"target": "bogus"})).is_err());
+    refused_step(&mut s);
     assert_eq!(s.paint.stroke_width, 4.0, "a refused step");
 
     run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 9}));
@@ -415,7 +421,7 @@ fn a_weight_step_dropped_with_a_dialog_preview_leaves_new_art() {
         s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
         s.preview(command, &params).unwrap();
         let shown = s.paint.stroke_width;
-        assert!(s.execute("stroke.weightUp", &json!({"target": "bogus"})).is_err());
+        refused_step(&mut s);
         assert_eq!(s.paint.stroke_width, shown, "{command}: a refused command leaves the preview on show");
         let made = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 10, "width": 20, "height": 20}));
         s.commit_interaction().unwrap();
@@ -481,10 +487,17 @@ fn a_previewed_batch_draws_with_the_weight_it_stepped() {
 #[test]
 fn a_replaced_preview_of_a_weight_step_leaves_new_art() {
     let (mut s, a) = three_point_stroke();
-    for (command, params, fails) in [("object.move", json!({"dx": 5, "dy": 0}), false), ("stroke.weightUp", json!({"target": "bogus"}), true)] {
+    let bad_step = json!({"orNewArt": "yes"});
+    let steps = json!([{"command": "stroke.weightUp", "params": {}}, {"command": "stroke.weightUp", "params": bad_step}]);
+    for (command, params, fails) in
+        [("object.move", json!({"dx": 5, "dy": 0}), false), ("stroke.weightUp", bad_step, true), ("command.batch", json!({"commands": steps}), true)]
+    {
         s.begin_interaction("Weight").unwrap();
         s.preview("stroke.weightUp", &json!({})).unwrap();
-        assert_eq!(s.preview(command, &params).is_err(), fails, "{command}");
+        match s.preview(command, &params) {
+            Ok(_) => assert!(!fails, "{command} ran"),
+            Err(err) => assert!(fails && err.to_string().contains("`orNewArt` must be true or false"), "{command}: {err}"),
+        }
         s.commit_interaction().unwrap();
         assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "{command}");
         assert_eq!(s.paint.stroke_width, 1.0, "{command}");

@@ -22,6 +22,7 @@
 //! - A read that the test only passes on, or compares in a way that the rule does not follow.
 //! - A test that never sets `hold_answers`: the helper that made the app can have set it.
 
+use super::command_params::after;
 use super::flow::{Callable, Source, Span, binding, callables, path_start, receiver, source, unborrowed};
 use super::{
     File, Hit, Rule, block_close, calls_at, contains, enclosing_open, in_regions, is_assignment, is_ident, let_pattern_end, matching, norm, skip_ws,
@@ -168,6 +169,24 @@ fn compared(m: &[u8], value: Span) -> Option<(Span, usize)> {
     let parts = matching(m, other).filter(|_| m[other] == b'(').map(|end| split_args(m, other + 1, end))?;
     let other = parts.get(index).filter(|_| parts.len() == args.len())?;
     Some((*other, unborrowed(m, sides[1]).1))
+}
+
+/// Whether an assertion fails unless `value` is `None`: `assert!(value.is_none())`, `assert_eq!(value, None)` or
+/// `assert!(matches!(value, None))`.
+pub(super) fn needs_none(m: &[u8], value: Span) -> bool {
+    let is = |(from, to): Span, text: &[u8]| m[from..to].trim_ascii() == text;
+    let next = skip_ws(m, value.1);
+    if m.get(next) == Some(&b'.') {
+        let name = skip_ws(m, next + 1);
+        return after(m, name).is_some_and(|end| is((name, end), b"is_none()") && asserted(m, (value.0, end)).is_some());
+    }
+    if compared(m, value).is_some_and(|(other, _)| is(other, b"None")) {
+        return true;
+    }
+    let Some(open) = enclosing_open(m, value.0) else { return false };
+    let (Some(head), Some(close)) = (m[..open].strip_suffix(b"matches!"), matching(m, open)) else { return false };
+    matches!(split_args(m, open + 1, close)[..], [tested, pattern] if is_whole(m, tested, value) && is(pattern, b"None"))
+        && asserted(m, (head.len(), close + 1)).is_some()
 }
 
 /// Whether the expression can be true: not `false`, not another read of the comparison, which is false

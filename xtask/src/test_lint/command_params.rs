@@ -17,6 +17,12 @@
 //! call that the test expects to be refused, a key that another command of the same function takes, or
 //! a command whose text leaves its keys open.
 //!
+//! The other commands refuse such a key before they read anything. When the code drops that refusal
+//! ([`drops_refusal`]), as in `let _ = s.execute("document.psdInfo", &p);`, the test passes and the command
+//! never ran. The rule reports the key there too, also one in a local or a parameter that the code gives to
+//! a command that takes the key as well. It does not report a key that the function gives to that command
+//! instead of this one, or a run whose refusal the tests expect as the `None` of a function.
+//!
 //! The `params` of `effect.apply` are the parameters of the effect that its `effect` names. When the
 //! test writes the id of a built-in effect, the rule checks their keys against the effect's declaration
 //! ([`super::effect_params`]).
@@ -35,23 +41,26 @@
 //! ([`super::unknown_command`]), and in which the `missing-param` rule looks for the keys that the command
 //! needs ([`super::missing_param`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::command_specs::{self, Spec};
 use super::flow::{
     Callable, Source, Span, arguments, binding, callables, calls_of, holder, is_method, path_start, receiver, source, unborrowed, unnamed,
 };
 use super::shared_process::{Scope, scope_at, use_tree};
-use super::unknown_command::{self, Ids, drops_error};
+use super::unknown_command::{self, Ids, answer_at, drops_refusal, expects_none, gives_none};
 use super::{
     File, Hit, Rule, brace_depths, calls_at, closure_body_start, closure_params_end, contains, effect_params, enclosing_open, in_regions, is_ident,
-    loops, mask, matching, missing_param, name_scopes, norm, parallel, skip_turbofish, skip_ws, split_args, statement_end, statement_start, unescape,
-    words,
+    literals_in, loops, mask, matching, missing_param, name_scopes, norm, parallel, runs_instead, skip_turbofish, skip_ws, split_args, statement_end,
+    statement_start, unescape, words,
 };
 
 /// The engine's own reader of a params text.
 #[path = "../../../crates/engine/src/cmd/params/text.rs"]
 mod text;
+
+/// The file of the engine's check of the parameters, with its list of the commands that it does not check.
+pub(super) const CHECKS: &str = "crates/engine/src/cmd/params.rs";
 
 /// The keys each command takes, by its id. A command that takes other keys too is left out.
 pub(super) type Params = HashMap<String, BTreeSet<String>>;
@@ -72,6 +81,8 @@ const MAX_WAY: usize = 4;
 #[derive(Default)]
 pub struct Known {
     commands: Params,
+    /// The commands that refuse every key which their text does not list. Empty when [`CHECKS`] was not read.
+    strict: HashSet<String>,
     /// The keys that each command needs, for the `missing-param` rule.
     needed: Params,
     /// The ids of the commands, for the `unknown-command` rule.
@@ -110,10 +121,13 @@ struct Helper {
     command: Option<usize>,
     id: Given<String>,
     /// The parameter that holds the keys. `None` when only the id counts: the function writes the keys,
-    /// also gives them to another command, or gives the refusal to its caller.
+    /// also gives them to another command, or gives the refusal to its caller. When it drops the refusal,
+    /// another command counts only when the function runs it instead of this one.
     keys: Option<usize>,
     /// What it does with the refusal.
     fails: Fails,
+    /// Whether it gives its caller `None` in place of the refusal.
+    none: bool,
     /// The parameters that hold the command of another run of the function, which adds another effect
     /// with the same keys. The function counts only for a command that adds none.
     rivals: Vec<usize>,
@@ -186,6 +200,8 @@ struct Call {
     panics: bool,
     /// Whether the refusal is dropped.
     drops: bool,
+    /// Whether what it calls gives `None` in place of the refusal.
+    none: bool,
     /// Whether the code shows every key that the command gets.
     whole: bool,
     way: Vec<Step>,
@@ -212,6 +228,13 @@ struct Run {
     fails: Fails,
 }
 
+impl Run {
+    /// Whether the function makes only one of the two runs.
+    fn runs_instead_of(&self, other: &Self, file: &File, all: &[Callable]) -> bool {
+        runs_instead(file, all[self.callee].body.0, self.call.at, other.call.at, true)
+    }
+}
+
 /// A call of the function around a [`Run`], by the index of the run.
 #[derive(Clone)]
 struct Step {
@@ -234,13 +257,40 @@ struct Ready {
 /// The calls of each function, by its index: where each is, and its arguments.
 type Calls = HashMap<usize, Vec<(usize, Vec<Span>)>>;
 
-/// The keys of the commands of `specs`.
-pub(super) fn keys_of(specs: &[Spec]) -> Params {
+/// The params text of each command of `specs`, by its id.
+fn texts_of(specs: &[Spec]) -> HashMap<&str, &str> {
     let mut texts = HashMap::new();
     for spec in specs {
         texts.entry(spec.id.as_str()).or_insert(spec.text.as_str());
     }
-    texts.iter().filter_map(|(id, text)| Some(((*id).to_owned(), accepted(&texts, text, 0)?))).collect()
+    texts
+}
+
+/// The keys of the commands of `specs`.
+pub(super) fn keys_of(specs: &[Spec]) -> Params {
+    let texts = texts_of(specs);
+    texts.iter().filter_map(|(id, text)| Some(((*id).to_owned(), accepted(&texts, &HashSet::new(), text, 0)?))).collect()
+}
+
+/// The commands of `specs` that refuse every key which their text does not list: not the ones that the
+/// engine leaves unchecked, nor one whose text refers to such a command. None when `declaring` does not
+/// have the engine's list of these.
+fn strict(specs: &[Spec], declaring: &[(String, String)]) -> HashSet<String> {
+    let Some(unchecked) = unchecked(declaring) else { return HashSet::new() };
+    let texts = texts_of(specs);
+    let refuses = |id: &str, text: &str| !unchecked.contains(id) && accepted(&texts, &unchecked, text, 0).is_some();
+    texts.iter().filter(|(id, text)| refuses(id, text)).map(|(id, _)| (*id).to_owned()).collect()
+}
+
+/// The ids in the `UNCHECKED` of [`CHECKS`].
+fn unchecked(declaring: &[(String, String)]) -> Option<HashSet<String>> {
+    let (_, src) = declaring.iter().find(|(path, _)| path == CHECKS)?;
+    let m = mask(src);
+    let at = words(&m, b"UNCHECKED", 0, m.len()).into_iter().find(|&at| m[..at].trim_ascii_end().ends_with(b"const"))?;
+    let list = at + m[at..].iter().position(|&c| c == b'=')?;
+    let open = list + m[list..].iter().position(|&c| c == b'[')?;
+    let ids = literals_in(src.as_bytes(), &m, open, matching(&m, open)?);
+    Some(ids.iter().map(|id| String::from_utf8_lossy(id).into_owned()).collect())
 }
 
 /// Whether `code` can run a command with parameters of its own.
@@ -261,12 +311,18 @@ impl Known {
         let brought = brought.filter(|(_, brought)| !brought.helpers.is_empty()).collect();
         let (codes, specs) = command_specs::specs(declaring);
         let needed = missing_param::needed(declaring, &codes, &specs);
-        Known { commands: keys_of(&specs), needed, ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
+        let (commands, strict) = (keys_of(&specs), strict(&specs, declaring));
+        Known { commands, strict, needed, ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
     }
 
     /// Whether the ids of the app's commands were read.
     pub(super) fn has_app_ids(&self) -> bool {
         self.ids.has_app()
+    }
+
+    /// Whether the engine's list of the commands that it does not check was read.
+    pub(super) fn has_checks(&self) -> bool {
+        !self.strict.is_empty()
     }
 
     /// How many effects have keys that the rule checks.
@@ -284,6 +340,15 @@ impl Known {
             Of::Command => self.commands.get(id),
             Of::App => None,
             Of::Effect => self.effects.get(id),
+        }
+    }
+
+    /// Whether the engine refuses a key that [`Self::keys`] does not hold.
+    fn refuses(&self, of: Of, id: &str) -> bool {
+        match of {
+            Of::Command => self.strict.contains(id),
+            Of::App => false,
+            Of::Effect => true,
         }
     }
 }
@@ -390,6 +455,7 @@ fn shared(path: &str, src: &str) -> Shared {
             Given::Param(keys) if fails != Fails::Caller => {
                 let others = runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys && other.of != Of::App);
                 let others = others.filter(|other| (other.of, other.command, &other.id) != (run.of, run.command, &run.id));
+                let others = others.filter(|other| fails != Fails::Dropped || run.runs_instead_of(other, &file, &all));
                 // `None` when another run always takes the keys too: only the id counts then.
                 let rivals = others.map(|other| other.command).collect::<Option<Vec<usize>>>();
                 (rivals.is_some().then_some(keys), rivals.unwrap_or_default())
@@ -397,7 +463,17 @@ fn shared(path: &str, src: &str) -> Shared {
             _ => (None, vec![]),
         };
         let whole = run.call.whole && passes(m, &all, &runs, run) && run.call.way.iter().all(|step| passes(m, &all, &runs, &runs[step.run]));
-        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, fails, rivals, whole };
+        let helper = Helper {
+            name: all[run.callee].name.clone(),
+            of: run.of,
+            command: run.command,
+            id: run.id.clone(),
+            keys,
+            fails,
+            none: run.call.none,
+            rivals,
+            whole,
+        };
         let Some(modules) = modules(all[run.callee].span.0).filter(|_| alone(run.callee)) else { continue };
         if !helpers.contains(&(modules.clone(), helper.clone())) {
             helpers.push((modules, helper));
@@ -472,7 +548,7 @@ impl<'a> Walk<'a> {
                     }
                     continue;
                 };
-                walk.give(Call { at, panics: false, drops: false, whole: true, way: vec![] }, Taker { of, command: None, id }, given);
+                walk.give(Call { at, panics: false, drops: false, none: false, whole: true, way: vec![] }, Taker { of, command: None, id }, given);
                 continue;
             }
             for helper in walk.called(brought, &mut scopes, &name, at) {
@@ -480,7 +556,8 @@ impl<'a> Walk<'a> {
                 let keys = helper.keys.filter(|_| !helper.rivals.iter().any(other));
                 let Some(taker) = walk.taker(helper.of, helper.command, &helper.id, &args) else { continue };
                 let whole = helper.whole && keys.is_some();
-                let call = Call { at, panics: helper.fails != Fails::Caller, drops: helper.fails == Fails::Dropped, whole, way: vec![] };
+                let call =
+                    Call { at, panics: helper.fails != Fails::Caller, drops: helper.fails == Fails::Dropped, none: helper.none, whole, way: vec![] };
                 match keys {
                     None => walk.add(call, taker, (None, Given::Written(vec![]))),
                     Some(keys) => {
@@ -612,10 +689,11 @@ impl<'a> Walk<'a> {
         let fails = match holder(self.all, at).filter(|&own| own == callee) {
             _ if call.drops => Fails::Dropped,
             _ if call.panics || unwraps(m, at) => Fails::Test,
-            _ if drops_error(self.file, self.all, at) => Fails::Dropped,
+            _ if drops_refusal(self.file, self.all, at) => Fails::Dropped,
             Some(own) if gives_error(m, self.all, own, at) => Fails::Caller,
             _ => Fails::Neither,
         };
+        call.none = giving(m, self.all, at) == Some(callee) && (call.none || gives_none(m, at));
         self.runs.push(Run { call, callee, of, command: command.map(|(_, index)| index), id, keys, fails });
     }
 
@@ -627,6 +705,7 @@ impl<'a> Walk<'a> {
         }
         let (of, command, id, keys) = (run.of, run.command, run.id.clone(), run.keys.clone());
         let drops = run.fails == Fails::Dropped;
+        let none = run.call.none;
         let (panics, whole, way) = (drops || run.fails == Fails::Test, run.call.whole, run.call.way.clone());
         let (file, all, callee) = (self.file, self.all, run.callee);
         let callers = self.calls.entry(callee).or_insert_with(|| calls_of(file, all, callee)).clone();
@@ -636,7 +715,7 @@ impl<'a> Walk<'a> {
                 Given::Param(index) => args.get(*index).copied(),
                 Given::Written(_) => None,
             };
-            let call = Call { at, panics, drops, whole, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
+            let call = Call { at, panics, drops, none, whole, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
             match (&keys, given) {
                 (Given::Written(keys), _) => self.add(call, taker, (None, Given::Written(keys.clone()))),
                 (Given::Param(_), Some(given)) => self.give(call, taker, given),
@@ -706,13 +785,15 @@ impl<'a> Walk<'a> {
 
     /// The keys of a run that no other run of the functions on its way takes, and no other call that
     /// gets the same local. A function can give the parameters to the command that takes them:
-    /// `match kind { … }`.
+    /// `match kind { … }`. For a run whose refusal is dropped, only a run that the function makes instead of it
+    /// counts.
     fn untaken(&self, known: &Known, ready: &Ready) -> Keys {
         let mut keys = ready.keys.clone();
         for (place, step) in ready.call.way.iter().enumerate() {
             let run = &self.runs[step.run];
             let same = |other: &Run| matches!((&other.keys, &run.keys), (Given::Param(a), Given::Param(b)) if a == b);
             let others = self.runs.iter().enumerate().filter(|&(i, other)| i != step.run && other.callee == run.callee && same(other));
+            let others = others.filter(|(_, other)| !ready.call.drops || run.runs_instead_of(other, self.file, self.all));
             for (_, other) in others.filter(|(_, other)| other.of != Of::App) {
                 let command = other.command.and_then(|index| self.written(&ready.call.way[place..], index));
                 if command.is_some_and(|id| !adds_effect(&id)) {
@@ -725,6 +806,9 @@ impl<'a> Walk<'a> {
                 let listed = id.and_then(|id| known.keys(other.of, &id));
                 keys.retain(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
             }
+        }
+        if ready.call.drops {
+            return keys;
         }
         // The call that the keys are written for.
         let first = ready.call.way.iter().map(|step| &self.runs[step.run]).find(|run| matches!(run.keys, Given::Written(_)));
@@ -747,6 +831,24 @@ impl<'a> Walk<'a> {
         let missing: Vec<String> = needed.map(|key| format!("`{key}`")).collect();
         (!missing.is_empty()).then(|| missing.join(" and "))
     }
+
+    /// What is wrong with the keys of `ready`, each with where it is: the ones that its command or its effect
+    /// does not list, and the ones that the command needs. A run whose refusal is dropped has only the keys
+    /// that the engine refuses.
+    fn faults(&self, known: &Known, ready: &Ready) -> Vec<(usize, Rule, String)> {
+        let (id, drops) = (&ready.id, ready.call.drops);
+        let dropped = if drops { ", and the refusal is dropped" } else { "" };
+        let note = |key: &str| match ready.of {
+            Of::Effect => format!("the effect `{id}` does not take `{key}`{dropped}"),
+            _ => format!("the params text of `{id}` does not list `{key}`{dropped}"),
+        };
+        let listed = known.keys(ready.of, id).filter(|_| !drops || known.refuses(ready.of, id));
+        let given = listed.map_or(vec![], |_| self.untaken(known, ready));
+        let unlisted = given.into_iter().filter(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
+        let missing = if drops { None } else { self.missing(known, ready) };
+        let missing = missing.map(|keys| (ready.call.at, Rule::MissingParam, format!("`{id}` fails without {keys}")));
+        unlisted.map(|(at, key)| (at, Rule::UnlistedParam, note(&key))).chain(missing).collect()
+    }
 }
 
 pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
@@ -768,30 +870,23 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
             Of::App => known.ids.app_lacks(id),
             Of::Effect => false,
         };
-        let faults: Vec<(usize, Rule, String)> = if unknown {
+        let faults = if unknown {
             vec![(walk.place_of(id, way.clone()).unwrap_or(at), Rule::UnknownCommand, unknown_command::note(id, ready.call.drops))]
-        } else if ready.call.drops {
-            continue;
         } else {
-            let note = |key: &str| match ready.of {
-                Of::Effect => format!("the effect `{id}` does not take `{key}`"),
-                _ => format!("the params text of `{id}` does not list `{key}`"),
-            };
-            let listed = known.keys(ready.of, id);
-            let given = listed.map_or(vec![], |_| walk.untaken(known, ready));
-            let unlisted = given.into_iter().filter(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
-            let missing = walk.missing(known, ready).map(|keys| (at, Rule::MissingParam, format!("`{id}` fails without {keys}")));
-            unlisted.map(|(at, key)| (at, Rule::UnlistedParam, note(&key))).chain(missing).collect()
+            walk.faults(known, ready)
         };
         if faults.is_empty() {
             continue;
         }
+        let lost = if ready.call.drops { losing(file, &all, ready) } else { Some(vec![]) };
+        let Some(lost) = lost else { continue };
         let locals = walk.locals(way.clone()).into_iter().flat_map(|(from, to)| file.lines.of(skip_ws(&file.m, from))..=file.lines.of(to));
-        let dropping = ready.dropping.iter().filter(|_| unknown);
-        let calls: Vec<usize> = way.chain(ready.followed.iter().chain(dropping).copied()).collect();
-        // A drop also starts at its `let _ =`.
-        let drops = calls.iter().filter(|&&at| unknown && drops_error(file, &all, at));
-        let drops = drops.flat_map(|&at| file.lines.of(unknown_command::statement(&file.m, at))..=file.lines.of(at));
+        let dropped = unknown || ready.call.drops;
+        let dropping = ready.dropping.iter().filter(|_| dropped);
+        let calls: Vec<usize> = way.chain(ready.followed.iter().chain(dropping).chain(&lost).copied()).collect();
+        // A drop is the statement of the answer, from its `let _ =` to the code after it.
+        let drops = calls.iter().filter(|&&at| dropped && drops_refusal(file, &all, at)).map(|&at| answer_at(&file.m, at));
+        let drops = drops.flat_map(|at| file.lines.of(unknown_command::statement(&file.m, at))..=*lines_of(file, at).end());
         let gates: Vec<usize> = calls.iter().flat_map(|&at| lines_of(file, at)).chain(drops).chain(locals).collect();
         for (place, rule, note) in faults {
             // One call of a helper can stand for two ids.
@@ -807,6 +902,40 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
         }
     }
     hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// The calls that lose the refusal of a run whose error the code drops: where the code drops it, or the calls of a
+/// function that gives its caller `None` in its place. `None` when the tests expect the refusal: an assertion
+/// needs the `None` of each of these calls ([`expects_none`]).
+fn losing(file: &File, all: &[Callable], ready: &Ready) -> Option<Vec<usize>> {
+    let m = &file.m;
+    let mut calls: Vec<usize> = ready.dropping.iter().copied().filter(|&at| drops_refusal(file, all, at)).collect();
+    // A call of a function that drops the error itself.
+    if calls.is_empty() {
+        if !ready.call.none {
+            return Some(vec![ready.call.at]);
+        }
+        calls.push(ready.call.at);
+    }
+    let (mut lost, mut expected, mut followed) = (vec![], false, HashSet::new());
+    while let Some(at) = calls.pop() {
+        if expects_none(file, all, at) {
+            expected = true;
+            continue;
+        }
+        match giving(m, all, at) {
+            Some(own) if followed.insert(own) => calls.extend(calls_of(file, all, own).iter().map(|&(at, _)| at)),
+            Some(_) => {}
+            None => lost.push(at),
+        }
+    }
+    (!expected || !lost.is_empty()).then_some(lost)
+}
+
+/// The function that gives its caller the error of the call at `at`, or `None` in its place. What calls a closure without
+/// a name is not known.
+fn giving(m: &[u8], all: &[Callable], at: usize) -> Option<usize> {
+    holder(all, at).filter(|&own| unnamed(m, all, at).is_none() && (gives_none(m, at) || gives_error(m, all, own, at)))
 }
 
 /// The lines of the call at `at`, up to the `.` or the `?` after it.
@@ -844,7 +973,7 @@ fn dropped(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> Optio
 /// The calls of [`must_succeed`], or with `drops` the ones of [`dropped`].
 fn ends_of(file: &File, all: &[Callable], calls: &mut Calls, at: usize, drops: bool) -> Option<Vec<usize>> {
     let m = &file.m;
-    let ends = |at: usize| if drops { drops_error(file, all, at) } else { unwraps(m, at) };
+    let ends = |at: usize| if drops { drops_refusal(file, all, at) } else { unwraps(m, at) };
     // The calls that the error can go through, each once, and the pairs of a call and a caller of the
     // function around it. Two paths can meet in one caller, and functions can call each other.
     let (mut reached, mut steps) = (vec![at], vec![]);
@@ -856,7 +985,7 @@ fn ends_of(file: &File, all: &[Callable], calls: &mut Calls, at: usize, drops: b
             fails.push(at);
             continue;
         }
-        if drops_error(file, all, at) {
+        if drops_refusal(file, all, at) {
             continue;
         }
         let Some(own) = holder(all, at).filter(|&own| gives_error(m, all, own, at)) else { continue };
@@ -1124,18 +1253,18 @@ pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
     (!inside.contains(&b'"')).then(|| if raw.is_some() { value.into_owned() } else { unescape(&value) })
 }
 
-/// Every key that a command with this params text takes, or `None` when it takes others too or the
-/// text does not read: `accepted` of `crates/engine/src/cmd/params.rs`.
-fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
+/// Every key that a command with this params text takes, or `None` when it takes others too, the text does
+/// not read, or it refers to a command in `unchecked`: `accepted` of [`CHECKS`].
+fn accepted(texts: &HashMap<&str, &str>, unchecked: &HashSet<String>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
     let read = text::doc_keys(text).ok()?;
     let mut keys: BTreeSet<String> = read.keys.into_iter().map(str::to_owned).collect();
     for entry in read.more {
-        let named: Vec<&str> = text::named_ids(entry).filter_map(|id| texts.get(id).copied()).collect();
-        if named.is_empty() || depth > MAX_DEPTH {
+        let named: Vec<&str> = text::named_ids(entry).filter(|id| texts.contains_key(id)).collect();
+        if named.is_empty() || depth > MAX_DEPTH || named.iter().any(|&id| unchecked.contains(id)) {
             return None;
         }
-        for text in named {
-            keys.extend(accepted(texts, text, depth + 1)?);
+        for id in named {
+            keys.extend(accepted(texts, unchecked, texts[id], depth + 1)?);
         }
     }
     Some(keys)
@@ -1146,7 +1275,7 @@ mod tests {
     use super::super::command_reads::source_of;
     use super::super::effect_params::tests::CATALOG;
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{Known, Params, command_specs, keys_of, text};
+    use super::{CHECKS, Known, Params, command_specs, keys_of, strict, text};
 
     /// Commands as the engine declares them: one with two forms, one that refers to another, one that
     /// takes any key, and one with a quote in its text.
@@ -1160,6 +1289,12 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 "#;
+
+    /// The engine's list of the commands that it does not check: one of [`COMMANDS`], which the text of
+    /// another one names.
+    const UNCHECKED: &str = "pub const UNCHECKED: &[&str] = &[\n    \"text.setStyle\",\n];\n";
+
+    const DROPPED: &str = "the params text of `text.setFormat` does not list `tracking`, and the refusal is dropped";
 
     /// The keys of the commands that `files` declare.
     fn listed(files: &[(String, String)]) -> Params {
@@ -1182,6 +1317,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ("crates/engine/src/cmd/text.rs", COMMANDS),
             ("crates/effects/src/catalog.rs", CATALOG),
             ("crates/effects/src/solids.rs", "pub const EXTRUDE: &str = \"threeD.extrude\";\n"),
+            (CHECKS, UNCHECKED),
         ];
         let others: Vec<(String, String)> = others.iter().map(own).collect();
         let known = Known::of(&declaring.each_ref().map(own), &[own(&(path, src))], &|path| source_of(&others, path));
@@ -1270,6 +1406,138 @@ pub fn specs() -> Vec<CommandSpec> {
         let known = Known { commands: params(), ..Known::default() };
         let found = lint_file("crates/x/src/format.rs", shipped, &Ctx { params: known, ..Ctx::default() });
         assert!(found.is_empty(), "code that ships: {found:?}");
+    }
+
+    #[test]
+    fn a_key_whose_refusal_the_code_drops_is_reported() {
+        let run = "s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))";
+        let given = "run(&mut s, \"text.setFormat\", json!({\"tracking\": 1}));";
+        let conditional = "    s.execute(\"text.setStyle\", &p).unwrap();\n    if s.has_type() {\n        \
+                           let _ = s.execute(\"text.setFormat\", &p);\n    }";
+        let repeated = "    for kind in kinds() {\n        match kind {\n            \
+                        0 => { let _ = s.execute(\"text.setStyle\", &p); }\n            \
+                        _ => { let _ = s.execute(\"text.setFormat\", &p); }\n        }\n    }";
+        let repeated_return = "    for kind in kinds() {\n        if kind == 0 {\n            \
+                               let _ = s.execute(\"text.setStyle\", &p);\n            return;\n        }\n        \
+                               let _ = s.execute(\"text.setFormat\", &p);\n    }";
+        let repeated_continue = repeated_return.replace("return;", "continue;");
+        // The `return` leaves only the closure.
+        let closure_return = "    kinds().for_each(|_| {\n        let _ = s.execute(\"text.setStyle\", &p);\n        return;\n    });\n    \
+                              let _ = s.execute(\"text.setFormat\", &p);";
+        let closure_if = "    kinds().for_each(|kind| {\n        if kind == 0 {\n            let _ = s.execute(\"text.setStyle\", &p);\n            \
+                          return;\n        }\n    });\n    let _ = s.execute(\"text.setFormat\", &p);";
+        // The other builds do not have the `return`.
+        let cfg_return = "    if s.has_type() {\n        let _ = s.execute(\"text.setStyle\", &p);\n        #[cfg(unix)]\n        return;\n    }\n    \
+                          let _ = s.execute(\"text.setFormat\", &p);";
+        for body in [
+            format!("let _ = {run};"),
+            format!("{run}.ok();"),
+            format!("let _ = no_panic({run});"),
+            format!("no_panic(\n    {run},\n)\n.ok();"),
+            format!("let _ = no_panic(no_panic({run}));"),
+            format!("let run = |s: &mut Session, id: &str, p: Value| {{\n    let _ = no_panic(s.execute(id, &p));\n}};\n{given}"),
+            "let run = |s: &mut Session, p: Value| {\n    let _ = s.execute(\"text.setFormat\", &p);\n    None::<u64>\n};\n\
+             assert!(run(&mut s, json!({\"tracking\": 1})).is_none());"
+                .to_owned(),
+            format!("let run = |s: &mut Session, id: &str, p: Value| no_panic(s.execute(id, &p)).ok()?[\"id\"].as_u64();\n{given}"),
+            format!("let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p);\nlet _ = {given}"),
+            // The other command takes the key.
+            format!(
+                "let p = json!({{\"tracking\": 1}});\ns.execute(\"text.setStyle\", &p).unwrap();\nlet _ = {};",
+                run.replace("json!({\"tracking\": 1})", "p")
+            ),
+            format!(
+                "let both = |s: &mut Session, p: Value| {{\n    let _ = s.execute(\"text.setStyle\", &p);\n    let _ = s.execute(\"text.setFormat\", &p);\n}};\n{}",
+                given.replace("run(&mut s, \"text.setFormat\"", "both(&mut s")
+            ),
+        ] {
+            assert_eq!(notes(&body), [DROPPED], "{body}");
+        }
+        for body in [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if, cfg_return] {
+            let src = format!("let both = |s: &mut Session, p: Value| {{\n{body}\n}};\nboth(&mut s, json!({{\"tracking\": 1}}));");
+            assert_eq!(notes(&src), [DROPPED], "{src}");
+        }
+        let effect = "let _ = s.execute(\"effect.apply\", &json!({\"effect\": \"threeD.extrude\", \"params\": {\"position\": 1}}));";
+        assert_eq!(notes(effect), ["the effect `threeD.extrude` does not take `position`, and the refusal is dropped"]);
+        // A function of another file.
+        let (one, both) = (given.replace("run(", "exec("), given.replace("run(&mut s, \"text.setFormat\"", "exec(&mut s"));
+        let conditional = format!("pub fn exec(s: &mut Session, p: Value) {{\n{conditional}\n}}\n");
+        for (exec, call) in [
+            ("pub fn exec(s: &mut Session, id: &str, p: Value) {\n    let _ = no_panic(s.execute(id, &p));\n}\n", one.as_str()),
+            (
+                "pub fn exec(s: &mut Session, p: Value) {\n    let _ = s.execute(\"text.setStyle\", &p);\n    \
+                 let _ = s.execute(\"text.setFormat\", &p);\n}\n",
+                both.as_str(),
+            ),
+            (conditional.as_str(), both.as_str()),
+        ] {
+            let src = format!("use vectorcraft_testkit::fixtures::exec;\n#[test]\nfn t() {{\n    {call}\n}}\n");
+            let found = hits_beside(&src, &[("crates/testkit/src/fixtures.rs", exec)]);
+            assert_eq!(found.iter().map(|h| (h.line, h.note.as_str())).collect::<Vec<_>>(), [(4, DROPPED)], "{exec}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_refusal_is_reported_only_for_a_key_that_the_engine_refuses() {
+        for body in [
+            // The engine does not check the command, or the one that its text names.
+            "let _ = s.execute(\"text.setStyle\", &json!({\"made\": 1}));",
+            "let _ = s.execute(\"paint.setStroke\", &json!({\"made\": 1}));",
+            "let _ = s.execute(\"effect.apply\", &json!({\"effect\": \"threeD.extrude\", \"made\": 1}));",
+            "let _ = no_panic(s.execute(\"text.setFormat\", &json!({\"align\": 1})));",
+            "assert!(no_panic(s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))).is_err());",
+            "let e = no_panic(s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))).unwrap_err();",
+            "let made = s.execute(\"text.setFormat\", &json!({\"tracking\": 1})).ok();\nassert!(made.is_none());",
+            "if let Ok(made) = s.execute(\"text.setFormat\", &json!({\"tracking\": 1})) {\n    check(made);\n}",
+            // The function runs one of the two commands.
+            "let one = |s: &mut Session, p: Value| {\n    if s.has_type() {\n        let _ = s.execute(\"text.setStyle\", &p);\n    } else {\n        let _ = s.execute(\"text.setFormat\", &p);\n    }\n};\none(&mut s, json!({\"tracking\": 1}));",
+            // The test expects the `None` in place of the refusal.
+            "let made = |s: &mut Session| s.execute(\"text.setFormat\", &json!({\"tracking\": 1})).ok()?[\"id\"].as_u64();\nassert!(made(&mut s).is_none());",
+            "let made = |s: &mut Session, p: Value| s.execute(\"text.setFormat\", &p).ok()?[\"id\"].as_u64();\nassert_eq!(made(&mut s, json!({\"tracking\": 1})), None);",
+        ] {
+            assert_eq!(notes(body), [""; 0], "{body}");
+        }
+        let matched = "    match kind() {\n        0 => { let _ = s.execute(\"text.setStyle\", &p); }\n        \
+                       _ => { let _ = s.execute(\"text.setFormat\", &p); }\n    }";
+        let returned = "    if s.has_type() {\n        let _ = s.execute(\"text.setStyle\", &p);\n        return;\n    }\n    \
+                        let _ = s.execute(\"text.setFormat\", &p);";
+        for body in [matched, returned] {
+            let src = format!("let one = |s: &mut Session, p: Value| {{\n{body}\n}};\none(&mut s, json!({{\"tracking\": 1}}));");
+            assert_eq!(notes(&src), [""; 0], "{src}");
+            let exec = format!("pub fn exec(s: &mut Session, p: Value) {{\n{body}\n}}\n");
+            let src = "use vectorcraft_testkit::fixtures::exec;\n#[test]\nfn t() {\n    exec(&mut s, json!({\"tracking\": 1}));\n}\n";
+            assert!(hits_beside(src, &[("crates/testkit/src/fixtures.rs", exec.as_str())]).is_empty(), "{exec}");
+        }
+        let refusing = |checks: &str| {
+            let files = [("crates/engine/src/cmd/text.rs", COMMANDS), (CHECKS, checks)].map(|(path, src)| (path.to_owned(), src.to_owned()));
+            let mut ids: Vec<String> = strict(&command_specs::specs(&files).1, &files).into_iter().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(refusing(UNCHECKED), ["text.setFormat"]);
+        assert_eq!(refusing("pub const UNCHECKED: &[&str] = &[];\n"), ["paint.setStroke", "text.setFormat", "text.setStyle"]);
+        assert_eq!(refusing("fn checked() {}\n"), [""; 0], "without the list it is not known what the engine checks");
+    }
+
+    #[test]
+    fn a_change_of_the_code_that_drops_a_refusal_counts() {
+        let touched = |src: &str| {
+            let found = hits(src);
+            assert_eq!(found.iter().map(|h| h.note.as_str()).collect::<Vec<_>>(), [DROPPED], "{src}");
+            (1..=12).filter(|&line| touches(&found[0], Some(&[line].into()))).collect::<Vec<usize>>()
+        };
+        let split = "#[test]\nfn t() {\n    let _ =\n        no_panic(s.execute(\"text.setFormat\", &json!({\"tracking\": 1})));\n}\n";
+        assert_eq!(touched(split), [3, 4], "the `let _ =` above the run");
+        let asked = "fn seed(s: &mut Session) -> Option<Value> {\n    let made = no_panic(s.execute(\"text.setFormat\", &json!({\"tracking\": 1})))\n        .ok()?;\n    Some(made)\n}\n\
+                     #[test]\nfn t() {\n    seed(&mut s);\n}\n";
+        assert_eq!(touched(asked), [2, 3, 8], "the `.ok()?` below the run, and the call that loses the `None`");
+        let expecting = "    assert!(seed(&mut s).is_none());\n}\n#[test]\nfn u() {\n    let _ = seed(&mut s);\n}\n";
+        let both = asked.replace("    seed(&mut s);\n}\n", expecting);
+        assert_eq!(touched(&both), [2, 3, 12], "only the other test expects the `None`");
+        assert_eq!(hits(&both.replace("let _ = seed(&mut s);", "assert_eq!(seed(&mut s), None);")).len(), 0, "both tests expect it");
+        let value = "fn seed(s: &mut Session) -> Result<Value> {\n    let _ = s.execute(\"text.setFormat\", &json!({\"tracking\": 1}));\n    other(s)\n}\n\
+                     #[test]\nfn t() {\n    seed(&mut s).unwrap();\n}\n";
+        assert_eq!(touched(value), [2], "the function gives the result of another call");
     }
 
     #[test]
@@ -1605,14 +1873,13 @@ pub fn specs() -> Vec<CommandSpec> {
             assert_eq!(found(body, "assert!(seed(&mut s, 1).is_err());"), 0, "the test expects the error: {body}");
         }
         for body in [
-            // The error goes to a local, to a closure's caller or nowhere.
+            // The error goes to a local or to a closure's caller.
             "let run = if n > 0 { RUN } else { other(s) };\n    check(run)",
             "let run = match n {\n        0 => RUN,\n        _ => other(s),\n    };\n    check(run)",
             "check(|s| {\n        return RUN;\n    })",
             "check(|s| if n > 0 { RUN } else { other(s) })",
             "if RUN.is_err() {\n        return other(s);\n    }\n    other(s)",
             "return Ok(json!([RUN.is_ok()]));",
-            "let _ = RUN;\n    other(s)",
             "keep(match n {\n        0 => RUN,\n        _ => other(s),\n    })",
             "let kept = Kept { run: RUN };\n    check(kept)",
         ] {
