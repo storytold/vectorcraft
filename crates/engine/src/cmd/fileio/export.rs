@@ -1269,7 +1269,7 @@ fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Docume
         }
         let instance = NodeKind::SymbolInstance { symbol: name.clone(), xf: craft_geom::Affine::IDENTITY };
         instances.push(Arc::new(Node::new(doc.alloc_id(), instance)));
-        let art = Arc::new(doc.reid(&art));
+        let art = Arc::new(doc.reid_drawn(Node::clone(&art)));
         doc.symbols.push(Symbol { name, art, dynamic: false });
     }
     let id = doc.alloc_id();
