@@ -925,6 +925,24 @@ fn in_range(key: &str, x: Option<f64>, min: f64, max: f64) -> std::result::Resul
     }
 }
 
+/// Whether the saved value `v` of preference `key` is a number outside the preference's range. For an options group
+/// ([`PREF_GROUPS`]), whether one of its numbers is one that `prefs.set` refuses. Not so for the Hold Shortcut Delay
+/// ([`Prefs::key_hold_delay`]) and UI Scaling: what reads those two brings such a number inside the range.
+pub fn outside_range(key: &str, v: &Value) -> bool {
+    let beyond = |min: f64, max: f64| v.as_f64().is_some_and(|x| !(min..=max).contains(&x));
+    let refused = |field: &str| v.get(field).is_some_and(|n| n.is_number() && validate_group(key, &Value::Null, &json!({ (field): n })).is_err());
+    match key {
+        "keyHoldDelay" | "uiScaling" => false,
+        "pathfinder" => refused("precision"),
+        "eyedropper" => refused("sampleSize"),
+        _ => match spec(key).map(|s| s.kind) {
+            Some(PrefKind::Num { min, max, .. } | PrefKind::Length { min, max, .. }) => beyond(min, max),
+            Some(PrefKind::Int { min, max }) => beyond(min as f64, max as f64),
+            _ => false,
+        },
+    }
+}
+
 /// A check of a folder path: `Err` says why the folder can't be the preference's value.
 pub type FolderCheck = fn(&str) -> std::result::Result<(), String>;
 

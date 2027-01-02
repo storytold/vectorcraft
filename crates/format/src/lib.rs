@@ -52,6 +52,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod atomic;
+mod damage;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod folder_flush;
 mod legacy;
@@ -95,6 +96,7 @@ pub use craft_vectorcraft_format::{
     BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
     PREVIEW_MAX, is_compressed, json_part, sniff,
 };
+pub use damage::{Damage, damage};
 #[cfg(all(unix, not(target_arch = "wasm32"), feature = "test-access"))]
 pub use folder_flush::{HeldFolder, fail_next_folder_flush};
 use stream::{Counted, Out};

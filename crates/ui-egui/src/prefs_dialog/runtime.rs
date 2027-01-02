@@ -1,8 +1,8 @@
 //! The preferences' runtime half: carrying the engine preferences in the UI state, restoring them
 //! after a load, and pushing the UI-side ones into the renderer and the toolbar each frame.
 
-use serde_json::Value;
-use vectorcraft_engine::cmd::prefscmds::{CONFINED_FOLDERS, GPU_PREFERENCES, spec};
+use serde_json::{Map, Value};
+use vectorcraft_engine::cmd::prefscmds::{CONFINED_FOLDERS, GPU_PREFERENCES, outside_range, spec};
 use vectorcraft_engine::{Prefs, UnreadPreference};
 
 use crate::VectorcraftApp;
@@ -16,8 +16,12 @@ pub fn snapshot(app: &mut VectorcraftApp) {
 
 /// Read the engine preferences saved in the UI state and report unreadable values in the log and status bar.
 fn read_saved(app: &mut VectorcraftApp) -> Prefs {
-    let (prefs, unread) = match &app.ui.engine_prefs {
-        Value::Object(saved) => Prefs::from_saved(saved),
+    let (prefs, unread, notes) = match &app.ui.engine_prefs {
+        Value::Object(saved) => {
+            let (prefs, unread) = Prefs::from_saved(saved);
+            let notes: Vec<String> = unread.iter().map(|u| unread_preference_warning(u, saved)).collect();
+            (prefs, unread, notes)
+        }
         Value::Null => return Prefs::default(),
         _ => {
             log::warn!("the saved engine preferences are not a table, so they are not read");
@@ -26,7 +30,6 @@ fn read_saved(app: &mut VectorcraftApp) -> Prefs {
         }
     };
     if !unread.is_empty() {
-        let notes: Vec<String> = unread.iter().map(unread_preference_warning).collect();
         log::warn!("saved preferences with a value that can't be read: {}", unread_preferences_log(&unread));
         // Each goes before the ones already shown, so the last goes first.
         for note in notes.into_iter().rev() {
@@ -45,13 +48,17 @@ pub(super) fn unread_preferences_log(unread: &[UnreadPreference]) -> String {
     unread.iter().map(line).collect::<Vec<_>>().join(", ")
 }
 
-/// Describe the effect of an unreadable saved value on the preference it belongs to.
-fn unread_preference_warning(unread: &UnreadPreference) -> String {
+/// Describe the effect of an unreadable value in the preferences `saved` on the preference it belongs to.
+fn unread_preference_warning(unread: &UnreadPreference, saved: &Map<String, Value>) -> String {
     let key = unread.key.as_str();
+    let label = |key| spec(key).map_or(key, |s| s.label);
     if !unread.entries.is_empty() {
-        let name = spec(key).map_or(key, |s| s.label);
-        let entries = unread.entries.join(", ");
+        let (name, entries) = (label(key), unread.entries.join(", "));
         return format!("Some saved entries of {name} could not be read, so they are left out or have their defaults: {entries}");
+    }
+    if saved.get(key).is_some_and(|value| outside_range(key, value)) {
+        let name = label(key);
+        return format!("The saved value of {name} is outside its range, so its default is used");
     }
     let (key, suffix) = match key {
         "toolSettingsVersion" | "defaultsVersion" => (key, ""),
@@ -60,7 +67,7 @@ fn unread_preference_warning(unread: &UnreadPreference) -> String {
         }
         _ => (key, ", so its default is used"),
     };
-    let name = spec(key).map_or(key, |s| s.label);
+    let name = label(key);
     format!("The saved value of {name} could not be read{suffix}")
 }
 

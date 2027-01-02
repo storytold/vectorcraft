@@ -1087,8 +1087,7 @@ pub struct UnreadPreference {
 }
 
 impl Prefs {
-    /// The angle ticks' step in use, in degrees: 5 when `rotation_tick_step` holds a number that `prefs.set` refuses, as
-    /// a hand-edited preferences file can.
+    /// The angle ticks' step in use, in degrees: 5 when `rotation_tick_step` holds a number that `prefs.set` refuses.
     pub fn tick_step(&self) -> f64 {
         rotation_step::valid_or(self.rotation_tick_step, rotation_step::DEFAULT_TICK)
     }
@@ -1100,12 +1099,13 @@ impl Prefs {
     }
 
     /// The preferences saved as `saved`, and those whose value is not one the preference can hold
-    /// (text for a switch, say). A list, a map or a group of options keeps the entries that can be
-    /// read; any other such preference gets its default, and the others are read as they are. A
-    /// record of who chose a folder ([`cmd::prefscmds::CONFINED_FOLDERS`]) that can't be read
-    /// becomes one about no folder, so the folder saved with it is not read until it is set again.
-    /// A version ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read
-    /// is the current one, so no saved value is updated as if it were older.
+    /// (text for a switch, say, or a number outside the preference's range). A list, a map or a group
+    /// of options keeps the entries that can be read; any other such preference gets its default, and
+    /// the others are read as they are. A record of who chose a folder
+    /// ([`cmd::prefscmds::CONFINED_FOLDERS`]) that can't be read becomes one about no folder, so the
+    /// folder saved with it is not read until it is set again. A version
+    /// ([`Self::tool_settings_version`], [`Self::defaults_version`]) that can't be read is the
+    /// current one, so no saved value is updated as if it were older.
     pub fn from_saved(saved: &serde_json::Map<String, Value>) -> (Self, Vec<UnreadPreference>) {
         if let Some(prefs) = Self::read_whole(saved.clone()) {
             return (prefs, vec![]);
@@ -1132,8 +1132,12 @@ impl Prefs {
 
     /// The preferences saved as `saved`, if each can hold its value. A group of options does not hold a
     /// list of its fields in order, nor a choice an object of one key, though both deserialize: they are
-    /// saved as another kind of value. The entries of a list or a map are checked the same way.
+    /// saved as another kind of value. The entries of a list or a map are checked the same way. A number
+    /// outside the preference's range ([`cmd::prefscmds::outside_range`]) is not held either.
     fn read_whole(saved: serde_json::Map<String, Value>) -> Option<Self> {
+        if saved.iter().any(|(key, value)| cmd::prefscmds::outside_range(key, value)) {
+            return None;
+        }
         let other_kind =
             |saved: &Value, written: &Value| matches!((saved, written), (Value::Array(_), Value::Object(_)) | (Value::Object(_), Value::String(_)));
         let nested: Vec<(String, Value)> =
@@ -1290,9 +1294,9 @@ impl Prefs {
         out
     }
 
-    /// The Hold Shortcut Delay in seconds, inside its range. A restored settings file is not
-    /// checked against the range, so a value outside it is brought inside, and one that is not a
-    /// number gives the default.
+    /// The Hold Shortcut Delay in seconds, inside its range. Reading a settings file keeps a number
+    /// outside the range ([`cmd::prefscmds::outside_range`]), so it is brought inside here, and one
+    /// that is not a number gives the default.
     pub fn key_hold_delay(&self) -> f64 {
         let (min, max) = KEY_HOLD_DELAY_RANGE;
         if self.key_hold_delay.is_finite() { self.key_hold_delay.clamp(min, max) } else { KEY_HOLD_DELAY }

@@ -306,6 +306,30 @@ impl<'a> Unpacked<'a> {
         self.max_blobs.all
     }
 
+    /// The length of the data after the JSON. A compressed file is unpacked to its end, where its
+    /// checksum is, without keeping the data. Errors: the compressed data is damaged, or there is
+    /// more of it than the entries may have together.
+    pub(crate) fn data_len(self) -> Result<u64, FormatError> {
+        Ok(match self.tail {
+            Tail::Slice { bytes, .. } => bytes.len() as u64,
+            Tail::Whole(at) => match &self.json {
+                Json::Whole { buf, .. } => buf.len().saturating_sub(at) as u64,
+                _ => 0,
+            },
+            Tail::Parts { file, at } => file.len().saturating_sub(at),
+            Tail::Stream { read, rest, .. } => {
+                let most = self.max_blobs.all;
+                let mut data = io::Cursor::new(read).chain(rest).take(most.saturating_add(1));
+                let len = io::copy(&mut data, &mut io::sink()).map_err(damaged)?;
+                if len > most {
+                    return Err(FormatError::TooBig);
+                }
+                len
+            }
+            Tail::None => 0,
+        })
+    }
+
     /// The entries `[offset, length]` of the data after the JSON → each one's bytes, `None` for
     /// one that isn't there (the data ends before it). Entries naming the same bytes (only in
     /// hand-made files) share one buffer. Errors: the compressed data is damaged, or the entries
@@ -944,7 +968,8 @@ mod tests {
     }
 
     /// A file on disk is read by the rules of the same bytes in memory, whichever way its JSON ends,
-    /// and only a marker away from where the writer puts it takes the whole file.
+    /// and only a marker away from where the writer puts it takes the whole file. The data after the
+    /// JSON has the same length either way: none where the marker does not follow the JSON.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_file_on_disk_reads_as_the_same_bytes_in_memory() {
@@ -954,18 +979,20 @@ mod tests {
         let tail: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
         let with = |json: &[u8]| [json, crate::BLOB_MAGIC, &tail].concat();
         let n = tail.len() as u64;
-        let (plain, odd) = (with(b"{}"), with(b"{}\n"));
+        let (plain, odd, number) = (with(b"{}"), with(b"{}\n"), with(b"1"));
         let files = [
-            ("uncompressed", plain.clone(), false),
-            ("a line break before the marker", odd.clone(), true),
-            ("no data", b"{\"a\": 1}".to_vec(), false),
-            ("compressed", gzip(&plain), false),
-            ("compressed, a line break before the marker", gzip(&odd), false),
-            ("compressed, no data", gzip(b"{}"), false),
+            ("uncompressed", plain.clone(), false, n),
+            ("a line break before the marker", odd.clone(), true, 0),
+            ("a number before the marker", number.clone(), true, n),
+            ("no data", b"{\"a\": 1}".to_vec(), false, 0),
+            ("compressed", gzip(&plain), false, n),
+            ("compressed, a line break before the marker", gzip(&odd), false, 0),
+            ("compressed, a number before the marker", gzip(&number), false, n),
+            ("compressed, no data", gzip(b"{}"), false, 0),
         ];
         let wanted: [&[[u64; 2]]; 6] =
             [&[[90_000, 10_000], [0, 9]], &[[5, 5], [5, 5]], &[[n, 1], [u64::MAX, 2], [0, n + 1]], &[[n, 0]], &[[0, n], [1, n - 1]], &[]];
-        for (what, bytes, whole) in &files {
+        for (what, bytes, whole, length) in &files {
             let path = dir.path().join("art.vectorcraft");
             std::fs::write(&path, bytes).unwrap();
             for wanted in wanted {
@@ -976,6 +1003,10 @@ mod tests {
                 let (read, same) = (file.entries(wanted), memory.entries(wanted));
                 assert_eq!(read.map_err(|e| e.to_string()), same.map_err(|e| e.to_string()), "{what}: {wanted:?}");
                 assert_eq!(open.is_held_whole(), *whole, "{what}");
+            }
+            let open = OpenFile::open(&path).unwrap();
+            for source in [Source::File(&open), Source::Borrowed(bytes)] {
+                assert_eq!(Unpacked::of(source).unwrap().data_len().unwrap(), *length, "{what}");
             }
         }
         // Entries naming the same bytes share them.

@@ -475,6 +475,31 @@ fn a_saved_preference_that_cannot_be_read_leaves_the_others_as_saved() {
     assert_eq!(read(json!({"keyboardIncrement": 7, "lockGuidesByDefault": true})), ((7.0, true), String::new()));
 }
 
+/// A saved number outside its preference's range starts with the default. The status bar names the preference, and says
+/// something else than for a value that is no number. The preferences the app hands over to be saved hold the default,
+/// so the next start says nothing.
+#[test]
+fn a_saved_number_outside_its_range_starts_with_the_default() {
+    let mut a = app();
+    let read = |a: &mut VectorcraftApp, value: Value| {
+        a.ui.status.clear();
+        a.ui.engine_prefs = json!({"keyboardIncrement": value, "lockGuidesByDefault": true});
+        restore(a);
+        assert_eq!((a.session.prefs.keyboard_increment, a.session.prefs.lock_guides_by_default), (Prefs::default().keyboard_increment, true));
+        let status = a.ui.status.clone();
+        snapshot(a);
+        a.ui.status.clear();
+        restore(a);
+        assert!(a.ui.status.is_empty(), "{}", a.ui.status);
+        status
+    };
+    let notices = [json!(1e300), json!(-5), json!("wide")].map(|value| read(&mut a, value));
+    let label = vectorcraft_engine::cmd::prefscmds::spec("keyboardIncrement").unwrap().label;
+    assert!(notices.iter().all(|notice| notice.contains(label)), "{notices:?}");
+    assert_eq!(notices[0], notices[1]);
+    assert_ne!(notices[0], notices[2]);
+}
+
 /// A saved preset that can't be read is named in the status bar. The other presets are kept, including in the
 /// preferences the app hands over to be saved.
 #[test]
