@@ -184,12 +184,15 @@ fn files_that_objects_in_shared_masks_show_are_found() {
     }
 }
 
+/// A name and a change of a document.
+type Way<'a> = (&'a str, &'a dyn Fn(&mut Document));
+
 /// A link gets one mark at its end for each time that it is changed.
 #[test]
 fn a_link_in_a_shared_mask_is_visited_and_changed_once() {
     let linked = ImageObject { link: Some(LinkInfo::new("/file.png")), ..image("file") };
     let mark = |link: &mut LinkInfo| link.path.push('+');
-    let ways: [(&str, &dyn Fn(&mut Document)); 3] = [
+    let ways: [Way<'_>; 3] = [
         ("all links", &|doc| doc.update_links(mark)),
         ("picked links", &|doc| doc.update_links_where(|link| link.path == "/file.png", mark)),
         ("picked images", &|doc| doc.update_images(|im| im.key == "file", |im| im.link.iter_mut().for_each(mark))),

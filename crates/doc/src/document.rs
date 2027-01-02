@@ -1318,11 +1318,19 @@ impl Document {
         self.layers.iter().map(|l| l.count()).sum()
     }
 
+    /// The roots of the art in this document's saved form: the layers, the art of symbols, graph designs and
+    /// patterns, and the art that the pattern in editing had before ([`crate::PatternEdit::original`]).
+    pub fn saved_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let stored = self.stored_roots().filter(|(_, root)| !matches!(root, crate::StoredRoot::Mounted(_))).map(|(root, _)| root);
+        let original = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref());
+        stored.chain(original.into_iter().flat_map(|pattern| &pattern.art))
+    }
+
     /// The object and anchor counts used when reading this document's saved form, which holds the art of an
     /// opacity mask for each object that has it. Each mask is looked at once. At most [`usize::MAX`] each.
     pub fn native_read_size(&self) -> (usize, usize) {
         use crate::geom::path::PathData;
-        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, StoredRoot, text::TextKind};
+        use crate::{Appearance, AppearanceItem, Arrowhead, EnvelopeKind, LiveShape, RepeatKind, text::TextKind};
 
         fn appearance_anchors(appearance: &Appearance) -> usize {
             appearance
@@ -1385,9 +1393,7 @@ impl Document {
             };
             points = points.saturating_add(own.saturating_add(shape).saturating_mul(uses));
         };
-        let stored = self.stored_roots().filter(|(_, root)| !matches!(root, StoredRoot::Mounted(_))).map(|(root, _)| root);
-        let original = self.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()).into_iter().flat_map(|pattern| &pattern.art);
-        crate::swatches::walk_with_mask_uses(stored.chain(original).map(|root| &**root), &mut count);
+        crate::swatches::walk_with_mask_uses(self.saved_roots().map(|root| &**root), &mut count);
         (objects, points)
     }
 

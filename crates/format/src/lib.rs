@@ -524,10 +524,7 @@ fn type_and_mesh_bytes(d: &Document) -> u64 {
         serde_json::to_value(value).map_or(0, |v| held_bytes(&v))
     }
     let mut bytes = 0u64;
-    let symbols = d.symbols.iter().map(|s| &s.art);
-    let designs = d.graph_designs.iter().map(|g| &g.art);
-    let roots = d.layers.iter().chain(symbols).chain(designs).chain(d.patterns.iter().flat_map(|p| &p.art));
-    vectorcraft_doc::swatches::walk_with_mask_uses(roots.map(|root| &**root), &mut |n, uses| {
+    vectorcraft_doc::swatches::walk_with_mask_uses(d.saved_roots().map(|root| &**root), &mut |n, uses| {
         let held = match &n.kind {
             NodeKind::Text(text) => of(&**text),
             NodeKind::Mesh(mesh) => of(mesh),
@@ -2963,11 +2960,13 @@ mod tests {
     /// without that, and where the free memory isn't known a small document is saved in every version.
     #[test]
     fn a_version_1_save_needs_free_memory_for_the_art_of_shared_masks() {
+        use std::sync::Arc;
+
         use craft_geom::{Point, Rect, Vec2, shapes};
         use vectorcraft_doc::color::Color;
         use vectorcraft_doc::shared_mask_art::nested;
         use vectorcraft_doc::source::with_free;
-        use vectorcraft_doc::{Appearance, CharStyle, GradientMesh, MeshPoint, Node, NodeId, TextObject};
+        use vectorcraft_doc::{Appearance, CharStyle, GradientMesh, MeshPoint, Node, NodeId, PatternDef, PatternEdit, TextObject};
 
         let square = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default());
         let text = TextObject::point(Point::ZERO, &"n".repeat(1000), CharStyle::default());
@@ -2978,11 +2977,19 @@ mod tests {
         assert!(text_bytes > 1000, "the text counts");
         assert!(mesh_bytes > 4 * V1_OBJECT, "each point of the mesh counts as a map");
         let [text, mesh] = [NodeKind::Text(Box::new(text)), NodeKind::Mesh(mesh)].map(|kind| Node::new(NodeId(900), kind));
-        // The bytes that each object needs beside those for an object.
-        for (object, own) in [(square, 4 * V1_ANCHOR), (text, text_bytes), (mesh, mesh_bytes)] {
+        // The bytes that each object needs beside those for an object. It is on a layer, or in the art that the
+        // pattern in editing had before.
+        let objects = [(square, 4 * V1_ANCHOR), (text, text_bytes), (mesh, mesh_bytes)];
+        for ((object, own), before_edit) in objects.into_iter().flat_map(|object| [(object.clone(), false), (object, true)]) {
             let mut doc = Document::new(100.0, 100.0);
             let art = nested(&mut doc, object, 3);
-            doc.insert(doc.default_layer(), 0, art).unwrap();
+            let layer = doc.default_layer().unwrap();
+            if before_edit {
+                let original = PatternDef::new("Tile", vec![Arc::new(art)]);
+                doc.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original: Some(original) });
+            } else {
+                doc.insert(Some(layer), 0, art).unwrap();
+            }
             let (objects, _) = doc.native_read_size();
             // Three levels of shared masks give eight ways to the object.
             let enough = objects as u64 * V1_OBJECT + 8 * own;
@@ -2990,7 +2997,7 @@ mod tests {
                 let options = SaveOptions { version, ..SaveOptions::default() };
                 let mut bytes = vec![];
                 let out = with_free(free, None, || save_to(&doc, &options, &mut bytes));
-                let what = format!("version {version}, {free:?} bytes free, {own} bytes for the object");
+                let what = format!("version {version}, {free:?} bytes free, {own} bytes for the object, before an edit: {before_edit}");
                 assert_eq!(out.is_ok(), saved, "{what}");
                 assert_eq!(matches!(out, Err(FormatError::TooMuchArt)), bytes.is_empty(), "{what}");
             }
