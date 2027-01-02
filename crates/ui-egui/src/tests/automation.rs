@@ -2808,7 +2808,7 @@ fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
         assert_eq!(r["ok"], true, "{now}: {r}");
     }
     let r = execute(&mut app, &tx, "edit.undoGroup.end", json!({"owner": "b"}));
-    assert_eq!(r["result"], json!({"ended": true}), "{r}");
+    assert_eq!(r["result"]["ended"], true, "{r}");
     assert_eq!(undo_steps(&app), before + 2, "the squares of each group are an undo step");
 }
 

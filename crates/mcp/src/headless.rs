@@ -531,7 +531,7 @@ impl Headless {
     fn answer(&mut self, method: &str, p: &Value) -> Result<Value, String> {
         match method {
             "engine.execute" | "ui.menu.invoke" | "command" => {
-                let id = s(p, "command").or(s(p, "id")).ok_or("missing `command`")?.to_string();
+                let id = opt_text(p, "command")?.or(opt_text(p, "id")?).ok_or("missing `command`")?;
                 let params = match p.get("params") {
                     None | Some(Value::Null) => json!({}),
                     Some(v) => v.clone(),

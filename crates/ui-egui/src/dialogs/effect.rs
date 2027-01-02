@@ -276,9 +276,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         recorded: RecordedColors::default(),
         off_art: false,
     };
-    match p.get("index").and_then(Value::as_u64) {
+    match crate::menus::opt_index(p, "index")? {
         Some(k) => {
-            let k = k as usize;
             let e = applied.get(k).ok_or_else(|| format!("no effect at index {k}"))?;
             if e.id != id {
                 return Err(format!("effect {k} is `{}`, not `{id}`", e.id));

@@ -303,7 +303,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document open")?;
     let source = Arc::new(Opening { document: doc.uid, reverts: doc.reverts, pictures: Mutex::default() });
     let mut fields = json!({ "selected": "", "code": "", "editing": "", "__action": "" });
-    if let Some(k) = p.get("index").and_then(Value::as_u64) {
+    if let Some(k) = crate::menus::opt_index(p, "index")? {
         let mut q = json!({});
         for key in ["item", "aligned"] {
             if let Some(v) = p.get(key) {
@@ -311,7 +311,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             }
         }
         let applied = app.session.appearance_effect_target(&q).map(|(_, fx)| fx.to_vec()).unwrap_or_default();
-        let e = applied.get(k as usize).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).ok_or_else(|| format!("no SVG filter at index {k}"))?;
+        let e = applied.get(k).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).ok_or_else(|| format!("no SVG filter at index {k}"))?;
         let name = e.params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let xml = e.params.get("xml").and_then(Value::as_str).unwrap_or_default().to_string();
         let held = app.session.active().is_some_and(|st| st.doc.svg_filters.iter().any(|f| f.name == name));

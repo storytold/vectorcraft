@@ -889,7 +889,7 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     }
     // Queued session edits predate this picker and belong only to dialogs already open.
     follow_swatch_renames(app);
-    let stroke = p.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active);
+    let stroke = crate::menus::opt_bool(p, "stroke")?.unwrap_or(!app.session.fill_active);
     let artboard = match p.get("artboard") {
         None | Some(Value::Null) => None,
         Some(v) => {

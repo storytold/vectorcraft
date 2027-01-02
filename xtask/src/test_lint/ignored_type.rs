@@ -13,28 +13,44 @@
 //! reads the arms in order and checks the first one whose pattern has `None` or `_`, including as an
 //! alternative. It goes on to the arms after it when that arm has a guard and returns an error, or when
 //! the guard holds only for a param that was left out. The rule follows adapters such as `map` and
-//! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns an
-//! error. It also skips a key that the same function gives to another call with the same params object,
+//! `filter`. It skips `if let`, an `ok_or_else` whose error the code does not drop, and an `if` that tests
+//! `is_none()` and directly returns an error. It also skips a key that the same function gives to another call with the same params object,
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
 //! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
 //! that function or in a closure that is not called, a call whose error the code drops
 //! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
 //! not lead to an error.
+//!
+//! The interface ([`INTERFACE`]) reads the params of its commands beside the code that draws its panels. The rule
+//! looks there at the functions that answer with a `Result` or a `Reply`, and reports in them each read that
+//! takes another type for a param that was left out, also in an `if let`, in a `let` and as an argument, and
+//! each call of a closure such as `let text = |key: &str| p.get(key).and_then(Value::as_str);` with a literal
+//! key. It skips a read when the `else` of its `if let` ends with an error or a later use of the name that the
+//! `let` binds does. It also skips the keys in [`FILES`] and a key that the constants of the file pair with each
+//! command of the `match` arm (`("ui.brushOptions", "name")` in `UI_TEXT_PARAMS`): the interface checks the type of
+//! both before the command runs.
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Span, arguments, callables, can_run, receiver, unborrowed};
+use super::flow::{Callable, Span, arguments, binding, callables, called, can_run, plain_let, receiver, unborrowed};
 use super::loops::shipped;
+use super::short_limit::arms;
 use super::{
-    File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish,
-    skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, angle_end, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, is_ident, match_arm_arrow, matching,
+    skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 /// Where the commands read their params.
 const COMMANDS: [&str; 3] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/ui-egui/src/menus/"];
 
+/// Where the interface reads the params of its commands and of the requests of the control channel.
+const INTERFACE: [&str; 2] = ["crates/ui-dialogs/src/", "crates/ui-egui/src/"];
+
+/// The keys that name a file or a folder, or give its content.
+const FILES: [&str; 6] = ["dataBase64", "file", "files", "folder", "path", "paths"];
+
 /// The methods that pass on a `None`.
-const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
+const ADAPTERS: [&str; 6] = ["and_then", "cloned", "copied", "filter", "map", "zip"];
 
 /// The methods that take a `None` for a param that was left out.
 const FALLBACKS: [&str; 9] =
@@ -50,6 +66,8 @@ struct Param {
 /// A param read by a literal key, and what becomes of a value of another type.
 struct Read {
     at: usize,
+    /// Where the expression starts: the `p` of `p.get("size")`.
+    from: usize,
     param: Param,
     outcome: Outcome,
 }
@@ -62,24 +80,29 @@ enum Outcome {
     /// It is an error, or the read still gives the value itself (`p.get("size")`).
     Kept,
     /// It counts as left out, and no error or default follows directly (`if let`, `let axis = str_param(p, "axis");`).
-    Dropped,
+    /// The code after the read starts at the index.
+    Dropped(usize),
 }
 
 /// Finds command params that take a default when given a value of the wrong type.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    if !COMMANDS.iter().any(|start| file.path.starts_with(start)) {
+    let within = |places: &[&str]| places.iter().any(|start| file.path.starts_with(start));
+    let (commands, interface) = (within(&COMMANDS), within(&INTERFACE));
+    if !commands && !interface {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
     let reads: Vec<Read> = calls_at(m, 0, m.len()).into_iter().filter_map(|(at, name, method)| read(file, m, at, &name, method)).collect();
-    if !reads.iter().any(|read| matches!(read.outcome, Outcome::Default(_))) {
-        return vec![];
-    }
     let all = callables(m);
+    let by_closure = if interface { closure_reads(file, m, &all) } else { vec![] };
     let mut hits = vec![];
-    for read in &reads {
-        let Outcome::Default(end) = read.outcome else { continue };
+    for (read, direct) in reads.iter().map(|read| (read, true)).chain(by_closure.iter().map(|read| (read, false))) {
+        let end = match read.outcome {
+            Outcome::Default(end) if commands && direct => end,
+            Outcome::Default(end) | Outcome::Dropped(end) if interface && ignored_by_handler(file, m, &all, read) => end,
+            _ => continue,
+        };
         if checked(file, m, &all, read) {
             continue;
         }
@@ -100,7 +123,7 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
         ("bool_or" | "f64_or", false, [params, key, _]) if is_params(m, *params) => {
             let param = Param { object: object_name(file, m, *params), key: literal(m, *key)? };
             let end = matching(m, skip_ws(m, at + name.len()))?;
-            return Some(Read { at, param, outcome: Outcome::Default(end) });
+            return Some(Read { at, from: at, param, outcome: Outcome::Default(end) });
         }
         ("get", true, [key]) => {
             let object = receiver(m, at);
@@ -114,7 +137,131 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     let param = Param { object: object_name(file, m, object), key: literal(m, key)? };
     let end = matching(m, skip_turbofish(m, skip_ws(m, at + name.len())))? + 1;
     let outcome = outcome(file, m, (from, end), &param, typed);
-    Some(Read { at, param, outcome })
+    Some(Read { at, from, param, outcome })
+}
+
+/// The calls with a literal key of each closure that reads the param its own first parameter names, and takes
+/// another type for a param that was left out: `text("format")` after
+/// `let text = |key: &str| p.get(key).and_then(Value::as_str);`.
+fn closure_reads(file: &File, m: &[u8], all: &[Callable]) -> Vec<Read> {
+    let mut reads = vec![];
+    for (own, closure) in all.iter().enumerate() {
+        let Some((from, to)) = closure.scope else { continue };
+        let Some((object, given)) = closure_read(file, m, closure) else { continue };
+        // Another local of the name can hide the closure in a part of its scope.
+        let runs_it = |at: usize| called(file, all, &closure.name, at) == [own];
+        for (at, ..) in calls_at(m, from, to).into_iter().filter(|(at, name, method)| !method && *name == closure.name && runs_it(*at)) {
+            let key = arguments(m, at).first().and_then(|&key| literal(m, key));
+            let (Some(key), Some(close)) = (key, matching(m, skip_ws(m, at + closure.name.len()))) else { continue };
+            let param = Param { object: object.clone(), key };
+            let outcome = match given {
+                Outcome::Default(_) => Outcome::Default(close),
+                _ => outcome(file, m, (at, close + 1), &param, true),
+            };
+            reads.push(Read { at, from: at, param, outcome });
+        }
+    }
+    reads
+}
+
+/// The object that the closure reads a param of by its own first parameter, and what it does with a value of
+/// another type. `None` when it does not, or keeps such a value or refuses it.
+fn closure_read(file: &File, m: &[u8], closure: &Callable) -> Option<(String, Outcome)> {
+    let (from, to) = closure.body;
+    calls_at(m, from, to).into_iter().find_map(|(at, name, method)| {
+        let object = receiver(m, at);
+        let key = *arguments(m, at).first().filter(|_| method && name == "get" && is_params(m, object))?;
+        if m[key.0..key.1].trim_ascii() != closure.params.first()?.as_bytes() {
+            return None;
+        }
+        let param = Param { object: object_name(file, m, object), key };
+        let end = matching(m, skip_ws(m, at + name.len()))? + 1;
+        let given = outcome(file, m, (skip_ws(m, object.0), end), &param, false);
+        (given != Outcome::Kept).then_some((param.object, given))
+    })
+}
+
+/// The function around `at`, without the closures in it.
+pub(super) fn function_at(all: &[Callable], at: usize) -> Option<&Callable> {
+    all.iter().filter(|c| c.scope.is_none() && c.span.0 <= at && at < c.span.1).min_by_key(|c| c.span.1 - c.span.0)
+}
+
+/// Whether the read is in a function of the interface that answers a request, and nothing there or before it
+/// refuses a value of another type.
+fn ignored_by_handler(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
+    let key = &file.src[read.param.key.0 + 1..read.param.key.1 - 1];
+    !FILES.iter().any(|name| name.as_bytes() == key)
+        && function_at(all, read.at).is_some_and(|function| answers(m, function) && !refused_below(file, m, all, function, read))
+        && !in_table(file, m, read)
+}
+
+/// Whether the function gives its caller a `Result` or a `Reply` of the control channel.
+fn answers(m: &[u8], function: &Callable) -> bool {
+    let after = skip_ws(m, skip_ws(m, function.span.0 + "fn".len()) + function.name.len());
+    let list = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
+    let Some(close) = matching(m, list) else { return false };
+    let to = words(m, b"where", close, function.body.0).first().copied().unwrap_or(function.body.0);
+    [&b"Reply"[..], b"Result"].iter().any(|answer| !words(m, answer, close, to).is_empty())
+}
+
+/// Whether the code after the read refuses a `None`: the `else` of the `if let` on it ends with an error, or a
+/// later use of the name that a `let` gives the result leads to one.
+fn refused_below(file: &File, m: &[u8], all: &[Callable], function: &Callable, read: &Read) -> bool {
+    let Outcome::Dropped(end) = read.outcome else { return false };
+    if m.get(end) == Some(&b'{') {
+        return matching(m, end).is_some_and(|close| else_returns_err(m, skip_ws(m, close + 1)));
+    }
+    let (from, to) = function.body;
+    let Some(&bound) = words(m, b"let", from, read.from).last() else { return false };
+    let Some((name, _)) = plain_let(m, bound).filter(|&(_, value)| value == (read.from, end)) else { return false };
+    let refuses = |at: usize| {
+        outcome(file, m, (at, at + name.len()), &read.param, true) == Outcome::Kept
+            && binding(m, all, &name, at).is_some_and(|(original, _)| original == bound)
+            && runs_in(m, all, function, read.at, at)
+    };
+    words(m, name.as_bytes(), end, to).into_iter().any(refuses)
+}
+
+/// Whether the constants of the file pair each command of a `match` arm around the read with the key of the read:
+/// `("ui.brushOptions", "name")`.
+fn in_table(file: &File, m: &[u8], read: &Read) -> bool {
+    let key = &file.src[read.param.key.0..read.param.key.1];
+    let is_paired = |id: &[u8]| {
+        let row = [&b"("[..], id, b", ", key, b")"].concat();
+        let constants = [&b"const"[..], b"static"].into_iter().flat_map(|keyword| words(m, keyword, 0, m.len()));
+        // The same text in a comment is no row.
+        constants
+            .map(|at| (at, statement_end(m, at)))
+            .any(|(from, to)| file.src[from..to].windows(row.len()).enumerate().any(|(at, code)| code == row && m[from + at] == b'('))
+    };
+    let mut open = enclosing_open(m, read.at);
+    while let Some(from) = open {
+        let arm = arms(m, from).into_iter().find(|&(_, body)| body.0 <= read.at && read.at <= body.1);
+        if arm.is_some_and(|(pattern, _)| ids(file, m, pattern).is_some_and(|ids| ids.into_iter().all(is_paired))) {
+            return true;
+        }
+        open = enclosing_open(m, from);
+    }
+    false
+}
+
+/// The commands that the pattern of a `match` arm names, with their quotes, or `None` when a part of it is no text.
+fn ids<'a>(file: &'a File, m: &[u8], (from, arrow): Span) -> Option<Vec<&'a [u8]>> {
+    let to = guard(m, (from, arrow)).map_or(arrow, |condition| condition - "if".len());
+    // The comma after the block of the arm before.
+    let mut start = from + m[from..to].iter().take_while(|&&c| c == b',' || c.is_ascii_whitespace()).count();
+    let parts = m[start..to].split(|&c| c == b'|').map(|part| {
+        let text = file.src[start..start + part.len()].trim_ascii();
+        start += part.len() + 1;
+        part.trim_ascii().starts_with(b"\"").then_some(text)
+    });
+    parts.collect()
+}
+
+/// The string literals in the span, with their quotes.
+pub(super) fn literals(m: &[u8], (from, to): Span) -> Vec<Span> {
+    let quotes: Vec<usize> = (from..to).filter(|&at| m[at] == b'"').collect();
+    quotes.as_chunks::<2>().0.iter().map(|&[open, close]| (open, close + 1)).collect()
 }
 
 /// The object a param is read from as the code names it, without a `&`, comments and parentheses around it: `p`.
@@ -262,14 +409,20 @@ fn last_statement(body: &[u8]) -> &[u8] {
     last.trim_ascii()
 }
 
-/// Checks for a bare `Err` call or a `return Err` with an optional semicolon.
-fn returns_err(statement: &[u8]) -> bool {
+/// Checks for a bare `Err` call or a `return Err` with an optional semicolon. The `Some(Err(…))` of a function that
+/// answers only its own commands and the `err(…)` of the control channel count as one.
+pub(super) fn returns_err(statement: &[u8]) -> bool {
+    /// What the call of `name` that is the whole expression gets.
+    fn argument<'m>(call: &'m [u8], name: &[u8]) -> Option<&'m [u8]> {
+        let args = call.strip_prefix(name)?.trim_ascii_start();
+        (args.starts_with(b"(") && matching(args, 0) == args.len().checked_sub(1)).then(|| args[1..args.len() - 1].trim_ascii())
+    }
     let call = match statement.strip_prefix(b"return").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
         Some(rest) => rest.strip_suffix(b";").unwrap_or(rest).trim_ascii(),
         None => statement,
     };
-    let Some(args) = call.strip_prefix(b"Err").map(<[u8]>::trim_ascii_start) else { return false };
-    args.starts_with(b"(") && matching(args, 0) == args.len().checked_sub(1)
+    let call = argument(call, b"Some").unwrap_or(call);
+    argument(call, b"Err").or_else(|| argument(call, b"err")).is_some()
 }
 
 /// Checks whether the `is_none()` condition leads straight to a return of `Err`.
@@ -301,9 +454,14 @@ fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: 
     loop {
         at = skip_ws(m, at);
         // What the read gives when nothing below knows the code after it.
-        let unknown = if typed { Outcome::Dropped } else { Outcome::Kept };
+        let unknown = if typed { Outcome::Dropped(at) } else { Outcome::Kept };
         if typed && [&b"=="[..], b"!="].iter().any(|equals| m[at..].starts_with(equals)) {
             return Outcome::Default(at + 1);
+        }
+        // The read is the argument of a `zip`, which gives a `None` for a `None` in it.
+        if m.get(at) == Some(&b')') && enclosing_open(m, at).is_some_and(|open| m[..open].ends_with(b".zip")) {
+            at += 1;
+            continue;
         }
         if m.get(at) != Some(&b'.') {
             return match matched(file, m, (start, at), param) {
@@ -322,7 +480,7 @@ fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: 
             return if refused { Outcome::Kept } else { Outcome::Default(close) };
         }
         if typed && matches!(method, "ok_or" | "ok_or_else") {
-            return Outcome::Kept;
+            return if drops_error(m, start, at - 1) { Outcome::Default(close) } else { Outcome::Kept };
         }
         if !ADAPTERS.contains(&method) {
             return unknown;
@@ -392,11 +550,11 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
 }
 
 /// Whether the code drops an error of the call whose name starts at `at` and whose `)` is at `close`:
-/// `let _ = switch_or(…);`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`. A `?` before that keeps it.
+/// `let _ = switch_or(…);`, `switch_or(…).ok()` or `switch_or(…).unwrap_or(false)`. A `?` before that keeps it,
+/// and so does an `ok_or` or an `ok_or_else` right after the `ok()`.
 fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
     let path = m[..at].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
     let before = m[..path].trim_ascii_end();
-    let is_statement = before.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'));
     let mut next = skip_ws(m, close + 1);
     while m.get(next) == Some(&b'.') {
         let name = skip_ws(m, next + 1);
@@ -406,7 +564,13 @@ fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
         next = skip_ws(m, end + 1);
         match &m[name..to] {
             b"unwrap_or" | b"unwrap_or_default" | b"unwrap_or_else" if m.get(next) != Some(&b'?') => return true,
-            b"ok" if is_statement && m.get(next) == Some(&b';') => return true,
+            b"ok" => {
+                let following = m[next..].strip_prefix(b".").unwrap_or_default().trim_ascii_start();
+                let len = following.iter().take_while(|&&c| is_ident(c)).count();
+                if !matches!(&following[..len], b"ok_or" | b"ok_or_else") {
+                    return true;
+                }
+            }
             _ => {}
         }
     }
@@ -473,21 +637,21 @@ fn is_params(m: &[u8], span: Span) -> bool {
     matches!(&m[from..to], b"p" | b"params")
 }
 
-/// Whether the function around `read` gives the same object and key to a call that can refuse the value. A
-/// function declared in it does not count, and neither does a closure that is not called: nothing says that
-/// they run.
+/// Whether the check at `at` can run in `function`. A closure can run at the read or later in the function.
+/// Code in a function declared inside `function` does not count.
+fn runs_in(m: &[u8], all: &[Callable], function: &Callable, read: usize, at: usize) -> bool {
+    let (start, end) = function.span;
+    !all.iter().any(|c| c.scope.is_none() && start < c.span.0 && c.span.0 <= at && at < c.span.1 && c.span.1 <= end)
+        && [read, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
+}
+
+/// Whether the function around `read` gives the same object and key to a call that can refuse the value.
 fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
-    let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
-    let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
+    let Some(function) = function_at(all, read.at) else { return false };
     let Param { object, key } = &read.param;
     let key = &file.src[key.0..key.1];
     let (start, end) = function.span;
-    let nested: Vec<Span> = all.iter().filter(|c| c.scope.is_none() && start < c.span.0 && c.span.1 <= end).map(|c| c.span).collect();
-    // A check after the read refuses the value too, so a closure can be called up to the end of the function.
-    let runs = |at: usize| {
-        !nested.iter().any(|&(from, to)| from <= at && at < to)
-            && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
-    };
+    let runs = |at| runs_in(m, all, function, read.at, at);
     (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, object, &runs) && runs(at))
 }
 
@@ -514,6 +678,7 @@ mod tests {
             "    let smooth = str_param(p, \"to\") == Some(\"smooth\");",
             "    let out = str_param(p, \"which\") != Some(\"in\");",
             "    let named = str_param(p, \"name\").is_some();",
+            "    let name = str_param(p, \"name\").ok_or(\"missing `name`\").unwrap_or(\"A\");",
             "    if str_param(p, \"name\").is_none() { note(\"give a name\"); }",
             "    let copy = bool_or(p, \"copy\", false);",
             "    let copy = !super::bool_or(&params, \"copy\", s.prefs.copies(&[1, 2]));",
@@ -698,6 +863,101 @@ mod tests {
             assert_eq!(hits_in(path, src), [], "{path}");
         }
         assert_eq!(hits_in(COMMAND, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+    }
+
+    /// The hits in `body` as the body of a command of the interface.
+    fn in_handler(body: &str) -> usize {
+        let src = format!("fn options(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {{\n{body}\n}}\n");
+        hits_in("crates/ui-egui/src/print.rs", &src).len()
+    }
+
+    #[test]
+    fn a_command_of_the_interface_that_ignores_another_type_is_reported() {
+        for body in [
+            "    let on = p.get(\"on\").and_then(Value::as_bool).unwrap_or(false);",
+            "    if let Some(k) = p.get(\"index\").and_then(Value::as_u64) {\n        edit(app, k);\n    }",
+            "    if let Some(k) = p.get(\"index\").and_then(Value::as_u64) { edit(app, k); } else { add(app); }",
+            "    act(app, Act::GoTo, p.get(\"id\").and_then(Value::as_u64));",
+            "    let url = match p.get(\"url\").and_then(Value::as_str) {\n        Some(url) => url,\n        None => own_url(app)?,\n    };",
+            // A later use of the name that gives no error, and an error for another name.
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let Some(name) = name.or_else(|| default_printer(app)) else { return Ok(Value::Null) };",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let names = other.ok_or(\"missing\")?;",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let name = other(name.is_some());\n    let name = name.ok_or(\"missing\")?;",
+            // An error that no caller gets.
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let _ = name.ok_or(\"missing name\");",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let check = || name.ok_or(\"missing name\");\n    run(app, name.unwrap_or(\"A\"))",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let named = name.ok_or(\"missing name\").unwrap_or(\"A\");",
+            "    let _ = p.get(\"name\").and_then(Value::as_str).ok_or_else(|| missing(\"name\"));",
+            "    let name = p.get(\"name\").and_then(Value::as_str).ok_or(\"bad name\").ok();\n    let name = name.unwrap_or(\"A\");",
+            "    let (a, b) = (p.get(\"a\").and_then(Value::as_u64), 2);",
+            "    let first = p.get(\"set\").and_then(Value::as_u64).zip(p.get(\"action\")).is_some();",
+            // A closure that reads the param its caller names.
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    export(app, s(\"format\"), p)",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);\n    let name = s(\"name\").unwrap_or_default();",
+            "    let flag = |k: &str, kept: bool| p.get(k).and_then(Value::as_bool).unwrap_or(kept);\n    let cmd = flag(\"cmd\", true);",
+            // Another closure of the name hides it in a block, from a line on, or for every call.
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    {\n        let s = |k: &str| opt_text(p, k);\n        s(\"name\")?;\n    }\n    export(app, s(\"format\"), p)",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let format = s(\"format\");\n    let s = |k: &str| opt_text(p, k);\n    export(app, format, s(\"name\")?)",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"B\");\n    export(app, s(\"format\"), p)",
+            // The table has another command, or one of two, or the pair stands in a comment and in a call.
+            "    const TEXTS: [(&str, &str); 1] = [(\"ui.other\", \"name\")];\n    match id {\n        \"ui.open\" => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => Err(TEXTS.join()),\n    }",
+            "    const TEXTS: [(&str, &str); 1] = [(\"ui.show\", \"name\")];\n    match id {\n        \"ui.open\" | \"ui.show\" => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => Err(TEXTS.join()),\n    }",
+            "    const TEXTS: [(&str, &str); 1] = [\n        // (\"ui.open\", \"name\"),\n        (\"ui.other\", \"name\"),\n    ];\n    match id {\n        \"ui.open\" => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => ask((\"ui.open\", \"name\")),\n    }",
+        ] {
+            assert_eq!(in_handler(body), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_command_of_the_interface_that_refuses_another_type_is_not_reported() {
+        for body in [
+            "    let name = opt_text(p, \"name\")?;",
+            "    let name = p.get(\"name\").and_then(Value::as_str).ok_or(\"missing `name`\")?;",
+            "    let name = p.get(\"name\").and_then(Value::as_str).ok_or(\"bad name\").ok().ok_or_else(|| missing(\"name\"))?;",
+            "    let Some(name) = p.get(\"name\").and_then(Value::as_str) else { return Err(\"missing `name`\".into()) };",
+            "    let Some(name) = p.get(\"name\").and_then(Value::as_str) else { return Some(Err(\"missing `name`\".into())) };",
+            "    let Some(name) = p.get(\"name\").and_then(Value::as_str) else { return err(\"missing `name`\") };",
+            "    if let Some(k) = p.get(\"index\").and_then(Value::as_u64) { edit(app, k); } else { return Err(NO_INDEX.into()); }",
+            "    let script = p.get(\"script\").and_then(Value::as_str).and_then(named);\n    let script = script.ok_or(\"`script` must be all or roman\")?;",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    let check = || name.ok_or(\"missing name\");\n    run(app, check()?)",
+            "    let name = p.get(\"name\").and_then(Value::as_str);\n    note(name.is_some());\n    match name {\n        Some(name) => run(app, name),\n        None => Err(NO_NAME.into()),\n    }",
+            "    let index = |k: &str| p.get(k).and_then(Value::as_u64);\n    let (set, at) = index(\"set\").zip(index(\"action\")).ok_or(\"no such action\")?;",
+            // A closure that refuses another type, and one that gives the value itself.
+            "    let text = |k: &str| p.get(k).and_then(Value::as_str).ok_or_else(|| format!(\"`{k}` must be text\"));\n    let name = text(\"name\")?;",
+            "    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());\n    let several = given(\"index\");",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    each(KEYS.iter().filter_map(|k| s(k)));",
+            // Another closure or a parameter hides the closure that gives a default.
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    {\n        let s = |k: &str| opt_text(p, k);\n        s(\"name\")?;\n    }",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    let s = |k: &str| opt_text(p, k);\n    let name = s(\"name\")?;",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or(\"A\");\n    with_texts(p, |s| s(\"name\"))",
+            // The keys whose types the interface checks for every command.
+            "    let path = p.get(\"path\").and_then(Value::as_str).map(str::to_string);",
+            "    let s = |k: &str| p.get(k).and_then(Value::as_str);\n    write(app, s(\"folder\"), s(\"dataBase64\"))",
+            // A table that pairs each command of the arm with the key.
+            "    const TEXTS: [(&str, &str); 2] = [(\"ui.open\", \"name\"), (\"ui.show\", \"name\")];\n    match id {\n        \"ui.first\" => {}\n        \"ui.open\" | \"ui.show\" if app.is_ready() => open(app, p.get(\"name\").and_then(Value::as_str)),\n        _ => Err(TEXTS.join()),\n    }",
+        ] {
+            assert_eq!(in_handler(body), 0, "{body}");
+        }
+    }
+
+    /// The code that draws reads the params of a menu row, and a row of another type is only not checked.
+    #[test]
+    fn only_the_functions_of_the_interface_that_answer_are_read() {
+        let body = "{\n    if let Some(k) = p.get(\"index\").and_then(Value::as_u64) {\n        edit(k);\n    }\n}\n";
+        for (head, hits) in [
+            ("fn edit_at(p: &Value) -> Result<(), String> ", 1),
+            ("fn edit_at(app: &mut App, p: &Value) -> Option<Result<Value, String>> ", 1),
+            ("fn edit_at<F: Fn(usize)>(edit: F, p: &Value) -> Reply ", 1),
+            ("fn edit_at(p: &Value) ", 0),
+            ("fn is_edited(p: &Value) -> bool ", 0),
+            ("fn edit_at<F>(edit: F, p: &Value) where F: Fn(u64) -> Result<(), String> ", 0),
+        ] {
+            let src = format!("{head}{body}");
+            assert_eq!(hits_in("crates/ui-egui/src/print.rs", &src).len(), hits, "{head}");
+            assert_eq!(hits_in("crates/ui-dialogs/src/panels/layers/controls.rs", &src).len(), hits, "{head}");
+            assert_eq!(hits_in(COMMAND, &src), [], "{head}");
+            assert_eq!(hits_in("crates/ui-egui/src/tests/print.rs", &src), [], "{head}");
+        }
     }
 
     #[test]

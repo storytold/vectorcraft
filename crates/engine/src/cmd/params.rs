@@ -8,9 +8,10 @@
 //! (`…settings as file.new`), or, naming none, any key (the options of the format an export picks). Objects inside a value aren't
 //! described key by key, so only the top level is checked, except in the options of an export, a
 //! save or Export for Screens: those are checked against the options of the formats the command
-//! can write, in `marks`, `bleed` and the other objects too ([`check_export_options`]); and in the
-//! objects of an array whose keys `MEMBER_KEYS` lists, such as the `items` of
-//! `object.setLiveShape` and `addon.pathtools.cornerSet`.
+//! can write, in `marks`, `bleed` and the other objects too ([`check_export_options`]); in the
+//! `options` of the commands `FLATTENING` lists, which take the flattener's option keys
+//! (`check_flattening_options`); and in the objects of an array whose keys `MEMBER_KEYS` lists, such as
+//! the `items` of `object.setLiveShape` and `addon.pathtools.cornerSet`.
 //!
 //! [`Session::execute`] answers a key the description doesn't name with a parameter error
 //! ([`check_params`]), for every caller (the app, the control channel, MCP, the CLI) and for the
@@ -869,8 +870,6 @@ pub const UNCHECKED: &[&str] = &[
     "file.newPresets.save",
     "file.place.info",
     "file.place.queue",
-    "flattener.presets.save",
-    "flattener.preview",
     "graph.design",
     "graph.setType",
     "graphicStyle.loadLibrary",
@@ -892,7 +891,6 @@ pub const UNCHECKED: &[&str] = &[
     "object.distribute",
     "object.distributeSpacing",
     "object.expand",
-    "object.flattenTransparency",
     "object.liquify",
     "object.path.splitIntoGrid",
     "object.puppetWarp",
@@ -1074,12 +1072,29 @@ fn screen_option_trees() -> Value {
     trees
 }
 
+/// The flattener's options, key by key.
+fn flattener_tree() -> Value {
+    serde_json::to_value(super::flatten::FlattenOptions::default()).unwrap_or_default()
+}
+
+/// The commands that take the flattener's options at the top level and in `options`.
+const FLATTENING: [&str; 3] = ["flattener.presets.save", "flattener.preview", "object.flattenTransparency"];
+
+/// The `options` of a command in [`FLATTENING`] have only the flattener's keys.
+fn check_flattening_options(id: &str, params: &Value) -> Result<()> {
+    if !FLATTENING.contains(&id) {
+        return Ok(());
+    }
+    let (Some(Value::Object(given)), Value::Object(tree)) = (params.get("options"), flattener_tree()) else { return Ok(()) };
+    check_option_tree(id, "options.", given, &tree)
+}
+
 /// The object options an export or save checks key by key: PDF's `marks`, `bleed` and the others,
 /// the flattener's, and SVG's `svg` with the artboard keys it may carry.
 fn option_trees() -> Value {
     let mut trees = pdf_option_tree();
     if let Some(tree) = trees.as_object_mut() {
-        tree.insert("flattener".into(), serde_json::to_value(super::flatten::FlattenOptions::default()).unwrap_or_default());
+        tree.insert("flattener".into(), flattener_tree());
         // Serialized defaults omit optional overrides such as units; the registry lists every key.
         let svg = super::fileio::FORMATS.iter().find(|f| f.id == "svg").into_iter().flat_map(|f| f.options);
         let svg = svg.filter(|o| o.name != "svg").map(|o| (o.name.to_string(), Value::Null)).collect();
@@ -1242,7 +1257,8 @@ fn check_loss_answer(id: &str, params: &Value) -> Result<()> {
 }
 
 /// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
-/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds, and
+/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds,
+/// [`check_flattening_options`] for a command that flattens transparency, and
 /// [`check_export_options`] and [`check_loss_answer`] for a save or an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
@@ -1365,6 +1381,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
+    check_flattening_options(id, params)?;
     if in_batch {
         crate::schemas::check(spec, params, false)?;
         match id {

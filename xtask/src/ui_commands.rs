@@ -5,12 +5,14 @@
 //!
 //! `cargo xtask ui-commands` writes the mirror.
 //! `cargo xtask ui-commands --check` fails when the committed file drifts.
-//! Both fail on a command whose params text cannot be read.
+//! Both fail on a command whose params text cannot be read, and on a text, also one of [`PANELS`], that names a key the
+//! code of its command never reads ([`described_keys`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::test_lint::command_params::unread;
+use crate::test_lint::described_keys;
 
 pub const SOURCE: &str = "crates/ui-egui/src/menus/ui_commands.rs";
 pub const MIRROR: &str = "crates/mcp/src/ui_catalog.rs";
@@ -44,7 +46,9 @@ pub fn generate(root: &Path) -> Result<String, String> {
     let source = std::fs::read_to_string(root.join(SOURCE)).map_err(|e| format!("{SOURCE}: {e}"))?;
     let entries = parse_ui_commands(&source)?;
     let resolved = resolve_entries(root, &entries)?;
-    check_params_texts(resolved.iter().map(|(id, _, _, params)| (id.as_str(), params.as_str())))?;
+    let texts = || resolved.iter().map(|(id, _, _, params)| (id.as_str(), params.as_str()));
+    check_params_texts(texts())?;
+    described_keys::check(root, texts())?;
     rustfmt_source(root, &render_mirror(&resolved))
 }
 

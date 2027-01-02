@@ -89,7 +89,7 @@ pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
 }
 
 /// An optional `{key?: [x, y]}` param: none when it is omitted or null.
-fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> {
+pub(crate) fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_array().map(Vec::as_slice) {
@@ -1084,7 +1084,9 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "window.arrange.tile" => crate::canvas::tile(app, p),
         "window.arrange.floatInWindow" => crate::doc_windows::float_in_window(app, p),
         "window.arrange.floatAllInWindows" => crate::doc_windows::float_all(app),
-        "window.arrange.consolidateAllWindows" if p.get("index").is_some_and(|i| !i.is_null()) => crate::doc_windows::dock(app, p),
+        "window.arrange.consolidateAllWindows" if ["index", "view"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) => {
+            crate::doc_windows::dock(app, p)
+        }
         "window.arrange.consolidateAllWindows" => crate::canvas::consolidate(app),
         "window.nextDocument" => crate::chrome::step_document(app, true),
         "window.previousDocument" => crate::chrome::step_document(app, false),

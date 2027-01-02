@@ -1890,21 +1890,26 @@ also restores those steps. Accepting a group with edits replaces the previous Re
 When a `command.batch` step cancels a group begun before the batch and a later step fails, the group
 is open again with its edits, and the session's journal again holds the commands that made them.
 
-An undo group can name its owner. `edit.undoGroup.begin {owner: "a name you make up"}` returns `{began}`, and
-`edit.undoGroup.end {owner}` returns `{ended}` and closes only the group that was begun with that name. A begin with an
+An undo group can name its owner. `edit.undoGroup.begin {owner: "a name you make up"}` returns `{began: true, number}`, and
+`edit.undoGroup.end {owner}` returns `{ended}` and closes only the group that was begun with that name. An end that closed
+something also returns `closed`, the numbers of the groups and steps that it closed. An end without an owner returns only
+`{closed}`, an empty list when nothing was open. A begin with an
 owner opens no group and returns `{began: false, joined}` while a group is open, and while the person is making a step in
 the active document that the edits would join, such as a number being dragged in the Transform panel. The edits then belong
-to that group or step, and `joined` is its number. The number stays the same until the group or step ends.
+to that group or step, and `joined` is its number. The number stays the same until the group or step ends. When the group
+began in another document and the active one was open before it, the group takes the edits of the active document too from
+then on, and the reply has `added: true`.
 `edit.undoGroup.begin {joined: n}`, with that number and without `label` and `owner`, begins nothing and returns
 `{began: false, open}`: `open` says whether that group or step is still open, whichever document is active by then.
-Typing, a drag with a tool other than the Quick Pen, the preview of a dialog and a field of the Character panel are no
-such steps: the edits do not join them, and the begin opens a group. An end with an owner leaves the open group open when
+Typing, a drag with a tool, the preview of a dialog and a field of the Character panel are no
+such steps: the edits do not join them, and the begin opens a group. The path that the Quick Pen draws is such a step, and
+the begin opens none while it is drawn. An end with an owner leaves the open group open when
 that group has another owner or none, and it leaves a step that the person is making open. A second
 begin with the owner of the open group returns `{began: false, joined}` too, and the next end with that owner closes the group.
 A begin without an owner joins an open group, which keeps its owner. A group holds every edit made in its documents while it is open, also those of the person and of other clients. A step that the person is
 making in another document goes on when a group with an owner ends. The desktop and web apps close a group that has an
-owner, and keep its edits as one undo step, when a control request begins a group for another owner after 10 seconds
-without a control request, and once they were idle for 60 seconds. They are not idle while a control request runs or
+owner, and keep its edits as one undo step, when a control request begins a group for another owner after they were idle
+for 10 seconds, and once they were idle for 60 seconds. They are not idle while a control request runs or
 waits for its answer, while keys or pointer moves that a request queued wait for the window to take them, while a script or
 a plug-in runs, such as a script that waits for the answer to its dialog or a
 filter that computes in the background, or while the person drags a value in a step of the group: the group then stays
@@ -2217,7 +2222,7 @@ The older names below remain listed because existing workflows use them.
 |---|---|
 | `command_list` | Optional `filter` (or `query`), `menu` (a menu path substring, levels joined with ` > `), `enabled_only`, `brief` (no `params` text, `schema` or `inputSchema`); returns the command array for the backend in use (see [Command catalogue](#command-catalogue-headless-vs-remote)). A command with a parameter schema lists `schema` and `inputSchema` (see [Parameter schemas](#parameter-schemas)). `list_commands` lists the same commands; it takes `enabledOnly` and returns `{count, commands}` |
 | `command_run` | `id`, optional `params`; runs the command through the existing backend. An unknown key in `params` is an error that names it and the nearest key the command takes (`invalid parameters for `file.new`: unknown parameter `widht`; did you mean `width`?`), so a misspelt key no longer runs the command with its default (see [Parameter keys](#parameter-keys)). `run_command` runs a command the same way and takes its id as `command` |
-| `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step. The group has an owner that only this batch knows, so its end closes no other group. When a group without an owner is open already, the batch leaves it open and its edits belong to that group. When another client's group with an owner is open, the batch's edits belong to that group too. In the desktop and web apps, such a group ends before the batch begins its own when no control request ran for 10 seconds, and the batch is then an undo step of its own. When the group or step that the batch's edits joined is over before the batch is, also when another one is open by then, and no step of the batch ended it, the edits after that are not in it, and the reply has an `undoGroupError` that says so. A batch that is canceled ends its group too, also when the cancel comes while the app opens it. The app can end the group before the batch does, for example after a step that kept it busy for more than 60 seconds (see [Protocol](#protocol)): the edits after that are not in the batch's undo step, and the reply has an `undoGroupError` that says so. When the end does not reach the app, `undoGroupError` has the reason, and the app ends the group by itself. The reply keeps the results in both cases; failures and `undoGroupError` set `isError`. In an app of an older version, whose undo groups take no owner, the group has none. When the reply to its begin or its end is lost there, the error says that the group may still be open, and it stays open until `edit.undoGroup.end` runs. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
+| `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step. The group has an owner that only this batch knows, so its end closes no other group. When a group without an owner is open already, the batch leaves it open and its edits belong to that group. When another client's group with an owner is open, the batch's edits belong to that group too. In the desktop and web apps, such a group ends before the batch begins its own when the app was idle for 10 seconds, and the batch is then an undo step of its own. The app is not idle while a request, a script or a plug-in runs, or while the person drags a value in that group: the batch then joins the group, and an undo takes back the batch and the other edits of the group together. When the group or step that the batch's edits joined is over before the batch is, also when another one is open by then, and no step of the batch ended it, the edits after that are not in it, and the reply has an `undoGroupError` that says so. A batch that is canceled ends its group too, also when the cancel comes while the app opens it. The app can end the group before the batch does, for example after a step that kept it busy for more than 60 seconds (see [Protocol](#protocol)): the edits after that are not in the batch's undo step, and the reply has an `undoGroupError` that says so. When the end does not reach the app, `undoGroupError` has the reason, and the app ends the group by itself. The reply keeps the results in both cases; failures and `undoGroupError` set `isError`. In an app of an older version, whose undo groups take no owner, the group has none. When the reply to its begin or its end is lost there, the error says that the group may still be open, and it stays open until `edit.undoGroup.end` runs. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
 | `list_documents` | No arguments. Returns `{documents: [{index, title, dirty}], activeIndex}` in the current session's tab order, using zero-based indices for `document.activate`. Titles are the displayed tab titles, not file paths. The list is empty and `activeIndex` is null when no documents are open. Read-only and available headless or connected to the desktop. Also available through the `document.list` command |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
 | `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
@@ -5704,7 +5709,9 @@ plug-in's manifest defines the types of its parameters. The same types are read 
 (`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
 
 Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
-(`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
+(`artboardLayout: {…}`) are the command's to read. Another exception is `options` in `object.flattenTransparency`,
+`flattener.preview` and `flattener.presets.save`, which takes only the flattener's option keys: another key is refused
+with its path (`options.balnce`). A third is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
 the effect doesn't take, or a value of another type than the effect reads (a string for a number, a number for a
 switch), is refused the same way:
@@ -5827,11 +5834,20 @@ The values of the app's own commands are not checked against their descriptions,
 `ui.graphicStyleOptions` (`name`),
 `ui.printPresetDialog` and `ui.pdfPresetDialog` (`name`, `preset`), `ui.printPresetsDialog`, `ui.pdfPresetsDialog`,
 `ui.flattenerPresetsDialog`, `ui.tracingPresetsDialog` and `ui.perspectivePresetsDialog` (`selected`),
-`ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
+`ui.batchDialog` (`set`, `action`), `file.exportSelection` (`multiple`), `window.arrange.floatInWindow` (`index`,
+`view`, `at`), `window.arrange.consolidateAllWindows` (`index`, `view`),
+`window.workspace`, `window.workspace.new`, `window.workspace.delete` and `window.workspace.export` (`name`),
+`window.workspace.rename` (`name`, `to`), `print.printerOptions` (`printer`), `attributes.openUrl` (`url`),
+`docInfo.save` (`selectionOnly`, `category`), `ui.docInfo.category` (`category`), `ui.paragraph.show` (`option`),
+`ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`colors`, and each color in it), `ui.colorPicker` (`stroke`),
+`ui.shortcutImportDialog` (`name`), `effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
+`ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So do
+`app.export` for its `format` and `engine.execute` for its `command`, also in the headless session, and so do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
 calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s
-`count` and `steps` and a pointer packet's or event's `backquote` refuse null, and a pointer event other than `leave`
+`count` and `steps`, the `path` of `window.workspace.import` and `window.workspace.export` and a pointer packet's or
+event's `backquote` refuse null, and a pointer event other than `leave`
 needs its `x` and `y`. A pointer event's `pressure`,
 `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. The `mods`
 of a pointer packet or event take only `shift`, `alt`, `cmd`, `ctrl` and `space`, and those of `press_key` only the first
@@ -15547,7 +15563,8 @@ visible sublayer that is a template or prints differently from the layer, leaves
 sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
+override it, at the top level or in `options`. A key that the command doesn't take is an error in both places, and
+nothing changes. With `antiAlias` off, as in `high`, the areas that become images get hard
 edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
 with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
 opacity mask still gets a hard edge. When a
@@ -17396,7 +17413,8 @@ above covers Perceptual gradients and gradients mixed around the hue wheel.
 
 `flattener.presets.list` lists the built-in presets (High, Medium and Low Resolution, `builtIn: true`) and the saved
 ones, each with its `options`. `flattener.presets.save {name?, newName?, preset?, …options}` creates or changes a saved
-preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change);
+preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change). Its options
+are the option keys of `object.flattenTransparency`, at the top level or in `options`, and any other key is an error.
 `flattener.presets.delete {name}` deletes one. `flattener.presets.export {names?, path?}` writes them as a
 `.vcflattener` JSON file (without `path` it returns `data`), and `flattener.presets.import {path? | data? |
 dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). Saved presets live with
@@ -22831,8 +22849,8 @@ rotation, artboard and Outline or Preview, makes it the current window and retur
 Each view has a tab of its own; while a document has more than one view, its tabs and windows show the view's number
 after the name ("Name:2"). It opens in a floating window when the view it came from is in one. With no document open
 it fails with "no document open". The Arrange commands treat each view as a window: `floatInWindow` and
-`consolidateAllWindows` take `view` beside `index` (the document's current view without it), and Tile and Cascade
-count views. `file.close` without an `index` closes the current view, and the document's last view closes the document;
+`consolidateAllWindows` take `view` beside `index` (the document's current view without it; a `view` without an `index`
+is an error), and Tile and Cascade count views. `file.close` without an `index` closes the current view, and the document's last view closes the document;
 with an `index` it closes the document and all its views. `window.nextDocument` and `window.previousDocument` step
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's

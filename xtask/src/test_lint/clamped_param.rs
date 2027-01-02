@@ -4,12 +4,12 @@
 //! command answers that all went well. `number_in` and `in_range` give an error that names the param and
 //! its range, and `number_at_least` and `at_least` one that names its least value.
 //!
-//! In the code of the engine's commands that ships, the rule reports a method of [`LIMITS`] on a number
-//! that comes from a reader of [`READERS`] or from `get`, called with the params (`p` or `params`) and a
-//! literal key. It follows the methods of [`KEEPS_VALUE`], a `?`, arithmetic inside parentheses
-//! (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that limits its own parameter
-//! (`.map(|v| v.max(0.0))`), unless the closure gave the parameter another number or checked it with a
-//! function of [`CHECKS`] before. A param that is read for the value of a call, as in
+//! In the shipped code of the engine's commands, of the interface and of the MCP server ([`COMMANDS`]), the
+//! rule reports a method of [`LIMITS`] on a number that comes from a reader of [`READERS`] or from `get`,
+//! called with the params (`p` or `params`) and a literal key. It follows the methods of [`KEEPS_VALUE`], a
+//! `?`, arithmetic inside parentheses (`(number_or(…)? / 100.0).clamp(0.0, 1.0)`), and a closure that
+//! limits its own parameter (`.map(|v| v.max(0.0))`), unless the closure gave the parameter another number
+//! or checked it with a function of [`CHECKS`] before. A param that is read for the value of a call, as in
 //! `unwrap_or(number_or(…)?)` or `unwrap_or_else(|| { number_or(…) })`, is followed into the methods after
 //! that call. After a closure that gives a number of its own (`.map(|_| 0.5)`) or makes another value from
 //! its parameter (`.map(|list| list.len())`), the rule stops.
@@ -25,11 +25,13 @@ use super::{
     skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
-/// Where the engine's commands read their params.
-const COMMANDS: [&str; 2] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs"];
+/// Where the engine's commands, those of the interface and the methods of the MCP server read their params.
+const COMMANDS: [&str; 5] =
+    ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs", "crates/mcp/src/", "crates/ui-dialogs/src/", "crates/ui-egui/src/"];
 
 /// The functions that give the number of a key, called with the params and the key first.
-const READERS: [&str; 8] = ["count_or", "f64_or", "f64_req", "given", "length_given", "number_given", "number_or", "whole_or"];
+const READERS: [&str; 11] =
+    ["count_or", "f64_or", "f64_req", "given", "length_given", "number_given", "number_or", "opt", "opt_index", "opt_number", "whole_or"];
 
 /// The methods that move a number into a range, or to one end of it.
 const LIMITS: [&str; 3] = ["clamp", "max", "min"];
@@ -764,9 +766,32 @@ mod tests {
     #[test]
     fn only_the_shipped_code_of_the_commands_is_read() {
         let src = "fn f(p: &Value) -> f64 {\n    f64_or(p, \"t\", 0.5).clamp(0.0, 1.0)\n}\n";
-        assert_eq!(hits_in(COMMAND, src).len(), 1);
-        assert_eq!(hits_in("crates/tools/src/shape.rs", src).len(), 0);
+        for path in
+            [COMMAND, "crates/engine/src/cmd.rs", "crates/mcp/src/headless.rs", "crates/ui-dialogs/src/form.rs", "crates/ui-egui/src/print.rs"]
+        {
+            assert_eq!(hits_in(path, src).len(), 1, "{path}");
+        }
+        for path in ["crates/tools/src/shape.rs", "crates/mcp/tests/tools.rs", "crates/ui-egui/src/tests/print.rs"] {
+            assert_eq!(hits_in(path, src).len(), 0, "{path}");
+        }
         assert_eq!(hits_in(COMMAND, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")).len(), 0);
+    }
+
+    #[test]
+    fn a_param_that_the_interface_or_the_server_limits_is_reported() {
+        let hits = |path: &str, body: &str| hits_in(path, &format!("fn shot(p: &Value) -> Result<f64, String> {{\n    {body}\n}}\n")).len();
+        for (path, body) in [
+            ("crates/mcp/src/headless.rs", "let scale = opt(p, \"scale\", Value::as_f64, \"a number\")?.unwrap_or(1.0).clamp(0.01, 16.0);"),
+            ("crates/ui-egui/src/print.rs", "let copies = opt_index(p, \"copies\")?.map(|n| n.max(1));"),
+            ("crates/ui-egui/src/print.rs", "let angle = crate::menus::opt_number(p, \"angle\")?.map(|a| a.min(90.0));"),
+        ] {
+            assert_eq!(hits(path, body), 1, "{body}");
+            // The same value without the limit.
+            let limits = [".clamp(0.01, 16.0)", ".map(|n| n.max(1))", ".map(|a| a.min(90.0))"];
+            let plain = limits.iter().fold(body.to_owned(), |body, limit| body.replace(limit, ""));
+            assert_ne!(plain, body);
+            assert_eq!(hits(path, &plain), 0, "{plain}");
+        }
     }
 
     #[test]

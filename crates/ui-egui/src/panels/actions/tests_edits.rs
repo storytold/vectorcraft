@@ -448,6 +448,8 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
         (json!({"set": 1}), "name is empty"),
         (json!({"set": 1, "name": "A", "key": 16}), "no such function key"),
         (json!({"set": 1, "name": "A", "key": "F5"}), "no such function key"),
+        (json!({"set": 1, "name": "A", "key": 5, "cmd": "yes"}), "`cmd` must be true or false"),
+        (json!({"set": 1, "name": "A", "shift": 1}), "`shift` must be true or false"),
         (json!({"set": 1, "name": "A", "color": "pink"}), "no such color"),
     ] {
         assert_eq!(app.run(NEW_ACTION, p.clone()).unwrap_err(), want, "{p}");
@@ -544,9 +546,13 @@ fn action_options_sets_the_function_key_and_color_and_keeps_the_steps() {
         (json!({"set": 1, "action": 1, "name": " "}), "name is empty"),
         (json!({"set": 1, "action": 1, "color": "pink"}), "no such color"),
         (json!({"set": 1, "action": 1, "key": 99}), "no such function key"),
+        (json!({"set": 1, "action": 1, "cmd": "no"}), "`cmd` must be true or false"),
+        (json!({"set": 1, "action": 1, "key": 14, "shift": 1}), "`shift` must be true or false"),
     ] {
         assert_eq!(app.run(ACTION_OPTIONS, p.clone()).unwrap_err(), want, "{p}");
     }
+    app.run(ACTION_OPTIONS, json!({"set": 1, "action": 1, "cmd": null, "shift": null})).unwrap();
+    assert_eq!(key_of(&app, 1, 1), Some((14, true, false)), "a refused change and nulls keep the key");
 }
 
 /// Both Collect for Export choices insert engine steps without collecting until playback;

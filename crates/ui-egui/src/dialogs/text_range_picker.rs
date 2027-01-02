@@ -13,7 +13,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     if (params.is_null() || params.is_object())
         && params.get("color").is_none()
         && params.get("artboard").is_none_or(Value::is_null)
-        && !params.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active)
+        && !crate::menus::opt_bool(params, "stroke")?.unwrap_or(!app.session.fill_active)
     {
         selected = selected_solid_fill(app)?;
     }
@@ -143,6 +143,7 @@ mod tests {
     #[test]
     fn implicit_fill_picker_uses_the_selected_new_typing_and_keeps_its_undo() {
         let (mut app, ctx, id) = fixture();
+        app.session.fill_active = true;
         let stored = runs(&app, id).to_vec();
         app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
         select(&mut app, 9, 9);
@@ -156,6 +157,11 @@ mod tests {
         let typed = runs(&app, id).to_vec();
         assert_eq!(typed.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["AAAA ", "BBBBCC"]);
         let undo_before_typing = app.session.doc().unwrap().history.undo.len();
+
+        assert_eq!(app.run("ui.colorPicker", json!({"stroke": "no"})).unwrap_err(), "`stroke` must be true or false");
+        assert_eq!(app.session.tool_options(), pending);
+        assert_eq!(runs(&app, id), typed);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_before_typing);
 
         // An explicitly supplied color still takes precedence and does not commit the typing.
         open_fill(&mut app, json!({"stroke": false, "color": "#205ea0"}), "#205ea0");

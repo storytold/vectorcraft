@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Transparency Flattener Preset",
             [],
             None,
-            "{name?: (default: a new \"Flattener Preset N\"), newName?: rename it, preset?: the preset to start from (default: the saved preset `name`, else medium), …options (the flattener preset keys of object.flattenTransparency, at the top level or in `options`)} create or change a saved preset (built-in ones can't change) → {name, options, created}",
+            "{name?: (default: a new \"Flattener Preset N\"), newName?: rename it, preset?: the preset to start from (default: the saved preset `name`, else medium), balance?, lineArtPpi?, gradientPpi?, textToOutlines?, strokesToOutlines?, clipComplexRegions?, antiAlias?, preserveAlpha?, preserveOverprints? (each as in object.flattenTransparency), options?: {the same keys}} create or change a saved preset (built-in ones can't change) → {name, options, created}",
             always,
             presets_save
         ),
