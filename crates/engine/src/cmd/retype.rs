@@ -18,7 +18,9 @@
 //! With a `tolerance`, a shape that matches no glyph exactly may still nearly match one: another
 //! version of the font, or the outline simplified or built another way
 //! ([`RetypeIndex::near_matches`]); the glyphs beside it tell which one it is when it fits several
-//! ([`reading`]), and each line reports how closely its glyphs fit. A compound path
+//! ([`reading`]), and each line reports how closely its glyphs fit. Letters that a font draws alike in
+//! several scripts take the script of the letters beside them ([`alike`]), and a sign drawn like a common one
+//! takes its place by where it puts the glyphs beside it ([`signs`]). A compound path
 //! holding several glyphs (a word outlined as one path) is split into its glyphs
 //! ([`vectorcraft_text::retype::clusters`]), and becomes type only when every one of them does.
 //! The tolerance, the score and the splitting rules are VectorCraft's own. Letters united into one
@@ -38,13 +40,13 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject, TextRun};
-use vectorcraft_text::retype::{GlyphMatch, MAX_CANDIDATES, MAX_NEAR_KEYS, NEAR_SHAPE_WORK, NearKey, RetypeIndex, Script, near_key};
+use vectorcraft_text::retype::{GlyphMatch, MAX_CANDIDATES, MAX_NEAR_KEYS, NEAR_SHAPE_WORK, NearKey, RetypeIndex, Script, character_order, near_key};
 use vectorcraft_text::{FontDb, TextLayout};
 
 use super::edit::selected_roots;
 use super::textwrap::MAX_WRAP_WORK;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selected_path};
-use reading::{Choice, Part, Reading, Scripts, Votes};
+use reading::{Choice, Fit, Others, Part, Reading, Scripts, Votes};
 
 /// At most this many shapes are compared.
 const MAX_PIECES: usize = 2048;
@@ -70,6 +72,8 @@ fn has_retypable(s: &Session) -> std::result::Result<(), String> {
     has_selected_path(s).or_else(|e| super::menucmds::has_image(s).map_err(|_| e))
 }
 
+#[path = "retype_alike.rs"]
+mod alike;
 #[path = "retype_fonts.rs"]
 pub(super) mod fonts;
 #[path = "retype_image.rs"]
@@ -84,6 +88,8 @@ mod outside;
 mod reading;
 #[path = "retype_scan.rs"]
 pub(super) mod scan;
+#[path = "retype_signs.rs"]
+mod signs;
 #[path = "retype_similar.rs"]
 pub(super) mod similar;
 #[path = "retype_touching.rs"]
@@ -323,6 +329,8 @@ struct Line {
     first_cands: Vec<GlyphMatch>,
     text: String,
     face: Arc<vectorcraft_text::FontFace>,
+    /// What the size, turn and start of the line, in the next three fields, come from.
+    fit: Fit,
     scale: f64,
     angle: f64,
     origin: Point,
@@ -344,7 +352,7 @@ impl Line {
     }
 
     /// The slack glyph `m` of this line is allowed: [`Self::slack`] when `m` or the line's first
-    /// glyph, whose size and turn the line takes, is a near match, else 0.
+    /// glyph is a near match, else 0.
     fn slack_for(&self, m: &GlyphMatch) -> f64 {
         if m.exact && self.matches.first().is_none_or(|f| f.exact) { 0.0 } else { self.slack }
     }
@@ -438,6 +446,38 @@ impl Line {
         self.push_joined(id, m, None);
     }
 
+    /// Gives the line the size, turn and start of `fit`.
+    fn set_fit(&mut self, fit: Fit) {
+        let pose = fit.pose();
+        (self.fit, self.scale, self.angle, self.origin) = (fit, pose.scale, pose.angle, pose.origin);
+    }
+
+    /// Takes the size, turn, start and end of the line from its glyphs.
+    fn refit(&mut self) {
+        if let Some(fit) = Fit::of(&self.matches) {
+            self.set_fit(fit);
+        }
+        if let Some(m) = self.matches.last() {
+            self.end = m.origin + self.dir() * (m.face.advance(m.gid) * m.scale);
+        }
+    }
+
+    /// The first `e` glyphs of the line as they are set on the whole line: at its size and turn and on its
+    /// baseline.
+    fn window(&self, e: usize) -> Option<Line> {
+        let mut part = self.part(0, e)?;
+        part.set_fit(self.fit);
+        Some(part)
+    }
+
+    /// The gap from `end`, where the advance of a glyph ends, to glyph `m` past the tracking, in spaces.
+    /// Each space takes the tracking too.
+    fn gap_in_spaces(&self, end: Point, m: &GlyphMatch) -> f64 {
+        let tr = self.tracking_pt();
+        let space = space_advance(&self.face) * self.scale + tr;
+        if space.abs() > 1e-9 { ((m.origin - end).dot(self.dir()) - tr) / space } else { 0.0 }
+    }
+
     /// For each of `ms`'s glyphs, the distance along the line to the next when untracked type sets
     /// them with no spaces (their advances and pair kerning), and when it sets one space between
     /// them (the glyph's own advance plus a space where type draws no such layout), taking the
@@ -484,14 +524,13 @@ impl Line {
         // Without `steps`, a gap, past the tracking, wider than half a space before the glyph is
         // spaces the outlines left no shape for. Each space takes the tracking too.
         let dir = self.dir();
-        let tr = self.tracking_pt();
-        let gap = (m.origin - self.end).dot(dir) - tr;
-        // Tracking tighter than a space's width gives each space a negative advance.
-        let face_space = space_advance(&self.face) * self.scale;
-        let space = face_space + tr;
-        let spaces = if space.abs() > 1e-9 { gap / space } else { 0.0 };
+        let spaces = self.gap_in_spaces(self.end, m);
         let n = match steps {
             Some((joined, apart)) => {
+                let tr = self.tracking_pt();
+                // Tracking tighter than a space's width gives each space a negative advance.
+                let face_space = space_advance(&self.face) * self.scale;
+                let space = face_space + tr;
                 let d = (m.origin - self.matches.last().map_or(self.origin, |p| p.origin)).dot(dir);
                 // How far `n` spaces set the glyph from where the outlines put it: the pair with one
                 // space between them is `apart`, and each further space adds a space and the tracking.
@@ -510,14 +549,14 @@ impl Line {
                 let margin = self.matches.last().map_or(0.0, |p| self.space_margin(p, m));
                 if (d - joined - tr).abs() <= spaced_err(best) + margin { 0 } else { best }
             }
-            None if spaces.is_finite() && spaces > 0.5 => (spaces.round() as usize).clamp(1, 64),
-            None => 0,
+            None => whole_spaces(spaces),
         };
         self.text.extend(std::iter::repeat_n(' ', n));
         self.text.push(m.ch);
         self.pieces.push(id);
         self.matches.push(m.clone());
-        self.end = m.origin + dir * (m.face.advance(m.gid) * m.scale);
+        self.set_fit(self.fit.with(m));
+        self.end = m.origin + self.dir() * (m.face.advance(m.gid) * m.scale);
     }
 
     /// The line of this one's glyphs `from..to`, with its group, paint, transparency, tracking and
@@ -548,8 +587,7 @@ impl Line {
         let mut l = self.respaced(from, to.min(from.saturating_add(1)), self.tracking)?;
         l.pieces = self.pieces.get(from..to)?.to_vec();
         l.matches = self.matches.get(from..to)?.to_vec();
-        let last = l.matches.last()?;
-        l.end = last.origin + l.dir() * (last.face.advance(last.gid) * last.scale);
+        l.refit();
         l.text = text;
         Some(l)
     }
@@ -567,6 +605,7 @@ impl Line {
             first_cands: vec![],
             text: m.ch.to_string(),
             face: m.face.clone(),
+            fit: Fit::new(m),
             scale: m.scale,
             angle: m.angle,
             origin: m.origin,
@@ -972,14 +1011,13 @@ fn part_key(id: NodeId, m: &GlyphMatch) -> PartKey {
 
 /// `lines` checked against their own layout: a line splits where its type stops drawing the
 /// outlines, and a glyph its type cannot draw even on its own stays an outline (`unmatched`).
-/// `spacing` holds, for a part of a shape read as a combining mark, the other character that part
-/// is. The glyphs laid out are bounded by a multiple of the number of glyphs.
-fn verified(
-    lines: Vec<Line>,
-    system_layout: bool,
-    spacing: &std::collections::HashMap<PartKey, GlyphMatch>,
-    unmatched: &mut Vec<NodeId>,
-) -> Vec<Line> {
+/// `others` holds, for a part of a shape read as a combining mark, the other character that part
+/// is, and the signs that a part can be in place of its glyph: where type stops drawing the outlines, such a
+/// sign is tried before the line splits ([`signs::go_on`]). The glyphs laid out are bounded by a multiple of
+/// the number of glyphs.
+fn verified(lines: Vec<Line>, system_layout: bool, others: &Others, unmatched: &mut Vec<NodeId>) -> Vec<Line> {
+    // Trying other signs has a budget of its own too.
+    let mut sign_budget = signs::budget(&lines);
     // Glyphs laid out in all, at most: past it, the glyphs left unchecked stay outlines.
     let mut budget = lines.iter().map(|l| l.pieces.len()).sum::<usize>().saturating_mul(16).saturating_add(256);
     // Measuring the tracking of the glyphs after a split has a budget of its own, so it cannot
@@ -993,15 +1031,15 @@ fn verified(
         lines.iter().map(|l| l.text.chars().count().saturating_add(l.pieces.len().saturating_mul(394))).fold(budget, usize::saturating_add);
     let mut todo: std::collections::VecDeque<Line> = lines.into();
     let mut out = vec![];
-    while let Some(l) = todo.pop_front() {
+    while let Some(mut l) = todo.pop_front() {
         let n = l.pieces.len();
         // A combining mark goes with the character before it: a mark that a split left first on
-        // a line becomes the other character its shape is (`spacing`), alone on a line, or else
+        // a line becomes the other character its shape is ([`Others::spacing`]), alone on a line, or else
         // stays an outline, and the line goes on from the glyph after it ([`new_line`] starts no
         // line with one).
         if l.matches.first().is_some_and(|m| vectorcraft_text::retype::is_combining_mark(m.ch)) {
             let first = l.pieces.first().copied();
-            let alone = first.zip(l.matches.first()).and_then(|(id, mark)| spacing.get(&part_key(id, mark)).map(|m| reposed(&l, id, m)));
+            let alone = first.zip(l.matches.first()).and_then(|(id, mark)| others.spacing.get(&part_key(id, mark)).map(|m| reposed(&l, id, m)));
             if alone.is_none() {
                 unmatched.extend(first);
             }
@@ -1039,17 +1077,18 @@ fn verified(
         let mut w = 8usize;
         loop {
             let e = n.min(w);
-            let Some(part) = l.part(0, e) else { break };
+            let Some(part) = l.window(e) else { break };
             let Some(left) = budget.checked_sub(e) else {
                 // Unchecked glyphs stay outlines.
                 unmatched.extend(l.pieces.iter().copied());
                 break;
             };
             budget = left;
-            match part.first_mismatch(&part.probe(system_layout)) {
+            let miss = part.first_mismatch(&part.probe(system_layout));
+            match signs::go_on(&mut l, e, miss, &others.signs, system_layout, &mut sign_budget) {
                 // The whole line is drawn as it was: one object.
                 None if e == n => {
-                    out.push(part);
+                    out.extend(l.window(n));
                     break;
                 }
                 None => w = w.saturating_mul(2),
@@ -1522,6 +1561,17 @@ impl FrontParts for std::collections::VecDeque<Line> {
     }
 }
 
+/// How many spaces a gap as wide as `spaces` of them is read as: none when it is at most half a space wide.
+fn whole_spaces(spaces: f64) -> usize {
+    if spaces.is_finite() && spaces > 0.5 { (spaces.round() as usize).clamp(1, 64) } else { 0 }
+}
+
+/// Does type draw as many glyphs of line `l`, from its start, in their places as it draws of line `other`?
+fn draws_as_far(l: &Line, other: &Line, system_layout: bool) -> bool {
+    let reach = |l: &Line| l.first_mismatch(&l.probe(system_layout)).unwrap_or(l.matches.len());
+    reach(l) >= reach(other)
+}
+
 fn space_advance(face: &vectorcraft_text::FontFace) -> f64 {
     face.mapped_chars().iter().find(|(c, _)| *c == ' ').map(|(_, g)| face.advance(*g)).unwrap_or(0.0)
 }
@@ -1571,6 +1621,7 @@ fn reposed(l: &Line, id: NodeId, m: &GlyphMatch) -> Line {
         first_cands: l.first_cands.clone(),
         text: m.ch.to_string(),
         face: m.face.clone(),
+        fit: Fit::new(m),
         scale: m.scale,
         angle: m.angle,
         origin: m.origin,
@@ -1596,6 +1647,7 @@ fn new_line(pc: &Piece, m: &GlyphMatch, cands: Vec<GlyphMatch>, slack: f64) -> L
         first_cands: cands,
         text: m.ch.to_string(),
         face: m.face.clone(),
+        fit: Fit::new(m),
         scale: m.scale,
         angle: m.angle,
         origin: m.origin,
@@ -1693,6 +1745,31 @@ fn lone_pieces(lines: &[Line], united: &std::collections::HashSet<NodeId>, slack
         }
     }
     lone
+}
+
+/// Adds to the shapes beside each of the `lone` glyphs those next to it on the line that it stands beside in a word, on
+/// either side. `beside` holds the places in `lines` of the lines that stand so beside the one before them
+/// ([`reading::Reading::beside`]).
+fn add_neighbors(lone: &mut std::collections::HashMap<NodeId, Vec<Vec<NodeId>>>, lines: &[Line], beside: &[usize]) {
+    for k in beside {
+        let Some((a, b)) = k.checked_sub(1).and_then(|k| lines.get(k)).zip(lines.get(*k)) else { continue };
+        // The glyphs of both lines in the order they stand in: either line can lie on both sides of the other.
+        let along = |l: &Line| l.matches.iter().zip(&l.pieces).map(|(m, id)| ((m.origin - a.origin).dot(a.dir()), *id)).collect::<Vec<_>>();
+        let of_lines = [along(a), along(b)].into_iter().enumerate();
+        let mut glyphs: Vec<(f64, usize, NodeId)> = of_lines.flat_map(|(line, of)| of.into_iter().map(move |(at, id)| (at, line, id))).collect();
+        glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in glyphs.windows(2) {
+            let [(_, of_left, left), (_, of_right, right)] = pair else { continue };
+            if of_left == of_right {
+                continue;
+            }
+            for (id, neighbor) in [(left, right), (right, left)] {
+                for of_glyph in lone.get_mut(id).into_iter().flatten() {
+                    of_glyph.push(*neighbor);
+                }
+            }
+        }
+    }
 }
 
 /// Takes the lines numbered in `dropped` out of `lines`, their shapes being `unmatched` then.
@@ -2311,7 +2388,7 @@ fn apply_retry(parts: &mut Vec<Vec<GlyphMatch>>, matched: Vec<Vec<GlyphMatch>>, 
 
 /// Puts the exact fits of `ms` first, and both kinds in the order [`RetypeIndex::near_matches`] gives:
 /// the upright glyphs first, then the closest, then by face, here in the order the faces come in `ms`,
-/// and by character.
+/// and by character ([`character_order`]).
 fn sort_near(ms: &mut [GlyphMatch]) {
     let mut places: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for m in ms.iter() {
@@ -2321,7 +2398,7 @@ fn sort_near(ms: &mut [GlyphMatch]) {
     let place = |m: &GlyphMatch| places.get(&m.face.id()).copied();
     ms.sort_by(|a, b| {
         let kind = b.exact.cmp(&a.exact).then(a.is_turned().cmp(&b.is_turned()));
-        kind.then(a.residual.total_cmp(&b.residual)).then(place(a).cmp(&place(b))).then(a.ch.cmp(&b.ch))
+        kind.then(a.residual.total_cmp(&b.residual)).then(place(a).cmp(&place(b))).then_with(|| character_order(a.ch, b.ch))
     });
 }
 
@@ -3240,15 +3317,21 @@ impl Matched {
             }
         }
         reading.end_line();
-        let Reading { lines, mut unmatched, truncated: cut_short, held, .. } = reading;
+        reading.in_better_fonts(system_layout);
+        let Reading { mut lines, beside, mut unmatched, truncated: cut_short, held, .. } = reading;
         truncated |= cut_short;
+        alike::respell(&mut lines, system_layout);
+        let mut sign_budget = signs::budget(&lines);
+        let lines: Vec<Line> = lines.into_iter().map(|l| signs::read(l, &held.others.signs, system_layout, &mut sign_budget)).collect();
         // A lone one-contour glyph (a period, a hyphen, a bullet) is too plain to tell from drawn
         // art (a dot, a bar): beside other shapes, the other glyphs of a split compound path
         // included, it stays an outline. Selected on its own, it is what was asked for. Lone means
         // alone on its baseline as the outlines lie, before the layout check splits lines (tracking
-        // and manual kerning split them glyph by glyph). A letter traced from an image was asked for
-        // with the image, alone on its line or not.
-        let lone_pieces = lone_pieces(&lines, &united_pieces().map(|pc| pc.id).collect(), united_tolerance);
+        // and manual kerning split them glyph by glyph). A near-matched letter of a word is not alone
+        // either when its size and turn together start another line, as long as type is made of the word. A
+        // letter traced from an image was asked for with the image, alone on its line or not.
+        let mut lone_pieces = lone_pieces(&lines, &united_pieces().map(|pc| pc.id).collect(), united_tolerance);
+        add_neighbors(&mut lone_pieces, &lines, &beside);
         // Each line's tracking is measured with nine layouts at most: the line as read (its
         // characters), its glyphs without and with one space between them (three times its
         // glyphs) and six tracked readings of at most 64 spaces in each gap (390 times its
@@ -3257,7 +3340,7 @@ impl Matched {
             lines.iter().map(|l| l.text.chars().count().saturating_add(l.pieces.len().saturating_mul(393))).fold(256usize, usize::saturating_add);
         let mut lines: Vec<Line> = lines.into_iter().map(|l| l.tracked(system_layout, &mut budget)).collect();
         share_tracking(&mut lines, system_layout);
-        let mut lines = verified(lines, system_layout, &held.spacing, &mut unmatched);
+        let mut lines = verified(lines, system_layout, &held.others, &mut unmatched);
         let ids: Vec<_> = lines.iter().map(|l| l.pieces.clone()).collect();
         let dropped = united::painted_apart(&ids, united_pieces());
         drop_lines(&mut lines, &dropped, &mut unmatched);

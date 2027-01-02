@@ -202,7 +202,7 @@ impl Script {
 pub struct GlyphMatch {
     pub face: Arc<FontFace>,
     pub gid: u32,
-    /// The character the face's cmap maps to the glyph (the lowest, when several do).
+    /// The character the face's cmap maps to the glyph: the first by [`character_order`], when several do.
     pub ch: char,
     /// Document units per font unit: the font size is `scale` × units per em.
     pub scale: f64,
@@ -224,6 +224,9 @@ pub struct GlyphMatch {
     /// The leftover distance of the glyph's own pose: [`Self::residual`] is the least over all its
     /// poses, which orders the matches.
     pub pose_residual: f64,
+    /// The root mean square distance of the shape's points from their center, in document units: the
+    /// larger it is, the more exactly the shape tells the glyph's size and turn.
+    pub spread: f64,
 }
 
 /// Where and how a glyph lies: its size, turn and origin.
@@ -649,12 +652,14 @@ impl RetypeIndex {
                 alts: rest.iter().map(|(p, _)| *p).collect(),
                 alt_residuals: rest.iter().map(|(_, r)| *r).collect(),
                 pose_residual: *own_residual,
+                spread: first.spread,
             };
             out.push((e.face, m));
         }
         let upright = |m: &GlyphMatch| wrapped(m.angle).abs() >= 1e-3;
         out.sort_by(|a, b| {
-            upright(&a.1).cmp(&upright(&b.1)).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
+            let fit = upright(&a.1).cmp(&upright(&b.1)).then(a.1.residual.total_cmp(&b.1.residual));
+            fit.then(a.0.cmp(&b.0)).then_with(|| character_order(a.1.ch, b.1.ch))
         });
         out.into_iter().map(|(_, m)| m).collect()
     }
@@ -812,6 +817,7 @@ impl RetypeIndex {
                 alts: rest.iter().map(|(p, _)| *p).collect(),
                 alt_residuals: rest.iter().map(|(_, r)| *r).collect(),
                 pose_residual,
+                spread: s.spread,
             };
             out.push((e.face, m));
         }
@@ -819,7 +825,8 @@ impl RetypeIndex {
         // as spent.
         self.give_back_near_work(work);
         out.sort_by(|a, b| {
-            a.1.is_turned().cmp(&b.1.is_turned()).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
+            let fit = a.1.is_turned().cmp(&b.1.is_turned()).then(a.1.residual.total_cmp(&b.1.residual));
+            fit.then(a.0.cmp(&b.0)).then_with(|| character_order(a.1.ch, b.1.ch))
         });
         keep_per_face(&mut out, most);
         (out.into_iter().map(|(_, m)| m).collect(), taken - work, ranked && work > 0)
@@ -1459,18 +1466,46 @@ fn wrapped(a: f64) -> f64 {
 }
 
 /// A face's glyphs as the index looks them up: (glyph, character, [`shape_key`], contours), one per
-/// glyph under the lowest character that maps to it.
+/// glyph under the first character by [`character_order`] that maps to it.
 type FaceKeys = Arc<Vec<(u32, char, u64, u16)>>;
 
 /// How many glyph keys [`face_keys`] keeps in all (24 bytes each).
 const KEPT_KEYS: usize = 1 << 20;
 
-/// The faces' keys [`face_keys`] keeps, for the database generation they were read in.
+/// The faces' keys [`face_keys`] keeps.
 #[derive(Default)]
 struct KeptKeys {
-    generation: u64,
+    /// By the id of a database, the newest [`keys_generation`] of it that keys were asked for in.
+    generations: HashMap<u64, u64>,
     glyphs: usize,
+    /// By the id of the database, the id of the face and the script.
     faces: HashMap<(u64, u32, Option<Script>), FaceKeys>,
+}
+
+impl KeptKeys {
+    /// Takes up generation `generation` of database `db`: the keys of its faces kept in an older one go, and
+    /// those of other databases stay. Whether it is the newest: keys worked out in an older one are not kept.
+    fn take_up(&mut self, db: u64, generation: u64) -> bool {
+        let newest = self.generations.get(&db).copied();
+        if newest.is_none_or(|newest| newest < generation) {
+            self.let_go(|of| of == db);
+            self.generations.insert(db, generation);
+        }
+        newest.is_none_or(|newest| newest <= generation)
+    }
+
+    /// Lets the keys go of the databases whose ids `of` picks.
+    fn let_go(&mut self, of: impl Fn(u64) -> bool) {
+        self.generations.retain(|db, _| !of(*db));
+        self.faces.retain(|(db, ..), _| !of(*db));
+        self.glyphs = self.faces.values().map(|keys| keys.len()).sum();
+    }
+}
+
+/// The number that [`KeptKeys`] holds for `db`: it grows when fonts are added or rescanned. A loan of composite
+/// fonts and a thread that does without the installed fonts change no face, and do not change it.
+fn keys_generation(db: &FontDb) -> u64 {
+    db.own_generation() & !(1 << 63)
 }
 
 fn all_kept_keys() -> &'static std::sync::Mutex<KeptKeys> {
@@ -1481,12 +1516,10 @@ fn all_kept_keys() -> &'static std::sync::Mutex<KeptKeys> {
 /// The keys [`face_keys`] keeps for `face`, those of the characters of `script` alone when one is given. No
 /// glyph is drawn: `None` when they are not kept.
 fn kept_face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> Option<FaceKeys> {
-    let generation = db.generation();
+    let generation = keys_generation(db);
     let whole = {
         let mut k = all_kept_keys().lock().unwrap_or_else(|e| e.into_inner());
-        if k.generation != generation {
-            *k = KeptKeys { generation, ..Default::default() };
-        }
+        k.take_up(db.id(), generation);
         if let Some(keys) = k.faces.get(&(db.id(), face.id(), script)) {
             return Some(keys.clone());
         }
@@ -1499,19 +1532,20 @@ fn kept_face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> Optio
 /// [`FaceKeys`] of `face`, worked out once per face (each glyph drawn once, past the outline
 /// cache) and kept: a later Retype samples only the glyphs whose key a selected shape has. Keys
 /// already kept stay while new faces' keys would not fit, so a run over more faces than fit still
-/// finds the same ones kept the next time; they are let go when fonts are added or rescanned. With
+/// finds the same ones kept the next time; they are let go when fonts are added to their database or
+/// rescanned, and when the keys of another database would not fit beside them. With
 /// `script`, the keys of its characters alone: taken from the whole face's when those are kept, and
 /// otherwise worked out and kept by script, with no other glyph drawn.
 fn face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> FaceKeys {
     let kept = all_kept_keys();
     let at = (db.id(), face.id(), script);
-    let generation = db.generation();
+    let generation = keys_generation(db);
     if let Some(keys) = kept_face_keys(db, face, script) {
         return keys;
     }
     let keys: FaceKeys = Arc::new(drawn_keys(db, face, script).map(|(gid, ch, key, count, _)| (gid, ch, key, count)).collect());
     let mut k = kept.lock().unwrap_or_else(|e| e.into_inner());
-    if k.generation != generation {
+    if !k.take_up(db.id(), generation) {
         return keys;
     }
     // Another Retype may have worked them out meanwhile: keep and charge one list.
@@ -1521,6 +1555,9 @@ fn face_keys(db: &FontDb, face: &FontFace, script: Option<Script>) -> FaceKeys {
     // The whole face's keys hold each script's, so theirs make room for them.
     let parts: Vec<_> = if script.is_none() { [Script::Roman, Script::Japanese].map(|s| (db.id(), face.id(), Some(s))).to_vec() } else { vec![] };
     let freed: usize = parts.iter().filter_map(|p| k.faces.get(p)).map(|part| part.len()).sum();
+    if k.glyphs.saturating_sub(freed) + keys.len() > KEPT_KEYS {
+        k.let_go(|of| of != db.id());
+    }
     let others = k.glyphs.saturating_sub(freed);
     if others + keys.len() <= KEPT_KEYS {
         for part in &parts {
@@ -1542,16 +1579,38 @@ pub fn glyphs_of_several_contours(db: &FontDb, face: &FontFace, script: Option<S
     }
 }
 
-/// The glyphs of `face` that are matched, under the lowest character that maps to each: its
-/// encoded characters (the first [`MAX_GLYPHS_PER_FACE`]) less spaces, controls and
+/// Is `c` a Han character that Unicode encodes a second time: a radical (the CJK radicals and the
+/// Kangxi radicals), or a compatibility ideograph that normalizes to a unified one?
+fn is_second_han_form(c: char) -> bool {
+    match u32::from(c) {
+        // These twelve of the compatibility ideographs are unified ones, with no other form.
+        0xFA0E | 0xFA0F | 0xFA11 | 0xFA13 | 0xFA14 | 0xFA1F | 0xFA21 | 0xFA23 | 0xFA24 | 0xFA27..=0xFA29 => false,
+        n => matches!(n, 0x2E80..=0x2FD5 | 0xF900..=0xFAFF | 0x2F800..=0x2FA1F),
+    }
+}
+
+/// The order of characters that a font draws alike: by code point, with the Han characters that are
+/// encoded a second time ([`is_second_han_form`]) after all others. So 日 (U+65E5) comes before the
+/// Kangxi radical drawn like it (U+2F47).
+pub fn character_order(a: char, b: char) -> std::cmp::Ordering {
+    (is_second_han_form(a), a).cmp(&(is_second_han_form(b), b))
+}
+
+/// The glyphs of `face` that are matched, under the first character by [`character_order`] that maps
+/// to each: its encoded characters (the first [`MAX_GLYPHS_PER_FACE`]) less spaces, controls and
 /// [`is_shape_symbol`]s. With `script`, its characters alone.
 fn matched_glyphs(face: &FontFace, script: Option<Script>) -> Vec<(u32, char)> {
+    glyphs_of_chars(&face.mapped_chars(), script)
+}
+
+/// [`matched_glyphs`] of a face whose cmap is `mapped`.
+fn glyphs_of_chars(mapped: &[(char, u32)], script: Option<Script>) -> Vec<(u32, char)> {
     let mut by_gid: HashMap<u32, char> = HashMap::new();
-    for &(c, gid) in face.mapped_chars().iter().take(MAX_GLYPHS_PER_FACE) {
+    for &(c, gid) in mapped.iter().take(MAX_GLYPHS_PER_FACE) {
         if c.is_whitespace() || c.is_control() || is_shape_symbol(c) || script.is_some_and(|s| !s.has(c)) {
             continue;
         }
-        by_gid.entry(gid).and_modify(|e| *e = (*e).min(c)).or_insert(c);
+        by_gid.entry(gid).and_modify(|e| *e = std::cmp::min_by(*e, c, |a, b| character_order(*a, *b))).or_insert(c);
     }
     let mut gids: Vec<(u32, char)> = by_gid.into_iter().collect();
     gids.sort_unstable();
@@ -2931,6 +2990,7 @@ mod tests {
             alts: vec![Pose { scale: 1.0, angle: turn, origin: Point::ZERO }],
             alt_residuals: vec![0.010],
             pose_residual: 0.014,
+            spread: 1.0,
         };
         let seen: Vec<(f64, f64)> = m.poses().map(|p| (p.angle, p.residual)).collect();
         assert_eq!(seen, vec![(0.0, 0.014), (turn, 0.010)]);
@@ -3451,6 +3511,87 @@ mod tests {
         assert!(!Script::Japanese.reads(&db, family) && Script::Roman.reads(&db, family));
         db.add_font(crate::test_fonts::ideograph_optical_font().unwrap());
         assert!(!db.installed_family_traits(family).japanese && Script::Japanese.reads(&db, family));
+    }
+
+    #[test]
+    fn a_han_character_comes_before_its_radical_and_its_compatibility_form() {
+        // Characters in the order of their code points, and the one that a glyph of all of them is.
+        let rows: [(&[char], char); _] = [
+            (&['\u{2F47}', '\u{65E5}'], '\u{65E5}'),
+            (&['\u{2EA0}', '\u{6C11}'], '\u{6C11}'),
+            (&['\u{8C48}', '\u{F900}'], '\u{8C48}'),
+            // A unified ideograph past U+FFFF, and one among the compatibility ideographs.
+            (&['\u{F9DC}', '\u{20000}'], '\u{20000}'),
+            (&['\u{2F00}', '\u{FA0E}'], '\u{FA0E}'),
+            // Nothing but a second form, and characters of other scripts.
+            (&['\u{2F47}', '\u{2F48}'], '\u{2F47}'),
+            (&['-', '\u{2010}'], '-'),
+            (&['\u{B5}', '\u{3BC}'], '\u{B5}'),
+        ];
+        for (chars, first) in rows {
+            let mapped: Vec<(char, u32)> = chars.iter().map(|c| (*c, 7)).collect();
+            assert_eq!(glyphs_of_chars(&mapped, None), [(7, first)], "{chars:?}");
+        }
+        assert_eq!(glyphs_of_chars(&[('\u{2F47}', 7), ('\u{65E5}', 7)], Some(Script::Roman)), [], "no character of the script");
+
+        // Two glyphs drawn alike, as an exact match and as a near one.
+        let outline = letter();
+        let glyph = |ch: char| crate::FileGlyph { ch, outline: Affine::FLIP_Y * outline.clone(), advance: 1000.0 };
+        let info = crate::FileFontInfo { family: "Radical".into(), style: "Regular".into(), ..Default::default() };
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::build_file_font(&info, &[glyph('\u{2F47}'), glyph('\u{65E5}')]).unwrap()), 1);
+        let face = db.face("Radical", "Regular").unwrap();
+        let shape = Affine::scale(0.03) * db.outline_uncached(&face, face.glyph_for('\u{65E5}'));
+        let index = RetypeIndex::build_near(&db, [face], &BTreeSet::from([shape_key(&shape).unwrap()]), &[near_key(&shape).unwrap()]);
+        let chars = |found: Vec<GlyphMatch>| found.iter().map(|m| m.ch).collect::<String>();
+        assert_eq!(chars(index.all_matches(&shape)), "\u{65E5}\u{2F47}");
+        assert_eq!(chars(index.near_matches(&shape, 0.02)), "\u{65E5}\u{2F47}");
+    }
+
+    #[test]
+    fn a_match_tells_how_far_the_shape_spreads() {
+        let db = FontDb::global();
+        let face = db.face("Source Sans 3", "Regular").unwrap();
+        let spread = |ch: char, scale: f64| {
+            let shape = Affine::scale(scale) * db.outline_uncached(&face, face.glyph_for(ch));
+            let index = RetypeIndex::build_near(db, [face.clone()], &BTreeSet::from([shape_key(&shape).unwrap()]), &[near_key(&shape).unwrap()]);
+            let of = |found: Vec<GlyphMatch>| found.iter().find(|m| m.ch == ch).unwrap().spread;
+            let (exact, near) = (of(index.all_matches(&shape)), of(index.near_matches(&shape, 0.02)));
+            assert!((exact - near).abs() < exact * 0.02, "{ch}: {exact} exact, {near} near");
+            exact
+        };
+        let (small, large) = (spread('n', 0.01), spread('n', 0.03));
+        assert!((large / small - 3.0).abs() < 1e-6, "{small}, {large}");
+        // The corners of an n of 486 by 408 units lie at most half its diagonal from the center.
+        assert!((1.0..3.2).contains(&small), "{small}");
+        assert!(spread(',', 0.03) < large * 0.7, "a comma is the smaller shape");
+    }
+
+    #[test]
+    fn keys_of_faces_stay_while_an_older_reading_or_another_database_asks() {
+        let keys = |n: u32| -> FaceKeys { Arc::new((0..n).map(|gid| (gid, 'a', 0, 1)).collect()) };
+        let mut kept = KeptKeys::default();
+        assert!(kept.take_up(1, 5) && kept.take_up(2, 3));
+        for (at, n) in [((1, 7, None), 4), ((2, 7, None), 2)] {
+            kept.faces.insert(at, keys(n));
+            kept.glyphs += n as usize;
+        }
+        let held = |kept: &KeptKeys| {
+            let mut faces: Vec<u64> = kept.faces.keys().map(|(db, ..)| *db).collect();
+            faces.sort_unstable();
+            (faces, kept.glyphs)
+        };
+        // A reading begun in an older generation takes nothing away, and its own keys are not kept.
+        assert!(!kept.take_up(1, 4));
+        assert_eq!(held(&kept), (vec![1, 2], 6));
+        assert!(kept.take_up(1, 5) && kept.take_up(2, 3), "both are still the newest");
+        assert_eq!(held(&kept), (vec![1, 2], 6));
+        // A newer one lets go of the keys of its own database alone.
+        assert!(kept.take_up(1, 6));
+        assert_eq!(held(&kept), (vec![2], 2));
+        assert!(!kept.take_up(1, 5));
+        kept.let_go(|of| of != 1);
+        assert_eq!((held(&kept), kept.generations.get(&1)), ((vec![], 0), Some(&6)));
     }
 
     #[test]

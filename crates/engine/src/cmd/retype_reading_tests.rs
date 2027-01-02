@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _, Vec2};
@@ -22,11 +22,12 @@ fn near(face: &Arc<FontFace>, ch: char, at: Point, degrees: f64) -> GlyphMatch {
     let gid = face.glyph_for(ch);
     assert_ne!(gid, 0, "{ch} is in the font");
     let outline = bundled().outline_uncached(face, gid);
+    let scale = SIZE / face.units_per_em();
     GlyphMatch {
         face: face.clone(),
         gid,
         ch,
-        scale: SIZE / face.units_per_em(),
+        scale,
         angle: degrees.to_radians(),
         origin: at,
         residual: 0.01,
@@ -35,6 +36,8 @@ fn near(face: &Arc<FontFace>, ch: char, at: Point, degrees: f64) -> GlyphMatch {
         alts: vec![],
         alt_residuals: vec![],
         pose_residual: 0.01,
+        // About what the points along the outline have.
+        spread: outline.bounding_box().size().to_vec2().hypot() * scale / 3.0,
     }
 }
 
@@ -65,6 +68,8 @@ fn read(shapes: &[(BezPath, Vec<GlyphMatch>)], index: &[RetypeIndex], votes: &[F
         reading.add(Part::new(pc, matches, index, TOLERANCE, TOLERANCE, choice));
     }
     reading.end_line();
+    let parts: Vec<Vec<NodeId>> = reading.parts.iter().map(|parts| parts.iter().map(|part| part.pc.id).collect()).collect();
+    assert_eq!(parts, reading.lines.iter().map(|l| l.pieces.clone()).collect::<Vec<_>>(), "the shapes kept for each line");
     (reading.lines, reading.truncated)
 }
 
@@ -114,7 +119,18 @@ fn a_letter_that_only_one_script_has_makes_that_script_usual() {
     let face = sans("Regular");
     // How rare I, 7, |, a stress mark, a Cyrillic zhe and a Greek lambda are beside shapes that fit these characters.
     let rareness = |shapes: &[&str]| {
-        let fits = |chars: &&str| vec![chars.chars().map(|ch| near(&face, ch, Point::ORIGIN, 0.0)).collect::<Vec<_>>()];
+        let fits = |chars: &&str| {
+            vec![
+                chars
+                    .chars()
+                    .map(|ch| {
+                        // Give the combining letter an outline even though Source Sans has no glyph for it.
+                        let drawn = if ch == '\u{2DE0}' { '\u{431}' } else { ch };
+                        GlyphMatch { ch, ..near(&face, drawn, Point::ORIGIN, 0.0) }
+                    })
+                    .collect::<Vec<_>>(),
+            ]
+        };
         let scripts = Scripts::new(&shapes.iter().map(fits).collect::<Vec<_>>());
         ['I', '7', '|', '\u{2c8}', '\u{436}', '\u{3bb}'].map(|ch| scripts.rareness(ch))
     };
@@ -124,6 +140,7 @@ fn a_letter_that_only_one_script_has_makes_that_script_usual() {
     for shape in ["\u{43e}o", "o\u{43e}", "\u{4c0}"] {
         assert_eq!(rareness(&[shape]), [0, 0, 1, 2, 2, 2], "{shape:?} can be of another script");
     }
+    assert_eq!(rareness(&["\u{2DE0}"]), rareness(&[]));
 }
 
 #[test]
@@ -409,7 +426,7 @@ fn a_shape_that_is_a_mark_on_its_line_keeps_its_other_character() {
         }
         reading.end_line();
         assert_eq!(glyphs(&reading.lines), text);
-        let (line, spacing) = (&reading.lines[0], &reading.held.spacing);
+        let (line, spacing) = (&reading.lines[0], &reading.held.others.spacing);
         let ids = line.pieces.iter().copied();
         let kept: Vec<Option<char>> = ids.zip(&line.matches).map(|(id, m)| spacing.get(&part_key(id, m)).map(|m| m.ch)).collect();
         let marks: Vec<Option<char>> = line.matches.iter().map(|m| is_combining_mark(m.ch).then_some('.')).collect();
@@ -606,6 +623,337 @@ fn a_line_checks_the_leftover_size_turn_and_baseline_of_its_glyphs() {
         let m = GlyphMatch { exact, residual, pose_residual: residual, scale: t.scale * size, ..near(&bold, ch, at, turn.to_degrees()) };
         assert_eq!(glyphs(&lines(&[vec![t.clone()], vec![m]], &[])), text, "{ch:?}, exact {exact}, size {size}, turn {turn}, height {height}");
     }
+}
+
+/// The near matches of the glyphs of `text` in Source Sans 3 Bold where type at [`SIZE`] sets them.
+fn set_as_type(text: &str) -> Vec<GlyphMatch> {
+    let face = vectorcraft_text::FontDb::global().face("Source Sans 3", "Bold").unwrap();
+    let first = near(&face, 'T', Point::ORIGIN, 0.0);
+    let line = Line { text: text.to_string(), ..super::super::new_line(&piece(0, BezPath::new()), &first, vec![], TOLERANCE) };
+    let type_of = line.probe(false);
+    let layout = super::super::lay_out(&type_of);
+    let places = layout.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| type_of.xf * (g.xf * Point::ORIGIN));
+    let glyphs: Vec<GlyphMatch> = text.chars().filter(|c| *c != ' ').zip(places).map(|(ch, at)| near(&face, ch, at, 0.0)).collect();
+    assert_eq!(glyphs.len(), text.chars().filter(|c| *c != ' ').count());
+    glyphs
+}
+
+#[test]
+fn a_small_first_mark_does_not_give_its_line_its_size() {
+    // How much larger the first glyph is matched than the others, how far below their baseline in ems and how far turned.
+    for (size, down, turn) in [(1.025, 0.0, 0.0), (0.975, 0.0, 0.0), (1.0, 0.03, 0.0), (1.0, 0.0, 0.025)] {
+        for text in ["\u{2022} Item number one in this list", ". Item number one in this list"] {
+            let mut glyphs = set_as_type(text);
+            let first = &mut glyphs[0];
+            first.scale *= size;
+            first.origin.y += down * SIZE;
+            first.angle = turn;
+            let shapes: Vec<Vec<GlyphMatch>> = glyphs.iter().map(|m| vec![m.clone()]).collect();
+            let read = lines(&shapes, &[(glyphs[0].face.id(), 20, 0.2)]);
+            let mut unmatched = vec![];
+            let set = super::super::verified(read, false, &Default::default(), &mut unmatched);
+            let texts: Vec<&str> = set.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!((texts.as_slice(), unmatched), ([text].as_slice(), vec![]), "{size} times as large, {down} em down, turned by {turn}");
+            let l = &set[0];
+            let off = ((l.size() / SIZE - 1.0).abs(), l.origin.y.abs() / SIZE, l.angle.abs());
+            assert!(off.0 < 0.002 && off.1 < 0.002 && off.2 < 0.002, "{text:?}: {off:?}");
+        }
+    }
+}
+
+#[test]
+fn a_line_takes_the_mean_of_its_near_glyphs_and_the_size_of_an_exact_first_one() {
+    let bold = sans("Bold");
+    let glyph = |spread: f64, size: f64, at: Point, angle: f64, exact: bool| {
+        let m = near(&bold, 'T', at, 0.0);
+        GlyphMatch { spread, scale: size, angle, exact, ..m }
+    };
+    let at = |x: f64, y: f64| Point::new(x, y);
+    let pose = |glyphs: &[GlyphMatch]| super::Fit::of(glyphs).unwrap().pose();
+    // The second glyph spreads twice as far, so it counts four times as much.
+    let (small, large) = (glyph(1.0, 1.0, at(5.0, 0.0), 0.0, false), glyph(2.0, 2.0, at(50.0, 10.0), 0.0, false));
+    let mean = pose(&[small.clone(), large.clone()]);
+    assert!((mean.scale - 1.8).abs() < 1e-12 && (mean.origin.y - 8.0).abs() < 1e-12, "{mean:?}");
+    assert_eq!((mean.origin.x, mean.angle), (5.0, 0.0), "the line starts where its first glyph does");
+    let turned = pose(&[glyph(1.0, 1.0, Point::ORIGIN, 3.1, false), glyph(1.0, 1.0, Point::ORIGIN, -3.1, false)]);
+    assert!((turned.angle.abs() - std::f64::consts::PI).abs() < 1e-9, "the mean of turns on both sides of a half turn: {turned:?}");
+    // A glyph alone, an exact first one, a mark and a shape with no extent leave the values of the first.
+    let mark = GlyphMatch { spread: 9.0, ..near(&bold, '\u{304}', at(9.0, 9.0), 0.0) };
+    let first = super::Pose { scale: small.scale, angle: 0.0, origin: small.origin };
+    let exact = GlyphMatch { exact: true, ..small.clone() };
+    for glyphs in [vec![small.clone()], vec![exact, large], vec![small.clone(), mark], vec![small.clone(), glyph(0.0, 3.0, at(1.0, 1.0), 1.0, false)]]
+    {
+        assert_eq!(pose(&glyphs), first);
+    }
+    assert!(super::Fit::of(&[]).is_none());
+}
+
+#[test]
+fn a_letter_of_a_word_that_starts_a_line_by_its_size_and_turn_is_beside_the_others() {
+    let bold = sans("Bold");
+    let at = |x: f64| Point::new(x * SIZE, 0.0);
+    // How much larger the second letter is matched, by how many degrees it is turned, how far from the T it stands in
+    // ems, whether an unmatched shape lies between them, and whether both match exactly. Then the lines, and whether the
+    // letters stand beside each other.
+    let rows = [
+        (1.02, 0.0, 0.6, false, false, "TT Bold", false),
+        (1.025, 1.4, 0.6, false, false, "T Bold, T Bold", true),
+        (1.025, 1.4, 0.6, true, false, "T Bold, T Bold", false),
+        (1.025, 1.4, 2.0, false, false, "T Bold, T Bold", false),
+        (1.2, 0.0, 0.6, false, false, "T Bold, T Bold", false),
+        (1.02, 0.0, 0.6, false, true, "T Bold, T Bold", false),
+    ];
+    let pieces: Vec<Piece> = (0..2).map(|n| Piece { image: None, ..piece(n, BezPath::new()) }).collect();
+    let glyphs_of = pieces.iter().map(|pc| (pc.id, 1)).collect();
+    let (votes, scripts) = (Votes::new(&[(bold.id(), 2, 0.02)]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
+    for (larger, turn, x, apart, exact, text, beside) in rows {
+        let mut second = GlyphMatch { exact, ..near(&bold, 'T', at(x), turn) };
+        second.scale *= larger;
+        let shapes = [vec![GlyphMatch { exact, ..near(&bold, 'T', at(0.0), 0.0) }], vec![second]];
+        let mut reading = Reading::default();
+        for (k, (pc, matches)) in pieces.iter().zip(&shapes).enumerate() {
+            if apart && k == 1 {
+                reading.leave(NodeId(9));
+            }
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        let row = format!("{larger} times as large, {turn} degrees, {x} em, exact {exact}");
+        let expected = if beside { vec![1] } else { vec![] };
+        assert_eq!((glyphs(&reading.lines).as_str(), &reading.beside), (text, &expected), "{row}");
+        let [_, _] = reading.lines.as_slice() else { continue };
+        // Letters alone on their lines become type when they stand beside each other and both do.
+        let mut lone = super::super::lone_pieces(&reading.lines, &HashSet::new(), TOLERANCE);
+        super::super::add_neighbors(&mut lone, &reading.lines, &reading.beside);
+        for (dropped, left) in [(None, if beside { 2 } else { 0 }), (Some(0), 0), (Some(1), 0)] {
+            let (mut lines, mut unmatched) = (reading.lines.clone(), vec![]);
+            super::super::drop_lines(&mut lines, &dropped.into_iter().collect(), &mut unmatched);
+            super::super::drop_incomplete_lines(&mut lines, &pieces, &glyphs_of, &lone, &mut unmatched);
+            assert_eq!((lines.len(), unmatched.len()), (left, 2 - left), "{row}, without line {dropped:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bar_beside_a_letter_stays_beside_it_when_another_bar_lies_below() {
+    let bold = sans("Bold");
+    let at = |x: f64, row: f64| Point::new(x * SIZE, row * SIZE);
+    // A bar that is an upright I, `larger` times as large and turned by `turn` degrees, and a hyphen on a line that runs
+    // downward.
+    let bar = |x: f64, row: f64, larger: f64, turn: f64| {
+        let upright = near(&bold, 'I', at(x, row), turn);
+        vec![GlyphMatch { scale: upright.scale * larger, ..upright }, near(&bold, '-', at(x, row), 90.0)]
+    };
+    let below = |x: f64| bar(x, 1.0, 1.0, 0.0);
+    let letter = |x: f64| vec![near(&bold, 'T', at(x, 1.0), 0.0)];
+    // How far from the T the first bar stands in ems, whether an unmatched shape lies between them, and the shapes after
+    // that bar. Then the lines, whether the bar stands beside the T, and how many lines become type.
+    let rows = [
+        (0.6, false, vec![], "T Bold, I Bold", true, 2),
+        (0.6, false, vec![below(0.6)], "T Bold, I Bold, I Bold", true, 2),
+        // The letter beside the lower bar takes the line that runs downward apart before the shapes end.
+        (0.6, false, vec![below(0.6), letter(1.0)], "T Bold, I Bold, IT Bold", true, 3),
+        (0.6, true, vec![below(0.6)], "T Bold, I Bold, I Bold", false, 0),
+        (2.0, false, vec![below(2.0)], "T Bold, I Bold, I Bold", false, 0),
+    ];
+    let (votes, scripts) = (Votes::new(&[(bold.id(), 2, 0.02)]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
+    for (x, apart, after, text, beside, left) in rows {
+        let row = format!("{x} em, apart {apart}, {} shapes after the bar", after.len());
+        let shapes = [vec![vec![near(&bold, 'T', at(0.0, 0.0), 0.0)], bar(x, 0.0, 1.025, 1.4)], after].concat();
+        let pieces: Vec<Piece> = (0..).zip(&shapes).map(|(n, _)| Piece { image: None, ..piece(n, BezPath::new()) }).collect();
+        let mut reading = Reading::default();
+        for (k, (pc, matches)) in pieces.iter().zip(&shapes).enumerate() {
+            if apart && k == 1 {
+                reading.leave(NodeId(9));
+            }
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        let expected = if beside { vec![1] } else { vec![] };
+        assert_eq!((glyphs(&reading.lines).as_str(), &reading.beside), (text, &expected), "{row}");
+
+        let mut lone = super::super::lone_pieces(&reading.lines, &HashSet::new(), TOLERANCE);
+        super::super::add_neighbors(&mut lone, &reading.lines, &reading.beside);
+        let glyphs_of = pieces.iter().map(|pc| (pc.id, 1)).collect();
+        let mut kept = reading.lines.clone();
+        super::super::drop_incomplete_lines(&mut kept, &pieces, &glyphs_of, &lone, &mut vec![]);
+        let ids = |lines: &[Line]| lines.iter().map(|l| l.pieces.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&kept), ids(&reading.lines[..left]), "{row}");
+    }
+}
+
+#[test]
+fn a_lone_letter_depends_on_the_letter_next_to_it() {
+    let bold = sans("Bold");
+    let t = |x: f64, larger: f64, turn: f64| {
+        let m = near(&bold, 'T', Point::new(x * SIZE, 0.0), turn);
+        vec![GlyphMatch { scale: m.scale * larger, ..m }]
+    };
+    let lines = lines(&[t(0.0, 1.0, 0.0), t(0.6, 1.0, 0.0), t(1.2, 1.025, 1.4)], &[(bold.id(), 3, 0.03)]);
+    assert_eq!(glyphs(&lines), "TT Bold, T Bold");
+    let (next, lone) = (lines[0].pieces[1], lines[1].pieces[0]);
+    let mut beside = std::collections::HashMap::from([(lone, vec![vec![]])]);
+    super::super::add_neighbors(&mut beside, &lines, &[1]);
+    assert_eq!(beside, std::collections::HashMap::from([(lone, vec![vec![next]])]));
+}
+
+#[test]
+fn a_bar_painted_after_its_word_depends_on_the_letter_it_faces() {
+    let face = sans("Bold");
+    let advance = |ch| face.advance(face.glyph_for(ch)) * SIZE / face.units_per_em();
+    let glyphs = [('A', 0.0), ('B', advance('A')), ('-', -advance('-'))];
+    let pieces = glyphs.map(|(ch, x)| drawn(&face, ch, Point::new(x, 0.0)));
+    let pieces: Vec<_> = pieces.into_iter().enumerate().map(|(i, outline)| Piece { image: None, ..piece(i as u64, outline) }).collect();
+    let matches = glyphs.map(|(ch, x)| vec![near(&face, ch, Point::new(x, 0.0), 0.0)]);
+    let (votes, scripts) = (Votes::new(&[(face.id(), 3, 0.03)]), Scripts::default());
+    let choice = Choice { votes: &votes, scripts: &scripts };
+    let mut reading = Reading::default();
+    for (pc, matches) in pieces.iter().zip(&matches) {
+        reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+    }
+    reading.end_line();
+    let [word, bar] = reading.lines.as_slice() else { panic!("the word and bar were read on separate lines") };
+    let mut lone = super::super::lone_pieces(&reading.lines, &HashSet::new(), TOLERANCE);
+    super::super::add_neighbors(&mut lone, &reading.lines, &reading.beside);
+    // Verification separated the letters, and only one glyph of B's compound was read.
+    let mut verified = vec![word.part(0, 1).unwrap(), word.part(1, 2).unwrap(), bar.clone()];
+    let glyphs_of = [(pieces[0].id, 1), (pieces[1].id, 2), (pieces[2].id, 1)].into_iter().collect();
+    let mut unmatched = vec![];
+    super::super::drop_incomplete_lines(&mut verified, &pieces, &glyphs_of, &lone, &mut unmatched);
+    assert_eq!(unmatched, [pieces[1].id], "the bar still has A beside it");
+}
+
+#[test]
+fn a_bar_painted_before_its_word_depends_on_the_letters_next_to_it() {
+    let face = sans("Bold");
+    let advance = |ch| face.advance(face.glyph_for(ch)) * SIZE / face.units_per_em();
+    // The letters before the bar and after it. The first A of AWW ends more than half an em away from the bar.
+    for (before, after) in [("Ai", ""), ("AWW", ""), ("A", "W")] {
+        let mut end = 0.0;
+        let mut places = vec![];
+        for ch in before.chars().chain(['-']).chain(after.chars()) {
+            places.push((ch, end));
+            end += advance(ch);
+        }
+        let bar = places.remove(before.len());
+        places.insert(0, bar);
+        let pieces: Vec<Piece> = (0..).zip(&places).map(|(n, _)| Piece { image: None, ..piece(n, BezPath::new()) }).collect();
+        let matches: Vec<_> = places.iter().map(|(ch, x)| vec![near(&face, *ch, Point::new(*x, 0.0), 0.0)]).collect();
+        let (votes, scripts) = (Votes::new(&[(face.id(), 3, 0.03)]), Scripts::default());
+        let choice = Choice { votes: &votes, scripts: &scripts };
+        let mut reading = Reading::default();
+        for (pc, matches) in pieces.iter().zip(&matches) {
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        assert_eq!(glyphs(&reading.lines), format!("- Bold, {before}{after} Bold"));
+        let mut lone = super::super::lone_pieces(&reading.lines, &HashSet::new(), TOLERANCE);
+        super::super::add_neighbors(&mut lone, &reading.lines, &reading.beside);
+        let next_to_it: Vec<NodeId> = pieces[before.len()..].iter().take(1 + after.len()).map(|pc| pc.id).collect();
+        assert_eq!(lone.get(&pieces[0].id), Some(&vec![next_to_it]), "{before}-{after}");
+    }
+}
+
+#[test]
+fn consecutive_signs_try_another_advance_before_splitting() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    let db = FontDb::global();
+    let family = "Retype Consecutive Signs";
+    let sign = Rect::new(70.0, 250.0, 230.0, 310.0).to_path(0.1);
+    let glyphs = [
+        FileGlyph { ch: 'a', advance: 600.0, outline: Rect::new(50.0, 0.0, 490.0, 400.0).to_path(0.1) },
+        FileGlyph { ch: 'b', advance: 600.0, outline: Rect::new(50.0, 0.0, 500.0, 700.0).to_path(0.1) },
+        FileGlyph { ch: '-', advance: 400.0, outline: sign.clone() },
+        FileGlyph { ch: '\u{2010}', advance: 300.0, outline: sign.clone() },
+        FileGlyph { ch: '\u{2011}', advance: 500.0, outline: sign },
+    ];
+    let info =
+        FileFontInfo { family: family.into(), style: "Regular".into(), postscript: "RetypeConsecutiveSigns-Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let face = db.face(family, "Regular").unwrap();
+    let at = |ch, x| GlyphMatch { exact: true, ..near(&face, ch, Point::new(x * SIZE, 0.0), 0.0) };
+    let matches = [at('a', 0.0), at('-', 0.6), at('-', 0.9), at('b', 1.4)];
+    let pc = piece(0, BezPath::new());
+    let mut line = super::super::new_line(&pc, &matches[0], vec![], 0.0);
+    for (id, m) in matches.iter().enumerate().skip(1) {
+        line.push(piece(id as u64, BezPath::new()).id, m);
+    }
+    let key = |k: usize| part_key(line.pieces[k], &matches[k]);
+    let signs =
+        [(key(1), vec![at('\u{2010}', 0.6), at('\u{2011}', 0.6)]), (key(2), vec![at('\u{2010}', 0.9), at('\u{2011}', 0.9)])].into_iter().collect();
+    let miss = line.first_mismatch(&line.probe(false));
+    assert_eq!(miss, Some(2));
+    let mut budget = super::super::signs::budget(std::slice::from_ref(&line));
+    assert_eq!(super::super::signs::go_on(&mut line, 4, miss, &signs, false, &mut budget), None);
+    assert_eq!(line.text, "a\u{2010}\u{2011}b");
+}
+
+#[test]
+fn a_bar_keeps_each_baseline_that_the_letter_after_it_can_lie_on() {
+    let bold = sans("Bold");
+    let at = |x: f64, down: f64| Point::new(x * SIZE, down * SIZE);
+    let first = near(&bold, 'I', at(0.0, 0.0), 0.0);
+    // The second bar fits an I above the baseline a little closer than one below it.
+    let above = near(&bold, 'I', at(0.3, -0.03), 0.0);
+    let below = GlyphMatch { residual: 0.012, pose_residual: 0.012, ..near(&bold, 'I', at(0.3, 0.03), 0.0) };
+    // How many more bars stand between it and the T, how far down the T lies, and the baseline of the second bar.
+    for (more, down, origin) in [(0_usize, -0.05, -0.03), (0, 0.05, 0.03), (1, -0.045, -0.03), (1, 0.045, 0.03)] {
+        let between = (0..more).map(|_| vec![near(&bold, 'I', at(0.6, 0.0), 0.0)]);
+        let letter = GlyphMatch { spread: first.spread, ..near(&bold, 'T', at(0.6 + 0.3 * more as f64, down), 0.0) };
+        let shapes: Vec<_> = [vec![first.clone()], vec![above.clone(), below.clone()]].into_iter().chain(between).chain([vec![letter]]).collect();
+        let read = lines(&shapes, &[(bold.id(), 1, 0.01)]);
+        assert_eq!(glyphs(&read), format!("II{}T Bold", "I".repeat(more)), "{more} more, the T lies {down} em down");
+        assert_eq!(read[0].matches[1].origin, at(0.3, origin), "{more} more, the T lies {down} em down");
+    }
+}
+
+#[test]
+fn a_line_starts_with_the_glyph_whose_own_pose_lies_closest() {
+    let inter = bundled().face("Inter", "Regular").unwrap();
+    // The I lies closest when it is turned by half a turn, and upright it lies farther than the l.
+    let upright = near(&inter, 'I', Point::ORIGIN, 0.0);
+    let turned = super::Pose { scale: upright.scale, angle: std::f64::consts::PI, origin: Point::new(SIZE * 0.3, -SIZE * 0.7) };
+    let i = GlyphMatch { residual: 0.014, pose_residual: 0.02, alts: vec![turned], alt_residuals: vec![0.014], ..upright };
+    let l = GlyphMatch { residual: 0.016, pose_residual: 0.016, ..near(&inter, 'l', Point::ORIGIN, 0.0) };
+    assert_eq!(glyphs(&lines(&[vec![i, l]], &[(inter.id(), 1, 0.01)])), "l Regular");
+}
+
+#[test]
+fn a_line_moves_to_the_font_that_its_other_letters_fit_better() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let at = |k: usize| Point::new(0.7 * SIZE * k as f64, 0.0);
+    let fit =
+        |face: &Arc<FontFace>, ch: char, k: usize, residual: f64| GlyphMatch { residual, pose_residual: residual, ..near(face, ch, at(k), 0.0) };
+    let t = drawn(&bold, 'T', at(0));
+    // The T matches the regular style alone, and the other letters both: `own` and `other` are how far they lie from the
+    // regular and from the bold glyphs.
+    let read = |own: f64, other: f64, first_is_bold: bool, work: u64| {
+        let mut first = vec![fit(&regular, 'T', 0, 0.01)];
+        first.extend(first_is_bold.then(|| fit(&bold, 'T', 0, 0.02)));
+        let shapes =
+            [first, vec![fit(&regular, 'o', 1, own), fit(&bold, 'o', 1, other)], vec![fit(&regular, 'm', 2, own), fit(&bold, 'm', 2, other)]];
+        let pieces: Vec<Piece> = (0..3).map(|n| piece(n, if n == 0 { t.clone() } else { BezPath::new() })).collect();
+        let index = [RetypeIndex::build_near(bundled(), [bold.clone()], &BTreeSet::new(), &[near_key(&t).unwrap()]).with_near_work(work)];
+        let (votes, scripts) = (Votes::new(&[(regular.id(), 3, 0.05)]), Scripts::default());
+        let choice = Choice { votes: &votes, scripts: &scripts };
+        let mut reading = Reading::default();
+        for (pc, matches) in pieces.iter().zip(&shapes) {
+            reading.add(Part::new(pc, matches, &index, TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        assert_eq!(glyphs(&reading.lines), "Tom Regular");
+        let (other, cut_short) = reading.held.in_better_font(&reading.lines[0], &reading.parts[0]);
+        (other.map(|l| glyphs(&[l])), cut_short)
+    };
+    let moved = (Some("Tom Bold".to_string()), false);
+    assert_eq!(read(0.02, 0.005, false, NEAR_WORK), moved);
+    assert_eq!(read(0.005, 0.02, false, NEAR_WORK), (None, false), "the letters fit the font of the line better");
+    assert_eq!(read(0.01, 0.01, false, NEAR_WORK), (None, false), "they fit both as well");
+    assert_eq!(read(0.02, 0.005, true, NEAR_WORK), (None, false), "the votes of all letters chose between the fonts");
+    assert_eq!(read(0.02, 0.005, false, 0), (None, true), "no comparison is left for the T");
 }
 
 #[test]

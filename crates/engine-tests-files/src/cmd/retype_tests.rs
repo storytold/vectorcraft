@@ -2585,6 +2585,8 @@ fn a_letter_that_fits_only_a_look_alike_font_leaves_the_word_in_its_own_font() {
     let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
     let texts = r["texts"].as_array().unwrap();
     assert!(texts.last().unwrap().as_str().unwrap().ends_with("ini jig 42"), "{r}");
+    // The M is there too, on that line or on one of its own.
+    assert_eq!(texts.iter().map(|t| t.as_str().unwrap()).collect::<String>(), "Mini jig 42", "{r}");
     let font = &r["fonts"][texts.len() - 1];
     assert_eq!([&font["family"], &font["style"]], ["Source Sans 3", "Regular"], "{r}");
 }
