@@ -10338,7 +10338,7 @@ Some groups draw their contents from a source or from settings of their own: a g
 group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated
 art. In such a group, and in a group inside one, both commands return an error and change nothing:
 `layer.clippingMask.toggle` when the group does not clip yet, and `object.clippingMask.make` when the topmost selected
-object is a member. A mask that such a group already has can be released.
+object is such a group or a member of one. A mask that such a group already has can be released.
 
 ## Object selection
 

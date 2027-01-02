@@ -587,13 +587,16 @@ fn clipping_selection(s: &Session) -> Result<(Vec<NodeId>, NodeId)> {
     let top = *top;
     let doc = &s.doc()?.doc;
     let node = doc.node(top).ok_or(EngineError::NoNode(top))?;
-    if matches!(node.kind, NodeKind::Group { .. }) {
+    // The clip group takes the place of the topmost object. The parts of a live object hold no such group, and a live
+    // object is no clipping path itself, because the mask takes the paint of its parts away.
+    let live = if matches!(node.kind, NodeKind::Group { .. }) {
         check_clipping_group(node)?;
+        Some(top)
     } else {
         check_clipping_path(node)?;
-    }
-    // The clip group takes the place of the topmost object. The parts of a live object hold no such group.
-    if let Some(why) = doc.parent_of(top).and_then(|parent| crate::cmd::create::refuses_art(doc, parent, false)) {
+        doc.parent_of(top)
+    };
+    if let Some(why) = live.and_then(|group| crate::cmd::create::refuses_art(doc, group, false)) {
         return Err(crate::cmd::bad("object.clippingMask.make", why));
     }
     Ok((ids, top))

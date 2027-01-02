@@ -206,6 +206,13 @@ fn no_clipping_mask_is_made_in_a_group_that_draws_its_own_contents() {
         assert_eq!(layer(&s), before, "{says}");
         assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{says}");
     }
+    // Such a group is no clipping path for other objects.
+    for (group, says) in [(flare, "is a flare"), (beads, "is an Objects on Path group")] {
+        select(&mut s, &[plain, group]);
+        let why = s.execute("object.clippingMask.make", &json!({})).unwrap_err().to_string();
+        assert!(why.contains(says), "on top, {says}: {why}");
+        assert_eq!(layer(&s), before, "on top, {says}");
+    }
     select(&mut s, &[plain]);
     assert!(cmd::can_toggle_layer_clip(s.doc().unwrap()), "a plain group");
     assert!(toggle(&mut s));
