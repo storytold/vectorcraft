@@ -48,7 +48,8 @@ impl<T> BoxIndex<T> {
 
     /// Run `take` for each value whose box shares a point with `rect`, their edges included.
     pub fn visit<'a>(&'a self, rect: Rect, take: &mut impl FnMut(&'a T)) {
-        self.visit_within(rect, &mut usize::MAX, &mut |value| {
+        let mut steps = usize::MAX;
+        self.visit_within(rect, &mut steps, &mut |value| {
             take(value);
             true
         });
