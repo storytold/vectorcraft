@@ -276,15 +276,10 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
         recovery::forget_clean(s);
         recovery::round_jobs(s, store, overdue)
     });
-    let jobs = match jobs {
-        // A document whose save or last copy is still being written waits for the next round. One whose save
-        // is only queued does not: a dialog or a drag can hold that save back.
-        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),
-        Err(e) => {
-            failed(app, place.as_ref(), &e.to_string());
-            return 0;
-        }
-    };
+    let (jobs, without) = jobs.unwrap_or_else(|e| (vec![], Some(e)));
+    // A document whose save or last copy is still being written waits for the next round. One whose save
+    // is only queued does not: a dialog or a drag can hold that save back.
+    let jobs: Vec<_> = jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect();
     let mut started = 0;
     for job in jobs {
         let (uid, label, title) = (job.uid, format!("Saving recovery data for {}", job.title), job.title.clone());
@@ -327,6 +322,10 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
             failed(app, place.as_ref(), &e);
         }
         started += 1;
+    }
+    // Last, so that the status bar keeps this line instead of those of the copies.
+    if let Some(e) = without {
+        failed(app, place.as_ref(), &e.to_string());
     }
     started
 }

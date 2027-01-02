@@ -1922,23 +1922,32 @@ fn fresh_name(store: &dyn RecoveryStore, area: &str, stem: &str, taken: &[String
 /// when it has none and a copy is needed) → (jobs, skipped: `[{title, reason}]` for modified
 /// documents that get none).
 pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
-    jobs_skipping(s, store, &skip_reason)
+    let Prepared { jobs, skipped, failed } = jobs_skipping(s, store, &skip_reason)?;
+    failed.map_or(Ok((jobs, skipped)), Err)
+}
+
+/// What [`jobs_skipping`] makes.
+struct Prepared {
+    jobs: Vec<RecoveryJob>,
+    /// `[{title, reason}]` for the modified documents that were left out.
+    skipped: Vec<Value>,
+    /// Why the first document that can't get a copy has no job. The others have theirs.
+    failed: Option<EngineError>,
 }
 
 /// [`jobs`] for a round of the app's timer, which leaves out the documents that [`waits_for_fonts`],
 /// except the `overdue` ones (by uid), which an earlier round left out or whose copy is gone: the app
-/// copies the others once the fonts have been read. A copy made as the app closes leaves out none.
-pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>, overdue: &[u64]) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+/// copies the others once the fonts have been read. A copy made as the app closes leaves out none. → (jobs, why the
+/// first document that can't get a copy has no job).
+pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>, overdue: &[u64]) -> Result<(Vec<RecoveryJob>, Option<EngineError>)> {
     let waits = |st: &DocState| !overdue.contains(&st.uid) && st.awaits_fonts();
-    jobs_skipping(s, store, &|s, st| skip_reason(s, st).or_else(|| waits(st).then_some("the installed fonts are still being read")))
+    let skip = |s: &Session, st: &DocState| skip_reason(s, st).or_else(|| waits(st).then_some("the installed fonts are still being read"));
+    let Prepared { jobs, failed, .. } = jobs_skipping(s, store, &skip)?;
+    Ok((jobs, failed))
 }
 
 /// [`jobs`] for the documents that `skip` gives no reason to leave out.
-fn jobs_skipping(
-    s: &mut Session,
-    store: &Arc<dyn RecoveryStore>,
-    skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
-) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+fn jobs_skipping(s: &mut Session, store: &Arc<dyn RecoveryStore>, skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>) -> Result<Prepared> {
     // A lost lock is taken again first: copies that go with it are written again, even of
     // documents unchanged since.
     if s.recovery.own.as_ref().is_some_and(|o| o.store.location() == store.location()) {
@@ -1953,7 +1962,7 @@ fn jobs_skipping(
         .filter_map(|st| skip(s, st).map(|why| json!({ "title": st.title(), "reason": why })))
         .collect();
     if s.documents().iter().all(|st| skip(s, st).is_some()) {
-        return Ok((vec![], skipped));
+        return Ok(Prepared { jobs: vec![], skipped, failed: None });
     }
     let area = claim(s, store)?;
     let mut taken: Vec<String> =
@@ -1971,8 +1980,7 @@ fn jobs_skipping(
     taken.extend(slots.iter().map(|slot| slot.file.clone()));
     let native = fileio::format("vectorcraft").ok_or_else(|| EngineError::Other("no native format".into()))?;
     let saved = store.now();
-    let mut out = vec![];
-    for st in s.documents().iter().filter(|st| skip(s, st).is_none()) {
+    let mut prepare = |st: &DocState| -> Result<RecoveryJob> {
         let title = st.title();
         let file = match &st.recovery {
             // The write checks the bytes too, and refuses a replaced file. Reusing its name would
@@ -2023,10 +2031,23 @@ fn jobs_skipping(
         let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
         let written = Arc::downgrade(&s.recovery.written);
-        out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order, written });
+        Ok(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order, written })
+    };
+    let (mut jobs, mut failed) = (vec![], None);
+    for st in s.documents().iter().filter(|st| skip(s, st).is_none()) {
+        match prepare(st) {
+            Ok(job) => jobs.push(job),
+            Err(e) => {
+                failed.get_or_insert(e);
+                // The store does not answer for the other documents either.
+                if limit::gave_up() {
+                    break;
+                }
+            }
+        }
     }
-    s.recovery.slots.extend(out.iter().map(|job| Arc::downgrade(&job.slot)));
-    Ok((out, skipped))
+    s.recovery.slots.extend(jobs.iter().map(|job| Arc::downgrade(&job.slot)));
+    Ok(Prepared { jobs, skipped, failed })
 }
 
 /// Keep the sidecar if unlinking its document fails.
@@ -2105,10 +2126,11 @@ pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<
     // Nothing is asked of a store that does not answer the other writer.
     drop(turn_from(store.as_ref(), left)?);
     limited(left, || finish_written(s));
-    let front = s.doc().map(|st| st.uid);
+    // The document in front, if it needs a copy, has it before the store is asked about the others.
+    let front = s.active().filter(|st| skip_reason(s, st).is_none()).map(|st| st.uid);
+    let turns: &[bool] = if front.is_some() { &[true, false] } else { &[false] };
     let mut result = Ok(());
-    // The document in front has its copy before the store is asked about the others.
-    for in_front in [true, false] {
+    for &in_front in turns {
         let skip = |s: &Session, st: &DocState| {
             skip_reason(s, st).or_else(|| ((Some(st.uid) == front) != in_front).then_some("another turn writes its copy"))
         };
@@ -2129,9 +2151,9 @@ fn write_turn(
     left: &mut Duration,
     skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
 ) -> std::result::Result<(), String> {
-    let (mut jobs, _) = limited(left, || jobs_skipping(s, store, skip)).map_err(|e| e.to_string())?;
+    let Prepared { mut jobs, failed, .. } = limited(left, || jobs_skipping(s, store, skip)).map_err(|e| e.to_string())?;
     jobs.sort_by_cached_key(|job| size_of_copy(job.save.doc()));
-    let mut result = Ok(());
+    let mut result = failed.map_or(Ok(()), |e| Err(e.to_string()));
     for job in jobs {
         match job.write_within(left) {
             Ok(()) => limited(left, || job.finish(s)),

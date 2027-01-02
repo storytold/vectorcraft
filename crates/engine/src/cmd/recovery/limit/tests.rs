@@ -1,12 +1,13 @@
 //! What an app does with a recovery store that gives no answer: at the end of the session, and in its heartbeat.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex};
 
 use serde_json::json;
 
 use super::super::apart::tests::{draw, run};
-use super::super::{DOC_EXT, MemoryStore, heartbeat, heartbeat_work, save_within, store};
+use super::super::{DOC_EXT, MemoryStore, heartbeat, heartbeat_work, round_jobs, save_within, store};
 use super::*;
 use crate::Session;
 
@@ -38,6 +39,8 @@ struct Stuck {
     written: Mutex<Vec<String>>,
     /// The title of a document for whose copy the store has no free name.
     full: Mutex<Option<String>>,
+    /// How often the store was asked for its names.
+    names_asked: AtomicUsize,
 }
 
 /// A hold that tells when it is let go.
@@ -58,8 +61,8 @@ impl Stuck {
     /// The store, what tells that a call waits, and what tells that a late hold is let go.
     fn new() -> (Arc<Self>, Receiver<()>, Receiver<()>) {
         let ((began, begins), (let_go, goes)) = (channel(), channel());
-        let (memory, waits, goes_on, written, full) = Default::default();
-        (Arc::new(Self { memory, waits, goes_on, began, let_go, written, full }), begins, goes)
+        let (memory, waits, goes_on, written, full, names_asked) = Default::default();
+        (Arc::new(Self { memory, waits, goes_on, began, let_go, written, full, names_asked }), begins, goes)
     }
 
     /// From now on `call` waits, or nothing does.
@@ -90,6 +93,7 @@ impl Stuck {
 
 impl RecoveryStore for Stuck {
     fn list(&self) -> Result<Vec<String>, String> {
+        self.names_asked.fetch_add(1, Ordering::SeqCst);
         self.wait(Call::Names);
         self.memory.list()
     }
@@ -213,22 +217,56 @@ fn the_front_document_is_copied_first_and_the_largest_last() {
     assert_eq!(store.written(), [3, 1, 2, 0].map(file));
 }
 
-/// The document in front gets its copy also when another document can't get one, and so do the others when the one in front
-/// can't.
+/// A document that can't get a copy leaves the others theirs, whether it is in front (the last one) or not.
 #[test]
 fn a_document_without_a_copy_leaves_the_front_one_and_the_others_theirs() {
-    // (the document that gets no copy, the one that does; the last one is in front)
-    for (full, copied) in [(0, 1), (1, 0)] {
+    for full in [0, 2] {
         let (store, ..) = Stuck::new();
         let mut s = app(&store);
-        document(&mut s, 1);
-        document(&mut s, 1);
+        for _ in 0..3 {
+            document(&mut s, 1);
+        }
         *store.full.lock().unwrap() = Some(s.docs[full].title());
         let result = save_within(&mut s, &mut { LONG });
         assert!(result.is_err(), "document {full} has a copy");
-        let copy = s.docs[copied].recovery.as_ref().unwrap_or_else(|| panic!("document {copied}: no copy: {result:?}")).file.clone();
-        assert_eq!((store.copies(), s.docs[full].recovery.is_none()), (vec![copy], true), "document {full}");
+        let copied: Vec<bool> = s.docs.iter().map(|st| st.recovery.is_some()).collect();
+        assert_eq!((copied, store.copies().len()), ((0..3).map(|i| i != full).collect(), 2), "document {full}: {result:?}");
     }
+}
+
+/// A periodic round also has the jobs of the documents that can get a copy, and says why another one can't.
+#[test]
+fn a_round_goes_on_without_a_document_that_can_not_get_a_copy() {
+    let (stuck, ..) = Stuck::new();
+    let mut s = app(&stuck);
+    document(&mut s, 1);
+    document(&mut s, 1);
+    *stuck.full.lock().unwrap() = Some(s.docs[0].title());
+    let shared: Arc<dyn RecoveryStore> = stuck.clone();
+    let (jobs, failed) = round_jobs(&mut s, &shared, &[]).unwrap();
+    let uids: Vec<u64> = jobs.iter().map(|job| job.uid).collect();
+    assert_eq!((uids, failed.is_some()), (vec![s.docs[1].uid], true));
+}
+
+/// The store is asked for its names less often when the document in front needs no copy: there is one turn then.
+#[test]
+fn a_front_document_without_changes_takes_no_time_from_the_others() {
+    let [with, without] = [true, false].map(|front| {
+        let (store, ..) = Stuck::new();
+        let mut s = app(&store);
+        document(&mut s, 1);
+        run(&mut s, "file.recovery.save", json!({}));
+        draw(&mut s);
+        if front {
+            document(&mut s, 0);
+        }
+        let before = store.names_asked.load(Ordering::SeqCst);
+        save_within(&mut s, &mut { LONG }).unwrap();
+        assert_eq!(store.written().len(), 2);
+        store.names_asked.load(Ordering::SeqCst) - before
+    });
+    // Without that document the one with changes is in front, and a second turn looks for others.
+    assert!(with < without, "{with} {without}");
 }
 
 /// A lock that comes after the app stopped waiting for it is let go, so that the area does not look held.

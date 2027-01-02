@@ -282,16 +282,15 @@ fn of_running_app(name: &std::ffi::OsStr) -> bool {
     name == INSTANCE_FILE || name == INSTANCE_LOCK || name.to_str().is_some_and(temporary)
 }
 
-/// Whether a running app holds the [`AREA_LOCK`] of `folder`: the Data Recovery copies in it are of
-/// documents that are open there. Such a folder has the [`AREA_MARK`], or it is in the [`RECOVERY_DIR`] and has an area's
-/// name ([`FolderStore::area_name`]): versions before the mark made areas with the lock file alone. Any other folder is
-/// not held, and neither is one whose lock file is missing or can't be tried.
-fn held_by_running_app(folder: &Path) -> bool {
+/// Whether a running app holds the [`AREA_LOCK`] of the folder `entry` of the settings folder `from`: the Data Recovery
+/// copies in it are of documents that are open there. Such a folder has the [`AREA_MARK`], or it is in the
+/// [`RECOVERY_DIR`] and has an area's name ([`FolderStore::area_name`]): versions before the mark made areas with the lock
+/// file alone. Any other folder is not held, and neither is one whose lock file is missing or can't be tried.
+fn held_by_running_app(from: &Path, entry: &Path) -> bool {
+    let folder = from.join(entry);
     let is_file = |name: &str| matches!(look_up(&folder.join(name)), Ok(Some(found)) if found.is_file());
-    let named = || {
-        folder.parent().and_then(Path::file_name).is_some_and(|parent| parent == RECOVERY_DIR)
-            && folder.file_name().and_then(|name| name.to_str()).is_some_and(FolderStore::area_name)
-    };
+    let named =
+        || entry.parent() == Some(Path::new(RECOVERY_DIR)) && entry.file_name().and_then(|name| name.to_str()).is_some_and(FolderStore::area_name);
     if !(is_file(AREA_MARK) || named()) || !is_file(AREA_LOCK) {
         return false;
     }
@@ -692,7 +691,7 @@ impl CopyRun<'_> {
     /// owner-only while it fills, then the source's. The folder of a running app's Data Recovery
     /// copies is left out: the copy would offer documents that are open there.
     fn folder(&mut self, entry: &Path) -> Result<(), Skip> {
-        if held_by_running_app(&self.from.join(entry)) {
+        if held_by_running_app(self.from, entry) {
             return Ok(());
         }
         let dst = self.to.join(entry);
@@ -743,7 +742,7 @@ impl CopyRun<'_> {
         for entry in entries {
             let folder = entry.parent().unwrap_or(Path::new(""));
             self.remove_part(folder);
-            if of_running_app(entry.as_os_str()) || folders_of(entry).any(|folder| held_by_running_app(&self.from.join(folder))) {
+            if of_running_app(entry.as_os_str()) || folders_of(entry).any(|folder| held_by_running_app(self.from, folder)) {
                 continue;
             }
             match self.check_left_folders(folder) {
@@ -1162,6 +1161,7 @@ mod tests {
             ("Other Copies/20-1", true, true, true, true),
             ("Scripts", false, true, true, false),
             ("Scripts/2026-12", false, true, true, false),
+            ("Scripts/Data Recovery/20-1", false, true, true, false),
             ("Data Recovery/2026-Art", false, true, true, false),
             ("Data Recovery/22-1", false, true, false, false),
             ("Data Recovery/23-1", true, true, false, false),
@@ -1178,7 +1178,7 @@ mod tests {
             if let Some(file) = &holder {
                 file.try_lock().unwrap();
             }
-            assert_eq!(held_by_running_app(&folder), held, "{name}");
+            assert_eq!(held_by_running_app(&root, Path::new(name)), held, "{name}");
             if let Some(file) = &holder {
                 file.unlock().unwrap();
             }
