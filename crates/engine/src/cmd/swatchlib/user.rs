@@ -19,7 +19,7 @@ use super::{
     library_tab_name, log_skipped, read_file, shown_library_id, stem, write_new_file,
 };
 use crate::cmd::library::check_name;
-use crate::cmd::{Result, Session, bad, text_param};
+use crate::cmd::{EngineError, Result, Session, bad, text_param};
 
 /// The error for a library whose file no longer holds what was listed.
 pub const CHANGED_OUTSIDE: &str =
@@ -361,15 +361,15 @@ fn shortened(file: &str) -> String {
 /// path. Otherwise the new file is complete before the old one is removed, and is removed again when
 /// the old one can't be. A file at `path` with other bytes than `old` stays ([`CHANGED_OUTSIDE`]).
 fn replace(path: &str, new_path: &str, content: Option<&[u8]>, old: &[u8]) -> std::result::Result<(), String> {
-    let listed = Some(Sha256::digest(old).into());
+    let hash = Sha256::digest(old).into();
+    let listed = Some(hash);
     check_changeable(path, listed)?;
-    let write = |to: &str, bytes: &[u8]| crate::file_access::unconfined(|| fileio::write_file(to, bytes)).map_err(|e| e.to_string());
     if path == new_path {
-        return content.map_or(Ok(()), |bytes| write(path, bytes));
+        return content.map_or(Ok(()), |bytes| write_over(path, bytes, hash));
     }
     if fileio::same_file(path, new_path) {
         move_file(path, new_path)?;
-        return content.map_or(Ok(()), |bytes| write(new_path, bytes)).inspect_err(|_| {
+        return content.map_or(Ok(()), |bytes| write_over(new_path, bytes, hash)).inspect_err(|_| {
             // Best effort: the file keeps its bytes when a write fails, and gets its name back.
             let _ = move_file(new_path, path);
         });
@@ -378,6 +378,24 @@ fn replace(path: &str, new_path: &str, content: Option<&[u8]>, old: &[u8]) -> st
     remove(path, listed).inspect_err(|_| {
         // Best effort: the library is still in its old file. A new file that another program changed stays.
         let _ = remove(new_path, Some(Sha256::digest(content.unwrap_or(old)).into()));
+    })
+}
+
+/// Replace the content of the library file at `path` with `bytes`. The file is checked again right
+/// before it is replaced: one that is read-only, is gone or has another hash than `listed` by then
+/// stays as it is.
+fn write_over(path: &str, bytes: &[u8], listed: [u8; 32]) -> std::result::Result<(), String> {
+    let replaceable = |now: &str| {
+        #[cfg(test)]
+        if let Some(change) = crate::cmd::library::BEFORE_FILE_CHECK.take() {
+            change();
+        }
+        check_changeable(now, None).map_err(EngineError::Other)?;
+        if fileio::file_sha256(now) == Some(listed) { Ok(()) } else { Err(EngineError::ChangedOnDisk) }
+    };
+    crate::file_access::unconfined(|| fileio::write_file_leaving(path, bytes, Some(&replaceable))).map_err(|failed| match failed.error {
+        EngineError::ChangedOnDisk => CHANGED_OUTSIDE.to_string(),
+        error => error.to_string(),
     })
 }
 
@@ -449,9 +467,10 @@ fn move_file(_: &str, _: &str) -> std::result::Result<(), String> {
 }
 
 /// The bytes of JSON library file `bytes` with the string `name` as the value of its top-level
-/// `name`, and every other byte as it was. `None` when it isn't an object in UTF-8.
+/// `name`, and every other byte as it was. `None` when it isn't an object. Bytes that are not UTF-8 are
+/// read as the library readers read them, as replacement characters, and stay in the file.
 pub(crate) fn json_renamed(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = &*String::from_utf8_lossy(bytes);
     let blank = |c: char| c == '\u{feff}' || c.is_whitespace();
     let open = text.len() - text.trim_start_matches(blank).len();
     text.get(open..)?.strip_prefix('{')?;
@@ -479,7 +498,22 @@ pub(crate) fn json_renamed(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
         None if skip(first)? == at => (first, first, format!("\"name\":{name}")),
         None => (first, first, format!("\"name\":{name},")),
     };
-    Some([text.get(..start)?, &put, text.get(end..)?].concat().into_bytes())
+    Some([bytes.get(..lossy_offset(bytes, start))?, put.as_bytes(), bytes.get(lossy_offset(bytes, end)..)?].concat())
+}
+
+/// Where byte `at` of the text that [`String::from_utf8_lossy`] reads from `bytes` is in `bytes`.
+/// `at` is not inside a replacement character.
+fn lossy_offset(bytes: &[u8], at: usize) -> usize {
+    let (mut text, mut raw) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().len();
+        if at <= text + valid {
+            return raw + at - text;
+        }
+        text += valid + char::REPLACEMENT_CHARACTER.len_utf8();
+        raw += valid + chunk.invalid().len();
+    }
+    raw
 }
 
 /// The JSON value of `text` at byte `at`, and where it ends.
@@ -531,6 +565,7 @@ pub(super) fn gpl_renamed(bytes: &[u8], name: &str) -> Vec<u8> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{CHANGED_OUTSIDE, Digest, Sha256, library_file_name, remove, replace, shortened};
+    use crate::cmd::library::BEFORE_FILE_CHECK;
 
     #[test]
     fn a_name_cut_to_a_device_name_is_made_safe() {
@@ -558,6 +593,31 @@ mod tests {
         replace(&old, &new, None, b"saved by another program").unwrap();
         assert_eq!(std::fs::read(&new).unwrap(), b"saved by another program");
         assert!(!std::path::Path::new(&old).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another program saves or deletes the file while the new content is written beside it. A file
+    /// that it saved keeps its bytes, and one that it deleted does not come back.
+    #[test]
+    fn a_file_changed_while_its_new_content_is_written_stays() {
+        let dir = vectorcraft_testkit::temp_dir("user-library-changed-late");
+        let path = dir.join("Inks.gpl");
+        let file = path.to_string_lossy().into_owned();
+        for saved in [Some("saved by another program"), None] {
+            std::fs::write(&path, "read before").unwrap();
+            let there = path.clone();
+            let change = move || match saved {
+                Some(text) => std::fs::write(there, text).unwrap(),
+                None => std::fs::remove_file(there).unwrap(),
+            };
+            BEFORE_FILE_CHECK.set(Some(Box::new(change)));
+            assert_eq!(replace(&file, &file, Some(b"renamed"), b"read before"), Err(CHANGED_OUTSIDE.to_string()), "{saved:?}");
+            assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), saved);
+        }
+
+        std::fs::write(&path, "read before").unwrap();
+        replace(&file, &file, Some(b"renamed"), b"read before").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"renamed");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

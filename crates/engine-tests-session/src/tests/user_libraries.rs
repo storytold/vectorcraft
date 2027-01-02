@@ -373,6 +373,34 @@ fn a_rename_changes_the_name_in_a_file_and_nothing_else() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A swatch or graphic style library file with bytes that are not UTF-8 is listed, and a rename
+/// changes its name and keeps those bytes.
+#[test]
+fn a_rename_keeps_bytes_that_are_not_utf8() {
+    for c in [&KINDS[0], &KINDS[3]] {
+        let (mut s, base, dir) = one_and_two(c, "not-utf8");
+        let ext = c.kind.ext;
+        let native = std::fs::read_to_string(dir.join(format!("One.{ext}"))).unwrap();
+        let (head, tail) = native.split_once("\"One\"").unwrap();
+        let head = head.trim_start().strip_prefix('{').unwrap();
+        let tail = tail.trim_end().strip_suffix('}').unwrap();
+        // A lone byte, a cut character and bytes that begin none, before, in and after the name.
+        let file = |name: &[u8]| {
+            let before: &[u8] = b"{\"before\": \"caf\xe9 \xf0\x9f \xff\xfe\",";
+            [before, head.as_bytes(), name, tail.as_bytes(), b",\"after\": \"\xe9\xe9\"}"].concat()
+        };
+        std::fs::write(dir.join(format!("One.{ext}")), file(b"\"On\xe9\"")).unwrap();
+        let one = format!("user/One.{ext}");
+        assert_eq!(user(&mut s, &c.kind)[0], pair(&one, "On\u{fffd}"));
+
+        let reply = run(&mut s, c.rename, json!({"library": one, "name": "Brand"}));
+        assert_eq!((&reply["library"], &reply["name"]), (&json!(format!("user/Brand.{ext}")), &json!("Brand")));
+        assert!(std::fs::read(dir.join(format!("Brand.{ext}"))).unwrap() == file(b"\"Brand\""), "{}: only the name changed", c.kind.name);
+        assert_eq!(files(&dir), [format!("Brand.{ext}"), format!("Two.{ext}")]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A name for two libraries in files of different formats needs an id, a file of another library is
 /// never replaced, and a library in a format that holds no name is named after its file.
 #[test]

@@ -1404,6 +1404,24 @@ fn snapshot(d: &Fields) -> Snapshot {
     STEP_FIELDS.iter().chain(&STEP_MARKS).filter_map(|k| Some((k.to_string(), d.fields.get(*k)?.clone()))).collect()
 }
 
+/// Gives the dialog's values `fields` the library that their limit is now, after the library was
+/// renamed (its new id) or deleted (no limit). The mark of the reduction ([`REDUCED`]) follows a rename,
+/// so the rows stay. After a deletion it follows only with `keep_rows`, and [`sync`] otherwise reduces
+/// the art again without the limit.
+fn follow_library(app: &VectorcraftApp, fields: &mut Snapshot, keep_rows: bool) {
+    let now = |limit: &Value| library_panel::manage::limit_now(app, limit.as_str()?);
+    if let Some(limit) = fields.get_mut("limitTo")
+        && let Some(id) = now(limit)
+    {
+        *limit = id.into();
+    }
+    if let Some(limit) = fields.get_mut(REDUCED).and_then(|mark| mark.get_mut("limitTo"))
+        && let Some(id) = now(limit).filter(|id| keep_rows || !id.is_empty())
+    {
+        *limit = id.into();
+    }
+}
+
 /// Leave Undo Changes and Redo Changes no step to go to, after another color group is selected or
 /// Save Changes rewrites the group: the dialog's steps start again from the fields `d` has then, as on
 /// a new opening, so fields set before the next frame or step are a step back to them.
@@ -1490,9 +1508,19 @@ impl Steps {
         if back { self.history.can_undo() || self.pending(d) } else { self.history.can_redo() && !self.pending(d) }
     }
 
-    /// Undo Changes (`back`) or Redo Changes on `d`: give it the fields of the step before or after.
+    /// Gives the fields that changes are told from the library that their limit is now
+    /// ([`follow_library`]), so that a rename is no step.
+    fn follow_library(&mut self, app: &VectorcraftApp) {
+        follow_library(app, &mut self.settled, false);
+        if let Some(opened) = &mut self.opened {
+            follow_library(app, opened, true);
+        }
+    }
+
+    /// Undo Changes (`back`) or Redo Changes on `d`: give it the fields of the step before or after,
+    /// limited to the library of that step under its name now ([`follow_library`]).
     /// Returns false when there is none.
-    fn step(&mut self, d: &mut Fields, back: bool) -> bool {
+    fn step(&mut self, app: &VectorcraftApp, d: &mut Fields, back: bool) -> bool {
         if self.opened.is_some() {
             return false;
         }
@@ -1501,6 +1529,7 @@ impl Steps {
         if !self.history.step(&mut now, if back { Step::Undo } else { Step::Redo }) {
             return false;
         }
+        follow_library(app, &mut now, true);
         for k in STEP_FIELDS.iter().chain(&STEP_MARKS) {
             match now.get(*k) {
                 Some(v) => d.fields.insert(k.to_string(), v.clone()),
@@ -1601,10 +1630,8 @@ impl Work {
     /// Reads the art for fields set since the last frame, as the next frame would; the first time,
     /// the steps start ([`seed`]).
     fn begin(&mut self, app: &mut VectorcraftApp) {
-        // The limit follows its library when that is renamed or deleted.
-        if let Some(limit) = crate::panels::library_panel::manage::limit_now(app, &self.fields.str("limitTo")) {
-            self.fields.fields.insert("limitTo".into(), limit.into());
-        }
+        follow_library(app, &mut self.fields.fields, false);
+        self.steps.follow_library(app);
         let baseline = self.steps.opened.take().map(|opened| seed(app, &self.fields, &opened));
         sync(app, &mut self.fields);
         sync_theme(app, &mut self.fields);
@@ -1629,7 +1656,7 @@ impl Work {
         }
         self.steps.take_restart(&mut self.fields);
         if let Some(back) = filed.step {
-            self.steps.step(&mut self.fields, back);
+            self.steps.step(app, &mut self.fields, back);
         }
         if let Some(sb) = filed.randomize {
             randomize(app, &mut self.fields, sb);
@@ -1829,7 +1856,7 @@ pub(crate) fn step(app: &mut VectorcraftApp, back: bool) -> Result<Value, String
     let mut work = dialogs.with(|host| host.get_mut_by_id::<RecolorDialog>(id).map(RecolorDialog::take_work)).ok_or(NOT_OPEN)?;
     // Fields set since the last frame take effect first, as the next frame would give them.
     work.begin(app);
-    let changed = work.steps.step(&mut work.fields, back);
+    let changed = work.steps.step(app, &mut work.fields, back);
     if changed {
         work.filed.edited = None;
         sync_weights(app, &mut work.fields);
@@ -6603,6 +6630,77 @@ mod tests {
     /// Whether Undo Changes (`back`) or Redo Changes can run.
     fn can(rc: &Recolor, back: bool) -> bool {
         can_step(&rc.app(), back)
+    }
+
+    /// Recolor Artwork on a red square, limited to User Defined library One beside library Two, with
+    /// Preview off and its row edited as one step → the dialog, the row as the art was reduced and the
+    /// edited row.
+    fn limited_to_one(dir: &std::path::Path) -> (Recolor, Vec<Value>, Vec<Value>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut app = app(100);
+        let id = square(&mut app, 10.0, "#ff0000");
+        app.session.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+        for name in ["One", "Two"] {
+            app.run("swatch.library.save", json!({"user": true, "name": name})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut rc = opened(app, json!({"library": "One"}));
+        rc.set("preview", json!(false)).unwrap();
+        rc.settled();
+        assert_eq!(rc.field("limitTo"), Some(json!("user/One.vcswatches")));
+        let reduced = rc.rows();
+        edit_first(&mut rc, "rgb 0 0 0");
+        rc.settled();
+        let edited = rc.rows();
+        assert_ne!(edited[0]["to"], reduced[0]["to"]);
+        (rc, reduced, edited)
+    }
+
+    /// The rows and steps stay when the limit's library is renamed, and the steps made before go to
+    /// the library under its new name. Another library still reduces the art again.
+    #[test]
+    fn a_renamed_limit_library_keeps_the_edited_rows_and_the_steps() {
+        let dir = vectorcraft_testkit::temp_dir("recolor-limit-renamed");
+        let (mut rc, reduced, edited) = limited_to_one(&dir);
+        let (undo, redo, _) = internal_history(&rc);
+        rc.app().run("swatch.library.rename", json!({"library": "One", "name": "Brand"})).unwrap();
+        rc.settled();
+        let brand = Some(json!("user/Brand.vcswatches"));
+        assert_eq!((rc.field("limitTo"), rc.rows()), (brand.clone(), edited.clone()));
+        let (undo_now, redo_now, _) = internal_history(&rc);
+        assert_eq!((undo_now, redo_now), (undo, redo), "a rename is no step");
+
+        for (back, rows) in [(true, &reduced), (false, &edited)] {
+            assert_eq!(step(&mut rc.app(), back).unwrap()["changed"], json!(true));
+            rc.settled();
+            assert_eq!((rc.field("limitTo"), &rc.rows()), (brand.clone(), rows), "back: {back}");
+            assert_eq!(can(&rc, false), back, "the frame after a step records none");
+        }
+
+        rc.set("limitTo", json!("user/Two.vcswatches")).unwrap();
+        rc.settled();
+        assert_eq!(rc.rows()[0]["to"], reduced[0]["to"], "another library reduces the art again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Deleting the limit's library reduces the art without a limit. Undo Changes brings the edited
+    /// rows back without the limit, and then goes on to the step before.
+    #[test]
+    fn undo_changes_goes_back_past_a_deleted_limit_library() {
+        let dir = vectorcraft_testkit::temp_dir("recolor-limit-deleted");
+        let (mut rc, reduced, edited) = limited_to_one(&dir);
+        rc.app().run("swatch.library.delete", json!({"library": "One"})).unwrap();
+        rc.settled();
+        assert_eq!(rc.field("limitTo"), Some(json!("")));
+        assert_ne!(rc.rows()[0]["to"], edited[0]["to"], "the art is reduced again");
+
+        for rows in [&edited, &reduced] {
+            assert_eq!(step(&mut rc.app(), true).unwrap()["changed"], json!(true));
+            rc.settled();
+            assert_eq!((rc.field("limitTo"), &rc.rows()), (Some(json!("")), rows));
+            assert!(can(&rc, false), "the frame after a step records none");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Save Changes that recolors linked art reads the rows from the art again; a color added on the
