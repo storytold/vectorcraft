@@ -1112,13 +1112,43 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             if xf.as_coeffs()[..4] == [1., 0., 0., 1.] {
                 return self;
             }
+            self.resized(vectorcraft_doc::image_quad::max_stretch(xf))
+        }
+
+        fn resized(self, stretch: f64) -> Self {
             let base = match self {
                 Self::Original => 0.0,
                 Self::Scaled(quarters) => f64::from(quarters),
                 Self::Unknown => return Self::Unknown,
             };
-            let quarters = (base + 4.0 * vectorcraft_doc::image_quad::max_stretch(xf).log2()).ceil();
+            let quarters = (base + 4.0 * stretch.log2()).ceil();
             if quarters.is_nan() || quarters > 80.0 { Self::Unknown } else { Self::Scaled(quarters.max(-80.0) as i8) }
+        }
+
+        // A member of a group can grow by more than the enclosing group does.
+        // Use the same matching and stretch estimate as the clipboard budget.
+        fn between(self, a: &Node, b: &Node, depth: usize) -> Self {
+            use vectorcraft_doc::blend::{member_pairs_of, step_stretches};
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+                return Self::Unknown;
+            }
+            if let Some(pairs) = member_pairs_of(a, b) {
+                let mut bound = self.resized(1.0);
+                for (a, b) in pairs {
+                    if let (Some(a), Some(b)) = (a, b) {
+                        bound = match (bound, self.between(a, b, depth + 1)) {
+                            (Self::Scaled(a), Self::Scaled(b)) => Self::Scaled(a.max(b)),
+                            _ => Self::Unknown,
+                        };
+                    }
+                }
+                bound
+            } else if a.geometric_bounds().is_some() && b.geometric_bounds().is_some() {
+                let (stretches, _) = step_stretches(a, b);
+                self.resized(stretches[0].max(stretches[1]))
+            } else {
+                Self::Unknown
+            }
         }
 
         fn steps(self, keys: &[Arc<Node>], spec: &vectorcraft_doc::BlendSpec) -> Vec<usize> {
@@ -1137,10 +1167,13 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
         }
     }
 
+    type InlinePlaces = Arc<HashMap<usize, Affine>>;
+
     struct Count<'a> {
         symbols: HashMap<&'a str, &'a Node>,
         boxes: vectorcraft_doc::SymbolBoxes<'a>,
         memo: HashMap<(*const Node, Placement, bool), Cost>,
+        inline_places: HashMap<*const vectorcraft_doc::TextObject, InlinePlaces>,
         // A cycle is still a cycle when each instance changes the scale.
         active: HashSet<*const Node>,
         limit: usize,
@@ -1176,6 +1209,17 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             Some(total)
         }
 
+        fn inline_places(&mut self, t: &'a vectorcraft_doc::TextObject) -> InlinePlaces {
+            self.inline_places
+                .entry(std::ptr::from_ref(t))
+                .or_insert_with(|| {
+                    let doc = self.boxes.document();
+                    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t));
+                    Arc::new(layout.inlines.iter().map(|g| (g.run, g.xf)).collect())
+                })
+                .clone()
+        }
+
         fn extra(&mut self, n: &'a Node, depth: usize, placement: Placement) -> Option<Cost> {
             let mut total = Cost::default();
             if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
@@ -1188,13 +1232,20 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         // pieces of this symbol's own art, but not its already charged
                         // nested symbol art: the 9-slice map places objects drawing symbol
                         // art once, not once in each of the cells.
-                        let sliced = if placement == Placement::Original {
-                            self.boxes.slice_map(symbol, *xf).is_some()
+                        let (sliced, placed) = if placement == Placement::Original {
+                            // The real map supplies a bound for all nine cells, including
+                            // a middle cell stretched farther than the instance itself.
+                            match self.boxes.slice_map(symbol, *xf) {
+                                Some(map) => (true, placement.resized(map.max_stretch())),
+                                None => (false, placement.through(*xf)),
+                            }
+                        } else if self.boxes.document().symbol_nine_slice(symbol).is_some() {
+                            // A containing placement can change the slice map. Its cell
+                            // transforms are no longer known from this instance alone.
+                            (true, Placement::Unknown)
                         } else {
-                            self.boxes.document().symbol_nine_slice(symbol).is_some()
+                            (false, placement.through(*xf))
                         };
-                        // A slice can stretch its middle more than the instance's scale.
-                        let placed = if sliced { Placement::Unknown } else { placement.through(*xf) };
                         let mut cost = self.node(art, depth + 1, placed, true)?;
                         if sliced {
                             cost.own = cost.own.checked_mul(vectorcraft_doc::MAX_SLICE_GROWTH as usize)?;
@@ -1202,12 +1253,15 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         total.expanded = self.add(total.expanded, cost.total()?)?;
                     }
                 }
-                NodeKind::Text(t) => {
-                    for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                        if let Some(art) = self.symbols.get(inline.symbol.as_str()).copied() {
-                            let cost = self.node(art, depth + 1, Placement::Unknown, true)?.total()?;
-                            total.expanded = self.add(total.expanded, cost)?;
-                        }
+                NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => {
+                    let places = self.inline_places(t);
+                    for (run, inline) in t.runs.iter().enumerate().filter_map(|(i, r)| Some((i, r.inline.as_ref()?))) {
+                        let Some(art) = self.symbols.get(inline.symbol.as_str()).copied() else { continue };
+                        let placed = places.get(&run).map_or(Placement::Unknown, |xf| {
+                            placement.through(self.boxes.document().inline_placement(&inline.symbol, t.xf * *xf).xf)
+                        });
+                        let cost = self.node(art, depth + 1, placed, true)?.total()?;
+                        total.expanded = self.add(total.expanded, cost)?;
                     }
                 }
                 NodeKind::Blend { children, spec } => {
@@ -1215,8 +1269,12 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                     // Count their expanded costs as well; the keys themselves are
                     // already counted by the ordinary tree walk.
                     for (pair, steps) in children.windows(2).zip(placement.steps(children, spec)) {
-                        let a = self.node(&pair[0], depth + 1, Placement::Unknown, true)?;
-                        let b = self.node(&pair[1], depth + 1, Placement::Unknown, true)?;
+                        if steps == 0 {
+                            continue;
+                        }
+                        let copied = placement.between(&pair[0], &pair[1], depth + 1);
+                        let a = self.node(&pair[0], depth + 1, copied, true)?;
+                        let b = self.node(&pair[1], depth + 1, copied, true)?;
                         total.own = self.add(total.own, self.add(a.own, b.own)?.checked_mul(steps)?)?;
                         total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
                     }
@@ -1280,7 +1338,8 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
     for symbol in &d.symbols {
         symbols.entry(symbol.name.as_str()).or_insert(symbol.art.as_ref());
     }
-    let mut count = Count { symbols, boxes: d.symbol_boxes().quick(), memo: HashMap::new(), active: HashSet::new(), limit };
+    let mut count =
+        Count { symbols, boxes: d.symbol_boxes().quick(), memo: HashMap::new(), inline_places: HashMap::new(), active: HashSet::new(), limit };
     let (mut at, mut total) = (0, 0);
     for layer in &d.layers {
         count.prefix(layer, images, &mut at, (None, true), 1, &mut total)?;
@@ -1699,6 +1758,94 @@ mod flatten_budget_tests {
     }
 
     #[test]
+    fn legacy_ai_flattening_keeps_short_blends_in_slightly_scaled_slices() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, SymbolNineSlice};
+
+        let mut d = Document::new(100., 100.);
+        let layer = d.layers[0].id;
+        let keys = [0., 60.]
+            .map(|x| {
+                Arc::new(Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(x, 0., x + 10., 20.)),
+                    Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+                ))
+            })
+            .to_vec();
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.), ..Default::default() };
+        assert!(vectorcraft_doc::blend::blend_steps(&keys, &spec)[0] < 10);
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        symbol(&mut d, "sliced blend", blend);
+        d.set_symbol_nine_slice("sliced blend", Some(SymbolNineSlice::default()));
+        let xf = Affine::scale(1.2);
+        let map = d.symbol_slice_map("sliced blend", xf).unwrap();
+        assert!(map.max_stretch() > 1.0 && map.max_stretch() < 2.0);
+        let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "sliced blend".into(), xf });
+        d.insert(Some(layer), 0, placed).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // The 28-piece allowance applies to at most the short placed blend,
+        // not 1,000 generated steps. The latter would cost over 56,000 visits.
+        assert!(flatten_work(&d, &images, 3).is_none());
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(28 * 25 + 3, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_keeps_short_blends_in_inline_and_blended_art() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, CharStyle, InlineArt, TextObject, TextRun};
+
+        for inline in [false, true] {
+            let mut d = Document::new(100., 100.);
+            let layer = d.layers[0].id;
+            let mut blend = |y| {
+                let keys = [0., 60.]
+                    .map(|x| {
+                        Arc::new(Node::path(
+                            d.alloc_id(),
+                            shapes::rectangle(Rect::new(x, y, x + 10., y + 20.)),
+                            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+                        ))
+                    })
+                    .to_vec();
+                Node::new(
+                    d.alloc_id(),
+                    NodeKind::Blend { children: keys, spec: Box::new(BlendSpec { spacing: BlendSpacing::Distance(10.), ..Default::default() }) },
+                )
+            };
+            let first = blend(0.);
+            let art = if inline {
+                symbol(&mut d, "inline blend", first);
+                let mut t = TextObject::point(Point::new(10., 20.), "", CharStyle::default());
+                t.runs = vec![TextRun::inline(InlineArt::new("inline blend"), CharStyle::default())];
+                // The renderer can lay out the actual placement.
+                assert_eq!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &d.inline_resolved(&t)).inlines.len(), 1);
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+            } else {
+                let second = blend(40.);
+                Node::new(
+                    d.alloc_id(),
+                    NodeKind::Blend {
+                        children: vec![Arc::new(first), Arc::new(second)],
+                        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+                    },
+                )
+            };
+            d.insert(Some(layer), 0, art).unwrap();
+            let image = partial_image(&mut d, 10.);
+            d.insert(Some(layer), 1, image).unwrap();
+            let images = see_through_images(&d, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            assert!(flatten_work(&d, &images, 100).is_some(), "short blends should not be counted as 1,000 steps");
+        }
+    }
+
+    #[test]
     fn legacy_ai_flattening_does_not_compound_slice_growth_for_nested_symbols() {
         use craft_geom::shapes;
         use vectorcraft_color::Color;
@@ -1909,7 +2056,7 @@ mod flatten_budget_tests {
             // seed a memo entry erroneously reused for the placed second instance.
             let limit = 10 + 4 * plain_steps;
             flatten_images("document.save", &mut d.clone(), &images, None, &mut FlattenBudget::new(limit, 10_000)).unwrap();
-            let NodeKind::SymbolInstance { xf: placed, .. } = &mut d.node_mut(second_id).unwrap().kind else { unreachable!() };
+            let NodeKind::SymbolInstance { xf: placed, .. } = &mut d.node_mut(second_id).unwrap().kind else { panic!("expected a symbol instance") };
             *placed = xf;
             assert!(
                 flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(limit, 10_000))

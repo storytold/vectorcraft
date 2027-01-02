@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_color::Color;
-use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors_at};
+use vectorcraft_doc::blend::{
+    KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors_at, step_stretches,
+};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::pattern::in_solid_colors;
@@ -873,17 +875,6 @@ fn shows_counted_art(nodes: &[Arc<Node>]) -> bool {
         });
     }
     found
-}
-
-/// How much a step between keys `a` and `b` of a Blend stretches a copy of each at most: a copy takes a
-/// size between those of both. Also whether it stretches both evenly.
-fn step_stretches(a: &Node, b: &Node) -> ([f64; 2], bool) {
-    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return ([1.0; 2], true) };
-    let ratio = |own: f64, other: f64| if own > 1e-9 { other / own } else { 1.0 };
-    let ratios = |own: Rect, other: Rect| [ratio(own.width(), other.width()), ratio(own.height(), other.height())];
-    let stretches = [ratios(a, b), ratios(b, a)];
-    let even = stretches.iter().all(|[across, down]| (across - down).abs() <= 1e-9 * across.max(*down));
-    (stretches.map(|[across, down]| across.max(down).max(1.0)), even)
 }
 
 /// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
