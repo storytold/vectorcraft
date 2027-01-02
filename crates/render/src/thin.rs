@@ -68,11 +68,16 @@ const CURVE_PARTS: u32 = 8;
 /// effect folds over itself can have a hundred for each edge.
 const MAX_CROSSINGS: usize = 1;
 
-/// The most comparisons of two edges or parts of them, for each edge of a path, to count its crossings.
+/// The most comparisons of two edges or parts of them, for each edge of a path, to count its crossings. The search for
+/// the edges that are near each other takes at most as many steps.
 const MAX_COMPARED: usize = 1024;
 
-/// The most times that two curves are halved, counted together, to see whether they cross.
-const MAX_HALVINGS: u32 = 32;
+/// The most times that two curves are divided, counted together, to see whether they cross.
+const MAX_DIVISIONS: u32 = 32;
+
+/// Where a curve is divided. The edges of symmetric art often cross in the middle of a curve, and a crossing at the
+/// point of division would look like a touch of both parts.
+const DIVISION: f64 = 0.48;
 
 /// The most anchors of a shape that can be a [`Strip`].
 const MAX_STRIP_ANCHORS: usize = 16;
@@ -653,7 +658,7 @@ fn cleaned(path: &BezPath, rings: &[Ring], rule: FillRule) -> Option<BezPath> {
 }
 
 /// Do at most [`MAX_CROSSINGS`] pairs of edges for each edge of `rings`, the subpaths of `path`, cross? Also no
-/// when finding out takes more than [`MAX_COMPARED`] comparisons for each.
+/// when finding out takes more than [`MAX_COMPARED`] comparisons or steps for each.
 fn crosses_seldom(path: &BezPath, rings: &[Ring]) -> bool {
     let mut edges = Vec::new();
     for ring in rings {
@@ -662,40 +667,37 @@ fn crosses_seldom(path: &BezPath, rings: &[Ring]) -> bool {
     crossings_within(&edges, edges.len().saturating_mul(MAX_CROSSINGS), edges.len().saturating_mul(MAX_COMPARED))
 }
 
-/// Do at most `most` pairs of `edges` [`cross`]? Also no when finding out takes more than `comparisons`.
+/// Do at most `most` pairs of `edges` [`cross`]? Also no when finding out takes more than `comparisons`, or more than
+/// [`MAX_COMPARED`] steps for each edge to find those near it.
 fn crossings_within(edges: &[PathSeg], mut most: usize, mut comparisons: usize) -> bool {
     let Some(near) = BoxIndex::new(edges.iter().enumerate().map(|(i, edge)| (hull(*edge), i)).collect()) else { return true };
-    for (i, edge) in edges.iter().enumerate() {
-        let mut within = true;
-        near.visit(hull(*edge), &mut |&other| {
+    let mut steps = edges.len().saturating_mul(MAX_COMPARED);
+    edges.iter().enumerate().all(|(i, edge)| {
+        near.visit_within(hull(*edge), &mut steps, &mut |&other| {
             // Each pair is compared once.
-            if !within || other <= i {
-                return;
+            if other <= i {
+                return true;
             }
-            let crosses = cross(*edge, edges[other], MAX_HALVINGS, &mut comparisons);
+            let crosses = cross(*edge, edges[other], MAX_DIVISIONS, &mut comparisons);
             let left = crosses.and_then(|crosses| most.checked_sub(usize::from(crosses)));
-            within = left.is_some();
             most = left.unwrap_or(0);
-        });
-        if !within {
-            return false;
-        }
-    }
-    true
+            left.is_some()
+        })
+    })
 }
 
 /// Do `a` and `b` pass through each other, or lie on each other along a part of their length? Edges that only
 /// touch, as at a corner of a path, do not. While the lines between the ends of two curves leave that open,
-/// the curves are halved, until they lie within [`FINE`] of those lines and at most `halvings` times. `None`
-/// when `comparisons`, those of the halves included, runs out.
-fn cross(a: PathSeg, b: PathSeg, halvings: u32, comparisons: &mut usize) -> Option<bool> {
+/// the curves are divided, until they lie within [`FINE`] of those lines and at most `divisions` times. `None`
+/// when `comparisons`, those of the parts included, runs out.
+fn cross(a: PathSeg, b: PathSeg, divisions: u32, comparisons: &mut usize) -> Option<bool> {
     *comparisons = comparisons.checked_sub(1)?;
     if !hull(a).overlaps(hull(b)) {
         return Some(false);
     }
     let (bow_a, bow_b) = (bow(a), bow(b));
     let (line_a, line_b) = (Line::new(a.start(), a.end()), Line::new(b.start(), b.end()));
-    if halvings == 0 || bow_a + bow_b <= FINE {
+    if divisions == 0 || bow_a + bow_b <= FINE {
         return Some(lines_cross(line_a, line_b));
     }
     if a == b || a == b.reverse() {
@@ -714,9 +716,8 @@ fn cross(a: PathSeg, b: PathSeg, halvings: u32, comparisons: &mut usize) -> Opti
         return Some(false);
     }
     let (curve, other) = if bow_a > bow_b { (a, b) } else { (b, a) };
-    let (first, second) = curve.subdivide();
-    for half in [first, second] {
-        if cross(half, other, halvings - 1, comparisons)? {
+    for part in [curve.subsegment(0.0..DIVISION), curve.subsegment(DIVISION..1.0)] {
+        if cross(part, other, divisions - 1, comparisons)? {
             return Some(true);
         }
     }
@@ -990,6 +991,18 @@ mod tests {
         assert!(crossings_within(&edges, 0, 800) && !crossings_within(&edges, 0, 799));
     }
 
+    /// The edges near each other are found among many long strips that lie close above each other, each moved
+    /// sideways.
+    #[test]
+    fn long_strips_above_each_other_are_searched_within_the_limit() {
+        let strips = (0..8000u32).map(|i| {
+            let (x, y) = (f64::from(i * 37 % 100), 0.05 * f64::from(i));
+            rect(Rect::new(x, y, x + 500.0, y + 0.02), false)
+        });
+        let edges = edges_of(strips);
+        assert!(crossings_within(&edges, 0, edges.len()), "one comparison for each corner");
+    }
+
     /// A circle of four curves that starts at the angle `turn`.
     fn circle(center: Point, radius: f64, turn: f64) -> BezPath {
         let spoke = |i: u32| radius * Vec2::from_angle(turn + std::f64::consts::FRAC_PI_2 * f64::from(i % 4));
@@ -1016,10 +1029,27 @@ mod tests {
     #[test]
     fn a_curve_crosses_a_line_that_it_reaches_past() {
         let level = PathSeg::Line(Line::new((0.0, 0.0), (10.0, 0.0)));
-        let crosses = |a: PathSeg, b: PathSeg| cross(a, b, MAX_HALVINGS, &mut 1000);
+        let crosses = |a: PathSeg, b: PathSeg| cross(a, b, MAX_DIVISIONS, &mut 1000);
         for (lowest, middle, expected) in [("past the line", -3.0, true), ("short of the line", -0.5, false)] {
             let curve = PathSeg::Quad(QuadBez::new((0.0, 1.0), (5.0, middle), (10.0, 1.0)));
             assert_eq!((crosses(level, curve), crosses(curve, level)), (Some(expected), Some(expected)), "its lowest point is {lowest}");
+        }
+    }
+
+    /// A line can cross a curve at any point of it, also in its middle and at a sixteenth. One that only reaches its
+    /// highest point does not cross it.
+    #[test]
+    fn a_line_through_a_round_part_of_a_curve_crosses_it() {
+        let crosses = |a: PathSeg, b: PathSeg| cross(a, b, MAX_DIVISIONS, &mut 1000);
+        let arch = PathSeg::Quad(QuadBez::new((0.0, 0.0), (5.0, 10.0), (10.0, 0.0)));
+        let dip = PathSeg::Quad(QuadBez::new((0.0, 15.0), (8.0, -113.0), (16.0, 15.0)));
+        for (name, curve, line, expected) in [
+            ("through its middle", arch, Line::new((5.0, 1.0), (5.0, 10.0)), true),
+            ("through a sixteenth of it", dip, Line::new((0.875, 0.0), (1.125, 0.0)), true),
+            ("at its highest point", arch, Line::new((0.0, 5.0), (10.0, 5.0)), false),
+        ] {
+            let line = PathSeg::Line(line);
+            assert_eq!((crosses(curve, line), crosses(line, curve)), (Some(expected), Some(expected)), "{name}");
         }
     }
 

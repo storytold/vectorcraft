@@ -23,7 +23,10 @@ impl<T> BoxIndex<T> {
             Node::Leaves(entries)
         } else {
             let mid = entries.len() / 2;
-            let level = |b: Rect| if bounds.width() >= bounds.height() { b.center().x } else { b.center().y };
+            // Split along the axis on which the centers lie farther apart. On the longer side of `bounds`, long strips
+            // above each other would fall into halves of the same height.
+            let centers = entries.iter().map(|(b, _)| Rect::from_points(b.center(), b.center())).reduce(|a, b| a.union(b))?;
+            let level = |b: Rect| if centers.width() >= centers.height() { b.center().x } else { b.center().y };
             entries.select_nth_unstable_by(mid, |(a, _), (b, _)| level(*a).total_cmp(&level(*b)));
             let right = entries.split_off(mid);
             Node::Branch(Box::new(Self::new(entries)?), Box::new(Self::new(right)?))
@@ -33,25 +36,29 @@ impl<T> BoxIndex<T> {
 
     /// Run `take` for each value whose box shares a point with `rect`, their edges included.
     pub fn visit<'a>(&'a self, rect: Rect, take: &mut impl FnMut(&'a T)) {
+        self.visit_within(rect, &mut usize::MAX, &mut |value| {
+            take(value);
+            true
+        });
+    }
+
+    /// [`visit`](Self::visit) until `take` returns false or `steps` runs out, which counts down for each part of the
+    /// tree. Returns false when it stops before the end.
+    pub fn visit_within<'a>(&'a self, rect: Rect, steps: &mut usize, take: &mut impl FnMut(&'a T) -> bool) -> bool {
         #[cfg(test)]
         super::tests::MARQUEE_REGION_WORK.set(super::tests::MARQUEE_REGION_WORK.get() + 1);
+        let Some(rest) = steps.checked_sub(1) else { return false };
+        *steps = rest;
         if !rect.overlaps(self.bounds) {
-            return;
+            return true;
         }
         match &self.node {
-            Node::Leaves(entries) => {
-                for (b, value) in entries {
-                    #[cfg(test)]
-                    super::tests::MARQUEE_REGION_WORK.set(super::tests::MARQUEE_REGION_WORK.get() + 1);
-                    if rect.overlaps(*b) {
-                        take(value);
-                    }
-                }
-            }
-            Node::Branch(left, right) => {
-                left.visit(rect, take);
-                right.visit(rect, take);
-            }
+            Node::Leaves(entries) => entries.iter().all(|(b, value)| {
+                #[cfg(test)]
+                super::tests::MARQUEE_REGION_WORK.set(super::tests::MARQUEE_REGION_WORK.get() + 1);
+                !rect.overlaps(*b) || take(value)
+            }),
+            Node::Branch(left, right) => left.visit_within(rect, steps, take) && right.visit_within(rect, steps, take),
         }
     }
 }
