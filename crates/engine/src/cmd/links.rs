@@ -866,8 +866,11 @@ impl Found {
     }
 }
 
-/// A file as located and stamped in the current operation. An exact timestamp and the file's
-/// identity, where supplied by the platform, keep replaced or rewritten files apart.
+/// A file as located and stamped in the current operation. An exact modification time and the
+/// file's identity distinguish most replacements and rewrites; Unix also supplies a change time.
+/// Windows does not expose change time through our safe file identity API. We accept that an
+/// in-place rewrite preserving size and modification time may go unnoticed within one operation.
+/// A separate operation does not reuse this cache.
 type ProbedFile = (PathBuf, u64, (bool, std::time::Duration), Option<[u64; 4]>);
 
 #[derive(Default)]
@@ -9088,6 +9091,50 @@ mod tests {
         assert_eq!(updated["updated"], json!([id.0]), "{updated}");
         let (link, _, _) = linked(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
         assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+    }
+
+    /// Each placed page keeps its preview, but shared file bytes must not exhaust the read room.
+    #[test]
+    fn read_room_counts_shared_source_once_and_each_page_preview() {
+        let dir = Folder::new("link-shared-room");
+        let path = dir.file("pages.pdf");
+        let next = dir.file("next.pdf");
+        let page = || PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f");
+        write(&path, &pdf(&[page(), page()], None));
+        write(&next, &pdf(&[page()], None));
+        let mut s = session();
+        for (file, page) in [(&path, 1), (&path, 2), (&next, 1)] {
+            s.execute("file.place", &json!({"path": file, "link": true, "page": page})).unwrap();
+        }
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let pages: Vec<_> = groups.iter().filter(|g| g.link.path == path).collect();
+        assert_eq!(pages.len(), 2);
+        let next_group = groups.iter().find(|g| g.link.path == next).unwrap();
+        let file = found_at(next.clone()).unwrap();
+
+        let mut first = doc.images[&pages[0].key].clone();
+        first.proxy = Some(Arc::new(vec![0; 17]));
+        let mut second = first.clone();
+        second.proxy = Some(Arc::new(vec![0; 19]));
+        assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
+
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        let exactly = first.bytes.len() as u64 + 17 + 19 + file.size;
+        // With no extra free memory, the remaining read fits exactly only if the source is
+        // charged once and both previews are charged.
+        with_limit(exactly, || assert!(room.admits(next_group, &file)));
+        with_limit(exactly - 1, || assert!(!room.admits(next_group, &file)));
+
+        // Equal contents in a different allocation still occupy additional memory.
+        second.bytes = Arc::new(first.bytes.as_ref().clone());
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        with_limit(exactly, || assert!(!room.admits(next_group, &file)));
+        with_limit(exactly + first.bytes.len() as u64, || assert!(room.admits(next_group, &file)));
     }
 
     /// The cache already holds the file of the unchanged page; the modified page can reuse that

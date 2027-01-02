@@ -1,7 +1,8 @@
 //! The size limit that the linked files share which are read when a document opens or its art is placed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use vectorcraft_doc::source::need_memory;
 use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC};
@@ -51,6 +52,8 @@ pub(crate) fn with_limit<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
 pub(super) struct ReadRoom {
     /// The bytes that the files read take in memory.
     held: u64,
+    /// Source allocations counted so far. Weak references prevent pointer reuse without keeping bytes alive.
+    sources: HashMap<usize, Weak<Vec<u8>>>,
     /// The images read. All links with the same [`ReadAs`] share what was read; a file whose links make its
     /// colors in two ways is read as two images.
     images: BTreeSet<ReadAs>,
@@ -65,8 +68,11 @@ impl ReadRoom {
     pub(super) fn of(d: &Document, groups: &[Group]) -> Self {
         let mut seen = HashSet::new();
         let images = groups.iter().filter(|g| g.document.is_none() && seen.insert(g.key.as_str()));
-        let held = images.filter_map(|g| read_blob(d, &g.key, false)).map(bytes_of).fold(0, u64::saturating_add);
-        Self { held, ..Self::default() }
+        let mut room = Self::default();
+        for blob in images.filter_map(|g| read_blob(d, &g.key, false)) {
+            room.count_blob(blob);
+        }
+        room
     }
 
     /// Whether the file `f` of `g` is an image read already or can be read within the limit or the free memory.
@@ -82,12 +88,20 @@ impl ReadRoom {
         need_memory(more).is_ok()
     }
 
-    /// Counts `blob`, read for `g` from the file at `path`. Each page of a placed document has a copy of
-    /// the file of its own.
+    /// Counts `blob`, read for `g` from the file at `path`. Placed pages share the source allocation
+    /// but each keeps its own preview.
     pub(super) fn count(&mut self, g: &Group, path: &str, blob: &ImageBlob) {
         if g.document.is_some() || self.images.insert(g.read_as(path)) {
-            self.held = self.held.saturating_add(bytes_of(blob));
+            self.count_blob(blob);
         }
+    }
+
+    /// Count each source allocation once, and the preview of each counted blob separately.
+    fn count_blob(&mut self, blob: &ImageBlob) {
+        let address = Arc::as_ptr(&blob.bytes) as usize;
+        let source = if self.sources.insert(address, Arc::downgrade(&blob.bytes)).is_none() { blob.bytes.len() as u64 } else { 0 };
+        let preview = blob.proxy.as_ref().map_or(0, |proxy| proxy.len() as u64);
+        self.held = self.held.saturating_add(source).saturating_add(preview);
     }
 
     /// Notes that the file `f` of `g` is left unread.
@@ -126,11 +140,6 @@ pub(crate) fn name_still_left(d: &Document, left: &BTreeSet<String>, warnings: &
     } else if let Some(w) = warnings.iter_mut().find(|w| **w == note) {
         *w = left_note(&still);
     }
-}
-
-/// The bytes that the file and the preview in `blob` take.
-fn bytes_of(blob: &ImageBlob) -> u64 {
-    (blob.bytes.len() as u64).saturating_add(blob.proxy.as_ref().map_or(0, |proxy| proxy.len() as u64))
 }
 
 /// The warning of the files `left` unread, which names the first [`MAX_NAMED`] and counts the rest.
