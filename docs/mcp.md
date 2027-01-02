@@ -24199,7 +24199,9 @@ the box. Keep this key when reapplying parameters returned by `effect.list`.
 
 A placed image linked to its file (`file.place {path}`, Link on) records the file's absolute path, its size,
 modification time and hash, and keeps a low-resolution preview (at most 256 px a side): a `.vectorcraft` save writes
-the preview instead of the pixels, plus the path relative to the saved file. Links inside symbols, graph designs,
+the preview instead of the pixels, plus the path relative to the saved file. A save while a pattern is edited writes
+the pixels of a linked image that only the pattern's original art shows, also without `includeLinked`, because opening
+the file reads no links of that art. Links inside symbols, graph designs,
 patterns and opacity masks are saved with their relative paths too. `document.open` reads
 the linked files again, looking for each at its path, then at its relative path and by name in the document's folder
 (so a folder moved with its links still opens), and each link, in the layers or inside that art, takes the path where
@@ -32408,7 +32410,8 @@ is never changed. When only the preview of a linked image is loaded and its file
 other pixel formats show the preview recolored; SVG, PDF, EPS, print and `object.flattenTransparency` write the preview
 in its own colors, with a warning. `effect.expandAppearance` and `object.expand` expand the other objects and leave the
 one that adjusts such an image, with a warning that names the file (an error from `effect.expandAppearance` when nothing
-else expands). An image whose color mask hides some of it needs no file: its masked pixels are in the document. An
+else expands). Type whose inline graphic shows such an image stays too. An image whose color mask hides some of it
+needs no file: its masked pixels are in the document. An
 adjusted image with spot channels (DCS, PSD) is recolored in process colors without them, also with a warning. An
 image showing the missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
 images alone. Patterns and the shadows and glows of raster effects keep their colours. These effects, and Exposure,

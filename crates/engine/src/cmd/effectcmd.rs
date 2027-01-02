@@ -4891,17 +4891,31 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
     let mut left = vec![];
     let mut todo = vec![root];
     while let Some(n) = todo.pop() {
-        let written = match &n.kind {
-            NodeKind::SymbolInstance { .. } => expandable(n) && !keep.contains(&n.id),
-            _ => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
-        };
-        if written {
+        if written_out(n, keep) {
             left.extend(unloaded_adjusted_link(d, n, keep, clean).map(|name| (n.id, name)));
         } else {
             todo.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
         }
     }
     left
+}
+
+/// Does Expand Appearance write out object `n` itself: has it an appearance, or is it an instance that expands and that
+/// `keep` doesn't list?
+fn written_out(n: &Node, keep: &HashSet<NodeId>) -> bool {
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => expandable(n) && !keep.contains(&n.id),
+        _ => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
+    }
+}
+
+/// The names of the symbols that `n` itself shows: that of an instance, or those of the inline graphics of type.
+fn symbols_shown(n: &Node) -> Vec<&str> {
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => vec![symbol.as_str()],
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str()).collect(),
+        _ => vec![],
+    }
 }
 
 /// The file name of the first image in `n` that [`left_for_links`] looks for, with the art of the symbols `n` shows.
@@ -4911,6 +4925,7 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
 /// them. Each symbol is looked at once for each way of being in adjustments and raster effects. The art of an
 /// instance counts when the expansion writes it out: when the instance itself expands and `keep` doesn't list it,
 /// and when an effect of an object around it makes other art of it. Any other instance in `n` stays an instance.
+/// The art of the inline graphics of type counts when the type has an appearance, and when an effect is around it.
 fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool, bool)>) -> Option<String> {
     let mut seen = HashSet::new();
     // Each object with whether an adjustment, a raster effect and any effect at all is around it.
@@ -4931,16 +4946,13 @@ fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, keep: &HashSet<NodeI
                     return Some(link.name().to_string());
                 }
             }
-            NodeKind::SymbolInstance { symbol, .. } => {
-                let shown = (symbol.as_str(), adjusted, drawn);
-                if (inside || (expandable(n) && !keep.contains(&n.id)))
-                    && !clean.contains(&shown)
-                    && seen.insert(shown)
-                    && let Some(symbol) = d.symbol(symbol)
-                {
-                    // The instances in art that is written out are written out too.
-                    todo.push((&symbol.art, adjusted, drawn, true));
-                }
+            NodeKind::SymbolInstance { .. } | NodeKind::Text(_) if inside || written_out(n, keep) => {
+                let new = symbols_shown(n).into_iter().rev().filter(|name| {
+                    let shown = (*name, adjusted, drawn);
+                    !clean.contains(&shown) && seen.insert(shown)
+                });
+                // The instances in art that is written out are written out too.
+                todo.extend(new.filter_map(|name| d.symbol(name)).map(|symbol| (&*symbol.art, adjusted, drawn, true)));
             }
             _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, drawn, affected))),
         }

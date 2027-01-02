@@ -756,6 +756,59 @@ fn the_fill_of_a_group_expands_beside_an_instance_that_stays() {
     }
 }
 
+/// Expand Appearance leaves type as it is while an inline graphic of it shows an adjusted linked image that isn't
+/// loaded, whether the type, its group or the graphic's symbol has the adjustment, and names the file. Type expands when
+/// the image is loaded, and when it has no graphic.
+#[test]
+fn expand_leaves_type_whose_inline_graphic_waits_for_its_file() {
+    let hue = json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}});
+    let shadow = json!({"effect": "stylize.dropShadow", "params": {}});
+    // The file's name, whether it is loaded, whether the type has the graphic, where the adjustment is, and whether the
+    // type expands.
+    for (name, loaded, graphic, adjusted, expands) in [
+        ("adjust-inline-type", false, true, "type", false),
+        ("adjust-inline-group", false, true, "group", false),
+        ("adjust-inline-symbol", false, true, "symbol", false),
+        ("adjust-inline-loaded", true, true, "type", true),
+        ("adjust-inline-none", false, false, "type", true),
+    ] {
+        let dir = Folder::new(name);
+        let pic = dir.file(&format!("{name}.png"));
+        write(&pic, &png(640, 320, [255, 0, 0]));
+        let mut s = session();
+        let id = place(&mut s, &pic);
+        if !loaded {
+            reopen_without(&mut s, name, &pic);
+        }
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if adjusted == "symbol" {
+            s.execute("effect.apply", &hue).unwrap();
+        }
+        s.execute("symbol.new", &json!({"ids": [id.0], "name": "Photo"})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Hi", "size": 24})).unwrap()["id"].as_u64().unwrap();
+        if graphic {
+            s.execute("text.insertInline", &json!({"id": text, "at": 1, "symbol": "Photo"})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [text]})).unwrap();
+        if adjusted == "group" {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("effect.apply", if adjusted == "symbol" { &shadow } else { &hue }).unwrap();
+        let root = s.doc().unwrap().selection.objects[0];
+        let before = s.doc().unwrap().doc.node(root).unwrap().clone();
+        assert_eq!(before.appearance.effects.len(), 1, "{name}");
+        let r = s.execute("effect.expandAppearance", &json!({"ids": [root.0]}));
+        let after = s.doc().unwrap().doc.node(root);
+        if expands {
+            r.unwrap();
+            assert!(after.is_none_or(|n| n.appearance.effects.is_empty()), "{name}: the type expands");
+        } else {
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains(&format!("{name}.png"))), "{name}: {r:?}");
+            assert_eq!(after, Some(&before), "{name}: the type stays");
+        }
+    }
+}
+
 /// A file saved while a pattern is edited holds all the pixels of a linked image that only the original tile shows:
 /// opening the file reads no links of that tile. Canceling the edit then brings the image back whole.
 #[test]

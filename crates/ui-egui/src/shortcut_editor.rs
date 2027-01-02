@@ -2525,7 +2525,8 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let plays = crate::panels::actions::function_keys(&app.ui.actions);
     let platform = keymap.platform();
     let copies = crate::type_editing::app_keys(keymap.catalog(), keymap.overrides());
-    let shown = menus::model::shown_framework_edits(&copies, platform, menus::model::edit_keys_outside_actions(&plays, platform));
+    let outside_actions = menus::model::edit_keys_outside_actions(&plays, platform);
+    let shown = menus::model::shown_framework_edits((keymap.catalog(), keymap.overrides()), &copies, platform, outside_actions);
     // The keymap reads another spelling of a command's key (`cut.export {}`) as the command too.
     let given: HashSet<String> =
         keymap.overrides().iter().filter_map(|(key, _)| craft::keymap::CommandRef::parse_key(key)).map(|command| command.key()).collect();

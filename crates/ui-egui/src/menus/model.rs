@@ -1063,27 +1063,49 @@ pub(crate) fn edit_keys_outside_actions(plays: &[(String, craft::keymap::Chord)]
     move |key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform))
 }
 
-/// The framework copies' winning bindings, in the linked edit set's dispatch order. Each binding
-/// is matched with its own scope active.
+/// The bindings that the framework's copies of Select All and Clear win among the application commands of the linked
+/// framework sets, in the order in which the window's keymap has those commands. `copy_keys` holds the keys of the copies
+/// ([`crate::type_editing::app_keys`]), of which those that `keep` takes count. The other commands have the keys that
+/// `overrides` gives them. Without any, Undo, Redo, Cut, Copy and Paste have their defaults, those in `defs` included, and
+/// the others have none, as the framework's window commands give up a default that another command has. Each binding is
+/// matched with its own scope active.
 pub(crate) fn shown_framework_edits(
+    (defs, overrides): (&[CommandDef], &Overrides),
     copy_keys: &[(&'static str, Vec<Binding>)],
     platform: Platform,
     keep: impl Fn(&Binding) -> bool,
 ) -> HashMap<&'static str, Vec<Binding>> {
-    let edits = EditCommands::defs().unwrap_or_default().into_iter().filter_map(|mut def| {
-        let (id, keys) = copy_keys.iter().find(|(id, _)| *id == def.command.id)?;
-        def.defaults = keys.iter().filter(|b| keep(b)).cloned().collect();
-        Some((*id, def))
-    });
-    let (ids, defs): (Vec<_>, Vec<_>) = edits.unzip();
-    let scopes = defs
+    let with_keys = |mut def: CommandDef| {
+        if let Some((_, keys)) = copy_keys.iter().find(|(id, _)| *id == def.command.id) {
+            def.defaults = keys.iter().filter(|b| keep(b)).cloned().collect();
+        } else if let Some(keys) = crate::type_editing::given_keys(overrides, &def.command.key_text()) {
+            def.defaults = keys;
+        } else if EditCommands::from_ref(&def.command).is_some() {
+            for key in defs.iter().filter(|own| own.command == def.command).flat_map(|own| &own.defaults) {
+                if !def.defaults.contains(key) {
+                    def.defaults.push(key.clone());
+                }
+            }
+        } else {
+            def.defaults.clear();
+        }
+        def
+    };
+    let linked: Vec<CommandDef> = craft::ui::runtime::commands::sets()
+        .into_iter()
+        .flat_map(|set| (set.defs)().unwrap_or_default())
+        .filter(|def| def.scope.is_app())
+        .map(with_keys)
+        .collect();
+    let scopes = linked
         .iter()
         .flat_map(|def| def.defaults.iter().filter_map(|b| b.scope.as_ref()))
         .fold(Scopes::new(), |scopes, scope| scopes.with_context(scope.as_str()));
-    let mut keymap = Keymap::new(defs, scopes, platform);
+    let mut keymap = Keymap::new(linked, scopes, platform);
     keymap.set_holds(true);
-    ids.into_iter()
-        .map(|id| {
+    crate::shortcuts::FRAMEWORK_EDITS
+        .into_iter()
+        .map(|(id, _)| {
             let command = CommandRef::new(id);
             let mut keys = keymap.bindings(&command);
             keys.retain(|key| {
@@ -1112,7 +1134,7 @@ fn build_catalog(
     let platform = crate::keymap::platform();
     let outside_actions = edit_keys_outside_actions(plays, platform);
     let mut copy_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
-    let shown = shown_framework_edits(&copy_keys, platform, &outside_actions);
+    let shown = shown_framework_edits((&defs, &app.shortcut_overrides), &copy_keys, platform, &outside_actions);
     let mut defs = defs;
     // The framework's Select All and Delete come before the actions in the keymap, so they get no key that plays an action.
     // The app rows show the keys their framework copies win. When all keys play actions, the keymap hides them itself.

@@ -2735,27 +2735,44 @@ mod tests {
         }
     }
 
-    /// A saved key shared by Select All and Clear appears only on the command the keymap runs.
+    /// A saved key that Select All or Clear shares with the other or with another command of the framework appears only on
+    /// the command the keymap runs.
     #[test]
     fn a_shared_edit_shortcut_is_shown_only_for_the_command_it_runs() {
+        let panels = CommandRef::from(commands::ChromeCommand::TogglePanels).key();
+        let (free, other) = ("Cmd+Alt+Shift+F10", "Cmd+Alt+Shift+F11");
+        // Undo comes after Select All in the keymap and before Clear.
+        shows_only_where_it_runs(free, &[("select.all", free), ("edit.clear", free)], "edit.select_all");
+        shows_only_where_it_runs("Cmd+Z", &[("edit.clear", "Cmd+Z")], "edit.undo");
+        shows_only_where_it_runs("Cmd+Z", &[("select.all", "Cmd+Z")], "edit.select_all");
+        shows_only_where_it_runs("Cmd+Z", &[("edit.clear", "Cmd+Z"), ("edit.undo", other)], "edit.delete");
+        shows_only_where_it_runs(free, &[("edit.clear", free), ("edit.undo", free)], "edit.undo");
+        shows_only_where_it_runs(free, &[("select.all", free), (panels.as_str(), free)], &panels);
+    }
+
+    /// With the shortcuts `given`, `shortcut` runs the framework's command `runs`. Each of Select All and Clear that
+    /// `given` names shows it in the menus, the window, `shortcuts.list` and the palette when `runs` is its copy, and no
+    /// shortcut otherwise.
+    fn shows_only_where_it_runs(shortcut: &str, given: &[(&str, &str)], runs: &str) {
         let mut window = Window::new();
-        let shortcut = "Cmd+Alt+Shift+F10";
         let mut overrides = craft::keymap::Overrides::new();
-        for id in ["select.all", "edit.clear"] {
-            assert!(overrides.insert(id, vec![shortcut.into()]));
+        for (id, text) in given {
+            assert!(overrides.insert(*id, vec![(*text).into()]));
         }
         window.app.shortcut_overrides = Arc::new(overrides);
         window.frame(vec![]);
         window.frame(vec![]);
         let chord = craft::keymap::Chord::parse(shortcut).unwrap();
         let keymap = commands::keymap(&window.ctx).unwrap();
-        assert!(
-            matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::Run(winner) if winner.id == "edit.select_all")
-        );
+        let craft::keymap::Lookup::Run(winner) = keymap.lookup(&chord, false, &craft::keymap::Active::NONE) else {
+            panic!("{shortcut} runs a command with {given:?}")
+        };
+        assert_eq!(winner.id, runs, "{given:?}");
 
         let names = names(Lang::EN);
-        for (id, expected) in [("select.all", Some(chord)), ("edit.clear", None)] {
-            assert_eq!(menus::item_shortcut(&window.app, id, &json!(null)), expected, "{id} in the menus");
+        for (copy, id) in crate::shortcuts::FRAMEWORK_EDITS.into_iter().filter(|(_, id)| given.iter().any(|(named, _)| named == id)) {
+            let expected = (copy == runs).then_some(chord);
+            assert_eq!(menus::item_shortcut(&window.app, id, &json!(null)), expected, "{id} in the menus with {given:?}");
             let command = CommandRef::new(id);
             assert_eq!(commands::chord(&window.ctx, &command), expected, "{id} in the window");
             let listed = window.app.run("shortcuts.list", json!({"query": id})).unwrap();
