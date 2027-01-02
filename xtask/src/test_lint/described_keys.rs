@@ -14,7 +14,8 @@
 //!
 //! The check leaves out a command when its params go where it cannot follow them: into the engine, into a copy
 //! (`p.clone()`) or another value, into a closure as its argument, or into a function that can be one of several. It
-//! does so too when the key of a read is a constant that the interface does not have. It also leaves out a description
+//! does so too when the key of a read is a constant that the interface does not have, and when the code names a list
+//! that has the text of another constant or of a macro (`[ID, "path"]`). It also leaves out a description
 //! that takes the keys of another command (`…options as document.export`), and a command that no arm names or that
 //! only gives an error.
 
@@ -108,6 +109,8 @@ struct Constant {
     texts: Vec<String>,
     /// Whether it also has text that `texts` lacks: the text of another constant or what a macro such as `concat!` gives.
     is_partial: bool,
+    /// Whether it is a list, whose items the code can take one by one.
+    is_list: bool,
 }
 
 /// The code that runs a command.
@@ -286,7 +289,8 @@ impl Source {
                 let value = (at..end).find(|&i| source.m[i] == b'=').unwrap_or(end);
                 let is_text = !words(&source.m, b"str", at, value).is_empty();
                 let is_partial = is_text && (source.m[value..end].contains(&b'!') || !capitals(&source.m, (value, end)).is_empty());
-                source.constants.entry(name).or_default().push(Constant { scope, owner, texts, is_partial });
+                let is_list = source.m[at..value].contains(&b'[');
+                source.constants.entry(name).or_default().push(Constant { scope, owner, texts, is_partial, is_list });
             }
         }
         Some(source)
@@ -395,13 +399,17 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Adds the texts in the span, also those in the constants that it names.
-    fn note(&mut self, file: usize, span: Span) {
+    /// Adds the texts in the span, also those in the constants that it names. Returns false when it names a list with text
+    /// that the check does not know: the code can read the params by each item (`KEYS.iter().map(|key| p.get(key))`).
+    fn note(&mut self, file: usize, span: Span) -> bool {
         let source = &self.interface.sources[file];
         self.read.extend(source.texts(span).into_iter().map(|(_, text)| text));
-        for (at, name) in capitals(&source.m, span) {
-            self.read.extend(self.interface.constant(file, at, name).into_iter().flat_map(|constant| constant.texts.iter().cloned()));
+        let mut is_known = true;
+        for constant in capitals(&source.m, span).into_iter().filter_map(|(at, name)| self.interface.constant(file, at, name)) {
+            self.read.extend(constant.texts.iter().cloned());
+            is_known &= !(constant.is_list && constant.is_partial);
         }
+        is_known
     }
 
     /// Reads the code of `span`, where the params have the name `params`. Returns false when they go where the check
@@ -412,7 +420,9 @@ impl Walk<'_> {
         if !self.seen.insert((file, span, params.to_owned())) {
             return true;
         }
-        self.note(file, span);
+        if !self.note(file, span) {
+            return false;
+        }
         let m = &self.interface.sources[file].m;
         words(m, params.as_bytes(), span.0, span.1).into_iter().all(|at| self.follow_use(file, at, params, shared))
     }
@@ -734,6 +744,25 @@ mod tests {
         let arm = handler("    match id {\n        SAVE_SET => Some(app.save(p.get(\"path\"))),\n        _ => None,\n    }");
         for (value, found) in [("\"ui.set.save\"", reported()), ("concat!(\"ui.set.save\", SUFFIX)", (0, vec![]))] {
             assert_eq!(saved(&[(RUN, &format!("const SAVE_SET: &str = {value};\n{arm}"))]), found, "{value}");
+        }
+    }
+
+    /// The code can read the params by each item of a list, itself or in a function that gets the item. The check leaves the
+    /// command out when an item has its text from another constant or from a macro.
+    #[test]
+    fn a_list_of_keys_with_text_from_elsewhere_leaves_its_command_out() {
+        let helper = "fn text_of(key: &str, p: &Value) -> Option<String> {\n    p.get(key).map(Value::to_string)\n}\n";
+        for (keys, found) in [
+            ("[&str; 2] = [\"id\", \"path\"]", (1, vec![])),
+            ("[&str; 2] = [\"name\", \"path\"]", reported()),
+            ("[&str; 2] = [ID, \"path\"]", (0, vec![])),
+            ("&[&str] = &[concat!(\"i\", \"d\"), \"path\"]", (0, vec![])),
+        ] {
+            for read in ["p.get(key)", "text_of(key, p)"] {
+                let call = format!("KEYS.iter().for_each(|key| app.set(key, {read}))");
+                let src = format!("const ID: &str = \"id\";\nconst KEYS: {keys};\n{helper}{}", runs("", &call));
+                assert_eq!(saved(&[(RUN, &src)]), found, "{keys} {read}");
+            }
         }
     }
 
