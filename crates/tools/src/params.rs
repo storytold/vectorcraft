@@ -97,10 +97,10 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
         "angle": g.angle,
         "stops": stops_json(&g.gradient.stops),
     });
-    if let Some(geom) = g.geom {
+    if let Some(geom) = g.geom.map(|geom| geom.drawn_as(g.gradient.kind)) {
         v["start"] = json!([geom.start.x, geom.start.y]);
         v["end"] = json!([geom.end.x, geom.end.y]);
-        v["aspect"] = json!(geom.drawn_as(g.gradient.kind).aspect * 100.0);
+        v["aspect"] = json!(geom.aspect * 100.0);
         if let Some(f) = geom.focal {
             v["focal"] = json!([f.x, f.y]);
         }

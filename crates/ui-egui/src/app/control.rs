@@ -51,9 +51,8 @@ fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<c
 
 /// Whether `req` cancels files being opened or placed, or a filter run that can wait for the fonts.
 fn cancels_work_waiting_for_fonts(req: &craft::automation::ControlRequest) -> bool {
-    let command = req.params["command"].as_str().or(req.params["id"].as_str());
     matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command")
-        && matches!(command, Some("file.cancelOpen" | "file.cancelPlace" | "plugin.cancelRuns"))
+        && matches!(control::command_id(&req.params), Some("file.cancelOpen" | "file.cancelPlace" | "plugin.cancelRuns"))
 }
 
 /// Which files automation may use in the window now: the agent folders, or any file for a session that was started without

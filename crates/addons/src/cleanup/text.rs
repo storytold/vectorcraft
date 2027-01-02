@@ -235,7 +235,7 @@ impl Source {
             let off = was.x - (now.x + shift.x);
             let left = match p.para.justify {
                 Justify::Left => true,
-                Justify::Auto => lay.lines.first().is_some_and(|l| !l.rtl),
+                Justify::Auto => lay.lines.first().is_some_and(|l| !l.para_rtl),
                 _ => false,
             };
             if left && off.abs() > 1e-6 {

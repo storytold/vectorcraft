@@ -516,7 +516,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn repeated_logic_ticks_do_not_request_startup_repaints() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
-        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        *app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
         app.set_startup_update_check(true);
         let ctx = crate::testing::ui_context();
         let (repaint, repaints) = std::sync::mpsc::channel();
@@ -543,7 +543,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn hidden_window_passes_do_not_count_toward_the_startup_wait() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
-        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        *app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
         app.set_startup_update_check(true);
         let ctx = crate::testing::ui_context();
         let pass = |work: &mut dyn FnMut(&egui::Context)| {
@@ -627,7 +627,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn a_nightly_with_the_startup_check_on_asks_for_no_repaints() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
-        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::NightlyV1);
+        *app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::NightlyV1);
         app.set_startup_update_check(true);
         let ctx = crate::testing::ui_context();
         let (repaint, repaints) = std::sync::mpsc::channel();
@@ -664,7 +664,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn the_updater_is_built_only_when_used() {
         let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
-        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        *app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
         assert!(app.updates_rt.updater.is_none(), "the runtime built an updater at once");
         let ctx = crate::testing::ui_context();
         for _ in 0..(STARTUP_CHECK_PASSES * 4) {
@@ -691,7 +691,7 @@ mod tests {
         let mut app = app_with_saved_object();
         // A nightly's runtime has no updater at all, so not even the frame that gives the app its
         // dialog host may start a check (`dialogs()` is `None` before that frame runs).
-        app.updates_rt = Runtime::for_identity(LaunchIdentity::NightlyV1);
+        *app.updates_rt = Runtime::for_identity(LaunchIdentity::NightlyV1);
         let ctx = crate::unsaved::ready_for_test(&mut app);
         let opened = app.dialogs().expect("the frame gives the app its dialog host").with(|h| h.open_dialogs().len());
         assert_eq!(opened, 0, "the first frame opens no update dialog in a nightly");

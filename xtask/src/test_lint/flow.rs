@@ -8,8 +8,8 @@ use super::shared_process::{Scope, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, block_like_close, calls_at, closure_binding, closure_body_end, closure_body_start,
-    closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    closure_param_patterns, closure_params_end, enclosing_open, for_binding, inline_module_name, is_assignment, is_ident, item_at, let_binding,
+    let_pattern_end, matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -129,6 +129,24 @@ pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
     (0..all.len()).filter(|&i| all[i].body.0 <= at && at <= all[i].body.1).max_by_key(|&i| all[i].body.0)
 }
 
+/// The block of another function that function `own` of `all` is written in. The function is in scope only
+/// there. `None` for a function of a module, an `impl` or a `trait`.
+fn block_of(m: &[u8], all: &[Callable], own: usize) -> Option<Span> {
+    let from = all[own].span.0;
+    if !all.iter().any(|c| c.body.0 < from && from < c.body.1) || type_head(m, from).is_some() {
+        return None;
+    }
+    let open = enclosing_open(m, from).filter(|&open| inline_module_name(&m[..open]).is_none())?;
+    Some((open, block_close(m, from)))
+}
+
+/// Whether `at` is in an inline module that is written in the block that opens at `block`. The functions of the
+/// block are not in scope in the module.
+fn in_module_after(m: &[u8], block: usize, at: usize) -> bool {
+    let inside = |at: usize| enclosing_open(m, at).filter(|&open| open > block);
+    std::iter::successors(inside(at), |&open| inside(open)).any(|open| inline_module_name(&m[..open]).is_some())
+}
+
 /// The index in `all` of what the call of `name` at `at` runs: the closure of that name in scope, or
 /// the function. The modules and imports of the file lead to the one of several functions of the name,
 /// and a call that they do not lead to one is left out. Two that a `cfg` tells apart are both given.
@@ -182,8 +200,11 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
             None => {}
         }
     }
-    let functions: Vec<usize> = named.into_iter().filter(|&i| all[i].scope.is_none()).collect();
-    let alone = functions.len() == 1 && start == at;
+    let mut functions: Vec<usize> = named.into_iter().filter(|&i| all[i].scope.is_none()).collect();
+    let only = functions.len() == 1;
+    functions.retain(|&i| block_of(m, all, i).is_none_or(|(open, close)| open < at && at < close && !in_module_after(m, open, at)));
+    // One that is left of several is the one of the call only when the call is in its block.
+    let alone = start == at && functions.len() == 1 && (only || block_of(m, all, functions[0]).is_some());
     if functions.is_empty() || alone && !imported() {
         return functions;
     }
@@ -213,10 +234,15 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
                     let head = m[..at].trim_ascii_end();
                     [&b"as"[..], b"type"].iter().any(|word| head.strip_suffix(*word).is_some_and(|rest| !rest.last().copied().is_some_and(is_ident)))
                 };
-                module.is_empty()
-                    || !words(m, b"trait", head, open).is_empty()
-                    || !module.contains(|c: char| c.is_ascii_lowercase())
-                    || words(m, module.as_bytes(), 0, m.len()).into_iter().any(renames)
+                // A name without a path runs one of them only as a method: `kit.put(…)`.
+                let before = m[..start].trim_ascii_end();
+                let method = before.ends_with(b".") && !before.ends_with(b"..");
+                let bare = start == at && !method && !before.ends_with(b"::");
+                !bare
+                    && (module.is_empty()
+                        || !words(m, b"trait", head, open).is_empty()
+                        || !module.contains(|c: char| c.is_ascii_lowercase())
+                        || words(m, module.as_bytes(), 0, m.len()).into_iter().any(renames))
             }
             None => led.is_none() && scope.declared(file, name, from).iter().rev().nth(1).is_some_and(|own| own == module),
         };

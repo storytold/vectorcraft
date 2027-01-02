@@ -390,8 +390,15 @@ anchors, edges and smart guides; Shift constrains them to 45° steps from the `c
 
 Effect dialogs: `engine.execute {command: "effect.dialog", params: {effect, index?, item?}}` opens the `effect` dialog
 (fields: the effect's parameters, `preview`). With `index` it edits that applied effect of `item` (null: the object's
-effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setParams`; otherwise confirm runs
-`effect.apply`. A dialog that edits an applied effect (the 3D dialogs too, Apply SVG Filter not) keeps what it
+effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setParams` with the settings that differ from
+the ones the dialog opened with; otherwise confirm runs `effect.apply`. The 3D dialogs also send the settings that a
+preset or a reset set, but not the removal of an object's own `lights`, and some settings along with a changed one: with a
+custom `bevel`, the `bevel`, `bevelName` and `bevelProfile` go together, with a custom `shadingColor` that and
+`shadingCustom`, and a changed `mapArt` takes `mapRuns` along. In Revolve (Classic), adding and then clearing the only
+map leaves `mapArt` unchanged but can change `mapRuns`, which is then sent alone: it can move another object's artwork
+from around its whole side onto one part. While `bevel` is not `custom`, `bevelName` and `bevelProfile` are left out. Once
+`ui.dialog.set` sets either of them, both are sent when they differ, until the dialog closes. A `lights` list goes whole;
+changing the single light (`lightIntensity` and so on) does not send a list. `lights` set to null is not sent. A dialog that edits an applied effect (the 3D dialogs too, Apply SVG Filter not) keeps what it
 read in the objects it edits when it opens, or when the question below opens: their own effects for an edit of an
 object's effects, their fills and strokes with their effects for an edit of a fill's or stroke's effect.
 `ui.dialog.confirm` compares that with the confirmed drawing, which is the drawing without a preview in progress. When
@@ -1829,6 +1836,10 @@ itself differs. The same bytes with another modification time then count as chan
 the size and the modification time is not noticed.
 The last comparison is right before the file is replaced: what another program writes between the two is written over.
 A save or an export that writes several files compares them before it writes the first one.
+When a person agrees to replace the document's file, in a save panel that the command opened or in a question, the
+command replaces the version that is there at the answer, also one of another program. A version of it written after the
+answer is left as it is when the last comparison finds it. One written between that comparison and the replacement is
+written over, as said above.
 Write to another file to keep both versions. Export for Screens, font exports, `css.export` and `cut.export` do not make
 this check. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
 another program puts in the place of such a link while they are encoded is kept too. In a folder that it cannot list,

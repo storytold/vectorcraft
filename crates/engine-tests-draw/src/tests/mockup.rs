@@ -84,6 +84,21 @@ fn refused(s: &mut Session, command: &str, params: Value, reason: &str) {
     assert_eq!((st.history.undo.len(), st.history.redo.len()), steps);
 }
 
+/// An app that reads only versions below 6 opens a mockup as a plain group: a file for it says so
+/// until the mockup is released.
+#[test]
+fn a_save_for_earlier_apps_warns_of_a_mockup() {
+    use vectorcraft_engine::cmd::fileio::MOCKUP;
+    let warned = |s: &mut Session, version: u32| {
+        let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+        r["warnings"].as_array().expect("warnings").iter().filter(|w| w.as_str().is_some_and(|w| w.contains(MOCKUP))).count()
+    };
+    let (mut s, _, _, id) = mockup();
+    assert_eq!((warned(&mut s, 5), warned(&mut s, 6)), (1, 0));
+    s.execute("object.mockup.release", &json!({"id": id.0})).unwrap();
+    assert_eq!(warned(&mut s, 5), 0, "released");
+}
+
 #[test]
 fn artwork_on_the_photo_stays_where_it_is_until_the_surface_changes() {
     let (mut s, _, square, id) = mockup();

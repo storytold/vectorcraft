@@ -21,6 +21,31 @@ use crate::tests::taskbar::{click, offer, on_canvas};
 include!("../tests/support/canvas/tests.rs");
 
 #[test]
+fn scrollbar_thumbs_drag_at_the_canvas_edges() {
+    for horizontal in [true, false] {
+        let mut app = drag_app();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let (start, delta) = if horizontal {
+            (view.rect.center_bottom() - vec2(0.0, 0.5), vec2(30.0, 0.0))
+        } else {
+            (view.rect.right_center() - vec2(0.5, 0.0), vec2(0.0, 30.0))
+        };
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), press(start, true)]);
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start + delta)]);
+        frame(&mut app, &ctx, vec![press(start + delta, false)]);
+        let moved = app.canvas_view().unwrap().center - view.center;
+        if horizontal {
+            assert!(moved.x > 0.0 && moved.y.abs() < 0.01, "bottom edge: {moved:?}");
+        } else {
+            assert!(moved.y > 0.0 && moved.x.abs() < 0.01, "right edge: {moved:?}");
+        }
+    }
+}
+
+#[test]
 fn held_canvas_modifiers_follow_the_window_platform() {
     use craft::keymap::{Mods as ShortcutMods, Platform};
 

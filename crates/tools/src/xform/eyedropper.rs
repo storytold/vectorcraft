@@ -146,7 +146,7 @@ pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point,
     match paint {
         Paint::Solid { color, .. } => Some(*color),
         Paint::Gradient(g) => {
-            let geom = g.geom.or_else(|| bounds.map(|b| g.resolve(b)))?;
+            let geom = g.geom.map(|geom| geom.drawn_as(g.gradient.kind)).or_else(|| bounds.map(|b| g.resolve(b)))?;
             let t = g.gradient.spread_param(geom.param_at(g.gradient.kind, p)).clamp(0.0, 1.0) as f32;
             let Some(cms) = inks else { return Some(g.gradient.sample(t).0) };
             let intent = cms.settings().intent;
@@ -5591,9 +5591,14 @@ mod tests {
         });
         // Radius 100 along x, 50 across: 50 pt above the centre is already the outer (black) edge.
         g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 0.5, focal: None });
-        let paint = Paint::Gradient(Box::new(g));
+        let paint = Paint::Gradient(Box::new(g.clone()));
         assert_eq!(paint_color_at(&paint, None, Point::new(0.0, -50.0), None).unwrap().to_hex(), "#000000");
         assert_eq!(paint_color_at(&paint, None, Point::new(50.0, 0.0), None).unwrap().to_hex(), "#808080");
+        // An ellipse 0.01 pt across is drawn 0.1 pt across, with its focal point still halfway across it.
+        let focal = Some(Point::new(25.0, 0.005));
+        g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1e-4, focal });
+        let thin = Paint::Gradient(Box::new(g));
+        assert_eq!(paint_color_at(&thin, None, Point::new(25.0, 0.05), None).unwrap().to_hex(), "#ffffff");
     }
 
     /// `doc_with_rect`'s rectangle (100, 100)–(200, 200) filled with a linear gradient from `a`

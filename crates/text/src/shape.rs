@@ -982,13 +982,11 @@ pub(crate) fn shape_runs(
             // Whitespace the primary font doesn't map goes to the fallback face like any other
             // character (#1844): an ideographic space set at zero width would remove an indent.
             // All Caps and Small Caps need a face with the capitals, not with the letters as typed.
-            // A U+FFFD with a chosen glyph of the primary font needs no glyph of its own there.
+            // A character that the primary font draws with a chosen glyph needs no glyph of its own there.
             let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
                 // Keep hidden characters with the fallback letters.
                 seg.face.clone()
-            } else if cluster_chars(cluster, st).all(|c| draws(pmap.as_ref(), c, level.is_rtl() && !feats.unshaped_complex))
-                || drawn_by_choice(own_runs, i, cluster, &primary)
-            {
+            } else if cluster_chars(cluster, st).all(|c| draws(pmap.as_ref(), c, level.is_rtl())) || drawn_by_choice(own_runs, i, cluster, &primary) {
                 primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
@@ -1500,13 +1498,14 @@ fn source_run_at(runs: &[(Range<usize>, &CharStyle)], span: &Range<usize>, byte:
     source.get(i).filter(|(range, _)| range.contains(&byte)).map(|_| span.start + i)
 }
 
-/// Can one glyph draw characters in styles `a` and `b`? OpenType features already apply to their
-/// own character ranges during shaping, so feature-only differences do not split a cluster.
-/// Horizontal type does not read Standard Vertical Roman Alignment or the tate-chu-yoko offsets.
+/// Can one glyph draw characters in styles `a` and `b`, shaped with `feats`? OpenType features already
+/// apply to their own character ranges during shaping, so feature-only differences do not split a cluster.
+/// Horizontal type does not read Standard Vertical Roman Alignment or the tate-chu-yoko offsets, and a
+/// Standard composer does not read Character Direction.
 /// The space before a line's first character ([`space_before`]), Insert Aki ([`aki`]) and Tsume
 /// ([`cluster_trim`]) come from the cluster's first character, so they do not split a ligature or a
 /// letter from its marks either. Warichu Settings count only on characters marked Warichu ([`warichu_alike`]).
-fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
+fn drawn_alike(a: &CharStyle, b: &CharStyle, feats: &OtFeatures) -> bool {
     // Exhaustive, like `shapes_alike`: compare borrowed fields without copying feature lists.
     let CharStyle {
         // Export diagnostics do not change shaping or cluster boundaries.
@@ -1586,7 +1585,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
     } = a;
     // Keep PartialEq's non-reflexive behavior for ignored numeric fields, without cloning styles.
     let offsets = (standard_vertical_roman, tcy_up_down, tcy_left_right);
-    let other_offsets = if vertical { (&b.standard_vertical_roman, &b.tcy_up_down, &b.tcy_left_right) } else { offsets };
+    let other_offsets = if feats.vertical { (&b.standard_vertical_roman, &b.tcy_up_down, &b.tcy_left_right) } else { offsets };
     kerning_before == &a.kerning_before
         && aki_left == &a.aki_left
         && aki_right == &a.aki_right
@@ -1626,7 +1625,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && position == &b.position
         && small_caps == &b.small_caps
         && char_align == &b.char_align
-        && char_direction == &b.char_direction
+        && (feats.unshaped_complex || char_direction == &b.char_direction)
         && kashidas == &b.kashidas
         && proportional_metrics == &b.proportional_metrics
         && tate_chu_yoko == &b.tate_chu_yoko
@@ -1829,8 +1828,8 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 
 /// The characters of `text` drawn in style `st` ([`cased_chars`]) that `face` has no glyph for (all
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
-/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
-/// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
+/// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A character that
+/// starts `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
 /// The text has no paragraph, so its brackets are taken as set left to right ([`undrawn_in_text`]).
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
@@ -1926,15 +1925,19 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
-/// Is `cluster`, at byte `at`, a U+FFFD that starts one of `runs` and is drawn in `face` with the
-/// glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place of a glyph that no
-/// character stands for. Any other character that `face` has no glyph for is drawn in a font that
-/// has one, which a choice of `face` does not fit. A choice is not drawn in All Caps.
+/// Is `cluster`, at byte `at`, a U+FFFD or a sign of the Symbol font that starts one of `runs` and is
+/// drawn in `face` with the glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place
+/// of a glyph that no character stands for, and the character map of a Symbol font can lack a sign that
+/// the font has a glyph for ([`FontFace::symbol_sign`]). Any other character that `face` has no glyph for
+/// is drawn in a font that has one, which a choice of `face` does not fit. A choice is not drawn in All
+/// Caps, nor for a lowercase letter in synthesized Small Caps, as `µ` is.
 fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
-    const PLACEHOLDER: char = char::REPLACEMENT_CHARACTER;
     let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
-    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at && !st.all_caps) else { return false };
-    cluster.strip_prefix(PLACEHOLDER) == Some("") && face.draws(choice, PLACEHOLDER)
+    let typed = run.start == at && !st.all_caps && !small_capital(cluster, st);
+    let Some(choice) = st.glyph_alternate.as_ref().filter(|_| typed) else { return false };
+    let c = choice.ch;
+    let sign = || crate::symbol_sign_of(c) == Some(c) && crate::is_symbol_font_name(&choice.font);
+    cluster.strip_prefix(c) == Some("") && (c == char::REPLACEMENT_CHARACTER || sign()) && face.draws(choice, c)
 }
 
 /// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read
@@ -1944,8 +1947,7 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
 }
 
 /// Does the face with character map `map` draw `c`, `mirrored` or not? The shaper draws a bracket that is set
-/// right to left with the glyph of the one that mirrors it, so the face needs either of the two. A complex
-/// script that isn't shaped is drawn with the glyphs of its own characters.
+/// right to left with the glyph of the one that mirrors it, so the face needs either of the two.
 pub(crate) fn draws(map: Option<&CharacterMap<'_>>, c: char, mirrored: bool) -> bool {
     in_face(map, c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| in_face(map, mirror)))
 }
@@ -2622,9 +2624,9 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     // A glyph is drawn in one style: where a cluster would take in characters of runs in different
     // styles, the runs are shaped apart, as runs that do not shape alike are.
     // Except at harakat styled apart only in paint ([`crate::harakat`]), feature-only boundaries,
-    // and, in horizontal type, settings that vertical type alone reads.
+    // and settings that the type's orientation or its composer does not read.
     let inside_clusters: Vec<usize> = boundaries()
-        .filter(|&b| cluster_starts.binary_search(&b).is_err() && !drawn_alike(run_at(b - 1).1, run_at(b).1, feats.vertical))
+        .filter(|&b| cluster_starts.binary_search(&b).is_err() && !drawn_alike(run_at(b - 1).1, run_at(b).1, feats))
         .filter(|b| mark_boundaries.binary_search(b).is_err())
         .collect();
     if !inside_clusters.is_empty() {

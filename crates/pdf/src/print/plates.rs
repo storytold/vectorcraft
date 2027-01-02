@@ -3168,7 +3168,8 @@ mod mask_tests {
     }
 
     /// Every plate takes a dense pattern's color from the same row of its art: a row that overprints
-    /// without the plate's ink still counts there, and one that never had a paint doesn't.
+    /// without the plate's ink still counts there, and one that never had a paint doesn't. The keys of a
+    /// blend and the art of a repeat count the same way.
     #[test]
     fn plates_take_the_stand_in_paint_of_a_pattern_from_one_row() {
         use vectorcraft_doc::{Appearance, NodeId};
@@ -3182,14 +3183,19 @@ mod mask_tests {
         let ink = |c: f32, m: f32| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
         let mut d = Document::new(100.0, 100.0);
         d.color_mode = ColorMode::Cmyk;
-        d.patterns
-            .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
+        let art = || vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)];
+        let live = |kind: NodeKind| vec![Arc::new(Node::new(NodeId(904), kind))];
+        d.patterns.push(PatternDef::new("Tile", art()));
+        d.patterns.push(PatternDef::new("Blend", live(NodeKind::Blend { children: art(), spec: Default::default() })));
+        d.patterns.push(PatternDef::new("Repeat", live(NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(art(), 5.0, 5.0)))));
         let separator = Separator::new(&d, &PrintSettings::default(), false);
-        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false);
-        let cyan = stand_in("Cyan").unwrap();
-        assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
-        let magenta = stand_in("Magenta").unwrap();
-        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+        for name in ["Tile", "Blend", "Repeat"] {
+            let stand_in = |plate: &str| separator.plate(plate).pattern(name).unwrap().stand_in_paint(true, &|_| false);
+            let cyan = stand_in("Cyan").unwrap();
+            assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{name}: {cyan:?}");
+            let magenta = stand_in("Magenta").unwrap();
+            assert!(magenta.overprint && magenta.paint.is_none(), "{name}: {magenta:?}");
+        }
     }
 
     /// The paint kept for a pattern whose art became an image separates as the art it is from does: with its

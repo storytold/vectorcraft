@@ -543,6 +543,183 @@ fn a_save_for_an_older_version_warns_of_a_mojikumi_set_it_cannot_hold() {
     }
 }
 
+/// An app that reads only versions below 6 draws see-through type opaque and drops its opacity: a file
+/// for it, and the editing data in another format, keeps the opacity and says so once.
+#[test]
+fn a_save_warns_of_type_opacity_that_earlier_apps_drop() {
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let opened = |opacity: &str| {
+        let text = format!(r#"<text x="20" y="50" font-size="24" fill-opacity="{opacity}">Glass</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">{text}</svg>"#);
+        let mut s = Session::new();
+        open(&mut s, "type.svg", svg.as_bytes());
+        s
+    };
+    let dir = vectorcraft_testkit::TempDir::new("type-opacity");
+    for (opacity, late) in [("0.3", true), ("1", false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let params = json!({"format": "vectorcraft", "version": version, "preview": false, "pdfCompatible": false});
+            let r = opened(opacity).execute("document.serialize", &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late && version < 6), "{opacity}, version {version}: {}", r["warnings"]);
+        }
+        // Without a version asked for, and as the editing data of the other formats.
+        let native = dir.join("type.vectorcraft");
+        for (command, params) in [
+            ("document.save", json!({"path": native})),
+            ("document.save", json!({"path": dir.join("type.ai"), "pdfCompatible": false, "editingData": false})),
+            ("document.exportPdf", json!({"preserveEditing": true})),
+            ("document.export", json!({"format": "svg", "preserveEditing": true})),
+            ("document.export", json!({"format": "eps", "previewFormat": "none", "thumbnails": false})),
+        ] {
+            let r = opened(opacity).execute(command, &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late), "{opacity}, {command} {params}: {}", r["warnings"]);
+        }
+        // A file without the editing data opens the same in every version.
+        for (command, params) in
+            [("document.exportPdf", json!({"preserveEditing": false})), ("document.export", json!({"format": "svg", "preserveEditing": false}))]
+        {
+            let r = opened(opacity).execute(command, &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), 0, "{opacity}, {command} {params}: {}", r["warnings"]);
+        }
+        let bytes = std::fs::read(&native).unwrap();
+        assert_eq!(json_of(&bytes)["version"], 5, "{opacity}");
+        let mut s = Session::new();
+        open(&mut s, "type.vectorcraft", &bytes);
+        assert_eq!(s.doc().unwrap().doc.late_type().see_through, late, "{opacity}: the file keeps the opacity");
+        let mut s = opened(opacity);
+        s.execute("document.save", &json!({"path": native})).unwrap();
+        let r = s.execute("file.package", &json!({"copyFonts": false, "report": false})).unwrap();
+        assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late), "{opacity}, package: {}", r["warnings"]);
+    }
+}
+
+/// An app that reads only versions below 6 ignores the Line Breaking Options of Warichu and drops them:
+/// a file for it says so once when the type has one that is not the default.
+#[test]
+fn a_save_warns_of_warichu_options_that_earlier_apps_drop() {
+    use vectorcraft_engine::cmd::fileio::WARICHU_BREAKS;
+    for (before, late) in [(2, true), (1, false)] {
+        for (version, old) in [(5, true), (6, false)] {
+            let mut s = session();
+            let id = s.execute("text.create", &json!({"text": "割注の文字", "x": 20, "y": 20})).unwrap()["id"].clone();
+            s.execute("text.setFormat", &json!({"id": id, "warichu": true, "warichuCharsBefore": before})).unwrap();
+            let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+            assert_eq!(warnings_of(&r, WARICHU_BREAKS), usize::from(late && old), "{before}, version {version}: {}", r["warnings"]);
+        }
+    }
+    // Editing data with both kinds of type reports each of them once.
+    let mut s = Session::new();
+    open(&mut s, "type.svg", SEE_THROUGH_SVG.as_bytes());
+    let id = s.execute("text.create", &json!({"text": "割注の文字", "x": 20, "y": 20})).unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"id": id, "warichu": true, "warichuCharsBefore": 2})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+    for warning in [vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE, WARICHU_BREAKS] {
+        assert_eq!(warnings_of(&r, warning), 1, "{warning}: {}", r["warnings"]);
+    }
+}
+
+/// An app that reads only versions below 6 drops these settings of objects, gradients and paragraph
+/// styles: a file for it reports each kind once, with its own warning, and a version 6 file none.
+#[test]
+fn a_save_warns_of_each_kind_of_setting_that_earlier_apps_drop() {
+    use vectorcraft_color::{Color, Gradient, GradientPaint, MidpointCurve, Paint};
+    use vectorcraft_doc::geom::{Affine, Rect, shapes};
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::repeater::{HexGrid, RepeaterGrid};
+    use vectorcraft_doc::text::TextStyleDef;
+    use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpec, Document, Node, NodeKind, RepeatKind, RepeatSpec, StrokeLayer, WidthProfile};
+    use vectorcraft_engine::cmd::fileio::{
+        BLEND_STROKES, BRUSH_PROFILE, CHARACTER_STYLES, ENVELOPE_STROKES, HEX_GRID, MOCKUP, PARAGRAPH_CHARACTERS, SMOOTH_MIDPOINTS,
+    };
+    let area = Rect::new(20.0, 20.0, 60.0, 60.0);
+    let square = |id: u64| Node::path(NodeId(id), shapes::rectangle(area), Appearance::default_art());
+    let stroked = |stroke: StrokeLayer| {
+        let mut n = square(50);
+        n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+        n
+    };
+    let two = || vec![Arc::new(square(51)), Arc::new(square(52))];
+    let mut gradient = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::default() };
+    gradient.stops[0].midpoint = 0.25;
+    let smooth = stroked(StrokeLayer::new(Paint::Gradient(Box::new(GradientPaint::new(gradient))), 1.0));
+    let mut brush = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    brush.brush = Some("Round".into());
+    brush.set_width_profile(Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] }));
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square(51))],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+        fidelity: 50.0,
+        editing: false,
+        options: EnvelopeOptions { keep_stroke_weight: true, ..EnvelopeOptions::NEW },
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let blend = NodeKind::Blend { children: two(), spec: Box::new(BlendSpec { rings: true, ..BlendSpec::default() }) };
+    let grid = RepeaterGrid { hex: Some(HexGrid::default()), ..RepeaterGrid::for_source(area) };
+    let repeater = NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source: two() });
+    let all = [SMOOTH_MIDPOINTS, BRUSH_PROFILE, ENVELOPE_STROKES, BLEND_STROKES, HEX_GRID, MOCKUP, PARAGRAPH_CHARACTERS, CHARACTER_STYLES];
+    for (object, own) in [
+        (square(50), None),
+        (smooth, Some(SMOOTH_MIDPOINTS)),
+        (stroked(brush), Some(BRUSH_PROFILE)),
+        (Node::new(NodeId(50), envelope), Some(ENVELOPE_STROKES)),
+        (Node::new(NodeId(50), blend), Some(BLEND_STROKES)),
+        (Node::new(NodeId(50), repeater), Some(HEX_GRID)),
+        (square(50), Some(PARAGRAPH_CHARACTERS)),
+        (square(50), Some(CHARACTER_STYLES)),
+    ] {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, object).unwrap();
+        let mut style = TextStyleDef::new("Body", Default::default());
+        if own == Some(PARAGRAPH_CHARACTERS) {
+            style.char_attrs.insert("size".into(), json!(20.0));
+            doc.para_styles.push(style);
+        } else if own == Some(CHARACTER_STYLES) {
+            style.attrs.insert("fill_opacity".into(), json!(1.0));
+            doc.char_styles.push(style);
+        }
+        let mut s = Session::new();
+        open(&mut s, "late.vectorcraft", &vectorcraft_format::save(&doc, false));
+        for (version, old) in [(5, true), (6, false)] {
+            let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+            for warning in all {
+                let want = usize::from(old && own == Some(warning));
+                assert_eq!(warnings_of(&r, warning), want, "{own:?}, version {version}, {warning}: {}", r["warnings"]);
+            }
+        }
+    }
+}
+
+/// An SVG file with one line of type at 30% fill opacity.
+const SEE_THROUGH_SVG: &str =
+    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><text x="20" y="50" font-size="24" fill-opacity="0.3">Glass</text></svg>"#;
+
+/// See-through type that is left only in the art of a stored brush is reported too.
+#[test]
+fn a_save_warns_of_see_through_type_in_a_stored_brush() {
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let mut s = Session::new();
+    open(&mut s, "type.svg", SEE_THROUGH_SVG.as_bytes());
+    let mut ids = vec![];
+    s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+        if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
+            ids.push(n.id.0);
+        }
+    });
+    assert_eq!(ids.len(), 1, "the type of the file");
+    for (kept, warned) in [(true, 1), (false, 0)] {
+        if kept {
+            s.execute("brush.new", &json!({"type": "scatter", "name": "Glass", "ids": ids})).unwrap();
+            s.execute("edit.clear", &json!({"ids": ids})).unwrap();
+            assert!(vectorcraft_brush::find(&s.doc().unwrap().doc, "Glass").is_some(), "the brush is stored");
+        } else {
+            s.execute("brush.delete", &json!({"name": "Glass"})).unwrap();
+        }
+        let r = s.execute("file.saveCopy", &json!({"version": 5, "preview": false, "pdfCompatible": false})).unwrap();
+        assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), warned, "with the brush: {kept}: {}", r["warnings"]);
+    }
+}
+
 /// An app that reads only versions below 4 takes Color Halftone radii of 4 to 127 pt: 8 px at 300 ppi
 /// is under that and is reported, 20 px is within it.
 #[test]

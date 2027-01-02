@@ -3017,6 +3017,13 @@ impl Renderer {
                 None => return,
             }
         };
+        self.draw_read_placed(ctx, f, n, p, (&e, mounted.is_some()));
+    }
+
+    /// [`Self::draw_placed`] of the file read as `e`, which the document of `f` has mounted when `mounted`.
+    /// Reading a file can draw the files placed in it, so what drawing one needs is not on the stack then.
+    #[inline(never)]
+    fn draw_read_placed(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, p: &PlacedDocument, (e, mounted): (&Arc<ReadDocument>, bool)) {
         let Some(m) = p.art_xf(e.frame) else { return };
         let k = mean_scale(m);
         if !k.is_finite() || k <= 1e-12 {
@@ -3067,7 +3074,7 @@ impl Renderer {
             child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         } else if overprints {
-            proof_doc = self.composite_placed_proof(&e, f.doc.setup.discard_white_overprint, f.opts);
+            proof_doc = self.composite_placed_proof(e, f.doc.setup.discard_white_overprint, f.opts);
         } else if crate::proof::overprints(f.opts) {
             // The art of an opacity mask is not prepared, but reading its files can let other reads go.
             self.frame_placed_composite_proofs.drop_unread();
@@ -3101,7 +3108,7 @@ impl Renderer {
             unseparated_art: None,
             ..*f
         };
-        if mounted.is_none() {
+        if !mounted {
             let _inside = Inside::of(&p.key);
             read_reshaped_files(&symbols, art);
         }
@@ -3114,7 +3121,7 @@ impl Renderer {
         if !separates && proof_doc.is_some() {
             // The cache can evict this document, or its size may have kept it out of the cache.
             self.brushes.forget_document();
-            self.frame_placed_composite_proofs.drawn(&e);
+            self.frame_placed_composite_proofs.drawn(e);
         }
     }
 

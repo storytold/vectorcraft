@@ -1,5 +1,5 @@
 use super::nodes::OutlineScale;
-use super::output::{xml_attr_escape, xml_text};
+use super::output::{xml_attr_escape, xml_text, xml_text_char};
 use super::{
     Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
     Justify, Node, NodeId, NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode,
@@ -14,6 +14,9 @@ use vectorcraft_text::DecorationMetrics;
 
 mod embedded_fonts;
 mod own_paint;
+
+/// The warning for type that is outlined because a reader would draw its characters in another order or shape.
+const BIDI_OUTLINE_WARNING: &str = "bidirectional text is outlined to preserve shaping and visual order";
 
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
 fn unicode_range(chars: &BTreeSet<char>) -> String {
@@ -626,10 +629,12 @@ impl Writer<'_> {
     fn text(&mut self, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
         let mut again = None;
         let lay = handed(t, lay, &mut again);
-        // Bidirectional text (a character drawn right to left, a right-to-left paragraph, or a run
-        // set Right to Left) is live where a reader's bidi algorithm draws each line as the layout
-        // does ([`bidi_lines`]). Otherwise, and on a path, it keeps its look as outlines.
-        let rtl_runs = t.runs.iter().any(|r| r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
+        let undirected = without_unused_directions(t);
+        let t = undirected.as_ref().unwrap_or(t);
+        // Bidirectional text has a character drawn right to left, a right-to-left line, or a run set
+        // Right to Left. It stays live when a reader draws each line as the layout does
+        // ([`bidi_lines`]). Otherwise it keeps its look as outlines, including on a path.
+        let rtl_runs = t.runs.iter().any(|r| !r.text.is_empty() && r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
         // A line without glyphs has no look to keep, unless it is on a path with no room for its
         // text, which live type would write.
         let unfit = matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| !r.text.is_empty());
@@ -638,7 +643,7 @@ impl Writer<'_> {
             let embedded = self.opts.embed_fonts && !self.tiny();
             let drawn_alike = || !embedded || embedded_fonts_draw_bidi(t, lay, &self.fonts_with_layout(t, lay));
             let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| drawn_alike()) else {
-                self.warn("bidirectional text is outlined to preserve shaping and visual order");
+                self.warn(BIDI_OUTLINE_WARNING);
                 return self.text_outlines(n, t, lay);
             };
             if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
@@ -680,14 +685,26 @@ impl Writer<'_> {
                 self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
+            // So is type of a right-to-left paragraph that overflows its path, with an end bracket or
+            // without one.
+            if lay.overflow && lay.lines.first().is_some_and(|line| line.para_rtl) {
+                self.warn("right-to-left type that overflows its path is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
             // The `<textPath>` writes a paragraph break as a space, for which the layout leaves no
             // room: the space moves the type after it and can take it past the path's end. A break
             // that ends the text moves only a line that is centered or right-aligned.
             let plain = t.plain_text();
-            let from_end = matches!(t.para_at(0).justify, Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
+            let from_end = matches!(path_justify(t, lay), Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
             let broken = if from_end { plain.as_str() } else { plain.trim_end_matches('\n') };
             if once_round && broken.contains('\n') {
                 self.warn("type on a closed path with a paragraph break is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // A break between the characters of a right-to-left paragraph's line does that on an open path
+            // too.
+            if lay.lines.first().is_some_and(|line| line.para_rtl) && plain.trim_end_matches('\n').contains('\n') {
+                self.warn("right-to-left type on a path with a paragraph break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
@@ -766,12 +783,21 @@ impl Writer<'_> {
         } else {
             None
         };
+        if standard_rtl_letter(t, lay) {
+            self.warn(BIDI_OUTLINE_WARNING);
+            return self.text_outlines(n, t, lay);
+        }
         // Last, so type outlined for a reason above names that reason alone.
         if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
             self.warn(&why);
             return self.text_outlines(n, t, lay);
         }
         if let Some((path, start)) = on_path {
+            let line = t.runs.iter().map(|run| shown_text(&run.text, &run.style)).collect::<String>();
+            if reader_reorders(&[line]) {
+                self.warn(BIDI_OUTLINE_WARNING);
+                return self.text_outlines(n, t, lay);
+            }
             return self.text_on_path(n, t, lay, path, start);
         }
         let lines = text_lines(t, lay, self.opts.fewer_tspans);
@@ -779,6 +805,11 @@ impl Writer<'_> {
             && let Some(why) = layout_spacing_outlines(t, lay, &lines)
         {
             self.warn(why);
+            return self.text_outlines(n, t, lay);
+        }
+        let written = || lines.iter().map(|line| line.segs.iter().map(|seg| seg.text.as_str()).collect()).collect::<Vec<String>>();
+        if lines.iter().flat_map(|line| &line.segs).any(|seg| vectorcraft_text::can_set_rtl(&seg.text)) && reader_reorders(&written()) {
+            self.warn(BIDI_OUTLINE_WARNING);
             return self.text_outlines(n, t, lay);
         }
         self.note_fonts(t, lay);
@@ -792,7 +823,7 @@ impl Writer<'_> {
         let anchors: Vec<Option<(&str, f64)>> = lines
             .iter()
             .map(|l| {
-                match t.para_at(l.para).justify {
+                match l.justify {
                     Justify::Center => Some(("middle", 0.5)),
                     Justify::Right => Some(("end", 1.0)),
                     _ => None,
@@ -1256,7 +1287,8 @@ impl Writer<'_> {
             (Some(s), Some((w, _))) if !lay.overflow && len > 0.0 && (s + share * w).is_finite() => (s + share * w) / len,
             _ => span,
         };
-        let at = match t.para_at(0).justify {
+        let justify = path_justify(t, lay);
+        let at = match justify {
             Justify::Center | Justify::JustifyCenter => {
                 props.push(("text-anchor", "middle".into()));
                 laid(0.5, (from + to) / 2.0)
@@ -1291,10 +1323,16 @@ impl Writer<'_> {
         let mut before = vectorcraft_text::line_start_space(&plain, 0, &first_run.style, false);
         // The baseline shift the current text position carries.
         let mut shift = 0.0;
-        for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
+        let mut left = path_text_len(justify, &plain);
+        let written = drawn.runs.iter().map(|run| {
+            let text = run.text.get(..left.min(run.text.len())).unwrap_or_default();
+            left -= text.len();
+            (run, text)
+        });
+        for (run, text) in written.filter(|(_, text)| !text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
             let run_props = self.char_props(&run.style, space, None, separate);
-            let typed = run.text.chars().map(|c| if c == '\n' { ' ' } else { c });
+            let typed = text.chars().map(|c| if c == '\n' { ' ' } else { c });
             let shown = typed.map(|c| shown_text(c.encode_utf8(&mut [0; 4]), &run.style));
             for (text, unspaced) in capital_pieces(shown, &run.style) {
                 let mut diff = run_diff(&base, spaced_props(run_props.clone(), unspaced));
@@ -1593,10 +1631,37 @@ struct TextBase {
     anchored: bool,
 }
 
-/// One laid-out line: its paragraph (index) and its segments.
+/// One laid-out line: its alignment ([`line_justify`]) and its segments.
 struct Line {
-    para: usize,
+    justify: Justify,
     segs: Vec<Segment>,
+}
+
+/// The alignment `justify` of the paragraph of `line`, with [`Justify::Auto`] resolved to the side
+/// the paragraph's direction aligns it to.
+fn line_justify(justify: Justify, line: &vectorcraft_text::LineInfo) -> Justify {
+    match justify {
+        Justify::Auto if line.para_rtl => Justify::Right,
+        Justify::Auto => Justify::Left,
+        justify => justify,
+    }
+}
+
+/// [`line_justify`] of the one line of `t`, type on a path laid out as `lay`, which its first
+/// paragraph aligns.
+fn path_justify(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Justify {
+    let justify = t.para_at(0).justify;
+    lay.lines.first().map_or(justify, |line| line_justify(justify, line))
+}
+
+/// How many bytes of `plain`, the text of type on a path with the alignment `justify`, its `<textPath>`
+/// holds. It has a space for each paragraph break, for which the layout leaves no room, so a line that is
+/// anchored at its middle or its end is written without the breaks that end the text.
+fn path_text_len(justify: Justify, plain: &str) -> usize {
+    match justify {
+        Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight => plain.trim_end_matches('\n').len(),
+        _ => plain.len(),
+    }
 }
 
 /// Characters of one style on one line, written as one `<tspan>`.
@@ -1980,7 +2045,7 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         }
         let segs: Vec<Segment> = segs.into_iter().flat_map(Segment::split_capitals).filter(|s| !s.text.is_empty()).collect();
         if !segs.is_empty() {
-            lines.push(Line { para, segs });
+            lines.push(Line { justify: line_justify(style.justify, line), segs });
         }
     }
     lines
@@ -2204,9 +2269,72 @@ struct BidiSource {
     drawn_by: BTreeMap<usize, Option<LinesBy>>,
     /// The baseline.
     y: f64,
-    /// The side it is anchored at: its paragraph's alignment, with [`Justify::Auto`] resolved by the
-    /// direction of the line, or the right for a right-to-left line that ends in spaces.
+    /// The side it is anchored at: its paragraph's alignment ([`line_justify`]), or the right for a
+    /// right-to-left line that ends in spaces.
     justify: Justify,
+}
+
+/// Type `t` without the Character Direction of each run that only Standard composers set: it has no
+/// effect on the layout, and a reader would follow it. `None` when there is nothing to leave out. The
+/// runs hold the same characters, so a layout of `t` is one of the copy too.
+fn without_unused_directions(t: &TextObject) -> Option<TextObject> {
+    if t.runs.iter().all(|r| r.style.char_direction.is_none()) {
+        return None;
+    }
+    let standard = |i: usize| !t.para_at(i).composer.shapes_complex_scripts();
+    let mut undirected = t.clone();
+    let mut changed = false;
+    let mut first = 0;
+    for r in &mut undirected.runs {
+        // A break belongs to the paragraph it ends.
+        let breaks = r.text.matches('\n').count();
+        let last = first + breaks - usize::from(r.text.ends_with('\n'));
+        if r.style.char_direction.is_some() && (first..=last).all(standard) {
+            r.style.char_direction = None;
+            changed = true;
+        }
+        first += breaks;
+    }
+    if !changed {
+        return None;
+    }
+    // Source spacing in use was kept for type with that direction, and holds without it. One that is out of use could
+    // fit the type again without the direction.
+    match t.source_spacing_in_use() {
+        Some(spacing) => undirected.keep_source_spacing(spacing.optical.clone(), spacing.separate),
+        None => undirected.source_spacing = None,
+    }
+    Some(undirected)
+}
+
+/// Whether live text of `t`, laid out as `lay`, holds a right-to-left letter of a paragraph with a Standard
+/// composer. The composer sets it without the joining and the marks a reader gives it, also where a
+/// left-to-right override keeps the letters in typed order. A `<textPath>` holds all of the text, and other
+/// live text only the lines that are laid out.
+fn standard_rtl_letter(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+    if !vectorcraft_text::typed_order_can_change(t) {
+        return false;
+    }
+    let plain = t.plain_text();
+    let holds = |paragraph: usize, text: &str| !t.para_at(paragraph).composer.shapes_complex_scripts() && vectorcraft_text::has_rtl_letter(text);
+    if matches!(t.kind, TextKind::OnPath { .. }) {
+        return plain.split('\n').enumerate().any(|(i, paragraph)| holds(i, paragraph));
+    }
+    let breaks: Vec<usize> = plain.match_indices('\n').map(|(at, _)| at).collect();
+    lay.lines.iter().any(|line| holds(breaks.partition_point(|at| *at < line.start), plain.get(line.start..line.end).unwrap_or_default()))
+}
+
+/// Whether a reader sets characters of `lines` right to left in a left-to-right `<text>`.
+/// Paragraph separators that survive XML filtering are read as spaces. Some readers resolve the
+/// whole `<text>` as one paragraph and others each line on its own.
+fn reader_reorders(lines: &[String]) -> bool {
+    use unicode_bidi::{BidiClass, bidi_class};
+    use vectorcraft_text::reader_sets_rtl;
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| line.chars().filter_map(xml_text_char).map(|c| if bidi_class(c) == BidiClass::B { ' ' } else { c }).collect())
+        .collect();
+    reader_sets_rtl(&lines.concat()) || lines.iter().any(|line| reader_sets_rtl(line))
 }
 
 /// The lines of bidirectional type `t`, laid out as `lay`, for a `<text>` whose base direction is
@@ -2230,7 +2358,8 @@ fn bidi_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<(boo
             || uneven_scale(st)
             || [st.rotation, st.kerning_before, st.aki_left, st.aki_right, st.tsume].iter().any(|v| *v != 0.0)
     };
-    // A Standard composer sets complex scripts without the joining and marks a reader gives them.
+    // A Standard composer sets its lines in typed order, and complex scripts without the joining and
+    // marks a reader gives them.
     let composed = |p: &vectorcraft_doc::ParaStyle| {
         matches!(p.justify, Justify::Auto | Justify::Left | Justify::Center | Justify::Right)
             && p.composer.shapes_complex_scripts()
@@ -2321,12 +2450,7 @@ fn bidi_source(
     // The layout aligns a right-to-left line without the spaces typed at its end, which it draws left
     // of the line, and a reader anchors the line with them. Only the line's right end is the same.
     let hangs = line.rtl && text.ends_with(char::is_whitespace);
-    let justify = match t.para_at(para).justify {
-        _ if hangs => Justify::Right,
-        Justify::Auto if line.rtl => Justify::Right,
-        Justify::Auto => Justify::Left,
-        justify => justify,
-    };
+    let justify = if hangs { Justify::Right } else { line_justify(t.para_at(para).justify, line) };
     Some(BidiSource { chars, clusters, drawn_by: runs_lines_by(lay, line), y: y.unwrap_or(line.baseline), justify })
 }
 

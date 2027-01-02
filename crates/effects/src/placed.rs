@@ -225,7 +225,9 @@ fn drawn_before_placement(n: &Node, doc: &Document, linear: Affine) -> Option<No
 /// cannot reproduce what the file draws. Use the ordinary path evaluator for bounds, paint and
 /// work accounting. Live sources and clipping paths keep their own evaluation order. The evaluated
 /// paths of `n` hold at most `left` objects and anchors together. The path that would pass that and
-/// those after it keep their effects live, and an export warns of them ([`crate::ART_LEFT_OUT`]).
+/// those after it keep their effects live, and an export warns of them ([`crate::ART_LEFT_OUT`]). They
+/// and a path whose effect can't be applied in full don't draw as in the file, so an evaluation that
+/// requires whole effects fails ([`crate::note_incomplete_effect`]).
 pub(crate) fn materialize_within(n: &Node, doc: &Document, linear: Affine, left: &Cell<u64>) -> Option<Node> {
     if !n.visible || n.opacity <= 0.0 || n.projection().is_some() || n.extras().mask.is_some() {
         return None;
@@ -255,19 +257,24 @@ pub(crate) fn materialize_within(n: &Node, doc: &Document, linear: Affine, left:
         }
         if left.get() == 0 {
             crate::bake::count_left_out_art();
+            crate::note_incomplete_effect();
             return None;
         }
-        let mut art = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)).ok()??;
+        let Ok(art) = crate::try_whole_effects(|| crate::reshape::own_effects_art(Some(doc), n)) else {
+            crate::note_incomplete_effect();
+            return None;
+        };
+        let mut art = art?;
         let size = crate::group::objects_and_anchors(&art);
         if size > left.get() {
             left.set(0);
             crate::bake::count_left_out_art();
+            crate::note_incomplete_effect();
             return None;
         }
         left.set(left.get() - size);
         art.stand_in_for(n);
-        // The evaluated art has none of the geometry effects, hidden ones included.
-        art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.visible && crate::is_geometry(&e.id)).cloned());
+        put_hidden_geometry_back(&mut art, n);
         return Some(art);
     }
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || n.appearance.effects.iter().any(|e| e.visible) {
@@ -284,6 +291,22 @@ pub(crate) fn materialize_within(n: &Node, doc: &Document, linear: Affine, left:
     let mut out = n.clone();
     *out.children_mut()? = changed?;
     Some(out)
+}
+
+/// Gives `art`, what the visible geometry effect of `n` made, the hidden geometry effects of `n`, which
+/// evaluated art lacks, in their places among the effects that it kept.
+fn put_hidden_geometry_back(art: &mut Node, n: &Node) {
+    let mut kept = std::mem::take(&mut art.appearance.effects).into_iter().peekable();
+    let mut effects = vec![];
+    for e in &n.appearance.effects {
+        if !e.visible && crate::is_geometry(&e.id) {
+            effects.push(e.clone());
+        } else {
+            effects.extend(kept.next_if(|own| own.id == e.id));
+        }
+    }
+    effects.extend(kept);
+    art.appearance.effects = effects;
 }
 
 /// [`materialize_within`] for the art of a whole file: its evaluated paths hold at most

@@ -604,14 +604,16 @@ impl PatternDef {
     /// [`Self::nests_too_deep`]): the first solid fill or stroke its art shows, or the first visible
     /// stop of a gradient (the first visible point of a freeform one that has its own). `Paint::None`
     /// for art that paints nothing, and `None` for art whose color isn't looked up (images, symbols,
-    /// type, brushed strokes, other patterns, freeform gradients without points or stops, and art with
-    /// an opacity mask, unless the mask is black all over and hides it). `brushed` tells whether a
+    /// type, brushed strokes, other patterns, gradient meshes, placed documents, freeform gradients
+    /// without points or stops, and art with an opacity mask, unless the mask is black all over and hides
+    /// it). A blend, an envelope, a repeat and an Intertwine show the colors of the art they hold, but
+    /// not a Repeater whose copies sample the color of their backdrop. `brushed` tells whether a
     /// stroke draws with a brush: one that names a brush the document lacks draws as a plain line. In a
     /// document separated for one plate (`plate`), an overprinting item without a paint is one that
     /// puts no ink on that plate, and is the first there too, so that every plate takes the same item.
     /// The art is [`Self::stand_in_art`] where the definition has one.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
-        self.find_stand_in(StandInSearch { plate, brushed, keeps_gradients: false, other: false, reshaped: false })
+        self.find_stand_in(StandInSearch { plate, brushed, keeps_gradients: false, other: false, reshaped: false, blended: false })
     }
 
     /// What `search` finds in the art that [`Self::stand_in_paint`] searches.
@@ -631,7 +633,7 @@ impl PatternDef {
     /// `brushed` is for [`Self::stand_in_paint`].
     pub fn art_to_stand_in(&self, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<Arc<Node>> {
         self.stand_in_art.clone().or_else(|| {
-            let search = StandInSearch { plate: false, brushed, keeps_gradients: true, other: false, reshaped: false };
+            let search = StandInSearch { plate: false, brushed, keeps_gradients: true, other: false, reshaped: false, blended: false };
             self.find_stand_in(search).map(|found| Arc::new(found.art()))
         })
     }
@@ -649,9 +651,19 @@ impl PatternDef {
     }
 
     /// How many objects a search of the tile's art for its color looks at at most
-    /// ([`Self::stand_in_paint`]), for callers that limit their work.
+    /// ([`Self::stand_in_paint`]), and areas of the Templates in it, whose names it compares with those of
+    /// their sources, for callers that limit their work.
     pub fn stand_in_work(&self) -> usize {
-        self.stand_in_roots().iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
+        fn template_areas(n: &Node) -> usize {
+            let own = match &n.kind {
+                NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) if grid.geometry == RepeaterGeometry::Template => {
+                    grid.template.as_deref().map_or(0, |template| template.areas().len())
+                }
+                _ => 0,
+            };
+            n.children().into_iter().flatten().map(|c| template_areas(c)).fold(own, usize::saturating_add)
+        }
+        self.stand_in_roots().iter().map(|a| a.count_with_masks().saturating_add(template_areas(a))).fold(1, usize::saturating_add)
     }
 
     /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
@@ -808,8 +820,10 @@ struct StandInSearch<'a> {
     keeps_gradients: bool,
     /// Whether art that has no color to give shows, such as a brushed stroke.
     other: bool,
-    /// Whether effects of the object searched, or of one around it, can change its shape.
+    /// Whether effects of the object searched, or an effect or envelope around it, can change its shape.
     reshaped: bool,
+    /// Whether the object searched is a key of a blend, or in one.
+    blended: bool,
 }
 
 impl StandInSearch<'_> {
@@ -946,11 +960,11 @@ impl StandInSearch<'_> {
         // A stroke whose brush the document doesn't have is drawn plain.
         let brushed = self.brushed;
         let brushed = |s: &StrokeLayer| s.brush.is_some() && brushed(s);
-        let plate = self.plate;
+        let (plate, blended) = (self.plate, self.blended);
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
-                && (!i.paint().is_none() || (plate && i.overprint()))
+                && (!i.paint().is_none() || (plate && Self::cleared_on_plate(i, blended)))
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
                 && Self::fits(n, i, reshaped, &brushed)
@@ -1024,11 +1038,62 @@ impl StandInSearch<'_> {
                 paint.stroke.and_then(|s| self.object(&s, clip))
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().find_map(|c| self.object(c, clip)),
+            _ => self.live(n, clip, reaches),
+        }
+    }
+
+    /// The first color that the art a live object `n` holds shows. An object without such art, such as a
+    /// gradient mesh, has no color to give.
+    fn live(&mut self, n: &Node, clip: Option<Rect>, reaches: bool) -> Option<StandIn> {
+        let (reshaped, blended) = (self.reshaped, self.blended);
+        // The object can move its art in the clips around it, except an Intertwine and a blend whose
+        // keys neither follow a spine nor turn.
+        let found = match &n.kind {
+            NodeKind::Intertwine { children } => children.iter().find_map(|c| self.object(c, clip)),
+            NodeKind::Blend { children, spec } => {
+                self.blended = true;
+                let in_place = spec.spine.is_none() && spec.orientation != crate::BlendOrientation::AlignToPath;
+                let clip = clip.filter(|_| in_place || children.len() < 2);
+                let found = children.iter().find_map(|c| self.object(c, clip));
+                // The steps can show what the keys do not: between a hidden key and another, or two lines.
+                self.other |= found.is_none() && children.len() > 1;
+                found
+            }
+            NodeKind::Envelope { content, .. } => {
+                // The envelope can bend a line so that it covers an area.
+                self.reshaped = true;
+                content.iter().find_map(|c| self.object(c, None))
+            }
+            NodeKind::Repeat(repeat) if !repeat.samples_colors() => {
+                self.reshaped |= repeat.distorted();
+                let found = repeat.drawn_art(None).iter().find_map(|c| self.object(c, None));
+                // A Template's areas can name symbols, which only the document has.
+                self.other |= found.is_none() && matches!(repeat.kind, RepeatKind::Repeater(_));
+                found
+            }
             _ => {
                 self.other |= reaches;
                 None
             }
-        }
+        };
+        (self.reshaped, self.blended) = (reshaped, blended);
+        found
+    }
+
+    /// Whether row `i`, which has no paint on a plate, has one that puts no ink on that plate. In a blend
+    /// (`blended`), a row that overprints can also be one without a visible paint on any plate, and the
+    /// paint kept for the steps tells them apart. Elsewhere such a row does not overprint.
+    fn cleared_on_plate(i: &AppearanceItem, blended: bool) -> bool {
+        let source = match i {
+            AppearanceItem::Fill(f) => &f.plate_source,
+            AppearanceItem::Stroke(s) => &s.plate_source,
+        };
+        let painted = source.as_deref().is_some_and(|p| match p {
+            Paint::None => false,
+            Paint::Gradient(g) => crate::coverage::gradient_has_positive_opacity(g),
+            _ => true,
+        });
+        i.overprint() && (painted || !blended)
     }
 }
 
@@ -8955,6 +9020,183 @@ mod tests {
         let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((50.0, 0.0)) });
         let live = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(symbol)] });
         assert_eq!(stand_in(&frame, live), None, "the size of the symbol is not known");
+        for (what, hold) in LIVE_HOLDERS {
+            assert_eq!(stand_in(&frame, hold(square(50.0, &red))), Some(red.clone()), "{what} can put its art elsewhere");
+        }
+        let woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(square(50.0, &red))] });
+        assert_eq!(stand_in(&frame, woven), Some(Paint::None), "an Intertwine leaves its members in place");
+        assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red)])), Some(Paint::None), "a blend leaves its only key in place");
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let keys = || vec![square(50.0, &red), square(0.0, &blue)];
+        assert_eq!(stand_in(&frame, live_blend(keys())), Some(blue.clone()), "the first key of a blend without a spine stays outside");
+        let turned = crate::BlendSpec { orientation: crate::BlendOrientation::AlignToPath, ..Default::default() };
+        let spine = shapes::line(Point::new(5.0, 5.0), Point::new(55.0, 5.0));
+        let along_a_spine = crate::BlendSpec { spine: Some(spine), ..Default::default() };
+        for (what, along) in [("keys that turn", turned), ("a spine", along_a_spine)] {
+            let mut blend = live_blend(keys());
+            let NodeKind::Blend { spec, .. } = &mut blend.kind else { panic!("expected a blend") };
+            **spec = along;
+            assert_eq!(stand_in(&frame, blend), Some(red.clone()), "{what}: the place of a key is not known");
+        }
+        assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red), square(-50.0, &red)])), None, "only the steps lie in the clip");
+    }
+
+    /// The areas of a Template count in the work of the search, which compares their names with those of
+    /// the sources.
+    #[test]
+    fn the_work_of_a_stand_in_search_counts_the_areas_of_a_template() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let area = |i: u32| TemplateArea { name: format!("a{i}"), bounds: Rect::new(0.0, 0.0, 5.0, 5.0) };
+        let mut repeat = RepeatSpec::repeater(vec![sq(0.0, 0.0, 5.0)], sq(0.0, 0.0, 100.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.template = RepeaterTemplate::new((0..40).map(area).collect()).map(Box::new);
+        let work = |repeat: &RepeatSpec| {
+            let group = Node::group(NodeId(5), vec![Arc::new(live_repeat(repeat.clone()))]);
+            PatternDef::new("p", vec![Arc::new(group)]).stand_in_work()
+        };
+        let unused = work(&repeat);
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        assert_eq!(work(&repeat), unused + 40);
+    }
+
+    /// Makes a live object that holds the given art.
+    type Hold = fn(Node) -> Node;
+
+    /// A live object of each kind that can draw its art in another place than where it is stored.
+    const LIVE_HOLDERS: &[(&str, Hold)] = &[
+        ("a blend along a path", |n| {
+            let mut blend = live_blend(vec![n.clone(), n]);
+            if let NodeKind::Blend { spec, .. } = &mut blend.kind {
+                spec.orientation = crate::BlendOrientation::AlignToPath;
+            }
+            blend
+        }),
+        ("an envelope", live_envelope),
+        ("a grid repeat", |n| live_repeat(RepeatSpec::grid(vec![Arc::new(n)], 5.0, 5.0))),
+        ("a radial repeat", |n| live_repeat(RepeatSpec::radial(vec![Arc::new(n)], 6, None))),
+        ("a mirror repeat", |n| live_repeat(RepeatSpec::mirror(vec![Arc::new(n)], 90.0, 5.0))),
+        ("a Repeater", |n| live_repeat(RepeatSpec::repeater(vec![Arc::new(n)], sq(0.0, 0.0, 100.0)))),
+    ];
+
+    fn live_blend(keys: Vec<Node>) -> Node {
+        Node::new(NodeId(20), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec: Default::default() })
+    }
+
+    fn live_repeat(repeat: RepeatSpec) -> Node {
+        Node::new(NodeId(21), NodeKind::Repeat(repeat))
+    }
+
+    fn live_envelope(art: Node) -> Node {
+        let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(art)],
+            kind: Box::new(kind),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(22), kind)
+    }
+
+    /// A live object shows the color of the art it holds, with the opacities of both, also where it is in
+    /// a group or in another live object. Art in it without a color to give still gives none.
+    #[test]
+    fn the_stand_in_paint_of_a_live_object_is_that_of_its_art() {
+        let own = Paint::solid(Color::rgb8(208, 48, 32));
+        let square = |fill: &Paint| Node { opacity: 0.5, ..filled_square(fill) };
+        let stand_in = |art: Node| PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false, &|_| false);
+        let want = |opacity: f32| Some(StandIn { opacity, ..StandIn::plain(own.clone()) });
+        let intertwine: Hold = |n| Node::new(NodeId(23), NodeKind::Intertwine { children: vec![Arc::new(n)] });
+        for (what, hold) in LIVE_HOLDERS.iter().copied().chain([("an Intertwine", intertwine)]) {
+            assert_eq!(stand_in(hold(square(&own))), want(0.5), "{what}");
+            assert_eq!(stand_in(Node { opacity: 0.5, ..hold(square(&own)) }), want(0.25), "{what} at half opacity");
+            assert_eq!(stand_in(Node::group(NodeId(24), vec![Arc::new(hold(square(&own)))])), want(0.5), "{what} in a group");
+            assert_eq!(stand_in(live_envelope(hold(square(&own)))), want(0.5), "{what} in an envelope");
+            assert_eq!(stand_in(Node { visible: false, ..hold(square(&own)) }), Some(StandIn::plain(Paint::None)), "{what} that is hidden");
+            let symbol = Node::new(NodeId(25), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+            assert_eq!(stand_in(hold(symbol)), None, "{what} of a symbol");
+        }
+    }
+
+    fn filled_square(fill: &Paint) -> Node {
+        Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill.clone(), Paint::None, 0.0))
+    }
+
+    /// What a live object does not draw gives no color: a hidden key of a blend and the boundary of a
+    /// Repeater. An envelope can give a filled line an area. Where the steps of a blend or the copies of a
+    /// Repeater can show another color, there is none to give.
+    #[test]
+    fn the_stand_in_paint_of_a_live_object_leaves_out_what_it_does_not_draw() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let stand_in = |art: Node| PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false, &|_| false).map(|found| found.paint);
+        let hidden = || Node { visible: false, ..filled_square(&red) };
+        assert_eq!(stand_in(live_blend(vec![filled_square(&red), filled_square(&blue)])), Some(red.clone()), "the first key");
+        assert_eq!(stand_in(live_blend(vec![hidden(), filled_square(&blue)])), Some(blue.clone()), "the first key is hidden");
+        assert_eq!(stand_in(live_blend(vec![hidden(), hidden()])), None, "the steps of hidden keys");
+        assert_eq!(stand_in(live_blend(vec![])), Some(Paint::None), "a blend without keys");
+
+        let line = shapes::line(Point::ZERO, Point::new(10.0, 0.0));
+        let line = Node::path(NodeId(2), line, Appearance::basic(red.clone(), Paint::None, 0.0));
+        assert_eq!(stand_in(line.clone()), Some(Paint::None), "a filled line");
+        assert_eq!(stand_in(live_envelope(line.clone())), Some(red.clone()), "a filled line that an envelope bends");
+        let beside = Node::group(NodeId(3), vec![Arc::new(live_envelope(hidden())), Arc::new(line.clone())]);
+        assert_eq!(stand_in(beside), Some(Paint::None), "a filled line above an envelope");
+
+        let blank = || filled_square(&Paint::None);
+        assert_eq!(stand_in(live_repeat(RepeatSpec::grid(vec![Arc::new(blank())], 5.0, 5.0))), Some(Paint::None), "a repeat of blank art");
+        // A Repeater of `source` with the grid that `set` changes.
+        let repeater = |source: Node, set: &dyn Fn(&mut RepeaterGrid)| {
+            let mut repeat = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(filled_square(&red)));
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+            set(grid);
+            stand_in(live_repeat(repeat))
+        };
+        assert_eq!(repeater(filled_square(&blue), &|_| {}), Some(blue.clone()), "the boundary does not draw");
+        let backdrop = |grid: &mut RepeaterGrid| grid.backdrop.colorizer = crate::repeater::BackdropMode::BackdropContent;
+        assert_eq!(repeater(filled_square(&blue), &backdrop), None, "the copies take the color of the backdrop");
+        for (samples, want) in [(false, Some(blue.clone())), (true, None)] {
+            let recursion = |grid: &mut RepeaterGrid| {
+                (grid.geometry, grid.recursion_options.sample_colors) = (RepeaterGeometry::Recursion, samples);
+            };
+            assert_eq!(repeater(filled_square(&blue), &recursion), want, "a Recursion, its copies sample the backdrop: {samples}");
+        }
+        let area = crate::repeater_template::TemplateArea { name: "logo".into(), bounds: Rect::new(0.0, 0.0, 5.0, 5.0) };
+        let template = |grid: &mut RepeaterGrid| {
+            grid.geometry = RepeaterGeometry::Template;
+            grid.template = crate::repeater_template::RepeaterTemplate::new(vec![area.clone()]).map(Box::new);
+        };
+        let named = |name: &str| Node { name: Some(name.into()), ..filled_square(&blue) };
+        assert_eq!(repeater(named("logo"), &template), Some(blue.clone()), "the source of a Template's area");
+        assert_eq!(repeater(named("other"), &template), None, "a Template's area whose source is not in the Repeater");
+        let zig_zag = crate::Effect { id: "distort.zigZag".into(), params: serde_json::json!({"size": 5.0, "ridges": 4}), visible: true };
+        let distorted = |grid: &mut RepeaterGrid| {
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![zig_zag.clone()] }));
+        };
+        assert_eq!(repeater(line.clone(), &|_| {}), None, "a Repeater of a filled line");
+        assert_eq!(repeater(line, &distorted), Some(red.clone()), "a filled line that the effects of the boundary bend");
+    }
+
+    /// On a plate, a key of a blend that overprints without a paint is the first color only where it has
+    /// ink on another plate: the paint it had is kept for the steps.
+    #[test]
+    fn the_stand_in_paint_of_a_blend_on_a_plate_skips_a_key_that_never_shows() {
+        use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+        let (red, black) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::gray(0.0)));
+        let clear = GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::gray(0.0)) };
+        let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear]))));
+        for (what, source, want) in
+            [("no paint", None, &black), ("a clear gradient", Some(clear), &black), ("ink on another plate", Some(red), &Paint::None)]
+        {
+            let mut key = filled_square(&Paint::None);
+            let fill = key.appearance.fill_mut().unwrap();
+            (fill.overprint, fill.plate_source) = (true, source.map(Box::new));
+            let tile = PatternDef::new("p", vec![Arc::new(live_blend(vec![key, filled_square(&black)]))]);
+            let found = tile.stand_in_paint(true, &|_| false).unwrap();
+            assert_eq!(&found.paint, want, "{what}");
+        }
     }
 
     /// A compound shape is painted with its own fills and strokes, not with those of the shapes in it.

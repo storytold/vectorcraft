@@ -484,12 +484,12 @@ fn closing_an_undo_group_has_longer_to_sign_in_to_a_new_window() {
     cfg.default_folder = Some(dir.file("Agents"));
     cfg.sign_in_timeout = Duration::ZERO;
     let mut b = LiveBackend::new(cfg);
-    for _ in 0..2 {
+    for key in ["command", "id"] {
         publish(&dir, fake_window(TOKEN).0);
         let e = b.call("engine.execute", edit(1)).unwrap_err();
-        assert!(e.contains("did not answer in time") && e.contains("nothing was sent"), "{e}");
-        let closed = b.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}}));
-        assert!(closed.as_ref().is_ok_and(|r| r["window"] == true), "{closed:?}");
+        assert!(e.contains("did not answer in time") && e.contains("nothing was sent"), "{key}: {e}");
+        let closed = b.call("engine.execute", json!({key: "edit.undoGroup.end", "params": {}}));
+        assert!(closed.as_ref().is_ok_and(|r| r["window"] == true), "{key}: {closed:?}");
     }
 }
 

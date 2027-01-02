@@ -2,7 +2,7 @@
 //! turns the angle about the center into the ramp: written exactly, read back as conic gradients,
 //! and drawn as images where a sweep shading can't be written.
 
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -119,6 +119,68 @@ fn a_conic_centered_off_the_object_comes_back_as_a_conic() {
             let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
             // test-lint: allow all-unguarded want and have are [f32; 3]
             assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
+        }
+        assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
+    }
+}
+
+/// A conic whose center is on an edge or a corner of the painted square comes back as a conic with the
+/// colors the square shows, in whichever direction its vector points.
+#[test]
+fn a_conic_centered_on_the_edge_of_the_object_comes_back_as_a_conic() {
+    let _held = shadings();
+    for (x, y) in [(0.0, 100.0), (200.0, 100.0), (100.0, 0.0), (100.0, 200.0), (0.0, 0.0), (200.0, 200.0)] {
+        for (dx, dy) in [(80.0, 0.0), (-80.0, 0.0), (0.0, 80.0), (0.0, -80.0), (50.0, 30.0)] {
+            let geom = GradientGeom { start: Point::new(x, y), end: Point::new(x + dx, y + dy), aspect: 1.0, focal: None };
+            let d = doc(rgb_conic(), geom);
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            let g = gradient(&back);
+            assert_eq!(g.gradient.kind, GradientKind::Conic, "{geom:?}");
+            let got = g.geom.unwrap();
+            assert!(got.start.distance(geom.start) < 0.05 && got.is_mirrored() == geom.is_mirrored(), "{geom:?} → {got:?}");
+            // Off the seam: on it, either side's color is right.
+            for p in [Point::new(15.0, 112.0), Point::new(110.0, 185.0), Point::new(185.0, 15.0), Point::new(60.0, 40.0), Point::new(185.0, 130.0)] {
+                let want = rgb_conic().sample(geom.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+                let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+                // test-lint: allow all-unguarded want and have are [f32; 3]
+                assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
+            }
+        }
+    }
+}
+
+/// The parts that a long path is drawn in have a conic shading each, over the part's own area, whose edge
+/// can be next to the center. Each comes back as a conic about the center, and the picture is the same. A
+/// path is divided across its longer side, so that edge is upright, and level in a star that is not as wide.
+#[test]
+fn a_conic_on_a_path_drawn_in_parts_comes_back_as_a_conic() {
+    let _held = shadings();
+    let center = Point::new(500.0, 500.0);
+    let two = Gradient::new(
+        GradientKind::Conic,
+        vec![GradientStop::new(0.0, Color::rgb(0.8, 0.1, 0.2)), GradientStop::new(1.0, Color::rgb(0.1, 0.25, 0.75))],
+    );
+    let narrower = Affine::translate(center.to_vec2()) * Affine::scale_non_uniform(0.9, 1.0) * Affine::translate(-center.to_vec2());
+    for (case, gradient, shape) in
+        [("two colors", two.clone(), Affine::IDENTITY), ("three colors", rgb_conic(), Affine::IDENTITY), ("a narrower star", two, narrower)]
+    {
+        let mut gp = GradientPaint::new(gradient);
+        gp.geom = Some(GradientGeom { start: center, end: Point::new(900.0, 500.0), aspect: 1.0, focal: None });
+        let mut d = Document::new(1000.0, 1000.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let ap = Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 0.0);
+        d.insert(Some(layer), 0, Node::path(id, shapes::star(center, 480.0, 400.0, 1000, 0.0).transformed(shape), ap)).unwrap();
+        let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        let mut centers = vec![];
+        back.walk(|n| {
+            if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                assert_eq!(g.gradient.kind, GradientKind::Conic, "{case}");
+                centers.push(g.geom.unwrap().start);
+            }
+        });
+        assert!(centers.len() > 1, "{case}: the path is in parts: {centers:?}");
+        for c in centers {
+            assert!(c.distance(center) < 0.05, "{case}: {c:?}");
         }
         assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
     }

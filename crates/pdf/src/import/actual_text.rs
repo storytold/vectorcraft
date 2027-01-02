@@ -2333,6 +2333,7 @@ mod tests {
             family: "Sans".into(),
             style: "Regular".into(),
             version: None,
+            sign: None,
             size: 20.0,
             h_scale: 100.0,
             fill: None,

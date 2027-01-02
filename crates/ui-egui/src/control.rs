@@ -43,6 +43,7 @@
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
 //!   Background Save or Background Export on. A `wait` other than true, false or null is refused
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use vectorcraft_ui_dialogs::control::leave_out_unreadable_step;
 use vectorcraft_ui_dialogs::control::{
@@ -63,7 +64,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
 use vectorcraft_engine::cmd::fileio::check_data_file;
-use vectorcraft_engine::cmd::links::LinkBase;
+use vectorcraft_engine::cmd::links::{LinkBase, LinkPaths, script_hidden};
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 pub(crate) use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF};
 use vectorcraft_tools::{PointerEvent, PointerKind};
@@ -164,7 +165,7 @@ pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
 
 /// Whether `req` closes an undo group, as the last request of an atomic batch does.
 pub(crate) fn closes_undo_group(req: &ControlRequest) -> bool {
-    req.method == "engine.execute" && req.params["command"] == "edit.undoGroup.end"
+    req.method == "engine.execute" && command_id(&req.params) == Some("edit.undoGroup.end")
 }
 
 /// How the error of a request that stopped with a panic starts.
@@ -399,7 +400,7 @@ fn unreadable_library_ids(app: &VectorcraftApp) -> Hiding {
         .collect();
     // The longest first, so that an id that begins another one does not replace part of it.
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new(), field_names: FieldNames::Own }
+    Hiding { hidden, readable: readable_ids, ..Default::default() }
 }
 
 /// What a reply hides ([`hide_library_ids`]).
@@ -414,11 +415,18 @@ pub(crate) struct Hiding {
     /// The paths outside the read roots that the request sent ([`sent_paths`]), each as a hidden
     /// library id with the id shown. They are matched after the hidden libraries.
     sent: Vec<(String, String)>,
+    /// The relative paths of linked JavaScript files that the request sent ([`SentPaths::links`]), written and matched
+    /// like `sent`. Each is hidden only as a relative path.
+    links: Vec<(String, String)>,
     /// The recovery folders in use and those a failure message named: a reply hides each, and each folder on the way
     /// to one that it writes as a whole path ([`Hiding::hide`]).
     folders: Vec<String>,
     /// How the names of the dialog fields that the request sets are read ([`field_names`]).
     field_names: FieldNames,
+    /// The files of the documents that were active before the request and after it, or open then for a batch
+    /// ([`documents_of`]): the relative path of a linked JavaScript file that the request sent is taken from their folders
+    /// ([`SentLinks`]).
+    documents: Vec<LinkPaths>,
 }
 
 /// How a `ui.dialog.set`'s field names are read, for the paths in it that its reply hides.
@@ -429,7 +437,7 @@ enum FieldNames {
     Own,
     /// As a plug-in's params: a name that holds a path only in the app's own dialogs is text ([`without_own_fields`]).
     PlugIn,
-    /// As the JavaScript Files dialog's, whose `selected` is a file the document links ([`with_linked_file`]).
+    /// As the JavaScript Files dialog's, whose `file` and `selected` are files a document links ([`SentLinks`]).
     LinkedFiles,
 }
 
@@ -442,22 +450,23 @@ impl Hiding {
         let mut given = Vec::new();
         written_paths(sent, ParamsPlace::top(None), false, &mut given);
         let kept = kept_written_paths(reply, &given);
-        let mut paths = Vec::new();
+        let mut found = SentPaths::default();
+        let links = SentLinks { documents: &self.documents, in_dialog: self.field_names == FieldNames::LinkedFiles };
         match self.field_names {
-            FieldNames::Own => sent_paths(sent, &mut paths),
-            FieldNames::PlugIn => sent_paths(&without_own_fields(sent), &mut paths),
-            FieldNames::LinkedFiles => sent_paths(&with_linked_file(sent), &mut paths),
+            FieldNames::Own | FieldNames::LinkedFiles => collect_sent_paths(sent, ParamsPlace::top(None), Names::Text, links, &mut found),
+            FieldNames::PlugIn => sent_paths(&without_own_fields(sent), &mut found.paths),
         }
         for folder in &self.folders {
-            collect_sent_paths(&json!(folder), ParamsPlace::top(None), true, &mut paths);
+            collect_sent_paths(&json!(folder), ParamsPlace::top(None), Names::File, links, &mut found);
             for on_the_way in std::path::Path::new(folder).ancestors().skip(1).map(|p| p.to_string_lossy()) {
                 if !on_the_way.is_empty() && writes_whole_path(reply, &on_the_way) {
-                    collect_sent_paths(&json!(on_the_way), ParamsPlace::top(None), true, &mut paths);
+                    collect_sent_paths(&json!(on_the_way), ParamsPlace::top(None), Names::File, links, &mut found);
                 }
             }
         }
         let mut hiding = self.clone();
-        hiding.set_hidden(paths, cfg!(windows));
+        hiding.set_hidden(found.paths, cfg!(windows));
+        hiding.set_hidden_links(found.links, cfg!(windows));
         hide_library_ids(reply, &hiding);
         restore_written_paths(reply, kept);
     }
@@ -473,20 +482,22 @@ impl Hiding {
         reply["error"].as_str().map_or_else(|| error.to_owned(), str::to_owned)
     }
 
-    /// Adds the hidden and readable ids of `other` that this one does not hold, and takes how its request's field names
-    /// are read unless it reads them as the app's own.
+    /// Adds the hidden and readable ids of `other` that this one does not hold and the files of its documents, and takes
+    /// how its request's field names are read unless it reads them as the app's own.
     fn merge(&mut self, other: Hiding) {
         self.add_hidden(other.hidden);
         self.readable.extend(other.readable);
         if other.field_names != FieldNames::Own {
             self.field_names = other.field_names;
         }
+        self.documents.extend(other.documents);
     }
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
     fn add_hidden(&mut self, pairs: Vec<(String, String)>) {
+        let mut held: HashSet<String> = self.hidden.iter().map(|(id, _)| id.clone()).collect();
         for pair in pairs {
-            if !self.hidden.iter().any(|(id, _)| *id == pair.0) {
+            if held.insert(pair.0.clone()) {
                 self.hidden.push(pair);
             }
         }
@@ -500,10 +511,7 @@ impl Hiding {
     fn set_hidden(&mut self, pairs: Vec<(String, String)>, fold: bool) {
         let key = |id: &str| {
             let path = id.strip_prefix("loaded/").unwrap_or(id);
-            let id = absolute_form(path).unwrap_or_else(|| path.to_string());
-            let windows = splits_at_backslash(&id);
-            let id = if windows { id.replace('\\', "/") } else { id };
-            (windows, if fold { id.to_ascii_lowercase() } else { id })
+            path_key(&absolute_form(path).unwrap_or_else(|| path.to_string()), fold)
         };
         let sent: Vec<(bool, String)> = pairs.iter().map(|(id, _)| key(id)).collect();
         for (id, shown) in &mut self.hidden {
@@ -511,12 +519,46 @@ impl Hiding {
                 shown.clone_from(&pairs[at].1);
             }
         }
+        let mut held: HashSet<String> = self.sent.iter().map(|(id, _)| id.clone()).collect();
         for pair in pairs {
-            if !self.sent.iter().any(|(id, _)| *id == pair.0) {
+            if held.insert(pair.0.clone()) {
                 self.sent.push(pair);
             }
         }
     }
+
+    /// Adds the linked files of `pairs`, each a relative path as a hidden id with the id shown. A hidden id this one
+    /// holds for the same relative path, compared as [`path_key`] reads it, is shown as the linked file is.
+    fn set_hidden_links(&mut self, pairs: Vec<(String, String)>, fold: bool) {
+        let mut held: HashSet<(String, String)> = self.links.iter().cloned().collect();
+        for pair in pairs {
+            let link = path_key(&pair.0, fold);
+            for (_, shown) in self.hidden.iter_mut().filter(|(id, _)| path_key(id, fold) == link) {
+                shown.clone_from(&pair.1);
+            }
+            if held.insert(pair.clone()) {
+                self.links.push(pair);
+            }
+        }
+    }
+}
+
+/// What two spellings of one path have in common: whether `\` separates its parts ([`splits_at_backslash`]), and the path
+/// with `/` between them then, in lower case with `fold`.
+fn path_key(path: &str, fold: bool) -> (bool, String) {
+    let windows = splits_at_backslash(path);
+    let path = if windows { path.replace('\\', "/") } else { path.to_string() };
+    (windows, if fold { path.to_ascii_lowercase() } else { path })
+}
+
+/// The paths in a request's params that its reply hides, each as a hidden library id (`loaded/<path>`) with the id shown.
+#[derive(Default)]
+struct SentPaths {
+    /// The paths of files and folders. A relative one is taken from the working folder.
+    paths: Vec<(String, String)>,
+    /// The relative paths of linked JavaScript files. The document's folder is the only one they are taken from, so the
+    /// same path below the working folder is another file.
+    links: Vec<(String, String)>,
 }
 
 /// The paths outside the read roots that `v`'s strings and keys name at any depth, written as paths
@@ -524,12 +566,80 @@ impl Hiding {
 /// (`loaded/<path>`) with `loaded/<file name>` shown. A param is a path param as the command it is
 /// for reads it ([`ParamsPlace`]: `engine.execute`'s `params`, a `command.batch` step's and a
 /// recorded step's), and a dialog field's `value` as its `field` names it ([`path_member`]), so a web
-/// link or an export's folder grouping is not one. A reply hides them as
+/// link or an export's folder grouping is not one. A relative path of a linked JavaScript file is one, as
+/// for a document without a file ([`SentLinks`]). A reply hides them as
 /// it hides a hidden library's path, with that file name also for a hidden library shown as
 /// `loaded/<file name> (2)`, so that it reads the same whether or not a library was loaded from one
 /// of them.
 fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
-    collect_sent_paths(v, ParamsPlace::top(None), false, out);
+    let mut found = SentPaths::default();
+    collect_sent_paths(v, ParamsPlace::top(None), Names::Text, SentLinks::default(), &mut found);
+    let mut listed: HashSet<(String, String)> = out.iter().cloned().collect();
+    for pair in found.paths.into_iter().chain(found.links) {
+        if listed.insert(pair.clone()) {
+            out.push(pair);
+        }
+    }
+}
+
+/// What a string in a request's params names, for the paths there that its reply hides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// No file, unless it is written as a path ([`unreadable_path_like`]).
+    Text,
+    /// A file or a folder, whose relative path is taken from the working folder.
+    File,
+    /// A JavaScript file that a document links ([`SentLinks`]).
+    Link,
+}
+
+/// How the linked JavaScript files that a request sends are read, for the paths there that its reply hides.
+#[derive(Clone, Copy, Default)]
+struct SentLinks<'a> {
+    /// The files of the documents whose folders a linked file's relative path is taken from ([`Hiding::documents`]).
+    documents: &'a [LinkPaths],
+    /// The request sets fields of the JavaScript Files dialog.
+    in_dialog: bool,
+}
+
+impl SentLinks<'_> {
+    /// Does member `key` of an object at `place` hold a linked file: the `file` of a command that links or unlinks one, or
+    /// the `value` of the JavaScript Files dialog's `file` or `selected` field? `field` is the dialog field that the object
+    /// sets ([`value_name`]). In another dialog `selected` is no file.
+    fn held_by(self, place: ParamsPlace, field: Option<&str>, key: &str) -> bool {
+        place.takes_web_link(key) || (self.in_dialog && key == "value" && matches!(field, Some("file" | "selected")))
+    }
+
+    /// Does a reply name the linked file `f` by its file name alone, as `svgInteractivity.info` does for a link of each
+    /// of the documents ([`script_hidden`])? Without a document, or with one that has no file, a relative path has no
+    /// folder to be taken from and is named so.
+    fn hide(self, f: &str) -> bool {
+        match self.documents {
+            [] => script_hidden(f, None),
+            documents => documents.iter().all(|document| script_hidden(f, document.base().doc)),
+        }
+    }
+}
+
+/// The files that the links of the active document are looked for from.
+fn active_document(app: &VectorcraftApp) -> Option<LinkPaths> {
+    app.session.active().map(LinkPaths::of)
+}
+
+/// The id of the command that a request with the params `p` runs: its `command`, or its `id`.
+pub(crate) fn command_id(p: &Value) -> Option<&str> {
+    let text = |key: &str| p.get(key).and_then(Value::as_str);
+    text("command").or_else(|| text("id"))
+}
+
+/// [`active_document`] for a request with the params `sent`, or those of every open document for a batch, whose steps can
+/// go from one document to another.
+fn documents_of(app: &VectorcraftApp, sent: &Value) -> Vec<LinkPaths> {
+    if command_id(sent) == Some("command.batch") {
+        app.session.documents().iter().map(LinkPaths::of).collect()
+    } else {
+        active_document(app).into_iter().collect()
+    }
 }
 
 /// How the field names of a `ui.dialog.set` with `params` are read. A plug-in's params are the fields of its own dialog
@@ -552,44 +662,38 @@ fn field_names(app: &VectorcraftApp, params: &Value) -> FieldNames {
     })
 }
 
-/// `sent`, a `ui.dialog.set`, with the name that `rename` gives for a field in place of the field's own. A field it gives
-/// none for keeps its name.
-fn with_field_names(sent: &Value, rename: impl Fn(&str) -> Option<Value>) -> Value {
-    let mut sent = sent.clone();
-    let renamed = |set: &mut Value| {
-        if let Some(name) = set.get("field").and_then(Value::as_str).and_then(&rename) {
-            set["field"] = name;
-        }
-    };
-    renamed(&mut sent);
-    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(renamed);
-    sent
-}
-
 /// `sent`, a `ui.dialog.set` on a plug-in's params, without the names of the fields that hold a path only in the
 /// app's own dialogs ([`DIALOG_PATHS`], a scratch disk preference): under such a name a plug-in's param holds any text. A
 /// field with a path param's name keeps it, as `effect.apply` reads a plug-in effect's `path` as a path too.
 fn without_own_fields(sent: &Value) -> Value {
-    let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
-    let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
-    with_field_names(sent, |f| (own(f) && !names_path(f)).then_some(Value::Null))
+    let mut sent = sent.clone();
+    let unname = |set: &mut Value| {
+        let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
+        let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
+        if set.get("field").and_then(Value::as_str).is_some_and(|f| own(f) && !names_path(f)) {
+            set["field"] = Value::Null;
+        }
+    };
+    unname(&mut sent);
+    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(unname);
+    sent
 }
 
-/// `sent`, a `ui.dialog.set` on the JavaScript Files dialog, with its `selected` field named `file`, as
-/// `svgInteractivity.removeFile` names the linked file it takes. In another dialog `selected` is no file.
-fn with_linked_file(sent: &Value) -> Value {
-    with_field_names(sent, |f| (f == "selected").then(|| json!("file")))
-}
-
-/// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set. A path with whitespace
-/// around it is taken as written and trimmed, since a command may use and name it either way.
-fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
-    fn add(s: &str, path_param: bool, out: &mut Vec<(String, String)>) {
+/// [`sent_paths`] on `v`, found at `place`, whose strings name what `names` says, with the linked files there read as
+/// `links` says. A path with whitespace around it is taken as written and trimmed, since a command may use and name it
+/// either way.
+fn collect_sent_paths(v: &Value, place: ParamsPlace, names: Names, links: SentLinks, out: &mut SentPaths) {
+    fn add(s: &str, names: Names, links: SentLinks, out: &mut SentPaths) {
         let trimmed = s.trim();
         if trimmed.len() < s.len() {
-            add(trimmed, path_param, out);
+            add(trimmed, names, links, out);
         }
-        if !unreadable_path_like(s) && !(path_param && !readable_value(s)) {
+        let hidden = match names {
+            Names::Text => unreadable_path_like(s),
+            Names::File => unreadable_path_like(s) || !readable_value(s),
+            Names::Link => links.hide(s),
+        };
+        if !hidden {
             return;
         }
         // A URL that names another host as the path after its scheme (`//host/share/…`).
@@ -603,25 +707,33 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
             return;
         }
         let pair = (format!("loaded/{path}"), format!("loaded/{name}"));
-        if !out.contains(&pair) {
-            out.push(pair);
+        let found = if names == Names::Link && absolute_form(&path).is_some() { &mut out.links } else { &mut out.paths };
+        if !found.contains(&pair) {
+            found.push(pair);
         }
     }
     match v {
-        Value::String(s) => add(s, path_param, out),
+        Value::String(s) => add(s, names, links, out),
         Value::Array(items) => {
             let step = ParamsPlace::step(items);
             for (i, item) in items.iter().enumerate() {
-                collect_sent_paths(item, place.item(i, step), path_param, out);
+                collect_sent_paths(item, place.item(i, step), names, links, out);
             }
         }
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
             let field = value_name(place, fields);
             for (key, item) in fields {
-                add(key, false, out);
+                add(key, Names::Text, links, out);
                 let (below, names_file) = path_member(place, field, key, item, carried);
-                collect_sent_paths(item, below, names_file, out);
+                let names = if links.held_by(place, field, key) {
+                    Names::Link
+                } else if names_file {
+                    Names::File
+                } else {
+                    Names::Text
+                };
+                collect_sent_paths(item, below, names, links, out);
             }
         }
         _ => {}
@@ -671,13 +783,13 @@ fn hide_library_ids(v: &mut Value, hiding: &Hiding) {
 }
 
 /// The text [`hide_library_ids`] replaces, in two groups: the hidden libraries' text, then the text of
-/// the paths the request sent ([`Hiding::sent`]), each longest first. For each id, that is the id with
+/// the paths the request sent ([`Hiding::sent`], [`Hiding::links`]), each longest first. For each id, that is the id with
 /// the id shown, and the path in it with the file name shown, a Windows path ([`splits_at_backslash`])
 /// written with either separator too, and as `{:?}` quotes it (each `\`, quote and control character
 /// escaped). A relative path is also replaced as the absolute path the file access check reads it as,
-/// against the working folder.
+/// against the working folder; the relative path of a linked JavaScript file is not.
 fn hidden_text(hiding: &Hiding) -> Vec<Vec<(String, String)>> {
-    vec![text_pairs(&hiding.hidden), text_pairs(&hiding.sent)]
+    vec![text_pairs(&hiding.hidden, &[]), text_pairs(&hiding.sent, &hiding.links)]
 }
 
 /// Is `path` a Windows path, whose parts a `\` separates as well as a `/`: any path on Windows, and
@@ -695,17 +807,20 @@ fn absolute_form(path: &str) -> Option<String> {
     relative.then(|| std::path::absolute(path).ok()).flatten().map(|p| p.to_string_lossy().into_owned())
 }
 
-/// The text [`hidden_text`] replaces for the ids of `ids`, longest first.
-fn text_pairs(ids: &[(String, String)]) -> Vec<(String, String)> {
+/// The text [`hidden_text`] replaces for the ids of `ids` and for the linked files of `links`, longest first.
+fn text_pairs(ids: &[(String, String)], links: &[(String, String)]) -> Vec<(String, String)> {
     let quoted = |s: &str| {
         let q = format!("{s:?}");
         q[1..q.len() - 1].to_string()
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for (id, shown) in ids {
+    let mut listed: HashSet<String> = HashSet::new();
+    let from_working_folder = ids.iter().map(|id| (id, true));
+    for ((id, shown), in_working_folder) in from_working_folder.chain(links.iter().map(|link| (link, false))) {
         let path = &id["loaded/".len()..];
         let name = shown.strip_prefix("loaded/").unwrap_or(shown);
-        for path in std::iter::once(path.to_string()).chain(absolute_form(path)) {
+        let absolute = if in_working_folder { absolute_form(path) } else { None };
+        for path in std::iter::once(path.to_string()).chain(absolute) {
             // A Windows path is also written with the other separator; outside Windows, a native
             // path's `\` is part of a name, so that path is written only as it is.
             let mut spellings = vec![path.clone()];
@@ -716,7 +831,7 @@ fn text_pairs(ids: &[(String, String)]) -> Vec<(String, String)> {
             let plain = spellings.into_iter().map(|p| (p, name.to_string()));
             for (path, name) in plain.chain(debug) {
                 for (from, to) in [(format!("loaded/{path}"), format!("loaded/{name}")), (path, name)] {
-                    if !pairs.iter().any(|(f, _)| *f == from) {
+                    if listed.insert(from.clone()) {
                         pairs.push((from, to));
                     }
                 }
@@ -1240,6 +1355,8 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     // Pointer, key and text input does not load, close or rename a library: the libraries hidden after
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
     let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
+    // The request may open, save or close a document.
+    before.documents.extend(documents_of(app, &req.params));
     // Read before the request runs: its `action` may close the dialog it sets.
     if method == "ui.dialog.set" {
         before.field_names = field_names(app, &req.params);
@@ -1332,19 +1449,22 @@ impl HeldConfirm {
 /// The `path`, `errorLogPath` and `files` entries of the reply's
 /// `result`, at any depth, that name a file the request gave inside the write roots, the file it
 /// wrote, stay as given ([`written_paths`]).
-fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: Hiding) {
+fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, mut before: Hiding) {
     if !may_hold_a_path(reply, sent, cfg!(windows)) {
         return;
     }
+    before.documents.extend(documents_of(app, sent));
     let mut hiding = deferred_hiding(app);
     hiding.merge(before);
     hiding.hide(reply, sent);
 }
 
-/// What a reply hides as the app holds it now: the libraries hidden now and the recovery folders. A reply sent after
-/// its request was handled (a screenshot's) is hidden with it ([`Hiding::hide_error`]).
+/// What a reply hides as the app holds it now: the libraries hidden now and the recovery folders, with the file of the
+/// document active now. A reply sent after its request was handled (a screenshot's) is hidden with it
+/// ([`Hiding::hide_error`]).
 pub(crate) fn deferred_hiding(app: &VectorcraftApp) -> Hiding {
     let mut hiding = unreadable_library_ids(app);
+    hiding.documents.extend(active_document(app));
     // The status text of a recovery copy that failed names the recovery folder it went to, or the
     // first folder on the way to it that is a file or is missing.
     let current = vectorcraft_engine::cmd::recovery::folder(&app.session).map(|(f, _)| f);
@@ -1595,7 +1715,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
+            let Some(id) = command_id(p) else { return err("missing `command`") };
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let params = if params.is_null() { json!({}) } else { params };
             // A key the command's description doesn't name is an error, not a default (#1442).

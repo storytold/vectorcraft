@@ -148,6 +148,35 @@ fn set_dialog_field(fields: &mut DialogFields, key: &str, value: Value) -> Resul
     Ok(())
 }
 
+/// The field whose keys are the settings a preset or a reset set while the dialog edits an applied effect, which gives
+/// them to every object, also where the first object had the value already. Without it ([`keep_given`]) none are kept.
+const GIVEN: &str = "__given";
+
+/// Among the [`given`] settings, that a script set a custom bevel's name or points.
+pub const BEVEL_SET: &str = "__bevelSet";
+
+/// Starts keeping the [`given`] settings of `fields`.
+pub fn keep_given(fields: &mut DialogFields) {
+    fields.set(GIVEN, FieldValue::Json(json!({})));
+}
+
+/// The settings, as keys, that presets and resets set in `fields` since [`keep_given`], and [`BEVEL_SET`].
+pub fn given(fields: &DialogFields) -> serde_json::Map<String, Value> {
+    match fields.get(GIVEN) {
+        Some(FieldValue::Json(Value::Object(kept))) => kept.clone(),
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Adds `keys` to the [`given`] settings of `fields`, when it keeps them.
+fn note_given<'a>(fields: &mut DialogFields, keys: impl IntoIterator<Item = &'a str>) {
+    if fields.contains(GIVEN) {
+        let mut kept = given(fields);
+        kept.extend(keys.into_iter().map(|key| (key.to_owned(), json!(true))));
+        fields.set(GIVEN, FieldValue::Json(Value::Object(kept)));
+    }
+}
+
 /// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
 /// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
@@ -449,6 +478,7 @@ fn bevel_heading() -> Param {
             .show(ui, |_, _| {});
         if reset {
             defaults.iter().for_each(|(k, v)| set_value(fields, k, v));
+            note_given(fields, defaults.keys().map(String::as_str));
         }
         shown.output.response
     })
@@ -538,7 +568,12 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         row.output
     })
     .companions([BEVEL_NAME, BEVEL_PROFILE, "__editBevels"])
-    .on_set(set_dialog_field)
+    .on_set(|fields, key, value| {
+        if [BEVEL_NAME, BEVEL_PROFILE].contains(&key) {
+            note_given(fields, [BEVEL_SET]);
+        }
+        set_dialog_field(fields, key, value)
+    })
 }
 
 /// Extrude & Bevel's bevel settings (every parameter named `bevel…`) with their defaults.
@@ -659,6 +694,7 @@ fn presets_row(rule: SetRule) -> Param {
             for (key, angle) in ROTATION_KEYS.into_iter().zip(angles) {
                 fields.set(key, *angle);
             }
+            note_given(fields, ROTATION_KEYS);
         }
         ui.response()
     })
@@ -716,6 +752,7 @@ fn lighting_presets_row(effect: &str) -> Param {
             && let Some(patch) = preset.params().as_object()
         {
             patch.iter().for_each(|(k, v)| set_value(fields, k, v));
+            note_given(fields, patch.keys().map(String::as_str));
             fields.set("__light", 0i64);
         }
         ui.response()
@@ -764,7 +801,8 @@ pub fn reset_all(dialog: &mut HostedParamDialog, effect: &str) {
     let mut fields = dialog.fields().clone();
     kept.iter().for_each(|(k, v)| set_value(&mut fields, k, v));
     fields.set("__light", 0i64);
-    for key in kept.keys().map(String::as_str).chain(["__light"]) {
+    note_given(&mut fields, kept.keys().map(String::as_str));
+    for key in kept.keys().map(String::as_str).chain(["__light", GIVEN]) {
         match fields.get(key) {
             Some(value) if dialog.fields().get(key) != Some(value) => dialog.set_field(key, value.clone()),
             Some(_) => {}

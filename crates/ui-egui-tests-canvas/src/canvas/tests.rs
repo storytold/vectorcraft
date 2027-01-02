@@ -2790,7 +2790,7 @@ fn old_outline_preference_loads_but_does_not_restore_outline() {
     let ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
     assert!(ui.view.rulers, "the other view settings load");
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.ui = ui;
+    *app.ui = ui;
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     app.sync_views();
     assert!(!app.outline_view(), "a new document is in Preview");

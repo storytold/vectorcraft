@@ -18,6 +18,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 flate2 = { workspace = true }
 memchr = { workspace = true }
+# The names of recovery copies (`temp_stem`, atomic.rs). Already in Cargo.lock (vectorcraft-text).
+unicode-normalization = "0.1.26"
 
 # A plain fsync where a volume refuses the full flush (`sync_file`, atomic.rs), and the replaced
 # file's access ACL on Linux (`keep_permissions`), and the rename that replaces nothing on Linux and

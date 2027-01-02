@@ -1236,7 +1236,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let built = kept_build(app, ui);
     panel_options::follow(&mut app.ui.recent_commands, &built.options);
     let label = Env::of(ui).words::<PanelWords>().palette_search.clone();
-    let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
+    let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut *app.ui;
     let uses: &CommandUses = command_uses;
     let keys = panel_options::pick_keys(&built.options);
     let count = |command: &CommandRef| {

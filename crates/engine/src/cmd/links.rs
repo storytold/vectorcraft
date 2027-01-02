@@ -490,7 +490,7 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
 /// first place; without `ids` its content is still grouped. The objects of a symbol variant's art are
 /// the group's `copies`.
 fn groups(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
-    groups_where(d, ids, |_, _, _| true, &Places::new())
+    groups_where(d, ids, &BTreeSet::new(), |_, _, _| true, &Places::new())
 }
 
 /// [`groups`], with a group for each file that the objects of one stored path and content find from
@@ -500,7 +500,7 @@ fn groups_by_file(d: &Document, ids: Option<&[NodeId]>, base: LinkBase, include:
     let mut all = groups(d, None);
     all.retain(&include);
     let places = places_of(&with_other_relatives(d, &all, ids), base);
-    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &places).into_iter().filter(include).collect() }
+    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &BTreeSet::new(), &places).into_iter().filter(include).collect() }
 }
 
 /// The groups among `all` of `d` whose objects have different stored relative paths, which can lead to
@@ -535,17 +535,18 @@ fn groups_by_relative(d: &Document, ids: Option<&[NodeId]>) -> Vec<Group> {
     let all = groups(d, None);
     let of = |link: LinkInfo| ((link.path, link.relative.clone()), link.relative);
     let places: Places = all.iter().filter(|g| !g.other_relatives.is_empty()).flat_map(Group::links).map(of).collect();
-    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &places) }
+    if ids.is_none() && places.is_empty() { all } else { groups_apart(d, ids, &BTreeSet::new(), &places) }
 }
 
-/// [`groups`], where the links that `places` gives different values are in groups of their own.
-fn groups_apart(d: &Document, ids: Option<&[NodeId]>, places: &Places) -> Vec<Group> {
+/// [`groups`] without the objects `except`, where the links that `places` gives different values are in
+/// groups of their own.
+fn groups_apart(d: &Document, ids: Option<&[NodeId]>, except: &BTreeSet<u64>, places: &Places) -> Vec<Group> {
     let mut together: BTreeMap<(&str, &Option<String>), BTreeSet<Option<String>>> = BTreeMap::new();
     for ((path, relative), place) in places {
         together.entry((path, place)).or_default().insert(relative.clone());
     }
     let together: BTreeMap<_, _> = together.into_iter().map(|(of, relatives)| (of, Arc::new(relatives))).collect();
-    let mut out = groups_where(d, ids, |_, _, _| true, places);
+    let mut out = groups_where(d, ids, except, |_, _, _| true, places);
     for g in &mut out {
         if places.contains_key(&(g.link.path.clone(), g.link.relative.clone())) {
             g.relatives = together.get(&(g.link.path.as_str(), &g.place)).cloned();
@@ -554,9 +555,11 @@ fn groups_apart(d: &Document, ids: Option<&[NodeId]>, places: &Places) -> Vec<Gr
     out
 }
 
+/// [`groups_apart`] of the art that `include` accepts ([`Document::visit_stored_where`]).
 fn groups_where(
     d: &Document,
     ids: Option<&[NodeId]>,
+    except: &BTreeSet<u64>,
     include: impl Fn(&Node, Option<&vectorcraft_doc::OpacityMask>, bool) -> bool,
     places: &Places,
 ) -> Vec<Group> {
@@ -613,7 +616,7 @@ fn groups_where(
     };
     let mut seen = std::collections::HashSet::new();
     d.visit_stored_where(include, |n, place| {
-        let Some(of) = linked(n) else { return };
+        let Some(of) = linked(n).filter(|_| !except.contains(&n.id.0)) else { return };
         let copy = d.is_variant_art(place.root);
         if copy && ids.is_some() {
             return;
@@ -1744,7 +1747,8 @@ pub(super) fn output_linked_images_with_cache<'a>(
         if keys.is_empty() || (outside && std::ptr::eq(d, sources)) {
             break;
         }
-        for g in groups_where(source, None, |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root), &Places::new()) {
+        let include = |n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool| outside || art.includes(n, mask, symbol_root);
+        for g in groups_where(source, None, &BTreeSet::new(), include, &Places::new()) {
             let key = (g.key.clone(), g.link.pixels.clone());
             if g.document.is_some() || !keys.contains(&key) {
                 continue;
@@ -2586,7 +2590,12 @@ impl ShownInks {
     /// As an image object of `d` shows them, `own` its choice
     /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
     fn in_document(d: &Document, own: bool) -> Self {
-        Self { through: super::colormgmt::doc_cms(d), own: own && d.color_mode != ColorMode::Cmyk }
+        Self::in_settings(d, super::colormgmt::doc_cms(d), own)
+    }
+
+    /// [`Self::in_document`] in the color settings `through` of `d`.
+    fn in_settings(d: &Document, through: Arc<cms::Cms>, own: bool) -> Self {
+        Self { through, own: own && d.color_mode != ColorMode::Cmyk }
     }
 
     /// `blob`, a linked image, with a preview in the colors its inks show in; making it also checks
@@ -2644,7 +2653,13 @@ thread_local! {
 /// the one it has through the profile its file embeds. One that can't be made is missing. Both are
 /// made once for the same file and color settings.
 fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
-    let colors = super::place::document::ColorsShown::of(&super::colormgmt::doc_cms(d));
+    previews_in_settings(d, &super::colormgmt::doc_cms(d), blob)
+}
+
+/// [`previews_through_both`] in the color settings `through` of `d`. The previews are made in them and kept
+/// for them, also when the working color settings change before both are made.
+fn previews_in_settings(d: &Document, through: &Arc<cms::Cms>, blob: &ImageBlob) -> [ImageBlob; 2] {
+    let colors = super::place::document::ColorsShown::of(through);
     let kept = {
         let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
         pairs.retain(|pair| pair.of.strong_count() > 0);
@@ -2660,7 +2675,10 @@ fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
     }
     #[cfg(test)]
     PAIRS_MADE.set(PAIRS_MADE.get() + 1);
-    let made = [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+    let made = [false, true].map(|own| {
+        let inks = ShownInks::in_settings(d, Arc::clone(through), own);
+        fileio::preview_with_clip(inks.preview(ImageBlob { proxy: None, ..blob.clone() }))
+    });
     if let [Some(plain), Some(own)] = made.each_ref().map(|image| image.proxy.clone()) {
         let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
         while pairs.len() >= MAX_PREVIEW_PAIRS {
@@ -3650,8 +3668,11 @@ pub(crate) fn set_image_from_path(
 /// through another name of the file, else the first page in its crop box. An error when `id` is neither
 /// an image nor a placed document.
 fn placed_page_of(d: &Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<(u32, bool, PageBox)> {
-    // A stored path that isn't followed is not looked at.
-    let shows_it = |link: &LinkInfo| fileio::document_path(&link.path, doc_path).is_ok_and(|shown| fileio::same_file(&shown, path));
+    // A path that isn't followed or may not be read is not looked at.
+    let may_look = |path: &str| crate::file_access::check_read(path).is_ok();
+    let shows_it = |link: &LinkInfo| {
+        may_look(path) && fileio::document_path(&link.path, doc_path).is_ok_and(|shown| may_look(&shown) && fileio::same_file(&shown, path))
+    };
     match &d.node(id).ok_or(EngineError::NoNode(id))?.kind {
         NodeKind::PlacedDocument(p) if shows_it(&p.link) => Ok((p.page(), p.bounding, p.page_box)),
         NodeKind::PlacedDocument(_) | NodeKind::Image(_) => Ok((1, false, PageBox::Crop)),
@@ -4066,9 +4087,9 @@ pub(crate) fn path_shown(path: &str, doc_path: Option<&str>) -> bool {
 }
 
 /// Is the linked JavaScript file `f` (of the document saved at `doc_path`) named by its file name
-/// alone in a reply to the caller asking now? Only a path [`path_shown`] does not allow; a URL is
+/// alone in a reply to the caller asking now? Only a path that [`path_shown`] does not allow. A URL is
 /// always shown as it is.
-pub(crate) fn script_hidden(f: &str, doc_path: Option<&str>) -> bool {
+pub fn script_hidden(f: &str, doc_path: Option<&str>) -> bool {
     file_hidden(f, doc_path)
 }
 
@@ -5794,8 +5815,9 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
 /// show the same content are read again too, of the placed documents there only those with a link in
-/// `matched` when it is given. The files that `ahead` holds are not read again. `unreadable` gets why
-/// each file that is there could not be read ([`Updated::Unreadable`]).
+/// `matched` when it is given. The files that `ahead` holds are not read again, and the objects that were
+/// linked to other files since it was asked for stay as they are, except those of `ids`. `unreadable` gets
+/// why each file that is there could not be read ([`Updated::Unreadable`]).
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
@@ -5811,7 +5833,8 @@ fn update_where(
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
-    let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
+    let lost = ahead.as_ref().map(|read| read.lost(st, ids.as_deref())).unwrap_or_default();
+    let left_out = ahead.as_ref().map(|read| Arc::new(read.left_out() | &lost)).unwrap_or_default();
     let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
     let included = |g: &Group| path.is_none_or(|p| g.document.is_some() && g.link.path == p);
     let places = match &mut ahead {
@@ -5820,7 +5843,7 @@ fn update_where(
     };
     // The objects that already show their files as those are.
     let mut unchanged: Vec<Group> = vec![];
-    for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &places, &policies, &included) {
+    for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &lost, &places, &policies, &included) {
         let updated = match ahead.as_mut().and_then(|ahead| ahead.take(&file)) {
             Some(updated) => updated,
             None => file.read(LinkBase::of(st), asked, &mut image_reads)?,
@@ -7019,6 +7042,13 @@ impl EmbedLinks {
         Self(ids.filter_map(|id| Some((id, link_given(doc, id)?))).collect())
     }
 
+    /// The links of all linked objects in the document's art (`doc`), found in one walk.
+    fn all(doc: &Document) -> Self {
+        // Id 0 names no object.
+        let named = shown_files(doc).into_iter().filter(|(id, _)| id.0 != 0);
+        Self(named.map(|(id, file)| (id, doc.link_given.get(id).cloned().unwrap_or(LinkGiven::File(file)))).collect())
+    }
+
     /// How many linked objects the job embeds.
     pub fn count(&self) -> usize {
         self.0.len()
@@ -7033,6 +7063,14 @@ impl EmbedLinks {
     /// The objects that still have their links in `st`.
     fn left_in(&self, st: &crate::DocState) -> Vec<NodeId> {
         self.left(&with_brush_art(&st.doc))
+    }
+
+    /// The objects without these links in the document's art (`doc`), as [`Self::left`] tells, found in one
+    /// walk of it.
+    fn lost(&self, doc: &Document) -> BTreeSet<u64> {
+        let now: BTreeMap<NodeId, LinkGiven> = Self::all(doc).0.into_iter().collect();
+        let keeps = |id: &NodeId, given: &LinkGiven| now.get(id).is_some_and(|now| same_link(now, given));
+        self.0.iter().filter(|(id, given)| !keeps(id, given)).map(|(id, _)| id.0).collect()
     }
 }
 
@@ -9675,11 +9713,8 @@ mod tests {
         assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 
-    /// A CMYK image linked through the document's profile and through its own gets its two previews
-    /// once for all copies of the document, and new ones when the document's profile changes. A copy
-    /// made from the kept previews is the same as the first.
-    #[test]
-    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+    /// A square CMYK TIFF in one ink, larger than a preview, with a profile of its own. Its side and the image.
+    fn inks_tiff() -> (u32, ImageBlob) {
         use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
 
         let side = PROXY_SIZE + 1;
@@ -9687,8 +9722,36 @@ mod tests {
         let image = Image { width: side, height: side, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(&icc), xmp: None };
-        let blob = ImageBlob::new("image/tiff", write(&image, &layout).unwrap());
+        (side, ImageBlob::new("image/tiff", write(&image, &layout).unwrap()))
+    }
 
+    /// The two previews of a linked image are made in the color settings that they are kept for, also while
+    /// others are in use.
+    #[test]
+    fn the_previews_of_a_linked_image_are_made_in_the_settings_they_are_kept_for() {
+        // A document without a CMYK profile shows inks through the working one.
+        let mut d = Document::new(300.0, 300.0);
+        // Each call reads another copy of the file, so no preview that is kept answers for it.
+        let made = |d: &Document, cmyk: &str| {
+            let settings = cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() };
+            let through = Arc::new(cms::Cms::new(&settings).unwrap());
+            previews_in_settings(d, &through, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"))
+        };
+        let [coated, own] = made(&d, cms::FOGRA51_CMYK);
+        let [device, same_own] = made(&d, cms::DEVICE_CMYK);
+        assert!(coated != device, "the two working profiles show the ink in different colors");
+        assert!(own == same_own, "the working profile does not change what the file's own profile shows");
+        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let assigned = previews_through_both(&d, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"));
+        assert!(assigned == [coated, own], "a document with the profile shows the ink in the same colors");
+    }
+
+    /// A CMYK image linked through the document's profile and through its own gets its two previews
+    /// once for all copies of the document, and new ones when the document's profile changes. A copy
+    /// made from the kept previews is the same as the first.
+    #[test]
+    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+        let (side, blob) = inks_tiff();
         let mut d = Document::new(300.0, 300.0);
         d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
         let blob = ShownInks::in_document(&d, false).preview(blob);

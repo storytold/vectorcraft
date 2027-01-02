@@ -1,4 +1,4 @@
-use super::bidi::{is_rtl, para_bidi_with, visual_order};
+use super::bidi::{ParaOrder, visual_order};
 use super::breaking::{Metrics, optical_hangs, optical_hangs_rtl, optical_share, roman_share};
 use super::flow::{list_markers, repeat_mark_glyph};
 use super::region::in_range;
@@ -758,17 +758,16 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     cx.out.on_path = true;
     // Type on a path is one line: the first paragraph's attributes align it.
     let para = t.para_at(0);
-    // The first paragraph's direction. In horizontal type it aligns the line (Auto) and sets the
-    // caret's.
-    let mut para_rtl = None;
+    // Does the line run right to left, as the first paragraph's characters are ordered, and is that
+    // paragraph's direction right to left?
+    let mut directions = None;
     let mut shaped = Vec::new();
     let markers = list_markers(t, paras);
     // The Desired Glyph Scaling each scaled glyph is drawn at, by its byte offset.
     let mut scales = HashMap::new();
     for (pi, pr) in paras.iter().enumerate() {
-        let text = cx.text;
-        let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(pr));
-        para_rtl.get_or_insert(is_rtl(bidi.as_ref(), para.direction));
+        let ParaOrder { bidi, rtl, para_rtl } = cx.para_order(pr, t.para_at(pi), para.direction);
+        directions.get_or_insert((rtl, para_rtl));
         let mut glyphs = cx.shape_para(pr.clone(), bidi.as_ref(), t.para_at(pi));
         // Justification…, before anything measures the glyphs along the path.
         set_desired(cx, t, pi, &mut glyphs, &mut scales);
@@ -776,14 +775,16 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         // the paragraph continues from the frame before in its thread.
         if pi > 0 || !t.first_para_continues {
             let marker_text = markers.get(pi).and_then(Option::as_deref);
-            cx.prepend_marker(pr, t.para_at(pi), marker_text, is_rtl(bidi.as_ref(), para.direction) && !cx.vertical, &mut glyphs);
+            cx.prepend_marker(pr, t.para_at(pi), marker_text, rtl && !cx.vertical, &mut glyphs);
         }
         shaped.push((pr.clone(), bidi.filter(|b| b.has_rtl() && !cx.vertical), glyphs));
     }
     // Kurikaeshi Moji Shori: the repeat mark that starts the line, recorded when its glyph is drawn.
     let mut repeat = shaped.first_mut().and_then(|(pr, _, glyphs)| line_start_repeat(cx, t, pr, glyphs));
-    let para_rtl = para_rtl.unwrap_or(false);
-    let rtl = para_rtl && !cx.vertical;
+    let (rtl, para_rtl) = directions.unwrap_or_default();
+    let rtl = rtl && !cx.vertical;
+    // Auto places horizontal type of a right-to-left paragraph at the end bracket.
+    let auto_at_end = para.justify == Justify::Auto && para_rtl && !cx.vertical;
     // The text before byte `cut` in visual order, as area type reorders each line it breaks.
     let visual = |cut: usize| {
         let mut sg = Vec::new();
@@ -864,7 +865,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         let (l, r) = if ap.is_closed() {
             let gap = (ap.len() - avail).max(0.0);
             match para.justify {
-                j if matches!(j, Justify::Right | Justify::JustifyRight) || (rtl && j == Justify::Auto) => {
+                j if matches!(j, Justify::Right | Justify::JustifyRight) || auto_at_end => {
                     let r = r.min(gap);
                     (l.min(gap - r), r)
                 }
@@ -886,7 +887,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     let align = |w: f64, (l, r, _): (f64, f64, usize)| {
         let (lo, room) = (s_start - l, avail + l + r);
         match para.justify {
-            Justify::Auto if rtl => lo + (room - w).max(0.0),
+            Justify::Auto if auto_at_end => lo + (room - w).max(0.0),
             Justify::Center | Justify::JustifyCenter => lo + ((room - w) * 0.5).max(0.0),
             Justify::Right | Justify::JustifyRight => lo + (room - w).max(0.0),
             _ => lo,

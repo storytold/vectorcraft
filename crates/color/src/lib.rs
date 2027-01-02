@@ -476,6 +476,23 @@ impl Color {
             Color::Lab { l, a, b } => Color::Lab { l: 100.0 - (100.0 - l) * t, a: a * t, b: b * t },
         }
     }
+    /// The color whose tint `t` ([`Color::tinted`]) is this one. At `t` = 0, which shows nothing of it,
+    /// this color.
+    pub fn untinted(self, t: f32) -> Color {
+        if !(t > 0.0 && t < 1.0) {
+            return self;
+        }
+        let ink = |v: f32| (v / t).clamp(0.0, 1.0);
+        match self {
+            Color::Cmyk { c, m, y, k } => Color::Cmyk { c: ink(c), m: ink(m), y: ink(y), k: ink(k) },
+            Color::Gray { k } => Color::Gray { k: ink(k) },
+            Color::Rgb { r, g, b } => Color::Rgb { r: 1.0 - ink(1.0 - r), g: 1.0 - ink(1.0 - g), b: 1.0 - ink(1.0 - b) },
+            Color::Lab { l, a, b } => {
+                let side = |v: f32| (v / t).clamp(-128.0, 127.0);
+                Color::Lab { l: (100.0 - (100.0 - l) / t).clamp(0.0, 100.0), a: side(a), b: side(b) }
+            }
+        }
+    }
     pub fn model_name(&self) -> &'static str {
         match self {
             Color::Rgb { .. } => "RGB",
@@ -1120,6 +1137,15 @@ mod tests {
         assert_eq!(Color::rgb(0.2, 0.4, 0.6).tinted(1.0), Color::rgb(0.2, 0.4, 0.6));
         assert_eq!(Color::cmyk(0.3, 0.3, 0.3, 0.3).tinted(0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
         assert_eq!(Color::rgb(0.0, 0.0, 0.0).tinted(-1.0).to_hex(), "#ffffff", "clamped");
+        for (tint, t, ink) in [
+            (Color::cmyk(0.2, 0.4, 0.0, 0.08), 0.4, Color::cmyk(0.5, 1.0, 0.0, 0.2)),
+            (Color::gray(0.25), 0.5, Color::gray(0.5)),
+            (Color::rgb(1.0, 0.6, 0.8), 0.4, Color::rgb(1.0, 0.0, 0.5)),
+            (Color::lab(85.0, 15.0, -5.0), 0.25, Color::lab(40.0, 60.0, -20.0)),
+            (Color::rgb(1.0, 1.0, 1.0), 0.0, Color::rgb(1.0, 1.0, 1.0)),
+        ] {
+            assert!(close(tint.untinted(t), ink), "{tint:?} is the tint {t} of {ink:?}: {:?}", tint.untinted(t));
+        }
         assert_eq!(tint_percent(0.404), 40.0);
     }
 

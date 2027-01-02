@@ -269,6 +269,20 @@ pub(super) struct FontInfo {
     pub(super) face: Option<Arc<vectorcraft_text::FontFace>>,
 }
 
+/// The text of a glyph `text` of the Symbol font `name`, which the file does not embed, and the glyph to
+/// draw it with where the installed font `info` has another sign in its place
+/// ([`FontFace::symbol_sign`](vectorcraft_text::FontFace::symbol_sign)). The serif and sans serif
+/// registered, copyright and trademark signs of that font, which the glyph list gives characters for
+/// private use, are the signs themselves as text. `text` of another font stays as it is.
+pub(super) fn drawn_sign(info: &FontInfo, name: impl FnOnce() -> Option<String>, text: String) -> (String, Option<vectorcraft_doc::GlyphChoice>) {
+    let Some((c, sign)) = comparable(&text, false).and_then(|c| Some((c, vectorcraft_text::symbol_sign_of(c)?))) else { return (text, None) };
+    if !name().is_some_and(|name| vectorcraft_text::is_symbol_font_name(crate::import_scan::without_subset_tag(&name))) {
+        return (text, None);
+    }
+    let face = info.face.clone().or_else(|| vectorcraft_text::FontDb::global().face(&info.family, &info.style));
+    (sign.to_string(), face.and_then(|f| f.symbol_sign(c)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::closest_face;

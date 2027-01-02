@@ -70,6 +70,28 @@ fn kit() -> Session {
     s
 }
 
+/// A saved library warns of what earlier apps drop from the art of the brushes it holds, and not of what
+/// only other brushes of the document have.
+#[test]
+fn a_saved_library_warns_of_a_smooth_midpoint_in_a_brush() {
+    use vectorcraft_color::{Gradient, GradientPaint, MidpointCurve, Paint};
+    let mut s = kit();
+    let band = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 8}))["id"].as_u64().unwrap();
+    s.edit("Smooth", |d, _| {
+        let mut g = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::default() };
+        g.stops[0].midpoint = 0.25;
+        let n = d.node_mut(vectorcraft_doc::NodeId(band)).unwrap();
+        n.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(g))));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "brush.new", json!({"type": "art", "name": "Smooth Band", "ids": [band]}));
+    let r = run(&mut s, "brush.saveLibrary", json!({"names": ["Smooth Band"]}));
+    assert_eq!(r["warnings"], json!([vectorcraft_engine::cmd::fileio::SMOOTH_MIDPOINTS]), "{r}");
+    let r = run(&mut s, "brush.saveLibrary", json!({"names": ["Dotted Band"]}));
+    assert_eq!(r.get("warnings"), None, "{r}");
+}
+
 #[test]
 fn the_builtin_libraries_are_original_brushes_generated_in_code() {
     let mut s = Session::new();

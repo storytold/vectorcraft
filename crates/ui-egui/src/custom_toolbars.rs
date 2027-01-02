@@ -1441,7 +1441,7 @@ mod tests {
     fn reloaded(app: &VectorcraftApp) -> VectorcraftApp {
         let prefs: UiState = serde_json::from_slice(&serde_json::to_vec(&app.ui).unwrap()).unwrap();
         let mut again = self::app();
-        again.ui = prefs.sanitized();
+        *again.ui = prefs.sanitized();
         again
     }
 

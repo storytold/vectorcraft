@@ -1473,6 +1473,77 @@ fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
     }
 }
 
+/// A radial gradient is squashed by its aspect ratio, by a map with finite numbers for any ratio there is.
+#[test]
+fn a_radial_is_squashed_by_finite_numbers_at_any_aspect() {
+    let mut geom = GradientGeom { start: Point::new(1000.0, 1000.0), end: Point::new(1100.0, 1000.0), aspect: 1.0, focal: None };
+    for (aspect, across) in [(0.0, 0.001), (0.5, 0.5), (1e3, 1e3), (1e9, 1e4), (f64::MAX, 1e4)] {
+        geom.aspect = aspect;
+        let squash = geom.radial_squash();
+        assert!(squash.is_finite() && squash.inverse().is_finite(), "{aspect}: {squash:?}");
+        for (from, to) in [(Vec2::new(100.0, 0.0), Vec2::new(100.0, 0.0)), (Vec2::new(0.0, 1.0), Vec2::new(0.0, across))] {
+            let off = squash * (geom.start + from) - (geom.start + to);
+            assert!(off.hypot() <= 1e-9 * to.hypot().max(1.0), "{aspect}: {from:?} is off by {off:?}");
+        }
+    }
+}
+
+/// A radial gradient that a transform stretched across its vector is drawn with one aspect ratio, which its squash can
+/// have: the squashed circle has the same levels as the points do, and the focal point keeps its place in the ellipse. In
+/// single precision, as in a PDF file, the squash at an angle still has the area of its ellipse.
+#[test]
+fn a_radial_is_drawn_with_one_aspect_by_its_squash_and_by_point() {
+    let radial = GradientKind::Radial;
+    let end = Point::new(70.0, 40.0);
+    let turn = Affine::rotate(end.to_vec2().atan2());
+    for focal in [None, Some(Point::new(30.0, -20.0))] {
+        let circle = GradientGeom { start: Point::ZERO, end, aspect: 1.0, focal };
+        let place = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal_point();
+        for (stretch, held) in [(1e-7, 1e-3), (1e-4, 1e-3), (0.5, 0.5), (1e3, 1e3), (1e7, 1e4)] {
+            let case = format!("{focal:?}, stretched {stretch} times");
+            let mut placed = circle;
+            placed.transform(turn * Affine::scale_non_uniform(1.0, stretch) * turn.inverse(), radial);
+            assert!((placed.aspect / stretch - 1.0).abs() < 1e-6, "{case}: {placed:?}");
+            let drawn = placed.drawn_as(radial);
+            assert!((drawn.aspect / held - 1.0).abs() < 1e-6, "{case}: {drawn:?}");
+            assert!(place(&drawn).distance(place(&circle)) < 1e-6, "{case}: {drawn:?}");
+
+            // Level `t` is the circle scaled `t` times about the focal point.
+            let squash = drawn.radial_squash();
+            let (from, radius) = (squash.inverse() * drawn.focal_point(), drawn.length());
+            for (angle, t) in [(0.0, 1.0), (0.8, 0.5), (2.0, 1.0), (4.0, 0.25)] {
+                let on_level = from.lerp(drawn.start, t) + Vec2::from_angle(angle) * (radius * t);
+                let got = drawn.param_at(radial, squash * on_level);
+                assert!((got - t).abs() < 1e-5, "{case}: {got} instead of {t} at {angle}");
+            }
+            let [a, b, c, d, ..] = squash.as_coeffs().map(|n| f64::from(n as f32));
+            let area = a * d - b * c;
+            assert!((area / held - 1.0).abs() < 0.01, "{case}: {area} in single precision instead of {held}");
+        }
+    }
+    // The focal point of a flat ellipse, and of one whose area is past the largest number, is drawn on the vector.
+    for (aspect, held) in [(0.0, 1e-3), (1e306, 1e4)] {
+        let placed = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect, focal: Some(Point::new(25.0, 0.0)) };
+        let drawn = placed.drawn_as(radial);
+        assert_eq!(drawn.aspect, held);
+        assert!(drawn.focal.is_some_and(|focal| focal.distance(Point::new(25.0, 0.0)) < 1e-9), "{aspect}: {drawn:?}");
+    }
+}
+
+/// A radial gradient with an aspect ratio past those it is drawn with keeps that ratio when it is fixed to its box,
+/// and in the shape it takes to other art.
+#[test]
+fn a_radial_keeps_an_aspect_past_those_it_is_drawn_with() {
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 20_000.0, focal: None };
+    let mut paint = GradientPaint { shape: Some(shape), ..GradientPaint::new(Gradient { kind: GradientKind::Radial, ..Gradient::default() }) };
+    assert_eq!(paint.resolve(bounds).aspect, 10_000.0);
+    paint.pin(bounds);
+    assert_eq!(paint.geom.map(|geom| geom.aspect), Some(20_000.0));
+    assert_eq!(paint.own_shape().map(|shape| shape.aspect), Some(20_000.0));
+    assert_eq!(paint.resolve(bounds).aspect, 10_000.0);
+}
+
 #[test]
 fn samples_follow_shear_and_rotation() {
     let shear = Affine::new([1.0, 0.3, 0.7, 1.2, 15.0, -4.0]) * Affine::rotate(0.4);

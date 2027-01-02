@@ -6352,9 +6352,9 @@ fn same_pattern_place(a: &Affine, b: &Affine) -> bool {
 
 /// Do gradients `a` and `b` lie at the same place, to a thousandth of a point, and run the same way
 /// however short they are, as the reader asks of them? The sign of an aspect ratio counts only where
-/// it shows ([`GradientGeom::drawn_as`]). `false` when one of them has no place of its own.
+/// it shows ([`GradientGeom::kept_as`]). `false` when one of them has no place of its own.
 fn same_place(a: &GradientPaint, b: &GradientPaint) -> bool {
-    let place = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let place = |g: &GradientPaint| g.geom.map(|geom| geom.kept_as(g.gradient.kind));
     let (Some(a), Some(b)) = (place(a), place(b)) else { return false };
     let near = |p: Point, q: Point| (p - q).hypot() <= 1e-3;
     let focal = match (a.focal, b.focal) {
@@ -6993,6 +6993,7 @@ mod tests {
 
     /// A radial or diamond gradient with a negative aspect ratio is at the same place as one with the
     /// ratio's size, which is what a Transform effect makes of it. A conic one sweeps the other way.
+    /// Two ratios past those a radial gradient is drawn with are two places.
     #[test]
     fn a_gradient_with_a_negative_aspect_ratio_is_where_it_is_drawn() {
         let graded = |kind: GradientKind, aspect: f64| {
@@ -7016,6 +7017,9 @@ mod tests {
             assert!(!same_place(&moved, &own), "{kind:?}: moved");
             moved.transform(kurbo::Affine::translate((-5.0, 0.0)));
             assert!(same_place(&moved, &own), "{kind:?}: moved back: {:?}", moved.geom);
+        }
+        for (a, b, same) in [(0.0002, 0.0005, false), (20_000.0, 30_000.0, false), (20_000.0, -20_000.0, true)] {
+            assert_eq!(same_place(&graded(GradientKind::Radial, a), &graded(GradientKind::Radial, b)), same, "{a} and {b}");
         }
     }
 

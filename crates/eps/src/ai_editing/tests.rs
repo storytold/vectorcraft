@@ -5193,7 +5193,8 @@ fn stacked_gradient_fills_keep_their_own_positions() {
 /// A stack with a gradient too short, or a radial one too flat, for the written decimals to hold its
 /// place is its drawn look, with the warning that its drop shadow is left out; one large enough keeps
 /// its style and the gradient's length, also one so short that `Bg`, which writes it as a part of the
-/// path's size, has 0 for it. A linear gradient's aspect ratio doesn't count.
+/// path's size, has 0 for it. A radial one keeps its width too, also one narrower than it is drawn. A
+/// linear gradient's aspect ratio doesn't count.
 #[test]
 fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
     use vectorcraft_color::gradient::GradientGeom;
@@ -5204,6 +5205,7 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
         (GradientKind::Linear, 10.0, 0.000004, true),
         (GradientKind::Radial, 0.0011, 1.0, true),
         (GradientKind::Radial, 10.0, 0.000004, false),
+        (GradientKind::Radial, 10.0, 0.0005, true),
         (GradientKind::Radial, 10.0, 0.5, true),
     ];
     for (kind, length, aspect, held) in cases {
@@ -5222,14 +5224,13 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
         let first = &back.layers[0].children().unwrap()[0];
         assert_eq!(first.appearance.effects.len(), usize::from(held), "{what}");
         if held {
-            let lengths: Vec<f64> = first
-                .appearance
-                .items
-                .iter()
-                .filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom.as_ref().map(GradientGeom::length) } else { None })
-                .collect();
-            assert_eq!(lengths.len(), 2, "{what}: {first:#?}");
-            assert!((lengths[1] - length).abs() < 2e-4, "{what}: {lengths:?}");
+            let places: Vec<GradientGeom> =
+                first.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None }).collect();
+            assert_eq!(places.len(), 2, "{what}: {first:#?}");
+            assert!((places[1].length() - length).abs() < 2e-4, "{what}: {places:?}");
+            if kind == GradientKind::Radial {
+                assert!((places[1].length() * places[1].aspect - length * aspect).abs() < 2e-4, "{what}: {places:?}");
+            }
         }
     }
 }
@@ -7822,7 +7823,8 @@ fn a_linear_gradient_with_every_stop_at_one_place_keeps_its_sides() {
 
 /// Gradients without stops or with more than 256, without a ramp's length or flattened to a line
 /// are written as their average color with a warning that says so, not the one for freeform
-/// gradients.
+/// gradients. So is a radial one so narrow that its written width rounds to 0. A narrow radial one
+/// that reflects is written with the bands it is drawn with.
 #[test]
 fn gradients_that_cant_be_placed_are_reported_as_such() {
     use vectorcraft_color::gradient::GradientGeom;
@@ -7833,7 +7835,8 @@ fn gradients_that_cant_be_placed_are_reported_as_such() {
     let many: Vec<(f32, Color, f32, f32)> = (0..257).map(|i| (i as f32 / 256.0, Color::gray(i as f32 / 256.0), 1.0, 0.5)).collect();
     for p in [
         gradient_paint(sunset(), Some(point), None),
-        gradient_paint(radial, Some(flat), None),
+        gradient_paint(radial.clone(), Some(flat), None),
+        gradient_paint(radial.clone(), Some(GradientGeom { aspect: 0.000002, ..flat }), None),
         gradient_paint(Gradient::new(GradientKind::Linear, vec![]), None, None),
         gradient_paint(ramp(GradientKind::Linear, &many), None, None),
     ] {
@@ -7842,6 +7845,19 @@ fn gradients_that_cant_be_placed_are_reported_as_such() {
         assert_eq!(out.warnings, [writer::GRADIENT_SHAPES], "{p:?}");
         let back = read_back(&doc);
         assert!(matches!(back.layers[0].children().unwrap()[0].appearance.items[0].paint(), Paint::Solid { .. }), "{p:?}");
+    }
+    let reflected = Gradient { spread: vectorcraft_color::GradientSpread::Reflect, ..radial };
+    let p = GradientPaint { geom: Some(GradientGeom { aspect: 0.0001, ..flat }), ..GradientPaint::new(reflected) };
+    let bounds = Rect::new(10.0, 19.97, 50.0, 20.03);
+    let back = read_back(&one_object(shapes::rectangle(bounds), vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(p.clone()))))]));
+    let Paint::Gradient(read) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("a gradient") };
+    // Along the vector and across it, where the drawn ellipse is 0.02 points wide.
+    let points = [(25.0, 20.0), (35.0, 20.0), (45.0, 20.0), (20.0, 20.005), (20.0, 20.015), (20.0, 20.025)].map(craft_geom::Point::from);
+    let (got, want) = (read.colors_at(bounds, &points).unwrap(), p.colors_at(bounds, &points).unwrap());
+    assert_eq!((got.len(), want.len()), (6, 6));
+    for ((at, (got, _)), (want, _)) in points.iter().zip(got).zip(want) {
+        let (got, want) = (got.to_rgb(), want.to_rgb());
+        assert!((0..3).all(|c| (got[c] - want[c]).abs() < 0.05), "{at:?}: {got:?} for {want:?}");
     }
 }
 

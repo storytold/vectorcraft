@@ -591,7 +591,9 @@ fn pasted_objects_go_onto_the_canvas_with_their_guides() {
         let (layer, id) = (d.layers[0].id, d.alloc_id());
         d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(bounds), Default::default())).unwrap();
         let ids: Vec<_> = guides.iter().map(|guide| d.add_ruler_guide(guide)).collect();
-        let by = fitting_move(&d, &[id], &ids, off)?;
+        let by = fitting_move(&d, &[id], &ids, off, false)?;
+        // Without the pixel grid there is one move to try.
+        assert_eq!(fitting_moves(&d, &[id], &ids, off), [by]);
         let farthest = guides.iter().map(|guide| (guide.pos + guide.normal().dot(by)).abs()).fold(0.0, f64::max);
         assert!(d.canvas.contains_rect(bounds + by) && farthest <= limit, "{by:?} takes {bounds:?} or {guides:?} past the limit");
         Some(by)
@@ -635,4 +637,46 @@ fn pasted_objects_go_onto_the_canvas_with_their_guides() {
     assert_eq!(moved(small, &[slanted(-45.0, limit + 1000.0), slanted(-45.0, 999.0 - limit)]), None);
     // An object as large as the canvas can't go up for a guide.
     assert_eq!(moved(Rect::new(near, near, far, far), &[slanted(-45.0, limit + 1.0)]), None);
+}
+
+/// A pasted object that the pixel grid moves can go up to a point past the limit, where the grid brings it back. What goes
+/// with it stays within the limit: a guide, and an object that the grid leaves where it is.
+#[test]
+fn a_pasted_object_goes_as_far_past_the_limit_as_the_pixel_grid_brings_it_back() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::Guide;
+
+    let limit = Document::new(400.0, 300.0).coord_limit();
+    // Whether the grid moves the object, how much further from its left side to the other object's or the guide's right
+    // side it is than the canvas is wide, how far left the point to be near to is, and whether both fit.
+    for (aligned, past, left, fits) in [
+        (true, 0.25, 0.0, true),
+        (true, 1.5, 0.0, false),
+        (false, 0.25, 0.0, false),
+        // With room for a part of its margin only, the object gets all of that room.
+        (true, -0.5, 5.0 * limit, true),
+    ] {
+        for with_guide in [true, false] {
+            let case = format!("aligned {aligned}, {past} past the width, {left} to the left, with a guide {with_guide}");
+            let mut d = Document::new(400.0, 300.0);
+            let layer = d.layers[0].id;
+            let add = |d: &mut Document, x: f64, aligned: bool| {
+                let mut object = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Default::default());
+                object.extras_mut().pixel_aligned = aligned;
+                d.insert(Some(layer), 0, object).unwrap()
+            };
+            let far = 100.0 + 2.0 * limit + past;
+            let mut ids = vec![add(&mut d, 100.0, aligned)];
+            let mut guides = vec![];
+            if with_guide {
+                guides.push(d.add_ruler_guide(&Guide::new(true, far)));
+            } else {
+                ids.push(add(&mut d, far - 20.0, false));
+            }
+            // Where the right side goes: to the limit, as far right as it can.
+            let end = fitting_move(&d, &ids, &guides, Vec2::new(-left, 0.0), false).map(|by| (far + by.x, by.y));
+            let at_the_limit = end.map(|(x, down)| x <= limit && x > limit - 1e-3 && down == 0.0);
+            assert_eq!(at_the_limit, fits.then_some(true), "{case}: {end:?}");
+        }
+    }
 }

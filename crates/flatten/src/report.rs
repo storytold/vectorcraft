@@ -21,6 +21,7 @@ use super::{
 use crate::repeats::RepeatExpansion;
 
 /// What a flattening is asked to change.
+#[derive(Clone)]
 pub struct Targets {
     /// The objects, in paint order.
     pub roots: Vec<NodeId>,

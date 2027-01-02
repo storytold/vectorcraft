@@ -268,7 +268,7 @@ fn clear_deletes_every_set_and_clears_what_named_them() {
     assert_eq!(app.run(CLEAR, Value::Null).unwrap(), json!({"cleared": 0}), "nothing left to clear");
     assert_eq!(app.run(CLEAR, json!({"names": []})).unwrap(), json!({"cleared": 0}));
     let mut restarted = new_app();
-    restarted.ui = serde_json::from_value::<crate::state::UiState>(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    *restarted.ui = serde_json::from_value::<crate::state::UiState>(serde_json::to_value(&app.ui).unwrap()).unwrap();
     assert!(set_names(&restarted).is_empty(), "no sets after a restart either");
     assert_eq!(current_set(&restarted), None);
 

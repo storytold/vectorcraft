@@ -100,11 +100,8 @@ pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
     if WRITTEN.get() == HiddenArtwork::Omitted || !super::is_container(n) {
         return all;
     }
-    let filled = |clip: &Node| {
-        let paint = clip.clip_paint();
-        paint.background.is_some() || paint.fill.is_some()
-    };
-    all.empty = n.appearance.items.is_empty() && !n.clipping_path().is_some_and(|c| c.visible && filled(c));
+    let own = n.clipping_path().filter(|clip| clip.visible).map(|clip| clip.clip_paint()).unwrap_or_default();
+    all.empty = own.background.is_none() && own.fill.is_none();
     let clip = n.clipping_path_index();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         if Some(i) == clip || c.is_clipping_path() || c.is_template() {
@@ -144,6 +141,12 @@ pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
         let around = keep_container_properties(c, around);
         all.add(ImageMembers { members: vec![Arc::new(around)], below, empty });
     }
+    // The fills and strokes of `n` itself paint the shapes of its shown members. Those under its contents
+    // are under every member.
+    if !all.empty && !n.appearance.split_contents().0.is_empty() {
+        all.below = 0;
+    }
+    all.empty &= own.stroke.is_none();
     all
 }
 
@@ -612,6 +615,61 @@ mod tests {
         let flat = flatten_pixel_effects(&d).unwrap();
         let order: Vec<_> = flat.node(id).unwrap().children().unwrap().iter().map(|n| ids.iter().position(|id| *id == n.id)).collect();
         assert_eq!(order, [Some(0), None, Some(2)]);
+    }
+
+    /// What a group paints over its contents, and the stroke of its clipping path, are over its hidden members
+    /// and under the hidden objects after the group. What it paints under its contents is under all of them.
+    /// A group without shown members paints nothing.
+    #[test]
+    fn a_groups_own_paint_keeps_its_place_between_hidden_objects() {
+        for (what, clips, contents_at, shows_art, want) in [
+            ("the stroke of a clipping path", true, 0, false, ["member", "image", "sibling"]),
+            ("paint over the contents", false, 0, true, ["member", "image", "sibling"]),
+            ("paint under the contents", false, 1, true, ["image", "member", "sibling"]),
+            ("paint over no contents", false, 0, false, ["member", "sibling", "image"]),
+            ("paint under no contents", false, 1, false, ["member", "sibling", "image"]),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let [path, art, mut member, mut sibling, shown] = std::array::from_fn(|_| square(d.alloc_id(), &[]));
+            (member.visible, sibling.visible) = (false, false);
+            let (member_id, sibling_id) = (member.id, sibling.id);
+            let stroke = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0);
+            let contents = std::iter::once(member).chain(shows_art.then_some(art)).map(Arc::new).collect();
+            let mut inner = Node::group(d.alloc_id(), contents);
+            if clips {
+                let mut path = path;
+                path.appearance = stroke.into();
+                path.set_clipping_path(true);
+                let NodeKind::Group { children, clip } = &mut inner.kind else { panic!("{what}: not a group") };
+                children.insert(0, Arc::new(path));
+                *clip = true;
+            } else {
+                inner.appearance = stroke.into();
+                let rows = inner.appearance.items.len();
+                inner.appearance.set_contents_at(contents_at * rows);
+            }
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(sibling), Arc::new(shown)]);
+            let (effect, params) = radial();
+            group.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+            let _written = WrittenHidden::enter(HiddenArtwork::Included);
+            // The group's own fills and strokes are still on it here. Baked art has them as objects.
+            let below = image_members(&mut d, &group).below;
+            assert_eq!(Some(below), want.iter().position(|w| *w == "image"), "{what}, before the effects are baked");
+
+            let id = d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            let flat = flatten_pixel_effects(&d).unwrap();
+            let label = |child: &Arc<Node>| {
+                let mut label = "image";
+                child.walk(&mut |n| match n.id {
+                    id if id == member_id => label = "member",
+                    id if id == sibling_id => label = "sibling",
+                    _ => {}
+                });
+                label
+            };
+            let order: Vec<&str> = flat.node(id).unwrap().children().unwrap().iter().map(label).collect();
+            assert_eq!(order, want, "{what}");
+        }
     }
 
     /// A hidden object in a shown clip group stays clipped and as transparent as the group makes it when

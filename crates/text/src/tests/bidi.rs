@@ -138,6 +138,55 @@ fn rtl_hit_testing_arrows_and_selection_follow_visual_positions() {
     assert!(!selection_quads(&l, 0, s.len()).is_empty());
 }
 
+/// In right-to-left text that a Standard composer sets in typed order, the caret, a click, the arrow
+/// keys and the selection go from left to right through the characters as they are typed, in
+/// horizontal type and with either orientation on a path, and from top to bottom down a column.
+/// Auto aligns vertical path type at the start bracket even in a right-to-left paragraph.
+#[test]
+fn the_caret_goes_through_right_to_left_text_in_typed_order() {
+    let text = "(שלום) ab";
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((400.0, 0.0));
+    let path = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.25, end: None };
+    for (case, kind, vertical) in [
+        ("a line", TextKind::Point, false),
+        ("a column", TextKind::Point, true),
+        ("a path", path.clone(), false),
+        ("vertical type on a path", path, true),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 20.0, ..CharStyle::default() });
+        (t.para.composer, t.kind, t.vertical) = (Composer::StandardEveryLine, kind, vertical);
+        let vertical_path = vertical && matches!(t.kind, TextKind::OnPath { .. });
+        if vertical_path {
+            t.para.direction = Some(ParaDirection::RightToLeft);
+            t.para.justify = vectorcraft_doc::Justify::Auto;
+        }
+        let l = layout(FontDb::global(), &t);
+        let order: Vec<usize> = l.glyphs.iter().map(|g| g.byte).collect();
+        assert_eq!(order, text.char_indices().map(|(byte, _)| byte).collect::<Vec<_>>(), "{case}");
+        let along = |p: Point| l.logical_point(p).x;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        let first = along(l.glyphs[0].origin);
+        if vertical_path {
+            assert!(close(first, 100.0), "{case}: the first glyph starts at the start bracket, got {first}");
+        }
+        for g in &l.glyphs {
+            let (before, after) = (g.byte, g.byte + g.len);
+            let (start, end) = (along(g.origin), along(g.origin) + g.advance);
+            let caret = |byte| along(caret_position(&l, byte).0);
+            assert!(close(caret(before), start) && close(caret(after), end), "{case}: the caret around {g:?}");
+            assert_eq!(alternate_caret_position(&l, before), None, "{case}: one caret before {g:?}");
+            let click = |share: f64| hit_byte(&l, g.origin + dir(g.angle) * (g.advance * share));
+            assert_eq!((click(0.1), click(0.9)), (before, after), "{case}: a click on {g:?}");
+            assert_eq!((caret_horizontal(&l, before, true), caret_horizontal(&l, after, false)), (after, before), "{case}: over {g:?}");
+            let corners = selection_quads(&l, 0, after).into_iter().flatten().map(along);
+            let (from, to) = corners.fold((f64::MAX, f64::MIN), |(from, to), x| (from.min(x), to.max(x)));
+            assert!(close(from, first) && close(to, end), "{case}: selected up to {g:?}: {from} to {to}");
+        }
+    }
+}
+
 /// Lines of glyphs, one glyph per cluster, each line given in visual order as (byte, len, advance)
 /// and starting at x 0.
 fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout {

@@ -77,6 +77,13 @@ pub(super) struct PatternReading {
     times: u32,
 }
 
+impl PatternReading {
+    /// Is the swatch the one of a cell that, read at `size`, drew `art`?
+    fn draws(&self, art: &CellArt, size: &ArtSize) -> bool {
+        self.art == *art && self.size.same_lines(size)
+    }
+}
+
 /// The swatches made for one tiling pattern.
 #[derive(Default)]
 pub(super) struct PatternReadings {
@@ -116,9 +123,14 @@ impl PatternReadings {
     /// Notes that the cell, read at `size`, drew `art`. Returns the swatch made for it before, if there is one.
     pub(super) fn again(&mut self, art: &CellArt, size: &ArtSize) -> Option<&PatternReading> {
         self.times = self.times.saturating_add(1);
-        let made = self.swatches.iter_mut().find(|r| r.art == *art && r.size.same_lines(size))?;
+        let made = self.swatches.iter_mut().find(|r| r.draws(art, size))?;
         made.times = made.times.saturating_add(1);
         Some(made)
+    }
+
+    /// The swatch made for a cell that, read at `size`, drew `art`.
+    pub(super) fn made_for(&self, art: &CellArt, size: &ArtSize) -> Option<&PatternReading> {
+        self.swatches.iter().find(|r| r.draws(art, size))
     }
 
     /// Adds the swatch `name` with the `art` that the cell drew at `size`.

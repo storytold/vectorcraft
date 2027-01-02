@@ -1086,7 +1086,7 @@ mod tests {
             picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, |_| panic!("empty results stay cached"))
                 .is_none()
         );
-        app.session = Session::new();
+        *app.session = Session::new();
         assert!(
             picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, art).is_none(),
             "closed documents cannot reuse textures"

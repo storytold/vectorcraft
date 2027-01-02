@@ -1024,4 +1024,42 @@ fn paths_evaluated_before_placement_share_a_limit() {
     assert_eq!(crate::art_left_out(), before + 1, "an export warns of the path past the limit");
     assert_eq!(within(one - 1), (None, 0));
     assert_eq!(crate::art_left_out(), before + 3, "of both");
+
+    // A path that keeps its effects does not draw as in the file, so an edit that needs whole effects fails.
+    for (limit, whole) in [(2 * one, true), (2 * one - 1, false), (one - 1, false), (0, false)] {
+        assert_eq!(crate::try_whole_effects(|| within(limit)).is_ok(), whole, "room for {limit} of {}", 2 * one);
+    }
+}
+
+/// A path whose effect can't be applied in full before it is placed keeps the effect, and an evaluation
+/// that requires whole effects fails.
+#[test]
+fn an_effect_incomplete_before_placement_fails_an_evaluation_of_whole_effects() {
+    let doc = vectorcraft_doc::Document::new(120.0, 100.0);
+    // Each copy is twice as large as the one before it, and those too far away are left out.
+    for (copies, whole) in [(2, true), (100, false)] {
+        let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+        path.appearance.effects.push(transform(json!({"rotate": 45, "scaleH": 200, "scaleV": 200, "copies": copies})));
+        let evaluate = || crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0));
+        assert_eq!(evaluate().is_some(), whole, "{copies} copies");
+        let drawn = crate::try_whole_effects(|| evaluate().is_some());
+        assert_eq!(drawn, if whole { Ok(true) } else { Err(crate::IncompleteEffect) }, "{copies} copies");
+    }
+}
+
+/// The hidden effects of a path keep their order when its visible effect becomes art.
+#[test]
+fn hidden_effects_keep_their_order_when_the_visible_one_becomes_art() {
+    let hidden = |id: &str| Effect { visible: false, ..fx(id, json!({})) };
+    let (turn, offset, shadow) = ("distort.transform", "path.offsetPath", "stylize.dropShadow");
+    let doc = vectorcraft_doc::Document::new(120.0, 100.0);
+    let cases: [&[&str]; 4] = [&[turn, offset, shadow], &[turn, shadow, offset], &[shadow, turn, offset, shadow], &[offset, shadow, offset, turn]];
+    for list in cases {
+        let mut path = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+        path.appearance.effects = list.iter().map(|id| if *id == turn { transform(json!({"rotate": 45})) } else { hidden(id) }).collect();
+        let art = crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).unwrap();
+        let kept: Vec<_> = art.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect();
+        let want: Vec<_> = list.iter().filter(|id| **id != turn).map(|id| (*id, false)).collect();
+        assert_eq!(kept, want, "the effects {list:?}");
+    }
 }

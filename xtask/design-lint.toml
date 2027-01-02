@@ -1,0 +1,13 @@
+# What `cargo xtask design-lint` reads with the suite's checker (craft-design-lint in craft-libs): the sources that
+# draw the interface. Their widgets, colours, sizes and tooltips come from craft-ui; a finding that must stay, such as
+# a colour of the document, carries a `// design: allow(<reason>)` marker.
+[lint]
+paths = ["crates/ui-egui/src", "crates/ui-dialogs/src", "apps/vectorcraft-web/src"]
+include-tests = false
+deny-unused = true
+
+# Test code is not counted: the checker skips `tests.rs`, `*_tests.rs` and a `tests` folder, and `cargo xtask design-lint`
+# drops the findings of `tests_*.rs` modules and `testing` folders. A test module with another name is exempt here.
+[[exempt]]
+path = "crates/ui-egui/src/dialogs/recolor/fixture.rs"
+reason = "the Recolor dialog's test harness, under `#[cfg(test)]` where `recolor.rs` declares it"

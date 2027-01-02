@@ -3613,6 +3613,36 @@ fn a_data_set_keeps_the_page_and_box_of_the_same_pdf_only() {
     }
 }
 
+/// A placed PDF that may not be read is not compared with the file of a data set: where only some folders may be
+/// read, a file in them that is the same PDF shows its first page in the crop box, as any other file does.
+#[test]
+fn a_data_set_compares_no_pdf_that_may_not_be_read() {
+    use vectorcraft_doc::PageBox;
+
+    use crate::file_access::{AutomationRoots, confine};
+
+    let (inside, outside) = (Folder::new("data-set-pdf-inside"), Folder::new("data-set-pdf-outside"));
+    let (flyer, alias) = (outside.file("flyer.pdf"), inside.file("alias.pdf"));
+    pdf_source(&flyer, "pdf", &[RED, BLUE], 4);
+    std::fs::hard_link(&flyer, &alias).unwrap();
+    let roots = AutomationRoots::new(&[inside.0.as_path()], &[inside.0.as_path()]).unwrap();
+    for (what, roots, page, page_box, color) in
+        [("every folder", None, 2, PageBox::Media, BLUE), ("the folder of the data set's file", roots.as_ref(), 1, PageBox::Crop, RED)]
+    {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": flyer, "page": 2, "crop": "media", "at": [200, 150]})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        s.execute("variable.define", &json!({"name": "Page", "kind": "image"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Page", "ids": [id.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alias", "values": {"Page": alias}})).unwrap();
+        let r = confine(roots, || s.execute("dataset.select", &json!({"name": "Alias"}))).unwrap();
+        assert_eq!(r["applied"], json!(1), "{what}: {r}");
+        let p = placed(&s, id);
+        assert_eq!((&p.link.path, p.link.page, p.page_box), (&alias, Some(page), page_box), "may read {what}");
+        assert!(near(centre_colour(&s.doc().unwrap().doc), color), "may read {what}");
+    }
+}
+
 #[test]
 fn saving_and_reopening_keeps_a_linked_pdf_pages_number_and_box() {
     let dir = Folder::new("placed-pdf-reopen");

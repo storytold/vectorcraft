@@ -124,8 +124,8 @@ impl VectorcraftApp {
         // PLAN: the hosts (hub-w3) replace `host` with the one they build (files, settings, jobs); every frame installs it through `frame_input`.
         let host = Arc::new(Host::builder(app_info()).i18n(i18n::shared()).build());
         Self {
-            session,
-            ui: UiState::default(),
+            session: Box::new(session),
+            ui: UiState::boxed(),
             views,
             view_uids,
             clipboard_probe: None,
@@ -429,8 +429,8 @@ impl VectorcraftApp {
         }
     }
 
-    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
-    /// own stack frame. Constructing the app still uses about 100 KB of stack.
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the app without storing it in its own stack frame.
+    /// Constructing the app still puts `session` and the app on the stack.
     #[inline(never)]
     pub fn boxed(session: Session, services: Services) -> Box<Self> {
         Box::new(Self::new(session, services))
@@ -795,6 +795,31 @@ impl VectorcraftApp {
         let confined = self.automation_scope(ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic_unlogged(|| self.tick_frame(ctx))) {
             self.caught_panic(&msg);
+        }
+    }
+
+    /// Takes the answers that the native file panels gave in this frame, with the versions of the files they name, and
+    /// goes on with the saves among them. The host calls it once the panels are shown: a program that writes such a
+    /// file before the next [`Self::tick`] then does not get its version replaced. A panic is handled as in `tick`.
+    ///
+    /// The frame is drawn by then. When a panel answered, a save went on or the status changed, this asks for the next
+    /// frame, which goes on with the other answers and shows what became of the save.
+    pub fn take_file_answers(&mut self, ctx: &egui::Context) {
+        let confined = self.automation_scope(ctx);
+        // A panic that comes back in each frame gives the same text again, which asks for no more frames.
+        let shown = self.ui.status.clone();
+        let mut changed = false;
+        let taken = file_access::confine(confined.as_ref(), || {
+            vectorcraft_engine::guard::catch_panic_unlogged(|| {
+                changed |= file_asks::take_answers(self);
+                changed |= io::save::pump(self, ctx);
+            })
+        });
+        if let Err(msg) = taken {
+            self.caught_panic(&msg);
+        }
+        if changed || self.ui.status != shown {
+            ctx.request_repaint();
         }
     }
 

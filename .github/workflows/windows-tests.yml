@@ -55,7 +55,9 @@ jobs:
     uses: ./.github/workflows/start-ci.yml
 
   # Each of the two library jobs starts compiles for 35 minutes, lets the running ones end, and hands
-  # its build to the next job. The build jobs compile whatever is still missing.
+  # its build to the next job. The build jobs compile whatever is still missing. Except in the daily run,
+  # the first job starts from the build that `more-libraries` uploaded in an earlier run, and compiles
+  # this repository's crates and the dependencies that changed since.
   libraries:
     # A skipped job has another name, so that it does not hide the check that failed.
     name: >-
@@ -68,6 +70,10 @@ jobs:
       && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # `actions` is for the artifacts of earlier runs.
+    permissions:
+      contents: read
+      actions: read
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -83,7 +89,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # No cache: the entries of the other workflows hold builds for Linux, or builds made on Windows.
+      # No Rust cache: the entries of the other workflows hold builds for Linux, or builds made on
+      # Windows. This job starts from the build of an earlier run instead.
       - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
         with:
@@ -101,6 +108,41 @@ jobs:
       # The Windows SDK and C runtime, and the compiler and linker for the target.
       - name: Set up the build for Windows
         uses: storytold/craft-common-actions/actions/windows-cross-build@main
+      # The newest build of main, or of the branch that this run builds. The daily run builds everything.
+      - name: Find an earlier build
+        id: earlier
+        if: github.event_name != 'schedule'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?name=more-libraries&per_page=100" \
+            > "$RUNNER_TEMP/artifacts.json"
+          python3 .github/scripts/earlier_build.py find "$RUNNER_TEMP/artifacts.json" >> "$GITHUB_OUTPUT"
+      # v8.0.2
+      - name: Download the earlier build
+        if: steps.earlier.outputs.run != ''
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.earlier.outputs.artifact }}
+          path: ${{ runner.temp }}
+          run-id: ${{ steps.earlier.outputs.run }}
+          github-token: ${{ github.token }}
+      # Deletes the units of this repository's crates. Nothing stays of a build that cannot be used.
+      - name: Start from the earlier build
+        if: steps.earlier.outputs.run != ''
+        shell: bash
+        run: python3 .github/scripts/earlier_build.py start "$RUNNER_TEMP/build.tar.zst"
+      # The build script of a dependency compares the file times of the craft-fonts checkout.
+      - name: Restore the file times
+        if: steps.earlier.outputs.run != ''
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: restore
+      # After the build is unpacked: the swap file takes part of the space that is left.
       - name: Add swap
         uses: storytold/craft-common-actions/actions/add-swap@main
       # Starts a compile only while the memory it needs is free (xtask/src/rustc_lock.rs).
@@ -221,7 +263,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
-          retention-days: 1
+          # Later runs start from a build of main, which is kept until the next daily run has made one.
+          retention-days: ${{ github.ref == 'refs/heads/main' && 2 || 1 }}
 
   build:
     name: build ${{ matrix.shard }}/7 (for Windows)

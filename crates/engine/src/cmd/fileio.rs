@@ -168,10 +168,13 @@ pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, rend
 pub(crate) use native::preview_png;
 pub(super) use native::save_attachment;
 pub(crate) use native::small_preview_png;
-pub use native::{BEYOND_CANVAS, with_compression_pref};
+pub use native::{
+    BEYOND_CANVAS, BLEND_STROKES, BRUSH_PROFILE, CHARACTER_STYLES, ENVELOPE_STROKES, HEX_GRID, MOCKUP, PARAGRAPH_CHARACTERS, SEE_THROUGH_TYPE,
+    SMOOTH_MIDPOINTS, WARICHU_BREAKS, with_compression_pref,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_file::write_atomic;
-pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};
+pub use own_file::{FileMoment, OwnFile, OwnFileCell, comparing_own_file, one_file};
 pub(crate) use own_file::{check_replaceable, over_own_file_at, will_write_beside};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};

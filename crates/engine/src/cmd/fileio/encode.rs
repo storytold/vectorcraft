@@ -152,12 +152,10 @@ pub fn note_texts(notes: &[Note]) -> Vec<String> {
 pub const EDITING_LEFT_OUT: &str = "Editing data was left out: ";
 
 /// Return the editing bytes and report any loss, or why the attachment was left out.
-pub(super) fn editing_attachment(saved: super::native::SavedAttachment, warn: impl FnOnce(String)) -> Option<Vec<u8>> {
+pub(super) fn editing_attachment(saved: super::native::SavedAttachment, mut warn: impl FnMut(String)) -> Option<Vec<u8>> {
     match saved {
-        Ok((bytes, warning)) => {
-            if let Some(warning) = warning {
-                warn(warning.to_owned());
-            }
+        Ok((bytes, warnings)) => {
+            warnings.into_iter().for_each(|warning| warn(warning.to_owned()));
             Some(bytes)
         }
         Err(error) => {

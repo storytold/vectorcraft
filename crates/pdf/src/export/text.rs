@@ -90,7 +90,7 @@ impl Exporter<'_> {
     /// Paint character stroke `st` of the glyphs `bp`, drawn as `path`, in the text space `text_xf`
     /// places, with its cap, join and dashes. `bounds` places its unplaced gradients.
     fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
-        let overprint = PaintOverprint::character(st.overprint, st.opacity);
+        let overprint = PaintOverprint::character(st.overprint, &st.paint, st.opacity);
         if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
             self.text_space_stroke(s, (bp, path), st, page, bounds, overprint, text_xf);
         }
@@ -220,7 +220,7 @@ impl Exporter<'_> {
             if run.style.outlines_darken {
                 self.color_glyphs(s, run, glyphs.of(i).map(|(_, g)| g), &text_space, text_page, shown);
             }
-            let overprint = PaintOverprint::character(run.style.overprint_fill, opacity);
+            let overprint = PaintOverprint::character(run.style.overprint_fill, fill, opacity);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
                 let page = text_page.unwrap_or(page);
@@ -585,7 +585,7 @@ impl Exporter<'_> {
         for item in items {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
-                    let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
+                    let overprint = PaintOverprint::object(item);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         ex.without_ink(
                             s,
@@ -614,7 +614,7 @@ impl Exporter<'_> {
                     });
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
-                    let overprint = PaintOverprint::object(st.overprint, st.opacity);
+                    let overprint = PaintOverprint::object(item);
                     self.stroke(s, (bp, source), path, FillRule::NonZero, st, page, tb, overprint, None);
                 }
                 _ => {}

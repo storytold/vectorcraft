@@ -597,7 +597,7 @@ fn click_at(app: &mut VectorcraftApp, ctx: &egui::Context, draw: &dyn Fn(&mut Ve
 fn restarted(app: &VectorcraftApp) -> VectorcraftApp {
     let saved: crate::UiState = serde_json::from_slice(&serde_json::to_vec(&app.ui).unwrap()).unwrap();
     let mut next = VectorcraftApp::new(Session::new(), Default::default());
-    next.ui = saved.sanitized();
+    *next.ui = saved.sanitized();
     restore(&mut next);
     next
 }

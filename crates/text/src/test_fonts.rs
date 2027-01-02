@@ -2499,7 +2499,7 @@ pub fn two_script_font() -> Option<Vec<u8>> {
 
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
-pub(crate) fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
+pub fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
 
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
@@ -2541,6 +2541,63 @@ pub const SPACING_COMMA_FAMILY: &str = "Spacingcomma Sans";
 /// (a combining mark), for tests of a shape that is a mark in one face and a character in another.
 pub fn spacing_comma_font() -> Option<Vec<u8>> {
     remapped_source_sans(SPACING_COMMA_FAMILY, "SpacingcommaSans-Regular", &[('\u{2BB}', '\u{326}')])
+}
+
+/// Codes of the Symbol font for [`symbol_map_font`]: the space and the figures 1 and 5, the micro,
+/// multiplication, division and not signs, the serif and then the sans serif registered, copyright and
+/// trademark signs, the degree and plus-minus signs, and those that the codes of the same signs in
+/// Latin 1 have (proportional, dot, bar, arrows and heart).
+pub const SYMBOL_CODES: &[(u8, char)] = &[
+    (0x20, ' '),
+    (0x31, '1'),
+    (0x35, '5'),
+    (0x6D, 'M'),
+    (0xB4, 'X'),
+    (0xB8, 'D'),
+    (0xD8, 'N'),
+    (0xD2, 'R'),
+    (0xD3, 'C'),
+    (0xD4, 'T'),
+    (0xE2, 'S'),
+    (0xE3, 'G'),
+    (0xE4, 'W'),
+    (0xB0, 'o'),
+    (0xB1, 'z'),
+    (0xB5, 'p'),
+    (0xD7, 'q'),
+    (0xF7, 'r'),
+    (0xAC, 's'),
+    (0xAE, 't'),
+    (0xA9, 'u'),
+];
+
+/// A face named `family` with a symbol character map (platform 3, encoding 0), as the Symbol font for
+/// Windows has. It maps U+F000 plus each code of `codes`, and no other character, to the bundled Source
+/// Sans 3 outline of the letter given with the code.
+pub fn symbol_map_font(family: &str, postscript: &str, codes: &[(u8, char)]) -> Option<Vec<u8>> {
+    let letters: Vec<(char, char)> =
+        codes.iter().map(|&(code, letter)| Some((char::from_u32(0xF000 + u32::from(code))?, letter))).collect::<Option<_>>()?;
+    let mapped = remapped_source_sans(family, postscript, &letters)?;
+    let font = skrifa::FontRef::new(&mapped).ok()?;
+    let charmap = font.charmap();
+    // Format 4 with a segment for each code and the one that ends the table.
+    let mut segments: Vec<(u16, u16)> = vec![];
+    for (c, _) in letters {
+        let code = u16::try_from(u32::from(c)).ok()?;
+        segments.push((code, u16::try_from(charmap.map(c)?.to_u32()).ok()?.wrapping_sub(code)));
+    }
+    segments.sort_unstable();
+    segments.push((0xFFFF, 1));
+    let count = u16::try_from(segments.len()).ok()?;
+    let power = 1u16 << count.ilog2();
+    let mut table = vec![4, 16 + 8 * count, 0, 2 * count, 2 * power, count.ilog2().try_into().ok()?, 2 * (count - power)];
+    table.extend(segments.iter().map(|&(code, _)| code));
+    table.push(0);
+    table.extend(segments.iter().map(|&(code, _)| code));
+    table.extend(segments.iter().map(|&(_, delta)| delta));
+    table.extend(segments.iter().map(|_| 0));
+    let cmap = [0u16, 1, 3, 0, 0, 12].into_iter().chain(table).flat_map(u16::to_be_bytes).collect();
+    with_tables(&mapped, &[(b"cmap", Some(cmap))])
 }
 
 /// The bundled Source Sans 3 Regular as the Regular of `family` with PostScript name `postscript`,

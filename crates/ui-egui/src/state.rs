@@ -1819,6 +1819,13 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    /// The state of a first start, in a box. It is never inlined, so that the stack frame of its caller has no room
+    /// for the state.
+    #[inline(never)]
+    pub(crate) fn boxed() -> Box<Self> {
+        Box::default()
+    }
+
     /// Checks whether the first notice drawn, or the status text when there are no notices, matches `notice`.
     pub(crate) fn status_starts_with(&self, notices: &[String], notice: &str) -> bool {
         notices

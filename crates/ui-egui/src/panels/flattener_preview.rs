@@ -181,7 +181,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
         Ok(report) => report,
         Err(e) => {
             let error = e.to_string();
-            let m = &mut app.flattener_preview;
+            let m = &mut *app.flattener_preview;
             m.generation += 1;
             m.shot.take_if(|s| s.taken.doc_uid != taken.doc_uid);
             if m.shot.is_none() {
@@ -191,8 +191,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
             return Err(error);
         }
     };
-    let mut out = report.to_json(&st.doc, set.highlight);
-    out["options"] = serde_json::to_value(&o).unwrap_or_default();
+    let out = app.session.flattener_answer(&o, &report, set.highlight).map_err(|e| e.to_string())?;
     let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
     // The picture draws no template layer.
     if let Some(b) = st.doc.art_bounds_without_template_layers() {
@@ -204,7 +203,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
         std::borrow::Cow::Borrowed(_) => st.doc.clone(),
         std::borrow::Cow::Owned(d) => Arc::new(d),
     };
-    let m = &mut app.flattener_preview;
+    let m = &mut *app.flattener_preview;
     m.generation += 1;
     if m.shot.as_ref().is_some_and(|s| s.taken.doc_uid != taken.doc_uid) {
         *m.drawn.borrow_mut() = Drawn::default();
@@ -366,7 +365,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// highlighted art in the theme's error colour, in a pane that zooms and pans it.
 /// A click zooms in 2× about the point clicked and an Alt-click zooms out 2×, within [`fitting_view`]'s range.
 fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32, h: Highlight, overprints: Overprints) {
-    let FlattenerPreviewModel { shot, renderer, view, drawn, .. } = &mut app.flattener_preview;
+    let FlattenerPreviewModel { shot, renderer, view, drawn, .. } = &mut *app.flattener_preview;
     let Some(shot) = shot.as_ref() else { return };
     let w = ui.available_width();
     // A dock resize renders again only when the width crosses a power of two; the picture stays within what the
@@ -652,7 +651,7 @@ mod tests {
                 })
                 .unwrap();
             frame(&mut app);
-            let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
+            let FlattenerPreviewModel { shot, renderer, .. } = &mut *app.flattener_preview;
             let r = renderer.get_or_insert_with(Default::default);
             let page = DRect::new(0.0, 0.0, 100.0, 100.0);
             render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
@@ -695,7 +694,7 @@ mod tests {
         let v = command(&mut app, &json!({"highlight": "allAffected"})).unwrap();
         assert_eq!(v["counts"]["allAffected"], 2);
         assert_eq!(app.ui.open_panel.as_deref(), Some(ID));
-        let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
+        let FlattenerPreviewModel { shot, renderer, .. } = &mut *app.flattener_preview;
         let shot = shot.as_ref().unwrap();
         let r = renderer.get_or_insert_with(Default::default);
         let fit = DRect::new(0.0, 0.0, 300.0, 200.0);

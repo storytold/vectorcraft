@@ -2120,6 +2120,24 @@ fn a_transfer_function_read_only_at_its_ends_is_noted() {
     assert!(noted(crate::import_transfer::MAX_READS));
 }
 
+/// A luminosity mask used in an alpha mask and again in a luminosity mask has its transfer function read
+/// once, so the last function that is read in full serves both.
+#[test]
+fn a_transfer_function_in_an_alpha_mask_is_not_read_again_outside_it() {
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
+    let group = stream(form, "0.5 g 0 0 50 50 re f");
+    let arch = stream("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 1 exch sub mul 4 mul }");
+    let inner = format!("/GS0 << /SMask << /Type /Mask /S /Luminosity /TR {} 0 R /G {g} 0 R >> >>", g + 1);
+    let masked = stream(&format!("{form} /Resources << /ExtGState << {inner} >> >>"), "/GS0 gs 0.5 g 0 0 100 100 re f");
+    let state = |name: &str, kind: &str| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {} 0 R >> >>", g + 2);
+    let resources = format!("/ExtGState << {inner} {} {} >>", state("GS1", "Alpha"), state("GS2", "Luminosity"));
+    let set: String = (1..crate::import_transfer::MAX_READS).map(|i| format!("q 1 0 0 1 {i} 0 cm /GS0 gs 0 0 1 1 re f Q ")).collect();
+    let fill = "1 0 0 rg 0 0 100 100 re f";
+    let content = format!("{set} q /GS1 gs {fill} Q /GS2 gs {fill}");
+    assert!(!notes_transfer(&open_with(&one_page(&content, &resources, &[&group, &arch, &masked]), |_| {})));
+}
+
 // ---------- gray images ----------
 
 /// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.
@@ -4520,25 +4538,50 @@ fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
 
 /// The same shading over a domain that leaves the origin out (the conic's center lies off the
 /// painted area) comes in as a conic gradient too, with the colors the domain shows, whether or not
-/// the seam (angle 0) runs through it.
+/// the seam (angle 0) runs through it. So does one over a domain with an edge next to the origin, also
+/// where the function has one angle for every point next to the y axis.
 #[test]
 fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
     use craft_geom::Point;
     let _held = shadings();
-    // The shading's x and y from a point of the 100 pt page (its y up, the document's down).
-    let turn = |x: f64, y: f64| {
-        let (sx, sy) = ((x - 50.0) / 50.0, (50.0 - y) / 50.0);
-        sy.atan2(sx).to_degrees().rem_euclid(360.0) / 360.0
-    };
-    for (domain, points) in [
+    // The page angle uses a positive vertical offset above the origin.
+    let turn = |x: f64, y: f64| (50.0 - y).atan2(x - 50.0).to_degrees().rem_euclid(360.0) / 360.0;
+    let right = [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)];
+    let below = [(5.0, 52.0), (95.0, 53.0), (40.0, 90.0), (60.0, 90.0), (20.0, 75.0)];
+    let below_right = [(52.0, 95.0), (95.0, 53.0), (60.0, 90.0), (90.0, 60.0), (75.0, 75.0)];
+    let plain = "{ exch atan 360 div dup dup }";
+    let guarded = "{ exch dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan 360 div dup dup }";
+    let stretched = "{ 5 mul exch dup 0 lt { exch pop abs 250 mul } { atan 360 div } ifelse dup dup }";
+    let (units, points_of) = ("50 0 0 50 50 50", "1 0 0 1 50 50");
+    let stretched_points = [(55.0, 45.0), (55.0, 55.0), (60.0, 30.0), (60.0, 70.0), (90.0, 30.0)];
+    for (domain, matrix, program, points) in [
         // Right of the origin, across the seam.
-        ("0.2 1 -0.6 0.6", [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
+        ("0.2 1 -0.6 0.6", units, plain, [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
         // Above it.
-        ("-1 1 0.2 1", [(50.0, 20.0), (20.0, 30.0), (80.0, 30.0), (5.0, 35.0), (95.0, 5.0)]),
+        ("-1 1 0.2 1", units, plain, [(50.0, 20.0), (20.0, 30.0), (80.0, 30.0), (5.0, 35.0), (95.0, 5.0)]),
         // The origin on its left edge: the rays it shows run from straight down to straight up.
-        ("0 1 -1 1", [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)]),
+        ("0 1 -1 1", units, plain, right),
+        // The left edge a little to the left of the origin.
+        ("-0.00000003 1 -1 1", units, guarded, right),
+        ("-0.00000003 50 -50 50", points_of, guarded, right),
+        ("-0.0003 50 -50 50", points_of, guarded, right),
+        ("-0.004 50 -50 50", points_of, guarded, right),
+        // The left edge 0.2 pt to the left of it: close to the center, a ray near the y axis is where the function has one angle.
+        ("-0.004 1 -1 1", units, guarded, right),
+        // The top edge 0.2 pt and 0.02 pt above it: a ray into that strip can be next to the y axis as a whole.
+        ("-1 1 -1 0.004", units, guarded, below),
+        ("-1 1 -1 0.0004", units, guarded, below),
+        // The angle uses the page offsets on the right, and the gray varies with x in the 0.004 pt strip on the left.
+        ("-0.004 50 -10 10", "1 0 0 5 50 50", stretched, stretched_points),
+        // The right edge a little to the right of it.
+        ("-50 0.004 -50 50", points_of, guarded, right.map(|(x, y)| (100.0 - x, y))),
+        // The top edge a little above it.
+        ("-50 50 -50 0.00000003", points_of, guarded, below),
+        ("-50 50 -50 0.003", points_of, guarded, below),
+        // The top left corner a little beside it, across both edges.
+        ("-0.003 50 -50 0.003", points_of, guarded, below_right),
     ] {
-        let r = function_shading(domain, "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
+        let r = function_shading(domain, matrix, program);
         let g = all(&r.document)
             .into_iter()
             .find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
@@ -4554,6 +4597,41 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
             let want = turn(x, y) as f32;
             assert!((gray - want).abs() < 0.03, "{domain} ({x}, {y}): {gray} vs {want}");
         }
+    }
+}
+
+/// Art whose color differs along a ray from the origin is no conic gradient: a strip left of the origin
+/// that is wide enough to see, a disc of 2 pt about the origin when an edge of the domain is next to it, and
+/// a ring that none but the points a quarter of the way out are in.
+#[test]
+fn a_function_based_shading_with_other_colors_in_a_strip_a_disc_or_a_ring_is_no_conic_gradient() {
+    let _held = shadings();
+    let disc = "{ 2 copy dup mul exch dup mul add 0.0016 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    let strip = "{ exch dup 0 lt { pop abs dup dup } { atan 360 div dup dup } ifelse }";
+    let ring = "{ 2 copy dup mul exch dup mul add dup 0.09 gt exch 0.16 lt and { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    let plain = "{ exch atan 360 div dup dup }";
+    // A disc of 15 pt in a space whose unit is 100,000 pt.
+    let small = "{ 2 copy dup mul exch dup mul add 0.0000000225 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    // A disc of 40 pt in a space whose unit is 500,000 pt.
+    let tiny = "{ 2 copy dup mul exch dup mul add 0.0000000064 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    let units = "50 0 0 50 50 50";
+    for (domain, matrix, program, conic) in [
+        ("-0.004 1 -1 1", units, strip, false),
+        ("-0.00002 1 -1 1", units, disc, false),
+        // The points nearest to the origin are closer to the y axis than the points that have one angle.
+        ("-0.00011 1 -1 1", units, disc, false),
+        ("-0.00011 0.001 -0.001 0.001", "500000 0 0 500000 50 50", tiny, false),
+        ("-1 1 -1 0.00002", units, disc, false),
+        ("-0.000001 0.001 -0.001 0.001", "100000 0 0 100000 0 50", small, false),
+        ("-1 1 -1 1", units, ring, false),
+        ("-1 1 -1 1", units, plain, true),
+    ] {
+        let r = function_shading(domain, matrix, program);
+        let found = all(&r.document)
+            .into_iter()
+            .any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Conic));
+        assert_eq!(found, conic, "{domain}: {program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("average colour")), !conic, "{domain}: {program}: {:?}", r.warnings);
     }
 }
 

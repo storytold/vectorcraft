@@ -47,6 +47,21 @@ impl OpticalSpacing {
         let space = space.map_or(0.0, |(_, space)| *space);
         (space.abs() < Self::MAX_ABS).then_some(space)
     }
+
+    /// This spacing for the text with one character of `len` bytes in place of its characters at bytes `replaced`, the
+    /// last of which is at byte `last`. The new character has the kerning after that one.
+    pub fn with_one_character(&self, replaced: &std::ops::Range<usize>, last: usize, len: usize) -> Self {
+        let place = |byte: usize| match byte {
+            _ if byte < replaced.start => Some(byte),
+            _ if byte == last => Some(replaced.start),
+            _ if byte < replaced.end => None,
+            _ => Some(byte - replaced.end + replaced.start + len),
+        };
+        Self {
+            spaces: self.spaces.iter().filter_map(|&(byte, space)| Some((place(byte)?, space))).collect(),
+            unknown: self.unknown.iter().filter_map(|&byte| place(byte)).collect(),
+        }
+    }
 }
 
 /// `style` without what only paints its characters or sets them larger, higher or further apart:
@@ -141,6 +156,22 @@ mod tests {
         assert!(!edited(|t| t.runs[0].style.font_family = "Another".into()));
         assert!(!edited(|t| t.runs[0].style.optical_kerning = false));
         assert!(!edited(|t| t.vertical = true));
+    }
+
+    /// A character in place of one or more has the kerning after the last of them, known or not. The characters
+    /// before and after them keep theirs, at the bytes they have then.
+    #[test]
+    fn a_character_in_place_of_others_keeps_the_kerning_after_them() {
+        let spacing = |spaces: &[(usize, f64)], unknown: &[usize]| OpticalSpacing { spaces: spaces.to_vec(), unknown: unknown.to_vec() };
+        let kept = spacing(&[(0, 1.0), (3, 2.0), (6, 3.0), (12, 4.0)], &[9, 15]);
+        for (replaced, last, len, want) in [
+            (3..9, 6, 3, spacing(&[(0, 1.0), (3, 3.0), (9, 4.0)], &[6, 12])),
+            (3..6, 3, 4, spacing(&[(0, 1.0), (3, 2.0), (7, 3.0), (13, 4.0)], &[10, 16])),
+            (6..12, 9, 1, spacing(&[(0, 1.0), (3, 2.0), (7, 4.0)], &[6, 10])),
+            (0..3, 0, 3, kept.clone()),
+        ] {
+            assert_eq!(kept.with_one_character(&replaced, last, len), want, "{len} bytes in place of {replaced:?}");
+        }
     }
 
     #[test]
