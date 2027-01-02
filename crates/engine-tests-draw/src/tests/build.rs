@@ -10099,20 +10099,28 @@ fn image_trace_auto_grouping_outside_the_mask_being_edited() {
     assert_eq!(levels(&tracing), 1 + 20 + 1, "each ring is a level deeper than the ring around it");
 }
 
-/// Make and Expand by color puts the paths of each color in a group. For an image 30 deep these paths are
-/// on the last level, and the rings with a hole are traced there too.
+/// Make and Expand by color, and Expand by color after Make, put the paths of each color in a group. For an image
+/// 30 deep these paths are on the last level, and the rings with a hole are traced there too.
 #[test]
 fn image_trace_by_color_fits_the_levels_left_under_a_nested_image() {
-    let mut s = session();
-    let img = add_image(&mut s, &target(6, 2), Affine::IDENTITY);
-    for _ in 2..vectorcraft_doc::MAX_DEPTH - 2 {
-        s.execute("object.group", &json!({})).unwrap();
+    let options = target_params("abutting", false);
+    for in_one_step in [true, false] {
+        let mut s = session();
+        let img = add_image(&mut s, &target(6, 2), Affine::IDENTITY);
+        for _ in 2..vectorcraft_doc::MAX_DEPTH - 2 {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let r = if in_one_step {
+            s.execute("imageTrace.makeAndExpand", &json!({"id": img.0, "params": options, "byColor": true})).unwrap()
+        } else {
+            let made = s.execute("imageTrace.make", &json!({"id": img.0, "params": options})).unwrap();
+            s.execute("imageTrace.expand", &json!({"ids": [made["id"]], "byColor": true})).unwrap();
+            made
+        };
+        assert_eq!((&r["paths"], &r["warnings"]), (&json!(7), &json!([])), "the rings and the white around them");
+        let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
+        assert_eq!(levels(&tracing), 3, "in one step: {in_one_step}: the tracing, a group for each color and the paths");
     }
-    let params = json!({"id": img.0, "params": target_params("abutting", false), "byColor": true});
-    let r = s.execute("imageTrace.makeAndExpand", &params).unwrap();
-    assert_eq!((&r["paths"], &r["warnings"]), (&json!(7), &json!([])), "the rings and the white around them");
-    let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
-    assert_eq!(levels(&tracing), 3, "the tracing, a group for each color and the paths");
 }
 
 /// Global Edit gives the tracing of an image in a group to the matching groups: Auto Grouping fits the

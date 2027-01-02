@@ -2352,11 +2352,13 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
+    let st = s.doc()?;
+    let below: Vec<usize> = targets.iter().map(|g| levels_below(st, *g)).collect();
     let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
         let mut wrap_dropped = false;
         // A view that shows the source image counts it in the box of the trace.
         d.keep_envelope_sources(&targets, |d| -> Result<()> {
-            for g in &targets {
+            for (g, &levels) in targets.iter().zip(&below) {
                 let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
                 n.name = None;
                 let wrap_left = n.trace_wrap_left();
@@ -2372,7 +2374,14 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
                     wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
                 }
                 if by_color {
-                    let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
+                    let mut items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
+                    // In the group of its color a path is a level deeper, and the contours of one with a hole are
+                    // another level below it.
+                    if levels < 3 {
+                        for item in &mut items {
+                            compound_as_path(Arc::make_mut(item));
+                        }
+                    }
                     // The paths may have been moved or reshaped since the trace was made, so any trace's
                     // paths are taken to overlap.
                     let groups = color_groups(C, d, items)?;
