@@ -110,12 +110,17 @@ fn exported(s: &Session) -> Rendered {
 /// in an export.
 #[test]
 fn shadows_of_copies_cover_the_same_parts_of_pixels_as_in_an_export() {
+    // Where an edge of the object and one of its shadow run along the same pixel, an image of the shadow mixes the two. At
+    // these offsets none do.
+    let mut shadow = hard_shadow();
+    shadow["x"] = json!(24);
+    shadow["y"] = json!(24);
     for (kind, on_fill) in [("path", false), ("path", true), ("compound path", false), ("compound path", true), ("type", false)] {
         let what = format!("{kind}, shadow of the fill {on_fill}");
         let mut s = session();
         let id = red_object(&mut s, kind);
         let item = on_fill.then(|| painted_item(&s, id, false));
-        apply_effect(&mut s, id, item, "stylize.dropShadow", hard_shadow());
+        apply_effect(&mut s, id, item, "stylize.dropShadow", shadow.clone());
         let parts = json!({"scaleH": 151, "scaleV": 151, "moveH": 20.3, "moveV": 5.3, "copies": 1});
         apply_effect(&mut s, id, None, "distort.transform", parts);
         let before = exported(&s);
