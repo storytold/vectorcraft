@@ -2498,7 +2498,7 @@ fn preserve_alpha_flattens_a_clipping_path_under_knockout_art() {
         // The red clip fill and blue clipped art away from the square keep their colors, and the square
         // knocks out the fill. The blue art that two of the cases add keeps its color beside the square.
         let beside = Point::new(95.5, 80.5);
-        let [red, _, blue, _] = pixel(&before, beside);
+        let [red, _, blue] = pixel(&before, beside);
         assert_eq!(blue > red, over_art, "{case}: blue art over the red fill");
         for p in [Point::new(80.5, 55.5), Point::new(50.5, 80.5), Point::new(110.5, 65.5), beside] {
             let (was, is) = (pixel(&before, p), pixel(&after, p));
