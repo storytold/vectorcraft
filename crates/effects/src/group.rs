@@ -1935,8 +1935,15 @@ fn shape_art_or_apart(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook
     // Held until the instances left in the art are drawn.
     let total = art_total(n);
     let Some(art) = operated_art(doc, n, hook, nodes)? else { return Ok(None) };
+    Ok(Some(finished_art(doc, n, hook, nodes, &art, total)))
+}
+
+/// [`shape_art_or_apart`] of `art`, which [`operated_art`] made of `n`: the instances left in it are drawn, and the
+/// groups inside it pass on their transparency. `total` is the total of placed art that goes on.
+#[inline(never)]
+fn finished_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, art: &Node, total: Option<PlacedTotal>) -> Node {
     // The crop marks that copies among the members carry take no part in the operation.
-    let mut art = crate::without_carried_marks(&art).into_owned();
+    let mut art = crate::without_carried_marks(art).into_owned();
     // The instances left in the art of a placed document share a total too.
     let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
@@ -1945,7 +1952,7 @@ fn shape_art_or_apart(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook
     if !nodes.are_for_leaves() {
         transparency_into_members(&mut art);
     }
-    Ok(Some(art))
+    art
 }
 
 /// [`shape_art_in`] of an object without a Pathfinder operation of its own ([`operated_art`]), before the
@@ -3896,10 +3903,10 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
     // strokes stay out: the shape's own appearance already strokes the result.
     let area_style = group.is_compound_shape().then(|| {
         let items = top_painting_fill(&group.appearance).cloned().into_iter().collect();
-        Node::path(group.id, PathData::default(), Appearance { items, ..Default::default() })
+        Box::new(Node::path(group.id, PathData::default(), Appearance { items, ..Default::default() }))
     });
     let style_of = |s: &Node| -> Option<Node> {
-        let a = area_style.as_ref().filter(|_| s.id == group.id && s.appearance.items.is_empty())?;
+        let a = area_style.as_deref().filter(|_| s.id == group.id && s.appearance.items.is_empty())?;
         let mut a = a.clone();
         (a.opacity, a.blend) = (s.opacity, s.blend);
         Some(a)
@@ -3939,36 +3946,99 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let options = PathfinderEffectOptions::from_params(&e.params);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
-        let (mut segments, paint) = (0, OwnPaint::for_op(op));
+        // On the heap, as the operations of groups in one another each keep one while they gather members.
+        let (mut segments, paint) = (0, Box::new(OwnPaint::for_op(op)));
         // What Crop crops to when the object in front is a clip group: the region of its clipping path, so
         // that the art the clip group shows stays.
-        let mut crop_region: Option<Node> = None;
+        let mut crop_region: Option<Box<Node>> = None;
         // The leaves of each member, and their places in the order of the objects.
         let member_shapes = |c: &Arc<Node>| {
             let mut lv = vec![];
             operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
-            clipped::drop_unfilled(&paint, &mut lv);
-            let order = paint.take_order(lv.len());
-            let region = paint.take_crop_region(&lv, &order);
-            if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
-                crop_region = region;
-            }
-            (shaped_operand(doc, lv, is_shape_mode(op), &mut segments), order)
+            member_operands(doc, op, &paint, lv, &mut crop_region, &mut segments)
         };
         let has_shape = |(lv, _): &(Vec<Node>, Vec<usize>)| gives_shape(lv, options.precision);
-        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) =
-            from_painting_end(painting_end(op), stack.iter(), member_shapes, has_shape).into_iter().unzip();
+        let gathered = from_painting_end(painting_end(op), stack.iter(), member_shapes, has_shape);
+        let step = PathfinderStep { doc, e, op, after_paint, nodes, own_fill, style_of: &style_of };
+        match step.run(&stack, gathered, &paint, crop_region, &mut taken_in) {
+            Stepped::Pieces(pieces) => stack = pieces,
+            Stepped::Nothing => return Some(vec![]),
+            Stepped::Refused => return past_budget(nodes, taken_in),
+        }
+    }
+    Some(stack)
+}
+
+/// The leaves `lv` of one member as operation `op` takes them, and their places in the order of the objects.
+/// `crop_region` becomes the region that Crop crops to when the member is the one in front so far.
+/// Gathering the leaves runs the operations inside the member, so this is a function of its own, which is not on
+/// the stack then.
+#[inline(never)]
+fn member_operands(
+    doc: Option<&Document>,
+    op: PathfinderOp,
+    paint: &OwnPaint,
+    mut lv: Vec<Node>,
+    crop_region: &mut Option<Box<Node>>,
+    segments: &mut usize,
+) -> (Vec<Node>, Vec<usize>) {
+    clipped::drop_unfilled(paint, &mut lv);
+    let order = paint.take_order(lv.len());
+    let region = paint.take_crop_region(&lv, &order);
+    if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
+        *crop_region = region.map(Box::new);
+    }
+    (shaped_operand(doc, lv, is_shape_mode(op), segments), order)
+}
+
+/// A visible Pathfinder effect of a group, once the leaves of the members are gathered ([`pathfinder_pieces`]).
+struct PathfinderStep<'a> {
+    doc: Option<&'a Document>,
+    e: &'a Effect,
+    /// The operation of `e`.
+    op: PathfinderOp,
+    /// [`applies_after_paint`] of `e`.
+    after_paint: bool,
+    nodes: &'a SymbolNodes,
+    /// The group has a visible fill of its own.
+    own_fill: bool,
+    /// The look of the area of a compound shape, which has no paint of its own.
+    style_of: &'a dyn Fn(&Node) -> Option<Node>,
+}
+
+/// What a [`PathfinderStep`] leaves of the members.
+enum Stepped {
+    Pieces(Vec<Arc<Node>>),
+    /// The operation leaves no shape.
+    Nothing,
+    /// It is past the budget, or the path operations refuse to combine the shapes.
+    Refused,
+}
+
+impl PathfinderStep<'_> {
+    /// The pieces that the effect makes of `gathered`, the leaves of each of `members` with their places in the
+    /// order of the objects. `taken_in` is set once the effect has taken in the members.
+    #[inline(never)]
+    fn run(
+        &self,
+        members: &[Arc<Node>],
+        gathered: Vec<(Vec<Node>, Vec<usize>)>,
+        paint: &OwnPaint,
+        crop_region: Option<Box<Node>>,
+        taken_in: &mut bool,
+    ) -> Stepped {
+        let Self { doc, e, op, nodes, style_of, .. } = *self;
+        let options = PathfinderEffectOptions::from_params(&e.params);
+        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = gathered.into_iter().unzip();
         let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
-            paint.raise_copies(stack.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
+            paint.raise_copies(members.iter(), &mut all.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>(), nodes);
             paint.take_raised()
         } else {
             vec![]
         };
-        let raised = fitting_raised(all.iter().flatten().chain(&crop_region), raised, nodes);
-        let Some(raised) = raised.filter(|_| closing_edges_fit(op, all.iter().flatten())) else {
-            return past_budget(nodes, taken_in);
-        };
-        taken_in = true;
+        let raised = fitting_raised(all.iter().flatten().chain(crop_region.as_deref()), raised, nodes);
+        let Some(raised) = raised.filter(|_| closing_edges_fit(op, all.iter().flatten())) else { return Stepped::Refused };
+        *taken_in = true;
         // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
         // paint. The other operations take them in the order of the objects, whose effects they keep.
         let by_paint = !ON_SHAPES_ONLY.get() || (op == PathfinderOp::Divide && options.remove_unpainted);
@@ -3976,7 +4046,7 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let front_is_object = crop_region.is_none();
         if op == PathfinderOp::Crop {
             match crop_region {
-                Some(region) => all.push(vec![region]),
+                Some(region) => all.push(vec![*region]),
                 None => put_crop_object_last(&mut all, &orders),
             }
             // A path without points takes no part, so it is not the front object.
@@ -3990,23 +4060,18 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
             remove_member_strokes(&mut all, front);
         }
         let tidy = |path: PathData| tidied(path, &options);
-        if after_paint && front_is_object {
+        if self.after_paint && front_is_object {
             let kept = front.and_then(|i| all.get(i)).map(|lv| filled_front_object(lv, style_of, tidy)).unwrap_or_default();
             if !kept.is_empty() {
-                stack = kept;
-                continue;
+                return Stepped::Pieces(kept);
             }
         }
-        let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
-            return past_budget(nodes, taken_in);
-        };
-        let Some(mut taken) = taken else { return Some(vec![]) };
+        let Ok(taken) = operand_shapes(op, all, front, options.precision) else { return Stepped::Refused };
+        let Some(mut taken) = taken else { return Stepped::Nothing };
         cover_with_white_edges(op, doc, &mut taken.sources);
         let weaves = weaves_of_shapes(op, &raised, by_paint, &taken.shapes, &taken.sources);
-        let Some(faces) = faces_of(doc, e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
-        stack = faces;
+        faces_of(doc, e, op, taken, &weaves, self.own_fill, style_of).map_or(Stepped::Refused, Stepped::Pieces)
     }
-    Some(stack)
 }
 
 /// The traps that Trap effect `e` lays over `members`, for [`pathfinder_pieces`]. Empty when the effect cannot be

@@ -23,7 +23,11 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     // A call that fails on its params leaves the typing in progress.
     switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let targets = target_roots(s, p)?;
-    if targets.roots.is_empty() && see_through_clip_layers(&s.doc()?.doc, &targets.clip_layers, &o, None)?.is_empty() {
+    let doc = &s.doc()?.doc;
+    if targets.roots.is_empty()
+        && (targets.clip_layers.is_empty()
+            || rasterfx::on_deep_stack(doc, || see_through_clip_layers(doc, &targets.clip_layers, &o, None))?.is_empty())
+    {
         return Err(EngineError::Other(SELECT_OBJECTS.into()));
     }
     // The plan is made of the document with the typed text, which the edit applies it to.
@@ -59,12 +63,17 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
-/// report ([`Applied`]).
+/// report ([`Applied`]). Planning draws the art, so that of a document that draws deep runs on a deep stack
+/// ([`rasterfx::on_deep_stack`]).
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
     (o.in_layers, o.whole_effects) = (true, true);
     let mut src = s.doc()?.doc.clone();
     o.target_clip_layers = clip_layers;
-    let clip_layers = flattened_clip_layers(&src, &o.target_clip_layers, &named, &o, None)?;
+    let clip_layers = if o.target_clip_layers.is_empty() {
+        vec![]
+    } else {
+        rasterfx::on_deep_stack(&src, || flattened_clip_layers(&src, &o.target_clip_layers, &named, &o, None))?
+    };
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;
@@ -79,9 +88,14 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     let contours = rasterfx::contour_counts();
     let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (roots, mut opened) = open_knockout_groups(&src, roots, &o)?;
-    let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
-    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
+    // Opening the knockout groups plans their objects too.
+    let open_and_plan = || -> Result<_> {
+        let (roots, opened) = open_knockout_groups(&src, roots.clone(), &o)?;
+        let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
+        let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
+        Ok((roots, opened, planned))
+    };
+    let (roots, mut opened, planned) = rasterfx::on_deep_stack(&src, open_and_plan)?;
     let planning_warnings = |d: &Document, planned: &Plan| {
         let drawn = rasterfx::undecoded_warning(failed)
             .into_iter()
@@ -123,7 +137,9 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &mut opened, &o, &mut expansion)?;
-            let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
+            let art: &Document = d;
+            let plan_here = || plan_placed_sources(art, &roots, &o, true).map(|plan| plan.with_art_of_kept_layers(art, &o));
+            let mut planned = rasterfx::on_deep_stack(art, plan_here)?;
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, applied)?;

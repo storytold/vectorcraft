@@ -8,7 +8,7 @@ use super::{
     Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost,
     roots_in_paint_order, switch_or, targets,
 };
-use crate::cmd::recorded_text;
+use crate::cmd::{rasterfx, recorded_text};
 
 /// The top-level objects among `ids` (or the selection), in paint order: a layer with transparency
 /// of its own is one object ([`flattens_whole`]), other layers stand for their contents, those of
@@ -78,18 +78,34 @@ impl Session {
         o.in_layers = named_ids(p)?.is_some();
         o.prints_overprints = o.preserve_overprints && !o.in_layers;
         let r = with_trim_inner_lobes(trim, || -> Result<FlattenReport> {
-            let (targets, groups, art) = match o.in_layers {
-                true => (target_roots(self, p)?, HashMap::new(), Cow::Borrowed(doc)),
-                false => whole_document(doc, &o),
-            };
-            let mut r = report_targets(&art, targets, &groups, &o)?;
-            // The highlight and its bounds leave out the template layers too.
-            if let Cow::Owned(art) = art {
-                r.prepared.get_or_insert(art);
-            }
-            Ok(r)
+            let named = if o.in_layers { Some(target_roots(self, p)?) } else { None };
+            // Planning draws the art, as Object › Flatten Transparency does, and the objects of the whole
+            // document are found through its symbols.
+            rasterfx::on_deep_stack(doc, || -> Result<FlattenReport> {
+                let (targets, groups, art) = match &named {
+                    Some(targets) => (targets.clone(), HashMap::new(), Cow::Borrowed(doc)),
+                    None => whole_document(doc, &o),
+                };
+                let mut r = report_targets(&art, targets, &groups, &o)?;
+                // The highlight and its bounds leave out the template layers too.
+                if let Cow::Owned(art) = art {
+                    r.prepared.get_or_insert(art);
+                }
+                Ok(r)
+            })
         })?;
         Ok((o, r))
+    }
+
+    /// What `flattener.preview` answers for `report`, which [`Session::flattener_report`] gave for the active
+    /// document with the options `o`: the objects or areas of `highlight`, the counts and the options. The
+    /// objects are measured through their symbols, so those of a document that draws deep are measured on a
+    /// deep stack ([`rasterfx::on_deep_stack`]).
+    pub fn flattener_answer(&self, o: &FlattenOptions, report: &FlattenReport, highlight: Highlight) -> Result<Value> {
+        let doc = &*self.doc()?.doc;
+        let mut out = rasterfx::on_deep_stack(doc, || report.to_json(doc, highlight));
+        out["options"] = serde_json::to_value(o).unwrap_or_default();
+        Ok(out)
     }
 }
 
@@ -101,8 +117,5 @@ pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (o, r) = s.flattener_report(p)?;
     let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
-    let doc = &s.doc()?.doc;
-    let mut out = with_trim_inner_lobes(trim, || r.to_json(doc, h));
-    out["options"] = serde_json::to_value(&o).unwrap_or_default();
-    Ok(out)
+    with_trim_inner_lobes(trim, || s.flattener_answer(&o, &r, h))
 }

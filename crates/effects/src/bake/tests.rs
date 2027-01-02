@@ -4179,8 +4179,10 @@ fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
     (0..levels).fold(leaf, |n, i| Node::group(NodeId(id + i), vec![Arc::new(n)]))
 }
 
-/// Run `f` on a thread with a stack of `bytes`, and give what it returns.
+/// Run `f` on a thread with a stack of `bytes` on Windows, and of three quarters of `bytes` on the other systems,
+/// where the same code takes less (`with_stack` of vectorcraft-testkit-core), and give what it returns.
 fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
+    let bytes = if cfg!(windows) { bytes } else { bytes / 4 * 3 };
     std::thread::scope(|s| {
         let thread = std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap();
         thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))

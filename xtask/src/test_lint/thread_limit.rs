@@ -815,6 +815,35 @@ mod tests {
     }
 
     #[test]
+    fn a_function_inside_one_test_does_not_stand_for_the_helper_that_another_test_calls() {
+        let limited = |before: &str| format!("    {before}\n    let old = TEST_MAX.replace(2);\n    open(&b);\n    TEST_MAX.set(old);\n");
+        let own = "fn open(b: &[u8]) -> D { read(b, 0) }";
+        for import in ["use super::*;", "use crate::import::entry::open;"] {
+            let file = |first: &str, second: &str| {
+                format!("{import}\n#[test]\nfn a() {{\n{}}}\n#[test]\nfn t() {{\n{}}}\n", limited(first), limited(second))
+            };
+            // The line of the call of each test that has no function of its own.
+            for (first, second, lines) in [(own, "", &[13][..]), ("", own, &[6]), (own, own, &[]), ("", "", &[6, 13])] {
+                let found: Vec<_> = hits_in(&file(first, second)).iter().map(|h| h.line).collect();
+                assert_eq!(found, lines, "{import} {first:?} {second:?}");
+            }
+            // A function of a module or a type that the call does not name does not stand for the helper either.
+            for holder in ["mod kit", "impl Kit"] {
+                let beside = format!("{}{holder} {{\n    pub {own}\n}}\n", file(own, ""));
+                assert_eq!(hits_in(&beside).iter().map(|h| h.line).collect::<Vec<_>>(), [13], "{import} {holder}");
+            }
+            // The functions of a test are not in scope in a module that is written in the test.
+            let module = format!("    {own}\n    mod inner {{\n        {import}\n        fn run(b: &[u8]) {{\n{}        }}\n    }}\n", limited(""));
+            let test = format!("#[test]\nfn a() {{\n    {own}\n}}\n#[test]\nfn t() {{\n{module}    inner::run(&b);\n}}\n");
+            assert_eq!(hits_in(&test).iter().map(|h| h.line).collect::<Vec<_>>(), [13], "{import} in a module");
+            // The function is in scope in all of its block, and not after it.
+            let body = format!("{{\n        {own}\n        open(&b);\n    }}\n    open(&b);");
+            let test = format!("{import}\n#[test]\nfn t() {{\n    let old = TEST_MAX.replace(2);\n    {body}\n    TEST_MAX.set(old);\n}}\n");
+            assert_eq!(hits_in(&test).iter().map(|h| h.line).collect::<Vec<_>>(), [9], "{import}");
+        }
+    }
+
+    #[test]
     fn a_change_of_the_import_that_leads_to_a_helper_is_a_change_of_the_hit() {
         let module = |name: &str, call: &str| format!("mod {name} {{\n    pub fn opened(b: &[u8]) -> D {{\n        {call}\n    }}\n}}\n");
         let modules = [module("deep", "open(b)"), module("near", "read(b, 0)")].concat();
