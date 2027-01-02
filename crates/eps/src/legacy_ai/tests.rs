@@ -8682,10 +8682,11 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
 
 /// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
 /// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
-/// pattern gives none, and neither does data on a clear object that is hidden or without such an effect.
+/// pattern gives none, and neither does data on a clear object that is hidden or without such an effect, nor on an
+/// image in a clear group, which the effect leaves out.
 #[test]
 fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in() {
-    for holder in ["none", "none, hidden", "an instance that makes it clear", "a clear instance"] {
+    for holder in ["none", "none, hidden", "a group that holds an image", "an instance that makes it clear", "a clear instance"] {
         for (merged, tiled) in [(true, false), (true, true), (false, false)] {
             let mut doc = noted_resources();
             let back = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
@@ -8694,9 +8695,15 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in(
             if !tiled {
                 front.edit_attrs(|a| a.note = "Cut twice".into());
             }
-            let hidden = holder == "none, hidden";
+            let (hidden, image) = (holder == "none, hidden", holder == "a group that holds an image");
             if hidden || holder == "none" {
                 (front.opacity, front.visible) = (0.0, !hidden);
+            } else if image {
+                let xf = Affine::translate((20.0, 20.0));
+                let im = ImageObject { key: "front".into(), width: 20, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+                front.kind = NodeKind::Image(Box::new(im));
+                front = Node::group(doc.alloc_id(), vec![Arc::new(front)]);
+                front.opacity = 0.0;
             } else {
                 let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(front)]));
                 doc.symbols.push(Symbol { name: "Front".into(), art, dynamic: true });
@@ -8712,7 +8719,7 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in(
             if merged {
                 group.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
             }
-            assert_eq!(data_warned(doc, group), merged && !tiled && !hidden, "holder: {holder}, merged: {merged}, tiled: {tiled}");
+            assert_eq!(data_warned(doc, group), merged && !tiled && !hidden && !image, "holder: {holder}, merged: {merged}, tiled: {tiled}");
         }
     }
 }

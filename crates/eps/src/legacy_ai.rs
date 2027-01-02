@@ -2503,9 +2503,10 @@ impl WrittenObjects<'_> {
         while let Some((n, around, root)) = self.left.pop() {
             // Ruler guides are kept in the document's native copy only.
             // A Pathfinder operation takes in no hidden objects and no images.
-            let clear_used = around.clear_used && (n.visible || root) && !matches!(n.kind, NodeKind::Image(_));
-            let left_out = LeftOut { hidden: !root && (around.clear || !around.with_hidden), clear: !clear_used };
-            if n.is_ruler_guide() || left_out.has(&n) {
+            let taken_in = (n.visible || root) && !matches!(n.kind, NodeKind::Image(_));
+            let clear_used = around.clear_used && taken_in;
+            let left_out = LeftOut { hidden: !root && !around.with_hidden, clear: !clear_used };
+            if n.is_ruler_guide() || left_out.has(&n) || (around.clear && !taken_in) {
                 continue;
             }
             if wants(&n) || lends_outline(&n, &wants) {
