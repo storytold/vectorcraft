@@ -51,9 +51,11 @@ enum Model {
 struct Opened {
     panel: SharedPanel,
     installer: Arc<dyn Installer>,
-    /// The sources were being updated at the last [`Opened::list_changed`].
+    /// The panel's font list at the last [`Opened::list_read`], as [`FontsPanel::index_revision`] counts them.
+    revision: u64,
+    /// The sources were being updated at the last [`Opened::list_read`].
     updating: bool,
-    /// The sources the person had added then, while Font Sources was open.
+    /// The sources the person had added at the last [`Opened::list_changed`], while Font Sources was open.
     added: Option<Vec<String>>,
     /// An update of the sources ended while Font Sources was closed. The panel is kept until Font Sources opens and
     /// shows how it ended: only the panel has the reasons why sources could not be downloaded.
@@ -63,23 +65,38 @@ struct Opened {
 impl Opened {
     /// Opens a panel over `installer` and its font list, with the `settings` it had when it last closed.
     fn new(installer: Arc<dyn Installer>, index: Result<Index, String>, settings: &FontsPanelSettings) -> Self {
-        let panel = Arc::new(Mutex::new(panel(installer.clone(), index, settings)));
-        Opened { panel, installer, updating: false, added: None, unseen_update: false }
+        let panel = panel(installer.clone(), index, settings);
+        let revision = panel.index_revision();
+        Opened { panel: Arc::new(Mutex::new(panel)), installer, revision, updating: false, added: None, unseen_update: false }
     }
 
-    /// Whether an update of the sources ended, or a source was added or removed, since the last call. `sources` says
-    /// that Font Sources is open: only there are sources added and removed. An update that ended while neither the
-    /// panel nor Font Sources showed ends here.
-    fn list_changed(&mut self, sources: bool) -> bool {
-        let (began, applied, updating) = {
-            let mut panel = lock(&self.panel);
-            (panel.fetching_sources(), panel.poll_sources(), panel.fetching_sources())
-        };
+    /// Whether the panel's font list was replaced or an update of the sources ended since the last call. `began` says that
+    /// the sources were being updated before the panel last took up the end of its work, and `updating` that they are now.
+    /// `revision` is that of the font list it has now. It differs from the last one also when the panel's view or Font
+    /// Sources took up the end of a read, which a later look at the running work does not show.
+    fn list_read(&mut self, began: bool, updating: bool, revision: u64) -> bool {
+        let replaced = std::mem::replace(&mut self.revision, revision) != revision;
         let updated = (std::mem::replace(&mut self.updating, updating) || began) && !updating;
-        self.unseen_update = !sources && (self.unseen_update || updated);
+        self.unseen_update |= updated;
+        replaced || updated
+    }
+
+    /// Whether the panel's font list was replaced, an update of the sources ended, or a source was added or removed, since
+    /// the last call, or since the panel's view reported it ([`show`]). `sources` says that Font Sources is open: only
+    /// there are sources added and removed. A read or an update that ended while neither the panel nor Font Sources showed
+    /// ends here.
+    fn list_changed(&mut self, sources: bool) -> bool {
+        let (began, updating, revision) = {
+            let mut panel = lock(&self.panel);
+            let began = panel.fetching_sources();
+            panel.poll_sources();
+            (began, panel.fetching_sources(), panel.index_revision())
+        };
+        let read = self.list_read(began, updating, revision);
+        self.unseen_update &= !sources;
         let added = sources.then(|| self.installer.user_sources().into_iter().map(|source| source.url).collect::<Vec<_>>());
         let before = std::mem::replace(&mut self.added, added);
-        applied || updated || before.is_some() && self.added.is_some() && before != self.added
+        read || before.is_some() && self.added.is_some() && before != self.added
     }
 }
 
@@ -209,15 +226,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut panel = lock(&panel);
     panel.set_selected_text(selected.as_deref());
     // The panel stops being busy in the frame that shows how an install ended.
-    let before = panel.is_busy();
+    let (before, began) = (panel.is_busy(), panel.fetching_sources());
     let applied = FontsPanelView::new(&mut panel).show(ui).apply;
     let busy = panel.is_busy();
+    let (updating, revision) = (panel.fetching_sources(), panel.index_revision());
     let settings = panel.settings().clone();
     drop(panel);
     app.fonts_panel.worked |= before || busy;
-    if before && !busy {
-        // The view takes up the end of a read of the sources itself, so the next tick does not see it.
+    if let Model::Open(open) = &mut app.fonts_panel.model
+        && open.list_read(began, updating, revision)
+    {
         app.font_downloads.list_changed();
+        ui.ctx().request_repaint();
     }
     if app.ui.fonts_panel != settings {
         app.ui.fonts_panel = settings;
