@@ -4640,7 +4640,8 @@ mod tests {
                 let (art, shadow) = (paint(covered), mirrored(paint(shadow)));
                 let full = over(art, shadow);
                 let left = super::under(full, art);
-                assert!(left.0.iter().all(|v| *v <= left.1), "{left:?} under {art:?}");
+                let ([r, g, b], coverage) = left;
+                assert!(r.max(g).max(b) <= coverage, "{left:?} under {art:?}");
                 assert!(!differs(over(art, left), full, 2), "{art:?} over {left:?}, which should give {full:?}");
                 if covered <= 128 {
                     assert!(!differs(left, shadow, 3), "{left:?} in place of {shadow:?} under {art:?}");
