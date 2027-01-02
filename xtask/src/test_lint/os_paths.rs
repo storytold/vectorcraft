@@ -385,9 +385,21 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// The bodies of the branches that a `cfg!` keeps from running in a test build for `target`, each from its `{` to
-/// its `}`.
-pub(super) fn excluded_branches(file: &File, target: &Target) -> Vec<(usize, usize)> {
-    windows_branches(file, true, target).0
+/// its `}`, and the `{` of those that it makes sure to run.
+pub(super) fn cfg_branches(file: &File, target: &Target) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let (excluded, branches) = windows_branches(file, true, target);
+    (excluded, branches.into_iter().filter(|branch| branch.taken).map(|branch| branch.body).collect())
+}
+
+/// The items of the tuple or the array that is the whole of `from..to`, else none.
+pub(super) fn listed_items(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    let start = skip_ws(m, from).min(to);
+    let end = start + m[start..to].trim_ascii_end().len();
+    if m[start..end].starts_with(b"[") && matching(m, start) == Some(end - 1) {
+        split_args(m, start + 1, end - 1)
+    } else {
+        tuple_elements(m, from, to)
+    }
 }
 
 /// Excluded branch bodies and the dependencies of every branch, for one target and build mode.
@@ -1510,9 +1522,18 @@ impl Source<'_> {
     }
 
     /// The texts of an `assert_eq!` or `assert_ne!` with the operands `args` that one operand has from [`SHARED`]
-    /// while the other has, or can have, the text of a path or of a reply without it.
+    /// while the other has, or can have, the text of a path or of a reply without it. Two tuples or arrays that are
+    /// written out are compared item by item.
     fn one_side<'a>(&self, chains: &'a [Chain], args: &[(usize, usize)]) -> Vec<&'a Value> {
         let &[left, right] = args else { return vec![] };
+        let items = |(from, to): (usize, usize)| {
+            let start = from + self.m[from..to].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
+            listed_items(&self.m, (if self.m[start..to].starts_with(b"vec!") { start + 4 } else { start }, to))
+        };
+        let (of_left, of_right) = (items(left), items(right));
+        if !of_left.is_empty() && of_left.len() == of_right.len() {
+            return of_left.into_iter().zip(of_right).flat_map(|(left, right)| self.one_side(chains, &[left, right])).collect();
+        }
         let compared =
             |(from, to): (usize, usize)| chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).collect::<Vec<_>>();
         let (in_left, in_right) = (compared(left), compared(right));
@@ -2385,6 +2406,14 @@ use nested::STEM;
         }
         for list in [format!("[portable_path(&p), {raw}]"), format!("&[{raw}, portable_path(&p)]"), format!("vec![{raw}, portable_path(&p)]")] {
             assert_eq!(in_test(&format!("assert_eq!({list}, want.map(portable_path));")), [(3, "path-text")], "{list}");
+        }
+        for (left, right, hits) in [
+            (format!("[portable_path(&p), {raw}]"), "[portable_path(&q), r.to_string_lossy().into_owned()]", vec![]),
+            (format!("(portable_path(&p), {raw})"), "(portable_path(&q), reply[\"name\"].as_str().unwrap())", vec![]),
+            (format!("vec![{raw}, portable_path(&p)]"), "&[portable_path(&q), portable_path(&r)]", vec![(3, "path-text")]),
+            (format!("({raw}, 3)"), "(portable_path(&q), 3)", vec![(3, "path-text")]),
+        ] {
+            assert_eq!(in_test(&format!("assert_eq!({left}, {right});")), hits, "{left}, {right}");
         }
         let branches = |one: &str, other: &str| in_test(&format!("assert_eq!(if web {{ {one} }} else {{ {other} }}, portable_path(&r));"));
         assert_eq!(branches("portable_path(&p)", raw), [(3, "path-text")], "one branch");

@@ -16,11 +16,11 @@
 use std::collections::BTreeSet;
 
 use super::flow::{Callable, callables};
-use super::os_paths::{excluded_branches, grouping_paren};
+use super::os_paths::{cfg_branches, grouping_paren, listed_items};
 use super::{
     File, Hit, Rule, Target, WINDOWS_TARGET, annotation_start, assignment_reaches, blank, block_close, calls_at, cfg_spans_of, cfg_value_in_build,
     conditional_body, contains, enclosing_open, guard_arg_count, in_regions, is_assert_macro, is_assignment, is_ident, let_binding, macro_calls,
-    matching, skip_turbofish, skip_ws, split_args, statement_end, statement_start, tuple_elements, words,
+    matching, skip_turbofish, skip_ws, statement_end, statement_start, words,
 };
 
 /// What reads the access list of a file.
@@ -69,7 +69,8 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let span = if file.m.get(from) == Some(&b'{') { (from + 1, to) } else { (from, to + 1) };
         blank(&mut src, span.0, span.1);
     }
-    for (open, close) in excluded_branches(file, target) {
+    let (excluded, known) = cfg_branches(file, target);
+    for (open, close) in excluded {
         blank(&mut src, open + 1, close);
     }
     let src = String::from_utf8_lossy(&src);
@@ -84,7 +85,8 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         |own: &&Callable| own.scope.is_none() && in_regions(&file.regions, own.body.0) && !file.tests.iter().any(|test| test.open == own.body.0);
     let helpers: Vec<&Callable> = all.iter().filter(is_helper).collect();
     let named = |is: &dyn Fn(&Callable) -> bool| helpers.iter().filter(|own| is(own)).map(|own| own.name.as_str()).collect::<BTreeSet<_>>();
-    let readers = named(&|own| gives_text(m, own) && has(own.body, READS));
+    // A function that protects the file and reads its list gives a protected one.
+    let readers = named(&|own| gives_text(m, own) && has(own.body, READS) && !has(own.body, PROTECTS));
     let protecting = named(&|own| has(own.body, PROTECTS));
     let mut hits = vec![];
     for test in &file.tests {
@@ -93,7 +95,7 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         if reads.is_empty() {
             continue;
         }
-        let lists = lists(m, (test.open, test.close), &reads);
+        let lists = lists(m, (test.open, test.close), &reads, &known);
         let protects = |part: &(usize, usize)| has(*part, PROTECTS) || !calls_of(m, *part, &protecting).is_empty();
         let is_open = |read: usize| !parts_that_run(m, &all, (test.open, read)).iter().any(protects);
         for call in macro_calls(m, test.open, test.close).into_iter().filter(|call| is_assert_macro(&call.name)) {
@@ -105,7 +107,7 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             }
             // Where the test reads the lists that the assertion compares.
             let direct = reads.iter().copied().filter(|&at| from <= at && at < to);
-            let through = lists.iter().flat_map(|&list| list_uses(m, list, (from, to)).map(move |at| read_at(m, list, at)));
+            let through = lists.iter().flat_map(|&list| list_uses(m, list, (from, to), &known).map(move |at| read_at(m, list, at)));
             if direct.chain(through).any(|at| is_open(last_run(m, &all, at, to))) {
                 let note = format!("{}! compares an access list that can hold entries of the folder", call.name);
                 hits.push(file.hit(call.at, Rule::InheritedAccess, &test.name, note));
@@ -192,15 +194,20 @@ fn is_whole(m: &[u8], at: usize) -> bool {
 
 /// The uses of a whole list in `from..to` through the local of `list`, up to the assignment that gives the local
 /// another value. One that may not run, as under a condition, leaves the list in it, and so does one that makes
-/// the value from the local itself.
-fn list_uses<'a>(m: &'a [u8], List { name, since, .. }: List<'a>, (from, to): (usize, usize)) -> impl Iterator<Item = usize> + 'a {
+/// the value from the local itself. The blocks at `known` run for sure.
+fn list_uses<'a>(
+    m: &'a [u8],
+    List { name, since, .. }: List<'a>,
+    (from, to): (usize, usize),
+    known: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
     let bound = move |at: usize| let_binding(m, name.as_bytes(), at);
     // For an assignment, the binding is already in scope at the source of the value.
     let binding = words(m, b"let", since, since + 3).first().copied().or_else(|| bound(since));
     let named = move |from: usize| words(m, name.as_bytes(), from, to).into_iter().filter(move |&at| bound(at) == binding);
     let replaces = |&(_, eq, end): &(usize, usize, usize)| words(m, name.as_bytes(), eq, end).is_empty();
     let writes: Vec<_> = named(since + 1).filter_map(|at| assignment(m, at)).filter(replaces).map(|(start, _, end)| (start, end)).collect();
-    let is_replaced = move |at: usize| writes.iter().any(|&(start, end)| end <= at && assignment_reaches(m, start, at, &[]));
+    let is_replaced = move |at: usize| writes.iter().any(|&(start, end)| end <= at && assignment_reaches(m, start, at, known));
     named(from.max(since + 1)).filter(move |&at| is_whole(m, at) && !is_replaced(at))
 }
 
@@ -219,17 +226,6 @@ fn read_at(m: &[u8], list: List, at: usize) -> usize {
     if m.get(skip_ws(m, at + list.name.len())) == Some(&b'(') { at } else { list.read }
 }
 
-/// The items of the tuple or the array that is the whole of `from..to`, else none.
-fn items(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
-    let start = skip_ws(m, from).min(to);
-    let end = start + m[start..to].trim_ascii_end().len();
-    if m[start..end].starts_with(b"[") && matching(m, start) == Some(end - 1) {
-        split_args(m, start + 1, end - 1)
-    } else {
-        tuple_elements(m, from, to)
-    }
-}
-
 /// The part of the pattern in `from..eq` that gets the value at `at` after the `=` at `eq`, and where the value of
 /// that part starts: `own` and `access(&path)` in `let (own, size) = (access(&path), 3)`. It is the whole pattern
 /// when its parts do not match those of the value, and `None` when a `..` leaves the value out.
@@ -241,7 +237,7 @@ fn target_of(m: &[u8], (from, eq): (usize, usize), at: usize) -> Option<((usize,
     let body = of_let.filter(|&at| from < at).and_then(|_| conditional_body(m, eq + 1));
     let mut value = (eq + 1, body.unwrap_or_else(|| statement_end(m, eq + 1).min(block_close(m, from))));
     loop {
-        let (targets, values) = (items(m, names), items(m, value));
+        let (targets, values) = (listed_items(m, names), listed_items(m, value));
         let Some(own) = values.iter().position(|&(from, to)| from <= at && at < to) else { break };
         let after = values.len() - own;
         names = match targets.iter().position(|&(from, to)| m[from..to].trim_ascii() == b"..") {
@@ -258,7 +254,7 @@ fn target_of(m: &[u8], (from, eq): (usize, usize), at: usize) -> Option<((usize,
 
 /// The locals that hold a list in the span: the names before the `=` of a statement with one of the calls
 /// `reads`, and those that get the value of such a local.
-fn lists<'a>(m: &'a [u8], (open, close): (usize, usize), reads: &[usize]) -> BTreeSet<List<'a>> {
+fn lists<'a>(m: &'a [u8], (open, close): (usize, usize), reads: &[usize], known: &[usize]) -> BTreeSet<List<'a>> {
     let mut found = BTreeSet::new();
     // Each place that gives a list, and where the test reads that list.
     let mut uses: Vec<(usize, usize)> = reads.iter().map(|&at| (at, at)).collect();
@@ -276,7 +272,7 @@ fn lists<'a>(m: &'a [u8], (open, close): (usize, usize), reads: &[usize]) -> BTr
         for name in names.filter(|name| name.starts_with(|c: char| c.is_ascii_lowercase()) && !matches!(*name, "mut" | "ref")) {
             let list = List { name, since, read };
             if found.insert(list) {
-                uses.extend(list_uses(m, list, (at + 1, close)).map(|at| (at, read_at(m, list, at))));
+                uses.extend(list_uses(m, list, (at + 1, close), known).map(|at| (at, read_at(m, list, at))));
             }
         }
     }
@@ -366,6 +362,7 @@ mod tests {
             "        fn protect(path: &Path) {\n            make_private(path);\n        }\n        protect(&path);\n        assert_eq!(access(&path), before);",
             "        if cfg!(windows) {\n            make_private(&path);\n        }\n        assert_eq!(access(&path), before);",
             "        if cfg!(unix) {\n            assert_eq!(access(&path), before);\n        }",
+            "        fn private_list(path: &Path) -> String {\n            set_list(path, \"D:P(A;;FA;;;OW)\");\n            shown(Command::new(\"icacls\").arg(path))\n        }\n        let own = private_list(&path);\n        assert_eq!(own, before);",
             // A closure reads the list where the test calls it.
             "        let read = || access(&path);\n        make_private(&path);\n        assert_eq!(read(), before);",
             "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        make_private(&path);\n        read();\n        assert_eq!(own, before);",
@@ -403,6 +400,7 @@ mod tests {
             ("let mut own = access(&path); let kept = own; own = String::new(); assert_eq!(kept, before);", 1),
             ("let mut own = access(&path); if web { own = String::new(); } assert_eq!(own, before);", 1),
             ("let mut own = access(&path); own = own.trim().to_owned(); assert_eq!(own, before);", 1),
+            ("let mut own = access(&path); if cfg!(windows) { own = String::new(); } assert_eq!(own, String::new());", 0),
             ("let mut own = access(&path); own = { own.trim().to_owned() }; assert_eq!(own, before);", 1),
             ("let mut own = access(&path); make_private(&path); own = access(&path); assert_eq!(own, before);", 0),
             ("let mut own = access(&path); assert_eq!(own, before); own = String::new();", 1),
