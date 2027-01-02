@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group (in isolation mode the outermost such group inside the isolated object, or else the object), for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group (in isolation mode the outermost such group inside the isolated object, or else the object), for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects and those on a template layer are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
             slices_targeted,
             release
         ),
