@@ -139,9 +139,11 @@ fn a_mirrored_copy_keeps_its_direction_where_it_shows() {
 #[test]
 fn copies_that_one_path_cannot_paint_are_separate_objects() {
     let apart = "M0 0h20v20h-20zM30 0v10h10v-10z";
+    let between = "M0 0h40v10h-30v30h-10zM20 20v10h10v-10z";
     let outside = || stroke(|s| s.align = StrokeAlign::Outside);
     for (what, d, item, separate) in [
         ("a figure eight", EIGHT, fill(), true),
+        ("a square between the legs of an L that winds the other way", between, fill(), true),
         ("squares that wind opposite ways", apart, fill(), true),
         ("a stroke inside the path", SQUARE, inside(|_| {}), true),
         ("a stroke outside the path", SQUARE, outside(), true),

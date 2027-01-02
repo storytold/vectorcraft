@@ -2193,7 +2193,7 @@ fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
 }
 
 /// Which objects' raster effects become images.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     /// Every raster effect (PDF).
     All,
@@ -3483,8 +3483,7 @@ fn reserve_stage_images(
     if let Some(group) = placed.as_ref().filter(|g| below_only(g)) {
         return reserve_stage_members(out, group, copies, spot_plates, budget);
     }
-    // An SVG keeps some of these effects as filters and needs fewer images.
-    let framed = || staged_with_frame(out, n, Which::All, budget.mixing);
+    let framed = || imaged(n, budget.which) && staged_with_frame(out, n, budget.which, budget.mixing);
     if placed.is_some() || framed() || (stage_own && effects::rasterize_stage(n).is_some()) {
         // Each painted stage makes at least one placement and one image.
         if copies > budget.images.min(budget.placements) {
@@ -7638,6 +7637,39 @@ mod tests {
             full.images - budget.images
         });
         assert_eq!(taken, [0, 1, 1]);
+    }
+
+    /// The painted frame of type holds an image that moves, and a stroke of the type has a shadow whose white
+    /// background would cover the frame. PDF has one image more for the type with its frame. SVG keeps the shadow
+    /// as a filter, and the limit on images counts only the image of the frame.
+    #[test]
+    fn framed_type_reserves_the_image_of_a_shadow_only_where_the_file_has_one() {
+        use super::Which;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.raster_effects.background = vectorcraft_doc::Background::White;
+        let mut text = doc.node(id).unwrap().clone();
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        text.appearance.set_stroke(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let shadow = json!({"mode": "normal", "x": 7, "y": 7, "blur": 0, "opacity": 100});
+        text.appearance.stroke_mut().unwrap().effects.push(effect("stylize.dropShadow", shadow));
+        let mut frame = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        frame.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 5}))];
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(frame));
+        let taken = [Which::All, Which::Pixel { cmyk: false, filters: true }].map(|which| {
+            let full = super::FlattenReport::new(which, &doc).live_raster;
+            let mut budget = full;
+            super::reserve_stage_images(&doc, &text, 1, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [2, 1]);
     }
 
     /// A see-through Rasterize image of ink amounts takes a second image for its opacity mask, and one in a

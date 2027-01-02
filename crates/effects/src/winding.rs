@@ -6,7 +6,8 @@
 
 use std::f64::consts::{PI, TAU};
 
-use craft_geom::{ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
+use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_area, try_boolean};
 
 /// The most pairs of subpaths whose boxes [`winds_both_ways`] compares.
 const MAX_PAIRS: usize = 1_000_000;
@@ -19,9 +20,9 @@ const CHORDS: u32 = 4;
 const SAME_POINT: f64 = 1e-6;
 
 /// Do parts of what `path` fills wind opposite ways? They do in a subpath that crosses itself like a figure
-/// eight, and where a subpath that winds against the largest one lies in none that winds like the largest. A
-/// hole lies in the shape around it, so it is no such part. Subpaths are compared by their boxes, and the
-/// answer is no for more than [`MAX_PAIRS`] pairs of them.
+/// eight, and where a subpath that winds against the largest one leaves the area of those that wind like the
+/// largest. A hole lies in the shape around it, so it is no such part. The boxes of the subpaths tell for
+/// most of them, and [`leaves`] for the others. The answer is no for more than [`MAX_PAIRS`] pairs of subpaths.
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
     let mut areas = Vec::with_capacity(path.subpaths.len());
     for sp in &path.subpaths {
@@ -32,17 +33,36 @@ pub(crate) fn winds_both_ways(path: &PathData) -> bool {
         areas.push(area);
     }
     let largest = areas.iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-    let boxes = |way: f64| -> Vec<Rect> {
+    let wound = |way: f64| -> Vec<SubPath> {
         let wound = path.subpaths.iter().zip(&areas).filter(|(_, area)| **area * way > 0.0);
-        wound.filter_map(|(sp, _)| PathData::single(sp.clone()).bounds()).collect()
+        wound.map(|(sp, _)| sp.clone()).collect()
     };
-    let against = boxes(-largest.signum());
+    let against = wound(-largest.signum());
     if against.is_empty() {
         return false;
     }
-    let around = boxes(largest.signum());
-    let lies_in_one = |hole: &Rect| around.iter().any(|shape| shape.inflate(SAME_POINT, SAME_POINT).contains_rect(*hole));
-    against.len().saturating_mul(around.len()) <= MAX_PAIRS && !against.iter().all(lies_in_one)
+    let around = wound(largest.signum());
+    if against.len().saturating_mul(around.len()) > MAX_PAIRS {
+        return false;
+    }
+    let boxes = |parts: &[SubPath]| -> Vec<Rect> { parts.iter().filter_map(|sp| PathData::single(sp.clone()).bounds()).collect() };
+    let shapes = boxes(&around);
+    let lies_in_one = |hole: &Rect| shapes.iter().any(|shape| shape.inflate(SAME_POINT, SAME_POINT).contains_rect(*hole));
+    !boxes(&against).iter().all(lies_in_one) || leaves(against, around)
+}
+
+/// Does a part of the area of the subpaths `holes` lie outside the area of the subpaths `shapes`? Open
+/// subpaths are closed by a line. The answer is no for a part as thin as the error of path operations, and for
+/// subpaths that are too complex for these.
+fn leaves(holes: Vec<SubPath>, shapes: Vec<SubPath>) -> bool {
+    let closed = |mut parts: Vec<SubPath>| {
+        parts.iter_mut().for_each(|sp| sp.closed = true);
+        PathData::new(parts)
+    };
+    let (holes, shapes) = (closed(holes), closed(shapes));
+    let rule = FillRule::NonZero;
+    let outside = try_boolean(&holes, rule, &shapes, rule, BoolOp::Difference, DEFAULT_PRECISION);
+    outside.and_then(|outside| try_area(&outside, rule)).is_ok_and(|area| area > DEFAULT_PRECISION * holes.length())
 }
 
 /// Turn around every other copy in `path`, which holds copies of `each` subpaths one after another: the
@@ -121,6 +141,11 @@ mod tests {
             ("a hole in a square", "M0 0h20v20h-20zM5 5v10h10v-10z"),
             ("a hole that shares a corner with its square", "M0 0h20v20h-20zM0 0v10h10v-10z"),
             ("an island in a hole", "M0 0h40v40h-40zM5 5v30h30v-30zM10 10h20v20h-20z"),
+            ("a hole in one leg of an L", "M0 0h40v10h-30v30h-10zM2 12v5h5v-5z"),
+            (
+                "a round hole in a circle",
+                "M0 10C0 4.5 4.5 0 10 0S20 4.5 20 10S15.5 20 10 20S0 15.5 0 10zM5 10C5 12.8 7.2 15 10 15S15 12.8 15 10S12.8 5 10 5S5 7.2 5 10z",
+            ),
             ("two squares that wind alike", "M0 0h20v20h-20zM30 0h10v10h-10z"),
             ("a square beside a line and a point", "M0 0h20v20h-20zM30 0h10M50 0z"),
         ] {
@@ -140,6 +165,8 @@ mod tests {
             ("an open curve that its closing line crosses", "M0 0C10 -20 20 -20 30 0C40 20 50 20 60 0"),
             ("two squares that wind opposite ways", "M0 0h20v20h-20zM30 0v10h10v-10z"),
             ("a hole that leaves its square", "M0 0h20v20h-20zM10 5v10h20v-10z"),
+            ("a square between the legs of an L", "M0 0h40v10h-30v30h-10zM20 20v10h10v-10z"),
+            ("a hole that leaves a leg of an L", "M0 0h40v10h-30v30h-10zM5 15v10h10v-10z"),
             ("a figure eight beside a square", "M0 0h90v90h-90zM100 0L120 20V0L100 20Z"),
         ] {
             let path = path(d);
