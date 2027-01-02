@@ -313,15 +313,17 @@ fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>>
 }
 
 /// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]), whose
-/// file gives it no composer, so that it is set in the Every-line one: takes the Single-line
-/// Composer when that finds more of those breaks, at least half of them, so that the lines an edit
-/// doesn't reach stay where they are. Whether it did. Its wrap objects and fonts must be settled.
-/// Type with right-to-left text or a Mojikumi set of its own is left as it is, as vertical type is:
-/// it doesn't keep its file's lines.
+/// file doesn't tell how its composers break lines, so that they are Every-line ones: each paragraph takes
+/// the Single-line Composer of its own form (Standard or Middle Eastern & South Asian) when that finds
+/// more of those breaks, at least half of them, so that the lines an edit doesn't reach stay where
+/// they are. Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left
+/// text or a Mojikumi set of its own is left as it is, as vertical type is: it doesn't keep its
+/// file's lines.
 pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
     let Some(lines) = t.source_lines_in_use().filter(|lines| lines.composer_unset) else { return false };
-    if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
+    let every_line = |p: &vectorcraft_doc::ParaStyle| matches!(p.composer, Composer::EveryLine | Composer::StandardEveryLine);
+    if t.para_styles().any(|p| !every_line(p) || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
         || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
     {
         return false;
@@ -345,21 +347,22 @@ pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
         return false;
     }
     // The room a kept line may run past, since the fonts are as much wider here ([`super::flow`]).
-    let mut probe = t.clone();
+    let mut probe = TextObject { source_lines: None, ..t.clone() };
     let TextKind::Area { frame } = &probe.kind else { return false };
     let slack = frame.bounds().map_or(0.0, |b| b.width()) / probe.area.columns.max(1) as f64 * super::flow::SOURCE_LINE_OVERRUN / 2.0;
     probe.edit_paras(None, |p| p.right_indent -= slack);
-    let found = |composer| {
-        let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
+    let mut found = |single_line| {
+        probe.edit_paras(None, |p| p.composer = p.composer.with_breaking(single_line));
+        let laid = layout_with(db, &probe, &object_options(&probe, false));
         let ends: Vec<usize> = laid.lines.iter().map(|l| l.end).collect();
         wraps_of(&ends).unwrap_or_default().iter().filter(|end| wraps.binary_search(end).is_ok()).count()
     };
-    let single = found(Composer::SingleLine);
-    if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {
+    let single = found(true);
+    if single * 2 < wraps.len() || single <= found(false) {
         return false;
     }
     let (ends, hyphens) = (lines.ends.clone(), lines.hyphens.clone());
-    t.edit_paras(None, |p| p.composer = Composer::SingleLine);
+    t.edit_paras(None, |p| p.composer = p.composer.with_breaking(true));
     t.keep_source_lines(ends, hyphens);
     true
 }

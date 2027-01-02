@@ -54,6 +54,31 @@ fn standard_composers_set_indic_text_glyph_by_glyph() {
     }
 }
 
+/// The characters a Standard composer can set another way: those of the scripts it leaves unshaped, and
+/// right-to-left ones, digits and direction marks too.
+#[test]
+fn standard_composers_differ_in_unshaped_and_right_to_left_text() {
+    for (c, differs) in [
+        ('क', true),
+        ('\u{94D}', true),
+        ('א', true),
+        ('ع', true),
+        ('\u{661}', true),
+        ('\u{202B}', true),
+        ('A', false),
+        ('é', false),
+        ('\u{301}', false),
+        ('(', false),
+        ('1', false),
+        ('Ж', false),
+        ('ไ', false),
+        ('漢', false),
+        ('한', false),
+    ] {
+        assert_eq!(standard_composer_differs(c), differs, "{c:?}");
+    }
+}
+
 /// The composer is per paragraph: of two paragraphs of the same text, each is shaped by its own.
 #[test]
 fn each_paragraph_follows_its_own_composer() {

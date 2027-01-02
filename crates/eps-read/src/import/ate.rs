@@ -134,6 +134,14 @@ impl Val {
         }
     }
 
+    /// The number 0, 1 or 2 of a setting with three values.
+    fn choice(&self) -> Option<u8> {
+        match self {
+            Val::Num(v) if *v == 0.0 || *v == 1.0 || *v == 2.0 => Some(*v as u8),
+            _ => None,
+        }
+    }
+
     fn str(&self) -> Option<&str> {
         match self {
             Val::Str(s) => Some(s),
@@ -632,6 +640,9 @@ struct Para {
     /// Key 29: the Every-line Composer when true, the Single-line Composer when false. `None`: the
     /// default.
     every_line: Option<bool>,
+    /// Key 35, the composer's engine, is 0: a Standard composer. 1, which is the Middle Eastern & South
+    /// Asian composers, another number or no key that can be read is not.
+    standard: bool,
     /// Key 28: the Mojikumi set, `/nil` for None, else the index of one of the document's sets
     /// ([`Texts::mojikumi_sets`]). `None`: the default.
     mojikumi: Option<Mojikumi>,
@@ -1251,7 +1262,9 @@ impl Texts {
                 let mut attrs = para_style(&para, own_scale).style_attrs();
                 let set = set_by(sheet, &self.para_sheets, MAX_SHEETS_BASED_ON + 1, "5", based_on_para);
                 if name != NORMAL_PARA_STYLE {
-                    let sets = |keys: &[&str]| keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some()));
+                    let sets = |keys: &[&str]| {
+                        keys.iter().any(|key| set.iter().any(|features| features.get(key).is_some_and(|value| sets_para_attr(key, value))))
+                    };
                     // VectorCraft can write key 20 alone to preserve Normal's alignment in either direction.
                     let turned = matches!(para.single_word, Some(0 | 1)) && para.rtl != normal.rtl;
                     let options = sets(&["7", "17", "18", "19"]) || single_word(&para) != single_word(&normal);
@@ -1688,12 +1701,7 @@ impl Texts {
         // The East Asian settings: the first value along the chain that can be read, so one that
         // can't be read takes the paragraph style's.
         let levels = || chain.iter().copied().chain(std::iter::once(&self.para_defaults));
-        let choice = |k: &str| {
-            levels().find_map(|s| match s.get(k) {
-                Some(Val::Num(v)) if *v == 0.0 || *v == 1.0 || *v == 2.0 => Some(*v as u8),
-                _ => None,
-            })
-        };
+        let choice = |k: &str| levels().find_map(|s| s.get(k).and_then(Val::choice));
         let flag = |k: &str| levels().find_map(|s| s.get(k).and_then(Val::flag));
         // A set key's value: `/nil` gives `none`, an index one of `sets` (`None` inside for a set
         // VectorCraft doesn't have); `None` for a value that can't be read.
@@ -1732,6 +1740,7 @@ impl Texts {
             roman_hanging: flag("21") == Some(true),
             kurikaeshi: flag("26") == Some(true),
             every_line: flag("29"),
+            standard: levels().find_map(|s| s.get("35").and_then(Val::num)) == Some(0.0),
             justify: pick("0").and_then(Val::num).map_or(0, |v| v.clamp(0.0, 6.0) as u8),
             rtl: pick("33").and_then(Val::num) == Some(1.0),
             first_indent: num("1"),
@@ -3713,10 +3722,9 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         bunri_kinshi: p.bunri_kinshi,
         roman_hanging: p.roman_hanging,
         kurikaeshi_moji_shori: p.kurikaeshi,
-        composer: match p.every_line {
-            Some(true) => Composer::EveryLine,
-            Some(false) => Composer::SingleLine,
-            None => Composer::default(),
+        composer: {
+            let form = if p.standard { Composer::StandardEveryLine } else { Composer::EveryLine };
+            form.with_breaking(p.every_line == Some(false))
         },
         mojikumi: p.mojikumi.unwrap_or_default(),
         ..ParaStyle::default()
@@ -3847,11 +3855,22 @@ const PARA_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["24"], &["burasagari"]),
     (&["25"], &["kinsoku_type"]),
     (&["26"], &["kurikaeshi_moji_shori"]),
-    (&["29"], &["composer"]),
+    (&["29", "35"], &["composer"]),
     (&["27"], &["kinsoku", "kinsoku_set"]),
     (&["28"], &["mojikumi", "mojikumi_set"]),
     (&["30"], &["tabs"]),
 ];
+
+/// Does `value` at paragraph key `key` set the attribute? One that `Texts::para` skips for the next
+/// level's value, as it can't be read, does not.
+fn sets_para_attr(key: &str, value: &Val) -> bool {
+    match key {
+        "21" | "23" | "26" | "29" => value.flag().is_some(),
+        "24" | "25" => value.choice().is_some(),
+        "35" => value.num().is_some(),
+        _ => true,
+    }
+}
 
 /// The attributes of character style `c` by name, those of [`CHAR_STYLE_ATTRS`] that its JSON leaves
 /// out at their defaults too, as [`ParaStyle::style_attrs`] gives a paragraph's.
@@ -4733,6 +4752,71 @@ mod tests {
         let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
         assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
         assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
+    }
+
+    /// Key 35 is the composer's engine: 0 is a Standard composer, 1 a Middle Eastern & South Asian one,
+    /// each with the line breaking of key 29. It is the paragraph's own, else that of its style, Normal
+    /// and the document. A paragraph without it, or with a number other than 0, is set as a Middle
+    /// Eastern & South Asian composer sets it, and a value that isn't a number takes the next level's. A
+    /// style that sets either key sets the composer.
+    #[test]
+    fn a_paragraph_keeps_a_standard_composer() {
+        use serde_json::json;
+        let sheets = [("Normal", "/5 << >>"), ("Arabic", "/5 << /35 1 >> /6 0"), ("Legacy", "/5 << /29 true >> /6 0"), ("Plain", "/5 << >> /6 0")];
+        let texts = with_para_sheets("", &sheets, "/29 false /35 0");
+        let composer = |texts: &Texts, run: &str| para_style(&texts.para(Some(&read(run.as_bytes()).unwrap())), 1.0).composer;
+        for (run, want) in [
+            ("/5 << >> /6 0", Composer::StandardSingleLine),
+            ("/5 << /29 true >> /6 0", Composer::StandardEveryLine),
+            ("/5 << /35 1 >> /6 0", Composer::SingleLine),
+            ("/5 << /29 true /35 1 >> /6 0", Composer::EveryLine),
+            ("/5 << /35 2 >> /6 0", Composer::SingleLine),
+            ("/5 << /35 3 >> /6 0", Composer::SingleLine),
+            ("/5 << /35 -1 >> /6 0", Composer::SingleLine),
+            ("/5 << /35 /nil >> /6 0", Composer::StandardSingleLine),
+            ("/5 << >> /6 1", Composer::SingleLine),
+            ("/5 << /35 0 >> /6 1", Composer::StandardSingleLine),
+            ("/5 << >> /6 2", Composer::StandardEveryLine),
+        ] {
+            assert_eq!(composer(&texts, run), want, "{run}");
+        }
+        let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "");
+        for (run, want) in [
+            ("/5 << >> /6 0", Composer::EveryLine),
+            ("/5 << /35 0 >> /6 0", Composer::StandardEveryLine),
+            ("/5 << /29 false /35 0 >> /6 0", Composer::StandardSingleLine),
+        ] {
+            assert_eq!(composer(&bare, run), want, "{run}, without defaults");
+        }
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+        for (name, want) in [("Arabic", Some("singleLine")), ("Legacy", Some("standardEveryLine")), ("Plain", None)] {
+            let style = styles.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(style.attrs.get("composer"), want.map(|id| json!(id)).as_ref(), "{name}");
+        }
+    }
+
+    /// A paragraph style whose value of a setting can't be read does not set it, so that the setting
+    /// stays the one of the Normal style.
+    #[test]
+    fn a_paragraph_style_does_not_set_what_cannot_be_read() {
+        let keys = [
+            ("21", "true", "roman_hanging"),
+            ("23", "true", "bunri_kinshi"),
+            ("24", "1", "burasagari"),
+            ("25", "1", "kinsoku_type"),
+            ("26", "true", "kurikaeshi_moji_shori"),
+            ("29", "false", "composer"),
+            ("35", "0", "composer"),
+        ];
+        for (key, value, attr) in keys {
+            for (value, sets) in [(value, true), ("/nil", false)] {
+                let own = format!("/5 << /{key} {value} >> /6 0");
+                let texts = with_para_sheets("", &[("Normal", "/5 << >>"), ("Own", &own)], "");
+                let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+                let style = styles.iter().find(|s| s.name == "Own").expect("the style");
+                assert_eq!(style.attrs.contains_key(attr), sets, "{own}");
+            }
+        }
     }
 
     /// Key 30 holds the paragraph's tab stops: their positions (key 0), sorted, and alignments (key

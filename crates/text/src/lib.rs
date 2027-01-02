@@ -1556,6 +1556,14 @@ pub fn joins_letters(c: char) -> bool {
     shape::joins(c.script())
 }
 
+/// Can type with `c` in it look another way in a Standard composer than in the Middle Eastern & South
+/// Asian one that breaks lines as it does? It can with a character of a script that the Standard
+/// composers leave unshaped, and with one that starts right-to-left order.
+pub fn standard_composer_differs(c: char) -> bool {
+    use unicode_script::UnicodeScript;
+    shape::is_complex_script(c.script()) || layout::starts_bidi(c)
+}
+
 /// The glyphs `face` draws `c` with. In a script whose letters join, these are the ones it has alone and
 /// joined to a letter before it, after it or on both sides, each part of a letter that the font draws in
 /// parts included. The face must be from the global font database. Empty when the face lacks the character.

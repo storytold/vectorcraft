@@ -11,7 +11,7 @@ use super::{MAX_LENGTH, MOJIKUMI, SINGLE_WORD, TextDoc, V, dict, held_para, hyph
 use crate::import::{MAX_PARA_STYLE_TABS, NORMAL_PARA_STYLE};
 
 /// What the text document leaves out of the document's paragraph styles.
-pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters (up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
+pub(in crate::ai_editing) const PARAGRAPH_STYLES: &str = "attributes of paragraph styles other than alignment, indents, space before and after, hyphenation on or off and its options, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters (up to the number the editing data has for styles), right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari, Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer (Standard or Middle Eastern & South Asian), built-in Mojikumi set and the character attributes that the editing data has for character styles, and paragraph styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps; a font family or a font style set alone also sets the inherited other, and a stroke set without a weight also sets the inherited weight";
 
 /// The keys of a paragraph style's sheet: its attributes and the sheet it is based on.
 const ATTRIBUTES: u32 = 5;
@@ -180,7 +180,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         24 => &["burasagari"],
         25 => &["kinsoku_type"],
         26 => &["kurikaeshi_moji_shori"],
-        29 => &["composer"],
+        29 | 35 => &["composer"],
         27 => &["kinsoku", "kinsoku_set"],
         MOJIKUMI => &["mojikumi", "mojikumi_set"],
         TABS => &["tabs"],

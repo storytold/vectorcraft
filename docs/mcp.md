@@ -27520,11 +27520,12 @@ show them. The font is the installed version the character style names, if any. 
 solid colors with whole-number tracking whose characters are all in their own font (none drawn with a fallback font),
 that sets no other character attribute (no stroke, kerning, rotation, OpenType feature, small caps, position, East
 Asian setting or language other than the default English: USA), whose paragraphs set nothing but their alignment
-and line breaking (no indents, spacing, tabs, bullets or numbers, Auto Leading, word or letter spacing, Standard
-composer, and no Mojikumi other than the default in type with Chinese, Japanese or Korean characters) and run left to right (set, or from their first strong
+and line breaking (no indents, spacing, tabs, bullets or numbers, Auto Leading, word or letter spacing, no Balanced
+composer, no Standard composer in type with Indic, Hebrew, Arabic or other joining or right-to-left characters, and no Mojikumi other than the default in type with Chinese, Japanese or Korean characters) and run left to right (set, or from their first strong
 character), and that has no inline graphics, ruby, System Layout, whole-point advances that Scale Text Attributes keeps
 at another width than 1 pt, Optical Margin Alignment, effects, appearance of its own or opacity mask as a type layer; other type, area type and type on a path stay pixels.
 A letter and its marks in one run count as covered when the font draws them with a composed letter. Empty runs do not count.
+Type that keeps its letters apart where the font could join them into ligatures, as its file drew them, has ligatures off in its type layer.
 Without `maxEditability`, a layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
 between them. Objects that blend with the art below them are layers of their own there too. A layer holding blending that
 PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one
@@ -33982,7 +33983,10 @@ glyph by glyph as the font maps its characters (no conjuncts, reordering, mark p
 fonts that keep a script on Latin character codes. Each composer measures the glyphs it sets, so lines in these scripts can
 break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
 other joining scripts (Syriac, N'Ko, Mongolian, Adlam…) and Hebrew; Latin, Greek, Cyrillic, CJK, Thai and the rest keep their
-kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). `.ai`, EPS and PDF files carry no composer.
+kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). The editing data of
+`.ai` and EPS files keeps the composer of each paragraph and paragraph style, when a file is opened and when it is saved; a
+Balanced one is saved as the Every-line one of its form, with a warning. Type that the editing data gives no composer opens
+with a Middle Eastern & South Asian one. The pages of a PDF carry no composer.
 Every-line, the default, picks the breaks of the whole paragraph together in area type:
 justified text gets even word spacing, ragged text (left, centre or right aligned) an even rag, so it may move a word
 that fits to the next line to avoid a lone short word on the last line or a full line next to a short one.
