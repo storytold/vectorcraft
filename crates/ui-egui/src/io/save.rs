@@ -1841,10 +1841,11 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
     // document, or one saved in another format, keeps the file it was read from (#11305).
     let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
-    // A data file that the app wrote over the drawing is no change by another app for a save that the person asks for.
-    // An automatic save asks before it replaces that file. The watcher goes on with the drawing's version, so a close
-    // does not take the data file for the drawing.
-    let saved = if crate::autosave::is_starting(app) { None } else { st.data_file_contents().map(Arc::new) };
+    // A data file that the app wrote over the drawing is no change by another app for a save in place that the person
+    // asks for. An automatic save asks before it replaces that file. The watcher goes on with the drawing's version,
+    // so a close does not take the data file for the drawing.
+    let in_place = target == SaveTarget::InPlace && !crate::autosave::is_starting(app);
+    let saved = if in_place { st.data_file_contents().map(Arc::new) } else { None };
     let document = SaveDocument {
         key: save_key(uid),
         name: s.name.clone(),
