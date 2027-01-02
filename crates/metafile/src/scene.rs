@@ -92,6 +92,9 @@ const SHORTEST_SPAN: f64 = 2e-5;
 /// How much wider than the least width the points of a divided span are. The curve between them can be a little
 /// narrower than they are.
 const BETWEEN_POINTS: f64 = 1.05;
+/// How often a width profile is looked through for places that are too thin ([`divided`]). New points in one span change
+/// the curve in the spans beside it.
+const MOST_ROUNDS: u32 = 32;
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
 const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
@@ -262,18 +265,8 @@ fn at_least(st: &StrokeLayer, least: f64, closed: bool) -> Option<StrokeLayer> {
 /// Of a stroke that is cut to one side of its path (`one_side`), each side that has a width is that wide by itself.
 /// `None` for a profile that is so wide already.
 fn profile_at_least(p: &WidthProfile, scale: f64, need: f64, one_side: bool) -> Option<WidthProfile> {
-    let total = |left: f64, right: f64| (left.max(0.0) + right.max(0.0)) / 2.0;
-    let widened = |&(t, left, right): &(f64, f64, f64), need: f64| {
-        let side = |width: f64| if width > 0.0 { width.max(need) } else { width };
-        let now = total(left, right);
-        if one_side {
-            (t, side(left), side(right))
-        } else if now > 0.0 && now < need {
-            (t, left / now * need, right / now * need)
-        } else {
-            (t, left, right)
-        }
-    };
+    let side = |width: f64| if width > 0.0 { width.max(need) } else { width };
+    let wide_enough = |&(t, left, right): &(f64, f64, f64)| if one_side { (t, side(left), side(right)) } else { widened((t, left, right), need) };
     let smooth = p.smooth_seam();
     let rejoined = |mut points: Vec<(f64, f64, f64)>| {
         if smooth {
@@ -282,32 +275,89 @@ fn profile_at_least(p: &WidthProfile, scale: f64, need: f64, one_side: bool) -> 
         WidthProfile { points }
     };
     let scaled: Vec<(f64, f64, f64)> = p.points.iter().map(|&(t, left, right)| (t, left * scale, right * scale)).collect();
-    let mut changed = scaled.iter().any(|q| widened(q, need) != *q);
-    let at_points = if changed { rejoined(scaled.iter().map(|q| widened(q, need)).collect()) } else { WidthProfile { points: scaled } };
+    let mut changed = scaled.iter().any(|q| wide_enough(q) != *q);
+    let mut profile = if changed { rejoined(scaled.iter().map(wide_enough).collect()) } else { WidthProfile { points: scaled } };
     if one_side {
-        return changed.then_some(at_points);
+        return changed.then_some(profile);
     }
-    // Between two points, one side can narrow before the other one widens. There the curve gets points of its own.
-    let mut points = Vec::with_capacity(at_points.points.len());
-    for (i, &from) in at_points.points.iter().enumerate() {
-        points.push(from);
-        let Some(&to) = at_points.points.get(i + 1) else { continue };
-        let crossing = (to.1 - from.1) * (to.2 - from.2) < 0.0 && total(from.1, from.2) > 0.0 && total(to.1, to.2) > 0.0;
-        if !crossing || to.0 - from.0 < SHORTEST_SPAN {
-            continue;
+    let mut best = None;
+    let mut best_thin = Vec::new();
+    for round in 0..=MOST_ROUNDS {
+        let (points, thin) = divided(&profile, need);
+        let done = points.len() == profile.points.len() || round == MOST_ROUNDS;
+        if thin > best_thin {
+            best_thin = thin;
+            best = changed.then_some(profile);
         }
-        let between = (1..SPAN_PARTS).map(|k| from.0 + (to.0 - from.0) * f64::from(k) / f64::from(SPAN_PARTS));
-        let on_curve = |t: f64| {
-            let (left, right) = at_points.at(t);
-            (t, left, right)
-        };
-        let curve: Vec<(f64, f64, f64)> = between.map(on_curve).collect();
-        if curve.iter().any(|&(_, left, right)| total(left, right) < need * (1.0 - 1e-6)) {
-            changed = true;
-            points.extend(curve.iter().map(|q| widened(q, need * BETWEEN_POINTS)));
+        if done {
+            break;
         }
+        profile = rejoined(points);
+        changed = true;
     }
-    changed.then(|| rejoined(points))
+    best
+}
+
+/// The width of a stroke at a place where its profile has the widths `left` and `right`.
+fn full_width(left: f64, right: f64) -> f64 {
+    (left.max(0.0) + right.max(0.0)) / 2.0
+}
+
+/// A point of a width profile, widened to `need` where the stroke has a smaller width. Its two sides keep their
+/// proportion.
+fn widened((t, left, right): (f64, f64, f64), need: f64) -> (f64, f64, f64) {
+    let now = full_width(left, right);
+    if now > 0.0 && now < need { (t, left / now * need, right / now * need) } else { (t, left, right) }
+}
+
+/// The points of `p`, with new ones in each span that is narrower than `need` between its points, and the least widths of
+/// those spans in `p`: the smallest first, also those of spans too short to divide, and infinity at the end. Of two
+/// profiles, the one with the greater list is wider where they first differ.
+fn divided(p: &WidthProfile, need: f64) -> (Vec<(f64, f64, f64)>, Vec<f64>) {
+    let mut points = Vec::with_capacity(p.points.len());
+    let mut thin = vec![f64::INFINITY];
+    points.extend(p.points.first());
+    for (&from, &to) in p.points.iter().zip(p.points.iter().skip(1)) {
+        let crossing = (to.1 - from.1) * (to.2 - from.2) < 0.0 && full_width(from.1, from.2) > 0.0 && full_width(to.1, to.2) > 0.0;
+        let span = to.0 - from.0;
+        if crossing && span > 0.0 {
+            let width = narrowest(p, from, to);
+            if width < need * (1.0 - 1e-6) {
+                thin.push(width);
+                if span >= SHORTEST_SPAN {
+                    points.extend((1..SPAN_PARTS).map(|k| {
+                        let t = from.0 + span * f64::from(k) / f64::from(SPAN_PARTS);
+                        let (left, right) = p.at(t);
+                        widened((t, left, right), need * BETWEEN_POINTS)
+                    }));
+                }
+            }
+        }
+        points.push(to);
+    }
+    thin.sort_unstable_by(f64::total_cmp);
+    (points, thin)
+}
+
+/// The least width in a span, checking where the clamped sum turns or a side crosses zero.
+fn narrowest(p: &WidthProfile, from: (f64, f64, f64), to: (f64, f64, f64)) -> f64 {
+    let at = |part: f64| p.at(from.0 + (to.0 - from.0) * part);
+    let b = at(1.0 / 3.0);
+    let c = at(2.0 / 3.0);
+    let cubic = |a: f64, b: f64, c: f64, d: f64| {
+        let f1 = (-11.0 * a + 18.0 * b - 9.0 * c + 2.0 * d) / 2.0;
+        let f2 = (18.0 * a - 45.0 * b + 36.0 * c - 9.0 * d) / 2.0;
+        let f3 = (-9.0 * a + 27.0 * b - 27.0 * c + 9.0 * d) / 2.0;
+        [a, f1, f2, f3]
+    };
+    let left = cubic(from.1, b.0, c.0, to.1);
+    let right = cubic(from.2, b.1, c.1, to.2);
+    let sum: [f64; 4] = std::array::from_fn(|i| left[i] + right[i]);
+    let turns = [sum, left, right].into_iter().flat_map(|[_, b, c, d]| kurbo::common::solve_quadratic(b, 2.0 * c, 3.0 * d));
+    let zeros = [left, right].into_iter().flat_map(|[a, b, c, d]| kurbo::common::solve_cubic(a, b, c, d));
+    let value = |[a, b, c, d]: [f64; 4], u: f64| a + u * (b + u * (c + u * d));
+    let ends = full_width(from.1, from.2).min(full_width(to.1, to.2));
+    turns.chain(zeros).filter(|&u| 0.0 < u && u < 1.0).map(|u| full_width(value(left, u), value(right, u))).fold(ends, f64::min)
 }
 
 /// The area that `parts` cover together, and its fill rule. `None` for no parts, and for parts too
@@ -1993,22 +2043,94 @@ mod least_width_tests {
         }
     }
 
-    /// The left side narrows before the right side widens, so the stroke is thinner between two points than at both.
+    /// One side narrows before the other one widens, so the stroke is thinner between two points than at both.
     #[test]
     fn a_stroke_is_wide_enough_between_the_points_of_its_profile() {
+        let profiles: [&[(f64, f64, f64)]; 4] = [
+            &[(0.0, 5.0, 0.1), (0.33, 1.9, 0.1), (0.67, 0.1, 1.9), (1.0, 0.1, 5.0)],
+            // New points in the second span make the third one too thin.
+            &[(0.0, 4.0, 5.0), (1.0 / 3.0, 0.25, 0.5), (2.0 / 3.0, 0.75, 0.125), (1.0, 0.25, 1.0)],
+            // Too thin in a short part of the first span.
+            &[(0.0, 10.0, 1.0), (0.5, 0.25, 1.5), (1.0, 10.0, 6.0)],
+            &[(0.0, 4.625, 4.25), (0.5, -3.125, 3.25), (1.0, 4.75, -0.75)],
+        ];
         // The part of the path that the points are on.
-        for part in [1.0, 1e-4] {
+        for (points, part) in profiles.into_iter().flat_map(|points| [(points, 1.0), (points, 1e-4)]) {
             let at = |t: f64| 0.5 + (t - 0.5) * part;
-            let st = profiled(2.0, &[(at(0.0), 5.0, 0.1), (at(0.33), 1.9, 0.1), (at(0.67), 0.1, 1.9), (at(1.0), 0.1, 5.0)]);
+            let st = profiled(2.0, &points.iter().map(|&(t, left, right)| (at(t), left, right)).collect::<Vec<_>>());
             let thinnest = |st: &StrokeLayer| {
                 let profile = st.profile.as_ref().unwrap();
-                let widths = (0..=2000).map(|i| profile.at(at(f64::from(i) / 2000.0))).map(|(left, right)| (left + right) / 2.0 * st.width);
+                let widths =
+                    (0..=2000).map(|i| profile.at(at(f64::from(i) / 2000.0))).map(|(left, right)| (left.max(0.0) + right.max(0.0)) / 2.0 * st.width);
                 widths.fold(f64::INFINITY, f64::min)
             };
-            assert!(thinnest(&st) < 1.6, "{part}: {}", thinnest(&st));
+            assert!(thinnest(&st) < 1.8, "{part}, {points:?}: {}", thinnest(&st));
             let got = at_least(&st, 2.0, false).expect("a wider stroke");
-            assert!((1.999..2.2).contains(&thinnest(&got)), "{part}: {}", thinnest(&got));
+            assert!((1.9999..2.2).contains(&thinnest(&got)), "{part}, {points:?}: {}", thinnest(&got));
         }
+    }
+
+    #[test]
+    fn subdividing_a_width_profile_does_not_deepen_its_thinnest_pinch() {
+        let profile = WidthProfile {
+            points: vec![
+                (0.500002, 0.85, 0.44),
+                (0.500020, 0.02, 1.33),
+                (0.500044, 0.89, 1.12),
+                (0.500071, 0.74, 1.06),
+                (0.500122, 0.44, 1.44),
+                (0.500134, 0.07, 0.31),
+            ],
+        };
+        let need = 1.0;
+        let before = WidthProfile { points: profile.points.iter().map(|&point| widened(point, need)).collect() };
+        let after = profile_at_least(&profile, 1.0, need, false).expect("a wider profile");
+        let thinnest = |p: &WidthProfile| {
+            profile
+                .points
+                .windows(2)
+                .flat_map(|span| {
+                    let (lo, hi) = (span[0].0, span[1].0);
+                    (0..=2000).map(move |i| p.at(lo + (hi - lo) * f64::from(i) / 2000.0))
+                })
+                .map(|(left, right)| full_width(left, right))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (before, after) = (thinnest(&before), thinnest(&after));
+        assert!(after >= before - 1e-6, "{before} before subdivision, {after} after");
+    }
+
+    /// A thin place in a span that is too short to divide stays. The thin place in a long span beside it is widened.
+    #[test]
+    fn a_pinch_too_short_to_widen_leaves_the_others_widened() {
+        let points = vec![(0.0, 2.0, 0.0), (0.00001, 0.0, 2.0), (0.00002, 2.0, 8.0), (0.00002, 2.0, 0.0), (0.5, 0.0, 2.0), (1.0, 2.0, 3.0)];
+        let given = WidthProfile { points };
+        let thinnest = |p: &WidthProfile| {
+            let widths = (0..=2000).map(|i| p.at(0.00002 + (0.5 - 0.00002) * f64::from(i) / 2000.0)).map(|(left, right)| full_width(left, right));
+            widths.fold(f64::INFINITY, f64::min)
+        };
+        assert!(thinnest(&given) < 0.95, "{}", thinnest(&given));
+        let got = profile_at_least(&given, 1.0, 1.0, false).expect("a wider profile");
+        assert!(thinnest(&got) > 0.9999, "{}", thinnest(&got));
+    }
+
+    /// A round that widens one span and makes the one beside it thinner than that was is not taken.
+    #[test]
+    fn a_span_is_not_widened_when_that_makes_the_next_one_thinner() {
+        let points = [
+            (0.0, 2.0, 0.0),
+            (1.0, 0.0, 2.0),
+            (2.0, 2.0, 8.0),
+            (2.0, 0.0, 2.0),
+            (3.0, 0.0, 2.0),
+            (4.0, 1.75, 0.25),
+            (7.0, 2.0, 0.0),
+            (11.0, 3.0, 0.0),
+        ];
+        let given = WidthProfile { points: points.iter().map(|&(t, left, right)| (t * 1e-5, left, right)).collect() };
+        let thin = |p: &WidthProfile| divided(p, 1.0).1;
+        let got = profile_at_least(&given, 1.0, 1.0, false).unwrap_or_else(|| given.clone());
+        assert!(thin(&got) >= thin(&given), "{:?} before, {:?} after", thin(&given), thin(&got));
     }
 
     /// A closed profile that runs on across its seam still does once one of its points is widened.
