@@ -11065,6 +11065,8 @@ pub(crate) mod tests {
         use crate::Knockout::{Neutral, Off};
         for with_brush in [false, true] {
             let mut d = Document::new(200.0, 200.0);
+            // The bytes that `small_art` keeps its read for.
+            d.images.insert("edited-pattern".into(), ImageBlob::new("application/json", vec![]));
             let original = Some(crate::PatternDef::new("Tile", vec![Arc::new(small_art("edited-pattern", 14, 0.0))]));
             d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original });
             if with_brush {

@@ -243,7 +243,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("PathItem.", "prototype"),
     (
         "PathItem.prototype.",
-        "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
+        "area clipping clipping= closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
          filled= guides guides= length pathPoints polarity polarity= resolution resolution= selectedPathPoints \
          setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
          strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
