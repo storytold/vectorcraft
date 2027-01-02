@@ -14,7 +14,7 @@ use super::{
     closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions,
     inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end, macro_calls, matching,
     move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish,
-    skip_ws, split_args, statement_end, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
+    skip_ws, split_args, statement_end, statement_start, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -621,7 +621,25 @@ impl Source<'_> {
         let shadowed = let_binding_for(body, name, at - l.body.0, &active)
             .max(inner_binding(body, &l.name, at - l.body.0))
             .is_some_and(|inner| l.body.0 + inner > l.from);
-        if shadowed { Value::default() } else { value_at(locals, own, at) }
+        if shadowed {
+            return Value::default();
+        }
+        let mut value = value_at(locals, own, at);
+        if !value.items.is_empty() && self.changes_items(name, l.from, at) {
+            value.items.clear();
+        }
+        value
+    }
+
+    /// Whether the code in `from..to` can put other items in the places of the list `name`: with a statement such as
+    /// `name.reverse();` or `name[0] = text;`, or through a `&mut name`.
+    fn changes_items(&self, name: &[u8], from: usize, to: usize) -> bool {
+        let m = &self.m;
+        words(m, name, from, to).into_iter().any(|at| {
+            let is_first = skip_ws(m, statement_start(m, from, at)) == at;
+            let is_changed = is_first && matches!(m.get(skip_ws(m, at + name.len())), Some(b'.' | b'['));
+            is_changed || m[..at].trim_ascii_end().ends_with(b"&mut")
+        })
     }
 
     /// The string literals in the code of `from..to` that this Windows build can run: where each starts, and its text.
@@ -2509,6 +2527,16 @@ use nested::STEM;
         for change in ["actual.insert(0, portable_path(&s));", "actual.push(portable_path(&s));"] {
             let changed = format!("let mut actual = vec!{same}; {change}\n    assert_eq!(actual, [portable_path(&q), portable_path(&r)]);");
             assert_eq!(in_test(&changed), hit, "{change}");
+        }
+        for (change, hits) in [
+            ("actual.reverse();", vec![(5, "path-text")]),
+            ("if web { actual.swap(0, 1); }", vec![(5, "path-text")]),
+            ("actual[1] = portable_path(&s);", vec![(5, "path-text")]),
+            ("turn(&mut actual);", vec![(5, "path-text")]),
+            ("keep(&actual);", vec![]),
+        ] {
+            let changed = format!("let mut actual = {same};\n    {change}\n    assert_eq!(actual, {other});");
+            assert_eq!(in_test(&changed), hits, "{change}");
         }
         let turned = format!("let actual: Vec<_> = {same}.into_iter().rev().collect();\n    assert_eq!(actual, {other});");
         assert_eq!(in_test(&turned), hit);

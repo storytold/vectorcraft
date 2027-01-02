@@ -148,9 +148,7 @@ impl Code<'_> {
     fn returns_open_list(&self, body: Span, protections: &[usize]) -> bool {
         let m = &self.file.m;
         let (reads, known) = (self.marks(body, READS), &self.branches.taken);
-        // The value of a command ends with its statement: what it does first is in its arguments.
-        let end = |at: usize| statement_end(m, at).min(block_close(m, at));
-        let returned = words(m, b"return", body.0, body.1).into_iter().map(|at| (at, end(at)));
+        let returned = words(m, b"return", body.0, body.1).into_iter().map(|at| (at, statement_end(m, at).min(block_close(m, at))));
         let results: Vec<Span> = returned.chain([block_tail(m, body.0, body.1 + 1)]).collect();
         let lists = lists(m, body, &reads, known);
         let used = |&span: &Span| {
@@ -163,7 +161,7 @@ impl Code<'_> {
             given.extend(reads.last());
         }
         let runs = given.into_iter().flat_map(|at| self.last_runs(body.0, at, body.1));
-        runs.into_iter().any(|at| !self.is_protected(protections, body.0, end(at)))
+        runs.into_iter().any(|at| !self.is_protected(protections, body.0, command_end(m, at)))
     }
 
     /// Where the code at `at` runs before `until`, in their order: there, or where the function or the named closure
@@ -238,6 +236,32 @@ impl Code<'_> {
         let bodies = |chain: &Vec<usize>| chain.iter().filter_map(|&body| Some((body, matching(m, body)?))).collect();
         (has(b"if") || has(b"else")).then(|| chain().map(bodies).unwrap_or_default())
     }
+}
+
+/// Where the command or the call with the name or the literal at `at` ends, with the methods that give a command its
+/// other arguments: a command that protects the file does so before it gives its result. The next item of a tuple or
+/// of a list, and the next argument of a function, are not part of it.
+fn command_end(m: &[u8], mut at: usize) -> usize {
+    while let Some(open) = enclosing_open(m, at) {
+        let head = m[..open].trim_ascii_end();
+        let callee = head.iter().rposition(|&c| !is_ident(c)).map_or(0, |last| last + 1);
+        let is_argument = match m[open] {
+            b'(' => head[..callee].ends_with(b".") || &head[callee..] == b"new",
+            // The list in `.args(["/c", "icacls"])`.
+            b'[' => matches!(head.last(), Some(b'(' | b'&')),
+            _ => false,
+        };
+        let Some(close) = matching(m, open).filter(|_| is_argument) else { break };
+        at = close + 1;
+    }
+    while let Some(&c) = m.get(at) {
+        match c {
+            b',' | b';' | b')' | b']' | b'}' => break,
+            b'(' | b'[' | b'{' => at = matching(m, at).map_or(m.len(), |close| close + 1),
+            _ => at += 1,
+        }
+    }
+    at
 }
 
 /// Whether the function returns something else than nothing or a `bool`.
@@ -622,6 +646,12 @@ mod tests {
             (format!("let now = || {{ {protect} }}; now(); text({read})"), 0),
             (format!("let out = {read}; {protect} text(out)"), 1),
             (format!("let out = {read}; {protect} out.stdout"), 1),
+            // The read is the first of two items, and one command protects the file itself.
+            (format!("(text({read}), make_private(file)).0"), 1),
+            (format!("first(text({read}), make_private(file))"), 1),
+            (format!("(make_private(file), text({read})).1"), 0),
+            ("text(Command::new(\"icacls\").arg(file).args([\"/inheritance:r\"]).output().unwrap())".to_owned(), 0),
+            ("text(Command::new(\"powershell\").args([\"(Get-Acl .).Sddl\", \"D:P\"]).output().unwrap())".to_owned(), 0),
         ] {
             let helper = format!("    fn shown(file: &Path, on: bool) -> String {{ {body} }}\n");
             let src = with_test("        assert_eq!(shown(&path, false), before);").replace("\n    #[test]", &format!("\n{helper}    #[test]"));
