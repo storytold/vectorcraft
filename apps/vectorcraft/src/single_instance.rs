@@ -11,6 +11,11 @@
 //! launch exits. Anything else (no file, no listener, a wrong greeting, no answer) starts the launch
 //! as its own app, which replaces a stale file. Nothing received is ever run.
 //!
+//! Launches take turns: each one holds a lock ([`Turn`]) from its look for a running app until it
+//! has handed its files over or is the primary itself. Of several launches at the same moment (a
+//! selection of files opened together), one becomes the primary and the others find it. The system
+//! frees the lock when its holder ends. A launch whose turn does not come in time looks without it.
+//!
 //! Runs that start many apps side by side (`--control`, `VECTORCRAFT_NO_PREFS`) neither forward
 //! nor listen, and neither does a `--safe-mode` launch, which opens its files in an app of its own
 //! and leaves later launches to start theirs with plug-ins. `--new-instance` opens a launch's files
@@ -24,15 +29,15 @@ use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::prefs::prefs_enabled;
 use super::prefs_dir::prefs_dir;
+// The endpoint file, next to the preferences, and the lock file of a `Turn` beside it.
+use super::prefs_dir::profile::{INSTANCE_FILE as FILE_NAME, INSTANCE_LOCK as LOCK_NAME};
 
-/// The endpoint file, next to the preferences.
-const FILE_NAME: &str = "instance.json";
 /// The longest message either side reads, and the longest endpoint file.
 const MAX_MESSAGE: u64 = 64 * 1024;
 /// The most files one launch hands over.
@@ -44,17 +49,73 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a launch waits on the primary: longer than a launch served before it can take.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a launch waits for its [`Turn`]. A turn takes a few milliseconds, and [`CONNECT_TIMEOUT`]
+/// longer when the endpoint file is stale.
+const TURN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a launch that waits for its [`Turn`] sleeps before it tries again.
+const TURN_RETRY: Duration = Duration::from_millis(10);
 
-/// How long each side of a hand-over waits on the other.
+/// How long each side of a hand-over waits on the other, and a launch for its turn.
 #[derive(Clone, Copy)]
 struct Timeouts {
     connect: Duration,
     server: Duration,
     client: Duration,
+    turn: Duration,
 }
 
 /// The waits a launch and the running app use.
-const TIMEOUTS: Timeouts = Timeouts { connect: CONNECT_TIMEOUT, server: SERVER_TIMEOUT, client: CLIENT_TIMEOUT };
+const TIMEOUTS: Timeouts = Timeouts { connect: CONNECT_TIMEOUT, server: SERVER_TIMEOUT, client: CLIENT_TIMEOUT, turn: TURN_TIMEOUT };
+
+/// The right to look for a running app and to become the primary: the [`LOCK_NAME`] file, open and
+/// locked. The file is never removed: two launches could each lock a file of this name if one
+/// removed it.
+struct Turn(fs::File);
+
+impl Turn {
+    /// Waits at most `timeout` for the turn in the folder of the endpoint file `path`. `None` when
+    /// it did not come in time or the file can't be locked: the launch then goes on without it.
+    /// `waiting` is called each time another launch has the turn.
+    fn take(path: &Path, timeout: Duration, waiting: impl Fn()) -> Option<Self> {
+        let started = Instant::now();
+        let file = Self::open(path).inspect_err(|e| log::debug!("single instance: opening the lock file failed: {:?}", e.kind())).ok()?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self(file)),
+                Err(fs::TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                    waiting();
+                    std::thread::sleep(TURN_RETRY);
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    log::warn!("another launch of VectorCraft is still looking for the running app; this one goes on without waiting for it");
+                    return None;
+                }
+                Err(fs::TryLockError::Error(e)) => {
+                    log::debug!("single instance: locking failed: {:?}", e.kind());
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn open(path: &Path) -> io::Result<fs::File> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path.with_file_name(LOCK_NAME))
+    }
+}
+
+impl Drop for Turn {
+    /// Unlocks also when a child process that is just starting still has a copy of the file's handle.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// A later launch's open requests and the display names it rejected before forwarding.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -99,9 +160,24 @@ pub fn start(automation: bool, new_instance: bool, safe_mode: bool, files: &[Str
 /// `--safe-mode` launch never becomes the app later launches hand their files to, which would open
 /// them without plug-ins.
 fn start_at(path: &Path, timeouts: Timeouts, new_instance: bool, safe_mode: bool, files: &[String], rejected_names: &[String]) -> Start {
+    start_in_turn(path, timeouts, new_instance, safe_mode, files, rejected_names, || {})
+}
+
+/// [`start_at`], which calls `waiting` each time it finds that another launch has the [`Turn`].
+fn start_in_turn(
+    path: &Path,
+    timeouts: Timeouts,
+    new_instance: bool,
+    safe_mode: bool,
+    files: &[String],
+    rejected_names: &[String],
+    waiting: impl Fn(),
+) -> Start {
     if safe_mode {
         return Start::Running(None);
     }
+    // Held until this launch has handed its files over or has written the endpoint file.
+    let _turn = Turn::take(path, timeouts.turn, waiting);
     // With nothing to hand over, the same exchange only asks whether an app is running.
     let (files, rejected_names) = if new_instance { (&[][..], &[][..]) } else { (files, rejected_names) };
     match forward(path, timeouts, files, rejected_names) {
@@ -405,7 +481,7 @@ mod tests {
     /// result depends on how long a step takes.
     const HANG_GUARD: Duration = Duration::from_secs(60);
     /// The waits both sides get in the tests.
-    const PATIENT: Timeouts = Timeouts { connect: HANG_GUARD, server: HANG_GUARD, client: HANG_GUARD };
+    const PATIENT: Timeouts = Timeouts { connect: HANG_GUARD, server: HANG_GUARD, client: HANG_GUARD, turn: HANG_GUARD };
 
     fn primary(path: &Path) -> (Primary, mpsc::Receiver<OpenRequest>) {
         let (tx, rx) = mpsc::channel();
@@ -487,6 +563,76 @@ mod tests {
         assert_eq!(delivered(&rx), std::slice::from_ref(&file));
         assert!(rx.try_recv().is_err(), "only the plain launch handed its file over");
         drop(primary);
+    }
+
+    #[test]
+    fn a_launch_waits_for_one_that_is_becoming_the_running_app() {
+        let (path, _dir, file) = folder("turn");
+        let turn = Turn::take(&path, HANG_GUARD, || {}).unwrap();
+        let (waits, waiting) = mpsc::channel();
+        let later = std::thread::spawn({
+            let (path, file) = (path.clone(), file.clone());
+            move || {
+                let waits = move || drop(waits.send(()));
+                matches!(start_in_turn(&path, PATIENT, false, false, &[file], &[], waits), Start::Forwarded)
+            }
+        });
+        // The later launch has found the turn taken before this one is the running app.
+        waiting.recv_timeout(HANG_GUARD).expect("the later launch waits for its turn");
+        let (_primary, rx) = primary(&path);
+        drop(turn);
+        assert!(later.join().unwrap(), "the later launch hands its file over");
+        assert_eq!(delivered(&rx), [file]);
+    }
+
+    #[test]
+    fn launches_at_the_same_moment_share_one_app() {
+        let _globals = globals();
+        drop(take());
+        let (path, dir, _) = folder("same-moment");
+        let files: Vec<String> = (0..4)
+            .map(|i| {
+                let file = dir.join(format!("{i}.svg"));
+                fs::write(&file, "<svg/>").unwrap();
+                file.to_string_lossy().into_owned()
+            })
+            .collect();
+        let together = std::sync::Barrier::new(files.len());
+        let starts: Vec<Start> = std::thread::scope(|scope| {
+            let launch = |file: &String| {
+                let (path, together, file) = (&path, &together, file.clone());
+                scope.spawn(move || {
+                    together.wait();
+                    start_at(path, PATIENT, false, false, &[file], &[])
+                })
+            };
+            let launches: Vec<_> = files.iter().map(launch).collect();
+            launches.into_iter().map(|launch| launch.join().unwrap()).collect()
+        });
+        let own = starts.iter().position(|start| matches!(start, Start::Running(Some(_)))).expect("one launch is the running app");
+        let forwarded = starts.iter().filter(|start| matches!(start, Start::Forwarded)).count();
+        assert_eq!(forwarded, files.len() - 1, "every other launch hands its file over");
+        // The app serves launches in turn: once this one is answered, the files before it are queued.
+        forward(&path, PATIENT, &[], &[]).unwrap();
+        let mut queued = take().files;
+        queued.sort();
+        let handed_over: Vec<String> = files.iter().enumerate().filter(|(i, _)| *i != own).map(|(_, file)| file.clone()).collect();
+        assert_eq!(queued, handed_over);
+    }
+
+    #[test]
+    fn a_launch_goes_on_when_its_turn_does_not_come() {
+        let (path, dir, file) = folder("no-turn");
+        let turn = Turn::take(&path, HANG_GUARD, || {}).unwrap();
+        let at_once = Timeouts { turn: Duration::ZERO, ..PATIENT };
+        let Start::Running(Some(first)) = start_at(&path, at_once, false, false, std::slice::from_ref(&file), &[]) else {
+            panic!("the launch becomes the running app without the turn")
+        };
+        drop((first, turn));
+        // The lock file can't be opened: a folder has its name.
+        fs::remove_file(dir.join(LOCK_NAME)).unwrap();
+        fs::create_dir(dir.join(LOCK_NAME)).unwrap();
+        assert!(matches!(start_at(&path, PATIENT, false, false, std::slice::from_ref(&file), &[]), Start::Running(Some(_))));
     }
 
     #[test]

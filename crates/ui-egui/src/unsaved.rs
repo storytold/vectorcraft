@@ -276,6 +276,24 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
     })
 }
 
+/// A person asks for the close `subject` again while that close still asks about unsaved changes, or waits for the
+/// Save As its Save answer opened (the window's close button pressed twice): the question and its answer stay → the reply
+/// to the second request. A close that a script began is the person's from now on.
+fn asked_again(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value> {
+    if matches!(by, By::Other) {
+        return None;
+    }
+    let closing = app.closing.as_ref()?;
+    let same = closing.then == subject.0 && subject.1.is_none_or(|uid| closing.saving.as_ref().or(closing.guard.current()) == Some(&uid));
+    // The question can be gone without an answer, with a window's replaced graphics context: it is asked again.
+    let question = || app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()));
+    if !same || !(closing.saving.is_some() || question()) {
+        return None;
+    }
+    join_closing(app, subject, by, true);
+    Some(json!({ "pending": KIND }))
+}
+
 /// Puts the close `subject` off while the files it follows, or the Save answer of a close before it,
 /// are still being written → its reply. A control client waits for the files first, and the close
 /// before it goes on. When that one then asks about unsaved changes, this one follows the answer.
@@ -609,6 +627,9 @@ fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String>
     if let Some(waits) = put_off(app, (Then::Close, Some(uid)), &by) {
         return Ok(waits);
     }
+    if let Some(asks) = asked_again(app, (Then::Close, Some(uid)), &by) {
+        return Ok(asks);
+    }
     let by = closes_now(app, by);
     finish_tool_edit(app);
     let i = position(app, uid).ok_or("no such document")?;
@@ -656,6 +677,9 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
     refuse_while_picking(app)?;
     if let Some(waits) = put_off(app, (then, None), &by) {
         return Ok(waits);
+    }
+    if let Some(asks) = asked_again(app, (then, None), &by) {
+        return Ok(asks);
     }
     finish_tool_edit(app);
     let by = closes_now(app, by).begin_all(app);
@@ -726,6 +750,8 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
         h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
+        // A question that was open already ended with Cancel, which is no answer to this one.
+        let _ = h.take::<HostedUnsavedChangesDialog>();
     });
     Ok(())
 }
@@ -1001,6 +1027,7 @@ mod tests {
     use super::*;
     use crate::panels::svg_source::stage_draft_for_test;
     use crate::tests_picks::{Picker, poll, scripted};
+    use craft::ui::dialog::StackDialog as _;
     use vectorcraft_engine::Session;
 
     include!("tests/support/unsaved/tests.rs");
@@ -1422,6 +1449,57 @@ mod tests {
         answer(&mut app, &ctx, CloseAnswer::DontSave);
         assert_eq!((docs(&app), app.views.len()), (0, 0));
         assert!(app.closing.is_none());
+    }
+
+    /// The window's close button, Quit, Close All or Close pressed again while its question is open, and again while the
+    /// Save As of the Save answer is: the question stays as it was, and Save saves and closes.
+    #[test]
+    fn asking_to_close_twice_keeps_the_question_and_its_answer() {
+        for command in ["window close", "app.quit", "file.closeAll", "file.close"] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let request = |app: &mut VectorcraftApp| match command {
+                "window close" => assert_eq!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold),
+                _ => assert_eq!(app.run(command, json!({})).unwrap(), json!({ "pending": KIND }), "{command}"),
+            };
+            request(&mut app);
+            app.dialogs().unwrap().with(|h| h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave));
+            request(&mut app);
+            pump(&mut app, &ctx);
+            let chosen = app.dialogs().unwrap().with(|h| h.get::<HostedUnsavedChangesDialog>()?.json_fields()?.get("choice").cloned());
+            assert_eq!((pending(&app), chosen), (Some(0), Some(json!("dontSave"))), "{command}: the question stays with what was chosen");
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            request(&mut app);
+            assert!(!question_open(&app), "{command}: nothing is asked while Save As is open");
+            save_as_out(&mut app, &ctx, &picker);
+            assert_eq!(picker.written(), ["out.vectorcraft"], "{command}");
+            let quits = matches!(command, "window close" | "app.quit");
+            assert_eq!((app.closing.is_none(), app.close_waits.quits()), (true, quits), "{command}");
+        }
+    }
+
+    /// Quit asked for while the question of Close is open replaces that question, and its own can be answered. So does a
+    /// request of a control client for the same close.
+    #[test]
+    fn a_question_that_replaces_an_open_one_can_be_answered() {
+        for by in [By::Person(None), By::Other] {
+            let (mut app, client) = (app(), matches!(by, By::Other));
+            new_doc(&mut app, true);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            close(&mut app, 0).unwrap();
+            if client {
+                close_by(&mut app, 0, by).unwrap();
+            } else {
+                close_all_then(&mut app, Then::Quit, by).unwrap();
+            }
+            pump(&mut app, &ctx);
+            assert_eq!((pending(&app), question_open(&app)), (Some(0), true), "a client: {client}");
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            save_as_out(&mut app, &ctx, &picker);
+            assert_eq!(picker.written(), ["out.vectorcraft"], "a client: {client}");
+            assert_eq!((app.closing.is_none(), app.close_waits.quits()), (true, !client), "a client: {client}");
+        }
     }
 
     #[test]

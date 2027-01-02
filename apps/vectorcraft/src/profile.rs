@@ -256,6 +256,44 @@ const COPY_PART: &str = ".settings-copy.part";
 /// The longest [`COPY_RECORD`] that is written or read.
 const MAX_COPY_RECORD: u64 = 4 * 1024 * 1024;
 
+/// The file in the settings folder that says how later launches find the running app (`single_instance`).
+pub(crate) const INSTANCE_FILE: &str = "instance.json";
+/// The file in the settings folder that a launch holds locked while it looks for a running app and
+/// becomes the one that later launches find (`single_instance`).
+pub(crate) const INSTANCE_LOCK: &str = "instance.lock";
+/// The file that a running app holds locked in the folder of its Data Recovery copies.
+const AREA_LOCK: &str = ".lock";
+
+/// Whether `name`, in the settings folder itself, is a file about the app that is running there:
+/// [`INSTANCE_FILE`], the temporary file `instance.<process id>.tmp` it is written to first, or
+/// [`INSTANCE_LOCK`].
+fn of_running_app(name: &std::ffi::OsStr) -> bool {
+    let temporary = |name: &str| {
+        name.strip_prefix("instance.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    };
+    name == INSTANCE_FILE || name == INSTANCE_LOCK || name.to_str().is_some_and(temporary)
+}
+
+/// Whether a running app holds the [`AREA_LOCK`] of `folder`: the Data Recovery copies in it are of
+/// documents that are open there. A folder whose lock file is missing or can't be tried is not held.
+fn held_by_running_app(folder: &Path) -> bool {
+    let path = folder.join(AREA_LOCK);
+    if !matches!(look_up(&path), Ok(Some(found)) if found.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    match file.try_lock() {
+        Ok(()) => {
+            // Also when a child process that is just starting still has a copy of the file's handle.
+            let _ = file.unlock();
+            false
+        }
+        Err(e) => matches!(e, std::fs::TryLockError::WouldBlock),
+    }
+}
+
 /// Whether nothing has been saved in `data` and no copy into it is over or recorded: it isn't there,
 /// or a start ended before it had recorded what to copy.
 fn unused(data: &Path) -> bool {
@@ -607,7 +645,8 @@ impl CopyRun<'_> {
 
     /// Copies the entries `names` of `folder`. Nothing is copied when the list breaks off: the whole
     /// folder is then left for a later start, which must not find files in it that were copied and
-    /// that the user has deleted since. The files of a copy into the source itself are left out.
+    /// that the user has deleted since. The files of a copy into the source itself are left out, and
+    /// so are those of an app that is running there ([`of_running_app`]).
     fn listed(&mut self, folder: &Path, names: impl Iterator<Item = std::io::Result<OsString>>) {
         let names: Vec<OsString> = match names.collect() {
             Ok(names) => names,
@@ -616,7 +655,7 @@ impl CopyRun<'_> {
         let at_root = folder.as_os_str().is_empty();
         for name in names {
             let of_a_copy = name == COPY_PART || (at_root && (name == COPY_DIR || name == COPY_LOCK));
-            if !of_a_copy {
+            if !of_a_copy && !(at_root && of_running_app(&name)) {
                 self.entry(&folder.join(name));
             }
         }
@@ -635,8 +674,12 @@ impl CopyRun<'_> {
     }
 
     /// The copy keeps the folder's permissions (a private recovery folder stays private):
-    /// owner-only while it fills, then the source's.
+    /// owner-only while it fills, then the source's. The folder of a running app's Data Recovery
+    /// copies is left out: the copy would offer documents that are open there.
     fn folder(&mut self, entry: &Path) -> Result<(), Skip> {
+        if held_by_running_app(&self.from.join(entry)) {
+            return Ok(());
+        }
         let dst = self.to.join(entry);
         Self::copy_folder_exists(&dst)?;
         private_dir(&dst)?;
@@ -679,11 +722,15 @@ impl CopyRun<'_> {
     }
 
     /// Copies the `entries` an earlier start left. A folder with nothing left to copy into it then
-    /// gets its source's permissions.
+    /// gets its source's permissions. What belongs to an app that is running in the source is left
+    /// out, as in a first copy.
     fn left(&mut self, entries: &[PathBuf]) {
         for entry in entries {
             let folder = entry.parent().unwrap_or(Path::new(""));
             self.remove_part(folder);
+            if of_running_app(entry.as_os_str()) || folders_of(entry).any(|folder| held_by_running_app(&self.from.join(folder))) {
+                continue;
+            }
             match self.check_left_folders(folder) {
                 Ok(()) => self.entry(entry),
                 Err(why) => self.skip(entry, why),
@@ -1040,6 +1087,43 @@ mod tests {
         assert_eq!(std::fs::read(data.join("ui.json")).unwrap(), b"previous");
         assert!(!data.join(COPY_DIR).exists());
         assert!(state.join(COPY_RECORD).is_file());
+    }
+
+    #[test]
+    fn a_copy_leaves_out_what_belongs_to_an_app_running_in_the_source() {
+        let exe = temp("running-install");
+        let previous = temp("running-source");
+        std::fs::write(exe.join("portable.txt"), b"").unwrap();
+        let (running, crashed) = (previous.join("Data Recovery/20-1"), previous.join("Data Recovery/10-1"));
+        for area in [&running, &crashed] {
+            std::fs::create_dir_all(area).unwrap();
+            std::fs::write(area.join(AREA_LOCK), b"").unwrap();
+            std::fs::write(area.join("art.json"), b"copy").unwrap();
+        }
+        for name in [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", "instance.notes.tmp", "ui.json"] {
+            std::fs::write(previous.join(name), b"previous").unwrap();
+        }
+        std::fs::create_dir(previous.join("Scripts")).unwrap();
+        std::fs::write(previous.join("Scripts").join(INSTANCE_FILE), b"previous").unwrap();
+        let held = std::fs::File::open(running.join(AREA_LOCK)).unwrap();
+        held.try_lock().unwrap();
+
+        let data = portable_dir_in(&exe, Some(&previous)).unwrap().unwrap();
+        let there = |names: &[&str]| -> Vec<bool> { names.iter().map(|name| data.join(name).exists()).collect() };
+        let apps_own = [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", "Data Recovery/20-1"];
+        assert_eq!(there(&apps_own), [false; 4]);
+        // The user's own files stay, and so do the copies that an app which is gone left.
+        assert_eq!(there(&["ui.json", "instance.notes.tmp", "Scripts/instance.json", "Data Recovery/10-1/art.json"]), [true; 4]);
+        assert!(!data.join(COPY_DIR).exists(), "nothing is left for a later start");
+
+        // A start that goes on with a recorded list leaves the same files out.
+        let recorded = [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", "Data Recovery/20-1/art.json", "late.json"].map(PathBuf::from);
+        std::fs::write(previous.join("late.json"), b"previous").unwrap();
+        write_copy_record(&data, &previous, Some(&recorded)).unwrap();
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(there(&apps_own), [false; 4]);
+        assert_eq!(std::fs::read(data.join("late.json")).unwrap(), b"previous");
+        held.unlock().unwrap();
     }
 
     /// Copies a file, except one whose name starts with `locked`: another program holds it open.
