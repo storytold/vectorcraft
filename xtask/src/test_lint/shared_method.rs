@@ -1185,7 +1185,12 @@ fn in_assigned_brackets(m: &[u8], at: usize, end: usize) -> bool {
             // A type is taken apart, and the arguments of a function and an index are read.
             let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
             let start = path_start(m, name);
-            if m[open] == b'[' || !head.get(name).is_some_and(u8::is_ascii_uppercase) || m[..start].trim_ascii_end().ends_with(b"*") {
+            // What the value leads to is the target, also out of parentheses: `*(Slot(d.a)) = value;`.
+            let mut before = m[..start].trim_ascii_end();
+            while let Some(grouped) = before.strip_suffix(b"(") {
+                before = grouped.trim_ascii_end();
+            }
+            if m[open] == b'[' || !head.get(name).is_some_and(u8::is_ascii_uppercase) || before.ends_with(b"*") {
                 return false;
             }
             start
@@ -1951,8 +1956,9 @@ mod tests {
         // What only leads to the target of an assignment is read.
         let leads = "fn f(doc: &mut Document) {\n    *(if doc.page_knockout { &mut a } else { &mut b }) = true;\n    *(&mut doc.page_knockout) = true;\n    \
                      *Slot(doc.page_knockout) = true;\n    (rows[doc.page_knockout as usize], on) = flags;\n    \
-                     Flags { on: *slot(doc.page_knockout) } = flags;\n}\n";
-        assert_eq!(told(file, leads), [(2, READ), (3, READ), (4, READ), (5, READ), (6, READ)]);
+                     Flags { on: *slot(doc.page_knockout) } = flags;\n    *(Slot(doc.page_knockout)) = true;\n    \
+                     (*((Slot(doc.page_knockout))), on) = flags;\n}\n";
+        assert_eq!(told(file, leads), [(2, READ), (3, READ), (4, READ), (5, READ), (6, READ), (7, READ), (8, READ)]);
         let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
         assert_eq!(told(file, others), [(0, ""); 0]);
         let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";

@@ -256,7 +256,9 @@ impl Runs<'_, '_> {
         let calls = calls_in_order(m, code.body);
         let calls_back = |index: usize| {
             let name = parameter(m, code, method, index)?;
-            calls.iter().position(|((_, called, method), _)| !method && *called == name)
+            // `setup::run()` is another function than the parameter `run`.
+            let is_bare = |at: usize| !m[..at].trim_ascii_end().ends_with(b"::");
+            calls.iter().position(|((at, called, method), _)| !method && *called == name && is_bare(*at))
         };
         match part {
             Part::Before(index) => self.of(&calls[..calls_back(index).unwrap_or(calls.len())]),
@@ -489,8 +491,10 @@ mod tests {
         for body in ["    with_app(|app| assert_eq!(tick(app), Duration::MAX));", "    with_app(move |app| assert_eq!(tick(app), Duration::MAX));"] {
             assert_eq!(hits(&(with_tick(body) + &with_app)), [], "{body}");
         }
-        // A wait after the closure, in a function or a method, comes too late for the frame in it.
         let body = "    with_app(|app| assert_eq!(tick(app), Duration::MAX));";
+        let other = format!("\nfn with_app(run: impl Fn(&mut App)) {{\n    setup::run();\n{wait}    run(&mut app());\n}}\n");
+        assert_eq!(hits(&(with_tick(body) + &other)), [], "a function of the same name in a module");
+        // A wait after the closure, in a function or a method, comes too late for the frame in it.
         let late = format!("\nfn with_app(mut run: impl FnMut(&mut App)) {{\n    run(&mut app());\n{wait}}}\n");
         assert_eq!(hits(&(with_tick(body) + &late)).len(), 1);
         let method = format!("\nimpl Kit {{\n    fn with_app(&self, run: impl Fn(&mut App)) {{\n        run(&mut app());\n    {wait}    }}\n}}\n");

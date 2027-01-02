@@ -1078,7 +1078,7 @@ fn shared_colors(file: &File) -> Vec<Hit> {
         let direct = color_changes(file, &code, (t.open, t.close)).into_iter().filter(|&at| !runs_alone(file, t, t, at)).min();
         let below = changes_below(file, &code, &helpers, t);
         let Some(at) = direct.or(below.call) else { continue };
-        let other = below.path.iter().find(|h| guards_another(file, &code, &h.run, t));
+        let other = stopping_helper(file, &code, &helpers, &below.path, t);
         let note = if isolated(file, t, at) {
             STARTS_ANOTHER.to_owned()
         } else if direct.is_some() {
@@ -1305,21 +1305,27 @@ fn all_start(file: &File, t: &TestFn, mut guards: Vec<usize>) -> bool {
 }
 
 /// Whether the `in_own_process` of the file lets each started process go on, whatever test it was started for. One that
-/// the file declares does so when it compares nothing, and only reads whether the variable of a started process is there.
-/// The one that the engine crates share is like that, and those of the other crates compare the variable with the name of
-/// the test.
+/// the file declares does so when it only reads whether the variable of a started process is there, and compares it with
+/// nothing. The one that the engine crates share is like that, and those of the other crates compare the variable with the
+/// name of the test.
 fn any_process_goes_on(file: &File) -> bool {
     let m = &file.m;
-    let declared = GUARDS.iter().flat_map(|name| words(m, name, 0, m.len()).into_iter().map(move |at| (at, at + name.len())));
-    let mut bodies = declared.filter(|&(at, _)| ends_with_word(m[..at].trim_ascii_end(), "fn")).filter_map(|(_, end)| {
-        let close = matching(m, skip_ws(m, end))?;
-        let open = close + m[close..].iter().position(|&c| c == b'{')?;
-        Some((open, matching(m, open)?))
-    });
-    match bodies.next() {
-        Some(first) => std::iter::once(first).chain(bodies).all(|(open, close)| !contains(&m[open..close], b"==")),
-        None => file.path.starts_with("crates/engine"),
+    let mut compared = vec![];
+    for name in GUARDS {
+        for at in words(m, name, 0, m.len()).into_iter().filter(|&at| ends_with_word(m[..at].trim_ascii_end(), "fn")) {
+            let Some(params) = matching(m, skip_ws(m, at + name.len())) else { continue };
+            let Some(open) = m[params..].iter().position(|&c| c == b'{').map(|brace| params + brace) else { continue };
+            let Some(close) = matching(m, open) else { continue };
+            // The condition or the `let` that reads the variable.
+            let ends = |c: &u8| matches!(c, b'{' | b'}' | b';');
+            compared.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
+                let from = m[..read].iter().rposition(ends).map_or(0, |end| end + 1);
+                let to = m[read..].iter().position(ends).map_or(close, |end| read + end);
+                contains(&m[from..to], b"==")
+            }));
+        }
     }
+    if compared.is_empty() { file.path.starts_with("crates/engine") } else { !compared.contains(&true) }
 }
 
 /// What a guard for another test does.
@@ -1365,10 +1371,21 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     path.rsplit_once("::").is_none_or(|(of_test, _)| of_test.split("::").eq(own))
 }
 
-/// Whether the `in_own_process` calls in `run`, a helper that the test `t` calls, keep `t` from going on. `code` is what
-/// runs of the file.
-fn guards_another(file: &File, code: &[u8], run: &TestFn, t: &TestFn) -> bool {
-    !all_start(file, t, GUARDS.iter().flat_map(|name| words(code, name, run.open, run.close)).collect())
+/// The first helper on the `path` from the test `t` to a change of the color settings whose `in_own_process` calls keep
+/// `t` from going on along it. `code` is what runs of the file.
+fn stopping_helper<'a>(file: &File, code: &[u8], helpers: &[Helper], path: &[&'a Helper], t: &TestFn) -> Option<&'a Helper> {
+    path.iter().enumerate().find_map(|(i, &helper)| {
+        let run = &helper.run;
+        // Where the helper calls the next one, or changes the settings itself.
+        let on = match path.get(i + 1) {
+            Some(&next) => {
+                helper_calls(file, code, helpers, t, run).into_iter().find(|&(_, called)| std::ptr::eq(&helpers[called], next)).map(|call| call.0)
+            }
+            None => helper.changes.iter().copied().find(|&at| !runs_alone(file, run, t, at)),
+        };
+        let guards = GUARDS.iter().flat_map(|name| words(code, name, run.open, on.unwrap_or(run.close))).collect();
+        (!all_start(file, t, guards)).then_some(helper)
+    })
 }
 
 /// The path of the test that the call of one of [`GUARDS`] at `guard` names with a literal.
@@ -2034,7 +2051,7 @@ mod tests {
         // A helper in the file itself decides for the file, wherever that is.
         for (child, count) in [("is_some()", 0), ("is_some_and(|v| v == name)", 1)] {
             let helper = format!(
-                "fn in_own_process(name: &str) -> bool {{\n    if std::env::var_os(CHILD).{child} {{ return true; }}\n    start(name);\n    false\n}}\n"
+                "fn in_own_process(name: &str) -> bool {{\n    if std::env::var_os(CHILD).{child} {{ return true; }}\n    assert!(start(name).code() == Some(0));\n    false\n}}\n"
             );
             let src = format!("{helper}#[test]\nfn one() {{\n{one}{two}    cms::set_active(profile());\n}}\n");
             for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs"] {
@@ -2120,6 +2137,12 @@ mod tests {
                 "",
                 "if !in_own_process(\"tests::other\") { return; } if !in_own_process(\"tests::one\") { return; }",
                 "`bridge` starts another test in a process of its own, and nothing after that runs for this one",
+            ),
+            // The guards come after a change that the shared process has made by then.
+            (
+                "",
+                "cms::set_active(profile()); if !in_own_process(\"tests::one\") { return; } if !in_own_process(\"tests::other\") { return; }",
+                "`bridge` changes the color settings that the tests beside this one read",
             ),
         ] {
             let hits = lint_file("crates/x/src/tests.rs", &src(earlier, bridge), &Ctx::default());
