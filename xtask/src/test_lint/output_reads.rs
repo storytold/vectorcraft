@@ -8,6 +8,7 @@
 //! that calls one of [`MEASURES`], or a parameter that gives a document and its box, and then one of [`ENCODES`].
 //! The calls can be in functions and closures of the file that it runs. They need one `OutputReads` that a `let`
 //! keeps over both, or an `OutputReads::go_on` over the encoding, which takes over the files that were read before.
+//! An `OutputReads` is for the thread that it starts on. An encoding on another thread needs its own `go_on`.
 //!
 //! It does not see an `OutputReads` of the caller, the steps of a function in another file, or that a measuring and
 //! an encoding call are in two branches of which one runs.
@@ -31,16 +32,18 @@ const EXPORTERS: &str = "crates/engine/src/cmd/fileio";
 const MEASURES: [&str; 3] = ["export_doc", "export_source", "selection_doc"];
 
 /// The functions that draw or write the art.
-const ENCODES: [&str; 9] = [
+const ENCODES: [&str; 11] = [
     "automatic_pens",
     "encode_all",
     "encode_all_with_base",
     "encode_native_into",
+    "encode_native_to",
     "encode_with_base",
     "encode_with_notes",
     "encode_with_notes_and_base",
     "encode_with_warnings",
     "encode_with_warnings_and_base",
+    "write_native_with",
 ];
 
 /// How many functions of the file the calls are followed through.
@@ -57,17 +60,19 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let calls = code.calls();
     let mut known = vec![None; code.all.len()];
     for _ in 0..STEPS {
-        known = calls.iter().map(|calls| code.whole(calls, &known)).collect();
+        known = calls.iter().enumerate().map(|(own, calls)| code.whole(own, calls, &known)).collect();
     }
     let mut hits = vec![];
     for calls in &calls {
         let steps: Vec<(&Call, Step)> = calls.iter().filter_map(|call| Some((call, call.step(&known)?))).collect();
         for &(encode, step) in &steps {
-            if !matches!(step, Step::Encodes { goes_on: false }) || code.goes_on(encode.at) {
+            let Step::Encodes { goes_on: false, away } = step else { continue };
+            if !away && code.goes_on(encode.at) {
                 continue;
             }
             // The arguments of a call run before it.
-            let before = |&&(call, step): &&(&Call, Step)| step == Step::Measures && call.at < encode.end && !code.shared(call.at, encode.at);
+            let before =
+                |&&(call, step): &&(&Call, Step)| step == Step::Measures && call.at < encode.end && (away || !code.shared(call.at, encode.at));
             let Some((measure, _)) = steps.iter().find(before) else { continue };
             let note = format!("`{}` encodes the art that `{}` measures, and can read its linked files again", encode.name, measure.name);
             let mut hit = file.hit(encode.at, Rule::OutputReads, "", note);
@@ -82,9 +87,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Measures,
-    /// With `goes_on`, it keeps the files that were read before.
+    /// With `goes_on`, it keeps the files that were read before. With `away`, an encoding that still needs those
+    /// files runs on a thread of its own.
     Encodes {
         goes_on: bool,
+        away: bool,
     },
 }
 
@@ -168,10 +175,10 @@ fn exporter(name: &str) -> Option<Step> {
     if MEASURES.contains(&name) {
         return Some(Step::Measures);
     }
-    ENCODES.contains(&name).then_some(Step::Encodes { goes_on: false })
+    ENCODES.contains(&name).then_some(Step::Encodes { goes_on: false, away: false })
 }
 
-/// The arguments of each call of a `spawn`. They run on a thread of their own.
+/// The arguments of each call of a `spawn`. The code in them runs on another thread.
 fn threads(m: &[u8]) -> Vec<Span> {
     let given = |(at, ..): (usize, String, bool)| {
         let arguments = arguments(m, at);
@@ -285,15 +292,32 @@ impl Code<'_> {
         plain && bound().into_iter().chain(alias()).any(gives_crop)
     }
 
-    /// What a function or a closure with these calls is as a whole. One that measures and encodes is an export of its own.
-    fn whole(&self, calls: &[Call], known: &[Option<Step>]) -> Option<Step> {
+    /// What the function or closure `own` with these calls is as a whole. One that measures and encodes is an export
+    /// of its own.
+    fn whole(&self, own: usize, calls: &[Call], known: &[Option<Step>]) -> Option<Step> {
         let steps: Vec<(usize, Step)> = calls.iter().filter_map(|call| Some((call.at, call.step(known)?))).collect();
         let measures = steps.iter().filter(|(_, step)| *step == Step::Measures).count();
         if measures == steps.len() {
             return (measures > 0).then_some(Step::Measures);
         }
-        let goes_on = || steps.iter().all(|&(at, step)| step == Step::Encodes { goes_on: true } || self.goes_on(at));
-        (measures == 0).then(|| Step::Encodes { goes_on: goes_on() })
+        if measures > 0 {
+            return None;
+        }
+        // A `spawn` around the whole callable starts the thread that the callable and its caller both run on.
+        let start = self.all[own].body.0;
+        let spawned = |at: usize| self.threads.iter().any(|&(from, to)| start <= from && from <= at && at < to);
+        let mut goes_on = true;
+        for (at, step) in steps {
+            if let Step::Encodes { goes_on: false, away } = step
+                && (away || !self.goes_on(at))
+            {
+                if away || spawned(at) {
+                    return Some(Step::Encodes { goes_on: false, away: true });
+                }
+                goes_on = false;
+            }
+        }
+        Some(Step::Encodes { goes_on, away: false })
     }
 
     /// The locals alive at `at`, on the thread that runs it. An `OutputReads` is for one thread.
@@ -363,6 +387,16 @@ mod tests {
     }
 
     #[test]
+    fn streaming_encoders_need_the_reads_from_measuring() {
+        let measure = "    let (doc, _) = crop(st, \"a\", \"vectorcraft\")?;\n";
+        for encode in ["fileio::write_native_with(path, stream, &doc, f, p, base, check)", "encode::encode_native_to(&doc, f, p, base, writer)"] {
+            let body = format!("{measure}    {encode}");
+            assert_eq!(in_function(&body), 1, "{encode}");
+            assert_eq!(in_function(&format!("    let _output = OutputReads::begin();\n{body}")), 0, "{encode}");
+        }
+    }
+
+    #[test]
     fn only_a_guard_that_lives_over_both_steps_counts() {
         let steps = |before: &str, between: &str| {
             in_function(&format!("{before}    let (doc, _) = crop(st, \"a\", \"tiff\")?;\n{between}    fileio::encode_all(&doc, \"tiff\", &p)"))
@@ -392,6 +426,30 @@ mod tests {
         }
         let kept = "    thread::spawn(move || {\n        let _output = OutputReads::go_on(&read);\n        fileio::encode_all(&doc, \"tiff\", &p)\n    });\n";
         assert_eq!(steps(begin, kept), 0);
+        // The whole export is on the other thread, with its closure.
+        let whole = "    thread::spawn(move || {\n        let _output = OutputReads::begin();\n        let write = |doc: &Document| fileio::encode_all(doc, \"tiff\", &p);\n        let (doc, _) = crop(st, \"a\", \"tiff\")?;\n        write(&doc)\n    });";
+        assert_eq!(in_function(whole), 0);
+        assert_eq!(in_function(&whole.replace("        let _output = OutputReads::begin();\n", "")), 1);
+    }
+
+    #[test]
+    fn a_helper_that_spawns_an_encoder_needs_a_guard_on_the_worker() {
+        let helpers = "fn spawn_writer(doc: Document, read: ReadForOutput) {\n    thread::spawn(move || {\n        \
+                       fileio::encode_all(&doc, \"tiff\", &Value::Null)\n    });\n}\n\
+                       fn forward(doc: Document, read: ReadForOutput) {\n    let _output = OutputReads::go_on(&read);\n    \
+                       spawn_writer(doc, read);\n}\n";
+        let guarded = helpers.replace("fileio::encode_all", "let _output = OutputReads::go_on(&read);\n        fileio::encode_all");
+        for call in ["spawn_writer", "forward"] {
+            for resume in ["", "    let _resume = OutputReads::go_on(&read);\n"] {
+                let caller = format!(
+                    "fn page(st: &DocState) -> Result<()> {{\n    let _output = OutputReads::begin();\n    \
+                     let (doc, _) = fileio::selection_doc(st, \"a\", \"tiff\")?;\n    let read = ReadForOutput::so_far();\n\
+                     {resume}    {call}(doc, read);\n    Ok(())\n}}\n"
+                );
+                assert_eq!(lines(DIALOG, &format!("{helpers}{caller}")).len(), 1, "{call}");
+                assert_eq!(lines(DIALOG, &format!("{guarded}{caller}")).len(), 0, "{call}");
+            }
+        }
     }
 
     #[test]
