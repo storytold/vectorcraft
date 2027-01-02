@@ -235,11 +235,12 @@ impl NearestEnds {
         })
     }
 
-    /// The distance from `from` to the box around the unjoined ends of part `at`.
+    /// The distance from `from` to the box around the unjoined ends of part `at`, rounded as
+    /// [`Point::distance`] rounds: a very small one is zero in both.
     fn distance_to(&self, at: usize, from: Point) -> f64 {
         self.parts[at].live.map_or(f64::INFINITY, |Live { bounds: b, .. }| {
             let (dx, dy) = ((b.x0 - from.x).max(from.x - b.x1).max(0.0), (b.y0 - from.y).max(from.y - b.y1).max(0.0));
-            dx.hypot(dy)
+            Point::ORIGIN.distance(Point::new(dx, dy))
         })
     }
 
@@ -326,9 +327,18 @@ mod tests {
             ends.1 = ends.0;
         }
         let far = vec![(Point::new(1e200, 0.0), Point::new(-1e200, 0.0)); 12];
-        for (name, ends) in
-            [("grid", grid(8)), ("turned", turned), ("scattered", scattered(150)), ("same", same), ("fan", fan), ("dots", dots), ("far", far)]
-        {
+        let small = |p: Point| Point::new(p.x * 1e-170, p.y * 1e-170);
+        let tiny: Vec<_> = scattered(40).into_iter().map(|(first, last)| (small(first), small(last))).collect();
+        for (name, ends) in [
+            ("grid", grid(8)),
+            ("turned", turned),
+            ("scattered", scattered(150)),
+            ("same", same),
+            ("fan", fan),
+            ("dots", dots),
+            ("far", far),
+            ("tiny", tiny),
+        ] {
             join_all(&ends, |left, next| assert_eq!(Some(next), compared(left), "{name}"));
         }
     }

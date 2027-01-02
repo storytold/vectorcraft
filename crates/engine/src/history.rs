@@ -923,7 +923,7 @@ pub struct History {
     pub(crate) seen_now: Option<SeenNow>,
     /// Between [`History::hold_costs`] and [`History::settle_costs`]: whether the memory of the newest
     /// step is still to be counted.
-    cost_due: Option<bool>,
+    pub(crate) cost_due: Option<bool>,
 }
 
 /// The [`HistoryEntry::origin`] of steps, as runs of numbers that follow one another: the last of each run
