@@ -106,6 +106,8 @@ struct Constant {
     owner: Option<String>,
     /// The string literals in its value.
     texts: Vec<String>,
+    /// Whether it also has text that `texts` lacks: the text of another constant or what a macro such as `concat!` gives.
+    is_partial: bool,
 }
 
 /// The code that runs a command.
@@ -153,7 +155,8 @@ impl Interface {
                     places.entry(text).or_default().push((file, at, len));
                 }
                 for (at, name) in capitals(&source.m, body) {
-                    if let Some([text]) = interface.constant(file, at, name).map(|constant| &constant.texts[..]) {
+                    let constant = interface.constant(file, at, name).filter(|constant| !constant.is_partial);
+                    if let Some([text]) = constant.map(|constant| &constant.texts[..]) {
                         places.entry(text.clone()).or_default().push((file, at, name.len()));
                     }
                 }
@@ -278,8 +281,12 @@ impl Source {
             let (scope, owner) = (enclosing_brace(&source.m, at), source.type_around(at));
             // No path that the check reads leads into an inline module.
             if scope.is_none() || owner.is_some() || function_at(&source.all, at).is_some() {
-                let texts = source.texts((at, statement_end(&source.m, at))).into_iter().map(|(_, text)| text).collect();
-                source.constants.entry(name).or_default().push(Constant { scope, owner, texts });
+                let end = statement_end(&source.m, at);
+                let texts = source.texts((at, end)).into_iter().map(|(_, text)| text).collect();
+                let value = (at..end).find(|&i| source.m[i] == b'=').unwrap_or(end);
+                let is_text = !words(&source.m, b"str", at, value).is_empty();
+                let is_partial = is_text && (source.m[value..end].contains(&b'!') || !capitals(&source.m, (value, end)).is_empty());
+                source.constants.entry(name).or_default().push(Constant { scope, owner, texts, is_partial });
             }
         }
         Some(source)
@@ -398,8 +405,9 @@ impl Walk<'_> {
     }
 
     /// Reads the code of `span`, where the params have the name `params`. Returns false when they go where the check
-    /// cannot follow them. `shared` tells that the function runs the code for each of its commands: a call there that
-    /// gets the id too is skipped, as its function handles commands by itself.
+    /// cannot follow them, and when they are read by a constant whose text the check does not know. `shared` tells that the
+    /// function runs the code for each of its commands: a call there that gets the id too is skipped, as its function
+    /// handles commands by itself.
     fn follow(&mut self, file: usize, span: Span, params: &str, shared: bool) -> bool {
         if !self.seen.insert((file, span, params.to_owned())) {
             return true;
@@ -434,6 +442,10 @@ impl Walk<'_> {
         if shared && arguments(m, callee.0).iter().any(is_id) {
             return true;
         }
+        // The function can read the params by a key that it gets beside them.
+        if arguments(m, callee.0).iter().any(|&arg| self.named_constant(file, arg).flatten().is_some_and(|constant| constant.is_partial)) {
+            return false;
+        }
         let name = String::from_utf8_lossy(&m[callee.0..callee.1]).into_owned();
         let Some((file, function)) = self.interface.function(file, callee.0, &name, method) else { return false };
         let function = &self.interface.sources[file].all[function];
@@ -441,12 +453,18 @@ impl Walk<'_> {
         params.bytes().all(is_ident) && self.follow(file, function.body, params, false)
     }
 
-    /// Whether the check knows the key of a read: when it is a constant, the interface has to have that one.
+    /// Whether the check knows the key of a read: when it is a constant, the interface has to have that one with all its text.
     fn knows_key(&self, file: usize, key: Span) -> bool {
+        self.named_constant(file, key).is_none_or(|constant| constant.is_some_and(|constant| !constant.is_partial))
+    }
+
+    /// The constant whose name is the whole argument: `Some(None)` for one that [`Interface::constant`] does not find, and
+    /// `None` for any other argument.
+    fn named_constant(&self, file: usize, arg: Span) -> Option<Option<&Constant>> {
         let m = &self.interface.sources[file].m;
-        let (from, to) = unborrowed(m, key);
-        let constant = capitals(m, (from, to)).pop().filter(|&(at, name)| at + name.len() == to && path_start(m, at) == from);
-        constant.is_none_or(|(at, name)| self.interface.constant(file, at, name).is_some())
+        let (from, to) = unborrowed(m, arg);
+        let (at, name) = capitals(m, (from, to)).pop().filter(|&(at, name)| at + name.len() == to && path_start(m, at) == from)?;
+        Some(self.interface.constant(file, at, name))
     }
 }
 
@@ -691,6 +709,31 @@ mod tests {
             let arm = format!("{before}    match id {{\n        \"ui.set.save\" => Some({call}),\n        _ => None,\n    }}");
             let src = format!("const ID: &str = \"id\";\nstatic KEYS: [&str; 2] = [\"id\", \"path\"];\n{}", handler(&arm));
             assert_eq!(saved(&[(RUN, &src)]), (1, vec![]), "{call}");
+        }
+    }
+
+    /// A constant can take its text from another constant or from a macro. The check leaves out a command whose code reads
+    /// the params by one, and does not take one for the id of a command.
+    #[test]
+    fn a_constant_with_text_from_elsewhere_leaves_its_command_out() {
+        for (value, found) in [
+            ("KEY: &str = \"id\"", (1, vec![])),
+            ("KEY: &str = \"name\"", reported()),
+            ("KEY: &str = ID", (0, vec![])),
+            ("KEY: &str = concat!(\"i\", \"d\")", (0, vec![])),
+            ("KEY: [&str; 2] = [ID, \"name\"]", (0, vec![])),
+            // A number is no key.
+            ("KEY: &str = \"name\";\nconst SIZE: usize = ID.len()", reported()),
+        ] {
+            for call in ["app.save(p.get(KEY), p.get(\"path\"), SIZE)", "app.save(text_of(KEY, p), p.get(\"path\"), SIZE)"] {
+                let helper = "fn text_of(key: &str, p: &Value) -> Option<String> {\n    p.get(key).map(Value::to_string)\n}\n";
+                let src = format!("const ID: &str = \"id\";\nconst {value};\n{helper}{}", runs("", call));
+                assert_eq!(saved(&[(RUN, &src)]), found, "{value} {call}");
+            }
+        }
+        let arm = handler("    match id {\n        SAVE_SET => Some(app.save(p.get(\"path\"))),\n        _ => None,\n    }");
+        for (value, found) in [("\"ui.set.save\"", reported()), ("concat!(\"ui.set.save\", SUFFIX)", (0, vec![]))] {
+            assert_eq!(saved(&[(RUN, &format!("const SAVE_SET: &str = {value};\n{arm}"))]), found, "{value}");
         }
     }
 
