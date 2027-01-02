@@ -110,7 +110,8 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
         // `list.len()` takes one step, but a range or a `take` up to it takes one for each entry.
         let reads = |at: usize| {
             let asked = &steps[at + list.len()..];
-            !asked.starts_with(".is_empty()") && (!asked.starts_with(".len()") || counts_turns(steps.as_bytes(), at))
+            let length = (at, at + list.len() + ".len()".len());
+            !asked.starts_with(".is_empty()") && (!asked.starts_with(".len()") || counts_turns(steps.as_bytes(), length))
         };
         let again = || words(steps.as_bytes(), list.as_bytes(), close + 1, steps.len()).into_iter().any(reads);
         let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(") && !again();
@@ -123,11 +124,22 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
     Some(list.to_owned())
 }
 
-/// Whether the value at `at`, in a closure of the chain `m`, tells how often something is done: it is in the end of a
-/// range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
-/// entries.
-fn counts_turns(m: &[u8], mut at: usize) -> bool {
+/// Whether the value `m[at..end]`, in a closure of the chain `m`, tells how often something is done: it is in the end of
+/// a range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
+/// entries, and the `min` of the value and a constant is a fixed number.
+fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
+    let is_fixed = |code: &[u8]| std::str::from_utf8(code).is_ok_and(constant);
     while let Some(open) = enclosing_open(m, at).filter(|&open| m[open] == b'(') {
+        let limit = end + ".min".len();
+        if m[end..].starts_with(b".min(") && matching(m, limit).is_some_and(|close| is_fixed(&m[limit + 1..close])) {
+            return false;
+        }
+        if let Some(other) = m[..open].strip_suffix(b".min") {
+            let name = other.len() - other.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+            if is_fixed(&other[name..]) {
+                return false;
+            }
+        }
         let own = |&i: &usize| enclosing_open(m, i) == Some(open);
         let ends = |i: &usize| matches!(m[*i], b',' | b';' | b'|') || m[..=*i].ends_with(b"=>");
         let from = (open + 1..at).rev().find(|i| ends(i) && own(i)).unwrap_or(open);
@@ -140,7 +152,7 @@ fn counts_turns(m: &[u8], mut at: usize) -> bool {
         if m[from] == b'|' {
             return false;
         }
-        at = open;
+        (at, end) = (open, matching(m, open).map_or(m.len(), |close| close + 1));
     }
     false
 }

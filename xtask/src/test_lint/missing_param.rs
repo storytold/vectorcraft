@@ -90,7 +90,7 @@ pub(super) fn module_start(m: &[u8], at: usize) -> usize {
 
 /// The modules with a block around `at`, the outer one first: the `{` and the name of each. Also whether nothing
 /// else, such as a function or an `impl`, is around `at`.
-fn inline_modules(m: &[u8], at: usize) -> (Vec<(usize, String)>, bool) {
+pub(super) fn inline_modules(m: &[u8], at: usize) -> (Vec<(usize, String)>, bool) {
     let (mut modules, mut is_direct) = (vec![], true);
     for open in std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open)) {
         let module = words(m, b"mod", 0, open).last().map(|&at| plain_name(m, skip_ws(m, at + "mod".len())));
@@ -121,15 +121,23 @@ fn name_of(run: &str) -> Option<&str> {
     run.bytes().all(|c| is_ident(c) || c == b':').then(|| run.rsplit("::").next()).flatten()
 }
 
-/// Whether the import `path`, as [`imports_at`] gives it, brings in `name`, also in place of another name: `use a::b as
-/// name;`, which has no spaces there.
+/// Whether the import `path`, as [`scoped_imports`] gives it, brings in `name`, also in place of another name.
 fn gives_name(path: &str, name: &str) -> bool {
-    path.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with("::") || rest.ends_with("as"))
+    path.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with("::") || rest.ends_with(" as "))
 }
 
-/// The paths that the `use`s of a file name, each with its [`import_scope`].
+/// The paths that the `use`s of a file name, each with its [`import_scope`]. An import under another name is
+/// `a::b as name`.
 fn scoped_imports(m: &[u8]) -> Vec<(Range<usize>, String)> {
-    imports_at(m).filter_map(|(at, path)| Some((import_scope(m, at)?, path))).collect()
+    let spaced = |at: usize, path: String| {
+        let renamed = words(m, b"as", at, statement_end(m, at)).into_iter().find_map(|word| {
+            let (from, to) = plain_name(m, skip_ws(m, word + "as".len()));
+            let name = String::from_utf8_lossy(&m[from..to]);
+            path.strip_suffix(&*name)?.strip_suffix("as").map(|old| format!("{old} as {name}"))
+        });
+        renamed.unwrap_or(path)
+    };
+    imports_at(m).filter_map(|(at, path)| Some((import_scope(m, at)?, spaced(at, path)))).collect()
 }
 
 /// The block or the file in which the name that the `use` or the `type` at `at` declares can be used.
@@ -479,6 +487,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             (handler("z").as_str(), "use super::b::create;", Some("y")),
             ("use super::a::create;\n", "", Some("x")),
             ("", "use super::b::create;", Some("y")),
+            // The import of another name that ends the same way.
+            ("use super::a::create;\n", "use super::b::canvascreate;", Some("x")),
+            (handler("z").as_str(), "use super::b::canvascreate;", Some("z")),
             // Nothing is known of a function under another name, or of two imports in one block.
             ("use super::a::create;\n", "use super::b::make as create;", None),
             ("", "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),

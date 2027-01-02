@@ -225,12 +225,12 @@ fn label_before(m: &[u8], start: usize) -> Option<&[u8]> {
 pub(super) fn jump_target(m: &[u8], at: usize) -> Option<Span> {
     let word = m[at..].iter().take_while(|&&c| is_ident(c)).count();
     let name = label(m, skip_ws(m, at + word));
-    let around = loops(m).into_iter().rfind(|l| l.open < at && at < l.close && (name.is_none() || l.label(m) == name));
-    around.map(|l| (l.open, l.close)).or_else(|| {
-        let blocks = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
-        let open = blocks.into_iter().find(|&open| name.is_some() && label_before(m, open) == name)?;
-        Some((open, matching(m, open)?))
-    })
+    let around = loops(m).into_iter().filter(|l| l.open < at && at < l.close && (name.is_none() || l.label(m) == name)).map(|l| l.open).max();
+    let mut blocks = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
+    let block = blocks.find(|&open| name.is_some() && label_before(m, open) == name);
+    // An inner label hides an outer one of the same name.
+    let open = around.max(block)?;
+    Some((open, matching(m, open)?))
 }
 
 #[cfg(test)]
@@ -333,6 +333,13 @@ mod tests {
             let src = format!("'all: {{ 'rows: for r in rows {{ loop {{ {jump} }} }} }}");
             let (open, close) = jump_target(src.as_bytes(), src.find(jump).unwrap()).unwrap();
             assert_eq!(src[open..=close], target.replace("JUMP", jump), "{jump}");
+        }
+        // Of two with one label, the inner one counts.
+        for (src, target) in
+            [("'a: loop { 'a: { break 'a; } }", "{ break 'a; }"), ("'a: { 'a: loop { if b { break 'a; } } }", "{ if b { break 'a; } }")]
+        {
+            let (open, close) = jump_target(src.as_bytes(), src.find("break").unwrap()).unwrap();
+            assert_eq!(&src[open..=close], target, "{src}");
         }
         assert_eq!(jump_target(b"{ break; }", 2), None);
     }

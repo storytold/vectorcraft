@@ -231,7 +231,16 @@ mod tests {
     /// The closure after a `take` of a few entries goes through the whole list again.
     #[test]
     fn a_range_up_to_the_length_of_the_list_is_a_search_of_all_of_it() {
-        for (turns, count) in [("0..ids.len()", 1), ("0..ids.len().min(8)", 1), ("0..8", 0)] {
+        for (turns, count) in [
+            ("0..ids.len()", 1),
+            ("0..ids.len().min(n)", 1),
+            ("0..n.min(ids.len())", 1),
+            // The list does not change how many there can be.
+            ("0..8", 0),
+            ("0..ids.len().min(8)", 0),
+            ("0..(ids.len() - 1).min(Id::MAX)", 0),
+            ("0..Id::MAX.min(ids.len())", 0),
+        ] {
             let condition = format!("!ids.iter().take(1).flat_map(|_| {turns}).any(|j| kept[j] == i.id)");
             assert_eq!(lines_of(&PLAIN.replace("!ids.contains(&i.id)", &condition)).len(), count, "{turns}");
         }

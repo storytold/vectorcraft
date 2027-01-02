@@ -12,7 +12,7 @@
 //! `if !cfg!(windows) { return … }`.
 
 use super::command_params::literal;
-use super::flow::{Source, Span, arguments, bare, callables, receiver, source, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, unborrowed};
 use super::loops::{checked_open, shipped};
 use super::types::{after_attributes, plain_name};
 use super::{
@@ -46,7 +46,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             let name = from + m[from..to].iter().take_while(|&&c| name_byte(c)).count();
             let Some(Source::Let(value)) = source(m, &all, &String::from_utf8_lossy(&m[from..name]), at) else { continue };
             let Some(part) = part_of(m, value, (name, to)) else { continue };
-            text = part;
+            text = in_block(m, &all, value, part);
         }
         if !of_path(m, text) || on_windows(file, m, at) {
             continue;
@@ -105,11 +105,28 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
             value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
                 let (start, end) = plain_name(m, after_attributes(m, from, to));
                 let colon = skip_ws(m, end);
-                (&m[start..end] == name && colon < to && m[colon] == b':').then_some((colon + 1, to))
+                // `Link { text }` takes the local `text`.
+                let given = if colon < to && m[colon] == b':' { colon + 1 } else { start };
+                (&m[start..end] == name).then_some((given, to))
             })?;
         }
         rest.0 = end;
     }
+}
+
+/// The value that `part` of `value` has: the value of the local that it starts with, when a block in `value` binds that.
+fn in_block(m: &[u8], all: &[Callable], value: Span, mut part: Span) -> Span {
+    while !of_path(m, part) {
+        let (start, end) = plain_name(m, bare(m, part).0);
+        if start == end {
+            break;
+        }
+        match source(m, all, &String::from_utf8_lossy(&m[start..end]), start) {
+            Some(Source::Let(own)) if value.0 <= own.0 && own.1 <= start => part = own,
+            _ => break,
+        }
+    }
+    part
 }
 
 /// The expression that gives `value` its value: without the parentheses around it, and the last one of a plain block.
@@ -263,6 +280,10 @@ mod tests {
             r#"    let link = { let id = next(); (Link { id, text: dir.to_string_lossy() }) }; link.text.replace('\\', "/")"#,
             r#"    let link = unsafe { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
             r#"    let pair = { ("a", dir.to_string_lossy()) }; pair.1.replace('\\', "/")"#,
+            // A local of that block has the text.
+            r#"    let pair = { let raw = dir.to_string_lossy(); (raw, 0) }; pair.0.replace('\\', "/")"#,
+            r#"    let pair = { let raw = dir.to_string_lossy(); let own = raw.trim(); (own.to_owned(), 0) }; pair.0.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); Link { id: 1, text } }; link.text.replace('\\', "/")"#,
             r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
             r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
@@ -298,6 +319,7 @@ mod tests {
             r#"    let link = Link { text: r"a\b", dir: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
             r#"    let link = { Link { text: r"a\b", dir: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
             r#"    let pair = { (dir.to_string_lossy(), r"a\b") }; pair.1.replace('\\', "/")"#,
+            r#"    let pair = { let raw = dir.to_string_lossy(); let own = r"a\b"; (raw, own) }; pair.1.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,
             r#"    let text = match dir { d if d.to_str().is_some() => r"a\b", _ => r"c\d" }; text.replace('\\', "/")"#,

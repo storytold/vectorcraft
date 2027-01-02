@@ -23,7 +23,7 @@ use std::path::Path;
 
 use super::flow::{path_before, trait_end, type_path};
 use super::loops::is_word;
-use super::missing_param::{import_scope, imports_at, module_start};
+use super::missing_param::{import_scope, imports_at, inline_modules, module_start};
 use super::shared_process::type_head;
 use super::types::{after_attributes, declared, fields, name_len, plain_name};
 use super::{
@@ -281,26 +281,43 @@ fn is_given_away(m: &[u8], imports: &[(usize, String)], (name, scopes): (&str, &
 }
 
 /// Whether the code at `at` gets `name` from the block or the module `scope` around it. A module gets the names of the
-/// one around it only with `use super::*;`. An import of the name itself in a block or a module between the two comes
-/// first.
+/// one around it only with an import from there, as `use super::*;`. An import of the name itself in a block or a module
+/// between the two comes first.
 fn reaches(m: &[u8], imports: &[(usize, String)], (name, scope): (&str, &Range<usize>), at: usize) -> bool {
     let start = module_start(m, at);
-    let in_sight = |place: usize| module_start(m, place) == start && import_scope(m, place).is_some_and(|block| block.contains(&at));
-    let is_nearer = |place: usize| import_scope(m, place).is_some_and(|block| block.start > scope.start);
-    let brings = |import: &str| import.strip_suffix(name).is_some_and(|path| path.ends_with("::"));
-    if imports.iter().any(|(place, import)| brings(import) && in_sight(*place) && is_nearer(*place)) {
-        return false;
+    let in_sight = |place: usize| {
+        let block = import_scope(m, place).filter(|block| module_start(m, place) == start && block.contains(&at));
+        block.map(|block| block.start)
+    };
+    let nearer = imports.iter().filter(|(place, _)| in_sight(*place).is_some_and(|block| block > scope.start));
+    let named = nearer.filter_map(|(place, import)| Some((in_sight(*place)?, import.strip_suffix(name)?.strip_suffix("::")?)));
+    if let Some((block, path)) = named.max_by_key(|&(block, _)| block) {
+        // `use self::Shape;` in a function and `use super::Shape;` give what the name is there.
+        return module_around(m, path, at).is_some_and(|place| place < block && reaches(m, imports, (name, scope), place));
     }
-    if scope.start >= start {
-        return true;
+    let brings_all = |(place, import): &(usize, String)| {
+        // The path of the file is not known here, so another path from the crate can be the file.
+        let file = |path: &str| path.split("::").next().filter(|first| *first == "crate").map(|_| 0);
+        let around = import.strip_suffix("::*").filter(|_| in_sight(*place).is_some());
+        let around = around.and_then(|path| module_around(m, path, at).or_else(|| file(path)));
+        around.is_some_and(|place| place < start && reaches(m, imports, (name, scope), place))
+    };
+    scope.start >= start || imports.iter().any(brings_all)
+}
+
+/// The start of the module that `path` leads to from `at`, when that module is around `at`. A path from the crate leads
+/// to an inline module by its last name.
+fn module_around(m: &[u8], path: &str, at: usize) -> Option<usize> {
+    if path.starts_with("crate::") {
+        let last = last_name(path);
+        return inline_modules(m, at).0.iter().rfind(|(_, name)| name == last).map(|(open, _)| open + 1);
     }
-    imports.iter().any(|(place, import)| {
-        // How many modules out the names of `super::super::*` are.
-        let path = import.strip_prefix("self::").unwrap_or(import);
-        let Some(supers) = path.strip_suffix("::*").filter(|path| path.split("::").all(|part| part == "super")) else { return false };
-        let out = supers.split("::").try_fold(at, |inside, _| module_start(m, inside).checked_sub(1));
-        in_sight(*place) && out.is_some_and(|outside| reaches(m, imports, (name, scope), outside))
-    })
+    let path = path.strip_prefix("self").map_or(path, |rest| rest.strip_prefix("::").unwrap_or(rest));
+    let mut start = module_start(m, at);
+    for part in path.split("::").filter(|part| !part.is_empty()) {
+        start = module_start(m, start.checked_sub(1).filter(|_| part == "super")?);
+    }
+    Some(start)
 }
 
 /// The names that `m` declares with `type`, each with its place and the path of its type without arguments. The
@@ -605,6 +622,10 @@ mod tests {
             "type Shape = Other; mod a { use super::*; fn f() { Shape { w, h } } }",
             "type Shape = Other; mod a { use super::*; mod b { use super::*; fn f() { Shape { w, h } } } }",
             "type Shape = Other; mod a { mod b { use super::super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; fn f() { use self::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { use super::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } }",
+            "mod parent { type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } } }",
             "use foreign::Shape; impl CopyShape for foreign::Shape { fn copy(&self) -> Self { Self { w, h } } }",
             "type Shape<T> = other::Shape<T>; let a = Shape { w, h };",
             "use other::Shape; impl Shape { fn f() -> Self { Self { w, h } } }",
