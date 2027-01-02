@@ -57,9 +57,9 @@ mod type3_size;
 #[cfg(test)]
 pub(crate) use apart::TEST_MAX_WORK;
 pub(crate) use brackets::{type_pairs, type_unpaired};
-pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
+pub(crate) use cid::{replacement, same_shape};
 #[cfg(test)]
 pub(crate) use entry::{
     CLIPS_LEFT_OUT, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, HIDDEN_ART_MOVED, MASK_HIDES_BELOW, MASKS_SHOW_BELOW, SPAN_LETTERS_SHOW_BELOW,

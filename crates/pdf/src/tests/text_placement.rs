@@ -470,6 +470,23 @@ fn vertical_glyphs_narrower_than_an_em_stay_on_their_column() {
     lands(&format!("BT /F5 24 Tf 150 180 Td {} Tj ET", gids("§±×")), "", &["§±×"]);
 }
 
+/// A number between the strings of `TJ` moves the next glyph down the column when it is positive, and up
+/// when it is negative (ISO 32000-1 §9.4.3). The glyphs before and after it stay where they are, next to
+/// the space that a wide gap reads as too.
+#[test]
+fn unevenly_spaced_glyphs_stay_in_their_places_down_the_column() {
+    let [section, plus_minus, times] = ["§", "±", "×"].map(gids);
+    for font in ["F5", "F6"] {
+        for (shown, text) in [
+            (format!("{section} 400 {plus_minus} -200 {times}"), "§±×"),
+            (format!("{section} 200 {plus_minus} -200 {times}"), "§±×"),
+            (format!("{section} {plus_minus} 950 {times}"), "§± ×"),
+        ] {
+            lands(&format!("BT /{font} 24 Tf 150 180 Td [{shown}] TJ ET"), "", &[text]);
+        }
+    }
+}
+
 /// Type 3 glyphs (drawn by their procedures, kept as outlines) are scaled by the font's matrix:
 /// the same boxes at 1000 and at 100 units an em.
 #[test]

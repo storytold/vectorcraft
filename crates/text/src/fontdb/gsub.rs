@@ -23,6 +23,10 @@ use skrifa::raw::tables::layout::{ChainedSequenceContext, SequenceContext, Seque
 
 use super::FontFace;
 
+mod forms;
+
+pub use forms::{FeatureGlyph, FeatureGlyphs};
+
 /// Caps on what a damaged or very large `GSUB` table can make a face read: feature records,
 /// lookups per feature and in all, subtables per lookup and in all, glyphs per alternate set, and
 /// glyphs and substitutions listed in all.
@@ -137,6 +141,8 @@ pub(super) struct GsubIndex {
     /// The face's glyph categories ([`FontFace::glyph_categories`]), read the first time they are
     /// asked for.
     categories: std::sync::OnceLock<Vec<GlyphCategory>>,
+    /// The lookups [`FontFace::feature_glyphs`] looks in, read the first time the glyphs are asked for.
+    feature_lookups: std::sync::OnceLock<forms::FeatureLookups>,
 }
 
 /// A kind of glyph that the Glyphs panel's Show menu lists by OpenType feature
@@ -744,6 +750,54 @@ where
     }
 }
 
+/// Adds the lookup indices that the rules of the first `n` of `subtables` call, within the remaining
+/// read budget, and returns how many subtables it read: none when they are not contextual.
+fn read_called_lookups(subtables: &SubstitutionSubtables<'_>, n: usize, reads: &mut usize, calls: &mut Vec<u16>) -> usize {
+    let mut read = 0;
+    match subtables {
+        SubstitutionSubtables::Contextual(subtables) => {
+            for t in subtables.iter().take(n).inspect(|_| read += 1).flatten() {
+                match t {
+                    SequenceContext::Format1(t) => read_rule_sets(
+                        t.seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                        |s| s.seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                        reads,
+                        calls,
+                    ),
+                    SequenceContext::Format2(t) => read_rule_sets(
+                        t.class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                        |s| s.class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                        reads,
+                        calls,
+                    ),
+                    SequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), reads, calls),
+                }
+            }
+        }
+        SubstitutionSubtables::ChainContextual(subtables) => {
+            for t in subtables.iter().take(n).inspect(|_| read += 1).flatten() {
+                match t {
+                    ChainedSequenceContext::Format1(t) => read_rule_sets(
+                        t.chained_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                        |s| s.chained_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                        reads,
+                        calls,
+                    ),
+                    ChainedSequenceContext::Format2(t) => read_rule_sets(
+                        t.chained_class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                        |s| s.chained_class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                        reads,
+                        calls,
+                    ),
+                    ChainedSequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), reads, calls),
+                }
+            }
+        }
+        _ => {}
+    }
+    read
+}
+
 impl GsubIndex {
     /// Records a substitution's first origin for glyph discovery and its first usable origin, with the
     /// value `spelling` gives its feature, for spelling.
@@ -827,7 +881,7 @@ impl GsubIndex {
             let Ok(subtables) = lookup.subtables() else { continue };
             let n = MAX_SUBTABLES.min(reads);
             let mut calls = Vec::new();
-            match subtables {
+            match &subtables {
                 SubstitutionSubtables::Ligature(subtables) => {
                     for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
                         self.read_ligature_subtable(&t, tag, glyphs, &mut room);
@@ -836,44 +890,7 @@ impl GsubIndex {
                         }
                     }
                 }
-                SubstitutionSubtables::Contextual(subtables) if depth < MAX_CONTEXT_DEPTH && rule_reads > 0 => {
-                    for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
-                        match t {
-                            SequenceContext::Format1(t) => read_rule_sets(
-                                t.seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
-                                |s| s.seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
-                                &mut rule_reads,
-                                &mut calls,
-                            ),
-                            SequenceContext::Format2(t) => read_rule_sets(
-                                t.class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
-                                |s| s.class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
-                                &mut rule_reads,
-                                &mut calls,
-                            ),
-                            SequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), &mut rule_reads, &mut calls),
-                        }
-                    }
-                }
-                SubstitutionSubtables::ChainContextual(subtables) if depth < MAX_CONTEXT_DEPTH && rule_reads > 0 => {
-                    for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
-                        match t {
-                            ChainedSequenceContext::Format1(t) => read_rule_sets(
-                                t.chained_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
-                                |s| s.chained_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
-                                &mut rule_reads,
-                                &mut calls,
-                            ),
-                            ChainedSequenceContext::Format2(t) => read_rule_sets(
-                                t.chained_class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
-                                |s| s.chained_class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
-                                &mut rule_reads,
-                                &mut calls,
-                            ),
-                            ChainedSequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), &mut rule_reads, &mut calls),
-                        }
-                    }
-                }
+                _ if depth < MAX_CONTEXT_DEPTH && rule_reads > 0 => reads -= read_called_lookups(&subtables, n, &mut rule_reads, &mut calls),
                 _ => {}
             }
             for called in calls {
