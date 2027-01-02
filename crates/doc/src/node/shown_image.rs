@@ -153,26 +153,86 @@ pub(super) fn has_visible_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible)
 }
 
-/// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
-/// type, with a symbol instance or with effects, whose region is not its own box, and once `objects`
-/// passes [`MAX_OBJECTS`]. Each object of the path adds to `objects` twice: for this look and for its box.
-fn clip_box(n: &Node, xf: Affine, objects: &mut usize) -> Option<Rect> {
+/// Is `n` an envelope around a Repeat, or does it hold one?
+fn bends_repeat(n: &Node) -> bool {
+    let bends = matches!(n.kind, NodeKind::Envelope { .. }) && crate::pattern::holds_repeat(n);
+    bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
+}
+
+/// Can a Repeat in `n`, which holds no symbol instances, lay its copies out again at `place`, past the box of
+/// `n`? One does when a copy in `n` or `place` turns, flips or stretches it.
+fn lays_out_again(n: &Node, place: Option<Place<'_>>) -> bool {
+    crate::pattern::holds_repeat(n)
+        && (crate::pattern::turns_repeats(n, false) || place.is_some_and(|place| place.symbols.symbol_boxes().lays_out_repeats_again(n, place.xf)))
+}
+
+/// The box that `n`, which [`lays_out_again`] is true of, draws in at `place`, measured as it is placed. `None`
+/// without `place`, and for an envelope around a Repeat, which can draw it past its own shape.
+fn laid_out_box(n: &Node, place: Option<Place<'_>>) -> Option<Rect> {
+    let place = place.filter(|_| !bends_repeat(n))?;
+    let mut placed = n.clone();
+    placed.transform(place.xf, true);
+    placed.reach_bounds_with(&place.symbols.symbol_boxes())
+}
+
+/// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
+/// of `n` ([`lays_out_again`])? It counts wherever `clip` is when those copies have no known box
+/// ([`laid_out_box`]). `n` holds no symbol instances, and `clip` has an area.
+fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
+    lays_out_again(n, place) && laid_out_box(n, place).is_none_or(|b| b.intersect(clip).area() > 0.0)
+}
+
+/// Does `clip`, the box that the clipping paths around an object show together, show nothing?
+fn is_empty(clip: Rect) -> bool {
+    clip.area() <= 0.0
+}
+
+/// Can the region that `n` clips to, as a clipping path or as a part of one, differ from its own box? That of
+/// type, of a symbol instance and of an object with visible effects, its own or of a fill or stroke, can.
+fn has_unmeasured_region(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+        || has_visible_effects(n)
+        || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
+}
+
+/// Does `n` hold a visible image or placed document under a clipping path that is or holds an object with an
+/// unmeasured region ([`has_unmeasured_region`])? The box of `n` can then leave out where that image shows.
+/// `unmeasured` tells whether `n` itself is under such a path.
+fn holds_unmeasured_image(n: &Node, unmeasured: bool) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    if matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+        return unmeasured;
+    }
+    let mut look = |c: &Node| if has_unmeasured_region(c) { Break(()) } else { Continue(()) };
+    let unmeasured = unmeasured || n.clipping_path().is_some_and(|path| path.try_walk(&mut look).is_break());
+    let path = n.clipping_path_index();
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| c.visible && path != Some(i) && holds_unmeasured_image(c, unmeasured))
+}
+
+/// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
+/// with a symbol instance or with effects, whose region is not its own box, and once `objects` passes
+/// [`MAX_OBJECTS`]. The box of a path with a blend takes in where its steps can lie, and that of a path with a
+/// Repeat that is laid out again takes in those copies, or is `None` where they have no known box
+/// ([`laid_out_box`]). Each object of the path adds to `objects` twice: for this look and for its box.
+fn clip_box(n: &Node, place: Option<Place<'_>>, objects: &mut usize) -> Option<Rect> {
     use std::ops::ControlFlow::{Break, Continue};
     let path = n.clipping_path()?;
-    let unknown = |n: &Node| {
-        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
-            || has_visible_effects(n)
-            || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
-    };
+    let mut blends = false;
     let mut look = |n: &Node| {
         *objects += 2;
-        if *objects > MAX_OBJECTS || unknown(n) { Break(()) } else { Continue(()) }
+        blends |= matches!(n.kind, NodeKind::Blend { .. });
+        if *objects > MAX_OBJECTS || has_unmeasured_region(n) { Break(()) } else { Continue(()) }
     };
     if path.try_walk(&mut look).is_break() {
         return None;
     }
+    if lays_out_again(path, place) {
+        return laid_out_box(path, place);
+    }
+    let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+    let steps = if blends { path.reach_bounds() } else { None };
     // An empty clipping path shows nothing.
-    Some(path.geometric_bounds().map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
+    Some(craft_geom::union_opt(path.geometric_bounds(), steps).map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
 }
 
 impl Search {
@@ -183,9 +243,24 @@ impl Search {
         if self.objects > MAX_OBJECTS || depth > MAX_DRAWN_DEPTH {
             return true;
         }
-        // Effects and perspective can move the art into the clip.
-        let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
+        // Perspective can move the art into a clip that shows something. The 3D effects refuse an image in an
+        // object with effects wherever the clip is.
+        let shown = shown.filter(|clip| !has_visible_effects(n) && (is_empty(*clip) || n.projection().is_none()));
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+        // A live object draws its art elsewhere than the art is stored. Where all that it draws lies past
+        // the clip, none of its images show. The place of symbol instances in it is not measured here, and
+        // neither is the region of a clipping path of type or with effects.
+        let shown = match (shown, &n.kind) {
+            (Some(clip), _) if is_empty(clip) => shown,
+            (Some(clip), NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. }) => {
+                let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
+                // The steps of a blend can lie past its keys and its spine.
+                let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
+                let measured = || !crate::inline::holds_instances(n) && !holds_unmeasured_image(n, false);
+                (measured() && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
+            }
+            (shown, _) => shown,
+        };
         match &n.kind {
             NodeKind::Image(_) => {
                 let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
@@ -291,8 +366,8 @@ impl Search {
     /// has them counts toward the limit.
     fn symbol_shows(&mut self, n: &Node, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
         let Some(def) = self.symbol(name, place) else { return true };
-        // 9-slice guides place the parts of the art apart.
-        let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
+        // 9-slice guides place the parts of the art apart, where a clip that shows something can show them.
+        let shown = shown.filter(|clip| is_empty(*clip) || place.symbols.symbol_nine_slice(name).is_none());
         let own = if crate::symbol_overrides::repaints(n) {
             self.objects = self.objects.saturating_add(def.art.count());
             if self.objects > MAX_OBJECTS {
@@ -336,9 +411,8 @@ impl Search {
     /// Does a visible member of `n` show an image? Its clipping path does not, but the objects in it count
     /// toward the limit.
     fn members_show(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
-        let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         let index = n.clipping_path_index();
-        let shown = clip_box(n, xf, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
+        let shown = clip_box(n, place, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
         if self.objects > MAX_OBJECTS {
             return true;
         }

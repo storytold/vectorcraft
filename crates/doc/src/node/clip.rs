@@ -866,11 +866,12 @@ impl Node {
         n
     }
 
-    /// This path, compound path or type with only its strokes: without its fills, its characters'
-    /// fills and its type path. When a visible live-effect plug-in of the object or of a stroke is
-    /// given the fills with the strokes, they stay as hidden fills without effects, but not on type
-    /// placed unevenly, as for the region it clips to. A plug-in of the object is given the paints of the
-    /// characters' fills too ([`crate::NodeExtras::hidden_text_paints`]).
+    /// This object with only its own strokes: without its fills, and for type without its characters'
+    /// fills and its type path. The art that a live object holds keeps its fills. When a visible
+    /// live-effect plug-in of the object or of a stroke is given the fills with the strokes, they stay as
+    /// hidden fills without effects, but not on type placed unevenly, as for the region it clips to. A
+    /// plug-in of the object is given the paints of the characters' fills too
+    /// ([`crate::NodeExtras::hidden_text_paints`]).
     pub fn only_strokes(&self) -> Node {
         use crate::appearance::AppearanceItem;
         let even = !matches!(&self.kind, NodeKind::Text(t) if !crate::text::is_similarity(t.xf));

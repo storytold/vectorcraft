@@ -5095,6 +5095,36 @@ fn type_with_letters_outside(on_path: bool, xf: craft_geom::Affine) -> crate::Te
     t
 }
 
+/// The quick box of type on a path that is not laid out yet holds an inline graphic wherever the layout can
+/// put it: as tall as its scale makes it, as wide as its art, and raised or lowered by its shift.
+#[test]
+fn the_reach_of_type_that_is_not_laid_out_holds_its_inline_graphics() {
+    let mut plain = type_with_letters_outside(true, craft_geom::Affine::IDENTITY);
+    (plain.cached_bounds, plain.cached_ink) = (None, None);
+    // Twice the size of 20 pt type.
+    assert_eq!(plain.unmeasured_letters_reach(), 40.0);
+    let tall = Some(Rect::new(0.0, 0.0, 10.0, 20.0));
+    let wide = Some(Rect::new(0.0, 0.0, 40.0, 10.0));
+    for (what, scale, shift, bounds, reach) in [
+        ("a graphic as tall as the type", 1.0, 0.0, tall, 60.0),
+        ("a tall graphic", 10.0, 0.0, tall, 240.0),
+        ("a raised graphic", 1.0, 300.0, tall, 360.0),
+        ("a lowered graphic", 1.0, -300.0, tall, 360.0),
+        // Its whole width of 400 stands to one side of an upright path with Stair Step.
+        ("a wide graphic", 5.0, 0.0, wide, 490.0),
+        ("a graphic without bounds", 5.0, 0.0, None, 190.0),
+        ("a graphic past the largest scale", 1000.0, 0.0, None, 3040.0),
+    ] {
+        let mut t = plain.clone();
+        let art = crate::InlineArt { scale, baseline_shift: shift, bounds, ..crate::InlineArt::new("Art") };
+        t.runs.push(crate::TextRun::inline(art, crate::CharStyle { size: 20.0, ..Default::default() }));
+        assert!((t.unmeasured_letters_reach() - reach).abs() < 1e-9, "{what}: {}", t.unmeasured_letters_reach());
+        let above = Point::new(100.0, 1.0 - reach);
+        let held = Node::new(NodeId(1), NodeKind::Text(Box::new(t))).reach_bounds();
+        assert!(held.is_some_and(|b| b.contains(above)), "{what}: {held:?}");
+    }
+}
+
 /// A document with `t` inside a group.
 fn doc_with_grouped_type(t: crate::TextObject) -> (Document, NodeId) {
     let mut d = Document::new(400.0, 400.0);

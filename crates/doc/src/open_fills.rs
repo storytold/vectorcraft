@@ -1828,6 +1828,241 @@ mod tests {
         d
     }
 
+    /// An image in a live object is stored at 0..2. It shows where a copy, a step or the envelope's shape lies
+    /// in the clip, and not past all that the object draws.
+    #[test]
+    fn an_image_in_a_live_object_shows_where_the_object_draws_it() {
+        let mut repeat = crate::RepeatSpec::grid(vec![Arc::new(picture(40))], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let mut last = picture(41);
+        last.transform(Affine::translate((100.0, 0.0)), true);
+        let blend = NodeKind::Blend { children: vec![Arc::new(picture(40)), Arc::new(last)], spec: Default::default() };
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 0.0, 100.0, 50.0));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(picture(40))],
+            kind: Box::new(crate::EnvelopeKind::top_object(shape)),
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let d = Document::new(200.0, 200.0);
+        for (what, kind, x, shows) in [
+            ("the last copy of a Repeat", NodeKind::Repeat(repeat.clone()), 44.0, true),
+            ("past a Repeat", NodeKind::Repeat(repeat), 100.0, false),
+            ("a step of a blend", blend.clone(), 45.0, true),
+            ("past a blend", blend, 200.0, false),
+            ("an envelope", envelope.clone(), 60.0, true),
+            ("past an envelope", envelope, 200.0, false),
+        ] {
+            let art = clipped(50, x, Node::new(NodeId(42), kind));
+            assert_eq!(art.shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+    }
+
+    /// Effects can move the region of a clipping path in a live object past the box of that object, and the
+    /// letters of type can lie past theirs. An image under such a path counts as shown in a clip beside the box,
+    /// and not in two clips that do not meet. Under a path without visible effects it does not show there.
+    #[test]
+    fn an_image_under_a_clipping_path_with_effects_shows_past_the_box_of_a_live_object() {
+        let plain = Node::path(NodeId(41), PathData::new(vec![triangle(0.0, true)]), filled());
+        let mut transform = effect("distort.transform");
+        transform.params = serde_json::json!({"moveH": 200.0});
+        let mut moved = plain.clone();
+        moved.appearance.effects.push(transform.clone());
+        let mut moved_fill = plain.clone();
+        moved_fill.appearance.items[0].effects_mut().push(transform.clone());
+        let mut hidden_effect = plain.clone();
+        hidden_effect.appearance.effects.push(Effect { visible: false, ..transform });
+        let type_path = NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default())));
+        let in_group = Node::new(NodeId(39), NodeKind::Group { children: vec![Arc::new(moved.clone())], clip: false });
+        let d = Document::new(300.0, 300.0);
+        // A Repeat of an image beside a clip group. The image alone does not show past the Repeat.
+        for (what, visible, art, shows) in [
+            ("a clip group of an image", true, picture(40), true),
+            ("a hidden clip group of an image", false, picture(40), false),
+            ("a clip group of a path", true, plain.clone(), false),
+        ] {
+            let children = vec![Arc::new(moved.clone()), Arc::new(art)];
+            let group = Node { visible, ..Node::new(NodeId(43), NodeKind::Group { children, clip: true }) };
+            let repeat = crate::RepeatSpec::grid(vec![Arc::new(picture(44)), Arc::new(group)], 20.0, 20.0);
+            let beside = clipped(50, 200.0, Node::new(NodeId(42), NodeKind::Repeat(repeat)));
+            assert_eq!(beside.shows_image_in(Some(&d)).shows, shows, "an image beside {what}");
+        }
+        for (what, path, shows) in [
+            ("a path", plain, false),
+            ("a path with a hidden effect", hidden_effect, false),
+            ("a path with an effect", moved, true),
+            ("a path with an effect on its fill", moved_fill, true),
+            ("a group of a path with an effect", in_group, true),
+            ("type", Node::new(NodeId(41), type_path), true),
+        ] {
+            let member = Arc::new(Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(path), Arc::new(picture(40))], clip: true }));
+            let mut bent = envelope();
+            let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+            *content = vec![member.clone()];
+            let mut repeat = crate::RepeatSpec::grid(vec![member.clone()], 20.0, 20.0);
+            let crate::RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+            (*rows, *cols) = (1, 2);
+            for (object, kind) in [
+                ("a Repeat", NodeKind::Repeat(repeat)),
+                ("a blend", NodeKind::Blend { children: vec![member.clone(), member], spec: Default::default() }),
+                ("an envelope", bent),
+            ] {
+                let object_node = Node::new(NodeId(42), kind);
+                let bounds = object_node.geometric_bounds();
+                assert!(bounds.is_some_and(|b| b.x1 < 200.0), "{object} with {what}: {bounds:?}");
+                let beside = clipped(50, 200.0, object_node);
+                assert_eq!(beside.shows_image_in(Some(&d)).shows, shows, "{object} with {what}");
+                assert!(!clipped(60, 100.0, beside).shows_image_in(Some(&d)).shows, "{object} with {what} in two clips that do not meet");
+            }
+        }
+    }
+
+    /// A Grid Repeat that is flipped lays its copies out to the right again, past the flipped box of the
+    /// Grid. An image in such a copy shows, and none shows past those copies or past a Grid that only moves.
+    #[test]
+    fn an_image_shows_in_the_copies_that_a_flipped_repeat_lays_out_again() {
+        // Copies at 0..2, 22..24 and 44..46.
+        let mut row = crate::RepeatSpec::grid(vec![Arc::new(picture(40))], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let row = Node::new(NodeId(41), NodeKind::Repeat(row));
+        // The flipped copies are at 198..200, 220..222 and 242..244, and the flipped box ends at 200.
+        let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
+        let mirror = crate::RepeatSpec {
+            kind: crate::RepeatKind::Mirror { angle: 90.0, center: Point::new(100.0, 0.0) },
+            source: vec![Arc::new(row.clone())],
+        };
+        let mirror = Node::new(NodeId(42), NodeKind::Repeat(mirror));
+        assert!(mirror.geometric_bounds().is_some_and(|b| b.x1 < 201.0), "{:?}", mirror.geometric_bounds());
+        let mut moving = crate::RepeatSpec::grid(vec![Arc::new(row.clone())], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut moving.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 2);
+        let moving = Node::new(NodeId(42), NodeKind::Repeat(moving));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(mirror.clone())],
+            kind: Box::new(crate::EnvelopeKind::top_object(craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 50.0)))),
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(NodeId(42), envelope);
+        let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", row)]);
+        for (x, art, shows) in [(241.0, &mirror, true), (241.0, &moving, false)] {
+            assert_eq!(clipped(50, x, art.clone()).shows_image_in(None).shows, shows, "without a document: {:?}", art.kind);
+        }
+        for (what, art, x, shows) in [
+            ("an envelope of a flipped copy", envelope.clone(), 241.0, true),
+            ("an envelope of a flipped copy in two clips that do not meet", clipped(60, 100.0, envelope), 241.0, false),
+            ("a flipped copy", mirror.clone(), 241.0, true),
+            ("past a flipped copy", mirror.clone(), 280.0, false),
+            ("past a copy that moves", moving, 241.0, false),
+            ("a flipped instance", instance(42, "Row", flip), 241.0, true),
+            ("past a flipped instance", instance(42, "Row", flip), 280.0, false),
+            ("past an instance that moves", instance(42, "Row", Affine::translate((100.0, 0.0))), 241.0, false),
+        ] {
+            assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+    }
+
+    /// An image in a symbol does not show in two clips that do not meet, wherever its instance places it: in a
+    /// live object, by 9-slice guides or in perspective. An instance with effects and a missing symbol count
+    /// there too, because the 3D effects refuse both. In one clip over the image all of them count.
+    #[test]
+    fn an_image_in_a_symbol_does_not_show_in_clips_that_do_not_meet() {
+        let photo = || instance(40, "Photo", Affine::IDENTITY);
+        let repeat = |art: Node| Node::new(NodeId(42), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(art)], 20.0, 20.0)));
+        let blend = NodeKind::Blend { children: vec![Arc::new(photo()), Arc::new(photo())], spec: Default::default() };
+        let mut bent = envelope();
+        let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+        *content = vec![Arc::new(photo())];
+        let mut projected = photo();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        assert!(projected.projection().is_some());
+        let mut with_effect = photo();
+        with_effect.appearance.effects.push(effect("distort.transform"));
+        let mut d = with_symbols(Document::new(100.0, 100.0), vec![("Photo", picture(30)), ("Sliced", picture(31))]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        assert!(d.symbol_nine_slice("Sliced").is_some());
+        for (what, art, shows) in [
+            ("a Repeat of an instance", repeat(photo()), false),
+            ("a blend of instances", Node::new(NodeId(42), blend), false),
+            ("an envelope of an instance", Node::new(NodeId(42), bent), false),
+            ("an instance with 9-slice guides", instance(40, "Sliced", Affine::IDENTITY), false),
+            ("an instance in perspective", projected, false),
+            ("an instance with an effect", with_effect, true),
+            ("a Repeat of a missing symbol", repeat(instance(40, "Gone", Affine::IDENTITY)), true),
+        ] {
+            let inner = clipped(50, 0.0, art);
+            assert!(inner.shows_image_in(Some(&d)).shows, "{what} in one clip");
+            assert_eq!(clipped(60, 20.0, inner).shows_image_in(Some(&d)).shows, shows, "{what} in two clips that do not meet");
+        }
+    }
+
+    /// A live clipping path can draw past its own box, as a flipped Repeat does with the copies that it lays out
+    /// again, and a blend with a step at the far end of its spine. An image that an outer clip shows there counts.
+    /// Past all that the path draws none does, also where the keys of a blend have pulled its spine away.
+    #[test]
+    fn an_image_shows_where_a_live_clipping_path_draws_past_its_box() {
+        // Copies at 0..10, 30..40 and 60..70.
+        let triangle_at_0 = Node::path(NodeId(40), PathData::new(vec![triangle(0.0, true)]), filled());
+        let mut row = crate::RepeatSpec::grid(vec![Arc::new(triangle_at_0.clone())], 20.0, 20.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let row = Node::new(NodeId(41), NodeKind::Repeat(row));
+        // The flipped copies are at 190..200, 220..230 and 250..260, and the flipped box ends at 200.
+        let mirror = crate::RepeatSpec {
+            kind: crate::RepeatKind::Mirror { angle: 90.0, center: Point::new(100.0, 0.0) },
+            source: vec![Arc::new(row.clone())],
+        };
+        let mirror = Node::new(NodeId(42), NodeKind::Repeat(mirror));
+        assert!(mirror.geometric_bounds().is_some_and(|b| b.x1 < 201.0), "{:?}", mirror.geometric_bounds());
+        let mut bent = envelope();
+        let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+        *content = vec![Arc::new(mirror.clone())];
+        // A blend of two keys at 0..10 with one step, and how far to the right it draws.
+        let along = |spine: &[Point]| {
+            let spine = PathData::single(SubPath::polyline(spine, false));
+            let spec = crate::BlendSpec { spine: Some(spine), spacing: crate::BlendSpacing::Steps(1), ..Default::default() };
+            let keys = vec![Arc::new(triangle_at_0.clone()), Arc::new(triangle_at_0.clone())];
+            let drawn = crate::blend::blend_expand(&keys, &spec).iter().filter_map(Node::geometric_bounds).map(|b| b.x1).fold(0.0, f64::max);
+            (Node::new(NodeId(42), NodeKind::Blend { children: keys, spec: Box::new(spec) }), drawn)
+        };
+        let (start, end) = (Point::new(5.0, 5.0), Point::new(200.0, 5.0));
+        // The spine goes out and back, so both keys sit on its ends and the step is centered on its far point.
+        let (blend, drawn) = along(&[start, end, start]);
+        assert!((drawn - 205.0).abs() < 1e-6, "{drawn}");
+        assert!(blend.geometric_bounds().is_some_and(|b| b.x1 < 200.5), "{:?}", blend.geometric_bounds());
+        // The last key lies off the end of this spine and takes that end along, so nothing is drawn there.
+        let (pulled, drawn) = along(&[start, end]);
+        assert!((drawn - 10.0).abs() < 1e-6, "{drawn}");
+        // A clip group of an image at `x` under the clipping path `area`.
+        let under = |area: Node, x: f64| {
+            let mut image = picture(44);
+            image.transform(Affine::translate((x, 0.0)), true);
+            Node::new(NodeId(45), NodeKind::Group { children: vec![Arc::new(area), Arc::new(image)], clip: true })
+        };
+        // The flipped instance places the image of its symbol at 250..252.
+        let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", under(row.clone(), -52.0))]);
+        let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, 200.0, 0.0]);
+        for (what, art, x, shows) in [
+            ("a flipped Repeat", under(mirror.clone(), 250.0), 250.0, true),
+            ("past a flipped Repeat", under(mirror, 290.0), 290.0, false),
+            ("a Repeat in a flipped instance", instance(46, "Row", flip), 250.0, true),
+            ("an envelope of a flipped Repeat", under(Node::new(NodeId(42), bent), 250.0), 250.0, true),
+            ("a blend", under(blend.clone(), 201.0), 201.0, true),
+            ("past a blend", under(blend, 290.0), 290.0, false),
+            ("a blend whose key pulled its spine away", under(pulled, 201.0), 201.0, false),
+            ("past a Repeat", under(row, 250.0), 250.0, false),
+        ] {
+            assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
+        }
+    }
+
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art
     /// without an image passes it with 300 instances of a clipping path of 500 paths, and not with 100.
     #[test]

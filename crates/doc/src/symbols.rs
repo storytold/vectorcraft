@@ -394,6 +394,9 @@ pub struct SymbolBoxes<'a> {
     measured: RefCell<HashMap<String, Option<ArtBox>>>,
     /// The symbols whose art boxes these boxes measured and do not share ([`Self::into_shared`]).
     unshared: RefCell<Vec<String>>,
+    /// The symbols whose art boxes these boxes measured with a limit on copies
+    /// ([`Self::copying_at_most`]).
+    measured_limited: RefCell<Vec<String>>,
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
@@ -1082,6 +1085,7 @@ impl Document {
             names: OnceCell::new(),
             measured: RefCell::default(),
             unshared: RefCell::default(),
+            measured_limited: RefCell::default(),
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
@@ -1490,12 +1494,21 @@ impl<'a> SymbolBoxes<'a> {
 
     /// The art boxes measured so far and the nesting depths of those symbols. Art boxes whose
     /// measuring places art within a budget the boxes share are left out, as [`KeptBoxes`] leaves
-    /// them out, with their depths: boxes that measure that art again count it again.
+    /// them out, with their depths: boxes that measure that art again count it again. Boxes that needed
+    /// more than they may copy ([`Self::copying_at_most`]) give only the art boxes they started with
+    /// ([`Self::with_shared`]), because the ones they measured can be estimates.
     pub(crate) fn into_shared(self) -> SharedArt {
+        let ran_out = self.copy_limited.get();
         let (mut measured, mut depths) = (self.measured.into_inner(), self.depths.into_inner());
         for name in self.unshared.into_inner() {
             measured.remove(&name);
             depths.remove(&name);
+        }
+        if ran_out {
+            for name in self.measured_limited.into_inner() {
+                measured.remove(&name);
+            }
+            depths.retain(|name, _| measured.contains_key(name));
         }
         SharedArt { measured, depths }
     }
@@ -1709,6 +1722,9 @@ impl<'a> SymbolBoxes<'a> {
             self.measured.borrow_mut().insert(name.to_string(), b);
             if b.is_some_and(|b| b.sliced || b.estimated) {
                 self.unshared.borrow_mut().push(name.to_string());
+            }
+            if self.copy_room.get().is_some() {
+                self.measured_limited.borrow_mut().push(name.to_string());
             }
             b
         });
@@ -3617,7 +3633,8 @@ impl<'a> SymbolBoxes<'a> {
     /// transform that maps it to the page: the art box ([`Self::instance_art_box`]) and `xf`. Where
     /// 9-slice guides place the art, it is the box they place it in, along the axes of the instance,
     /// and those axes: the symbol's own guides ([`Self::placed_in_cells`]), or those of an instance in
-    /// its art ([`Self::scaled_box`]). `None` when [`Self::art`] is `None`.
+    /// its art ([`Self::scaled_box`]). So is the box of a turned or mirrored instance whose art lays out
+    /// the copies of a Repeat again. `None` when [`Self::art`] is `None`.
     pub(crate) fn placed_box(&self, inst: &Node, name: &str, xf: Affine) -> Option<(Rect, Affine)> {
         let art = self.instance_art_box(inst, name)?;
         if let Some(map) = self.slice_map(name, xf) {
@@ -3627,7 +3644,8 @@ impl<'a> SymbolBoxes<'a> {
     }
 
     /// [`Self::placed_box`] where guides of nested instances can move the art, including with the
-    /// Repeater paint of `inst`. `None` when the art scales with the instance or `xf` flattens it.
+    /// Repeater paint of `inst`, and where `xf` turns or mirrors a Repeat in the art, which lays out its
+    /// copies along the page again. `None` when the art scales with the instance or `xf` flattens it.
     ///
     /// Measuring in the inverse of sheared axes can cut a turned instance in the art differently
     /// from how it is drawn.
@@ -3636,7 +3654,12 @@ impl<'a> SymbolBoxes<'a> {
         let [a, b, c, d, e, f] = xf.as_coeffs();
         let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
         let paints = self.moved_paints(inst, name, xf);
+        let turned = b != 0.0 || c != 0.0 || a < 0.0 || d < 0.0;
+        let laid_out_again = turned
+            && self.art(name).is_some_and(|art| art.holds_repeats)
+            && self.symbol_art(name).is_some_and(|art| self.lays_out_repeats_again(art, linear));
         if paints.is_none()
+            && !laid_out_again
             && (keeps_slices(linear) || !self.art(name)?.guides_move || (keeps_size([a, b, c, d]) && !self.nested_instances_use_guides(name, linear)))
         {
             return None;
@@ -8527,6 +8550,26 @@ mod tests {
         assert!(boxes.copy_limited.get());
         assert!(!boxes.geometric_work_limit_hit());
         assert!(boxes.sliced_instances.borrow().is_empty());
+    }
+
+    /// A turned instance lays out the Grid in its art along the page again, so its corners stay those of a
+    /// row 40 pt wide and 10 pt tall.
+    #[test]
+    fn the_corners_of_a_turned_instance_of_a_grid_lie_round_the_row_it_draws() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let mut spec = RepeatSpec::grid(vec![tile], 5.0, 5.0);
+        let crate::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("expected a grid") };
+        (*rows, *cols) = (1, 3);
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        symbol(&mut d, "Row", vec![grid]);
+        let n = instance(&mut d, "Row", Affine::rotate(std::f64::consts::FRAC_PI_2));
+        let boxes = d.symbol_boxes();
+        let drawn = n.geometric_bounds_with(&boxes).unwrap();
+        assert!((drawn.width() - 40.0).abs() < 1e-6 && (drawn.height() - 10.0).abs() < 1e-6, "{drawn:?}");
+        let q = n.drawn_corners(&boxes).unwrap();
+        let got = q[1..].iter().fold(Rect::from_points(q[0], q[0]), |b, p| b.union_pt(*p));
+        assert!(near(got, drawn), "{got:?}, expected {drawn:?}");
     }
 
     /// Each cell lays out the Grid of a turned instance along the page, so the second tile across

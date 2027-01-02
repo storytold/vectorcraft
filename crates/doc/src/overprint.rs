@@ -623,9 +623,9 @@ impl Document {
     /// document has them, to look at too: the first argument is the key of the placed file whose brush
     /// it is, if any. Borrowed art is looked at once, and owned art each time it is given. With
     /// `visible_only`, hidden objects and what only they use are left out, except where the steps of a blend
-    /// can show them, and so are the members of a compound path, which paints them with its own fills and
-    /// strokes. The art of a symbol is then given as each instance paints it, once for the same changes, up
-    /// to [`MAX_CHANGED_OBJECTS`].
+    /// can show them, and so are the patterns of hidden fills and strokes, and the members of a compound
+    /// path, which paints them with its own fills and strokes. The art of a symbol is then given as each
+    /// instance paints it, once for the same changes, up to [`MAX_CHANGED_OBJECTS`].
     pub(crate) fn used_placements<'a>(
         &'a self,
         visible_only: bool,
@@ -674,7 +674,7 @@ impl Document {
                 let inline = runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| (false, a.symbol.as_str()));
                 let overrides = crate::swatches::override_paints(n).filter_map(crate::depth::pattern_used);
                 let changes = if visible_only { instance_changes(n) } else { None };
-                for (pattern, name) in crate::depth::uses(n).chain(inline).chain(overrides) {
+                for (pattern, name) in crate::depth::uses_of_rows(n, visible_only).chain(inline).chain(overrides) {
                     let name = format!("{prefix}{name}");
                     if pattern {
                         let def = self.pattern(&name).filter(|_| used.insert((pattern, name.clone(), None)));
@@ -1061,6 +1061,36 @@ mod tests {
         assert!(is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.75, false) && !is_black_ink(&Color::cmyk(0.0, 0.0, 0.0, 0.8), 0.9, false));
         assert!(is_black_ink(&Color::gray(1.0), 1.0, false));
         assert!(!is_black_ink(&Color::rgb(0.0, 0.0, 0.0), 1.0, true), "RGB black is not ink");
+    }
+
+    /// A pattern that only a hidden fill uses, of an object or of a type path, prints nothing. Neither does
+    /// one in the type path paint that point type stores, which has no type path.
+    #[test]
+    fn the_pattern_of_a_hidden_fill_marks_no_overprint() {
+        let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut dot = Node::path(NodeId(0), tile.clone(), Appearance::basic(cmyk(0.0, 0.0, 0.0, 1.0), Paint::None, 0.0));
+        dot.appearance.fill_mut().unwrap().overprint = true;
+        let pattern = crate::PatternDef::new("Dots", vec![std::sync::Arc::new(dot)]);
+        for visible in [true, false] {
+            let mut look = Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY }, Paint::None, 0.0);
+            look.fill_mut().unwrap().visible = visible;
+            let mut point_type = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+            point_type.type_path_paint = Some(Box::new(look.clone()));
+            let area_type = TextObject { kind: crate::TextKind::Area { frame: tile.clone() }, ..point_type.clone() };
+            assert_eq!([&area_type, &point_type].map(|t| t.type_path_appearance().is_some()), [true, false], "only area type draws a type path");
+            let typed = |t: TextObject| Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+            for (what, art, marked) in [
+                ("a path", Node::path(NodeId(0), tile.clone(), look), visible),
+                ("a type path", typed(area_type), visible),
+                ("point type", typed(point_type), false),
+            ] {
+                let mut d = Document::new(100.0, 100.0);
+                d.patterns.push(pattern.clone());
+                let n = Node { id: d.alloc_id(), ..art };
+                d.insert(d.default_layer(), 0, n).unwrap();
+                assert_eq!(d.has_marked_overprint(|_, _, _| vec![]), marked, "{what}, visible {visible}");
+            }
+        }
     }
 
     /// Two stained instances of a symbol in each of 20 symbols in one another would give the innermost art a million looks.
