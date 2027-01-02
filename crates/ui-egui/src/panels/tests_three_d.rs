@@ -606,9 +606,7 @@ fn a_3d_effect_replaced_in_an_undo_group_counts_once_the_group_is_kept() {
     // Canceled or not, with the history cleared, and with another type picked for the effect put in its place.
     let depths = [(true, false, false), (false, false, false), (true, true, false), (true, false, true)].map(|(cancel, cleared, switched)| {
         depth_after(|app| {
-            app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
-            app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
-            app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+            begin_group_with_another_effect(app);
             if switched {
                 set_type(app, "extrude").unwrap();
                 set_type(app, "revolve").unwrap();
@@ -622,12 +620,85 @@ fn a_3d_effect_replaced_in_an_undo_group_counts_once_the_group_is_kept() {
     assert_eq!(depths, [70.0, 50.0, 50.0, 70.0].map(|depth| json!(depth)));
 
     // The effect that replaces the first one does not take its settings while the group is open.
-    let in_the_group = depth_after(|app| {
-        app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
-        app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
-        app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    assert_eq!(depth_after(begin_group_with_another_effect), json!(50.0));
+}
+
+/// Puts another 3D effect in the place of the selection's.
+fn replace_3d_effect(app: &mut VectorcraftApp) {
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+}
+
+/// Begins an undo group and puts another 3D effect in the place of the selection's in it.
+fn begin_group_with_another_effect(app: &mut VectorcraftApp) {
+    app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
+    replace_3d_effect(app);
+}
+
+/// Gives the selection's 3D effect an extrude depth, and then the Plane type, which has none.
+fn leave_extrude_depth(app: &mut VectorcraftApp, depth: f64) {
+    set_type(app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": depth}})).unwrap();
+    set_type(app, "plane").unwrap();
+}
+
+/// A 3D effect that replaces another one in an undo group remembers its own settings, in the group and after
+/// it. A canceled group gives the first effect back with the settings it had.
+#[test]
+fn a_3d_effect_put_in_place_in_an_undo_group_remembers_its_own_settings() {
+    let depths = [None, Some(false), Some(true)].map(|cancel| {
+        depth_after(|app| {
+            begin_group_with_another_effect(app);
+            leave_extrude_depth(app, 30.0);
+            if let Some(cancel) = cancel {
+                app.run("edit.undoGroup.end", json!({"cancel": cancel})).unwrap();
+            }
+        })
     });
-    assert_eq!(in_the_group, json!(50.0));
+    assert_eq!(depths, [30.0, 30.0, 70.0].map(|depth| json!(depth)));
+}
+
+/// An effect without remembered settings has none after a canceled undo group either, whatever was remembered
+/// in the group for the effects that took its place.
+#[test]
+fn a_canceled_undo_group_leaves_no_3d_settings_of_the_effect_it_takes_away() {
+    // Canceled or not, and with the effect that has the settings replaced in the group as well.
+    let depths = [(true, false), (true, true), (false, false), (false, true)].map(|(cancel, again)| {
+        let mut app = app();
+        set_type(&mut app, "plane").unwrap();
+        begin_group_with_another_effect(&mut app);
+        leave_extrude_depth(&mut app, 70.0);
+        if again {
+            replace_3d_effect(&mut app);
+        }
+        app.run("edit.undoGroup.end", json!({"cancel": cancel})).unwrap();
+        set_type(&mut app, "extrude").unwrap();
+        let (id, params) = effect(&app);
+        vectorcraft_effects::merged_params(&id, &params)["depth"].clone()
+    });
+    assert_eq!(depths, [50.0, 50.0, 70.0, 50.0].map(|depth| json!(depth)));
+}
+
+/// A batch that ends an undo group and then fails leaves the group open with the effect that took the first
+/// one's place, which does not take its settings. Canceling the group afterwards gives them back.
+#[test]
+fn a_failed_batch_that_ends_an_undo_group_changes_no_remembered_3d_settings() {
+    // How the batch ends the group, and how the group ends after the batch failed.
+    let depths = [(true, None), (true, Some(true)), (false, Some(true)), (true, Some(false))].map(|(in_batch, after)| {
+        depth_after(|app| {
+            begin_group_with_another_effect(app);
+            let steps = json!([
+                {"command": "edit.undoGroup.end", "params": {"cancel": in_batch}},
+                {"command": "effect.remove", "params": {"index": 9, "item": null}},
+            ]);
+            app.run("command.batch", json!({"commands": steps})).unwrap_err();
+            assert!(app.session.active().unwrap().undo_group.is_some(), "the group is open again");
+            if let Some(cancel) = after {
+                app.run("edit.undoGroup.end", json!({"cancel": cancel})).unwrap();
+            }
+        })
+    });
+    assert_eq!(depths, [50.0, 70.0, 70.0, 50.0].map(|depth| json!(depth)));
 }
 
 /// What other commands do beside the replacement in a preview: a copy leaves it to the preview, which Cancel

@@ -101,7 +101,7 @@ pub struct Interaction {
     /// objects can have moved by the time the commit records them in the Action Studio list.
     pub(crate) origins: StepOrigins,
     /// The watched effects that the preview and `preview_commands` replaced, which counts once the
-    /// interaction is committed ([`crate::Session::watches_effect`]).
+    /// interaction is committed ([`crate::Session::effect_watch`]).
     pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// Counts each replacement of the preview, which drops `preview_commands`.
     pub(crate) preview_run: u64,
@@ -630,6 +630,9 @@ pub struct UndoGroup {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The character settings for new type when the group began, which a cancel puts back.
     pub(crate) new_type: NewTypeStart,
+    /// The watches from before the group at the places where one began or ended in it (`None`: the effect there
+    /// was not watched), which a cancel puts back.
+    pub(crate) effect_watches: std::collections::HashMap<crate::EffectSlot, Option<crate::EffectWatch>>,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
