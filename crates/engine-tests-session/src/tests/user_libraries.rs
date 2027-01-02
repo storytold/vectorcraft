@@ -389,6 +389,29 @@ fn built_in_and_loaded_libraries_are_neither_renamed_nor_deleted() {
     }
 }
 
+/// A former id finds its library also when several other libraries have that text as their name.
+#[test]
+fn a_former_id_comes_before_libraries_named_like_it() {
+    let (mut s, base, dir) = one_and_two(&KINDS[0], "named-like-an-id");
+    let former = "user/One.vcswatches";
+    run(&mut s, "swatch.library.rename", json!({"library": former, "name": "Brand"}));
+    for file in ["A.gpl", "B.gpl"] {
+        let data = format!("GIMP Palette\nName: {former}\n1 2 3\tInk\n");
+        let reply = run(&mut s, "swatch.library.load", json!({"data": data, "name": file}));
+        assert_eq!((&reply["library"], &reply["name"]), (&json!(format!("loaded/{file}")), &json!(former)));
+    }
+    let reply = run(&mut s, "swatch.library.copyToUser", json!({"library": former}));
+    assert_eq!((&reply["library"], &reply["copied"]), (&json!("user/Brand.vcswatches"), &json!(false)), "{reply}");
+    let reply = run(&mut s, "swatch.library.rename", json!({"library": former, "name": "Inks"}));
+    assert_eq!(reply["library"], "user/Inks.vcswatches");
+    assert_eq!(run(&mut s, "swatch.library.delete", json!({"library": former}))["library"], "user/Inks.vcswatches");
+    assert_eq!(files(&dir), ["Two.vcswatches"]);
+    // The id finds no library now, so the text is a name that two libraries have.
+    let error = refused(&mut s, "swatch.library.copyToUser", json!({"library": former}));
+    assert!(error.contains("loaded/A.gpl, loaded/B.gpl"), "{error}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The name in a file changes, and every other byte stays: line ends, comments, unknown keys and the
 /// keys that are not the library's own name.
 #[test]
