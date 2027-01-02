@@ -1420,8 +1420,13 @@ pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
     doc.any_node(can_render) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
 }
 
+/// [`with_art_as_symbols`] for the art of brushes. Objects in such art can share an id, so each one gets an id of its own.
+fn with_brushes_as_symbols(mut doc: Document, brushes: Vec<Arc<Node>>) -> Document {
+    let art = brushes.into_iter().map(|art| Arc::new(doc.reid_drawn(Node::clone(&art)))).collect();
+    with_art_as_symbols(doc, art)
+}
+
 /// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
-/// Objects in the art of a brush can share an id, so each one gets an id of its own.
 fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
     let existing: HashSet<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
     let mut instances = vec![];
@@ -1432,7 +1437,6 @@ fn with_art_as_symbols(mut doc: Document, art: Vec<Arc<Node>>) -> Document {
         }
         let instance = NodeKind::SymbolInstance { symbol: name.clone(), xf: craft_geom::Affine::IDENTITY };
         instances.push(Arc::new(Node::new(doc.alloc_id(), instance)));
-        let art = Arc::new(doc.reid(&art));
         doc.symbols.push(Symbol { name, art, dynamic: false });
     }
     let id = doc.alloc_id();
@@ -1455,7 +1459,7 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
             brushes = brushes.iter().map(|art| tree.printed_root(art, false)).collect();
         }
         if !brushes.is_empty() {
-            drawn = faces_in(&with_art_as_symbols(shown.clone(), brushes));
+            drawn = faces_in(&with_brushes_as_symbols(shown.clone(), brushes));
         }
     }
     let shown = with_drawn_definitions(drawn, held);
@@ -1721,7 +1725,7 @@ fn with_brush_art(doc: &Document, held: HeldArt) -> Option<Document> {
         return None;
     }
     let brushes = resources_in_file(doc, held).brushes;
-    (!brushes.is_empty()).then(|| with_art_as_symbols(doc.clone(), brushes))
+    (!brushes.is_empty()).then(|| with_brushes_as_symbols(doc.clone(), brushes))
 }
 
 /// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).
