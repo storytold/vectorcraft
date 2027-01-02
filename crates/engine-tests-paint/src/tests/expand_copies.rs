@@ -97,6 +97,37 @@ fn each_copy_of_an_object_keeps_its_shadow_on_the_copies_under_it() {
     }
 }
 
+/// The copy is scaled and moved by parts of a point, so the edges of its hard shadow cover parts of pixels. The
+/// image of each shadow starts on a whole pixel, and at 72 ppi it covers the same part of each as the canvas.
+#[test]
+fn shadows_of_copies_cover_the_same_parts_of_pixels_as_on_the_canvas() {
+    for (kind, on_fill) in [("path", false), ("path", true), ("compound path", false), ("compound path", true), ("type", false)] {
+        let what = format!("{kind}, shadow of the fill {on_fill}");
+        let mut s = session();
+        let id = red_object(&mut s, kind);
+        let item = on_fill.then(|| painted_item(&s, id, false));
+        apply_effect(&mut s, id, item, "stylize.dropShadow", hard_shadow());
+        let parts = json!({"scaleH": 151, "scaleV": 151, "moveH": 20.3, "moveV": 5.3, "copies": 1});
+        apply_effect(&mut s, id, None, "distort.transform", parts);
+        let before = render(&s);
+        for command in EXPAND {
+            select(&mut s, &[id]);
+            run(&mut s, command, json!({}));
+            let mut starts = vec![];
+            node(&s, id).walk(&mut |n| {
+                if let NodeKind::Image(image) = &n.kind {
+                    starts.push(image.xf.translation());
+                }
+            });
+            assert_eq!(starts.len(), 2, "{what}: {command} makes an image for each shadow");
+            assert!(starts.iter().all(|at| at.x.fract() == 0.0 && at.y.fract() == 0.0), "{what}: {command}: the images start at {starts:?}");
+            let off = differing(&before, &render(&s));
+            assert_eq!(off, 0, "{what}: {command}: {off} pixels off the canvas");
+            undo(&mut s);
+        }
+    }
+}
+
 /// The shadow of a fill or stroke goes with each copy of the object, and with each copy of that fill or stroke
 /// alone. It falls on the copies under it, also once they are objects of their own.
 #[test]

@@ -540,9 +540,41 @@ pub(crate) fn effects_scale(doc: &Document) -> f64 {
     (doc.raster_effects_ppi / 72.0).clamp(1.0 / 72.0, 2400.0 / 72.0)
 }
 
+thread_local! {
+    /// Whether the images of raster effects made on this thread start on whole pixels ([`OnWholePixels`]).
+    static ON_WHOLE_PIXELS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, each image of raster effects made on this thread starts on a whole pixel, counted from the
+/// document's origin at the resolution of the image. The images of copies then share one pixel grid. At 72 ppi it is
+/// the grid of the canvas at 100 %, so a hard edge covers as much of each pixel as it does there.
+#[must_use = "it counts only while it is held"]
+pub(super) struct OnWholePixels(bool);
+
+impl OnWholePixels {
+    /// Start the images on whole pixels when the copies of `n` each have some ([`copies_carry`]). For any other object
+    /// they start as those around it do.
+    pub(super) fn for_copies_of(n: &Node) -> Self {
+        Self(ON_WHOLE_PIXELS.replace(ON_WHOLE_PIXELS.get() || copies_carry(n)))
+    }
+}
+
+impl Drop for OnWholePixels {
+    fn drop(&mut self) {
+        ON_WHOLE_PIXELS.set(self.0);
+    }
+}
+
+/// The whole pixel that `at` is on or past, at `scale` pixels per point from the document's origin. A place that
+/// rounding moves a little before a whole pixel counts as on it.
+fn whole_pixel(at: f64, scale: f64) -> f64 {
+    (at * scale + 1e-6).floor() / scale
+}
+
 /// The region [`effect_image`] renders `whole` over in `d`, and the scale it renders at (`scale`, or
 /// less for an image past 64 Mpx or a side the renderer can't address). `None` when it paints
-/// nothing, when the area it covers overflows `f64` or the scale is not positive.
+/// nothing, when the area it covers overflows `f64` or the scale is not positive. [`OnWholePixels`] tells where it
+/// starts.
 fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> {
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
@@ -562,6 +594,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
+    let b = if ON_WHOLE_PIXELS.get() { Rect::new(whole_pixel(b.x0, scale), whole_pixel(b.y0, scale), b.x1, b.y1) } else { b };
     let region = Rect::new(b.x0, b.y0, b.x0 + (b.width() * scale).ceil().max(1.0) / scale, b.y0 + (b.height() * scale).ceil().max(1.0) / scale);
     Some((region, scale))
 }
@@ -1690,6 +1723,12 @@ fn row_covers(d: &Document, n: &Node, item: &AppearanceItem, which: Option<Which
     which.is_none_or(|which| imaged(&alone, which)) && !sets_background(d, &alone)
 }
 
+/// Does each copy that Transform effects make of `n` carry raster effects: its own, those of its fills and strokes, or
+/// those of the solids of its 3D effect?
+fn copies_carry(n: &Node) -> bool {
+    effects::copies_carry_raster(n) || effects::has_copied_row_raster(n) || effects::solids_may_carry_raster(n)
+}
+
 /// Does Expand Appearance make one image of the raster effects of `n` for all the copies that Transform effects make
 /// of it, although each copy carries them? It does with the white background of the Document Raster Effects
 /// Settings, as the image of a copy would cover the copies under it with white. The image lies below all copies when
@@ -1698,8 +1737,7 @@ fn row_covers(d: &Document, n: &Node, item: &AppearanceItem, which: Option<Which
 /// each copy has images of its own. So it has when the shadows of a path show no white ([`cover_white`]), and when a
 /// Rasterize effect sets the background of the images ([`sets_background`]).
 pub(crate) fn copies_share_image(d: &Document, n: &Node) -> bool {
-    let carried = || effects::copies_carry_raster(n) || effects::has_copied_row_raster(n) || effects::solids_may_carry_raster(n);
-    if !on_white(d) || !carried() || sets_background(d, n) {
+    if !on_white(d) || !copies_carry(n) || sets_background(d, n) {
         return false;
     }
     let fx = raster_fx(n);

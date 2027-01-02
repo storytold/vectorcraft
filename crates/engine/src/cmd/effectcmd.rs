@@ -4257,6 +4257,7 @@ fn expanded_effects(
     // Found outside `try_complete`, so that art which draws no solids counts no failure. Copies that share one
     // image on a white background carry no raster effects of their own.
     let casts = copies_cast_shadows(d, &n);
+    let _pixels = rasterfx::OnWholePixels::for_copies_of(&n);
     let copied = !rasterfx::copies_share_image(d, &n)
         && (carries_copies(&n) || casts || (effects::solids_may_carry_raster(&n) && draws_solids(solids_document(d, &n).as_ref().unwrap_or(d), &n)));
     // Raster effects whose image would go past the budget stay: so does the object, with what is
