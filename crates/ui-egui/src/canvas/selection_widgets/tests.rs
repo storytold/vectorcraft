@@ -825,6 +825,25 @@ fn an_attached_end_keeps_the_keyboard_with_the_connector_tool() {
     assert!(info(&panel)["end"].is_null(), "the arrow key moves the end off its port: {}", info(&panel));
 }
 
+/// The entry of an end handle says whether the end is attached, before any key has moved it.
+#[test]
+fn an_end_handle_says_whether_its_end_is_attached() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "right"}, "end": [300, 200], "route": "straight"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, connector_handles);
+    panel.frame();
+    let (start, end) = (panel.description("Smart Connector Start"), panel.description("Smart Connector End"));
+    assert!(start.is_some() && end.is_some(), "{start:?} {end:?}");
+    assert_ne!(start, end, "the attached start and the free end read differently");
+    panel.app().run("connector.set", json!({"id": id, "start": [120, 300]})).unwrap();
+    panel.frame();
+    assert_eq!(panel.description("Smart Connector Start"), end, "the start is free now");
+}
+
 /// A double click on the middle of a connector that is not selected is one on the connector: it gets its label and
 /// keeps its route, though the first click put a dot under the second. On a connector that is selected already, the
 /// double click on the dot gives the next route.

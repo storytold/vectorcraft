@@ -1380,6 +1380,8 @@ fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn
     if roots.is_empty() {
         return Err(EngineError::Other("select the art to repeat".into()));
     }
+    // A smart connector's label is repeated with it.
+    let roots = super::connector::with_labels_once(&s.doc()?.doc, &roots);
     check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();

@@ -952,6 +952,45 @@ mod tests {
         }
     }
 
+    /// A copy of an elbow that lost the shape at one end keeps the line it was drawn with, which has two corners
+    /// where the route from its ends has one: its handles are on that line.
+    #[test]
+    fn a_copied_elbow_that_keeps_its_route_has_its_handles_on_the_line_it_is_drawn_with() {
+        for route in [Route::Elbow, Route::Rounded] {
+            let mut doc = Document::new(600.0, 600.0);
+            let layer = doc.layers[0].id;
+            let mut boxes = [NodeId(0); 2];
+            for (slot, at) in boxes.iter_mut().zip([100.0, 300.0]) {
+                let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(at, at, at + 60.0, at + 60.0)), Appearance::default_art());
+                *slot = doc.insert(Some(layer), usize::MAX, node).unwrap();
+            }
+            let start = Binding { object: boxes[0], port: Port::Bottom };
+            let end = Binding { object: boxes[1], port: Port::Top };
+            let symbols = doc.symbol_boxes();
+            let (a, a_dir) = start.resolve(&doc, &symbols).unwrap();
+            let (b, b_dir) = end.resolve(&doc, &symbols).unwrap();
+            let line = route.path_between(Attachment { at: a, direction: a_dir }, Attachment { at: b, direction: b_dir });
+            let drawn = vectorcraft_doc::connector::drawn_corners(&line.to_bezpath()).unwrap();
+            // The copy made with the upper box alone: its end is free where the lower box's port was.
+            let mut node = Node::path(doc.alloc_id(), line, Appearance::default_art());
+            node.extras_mut().connector = Some(Connector { route, start: Some(start), end: None, keep_copied_route: true, radius: None });
+            let id = doc.insert(Some(layer), usize::MAX, node).unwrap();
+            doc.connectors = true;
+            let mut selection = Selection::default();
+            selection.set([id]);
+            let paint = paint();
+            let ctx = cx(&doc, &selection, &paint);
+            let routed = Route::Elbow.path_between(Attachment { at: a, direction: a_dir }, Attachment::free(b)).to_bezpath();
+            assert_ne!(routed.elements().len(), drawn.len(), "{route:?}: the route from the ends turns another number of times");
+            let handles = &Handles::of(&ctx)[0];
+            let legs = handles.legs.as_ref().unwrap();
+            assert_eq!(legs.len(), drawn.len(), "{route:?}: {legs:?}");
+            let on_line =
+                |p: Point| drawn.windows(2).any(|leg| (p - leg[0]).cross(leg[1] - leg[0]).abs() < 1e-6 && (p - leg[0]).dot(p - leg[1]) <= 0.0);
+            assert!(!handles.middles.is_empty() && handles.middles.iter().all(|&(_, middle)| on_line(middle)), "{route:?}: {:?}", handles.middles);
+        }
+    }
+
     /// A press on a handle of one selected connector takes it where the line of another, selected before it, passes
     /// under the handle.
     #[test]

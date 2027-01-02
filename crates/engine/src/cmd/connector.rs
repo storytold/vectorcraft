@@ -152,7 +152,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             // The dashes, caps and the rest of the stroke set with nothing selected are the new connector's too.
             if let Some(stroke) = look.appearance.stroke_mut() {
                 let mut set = s.new_art_stroke();
-                (set.paint, set.width) = (stroke.paint.clone(), stroke.width);
+                // A stroke that was hidden on the art it came from is shown: the connector has nothing else to draw.
+                (set.paint, set.width, set.visible) = (stroke.paint.clone(), stroke.width, true);
                 *stroke = set;
             }
             look
@@ -281,8 +282,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                     elbow_through(from, to, &node.extras().connector_waypoints)
                 });
                 let given = waypoints.is_some() || nudge.is_some();
-                // It keeps those legs when only its corners change.
-                let turned = drawn_turned.filter(|_| !given && moved == [None, None]);
+                // It keeps those legs when only its corners change. A copy that keeps its path with an end attached
+                // is routed from its ends again by any change.
+                let free = connector.start.is_none() && connector.end.is_none();
+                let turned = drawn_turned.filter(|_| free && !given && moved == [None, None]);
                 connector.route = route.unwrap_or(connector.route);
                 connector.radius = radius.unwrap_or(connector.radius);
                 let mut waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
@@ -383,7 +386,8 @@ fn labels_once(doc: &Document, roots: &[NodeId], editable: bool) -> Vec<NodeId> 
     if all.len() == roots.len() {
         return roots.to_vec();
     }
-    super::edit::roots_in_paint_order(doc, &all)
+    // A layer among `roots` stays in the list.
+    super::edit::outermost_in_paint_order(doc, &all)
 }
 
 /// `roots` and, after them, the label of each connector among them or inside one of them that is not among them or
@@ -2291,6 +2295,75 @@ mod tests {
         assert!(dashed.dash.is_some(), "the dashes set after deselecting");
         assert!(dashed.end_arrow.is_none(), "no arrowhead without `arrow`");
         assert_eq!((&dashed.paint, dashed.width), (&plain.paint, plain.width), "the paint and weight as before");
+
+        // With New Art Has Basic Appearance off, the stroke of new art can come from art whose stroke is hidden: the
+        // first connector of a document, which has no other to follow, still shows its line.
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        session.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        let rect = session.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        session.execute("select.set", &json!({"ids": [rect]})).unwrap();
+        let items = &session.active().unwrap().doc.node(NodeId(rect)).unwrap().appearance.items;
+        let row = items.iter().position(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(_))).unwrap();
+        session.execute("appearance.setItem", &json!({"index": row, "visible": false})).unwrap();
+        session.execute("select.set", &json!({"ids": [rect]})).unwrap();
+        session.execute("select.none", &json!({})).unwrap();
+        assert!(!session.new_art_stroke().visible, "new art would take the hidden stroke");
+        assert!(stroke(&mut session, 100).visible, "the connector's stroke is shown");
+    }
+
+    /// A layer listed with a labeled connector from another layer stays in the list when the label is added: Collect
+    /// in New Layer moves the layer too, and Make Opacity Mask masks a layer's art with the label of a connector in
+    /// it that lies in another layer.
+    #[test]
+    fn a_layer_is_kept_when_the_label_of_a_connector_is_added() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let other = session.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+        session.execute("shape.rectangle", &json!({"x": 100, "y": 200, "width": 40, "height": 40})).unwrap();
+        let made = session.execute("layer.collectInNew", &json!({"ids": [other, wire.0]})).unwrap()["id"].as_u64().unwrap();
+        let doc = &session.active().unwrap().doc;
+        for (id, what) in [(NodeId(other), "the layer"), (wire, "the connector"), (label, "the label")] {
+            assert_eq!(doc.parent_of(id), Some(NodeId(made)), "{what} is in the new layer");
+        }
+
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let first = session.active().unwrap().doc.parent_of(wire).unwrap();
+        let other = session.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+        session.execute("layer.move", &json!({"ids": [label.0], "target": other})).unwrap();
+        assert_ne!(session.active().unwrap().doc.parent_of(label), Some(first), "the label is in the other layer");
+        session.execute("transparency.makeOpacityMask", &json!({"ids": [first.0]})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let holder = doc.parent_of(wire).and_then(|id| doc.node(id)).unwrap();
+        assert!(holder.extras().mask.is_some(), "the layer's art is masked");
+        assert_eq!(doc.parent_of(label), Some(holder.id), "with the label");
+    }
+
+    /// A repeat and an envelope take the label of a connector with it, and the topmost selected object is still the
+    /// shape of an envelope made with it.
+    #[test]
+    fn a_label_is_repeated_and_bent_with_its_connector() {
+        for (command, params) in [
+            ("object.repeat.radial", json!({})),
+            ("object.envelope.makeWithWarp", json!({"style": "arch", "bend": 20})),
+            ("object.envelope.makeWithTopObject", json!({})),
+        ] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            if command.ends_with("TopObject") {
+                let top = session.execute("shape.ellipse", &json!({"x": 20, "y": 0, "width": 200, "height": 80})).unwrap()["id"].as_u64().unwrap();
+                session.execute("select.set", &json!({"ids": [wire.0, top]})).unwrap();
+            }
+            let made = session.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+            let doc = &session.active().unwrap().doc;
+            let mut held = Vec::new();
+            doc.node(NodeId(made)).unwrap().walk(&mut |inner| held.push(inner.id));
+            assert!(held.contains(&wire) && held.contains(&label), "{command}: the new object holds the connector and its label: {held:?}");
+        }
     }
 
     /// The label lies directly above its connector after the connector is brought up past other art or sent to

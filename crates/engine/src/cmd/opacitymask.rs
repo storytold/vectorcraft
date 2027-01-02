@@ -315,6 +315,9 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let invert = switch_or(p, "invert", s.menu.new_masks_inverted, C)?;
     // Several objects: the top one is the mask. One: an empty mask, drawn in mask editing.
     let (art, mask_id) = if below.is_empty() { (&ids[..], None) } else { (below, Some(top)) };
+    // A smart connector's label is masked with it, also when the connector is in a layer that is masked.
+    let labeled: Vec<NodeId> = super::connector::with_labels_once(d, art).into_iter().filter(|id| Some(*id) != mask_id).collect();
+    let art = &labeled[..];
     // Several objects go into a new group, and a layer can't: the group takes a layer's art.
     let contents;
     let art = if art.len() > 1 && art.iter().any(|id| d.node(*id).is_some_and(Node::is_layer)) {
@@ -326,9 +329,6 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         art
     };
-    // A smart connector's label is masked with it.
-    let labeled: Vec<NodeId> = super::connector::with_labels_once(d, art).into_iter().filter(|id| Some(*id) != mask_id).collect();
-    let art = &labeled[..];
     drop(editable);
     let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {

@@ -99,6 +99,8 @@ struct Item {
     name: Option<String>,
     /// The centre of a part that is a focus stop: a handle of a smart connector, which the keys move as a drag does.
     stop: Option<Pos2>,
+    /// What the part's entry says after its name, as its description: whether an end of a smart connector is attached.
+    state: Option<String>,
 }
 
 /// A key on the focused handle of a smart connector.
@@ -183,7 +185,7 @@ impl Layout {
     }
 
     fn indexed_item(&mut self, widget: Widget, index: u64, hit: HitShape, cursor: Cursor, priority: u8) {
-        self.items.push(Item { widget, index, hit, cursor, priority, with_cmd: false, name: None, stop: None });
+        self.items.push(Item { widget, index, hit, cursor, priority, with_cmd: false, name: None, stop: None, state: None });
     }
 
     /// Whether `widget` has a part to press.
@@ -412,6 +414,11 @@ impl Layout {
                         item.name = Some(name);
                         item.stop = Some(c);
                         item.with_cmd = own_tool && matches!(part, connector_edit::Part::End(end) if handles.attached[usize::from(end)]);
+                        item.state = match part {
+                            connector_edit::Part::End(end) if handles.attached[usize::from(end)] => Some(tl!("Attached to a shape").to_string()),
+                            connector_edit::Part::End(_) => Some(tl!("Not attached").to_string()),
+                            _ => None,
+                        };
                     }
                 }
             }
@@ -549,6 +556,19 @@ impl Component for SelectionWidgets {
                     part.node(Role::BUTTON, name.clone()).pointer_only("connector.set moves an end and sets the waypoints");
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn access(&self, access: &mut craft::ui::contract::Access, cx: &Cx<'_, Self>) {
+        // An end handle says whether its end is attached before a key moves it.
+        for item in &self.layout.items {
+            let (Some(name), Some(state)) = (&item.name, &item.state) else { continue };
+            let key = item.widget.key().at(item.index);
+            if cx.part_if_declared(key).is_some() {
+                let node = access.node(key, Role::BUTTON);
+                node.name = craft::ui::contract::Name::Text(name.clone());
+                node.description = Some(state.clone());
             }
         }
     }

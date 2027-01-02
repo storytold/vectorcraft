@@ -77,7 +77,7 @@ Direct Selection and Smart Connector tools. Each drag is one undo step and Esc c
 
 | Handle | Where | Dragging it |
 |---|---|---|
-| Square | Each end | Attaches the end somewhere else, as when drawing: with the Smart Connector tool and Attach to Whole Shapes off, an end dropped inside a shape stays a free point. Alt keeps it a free point; Shift keeps a free end to 45° steps. With the Smart Connector tool, an end that is attached is moved with Cmd (Ctrl) held: a plain press there starts another connector from the same port |
+| Square | Each end | Attaches the end somewhere else, as when drawing: with the Smart Connector tool and Attach to Whole Shapes off, an end dropped inside a shape stays a free point. Alt keeps it a free point; Shift keeps a free end to 45° steps. With the Smart Connector tool, an end that is attached is moved with Cmd (Ctrl) held: a plain press there starts another connector from the same port, or from the whole shape when the end is attached to one |
 | Dot on a leg | The middle of each leg of an elbow or rounded elbow | Moves that leg across its length. Legs drawn back into line become one |
 | Ring | Each waypoint of a straight or curved route | Moves the waypoint, with Shift in 45° steps |
 | Dot on a piece | The middle of each piece of a straight or curved route | Adds a waypoint the route then passes through |
@@ -107,7 +107,7 @@ the other one.
 ### By keyboard
 
 Each handle is a focus stop with its own name in the accessibility tree. Tab and Shift+Tab go from one to the
-next, and the focused handle is ringed.
+next, and the focused handle is ringed. The handle of an end also says whether the end is attached to a shape.
 
 | Key | On the focused handle |
 |---|---|
@@ -129,7 +129,7 @@ connector has one label; double-clicking a connector that has one selects it.
   place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
   Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector. Make Clipping Mask and Make
-  Opacity Mask clip and mask it with its connector.
+  Opacity Mask clip and mask it with its connector, and a Repeat or an Envelope made of the connector has it too.
 - It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
   Backward, Send to Back, Send to Current Layer), and Collect in New Layer moves it with its connector.
 - A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label
@@ -144,7 +144,8 @@ connector has one label; double-clicking a connector that has one selects it.
 - A bound end follows its object when the object moves, scales or rotates.
 - Deleting an object leaves the connector's end where it was, as a free point.
 - A duplicated or pasted connector is still a connector. It is attached to the copies of the objects it joined
-  that were copied with it, and free at an end whose object was not.
+  that were copied with it, and free at an end whose object was not. An elbow copied without one of its objects
+  keeps the line it was drawn with until it is edited, and its handles are on that line.
 - Waypoints stay where they are when one attached object moves, and go along when both move alike.
 - With **Large Arrowhead** on in the tool's options (off by default), a new connector's arrowheads are drawn at 200%
   with their tips on its ends, so they touch the shapes. Without it they are as the Stroke panel draws them.

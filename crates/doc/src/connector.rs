@@ -1006,9 +1006,17 @@ pub struct Connector {
 impl Connector {
     /// The corners of this connector's elbow as `path` draws it ([`drawn_corners`]), when both its ends are free
     /// and that is not the route its ends and `waypoints` give: the connector was turned or flipped, which moves
-    /// its path and keeps its legs. `None` for another route, and for an elbow that is drawn as it is routed.
+    /// its path and keeps its legs. Also the drawn corners of a copy that keeps its path
+    /// ([`Connector::keep_copied_route`]), whose attached end would give another route. `None` for another route,
+    /// and for an elbow that is drawn as it is routed.
     pub fn turned_corners(&self, path: &PathData, waypoints: &[Point]) -> Option<Vec<Point>> {
-        if !matches!(self.route, Route::Elbow | Route::Rounded) || self.start.is_some() || self.end.is_some() {
+        if !matches!(self.route, Route::Elbow | Route::Rounded) {
+            return None;
+        }
+        if self.keep_copied_route {
+            return drawn_corners(&path.to_bezpath());
+        }
+        if self.start.is_some() || self.end.is_some() {
             return None;
         }
         let [a, b] = ends(path)?;

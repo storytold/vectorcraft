@@ -375,6 +375,19 @@ impl ConnectorTool {
         })
     }
 
+    /// The attached end of a selected connector under `at`, with the binding it has: a press there without Cmd
+    /// starts another connector from the same port, and from the whole shape when that end is attached to one.
+    fn attached_end_at(cx: &ToolContext, at: Point) -> Option<End> {
+        let reach = cx.tol(8.0);
+        cx.selection.objects.iter().find_map(|&connector| {
+            let node = cx.doc.node(connector).filter(|node| cx.doc.is_editable(node.id))?;
+            let bound = node.extras().connector?;
+            let [first, last] = connector_ends(node)?;
+            let (place, binding) = if last.distance(at) <= first.distance(at) { (last, bound.end) } else { (first, bound.start) };
+            (binding.is_some() && place.distance(at) <= reach).then_some(End { at: place, binding })
+        })
+    }
+
     /// Takes the route and end arrowhead of the last selected connector as the options for the next one, and
     /// remembers that connector for its look.
     fn follow(&mut self, cx: &ToolContext) {
@@ -509,7 +522,8 @@ impl Tool for ConnectorTool {
                 self.rewire = Self::rewire_at(cx, ev.pos, ev.mods.cmd);
                 self.start = match self.rewire {
                     Some(rewire) => rewire.anchor(cx).map(|(_, anchor)| anchor),
-                    None => Some(end),
+                    // The pointer alone would take a fixed place on the outline under an end that is attached.
+                    None => Some(Self::attached_end_at(cx, ev.pos).and_then(|end| end.current(cx)).unwrap_or(end)),
                 };
             }
             PointerKind::Up => {
@@ -912,12 +926,44 @@ mod tests {
         let second = tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 60.0, 400.0));
         let [Action::Exec(command, params)] = second.as_slice() else { panic!("{second:?}") };
         assert_eq!((command.as_str(), &params["start"]["object"], &params["end"]), ("connector.create", &json!(left), &json!([60.0, 400.0])));
+        assert_eq!(params["start"], json!(start), "from the port the pressed end is attached to");
         let cmd = Mods { cmd: true, ..Mods::default() };
         tool.pointer(&ctx, &PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 200.0, 150.0) });
         assert_eq!(
             tool.pointer(&ctx, &PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Up, 60.0, 400.0) }),
             vec![Action::Exec("connector.set".into(), json!({"id": wire, "start": [60.0, 400.0], "reroute": true}))]
         );
+    }
+
+    /// A press on an end that is attached to a whole shape starts the next connector from the whole shape too, though
+    /// the end lies on the outline, where the pointer alone takes a fixed place.
+    #[test]
+    fn a_connector_started_from_an_automatic_end_is_attached_to_the_whole_shape() {
+        use vectorcraft_doc::connector::Connector;
+        let (mut doc, left) = doc_with_live_rect();
+        let whole = Binding { object: left, port: Port::Auto };
+        let wire = doc.alloc_id();
+        let mut node =
+            Node::path(wire, Route::Straight.path(Point::new(200.0, 150.0), Point::new(300.0, 300.0), Vec2::ZERO, Vec2::ZERO), Default::default());
+        node.extras_mut().connector =
+            Some(Connector { route: Route::Straight, start: Some(whole), end: None, keep_copied_route: false, radius: None });
+        doc.insert(Some(doc.layers[0].id), 1, node).unwrap();
+        let paint = paint();
+        let press = PointerEvent::new(PointerKind::Down, 200.0, 150.0);
+        let release = PointerEvent::new(PointerKind::Up, 60.0, 400.0);
+        let start_of = |selection: &Selection| {
+            let mut tool = ConnectorTool::default();
+            let ctx = cx(&doc, selection, &paint);
+            tool.pointer(&ctx, &press);
+            let drawn = tool.pointer(&ctx, &release);
+            let [Action::Exec(command, params)] = drawn.as_slice() else { panic!("{drawn:?}") };
+            assert_eq!(command, "connector.create");
+            params["start"].clone()
+        };
+        let mut selected = Selection::default();
+        selected.set([wire]);
+        assert_eq!(start_of(&selected), json!(whole));
+        assert_ne!(start_of(&Selection::default()), json!(whole), "the same press with nothing selected is on the outline");
     }
 
     #[test]

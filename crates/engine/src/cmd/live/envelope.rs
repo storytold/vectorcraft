@@ -83,10 +83,16 @@ pub(super) fn rows_cols(p: &Value, cmd: &str, default: (u32, u32)) -> Result<(u3
     Ok((whole(rows, "rows", cmd)? as u32, whole(cols, cols_key, cmd)? as u32))
 }
 
+/// [`whole_roots_param`] with the label of each smart connector among them, which is bent with its connector.
+fn labeled_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    let roots = whole_roots_param(s, p, cmd)?;
+    Ok(super::super::connector::with_labels_once(&s.doc()?.doc, &roots))
+}
+
 pub(super) fn env_make_warp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithWarp";
     let kind = warp_kind(p, C, None)?;
-    let roots = whole_roots_param(s, p, C)?;
+    let roots = labeled_roots(s, p, C)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
@@ -108,7 +114,7 @@ fn mesh_kind(map: &EnvelopeMap, maintain: bool, rows: u32, cols: u32) -> Envelop
 pub(super) fn env_make_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.envelope.makeWithMesh";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let roots = whole_roots_param(s, p, C)?;
+    let roots = labeled_roots(s, p, C)?;
     let st = s.doc()?;
     let nodes: Vec<Arc<Node>> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).map(Arc::new).collect();
     let src = live::envelope_content_bounds(&nodes).ok_or_else(|| bad(C, "selection has no bounds"))?;
@@ -135,6 +141,11 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.len() < 2 {
         return Err(bad(C, "select the content and a path on top"));
     }
+    let Some(&top) = roots.last() else { return Err(bad(C, "select the content and a path on top")) };
+    // The topmost selected object is the shape, also when the label of a connector below it lies above it.
+    let mut roots = super::super::connector::with_labels_once(&s.doc()?.doc, &roots);
+    roots.retain(|id| *id != top);
+    roots.push(top);
     let Some((&top, content)) = roots.split_last() else { return Err(bad(C, "select the content and a path on top")) };
     let content = content.to_vec();
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
