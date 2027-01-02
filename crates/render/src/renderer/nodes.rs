@@ -1826,6 +1826,22 @@ impl Renderer {
         self.stats.drawn += 1;
     }
 
+    /// The area that image node `image` (`im`), the only art of clip group `n`, can be painted
+    /// straight into: `region` itself for a piece of a mesh-warped image, else [`image_clip_area`].
+    fn straight_area<'a>(
+        &self,
+        f: &Frame,
+        n: &Node,
+        (image, im): (&Node, &vectorcraft_doc::ImageObject),
+        region: &'a (BezPath, FillRule),
+    ) -> Option<Cow<'a, (BezPath, FillRule)>> {
+        match (self.in_warp_run, n.extras().warp_piece) {
+            (true, _) => plain_image(image, im, None).then_some(Cow::Borrowed(region)),
+            (false, true) => plain_image(image, im, Some(&region.0)).then_some(Cow::Borrowed(region)),
+            (false, false) => image_clip_area(image, im, region, f.view),
+        }
+    }
+
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
@@ -1921,11 +1937,7 @@ impl Renderer {
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !self.is_around_isolated(f, image)
                         && !image.is_distorted_image()
-                        && let Some(area) = match (self.in_warp_run, n.extras().warp_piece) {
-                            (true, _) => plain_image(image, im, None).then(|| Cow::Borrowed(&*region)),
-                            (false, true) => plain_image(image, im, Some(&region.0)).then(|| Cow::Borrowed(&*region)),
-                            (false, false) => image_clip_area(image, im, &region, f.view),
-                        }
+                        && let Some(area) = self.straight_area(f, n, (image, im), &region)
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);

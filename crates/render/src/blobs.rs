@@ -177,8 +177,9 @@ pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: O
 }
 
 /// The area that image node `n` (`im`), clipped by `region` and drawn with `view`, can be painted
-/// straight into, when it is a [`plain_image`]: the region itself where the frame holds it within
-/// half a pixel of the output, or the region cut to the frame. The paint repeats the image's edge
+/// straight into, when it is a [`plain_image`]: the region itself where the frame holds it, or the
+/// region cut to the frame ([`cut_to_frame`]). A region with curves that can't be cut may end up to
+/// half a pixel of the output past the frame. The paint repeats the image's edge
 /// pixels past the frame, and an image pixel can cover any length of the page. `None` where a clip
 /// layer draws it.
 pub(crate) fn image_clip_area<'a>(
@@ -190,10 +191,13 @@ pub(crate) fn image_clip_area<'a>(
     if !plain_image(n, im, Some(&region.0)) {
         return None;
     }
-    if inside_frame(im, &region.0, output_slack(view * im.xf)) {
+    if inside_frame(im, &region.0, Vec2::new(1e-6, 1e-6)) {
         return Some(Cow::Borrowed(region));
     }
-    cut_to_frame(im, &region.0).map(|area| Cow::Owned((area, region.1)))
+    if let Some(area) = cut_to_frame(im, &region.0) {
+        return Some(Cow::Owned((area, region.1)));
+    }
+    inside_frame(im, &region.0, output_slack(view * im.xf)).then_some(Cow::Borrowed(region))
 }
 
 /// `region` without what lies outside image `im`'s frame, for a region with straight sides only.
