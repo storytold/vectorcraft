@@ -111,7 +111,7 @@ pub use bake::{
     expand_with_undistorted_copies, finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend,
     holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, keeps_spot_blends_in_scope,
-    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice,
+    layers_left_incomplete, leaves_drawn_effect_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice,
     paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
     replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit,
@@ -219,7 +219,8 @@ pub use revolve::{
     validate_revolve, validate_revolve_in,
 };
 pub use solids::rendered::{
-    members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_art_drawn_in, three_d_bounds_art_in,
+    draws_base_color, members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_art_drawn_in,
+    three_d_bounds_art_in,
 };
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,

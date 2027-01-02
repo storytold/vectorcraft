@@ -144,9 +144,11 @@ pages describe it.
   every visible member's surface in one image, and draws the shaded faces when a visible member's surface is below 100% opacity or in
   a blending mode other than Normal. Revolve on a fill or stroke draws an image of that fill's or stroke's surface
   under the effects after it. The mode
-  is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
-  are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
-  areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
+  is saved with the effect. Shaded faces drawn in place of an image show a library material in one color each
+  ([Material library](#material-library)). The status bar and the command result's `warning` field report when the
+  shaded faces are drawn instead, and so do the warnings of an export or a print job that holds them, those in the Print
+  dialog's Summary and those of Preview in Browser in Save for Web. The lighting follows the same lights as the shaded
+  faces but in linear light, so lit areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;
   at 100% with no directional light, the image in the Studio [environment](#environment) keeps the paint's colors.
 - Below them are the Object, Rotation and Lighting tabs of the effect's options dialog, with the same controls
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
@@ -785,8 +787,25 @@ The package preserves source credit, map conventions and the application-specifi
 MaterialX document combines any base-color image transparency with the opacity map, keeping the original
 maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
 map where necessary. Import and export report unsupported source constructs and representation changes.
-The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
-also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
+
+An object that Rendered mode draws with its shaded faces, such as one with a mapped graphic, shows the material in
+those faces without the detail of its textures. These rules are VectorCraft's own:
+
+- A face has the base color, or the solid color of its paint when the material has none, times the average color of the
+  base color texture, plus the emissive color times the average color of the emission texture. The averages are taken
+  in linear light, and a pixel of the base color texture counts by how much of it shows. A gradient or a pattern stays
+  as it is under a material without a base color.
+- The opacity of a face is that of its paint times the average alpha of the material: 1 for an Opaque material, and for
+  a Mask material the part of it that reaches the cutoff. The graphics mapped on the face have that opacity too.
+- The faces of an unlit material and the graphics on them are not shaded. The object still casts its shadow.
+- A texture that can't be read is left out of the faces. The warning for the faces then tells of the texture, and Apply
+  refuses a material with such a texture.
+- The copies of an object's paints in its faces can take 256 MiB. A gradient or a pattern does not count when the faces
+  show the base color in its place. Apply refuses a material when the copies take more and the object can't be drawn as
+  an image. Clear Material, and a material that leaves the render mode as it is, are refused for an object that is drawn
+  now when the copies of its own paints would take more.
+
+Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
 glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
 `<name>-texture-1.png`, `-texture-2.png` and so on. Graphics mapped onto such an object are left out of the file, with a
@@ -878,7 +897,8 @@ These rules are VectorCraft's own:
   turned, foreshortened by the perspective and twisted and tapered with the face, and clipped to it. It is shaded
   with the face's light: each color is multiplied by the light that falls on the face, except in pattern tiles,
   which keep their own colors. It is drawn with the
-  opacity and blending mode of the fill or stroke the face is painted with. Solids whose fills and strokes have the
+  opacity and blending mode of the fill or stroke the face is painted with, and a library material adds its transparency
+  and turns the shading off when it is unlit ([Material library](#material-library)). Solids whose fills and strokes have the
   same opacity and blending mode share one graphic on each face, clipped to their faces there and drawn after the
   last of them. An object's fill and stroke share it when the fill is drawn with an opacity mask too, and the
   graphic takes the mask of the solid it is drawn after; members of a 3D group drawn with a mask keep graphics of

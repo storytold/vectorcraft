@@ -4,6 +4,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
 
 use super::*;
+use crate::solids::testing::faces_of;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -105,6 +106,45 @@ fn rotate_rendered_eligibility_checks_every_fill() {
         n.appearance.items.insert(at, lower.clone());
         assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "gradient fill at {at}");
         assert!(images(&drawn(&n)).is_empty(), "gradient fill at {at}");
+    }
+}
+
+/// A 3D effect of an object is drawn in place of one of its fill. When only the one of the fill is in rendered mode, an
+/// offset of a group around the object gives no warning.
+#[test]
+fn a_rendered_effect_of_a_fill_that_is_not_drawn_gives_no_warning_in_a_group() {
+    for (shaded, want) in [(true, vec![]), (false, vec![PATHS_ONLY.to_owned()])] {
+        let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+        let mut n = solid_square(super::super::EXTRUDE, Color::BLACK, json!({}));
+        n.id = doc.alloc_id();
+        n.appearance.effects[0].visible = shaded;
+        let rendered = crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
+        n.appearance.fill_mut().unwrap().effects.push(rendered);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n.clone())]);
+        group.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({})).unwrap());
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        assert_eq!(rendered_warnings(&doc, &n), want, "a shaded effect of the object: {shaded}");
+    }
+}
+
+/// A fill without a paint draws no 3D effect. When only its effect is in rendered mode, an offset of a group around the
+/// object gives no warning, whether the warning is for the object or for the members of the group.
+#[test]
+fn a_rendered_effect_of_a_fill_without_a_paint_gives_no_warning_in_a_group() {
+    for (paint, want) in [(Paint::None, None), (Paint::solid(Color::WHITE), Some(PATHS_ONLY))] {
+        let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+        let mut n = solid_square(super::super::EXTRUDE, Color::BLACK, json!({}));
+        n.id = doc.alloc_id();
+        let shaded = n.appearance.effects.remove(0);
+        n.appearance.fill_mut().unwrap().effects.push(shaded);
+        let mut second = vectorcraft_doc::FillLayer::new(paint.clone());
+        second.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+        n.appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(second));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(n.clone())]);
+        group.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({})).unwrap());
+        doc.insert(doc.default_layer(), 0, group.clone()).unwrap();
+        assert_eq!(rendered_warnings(&doc, &n), want.map(str::to_owned).into_iter().collect::<Vec<_>>(), "{paint:?}");
+        assert_eq!(members_rendered_warning(&doc, &group).as_deref(), want, "{paint:?}");
     }
 }
 
@@ -282,6 +322,29 @@ fn side_mapped_graphics_draw_the_shaded_faces_and_report_the_fallback() {
     });
     assert!(graphic_drawn);
     assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY));
+}
+
+/// Art without a painted fill or stroke has no faces to show in place of an image, so a 3D effect on it, or on a group
+/// around it, gives no reason for them. On painted art the same effects give one.
+#[test]
+fn a_3d_effect_on_art_without_paint_gives_no_warning() {
+    let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mark = Node::path(NodeId(0), square(0.0, 0.0, 10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+        for (graphics, later, reason) in [(json!([]), "path.offsetPath", PATHS_ONLY), (json!([{"symbol": "Mark"}]), "blur.gaussian", OPAQUE_ONLY)] {
+            let params = json!({"graphics": graphics, "render": {"mode": "rendered", "quality": "low"}});
+            let effects = vec![crate::new_effect(id, &params).unwrap(), crate::new_effect(later, &json!({})).unwrap()];
+            for (paint, want) in [(Paint::solid(Color::BLACK), Some(reason)), (Paint::None, None)] {
+                let mut member = Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(paint, Paint::None, 0.0));
+                let mut group = Node::group(NodeId(2), vec![Arc::new(member.clone())]);
+                member.appearance.effects = effects.clone();
+                group.appearance.effects = effects.clone();
+                assert_eq!(own_rendered_warning(&doc, &member).as_deref(), want, "{id}, {later}: an object");
+                assert_eq!(own_rendered_warning(&doc, &group).as_deref(), want, "{id}, {later}: a group");
+            }
+        }
+    }
 }
 
 /// Ambient intensity retains the upper half of its range even where no directional light falls.
@@ -1362,8 +1425,7 @@ fn painted_bounds_include_every_lights_shadow_without_rasterizing() {
         bare.appearance.effects[0].params["shadow"] = json!(false);
         let bare = crate::three_d_bounds_art_in(Some(&doc), &bare).unwrap().visual_bounds().unwrap();
         assert!(bounds.x0 < bare.x0 && bounds.x1 > bare.x1, "{id}: shadows extend on both sides");
-        let vector = crate::revolve_art_in(Some(&doc), &n).or_else(|| crate::solid_art_in(Some(&doc), &n)).unwrap();
-        assert!(images(&vector).is_empty(), "{id}: preview keeps vector art");
+        assert!(images(&faces_of(&doc, &n)).is_empty(), "{id}: preview keeps vector art");
     }
 }
 
@@ -2209,6 +2271,36 @@ fn invisible_meshes_need_a_casting_light() {
         } else {
             assert!(lighting.lights.iter().any(|l| lighting.casts(l)));
             assert_eq!(plane.vertices.len(), count);
+        }
+    }
+}
+
+/// A 3D effect draws the base color of its library material in place of the paints that it takes: all those of the object
+/// that has it, or that of the one fill that has it. The edges of wireframe mode keep the paints.
+#[test]
+fn a_base_color_is_drawn_in_place_of_the_paints_that_the_effect_takes() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let base = json!({"roughness": 0.6, "metallic": 0.2, "baseColor": [0.5, 0.2, 0.1, 1.0]});
+    let plain = json!({"roughness": 0.6, "metallic": 0.2});
+    for id in [crate::EXTRUDE, crate::REVOLVE] {
+        for (mode, material, on_fill, want) in [
+            ("rendered", &base, false, [true, true, true]),
+            ("rendered", &base, true, [false, true, false]),
+            ("rendered", &plain, false, [false; 3]),
+            ("wireframe", &base, false, [false; 3]),
+        ] {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            let mut n = Node::path(NodeId(1), square(100.0, 100.0, 100.0), look);
+            let fx = crate::new_effect(id, &json!({"render": {"mode": mode, "quality": "low"}, "material": material})).unwrap();
+            let fill_at = n.appearance.items.iter().position(|item| matches!(item, AppearanceItem::Fill(_))).unwrap();
+            if on_fill {
+                n.appearance.items[fill_at].effects_mut().push(fx);
+            } else {
+                n.appearance.effects.push(fx);
+            }
+            let [fill, stroke] = [fill_at, 1 - fill_at].map(|at| n.appearance.items.get(at));
+            let got = [None, fill, stroke].map(|item| draws_base_color(&doc, &n, item));
+            assert_eq!(got, want, "{id}, {mode}, {material}, on the fill: {on_fill}: the object, its fill and its stroke");
         }
     }
 }

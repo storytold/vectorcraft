@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -22,6 +22,7 @@ use vectorcraft_pdf::{
     PrintSettings,
 };
 use vectorcraft_render::DecodeFailures;
+use vectorcraft_render::effects::rendered::{leaving_textures_unread, texture_known_readable, texture_readable};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 use vectorcraft_text::FontDb;
 
@@ -57,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Preview",
             [],
             None,
-            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), format?: pdf (default) | postscript (for output-specific setting notes), flattenerPreset?: \"medium\" (PostScript: as file.print's, for the warnings)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (both separation modes: the plates, the output device's with inRipSeparations), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (both separation modes: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, an image that can't be decoded, more than 30 bristle brush strokes in the document, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
+            "{preset?: name (as print.setup's: its settings instead of the document's), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), format?: pdf (default) | postscript (for output-specific setting notes), flattenerPreset?: \"medium\" (PostScript: as file.print's, for the warnings)} → {pages (copies included), sheets: [{artboard (0-based; null with artboards ignored), tile? (1-based), ink? (separations), width, height (pt, the page), orientation, scale: [width %, height %], transform: [a, b, c, d, e, f] (document space → the page, pt, y down), area: [x0, y0, x1, y1] (the document region the page prints), trim: [x0, y0, x1, y1] (the artboard on the page; with copies per sheet, the box around every copy's), copies?: [[x0, y0, x1, y1]…] (copies per sheet: each copy's artboard on the page, across then down), copyOffsets?: [[dx, dy]…] (each copy's offset from the first, in page axes and points, in the same order as copies), imageable: [x0, y0, x1, y1] (the imageable area on the page)}] (one copy, in order), ppd?: {path, nickname, pageSize, label, width, height, edges: [left, top, right, bottom] (pt the device can't print; null: the margin), languageLevel, resolution: [x, y] (dpi)} (the PPD's paper, when the settings name one), tiles: [{artboard, columns, rows, printed: [1-based tiles], tiles: [[x0, y0, x1, y1]…] (document space)}], inks: [{name, spot, print, frequency, angle}] (both separation modes: the plates, the output device's with inRipSeparations), documentInks: [{name, spot, print, frequency, angle, convertToProcess?: true (a spot ink printing as process, with no plate)}] (both separation modes: every ink of the document), warnings (art larger than the imageable area, type that prints in the fallback font, type that doesn't fit its frame, an image that can't be decoded, why a 3D object in Rendered mode prints with its shaded faces, more than 30 bristle brush strokes in the document, options not applied yet…), settings, layout: {settings (resolved paper settings), imageable: [left, top, right, bottom] | null (resolved unprintable edges, pt)} (one paper snapshot for artwork and marks)} without printing",
             has_doc,
             preview
         ),
@@ -296,7 +297,7 @@ pub struct PreviewArtCache {
     prepared: Option<CachedPreviewArt>,
     link_check: Option<std::sync::mpsc::Receiver<bool>>,
     /// The images of the last preview that nothing had tried to decode when it was made.
-    untried: Arc<Vec<ImageBlob>>,
+    untried: Arc<Vec<Untried>>,
     /// When their last check started, in seconds.
     image_check_started: Option<f64>,
 }
@@ -314,6 +315,44 @@ struct CachedPreviewArt {
     type_measured: u64,
     art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
+    /// The [`printed_face_warnings`] of the last preview.
+    face_warnings: Option<FaceWarnings>,
+}
+
+/// The [`printed_face_warnings`] of a preview that prints the objects in `areas`, as a bitmap or not.
+struct FaceWarnings {
+    areas: Vec<Rect>,
+    bitmap: bool,
+    warnings: Vec<String>,
+    /// The textures of these objects that nothing had tried to decode when the warnings were made.
+    textures: Vec<Untried>,
+}
+
+/// An image of a preview that [`PreviewArtCache::start_image_check`] has to decode.
+#[derive(Clone)]
+enum Untried {
+    /// An image that prints.
+    Printed(ImageBlob),
+    /// A texture of a 3D object that prints as an image, and whether it decodes, once [`Self::decodable`] has told.
+    Texture(ImageBlob, Arc<OnceLock<bool>>),
+}
+
+impl Untried {
+    /// Whether the image decodes, when something has tried that.
+    fn known_decodable(&self) -> Option<bool> {
+        match self {
+            Self::Printed(image) => vectorcraft_render::image_known_decodable(image),
+            Self::Texture(image, readable) => readable.get().copied().or_else(|| texture_known_readable(image)),
+        }
+    }
+
+    /// Whether the image decodes. This decodes it when nothing has tried that.
+    fn decodable(&self) -> bool {
+        match self {
+            Self::Printed(image) => vectorcraft_render::image_decodable(image),
+            Self::Texture(image, readable) => *readable.get_or_init(|| texture_known_readable(image).unwrap_or_else(|| texture_readable(image))),
+        }
+    }
 }
 
 impl CachedPreviewArt {
@@ -362,31 +401,39 @@ impl PreviewArtCache {
 
     /// Whether one of the `images` that print is known not to decode. The ones nothing has tried to
     /// decode are kept for [`Self::start_image_check`], so that a preview made on the UI thread
-    /// decodes none.
+    /// decodes none. So are the textures that its [`Self::face_warnings`] leave untried, also one that was found
+    /// not to decode since those were made, which they leave out ([`Self::found_undecodable`]).
     fn note_images(&mut self, images: impl Iterator<Item = ImageBlob>) -> bool {
         self.forget_images();
-        let mut untried = vec![];
-        for image in images {
+        let (mut untried, mut undecodable) = (vec![], false);
+        for image in images.map(Untried::Printed) {
             // Asked once an image: another thread may be decoding it.
-            match vectorcraft_render::image_known_decodable(&image) {
+            match image.known_decodable() {
                 Some(true) => {}
-                Some(false) => return true,
+                Some(false) => {
+                    undecodable = true;
+                    untried.clear();
+                    break;
+                }
                 None => untried.push(image),
             }
         }
+        let faces = self.prepared.as_ref().and_then(|art| art.face_warnings.as_ref());
+        let textures = faces.into_iter().flat_map(|made| &made.textures);
+        untried.extend(textures.filter(|texture| texture.known_decodable() != Some(true)).cloned());
         self.untried = Arc::new(untried);
-        false
+        undecodable
     }
 
-    /// Whether an image that prints was found not to decode after the last preview was made: that
-    /// preview's warnings leave it out.
+    /// Whether an image that prints, or a texture, was found not to decode after the last preview was
+    /// made: that preview's warnings leave it out.
     pub fn found_undecodable(&self) -> bool {
-        self.untried.iter().any(|image| vectorcraft_render::image_known_decodable(image) == Some(false))
+        self.untried.iter().any(|image| image.known_decodable() == Some(false))
     }
 
     /// Whether any image is still unknown and no check is running.
     pub fn needs_image_check(&self) -> bool {
-        Arc::weak_count(&self.untried) == 0 && self.untried.iter().any(|image| vectorcraft_render::image_known_decodable(image).is_none())
+        Arc::weak_count(&self.untried) == 0 && self.untried.iter().any(|image| image.known_decodable().is_none())
     }
 
     /// The decoding of the images that the last preview left untried, to run off the UI thread.
@@ -402,7 +449,7 @@ impl PreviewArtCache {
         Some(move || {
             for i in 0..count {
                 let Some(image) = images.upgrade().and_then(|images| images.get(i).cloned()) else { return };
-                if !vectorcraft_render::image_decodable(&image) {
+                if !image.decodable() {
                     return;
                 }
             }
@@ -470,8 +517,24 @@ impl PreviewArtCache {
             type_measured: state.doc.type_measured.get(),
             art: art.clone(),
             files: Arc::new(files),
+            face_warnings: None,
         });
         art
+    }
+
+    /// The [`printed_face_warnings`] of the prepared artwork over `areas`. They are made again only for other
+    /// artwork or areas, when `bitmap` changes, or when one of their textures was found not to decode: most settings
+    /// of the Print dialog change none of these. They decode no texture ([`Self::note_images`]).
+    fn face_warnings(&mut self, areas: &[Rect], bitmap: bool) -> Vec<String> {
+        let Some(cached) = &mut self.prepared else { return vec![] };
+        let readable = |made: &FaceWarnings| !made.textures.iter().any(|texture| texture.known_decodable() == Some(false));
+        if let Some(made) = cached.face_warnings.as_ref().filter(|made| made.areas == areas && made.bitmap == bitmap && readable(made)) {
+            return made.warnings.clone();
+        }
+        let (warnings, textures) = leaving_textures_unread(|| printed_face_warnings(&cached.art.doc, areas, bitmap));
+        let textures = textures.into_iter().map(|image| Untried::Texture(image, Arc::default())).collect();
+        cached.face_warnings = Some(FaceWarnings { areas: areas.to_vec(), bitmap, warnings: warnings.clone(), textures });
+        warnings
     }
 }
 
@@ -564,8 +627,13 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let live = !postscript && !bitmap && flattener.is_none();
     let on_plates = postscript && laid.output.mode == vectorcraft_pdf::OutputMode::Separations;
     let omits = live || on_plates && flattener.as_ref().is_none_or(|o| o.preserve_overprints);
-    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } =
-        art_warnings(doc, &laid, &areas(&pv), bitmap, omits, postscript);
+    let printed = areas(&pv);
+    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } = art_warnings(doc, &laid, &printed, bitmap, omits, postscript);
+    let printed = shown_areas(&printed, bitmap);
+    let faces = match cache.as_deref_mut() {
+        Some(cache) => cache.face_warnings(&printed, bitmap),
+        None => printed_face_warnings(full, &printed, bitmap),
+    };
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count, except those left out of every
     // plate that PostScript separations print.
@@ -575,7 +643,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let oversized = live && images.iter().any(|image| image.colorized && image.blob.exceeds_decode_limit());
     let undecoded = match cache {
         Some(cache) if oversized => {
-            cache.forget_images();
+            cache.note_images(std::iter::empty());
             true
         }
         Some(cache) => cache.note_images(images.into_iter().map(|image| image.blob)),
@@ -586,6 +654,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     }
     warnings.append(&mut pv.warnings);
     warnings.extend(art.color_notes.iter().cloned());
+    warnings.extend(faces);
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -1247,7 +1316,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
-        super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
+        note_printed_left_out(warning_art, &printed_areas, left_out, bitmap, &mut warnings);
+        warnings.extend(printed_face_warnings(warning_art, &shown_areas(&printed_areas, bitmap), bitmap));
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1350,7 +1420,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             warnings.push(w.clone());
         }
     }
-    super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
+    note_printed_left_out(warning_art, &areas, left_out, bitmap, &mut warnings);
+    warnings.extend(printed_face_warnings(warning_art, &shown_areas(&areas, bitmap), bitmap));
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
@@ -1386,16 +1457,23 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
     super::fileio::uncut_strokes_warning_over(art, areas, super::fileio::HiddenArtwork::Omitted, before).map(str::to_owned)
 }
 
-/// `before`, the count that a print job compares with, without the steps of blends that baking all of
-/// `art` left out when no such blend reaches the printed `areas`, and without the effects it left
-/// incomplete when none of those reaches them. The areas are extended by 1 pt on each side for vector
-/// printing only.
-fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
-    // Vector pages write objects within 1 pt of their area.
-    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
-    let hidden = super::fileio::HiddenArtwork::Omitted;
-    let held = super::fileio::HeldArt::with_hidden(hidden);
-    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden)
+/// Add to `warnings` those of a print job for what baking all of `art` left out since `before`. The steps of a blend
+/// count when the blend reaches the printed `areas`, and so does an effect left incomplete. A page printed as a
+/// `bitmap` is drawn without a bake, and so are the placed documents of a vector page, so their art is checked for
+/// incomplete effects here ([`super::fileio::note_incomplete_effects`]).
+fn note_printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool, warnings: &mut Vec<String>) {
+    let shown = shown_areas(areas, bitmap);
+    let held = printed_art(bitmap);
+    let left_out = before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, held.hidden);
+    super::rasterfx::note_left_out(left_out, warnings);
+    if bitmap || super::fileio::places_files(art) {
+        super::fileio::note_incomplete_effects(art, Some(&shown), held, warnings);
+    }
+}
+
+/// The art that prints. A page printed as a `bitmap` shows what a picture does.
+fn printed_art(bitmap: bool) -> super::fileio::HeldArt {
+    if bitmap { super::fileio::HeldArt::picture() } else { super::fileio::HeldArt::default() }
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
@@ -1490,6 +1568,14 @@ pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
     if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
 }
 
+/// Why 3D objects of `art` in Rendered mode print with their shaded faces ([`super::fileio::note_shaded_faces`]).
+/// `areas` are those whose objects print ([`shown_areas`]).
+fn printed_face_warnings(art: &Document, areas: &[Rect], bitmap: bool) -> Vec<String> {
+    let mut warnings = vec![];
+    super::fileio::note_shaded_faces(art, Some(areas), printed_art(bitmap), &mut warnings);
+    warnings
+}
+
 /// The contour gradients counted ([`super::rasterfx::contour_counts`]) while a print job is made.
 struct PrintedContours {
     /// The counts before the raster effects of the art were prepared.
@@ -1532,6 +1618,48 @@ fn preview_retries_an_unknown_image_after_a_delay() {
     drop(cache.start_image_check(0.0).unwrap());
     assert!(cache.start_image_check(IMAGE_CHECK_RETRY / 2.0).is_none());
     assert!(cache.start_image_check(IMAGE_CHECK_RETRY + 1.0).is_some());
+}
+
+/// A texture that a check finds not to decode after a preview made its warnings and before it listed its images is among
+/// those images, so that the dialog makes another preview. That one has the warning and lists the texture no more.
+#[cfg(test)]
+#[test]
+fn a_preview_lists_a_texture_that_is_found_unreadable_while_it_is_made() {
+    use vectorcraft_render::effects::rendered::shows_shaded_faces;
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let mut file = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 40, 255])).write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let mut file = file.into_inner();
+    file.truncate(file.len() - 20);
+    let texture = ImageBlob::png(file);
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.edit("Set Up", |d, _| {
+        let square = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+        let mut n = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+        let mut effect = new_effect(EXTRUDE, &json!({"depth": 5, "render": {"mode": "rendered", "quality": "low"}})).unwrap();
+        effect.params["material"] = json!({"maps": {"normal": {"key": "Texture", "linear": true}}});
+        n.appearance.effects = vec![effect];
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        d.images.insert("Texture".into(), texture.clone());
+        Ok(())
+    })
+    .unwrap();
+
+    let mut cache = PreviewArtCache::default();
+    let tells = |cache: &mut PreviewArtCache| {
+        let (preview, _) = preview_with_art(&s, &json!({}), cache).unwrap();
+        preview["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(shows_shaded_faces)
+    };
+    assert!(!tells(&mut cache) && !cache.found_undecodable(), "nothing has decoded the texture");
+    assert!(!texture_readable(&texture));
+    cache.note_images(std::iter::empty());
+    assert!(cache.found_undecodable(), "the warnings do not tell of the texture");
+    assert!(tells(&mut cache), "the next preview tells of it");
+    assert!(!cache.found_undecodable() && !cache.needs_image_check(), "no other preview is needed");
 }
 
 /// A fallback during preparation reaches the reply even if writing reports none, and is only listed once.

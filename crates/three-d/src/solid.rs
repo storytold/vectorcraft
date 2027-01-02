@@ -109,6 +109,11 @@ impl View {
         self.revolve().shades_material()
     }
 
+    /// Where the view draws the unit axes of the page and its depth, without perspective ([`Revolve::view_axes`]).
+    pub fn axes(self) -> [Point; 3] {
+        self.revolve().view_axes()
+    }
+
     /// The same rotation, projection and lighting maths as Revolve's.
     fn revolve(self) -> Revolve {
         Revolve {

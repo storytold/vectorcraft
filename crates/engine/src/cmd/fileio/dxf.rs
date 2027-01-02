@@ -318,12 +318,11 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
     // A drawing that isn't cropped holds all the art.
     let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
-    // Hidden layers are written, switched off, also those in symbols.
-    let mut enc = Encoded {
-        areas,
-        held: super::HeldArt { hidden: super::HiddenArtwork::Layers, masks: false, tiles: false, non_printing: true },
-        ..Encoded::default()
-    };
+    // Hidden layers are written, switched off, also those in symbols. Strokes get the art of their brushes only where
+    // the drawing keeps the appearance.
+    let brushes = opts.preserve == Preserve::Appearance;
+    let held = super::HeldArt { masks: false, tiles: false, brushes, ..super::HeldArt::with_hidden(super::HiddenArtwork::Layers) };
+    let mut enc = Encoded { areas, held, ..Encoded::default() };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;
