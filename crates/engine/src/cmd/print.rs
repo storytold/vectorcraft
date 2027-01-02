@@ -1468,20 +1468,21 @@ fn keep_spot_ink_notes(lost: &mut LostImages, doc: &Document, set: &PrintSetting
     }
 }
 
-/// The warnings of a print job for the images of raster effects that lose a blend mode and for those that
-/// mix a stain by the amounts of each ink, as `lost` lists them, when `art` over the printed `areas`
-/// shows one of them. `art` is the document whose raster effects are images.
+/// The warnings of a print job for the images of raster effects that lose a blend mode, for those that mix a
+/// stain by the amounts of each ink and for those that lack a spot plate, as `lost` lists them, when `art`
+/// over the printed `areas` shows one of them. `art` is the document whose raster effects are images.
 fn printed_image_warnings(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Vec<String> {
     use super::fileio::{HiddenArtwork, writes_blend_loss};
-    use super::rasterfx::{BLENDS_LOST, INKS_MIXED, writes_ink_mix};
+    use super::rasterfx::{BLENDS_LOST, INKS_MIXED, PLATE_LACKED, writes_noted_inks};
     // No area means that no artwork was printed.
     if areas.is_empty() {
         return vec![];
     }
     let shown = shown_areas(areas, bitmap);
     let blends_lost = writes_blend_loss(art, &shown, HiddenArtwork::Omitted, &lost.blends_lost);
-    let inks_mixed = writes_ink_mix(art, &shown, HiddenArtwork::Omitted, &lost.inks_mixed);
-    let noted = [(blends_lost, BLENDS_LOST), (inks_mixed, INKS_MIXED)];
+    let [inks_mixed, plate_lacked] =
+        [&lost.inks_mixed, &lost.plates_lacked].map(|noted| writes_noted_inks(art, &shown, HiddenArtwork::Omitted, noted));
+    let noted = [(blends_lost, BLENDS_LOST), (inks_mixed, INKS_MIXED), (plate_lacked, PLATE_LACKED)];
     noted.into_iter().filter(|(printed, _)| *printed).map(|(_, warning)| warning.to_owned()).collect()
 }
 

@@ -4977,7 +4977,8 @@ with a dot on it across the bar (drag it to change the aspect ratio); dragging t
 The dot inside the centre ring is the focal point, where the first stop sits: drag it for an off-centre radial, back
 onto the centre to centre it. `paint.setGradientGeom` sets the same things directly (`aspect` in %, `focal` in
 document coordinates or `null`; `start`/`end` may be left out), and they export as SVG `fx`/`fy` and PDF two-point
-radial shadings:
+radial shadings. A `focal` outside the ellipse that is drawn is pulled inside it. The ellipse of scaled type is drawn
+in the type's own space, so the limits of its ratio count there and not on the page:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setGradientGeom","params":{"aspect":60,"focal":[130,140]}}}

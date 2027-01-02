@@ -466,6 +466,7 @@ fn held(fill: &Paint, visible: &PathData, points: &[Point]) -> Result<Paint, Tra
     let Paint::Gradient(g) = fill else { return Ok(fill.clone()) };
     let (kind, runs) = (g.gradient.kind, f64::from(g.gradient.repeat_count()));
     let (Some(geom), Some(start), Some(end)) = (g.geom, g.gradient.stops.first(), g.gradient.stops.last()) else { return Ok(fill.clone()) };
+    let geom = geom.drawn_as(kind);
     if g.gradient.spread != GradientSpread::Repeat || kind == GradientKind::Conic {
         return Ok(fill.clone());
     }
@@ -2382,6 +2383,19 @@ mod tests {
         assert_eq!(made, Ok(vec![(0, 1)]));
         let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.2, 1.0));
         assert_eq!(pieces(dark).err(), Some(TrapFailure::TooManyStops), "it would have to spread itself");
+    }
+
+    /// An edge along an ellipse that is thinner than a radial gradient is drawn with shows the runs of the one that is
+    /// drawn: one here, and not the ten that the ratio of the gradient would put there.
+    #[test]
+    fn an_edge_across_a_thin_ellipse_shows_the_runs_that_are_drawn() {
+        let mut fill = ramp_of(GradientKind::Radial, LEFT, blue(), yellow()).fill;
+        let stops = gradient(&fill).gradient.stops.len();
+        let g = gradient_mut(&mut fill);
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(100.0, 20.0), aspect: 1e-4, focal: None });
+        g.gradient.spread = GradientSpread::Repeat;
+        let held = held(&fill, &rectangle(LEFT), &[Point::new(30.0, 20.0), Point::new(0.0, 20.1)]).unwrap();
+        assert_eq!((gradient(&held).gradient.spread, gradient(&held).gradient.stops.len()), (GradientSpread::Pad, stops));
     }
 
     #[test]

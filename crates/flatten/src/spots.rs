@@ -337,6 +337,8 @@ pub struct Spots {
     /// The job's spot plates that only Registration prints on: the art has none of these inks. Those
     /// with a name longer than [`MAX_NAME`] are left out, as no image has a plate for one.
     pub other_spots: Vec<String>,
+    /// The plates left out of [`Self::other_spots`] for their names, so that Registration does not print on them.
+    pub lacked_plates: Vec<String>,
 }
 
 impl Spots {
@@ -366,11 +368,9 @@ impl Spots {
         let separates = separate.is_some_and(|s| !s.is_empty());
         let mut found = Found { separate, any_mode: separates, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
-        let mut other_spots: Vec<String> = vec![];
-        if found.registration {
-            let fits = |name: &String| name.len() <= MAX_NAME && !found.inks.contains(name) && spot_color(d, name).is_some();
-            other_spots.extend(separate.into_iter().flatten().filter(|name| fits(name)).cloned());
-        }
+        let others = |name: &&String| found.registration && !found.inks.contains(*name) && spot_color(d, name).is_some();
+        let (other_spots, lacked_plates): (Vec<String>, Vec<String>) =
+            separate.into_iter().flatten().filter(others).cloned().partition(|name| name.len() <= MAX_NAME);
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {
             return None;
@@ -391,6 +391,7 @@ impl Spots {
             overprinting_plates,
             registration,
             other_spots,
+            lacked_plates,
             ..Default::default()
         };
         (fits && (!spots.inks.is_empty() || spots.holds_inks())).then_some(spots)
@@ -1267,6 +1268,13 @@ pub struct Plates {
     /// Each spot ink with its [`coverage`].
     spots: Vec<(String, Vec<u8>)>,
     fixed: Option<FixedPlates>,
+}
+
+impl Plates {
+    /// Whether Registration prints in the art: not when all of it is hidden or behind other art.
+    pub fn prints_registration(&self) -> bool {
+        self.fixed.as_ref().is_some_and(|fixed| fixed.every_plate.iter().any(|c| *c > 0))
+    }
 }
 
 /// The amounts of Registration and of the spot swatches named like a process ink. An empty plate has

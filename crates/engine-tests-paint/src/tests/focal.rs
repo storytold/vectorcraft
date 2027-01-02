@@ -87,6 +87,22 @@ fn the_focal_point_round_trips_through_params_and_the_native_format() {
     assert_eq!(g.geom, Some(want));
 }
 
+/// The params of a radial gradient with an aspect ratio below those it is drawn with give the ratio and the
+/// focal point that it is drawn with, so the art they are set on looks the same.
+#[test]
+fn the_params_of_a_radial_have_the_aspect_and_focal_point_it_is_drawn_with() {
+    let (mut s, id) = radial();
+    let Paint::Gradient(mut g) = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+    let placed = geom(&s, id);
+    // Halfway across an ellipse that is 0.01 pt across its vector, which is drawn 0.1 pt across.
+    g.geom = Some(GradientGeom { aspect: 1e-4, focal: Some(Point::new(225.0, 200.005)), ..placed });
+    let params = vectorcraft_tools::params::gradient_params(&g);
+    s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+    let got = geom(&s, id);
+    assert!((got.aspect - 1e-3).abs() < 1e-12, "{got:?}");
+    assert!(close(got.focal.unwrap(), Point::new(225.0, 200.05)), "{got:?}");
+}
+
 /// The params of a gradient keep an aspect ratio past those that an edit can set, with a vector and
 /// without one. The edits hold the ratio to their limits.
 #[test]

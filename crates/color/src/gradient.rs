@@ -1378,13 +1378,33 @@ impl GradientGeom {
         a.abs().clamp(*range.start(), *range.end()).copysign(a)
     }
 
-    /// This placement as a gradient of `kind` uses it. A negative aspect mirrors a conic's sweep.
+    /// This placement as a gradient of `kind` keeps it. A negative aspect mirrors a conic's sweep.
     /// For the other kinds, which a file can hold with one, it gives the same extent as its size.
-    pub fn drawn_as(mut self, kind: GradientKind) -> Self {
+    pub fn kept_as(mut self, kind: GradientKind) -> Self {
         if kind != GradientKind::Conic {
             self.aspect = self.aspect.abs();
         }
         self
+    }
+
+    /// This placement as a gradient of `kind` is drawn: [`Self::kept_as`], where a radial's aspect outside
+    /// [`Self::SQUASH_RANGE`] is the nearest end of that range, with the focal point at its place in the
+    /// extent ellipse.
+    pub fn drawn_as(self, kind: GradientKind) -> Self {
+        let kept = self.kept_as(kind);
+        if kind != GradientKind::Radial || kept.aspect.is_nan() || Self::SQUASH_RANGE.contains(&kept.aspect) {
+            return kept;
+        }
+        let mut drawn = Self { aspect: Self::clamp_drawn_aspect(kind, kept.aspect), ..kept };
+        // The focal point of a flat ellipse has no place in it to keep.
+        let stretch = if kept.unit_frame().is_some() { drawn.aspect / kept.aspect } else { 1.0 };
+        let along = kept.end - kept.start;
+        let across = Vec2::new(-along.y, along.x);
+        drawn.set_focal(kept.focal.map(|focal| {
+            let from = focal - kept.start;
+            kept.start + along * (from.dot(along) / along.hypot2()) + across * (from.dot(across) / along.hypot2() * stretch)
+        }));
+        drawn
     }
 
     /// Default placement for a bounding box: linear spans the box through the centre at `angle_deg`,
@@ -1602,7 +1622,7 @@ impl GradientGeom {
         if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
             return *self;
         }
-        let (one, other) = (self.drawn_as(kind), other.drawn_as(kind));
+        let (one, other) = (self.kept_as(kind), other.kept_as(kind));
         let mix = |a: f64, b: f64| a + (b - a) * t;
         let (u, v) = (one.end - one.start, other.end - other.start);
         let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
@@ -1929,7 +1949,7 @@ impl GradientPaint {
         if !kind.is_centered() {
             return None;
         }
-        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.drawn_as(kind)) };
+        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.kept_as(kind)) };
         let shape = Self::on_unit_box(kind, Some(geom));
         (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape)
     }
@@ -1938,7 +1958,7 @@ impl GradientPaint {
     fn on_unit_box(kind: GradientKind, shape: Option<GradientGeom>) -> GradientGeom {
         let mut geom = GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
         if let Some(shape) = shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
-            let shape = shape.drawn_as(kind);
+            let shape = shape.kept_as(kind);
             geom.aspect = shape.aspect;
             geom.keep_focal_from(&shape);
         }
@@ -2063,16 +2083,22 @@ impl GradientPaint {
         self.gradient.stops = f.stops();
         self.freeform = Some(f);
     }
-    /// The placement the gradient draws with on box `bounds`: its own, or a fit to the box at `angle`
-    /// with the aspect ratio and focal point of `shape`.
+    /// The placement the gradient draws with on box `bounds`: [`Self::placed_on`] as it is drawn
+    /// ([`GradientGeom::drawn_as`]).
     pub fn resolve(&self, bounds: Rect) -> GradientGeom {
+        self.placed_on(bounds).drawn_as(self.gradient.kind)
+    }
+
+    /// The placement the gradient keeps on box `bounds` ([`GradientGeom::kept_as`]): its own, or a fit to
+    /// the box at `angle` with the aspect ratio and focal point of `shape`.
+    pub fn placed_on(&self, bounds: Rect) -> GradientGeom {
         let kind = self.gradient.kind;
         if let Some(geom) = self.geom {
-            return geom.drawn_as(kind);
+            return geom.kept_as(kind);
         }
         let mut geom = GradientGeom::fit(kind, bounds, self.angle);
         if let Some(shape) = self.shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
-            let shape = shape.drawn_as(kind);
+            let shape = shape.kept_as(kind);
             geom.aspect = shape.aspect;
             geom.keep_focal_from(&shape);
         }
@@ -2093,7 +2119,7 @@ impl GradientPaint {
             return;
         }
         if self.geom.is_none() {
-            self.geom = Some(self.resolve(bounds));
+            self.geom = Some(self.placed_on(bounds));
             self.shape = None;
         }
         self.seed_freeform(bounds, &|_| true);

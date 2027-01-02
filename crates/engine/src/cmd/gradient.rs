@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gradient Vector",
             [],
             None,
-            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), typePath?: selected type path object id (only with type paths selected and no ids or id; edits that path alone), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; with characters selected by the Type tool and no ids, id, item or index, only theirs, as paint.editGradient; whole type without a targeted item sets it in text space on the runs containing characters or the insertion style for empty text). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a gradient without its vector), and on its characters their gradient without the vector this command sets, fitted to each label or line with the aspect ratio and focal point; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
+            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse as it is drawn, for type in the type's own space; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), typePath?: selected type path object id (only with type paths selected and no ids or id; edits that path alone), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; with characters selected by the Type tool and no ids, id, item or index, only theirs, as paint.editGradient; whole type without a targeted item sets it in text space on the runs containing characters or the insertion style for empty text). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a gradient without its vector), and on its characters their gradient without the vector this command sets, fitted to each label or line with the aspect ratio and focal point; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
             has_doc,
             set_gradient_geom
         ),
@@ -1216,7 +1216,7 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
         _ => paint,
     };
     let Paint::Gradient(g) = paint else { return paint.clone() };
-    let given = g.geom.map(|geom| geom.drawn_as(g.gradient.kind));
+    let given = g.geom.map(|geom| geom.kept_as(g.gradient.kind));
     let aspect = match given {
         Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
         // Freeform points given with the paint stay where they were put.
@@ -1394,7 +1394,7 @@ fn apply_gradient_edit_in_model(
         let asp = aspect_for(gp.gradient.kind, asp)?;
         // The new aspect of a kind other than conic is positive, so the focal point is measured in an ellipse with
         // a positive one too.
-        before = before.map(|g| g.drawn_as(gp.gradient.kind));
+        before = before.map(|g| g.kept_as(gp.gradient.kind));
         if gp.geom.is_none()
             && let Some(b) = bounds
         {
@@ -2494,17 +2494,30 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
         }
         g
     };
-    let shown = gp.geom.map(|g| g.drawn_as(kind)).or_else(|| bounds.map(|b| gp.resolve(b))).map(|g| map(g, to_doc));
+    let shown = gp.geom.map(|g| g.kept_as(kind)).or_else(|| bounds.map(|b| gp.placed_on(b))).map(|g| map(g, to_doc));
     let Some((start, end)) = e.vector.or_else(|| shown.map(|g| (g.start, g.end))) else { return Ok(None) };
     let aspect = edit_aspect.or_else(|| shown.map(|g| g.aspect)).unwrap_or(1.0);
     let mut geom = GradientGeom { start, end, aspect, focal: None };
-    match (e.focal, shown) {
+    let given_focal = e.focal.filter(|_| kind == GradientKind::Radial);
+    match (given_focal, shown) {
         _ if kind != GradientKind::Radial => {}
-        (Some(f), _) => geom.set_focal(f),
+        (Some(f), _) => geom.focal = f,
         (None, Some(b)) => geom.keep_focal_from(&b),
         (None, None) => {}
     }
-    let geom = map(geom, from_doc);
+    let mut geom = map(geom, from_doc);
+    if given_focal.is_some() {
+        // The position is one in the ellipse that is drawn, whose ratio in the paint's space can differ from the one
+        // that is kept.
+        let mut drawn = geom.drawn_as(kind);
+        drawn.set_focal(geom.focal);
+        // In an ellipse that is flat as it is kept, the focal point has no place to keep but its position.
+        if drawn.aspect == geom.aspect || geom.unit_frame().is_none() {
+            geom.focal = drawn.focal;
+        } else {
+            geom.keep_focal_from(&drawn);
+        }
+    }
     gp.angle = geom.angle_deg();
     gp.geom = Some(geom);
     gp.shape = None;
@@ -2723,12 +2736,38 @@ mod tests {
     #[test]
     fn a_swatch_keeps_a_radial_aspect_past_the_edit_range() {
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
-        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, stops));
-        paint.swatch = Some("Thin".into());
-        paint.geom = Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0), aspect: 1000.0, focal: None });
-        let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
-        let Paint::Gradient(g) = placed else { panic!("a gradient") };
-        assert_eq!(g.geom.expect("a placed gradient").aspect, 1000.0);
+        // The second ratio is past those that a radial gradient is drawn with too.
+        for aspect in [1000.0, 20_000.0] {
+            let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, stops.clone()));
+            paint.swatch = Some("Thin".into());
+            paint.geom = Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0), aspect, focal: None });
+            let placed = place_paint(&Paint::Gradient(Box::new(paint)), &json!({"swatch": "Thin"}), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            let Paint::Gradient(g) = placed else { panic!("a gradient") };
+            assert_eq!(g.geom.expect("a placed gradient").aspect, aspect);
+        }
+    }
+
+    /// A focal point is set where it is drawn in an ellipse that is thinner than a radial gradient is drawn with. The
+    /// gradient keeps its aspect ratio. On scaled type the ellipse is drawn in the space of the type, so the scale
+    /// of the type does not count for how thin it is.
+    #[test]
+    fn a_focal_point_is_set_in_the_ellipse_that_is_drawn() {
+        for (what, to_doc, radius, aspect, at) in [
+            ("no scale", Affine::IDENTITY, 100.0, 1e-4, Point::new(25.0, 0.025)),
+            ("type that only looks too thin", Affine::scale_non_uniform(10.0, 1.0), 100.0, 1e-3, Point::new(25.0, 0.025)),
+            ("type that only looks thick enough", Affine::scale_non_uniform(1.0, 10.0), 100.0, 1e-4, Point::new(25.0, 0.25)),
+            ("small type with a flat ellipse", Affine::scale(1e6), 1e-4, 1e-11, Point::new(50.0, 0.0)),
+        ] {
+            let geom = GradientGeom { start: Point::ZERO, end: Point::new(radius, 0.0), aspect, focal: None };
+            let radial = Gradient { kind: GradientKind::Radial, ..Default::default() };
+            let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(radial) }));
+            let edit = GeomEdit::parse(&json!({"focal": [at.x, at.y]})).unwrap();
+            let Some(Paint::Gradient(g)) = vector_paint(&paint, &edit, to_doc, None, None).unwrap() else { panic!("{what}: a gradient") };
+            let kept = g.geom.expect("a placed gradient");
+            assert!((kept.aspect / aspect - 1.0).abs() < 1e-9, "{what}: {kept:?}");
+            let drawn = kept.drawn_as(GradientKind::Radial);
+            assert!(drawn.focal.is_some_and(|focal| (to_doc * focal).distance(at) < 1e-9), "{what}: {drawn:?}");
+        }
     }
 
     /// A gradient of `kind` with the vector `start` to `end` and `focal` in an ellipse that a file gives

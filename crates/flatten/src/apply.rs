@@ -2655,8 +2655,9 @@ fn isolated_roots(src: &Document, roots: &[NodeId], keeps_wraps: bool) -> Docume
         Some(n)
     };
     let mut copy = isolated_doc(src, roots.iter().zip(&elements).filter_map(root).collect());
-    if copy.page_knockout != knockout {
-        for layer in &mut copy.layers {
+    let in_knockout_page = copy.layers_in_knockout_page();
+    for layer in &mut copy.layers {
+        if in_knockout_page(layer.id) != knockout {
             Arc::make_mut(layer).knockout = if knockout { Knockout::On } else { Knockout::Off };
         }
     }
