@@ -1706,13 +1706,14 @@ impl Segment {
             return vec![self];
         }
         let text = std::mem::take(&mut self.text);
-        // Where each part starts, in the text and on the line, whether it is without spacing, and its width
-        // when that doesn't end where the next part starts.
-        let mut starts = vec![(0, self.x, false, None)];
+        /// Where a part starts, in the text and on the line, whether it is without spacing, and its width when
+        /// that doesn't end where the next part starts.
+        type Start = (usize, f64, bool, Option<f64>);
+        let mut starts: Vec<Start> = vec![(0, self.x, false, None)];
         starts.extend(capitals.iter().flat_map(|c| [(c.first, c.x, true, c.width), (c.last, c.last_x, false, None)]));
         let end = (text.len(), self.x + self.advance * self.scale);
         let ends = starts.iter().skip(1).map(|&(at, x, ..)| (at, x)).chain([end]);
-        let part = |(&(from, x, unspaced, width), (to, until)): (&(usize, f64, bool, Option<f64>), (usize, f64))| Self {
+        let part = |(&(from, x, unspaced, width), (to, until)): (&Start, (usize, f64))| Self {
             x,
             text: text.get(from..to).unwrap_or_default().to_string(),
             advance: width.unwrap_or(until - x) / self.scale,
