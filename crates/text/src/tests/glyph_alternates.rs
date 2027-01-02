@@ -887,9 +887,8 @@ fn a_consonant_drawn_after_its_vowel_sign_is_not_offered_the_signs_ligature() {
     assert_eq!((found.default, found.alternates), (g('i'), vec![]));
 }
 
-/// A feature on a one-byte character (Latin) reaches that character: the range of a feature is
-/// its source bytes, and harfrust applies a range `a..b` to clusters `a..b - 1` unless the end is
-/// inclusive, which would leave a one-byte character out.
+/// A feature on a one-byte character (Latin) reaches that character alone: the range of a feature is
+/// its source bytes, without the end.
 #[test]
 fn a_feature_on_a_one_byte_character_reaches_it() {
     use crate::test_fonts::{alternates_family, alternates_font};

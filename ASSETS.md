@@ -1743,8 +1743,8 @@ EPS and legacy `.ai` import reads glyph names with the Adobe Glyph List of the `
 
 | Asset | Author | Source | License | SHA-256 | Notes |
 |---|---|---|---|---|---|
-| `read-fonts 0.46.0 / data/glyphlist.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `7bca3e2431753d85e6c6617707bec21396af7110199e746a3b75e01f0ace2346` | Adobe Glyph List 2.0; license text in `NOTICE` |
-| `read-fonts 0.46.0 / data/zapfdingbats.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `f6394e3cb8a447e84a1dad75d4baaf2aa7f45dc104faf369f4720e1a774ef2dc` | ITC Zapf Dingbats Glyph List 2.0, compiled in with it; license text in `NOTICE` |
+| `read-fonts 0.47.0 / data/glyphlist.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `7bca3e2431753d85e6c6617707bec21396af7110199e746a3b75e01f0ace2346` | Adobe Glyph List 2.0; license text in `NOTICE` |
+| `read-fonts 0.47.0 / data/zapfdingbats.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `f6394e3cb8a447e84a1dad75d4baaf2aa7f45dc104faf369f4720e1a774ef2dc` | ITC Zapf Dingbats Glyph List 2.0, compiled in with it; license text in `NOTICE` |
 
 ## Assets embedded by the PDF backend
 
