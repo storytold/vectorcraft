@@ -194,6 +194,51 @@ fn a_texture_that_cannot_be_read_is_told_in_place_of_the_reason_for_the_faces() 
     }
 }
 
+/// A 3D effect draws no faces for a group that holds an image, or for a path without a paint, so a texture that can't be
+/// read gives no warning there. Revolve has a message of its own for such a group.
+#[test]
+fn a_texture_that_cannot_be_read_gives_no_warning_where_the_effect_draws_no_faces() {
+    let doc = document_with_a_cut_image();
+    let image = || {
+        let image = vectorcraft_doc::ImageObject {
+            key: "Red".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        Node::new(NodeId(5), NodeKind::Image(Box::new(image)))
+    };
+    for (id, key) in TAKES.into_iter().flat_map(|id| [(id, "Missing"), (id, "Cut")]) {
+        let square = || object(id, false, None, 1.0, &textured(key, &json!([])));
+        let effects = square().appearance.effects.clone();
+        let plain = || {
+            let mut n = square();
+            n.appearance.effects.clear();
+            n
+        };
+        let group = |members: Vec<Node>| {
+            let mut n = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+            n.appearance.effects = effects.clone();
+            n
+        };
+        let mut unpainted = square();
+        unpainted.appearance.items.iter_mut().for_each(|item| *item.paint_mut() = Paint::None);
+        for (what, n, told) in [
+            ("a square", square(), true),
+            ("a group of a square", group(vec![plain()]), true),
+            ("a group of an image", group(vec![image()]), false),
+            ("a group of a square and an image", group(vec![plain(), image()]), false),
+            ("a square without a paint", unpainted, false),
+        ] {
+            let warnings = rendered::rendered_warnings(&doc, &n);
+            assert_eq!(warnings.contains(&material_textures::INVALID.to_owned()), told, "{id}, {key}, {what}: {warnings:?}");
+        }
+    }
+}
+
 /// An unread texture comes first, with a separate reason for the Offset Path that reshapes the faces.
 #[test]
 fn a_texture_that_cannot_be_read_is_told_for_the_faces_that_a_group_reshapes() {
