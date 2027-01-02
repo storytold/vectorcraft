@@ -608,6 +608,127 @@ fn a_file_selected_in_javascript_files_is_a_sent_path() {
     assert_eq!(reply["error"], "no file private/menu.js here", "another dialog is on top");
 }
 
+/// A reply names a linked JavaScript file that the request sent as `ui.inspect` and `svgInteractivity.info` do: its
+/// relative path is taken from the active document's folder, and only its file name is shown when that document has no file.
+#[test]
+fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
+    let base = crate::tests_folder::Folder::new("sent-from-document");
+    let (inside, working) = (base.join("in"), std::env::current_dir().unwrap());
+    std::fs::create_dir_all(&inside).unwrap();
+    let (near, away) = ("scripts/menu.js", "../outside/menu.js");
+    // The read root, the document's file, the path sent and the path shown.
+    for (root, document, sent, shown) in [
+        (&inside, Some(inside.join("art.svg")), near, near),
+        (&inside, Some(inside.join("art.svg")), away, "menu.js"),
+        (&working, Some(base.join("art.svg")), near, "menu.js"),
+        (&working, None, near, "menu.js"),
+    ] {
+        let case = format!("{sent} from {document:?} with the root {root:?}");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.session.active_mut().unwrap().path = document.map(|path| path.to_string_lossy().into_owned());
+        let ask = |app: &mut VectorcraftApp, method: &str, params: Value| {
+            vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(app, method, params))
+        };
+        let command = |id: &str| json!({"command": id, "params": {"file": sent}});
+        let reply = ask(&mut app, "engine.execute", command("svgInteractivity.removeFile"));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(&format!("\"{shown}\" isn't linked"))), "{case}: {reply}");
+        let reply = ask(&mut app, "engine.execute", command("svgInteractivity.addFile"));
+        assert_eq!(reply["result"]["files"], json!([shown]), "{case}");
+
+        crate::dialogs::javascript_files::open(&mut app).unwrap();
+        for field in ["file", "selected"] {
+            // The field that the dialog doesn't have is refused with its name, which is the path.
+            let fields = json!([{"field": field, "value": sent}, {"field": sent, "value": ""}]);
+            let reply = ask(&mut app, "ui.dialog.set", json!({"fields": fields}));
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(&format!("no field `{shown}`"))), "{case}, {field}: {reply}");
+        }
+        let reply = ask(&mut app, "ui.dialog.set", json!({"field": "selected", "value": sent}));
+        assert_eq!(reply["result"]["fields"]["selected"], shown, "{case}");
+        let reply = ask(&mut app, "ui.inspect", json!({}));
+        assert_eq!(reply["result"]["dialogs"][0]["fields"]["selected"], shown, "{case}");
+    }
+
+    // A request can open or close a document. A path that one of the documents before and after it reads stays.
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let mut after = super::Hiding::default();
+    for path in [Some(inside.join("art.svg")), None] {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.session.active_mut().unwrap().path = path.map(|path| path.to_string_lossy().into_owned());
+        let before = std::mem::replace(&mut after, super::deferred_hiding(&app));
+        after.merge(before);
+    }
+    let mut reply = json!({"error": format!("can't read {near} or {away}")});
+    let steps = [near, away].map(|file| json!({"command": "svgInteractivity.addFile", "params": {"file": file}}));
+    let sent = json!({"command": "command.batch", "params": {"commands": steps}});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || after.hide(&mut reply, &sent));
+    assert_eq!(reply["error"], format!("can't read {near} or menu.js"));
+
+    // The steps of a batch can go to another open document and come back.
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let link = || step("svgInteractivity.addFile", json!({"file": near}));
+    let steps = [step("document.activate", json!({"index": 0})), link(), step("document.activate", json!({"index": 1})), link()];
+    let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        crate::testing::control_reply(&mut app, "engine.execute", step("command.batch", json!({"commands": steps})))
+    });
+    let files = [1, 3].map(|i| reply["result"]["results"][i]["files"].clone());
+    assert_eq!(files, [json!([near]), json!(["menu.js"])], "{reply}");
+    assert_eq!(app.session.active_index(), Some(1));
+}
+
+/// The hidden relative path of a linked JavaScript file is not taken from the working folder: a readable link to the file
+/// there keeps its path in the reply, and the file name alone unlinks the relative link.
+#[test]
+fn a_hidden_relative_link_leaves_a_link_in_the_working_folder_as_it_is() {
+    let base = crate::tests_folder::Folder::new("sent-relative-link");
+    let working = std::env::current_dir().unwrap();
+    let relative = "scripts/menu.js";
+    let absolute = std::path::absolute(relative).unwrap().to_string_lossy().into_owned();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[working.as_path()], &[]).unwrap();
+    for document in [None, Some(base.join("art.svg"))] {
+        let case = format!("the document {document:?}");
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.session.active_mut().unwrap().path = document.map(|path| path.to_string_lossy().into_owned());
+        let ask = |app: &mut VectorcraftApp, method: &str, params: Value| {
+            vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(app, method, params))
+        };
+        let command = |id: &str, file: &str| json!({"command": id, "params": {"file": file}});
+        let reply = ask(&mut app, "engine.execute", command("svgInteractivity.addFile", &absolute));
+        assert_eq!(reply["result"]["files"], json!([absolute]), "{case}");
+        let reply = ask(&mut app, "engine.execute", command("svgInteractivity.addFile", relative));
+        assert_eq!(reply["result"]["files"], json!([absolute, "menu.js"]), "{case}");
+
+        // The field that the dialog doesn't have is refused with its name, which is the readable path.
+        crate::dialogs::javascript_files::open(&mut app).unwrap();
+        let fields = json!([{"field": "selected", "value": relative}, {"field": absolute, "value": ""}]);
+        let reply = ask(&mut app, "ui.dialog.set", json!({"fields": fields}));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(&format!("no field `{absolute}`"))), "{case}: {reply}");
+
+        let reply = ask(&mut app, "engine.execute", command("svgInteractivity.removeFile", "menu.js"));
+        assert_eq!(reply["result"]["files"], json!([absolute]), "{case}");
+    }
+
+    // The same relative path sent as the path of a file is also hidden as the absolute path it reads as. A library loaded
+    // from that relative path is shown as the linked file is.
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let link = json!({"command": "svgInteractivity.addFile", "params": {"file": relative}});
+    let open = json!({"command": "document.open", "params": {"path": relative}});
+    let library = hiding(&[("loaded/scripts/menu.js", "loaded/menu.js (2)")], &[]);
+    for (hiding, steps, text, shown) in [
+        (super::Hiding::default(), json!([link]), format!("{absolute} and {relative}"), format!("{absolute} and menu.js")),
+        (super::Hiding::default(), json!([link, open]), format!("{absolute} and {relative}"), "menu.js and menu.js".to_string()),
+        (library, json!([link]), relative.to_string(), "menu.js".to_string()),
+    ] {
+        let mut reply = json!({"error": text});
+        let sent = json!({"command": "command.batch", "params": {"commands": steps}});
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || hiding.hide(&mut reply, &sent));
+        assert_eq!(reply["error"], json!(shown), "{steps}");
+    }
+}
+
 /// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,
 /// also inside a `command.batch` step, and loses a path (a colon-separated one on Windows too) or a `file:`
 /// URL there and a URL in a param that takes only files.

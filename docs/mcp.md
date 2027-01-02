@@ -1653,11 +1653,15 @@ the suite) keep the agent to the folders you give it:
   disk preferences (`scratchPrimary`, `scratchSecondary`) are paths in the app's own dialogs; in a plug-in's dialog a
   parameter of such a name is text, while one with a path param's name (`path`, `file`, `fontsFolder`) stays a path. The same
   two preferences are paths in `prefs.set`, as its `value` and in its `values`, and so is the file that a request selects in the
-  JavaScript Files dialog (`selected`). A path sent with spaces around it is also hidden where the reply names it without them.
+  JavaScript Files dialog (`selected`). The relative path of a linked JavaScript file (`file` and `selected` in that dialog, and
+  the `file` of the two commands above) is taken from the active document's folder, as `svgInteractivity.info` takes it. When
+  the document has no file, both show the path by its file name alone. The reply to a `command.batch` shows the path whole when
+  it is readable from the folder of any open document. A path sent with spaces around it is also hidden where the reply names it without them.
   On Windows, a path whose folders are separated by colons (`Disk:Folder:menu.js`) is shown by its last part. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
-  keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,
+  keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. The relative path of a linked JavaScript file is not
+  taken from the working folder, so a readable link to the file there keeps its path. Encoded file data, a base64 string under `dataBase64`,
   `pngBase64`, `thumbnailBase64` or `thumbnail` (`library.get`, `document.pdfInfo`), is sent as it is.
 - `swatch.library.list`, `brush.libraries`, `symbol.libraries` and `graphicStyle.libraries` list every library
   but leave out the paths outside the read roots: a library's `path` and the user library folder in `userFolder`
@@ -17797,9 +17801,9 @@ that area. A link inside a lower link with the same address is left out when tha
 quarters of it without the link. When both fit the same object, only what the objects of other links cover of it counts
 against that. It is kept, also when both fit the same object, when a link with another address lies between the two and
 overlaps it. The area of a link that is left out this way still counts where the object of a later link would cover it.
-An import compares the areas of links with the boxes of objects and with each other at most 50 million times. A link that
-still has to be compared after that becomes such a rectangle, also where it fits an object or repeats another link, so it
-does not move with that object.
+An import compares the areas of links with the boxes of objects and with each other at most 50 million times. When the
+boxes take more than that, every link becomes such a rectangle. Otherwise a link that still has to be compared with other
+links after that becomes one, also where it fits an object or repeats another link. It does not move with that object then.
 A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
 pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
 It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
@@ -30475,7 +30479,8 @@ undo step. A call that also puts paragraphs in a numbered list gives the number 
 paragraph with a number of its own does not give the number to the new paragraph; Return, or pasted text that starts
 new paragraphs, at the start of its text moves the number with the text. Making the paragraph bulleted or taking it out of its list removes the number, and Convert to
 Text writes the numbers the paragraphs showed. The list saves the number (`"start": 5`) only when it is set; a file's
-number below 1 or past 999999999 opens as the nearest of them. A paragraph style made from the paragraph does not keep
+number below 1 opens as 1, and one past 4294967295 as that number. Type taken out of its thread is given the number it
+showed there, which can be past 999999999. A paragraph style made from the paragraph does not keep
 the number, and a paragraph style's `list` with a `start` is an error (`unknown attribute`). A graph keeps one paragraph
 style for every label of a kind, so a graph label loses its number when the graph is drawn again. The canvas and the formats
 that write the marker (below) write the number the paragraph shows.

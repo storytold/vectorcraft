@@ -660,10 +660,15 @@ impl GridMoves {
 /// included, where [`snaps_in`] looks for art that can move. An instance that is not at the actual size of its symbol stays
 /// where it is. The art of opacity masks doesn't count, as an object has the same bounds without it.
 pub(crate) fn grid_moves(d: &Document, ids: &[NodeId]) -> GridMoves {
+    GridMoves::of(grid_moves_each(d, ids).into_iter())
+}
+
+/// [`grid_moves`] for each of the objects `ids` of `d` by itself, in their order.
+pub(crate) fn grid_moves_each(d: &Document, ids: &[NodeId]) -> Vec<GridMoves> {
     let natural = aligned_symbol_transforms(d);
     let (no_symbols, editing) = (HashMap::new(), edited_symbol_layer(d));
     let paths = d.index_paths(ids.iter().copied());
-    GridMoves::of(ids.iter().map(|id| {
+    let moves = |id: &NodeId| {
         let Some((path, n)) = paths.get(id).and_then(|path| Some((path, d.node_at(path)?))) else { return GridMoves::Nothing };
         if in_aligned_compound(d, path) {
             return GridMoves::All;
@@ -672,7 +677,8 @@ pub(crate) fn grid_moves(d: &Document, ids: &[NodeId]) -> GridMoves {
             Some((layer, aligned)) if path.starts_with(layer) => moves_of(n, &no_symbols, *aligned),
             _ => moves_of(n, &natural, false),
         }
-    }))
+    };
+    ids.iter().map(moves).collect()
 }
 
 /// [`grid_moves`] for object `n`. `natural` has the natural size of each symbol whose instances the grid moves, by name.

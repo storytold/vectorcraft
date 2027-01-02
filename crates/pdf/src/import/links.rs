@@ -45,8 +45,8 @@ const MAX_DECODED_BYTES: usize = 2 * MAX_PDF_STRING_BYTES + 4;
 /// Most quadrilaterals of a link. One with more covers its rectangle.
 const MAX_QUADS: usize = 64;
 
-/// Most comparisons of a link's area with that of another link or the box of an object. A link not compared
-/// by then gets a rectangle.
+/// Most comparisons of a link's area with that of another link or the box of an object. Every link gets a
+/// rectangle when the boxes of the objects take more, and so does a link not compared with the others by then.
 const MAX_COMPARISONS: usize = 50_000_000;
 
 /// The flags (`/F`) of an annotation that viewers don't show: Hidden and NoView (ISO 32000-1 §12.5.3).
@@ -510,19 +510,23 @@ fn links_layer(doc: &mut Document) -> usize {
     doc.layers.len().saturating_sub(1)
 }
 
-/// Finds each link's object and its visible bounds in at most `left` comparisons.
-/// Skips objects that are hidden, non-printing, or known to come from another page.
+/// Finds each link's object and its visible bounds in at most `left` comparisons. No link has an object when that takes
+/// more: one not compared yet can fit better. Skips objects that are hidden, non-printing, or known to come from
+/// another page.
 fn covered(links: &[Link], layers: &[Arc<Node>], pages: &ArtPages, left: &mut usize) -> Vec<Option<FittedObject>> {
     let mut areas: Vec<(usize, &Link)> = links.iter().enumerate().collect();
     areas.sort_by(|(_, a), (_, b)| a.area.x0.total_cmp(&b.area.x0));
-    let mut search = Search { areas, pages, nearest: vec![None; links.len()], trail: vec![], left: *left };
+    let mut search = Search { areas, pages, nearest: vec![None; links.len()], trail: vec![], left: Some(*left) };
     if !search.areas.is_empty() {
         let everywhere = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
         for (i, layer) in layers.iter().enumerate() {
             search.look_at(i, layer, everywhere);
         }
     }
-    *left = search.left;
+    *left = search.left.unwrap_or_default();
+    if search.left.is_none() {
+        return vec![None; links.len()];
+    }
     search.nearest.into_iter().map(|nearest| nearest.map(|n| n.object)).collect()
 }
 
@@ -544,15 +548,15 @@ struct Search<'l> {
     nearest: Vec<Option<Nearest>>,
     /// The way to the object looked at.
     trail: Trail,
-    /// The comparisons left.
-    left: usize,
+    /// The comparisons left, or `None` once the search has needed more.
+    left: Option<usize>,
 }
 
 impl Search<'_> {
     /// Looks at `n`, member `i` of the object looked at, and at its members → the box of what shows of it
-    /// in the part `within` of the document.
+    /// in the part `within` of the document. Nothing is looked at once the comparisons have run out.
     fn look_at(&mut self, i: usize, n: &Node, within: Rect) -> Option<Rect> {
-        if !draws(n) {
+        if self.left.is_none() || !draws(n) {
             return None;
         }
         self.trail.push(i);
@@ -587,8 +591,10 @@ impl Search<'_> {
         let first = self.areas.partition_point(|(_, link)| link.area.x0 < left);
         let mut page = None;
         for &(i, link) in self.areas.iter().skip(first).take_while(|(_, link)| link.area.x0 <= right) {
-            let Some(rest) = self.left.checked_sub(1) else { return };
-            self.left = rest;
+            self.left = self.left.and_then(|left| left.checked_sub(1));
+            if self.left.is_none() {
+                return;
+            }
             let Some(apart) = fit.apart(link.area) else { continue };
             if page.get_or_insert_with(|| self.pages.page_of(n)).is_some_and(|page| page != link.page) {
                 continue;
@@ -695,19 +701,29 @@ mod tests {
         }
     }
 
-    /// Without comparisons left, a link is not known to repeat another one, and no object is known to be under it.
+    /// Without comparisons left, a link is not known to repeat another one. When the boxes of the objects take more
+    /// comparisons than there are, no link has an object, as one that isn't compared yet can fit better.
     #[test]
     fn links_are_compared_as_often_as_the_limit_allows() {
         let shown = Rect::new(10.0, 10.0, 39.0, 30.0);
         let square = Node::path(NodeId(2), craft_geom::shapes::rectangle(shown), Appearance::default());
         let mut layer = Node::layer(NodeId(1), "Art", LayerColor::Preset(0));
         layer.children_mut().unwrap().push(Arc::new(square));
+        let mut better = layer.clone();
         let layers = [Arc::new(layer)];
         let links = read(&[link("10 10 40 30"), link("10 10 40 30")].concat(), enough()).found;
         let object = Some(FittedObject { id: NodeId(2), trail: vec![0, 0], shown });
-        for (mut comparisons, objects) in [(2, vec![object.clone(); 2]), (1, vec![object.clone(), None]), (0, vec![None; 2])] {
+        for (mut comparisons, objects) in [(2, vec![object.clone(); 2]), (1, vec![None; 2]), (0, vec![None; 2])] {
             assert_eq!(covered(&links, &layers, &ArtPages::default(), &mut comparisons), objects);
             assert_eq!(comparisons, 0);
+        }
+        // The second object fits the link better than the first one.
+        let whole = Rect::new(10.0, 10.0, 40.0, 30.0);
+        better.children_mut().unwrap().push(Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(whole), Appearance::default())));
+        let fitting = Some(FittedObject { id: NodeId(3), trail: vec![0, 1], shown: whole });
+        for (mut comparisons, left, object) in [(3, 1, fitting.clone()), (2, 0, fitting), (1, 0, None)] {
+            assert_eq!(covered(&links[..1], &[Arc::new(better.clone())], &ArtPages::default(), &mut comparisons), [object]);
+            assert_eq!(comparisons, left);
         }
         for (comparisons, rectangles) in [(1, 1), (0, 2)] {
             let (_, others) = give(links.clone(), vec![None; 2], comparisons);

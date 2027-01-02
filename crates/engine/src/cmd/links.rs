@@ -4066,9 +4066,9 @@ pub(crate) fn path_shown(path: &str, doc_path: Option<&str>) -> bool {
 }
 
 /// Is the linked JavaScript file `f` (of the document saved at `doc_path`) named by its file name
-/// alone in a reply to the caller asking now? Only a path [`path_shown`] does not allow; a URL is
+/// alone in a reply to the caller asking now? Only a path that [`path_shown`] does not allow. A URL is
 /// always shown as it is.
-pub(crate) fn script_hidden(f: &str, doc_path: Option<&str>) -> bool {
+pub fn script_hidden(f: &str, doc_path: Option<&str>) -> bool {
     file_hidden(f, doc_path)
 }
 
