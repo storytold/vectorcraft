@@ -911,6 +911,11 @@ fn only_the_three_d_effect_that_is_drawn_shows_its_mapped_symbol() {
     let mut both = object(CLASSIC_EXTRUDE, json!({}));
     both.appearance.fill_mut().unwrap().effects = vec![mapped];
     assert!(!crate::draws_mapped_symbols(&d, &both), "on the fill of an object with an effect of its own");
+    // Revolve on a stroke leaves the 3D effect of the fill beside it.
+    both.appearance.effects.clear();
+    let stroke = StrokeLayer { effects: vec![effect(CLASSIC_REVOLVE, false, true)], ..StrokeLayer::new(Paint::solid(RED), 4.0) };
+    both.appearance.items.push(AppearanceItem::Stroke(stroke));
+    assert!(crate::draws_mapped_symbols(&d, &both), "on the fill beside a stroke with Revolve");
     // Revolve sweeps no more than 1,280 edges in 128 segments. Past that the other 3D effect is drawn.
     let comb = |teeth: usize| {
         let mut b = BezPath::new();

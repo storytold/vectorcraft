@@ -110,6 +110,18 @@ fn members_close_gaps_to_what_an_excluded_member_leaves() {
     }
 }
 
+/// Past the limit on areas, the excluded members after the first one have their gaps closed in one search.
+#[test]
+fn excluded_members_past_the_limit_on_areas_share_one_search() {
+    let bar = |k: usize| (shapes::rectangle(Rect::new(k as f64 * 10.0, 0.0, k as f64 * 10.0 + 9.996, 10.0)), FillRule::NonZero);
+    let members = [(po::BoolOp::Union, 1)].into_iter().chain([(po::BoolOp::Xor, 1); 7]).collect::<Vec<_>>();
+    let mut parts: Vec<_> = (0..8).map(bar).collect();
+    crate::touching::GAP_SEARCHES.set(0);
+    close_member_gaps_within(&members, &mut parts, 0).unwrap();
+    assert_eq!(crate::touching::GAP_SEARCHES.get(), 2);
+    assert_eq!(member_area(&members, &parts).unwrap().subpaths.len(), 1);
+}
+
 /// Past the segments that the areas after the cuts can use, a compound shape is incomplete only when a member
 /// beside an edge leaves a thin gap. Without one it is made in full, as when no gaps are looked for.
 #[test]

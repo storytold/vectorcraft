@@ -2366,13 +2366,21 @@ fn member_area(members: &[(po::BoolOp, usize)], parts: &[(PathData, FillRule)]) 
 
 /// Close thin gaps between added or excluded leaves and the art behind them, using the remaining area
 /// after a cut or an excluded member. Keep the original leaves if the search stops. Areas use at most
-/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, the leaves in front of an excluded member are
-/// compared with the original leaves, and after a cut it is an error only when one of the leaves that are
+/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, the leaves up to the next cut are compared with
+/// the original leaves in one search, and after a cut it is an error only when one of the leaves that are
 /// left may have a gap ([`may_leave_gaps`]).
 fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, FillRule)]) -> Result<(), TooManyEdges> {
+    close_member_gaps_within(members, parts, PATHFINDER_MAX_SEGMENTS)
+}
+
+/// [`close_member_gaps`] with areas of at most `segments_left` segments in total.
+fn close_member_gaps_within(
+    members: &[(po::BoolOp, usize)],
+    parts: &mut [(PathData, FillRule)],
+    mut segments_left: usize,
+) -> Result<(), TooManyEdges> {
     let leaves = |members: &[(po::BoolOp, usize)]| members.iter().map(|(_, count)| count).sum::<usize>();
     let joins = |op: po::BoolOp| matches!(op, po::BoolOp::Union | po::BoolOp::Xor);
-    let mut segments_left = PATHFINDER_MAX_SEGMENTS;
     let mut so_far: Vec<(po::BoolOp, usize)> = vec![];
     let mut behind: Vec<(PathData, FillRule)> = vec![];
     let mut rest = &*parts;
@@ -2384,13 +2392,14 @@ fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, Fi
     }
     // Each run is a member that cuts, or none, and those in front of it that are added, up to the first one
     // that is excluded.
-    for run in members.chunk_by(|(before, _), (op, _)| joins(*op) && !matches!(before, po::BoolOp::Xor)) {
+    let cuts = |run: &[(po::BoolOp, usize)]| run.first().is_some_and(|(op, _)| !joins(*op));
+    let mut runs = members.chunk_by(|(before, _), (op, _)| joins(*op) && !matches!(before, po::BoolOp::Xor)).peekable();
+    while let Some(run) = runs.next() {
         let first_run = so_far.is_empty();
-        let cuts = run.first().is_some_and(|(op, _)| !joins(*op));
-        let (cut, joined) = run.split_at(usize::from(cuts));
+        let (cut, joined) = run.split_at(usize::from(cuts(run)));
+        let mut joined = joined.to_vec();
         let (cutting, touching);
         (cutting, rest) = rest.split_at(leaves(cut));
-        (touching, rest) = rest.split_at(leaves(joined));
         so_far.extend(cut);
         behind.extend_from_slice(cutting);
         if joined.is_empty() {
@@ -2398,11 +2407,11 @@ fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, Fi
         }
         let segments = behind.iter().flat_map(|(p, _)| &p.subpaths).map(|sp| sp.segment_count()).sum();
         let left = segments_left.checked_sub(segments);
-        if cuts && left.is_none() {
+        let start = parts.len() - rest.len();
+        if cuts(run) && left.is_none() {
             // One look at all the leaves from here on.
-            let from = parts.len() - rest.len() - touching.len();
             let joining = members.iter().flat_map(|(op, count)| std::iter::repeat_n(joins(*op), *count));
-            let joined: Vec<bool> = joining.enumerate().map(|(i, joins)| joins && i >= from).collect();
+            let joined: Vec<bool> = joining.enumerate().map(|(i, joins)| joins && i >= start).collect();
             if may_leave_gaps(parts, &joined, po::DEFAULT_PRECISION)? {
                 return Err(TooManyEdges);
             }
@@ -2415,9 +2424,13 @@ fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, Fi
             }
             let area = member_area(&so_far, &behind).map_err(|_| TooManyEdges)?;
             (so_far, behind) = (vec![(po::BoolOp::Union, 1)], vec![(area, FillRule::NonZero)]);
+        } else if left.is_none() {
+            while let Some(next) = runs.next_if(|next| !cuts(next)) {
+                joined.extend(next);
+            }
         }
+        (touching, rest) = rest.split_at(leaves(&joined));
         let first = behind.len();
-        let start = parts.len() - rest.len() - touching.len();
         so_far.extend(joined);
         behind.extend_from_slice(touching);
         let refs: Vec<(&PathData, FillRule)> = behind.iter().map(|(p, r)| (p, *r)).collect();

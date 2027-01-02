@@ -238,20 +238,26 @@ fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node, made: bool) 
     }
     let of_leaf = &leaf.appearance.effects;
     let has_ends = || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
-    let ends = |effects: &[&[Effect]]| if made { has_ends() } else { has_ends_after(&effects.concat(), s, leaf) };
-    let leaf_ends = || path_ends_after(of_leaf, s, |split| ends(&[split])) == Some(true) || has_ends();
+    let ends = |own: &[Effect], row: &[Effect]| if made { has_ends() } else { has_ends_after((own, row), item, leaf) };
+    let leaf_ends = || path_ends_after(of_leaf, s, |split| ends(split, &[])) == Some(true) || has_ends();
     !crate::offset::offsets(s.effects.iter().skip(at + 1))
-        && path_ends_after(&s.effects[..at], s, |split| ends(&[of_leaf, split])).unwrap_or_else(leaf_ends)
+        && path_ends_after(&s.effects[..at], s, |split| ends(of_leaf, split)).unwrap_or_else(leaf_ends)
 }
 
-/// Does the path of `leaf` have ends that take an arrowhead of stroke `s` after `effects`? The path is only
-/// looked at, so the evaluation around this one is not charged for it.
-fn has_ends_after(effects: &[Effect], s: &StrokeLayer, leaf: &Node) -> bool {
+/// Does the path of `leaf` have ends that take an arrowhead of its stroke `item` after the effects `own` on
+/// the object and then `row` on the stroke? The path is only looked at, so the evaluation around this one is
+/// not charged for it.
+fn has_ends_after((own, row): (&[Effect], &[Effect]), item: &AppearanceItem, leaf: &Node) -> bool {
     use vectorcraft_doc::live::{generation_refusals, without_copy_room, without_second_charge};
 
+    let AppearanceItem::Stroke(s) = item else { return false };
     let Some((path, _)) = leaf_geometry(leaf) else { return false };
     let bounds = path.bounds().unwrap_or_default();
-    let made = || crate::apply_geometry_with(effects, &path, bounds, &GeomContext::of(leaf));
+    let ctx = GeomContext::of(leaf);
+    let made = || {
+        let path = crate::apply_geometry_with(own, &path, bounds, &ctx);
+        crate::apply_geometry_with(row, &path, bounds, &ctx.item(item))
+    };
     takes_heads(&crate::measuring_effects(|| without_second_charge(generation_refusals(), || without_copy_room(made))), s)
 }
 
@@ -285,8 +291,11 @@ fn path_ends_after(effects: &[Effect], s: &StrokeLayer, split_ends: impl Fn(&[Ef
 /// stroke that draws ([`path_ends_after`])?
 fn opened_before_copies(effects: &[Effect], leaf: &Node) -> bool {
     let Some(at) = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e))) else { return false };
-    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&effects[..at], s, |split| has_ends_after(split, s, leaf)) == Some(true);
-    leaf.appearance.items.iter().any(|i| crate::draws(i) && matches!(i, AppearanceItem::Stroke(s) if opened(s)))
+    let opened = |i: &AppearanceItem| {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        has_arrowheads(s) && path_ends_after(&effects[..at], s, |split| has_ends_after((split, &[]), i, leaf)) == Some(true)
+    };
+    leaf.appearance.items.iter().any(|i| crate::draws(i) && opened(i))
 }
 
 /// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?

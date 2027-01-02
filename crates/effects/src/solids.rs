@@ -3641,18 +3641,20 @@ fn symbols_on_faces(doc: &Document, n: &Node, drawn: bool) -> Vec<String> {
 
 /// The 3D effects that are drawn for `n`: the fill or stroke each is on (`None` for the object itself) and
 /// its place in the list there. Revolve is drawn in place of the other 3D effects ([`builds_revolve`])
-/// where it makes art, an effect on the object in place of those on its fills and strokes, and the first
-/// visible effect of a list in place of the later ones.
+/// where it makes art, except for those on fills and strokes beside the one that it is on. An effect on the
+/// object is drawn in place of those on its fills and strokes, and the first visible effect of a list in
+/// place of the later ones.
 fn drawn_effects(doc: &Document, n: &Node) -> BTreeSet<(Option<usize>, usize)> {
     let (own, items) = (&n.appearance.effects, &n.appearance.items);
     let revolved = || vectorcraft_doc::live::without_copy_room(|| crate::revolve::art_reporting(Some(doc), n, false, Build::Bounds, &mut None));
     // Revolve is built here only where another 3D effect can take its place.
     let revolves = builds_revolve(n) && (!has_solid(n) || revolved().is_some());
-    let takes = |id: &str| if revolves { crate::is_revolve(id) } else { SOLIDS.contains(&id) };
-    let first = |fx: &[Effect]| fx.iter().position(|e| e.visible && takes(&e.id));
-    if let Some(at) = first(own) {
+    let revolve_at = |fx: &[Effect]| fx.iter().position(|e| revolves && e.visible && crate::is_revolve(&e.id));
+    let solid_at = |fx: &[Effect]| solid(fx).map(|(at, _)| at);
+    if let Some(at) = if revolves { revolve_at(own) } else { solid_at(own) } {
         return BTreeSet::from([(None, at)]);
     }
+    let first = |fx: &[Effect]| revolve_at(fx).or_else(|| solid_at(fx));
     items.iter().enumerate().filter_map(|(k, i)| Some((Some(k), first(i.effects())?))).collect()
 }
 
