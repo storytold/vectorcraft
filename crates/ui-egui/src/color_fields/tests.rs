@@ -809,6 +809,132 @@ fn the_eyedropper_takes_the_color_of_the_art() {
     assert_eq!(art(&panel), before);
 }
 
+/// A color that a field takes from a panel or the Color Picker turns its eyedropper off, and the field stays active. A
+/// gradient, a color dropped on the other field and Cancel in the Color Picker leave it on.
+#[test]
+fn a_color_picked_outside_the_document_ends_the_eyedropper() {
+    use crate::dialogs::color_picker;
+
+    const DROPPER: &str = "Take the Replace color from the art";
+    let (on, off) = ((true, Some(REPLACE)), (false, Some(REPLACE)));
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        (sampling(&app), active(&app))
+    };
+    let recent = Color::cmyk(0.2, 0.4, 0.6, 0.0);
+    let mut app = app();
+    app.session.recent_colors = [recent].into_iter().collect();
+    app.ui.swatches_show_recent_colors = true;
+    let mut panel = window(app);
+    let recent = crate::panels::libraries::own_value(&recent);
+    let clicks = [(STRIP, "Warm", off), (SWATCHES, "Ink", off), (SWATCHES, recent.as_str(), off), (STRIP, "None", off), (SWATCHES, "Ramp", on)];
+    for (part, swatch, after) in clicks {
+        panel.click(DROPPER);
+        assert_eq!(state(&panel), on, "{swatch}");
+        click_swatch(&mut panel, part, swatch);
+        assert_eq!(state(&panel), after, "{swatch}");
+    }
+
+    let warm = swatch_at(&panel, STRIP, "Warm");
+    for (chip, after) in [("Pick Find Color", on), ("Pick Replace Color", off)] {
+        let chip_at = panel.rect(chip).center();
+        panel.drag_between(warm, chip_at, Modifiers::NONE);
+        assert_eq!(state(&panel), after, "{chip}");
+        assert_eq!(texts(&panel).0, "cmyk 0 40 80 0", "{chip}");
+    }
+
+    panel.click(DROPPER);
+    for (confirm, after) in [(false, on), (true, off)] {
+        panel.click("Pick Replace Color");
+        let id = color_picker::open_picker(&panel.app()).expect("the click opens the Color Picker");
+        let dialogs = panel.app().dialogs().unwrap();
+        assert!(dialogs.with(|host| if confirm { host.confirm_by_id(panel.ctx(), id) } else { host.cancel_by_id(panel.ctx(), id) }));
+        panel.frame();
+        assert_eq!(state(&panel), after, "OK: {confirm}");
+    }
+}
+
+/// Presses the primary button at `press`, gives the active field a color as a panel does, and lets the button go at
+/// `release`. Gives whether the eyedropper was on before the release.
+fn pick_during_a_press(panel: &mut Panel, press: Pos2, release: Pos2) -> bool {
+    let host = WindowHost::of(panel.ctx());
+    let run = |panel: &mut Panel| {
+        for _ in 0..12 {
+            if host.injected_idle() {
+                break;
+            }
+            panel.frame();
+        }
+        assert!(host.injected_idle());
+    };
+    let button = PointerButton::Primary;
+    host.inject_click(ViewportId::ROOT, press, button, 1, Mods::NONE, true);
+    run(panel);
+    assert!(sampling(&panel.app()), "the press leaves the eyedropper on");
+    assert!(take_color(&mut panel.app(), Color::cmyk(0.0, 0.4, 0.8, 0.0)));
+    panel.frame();
+    let on = sampling(&panel.app());
+    host.inject_release(ViewportId::ROOT, Some(release), Released::Button(button));
+    run(panel);
+    on
+}
+
+/// While the canvas has the eyedropper's press, a color from a panel ends its sampling. The eyedropper turns off at the
+/// release, in the window or outside it, and no tool draws or selects with the rest of the drag.
+#[test]
+fn a_panel_color_during_the_eyedroppers_press_stays() {
+    let mut panel = window(app());
+    let before = art(&panel);
+    let at = panel.app().canvas_view().unwrap().to_screen(Point::new(130.0, 130.0));
+    let outside = pos2(-20.0, at.y);
+    assert!(crate::screen_color::outside_window(panel.ctx(), outside));
+    for release in [at, outside] {
+        panel.click("Take the Replace color from the art");
+        assert!(pick_during_a_press(&mut panel, at, release), "the canvas keeps the press: {release:?}");
+        assert_eq!(texts(&panel).1, "cmyk 0 40 80 0", "{release:?}");
+        let app = panel.app();
+        assert!(!sampling(&app), "{release:?}");
+        assert!(!app.screen_pick.busy() && app.ui.color_fields.screen.is_none(), "{release:?}");
+        assert_ne!(app.ui.status, "only the person at the computer can sample the screen", "{release:?}");
+    }
+    assert_eq!(art(&panel), before);
+}
+
+/// Only a press that the canvas has keeps the eyedropper on after a color from a panel.
+#[test]
+fn a_press_on_a_panel_does_not_hold_the_eyedropper() {
+    let mut panel = window(app());
+    let before = art(&panel);
+    panel.click("Take the Replace color from the art");
+    // A gradient gives the field no color, so the press on its chip changes nothing by itself.
+    let chip = swatch_at(&panel, SWATCHES, "Ramp");
+    assert!(!pick_during_a_press(&mut panel, chip, chip), "the canvas has no press");
+    assert_eq!((texts(&panel).1.as_str(), sampling(&panel.app())), ("cmyk 0 40 80 0", false));
+    assert_eq!(art(&panel), before);
+}
+
+/// The canvas can lose a press without its release, such as when a dialog opens. The press then ends with the button up in
+/// that canvas's window. A canvas in another window, whose button is never down, ends nothing.
+#[test]
+fn a_press_without_a_release_on_the_canvas_ends() {
+    let [canvas, other] = ["canvas", "other"].map(egui::Id::unique);
+    let mut app = app();
+    for (picked, on) in [(false, true), (true, false)] {
+        set_sampling(&mut app, REPLACE, true);
+        follow_press(&mut app, canvas, true, true);
+        if picked {
+            picked_elsewhere(&mut app, REPLACE);
+        }
+        follow_press(&mut app, canvas, false, true);
+        follow_press(&mut app, other, false, false);
+        assert!(sampling(&app), "the button is down, picked: {picked}");
+        let spent = app.ui.color_fields.active.as_ref().and_then(|active| active.press).map(|press| press.spent);
+        assert_eq!(spent, Some(picked), "the canvas has the press");
+        follow_press(&mut app, canvas, false, false);
+        assert_eq!(sampling(&app), on, "picked: {picked}");
+    }
+}
+
 #[test]
 fn an_injected_eyedropper_release_outside_the_window_starts_no_capture() {
     let mut panel = window(app());

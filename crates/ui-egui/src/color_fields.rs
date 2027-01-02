@@ -5,7 +5,9 @@
 //! is dropped on ([`take_drop`]), whether or not that field is active.
 //!
 //! A field stops being active when it is no longer shown, another document becomes active, or a press lands outside
-//! its active areas. Escape turns off an armed eyedropper first, then ends the field. Picking a color records no undo step.
+//! its active areas. The release that ends a pick in the document, a color that the field takes from a panel and OK in
+//! its Color Picker turn the eyedropper off. Escape turns off an armed eyedropper first, then ends the field. Picking a
+//! color records no undo step.
 
 use craft::color_ui::ui::ScreenPickGesture;
 use craft::keymap::{Chord, Key};
@@ -190,6 +192,16 @@ struct Active {
     shown: u64,
     /// Whether the field's eyedropper has the canvas.
     sampling: bool,
+    /// The press that the eyedropper has.
+    press: Option<Press>,
+}
+
+/// A press that a canvas gives the eyedropper. Its release turns the eyedropper off.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    canvas: egui::Id,
+    /// Whether the field took a color from elsewhere during the press. The rest of it samples nothing, and no tool gets it.
+    spent: bool,
 }
 
 /// What an [`Area`] shows.
@@ -236,7 +248,7 @@ pub(crate) fn activate(app: &mut VectorcraftApp, field: ColorField) {
         return;
     }
     let (document, shown) = (crate::screen_color::active_doc(app), app.ui.color_fields.frame);
-    app.ui.color_fields.active = Some(Active { field, document, shown, sampling: false });
+    app.ui.color_fields.active = Some(Active { field, document, shown, sampling: false, press: None });
 }
 
 /// Turns the eyedropper of `field` on, which makes the field active, or off.
@@ -245,14 +257,29 @@ pub(crate) fn set_sampling(app: &mut VectorcraftApp, field: ColorField, on: bool
         activate(app, field);
     }
     if let Some(active) = app.ui.color_fields.active.as_mut().filter(|active| active.field == field) {
-        active.sampling = on;
+        (active.sampling, active.press) = (on, None);
     }
 }
 
 /// Turns the active field's eyedropper off; the field stays active.
 pub(crate) fn stop_sampling(app: &mut VectorcraftApp) {
     if let Some(active) = &mut app.ui.color_fields.active {
-        active.sampling = false;
+        (active.sampling, active.press) = (false, None);
+    }
+}
+
+/// Follows the press that `canvas` gives the eyedropper. It starts in the first pass that `sampled` a point. Without a
+/// release on the canvas ([`sample_released`]) it ends when the button is no longer `down` in the canvas's window.
+pub(crate) fn follow_press(app: &mut VectorcraftApp, canvas: egui::Id, sampled: bool, down: bool) {
+    let Some(active) = &mut app.ui.color_fields.active else { return };
+    match active.press {
+        Some(press) if press.canvas == canvas => {
+            if !sampled && !down {
+                (active.sampling, active.press) = (!press.spent, None);
+            }
+        }
+        _ if sampled => active.press = Some(Press { canvas, spent: false }),
+        _ => {}
     }
 }
 
@@ -374,7 +401,7 @@ pub(crate) fn take_swatch(app: &mut VectorcraftApp, params: &Value) -> bool {
         None => Some(ColorPick::none()),
     };
     match pick {
-        Some(pick) => give(app, field, pick),
+        Some(pick) => take_pick(app, field, pick),
         None => app.status("The color field takes a solid color swatch"),
     }
     true
@@ -383,7 +410,7 @@ pub(crate) fn take_swatch(app: &mut VectorcraftApp, params: &Value) -> bool {
 /// Gives the active field `color`; `false` when no field is active.
 pub(crate) fn take_color(app: &mut VectorcraftApp, color: Color) -> bool {
     let Some(field) = active(app) else { return false };
-    give(app, field, ColorPick::color(color));
+    take_pick(app, field, ColorPick::color(color));
     true
 }
 
@@ -397,7 +424,25 @@ pub(crate) fn takes_drag(drag: &PanelDrag, document: Option<(u64, u64)>) -> bool
 /// field stays active.
 pub(crate) fn take_drop(app: &mut VectorcraftApp, field: ColorField, drag: &PanelDrag) {
     if let Some(pick) = ColorPick::of_drag(app, drag) {
-        give(app, field, pick);
+        take_pick(app, field, pick);
+    }
+}
+
+/// Gives `field` a color that was picked in a panel, which turns its eyedropper off as a pick in the document does. Another
+/// field's stays on.
+fn take_pick(app: &mut VectorcraftApp, field: ColorField, pick: ColorPick) {
+    give(app, field, pick);
+    picked_elsewhere(app, field);
+}
+
+/// Turns the eyedropper of `field` off after a pick outside the document. A press that the canvas has goes on without
+/// sampling, and its release turns the eyedropper off.
+pub(crate) fn picked_elsewhere(app: &mut VectorcraftApp, field: ColorField) {
+    if let Some(active) = app.ui.color_fields.active.as_mut().filter(|active| active.field == field) {
+        match &mut active.press {
+            Some(press) => press.spent = true,
+            None => active.sampling = false,
+        }
     }
 }
 
@@ -414,7 +459,8 @@ fn give(app: &mut VectorcraftApp, field: ColorField, pick: ColorPick) {
 /// The eyedropper sampled `shown` at the document point `at`. The field takes the color that the art there is painted
 /// with, in its own model and with its swatch, when the canvas shows that color, and else the sampled one.
 pub(crate) fn sampled_on_canvas(app: &mut VectorcraftApp, at: Point, shown: Srgba) {
-    let Some(field) = active(app).filter(|_| sampling(app)) else { return };
+    let samples = |active: &&Active| active.sampling && active.press.is_some_and(|press| !press.spent);
+    let Some(field) = current(app).filter(samples).map(|active| active.field) else { return };
     let pick = art_color(app, at, shown).unwrap_or_else(|| sampled_color(shown));
     give(app, field, pick);
 }
@@ -486,14 +532,15 @@ pub(crate) fn paints(node: &Node) -> (Paint, Paint) {
     }
 }
 
-/// The eyedropper's press was let go at `at`. Outside the window the screen is sampled there, unless automation made the
-/// release: the screen shows other apps too.
+/// The eyedropper's press was let go at `at`. Outside the window the screen is sampled there, unless the field took a color
+/// from elsewhere during the press or automation made the release: the screen shows other apps too.
 pub(crate) fn sample_released(app: &mut VectorcraftApp, ctx: &Context, at: Pos2) {
     let Some(active) = app.ui.color_fields.active.as_mut() else { return };
     active.sampling = false;
+    let spent = active.press.take().is_some_and(|press| press.spent);
     let field = active.field;
     ctx.request_repaint();
-    if !crate::screen_color::outside_window(ctx, at) {
+    if spent || !crate::screen_color::outside_window(ctx, at) {
         return;
     }
     if app.automation_is_acting() {
