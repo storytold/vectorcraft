@@ -100,8 +100,11 @@ impl VectorcraftApp {
     pub(crate) fn note_recent_font(&mut self, font: &str) {
         self.live_fonts.steps = None;
         if let Some(mut previewed) = self.live_fonts.previewed.take() {
-            let style = crate::panels::character::char_style(self);
-            previewed.fonts.retain(|font| style.as_ref().is_some_and(|style| style.font_family.eq_ignore_ascii_case(font)));
+            // Missing Glyph Protection can leave the first characters in their font, so the fonts of all selected
+            // characters count. With no type selected it is the font of new type.
+            let selected = crate::panels::character::selected_fonts(self).into_iter().map(|(family, _)| family);
+            let families: Vec<String> = selected.chain(crate::panels::character::char_style(self).map(|style| style.font_family)).collect();
+            previewed.fonts.retain(|font| families.iter().any(|family| family.eq_ignore_ascii_case(font)));
             previewed.before_steps = None;
             self.live_fonts.previewed = Some(previewed);
         }

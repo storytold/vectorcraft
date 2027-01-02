@@ -415,11 +415,16 @@ fn leaving_a_row_closes_the_interaction_after_a_failed_font_hover() {
 
 /// A document with point type in Inter, selected; its id.
 fn selected_inter(app: &mut VectorcraftApp) -> u64 {
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     // These tests exercise font picking, including system fonts without Latin glyphs. Missing
     // glyph protection would intentionally keep the sample text in its previous font.
-    app.run("prefs.set", json!({"key": "missingGlyphProtection", "value": false})).unwrap();
-    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Gagaku", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
+    selected_type(app, "Gagaku", false)
+}
+
+/// Selects `text` in Inter on a new document, with Missing Glyph Protection on or off.
+fn selected_type(app: &mut VectorcraftApp, text: &str, protect: bool) -> u64 {
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("prefs.set", json!({"key": "missingGlyphProtection", "value": protect})).unwrap();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": text, "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
     if !crate::panel_docking::showing(&app.ui, "character") {
         app.run("window.panel", json!({"panel": "character"})).unwrap();
@@ -516,12 +521,18 @@ fn step_family(app: &mut VectorcraftApp, event: EditEvent<String>) {
 }
 
 /// A wheel run previews a family on the selected type while a command sets another one for new type. Both are recent fonts
-/// once the run is kept, also when a change of document keeps it.
+/// once the run is kept, also when a change of document keeps it. With Missing Glyph Protection the first character stays
+/// in Inter when the previewed family lacks it, and the family counts for the characters that took it.
 #[test]
 fn a_wheel_commit_preserves_a_font_recorded_during_the_preview() {
-    for switch_document in [false, true] {
+    for (text, protect, first, switch_document) in [
+        ("Gagaku", false, "Source Serif 4", false),
+        ("Gagaku", false, "Source Serif 4", true),
+        ("⌘K", true, "Inter", false),
+        ("⌘K", true, "Inter", true),
+    ] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        let id = selected_inter(&mut app);
+        let id = selected_type(&mut app, text, protect);
         let run = GestureId::new(1);
         step_family(&mut app, EditEvent::begin(run, Mixed::Same("Inter".into()), "Font Family".into(), None));
         step_family(&mut app, EditEvent::update(run, "Source Serif 4".into()));
@@ -536,11 +547,11 @@ fn a_wheel_commit_preserves_a_font_recorded_during_the_preview() {
             crate::edits::commit_panel_preview(&mut app, None).unwrap();
             app.sync_views();
         }
-        assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"], "switch document: {switch_document}");
+        assert_eq!(app.recent_fonts(), ["Source Serif 4", "JetBrains Mono"], "{text}, switch document: {switch_document}");
         if switch_document {
             app.run("document.activate", json!({"index": 0})).unwrap();
         }
-        assert_eq!(font_of(&app, id), "Source Serif 4");
+        assert_eq!(font_of(&app, id), first, "{text}");
     }
 }
 

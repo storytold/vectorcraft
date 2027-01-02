@@ -38,7 +38,7 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
-use vectorcraft_doc::text::TypeAntiAlias;
+use vectorcraft_doc::text::{TypeAntiAlias, TypeStyles};
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
@@ -72,6 +72,22 @@ fn text_style_in(app: &VectorcraftApp, state: &DocState, doc: &vectorcraft_doc::
     }
     let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
+}
+
+/// The character style of text typed at the Type tool's caret or over its selection, in the style of
+/// the paragraph it goes into ([`vectorcraft_text::edit::typed_style`]). Without them it is the style
+/// of text that `type.insert` adds to the first selected text object
+/// ([`vectorcraft_text::edit::appended_style`]).
+pub(crate) fn typed_style(app: &VectorcraftApp) -> Option<CharStyle> {
+    let state = app.session.active()?;
+    let doc = field_range_doc(app, state);
+    if let Some((id, a, b)) = editing_in(app, doc)
+        && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
+    {
+        return Some(vectorcraft_text::edit::typed_style(t, a, b, || TypeStyles::of(doc)));
+    }
+    let NodeKind::Text(t) = &first_selected_text_node_in(doc, &state.selection)?.kind else { return None };
+    Some(vectorcraft_text::edit::appended_style(t, || TypeStyles::of(doc)))
 }
 
 /// Whether the character settings chosen now are for the type the Type tools make next
