@@ -5839,7 +5839,7 @@ The values of the app's own commands are not checked against their descriptions,
 `window.workspace`, `window.workspace.new`, `window.workspace.delete` and `window.workspace.export` (`name`),
 `window.workspace.rename` (`name`, `to`), `print.printerOptions` (`printer`), `attributes.openUrl` (`url`),
 `docInfo.save` (`selectionOnly`, `category`), `ui.docInfo.category` (`category`), `ui.paragraph.show` (`option`),
-`ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`colors`, and each color in it), `ui.colorPicker` (`stroke`),
+`ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`library`, `group`, `preset`, `colors`, and each color in it), `ui.colorPicker` (`stroke`),
 `ui.shortcutImportDialog` (`name`), `effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
 `ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So do
 `app.export` for its `format` and `engine.execute` for its `command`, also in the headless session, and so do the

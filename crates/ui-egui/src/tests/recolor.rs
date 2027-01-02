@@ -2185,6 +2185,24 @@ fn recolor_rejects_a_library_or_group_that_is_not_a_string() {
     r.cancel();
 }
 
+/// A null or false `preset` opens Recolor Artwork, as a call without it does. A `preset` of another type is an
+/// error and opens no dialog.
+#[test]
+fn recolor_with_a_null_preset_opens_recolor_artwork() {
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let mut r = Recolor::new(app);
+    for p in [json!({"preset": "true"}), json!({"preset": 0}), json!({"preset": [null]})] {
+        assert_eq!(r.app().run("ui.recolorDialog", p.clone()), Err("`preset` must be true or false".to_string()), "{p}");
+        assert!(!r.is_open() && preset(&r).is_none(), "{p} opens no dialog");
+    }
+    for p in [json!({}), json!({"preset": false}), json!({"preset": null}), json!({"preset": null, "colors": 1})] {
+        r.app().run("ui.recolorDialog", p.clone()).unwrap();
+        assert!(r.is_open() && preset(&r).is_none(), "{p}");
+        r.cancel();
+    }
+}
+
 /// Every paint under `v`, in order: its color, the swatch it is linked to and its tint.
 fn paints_in(v: &Value, out: &mut Vec<(Color, Option<String>, f64)>) {
     match v {
