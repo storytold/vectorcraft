@@ -2477,7 +2477,7 @@ mod tests {
         let missing = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::NotFound.into()) };
         let failed = at_marked_temp_path(&path, name_in_use, create_private, remove, missing);
         assert_eq!(failed.map(|(tmp, _)| tmp).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
-        assert_eq!(files(), [path.clone()], "no mark stays");
+        assert_eq!(files(), std::slice::from_ref(&path), "no mark stays");
         let left = leave_files(&path, "tmp");
         let marks = std::cell::Cell::new(0);
         let create_mark = |mark: &Path| {

@@ -558,7 +558,7 @@ mod tests {
             f.write_all(b"new")
         })
         .unwrap();
-        assert_eq!(staged, [own.clone()], "one temporary file, beside the document");
+        assert_eq!(staged, std::slice::from_ref(&own), "one temporary file, beside the document");
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"new".to_vec(), own));
         assert_eq!(names(&dir).len(), 1 + left.len(), "only the files of the ended process stay");
     }
