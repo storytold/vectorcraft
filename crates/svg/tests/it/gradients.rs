@@ -142,6 +142,42 @@ fn a_gradient_along_a_stroke_between_two_spot_inks_looks_as_on_the_canvas() {
     }
 }
 
+/// The slices of a gradient along a stroke are clipped to the line and its arrowhead, also where the line
+/// is too complex to unite with the head.
+#[test]
+fn a_dense_gradient_stroke_keeps_its_line_beside_its_arrowhead() {
+    use vectorcraft_doc::stroke_geometry::{WrittenShape, for_writer};
+    let line = SubPath::polyline(&[Point::new(20.0, 100.0), Point::new(180.0, 100.0)], false);
+    let path = PathData::new(vec![line; 1200]);
+    let mut dark = black_to_white();
+    dark.gradient.stops[1].color = Color::rgb(0.0, 0.0, 0.5);
+    let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(dark)), 4.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    stroke.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+    let WrittenShape::Fill(outlines) = for_writer(&path.to_bezpath(), craft_geom::FillRule::NonZero, stroke).shape else {
+        panic!("a stroke with a width profile is written as outlines")
+    };
+    assert_eq!(outlines.len(), 2, "the line is not united with its head");
+    let head = craft_geom::kurbo::Shape::bounding_box(&outlines[1]).center();
+
+    let d = doc_with(|d| vec![Node::path(d.alloc_id(), path, look)]);
+    let svg = export(&d, &ExportOptions::default());
+    let (_, def) = svg.split_once("<clipPath ").expect("the slices are clipped");
+    let (_, data) = def.split_once("<path d=\"").expect("the clip is a path");
+    let (data, _) = data.split_once('"').expect("the path data ends");
+    let clip = craft_geom::kurbo::BezPath::from_svg(data).expect("the clip is valid path data");
+    let shown = render_artboard(&import(&svg).unwrap());
+    let red = |p: Point| shown.over_white(p.x as u32, p.y as u32)[0];
+    for (part, p) in [("line", Point::new(30.0, 100.0)), ("line", Point::new(100.0, 100.0)), ("head", head)] {
+        assert!(craft_geom::kurbo::Shape::contains(&clip, p), "the clip holds the {part} at {p:?}");
+        assert!(red(p) < 100, "the {part} is painted at {p:?}");
+    }
+    let beside = Point::new(100.0, 110.0);
+    assert!(!craft_geom::kurbo::Shape::contains(&clip, beside) && red(beside) == 255, "nothing is painted beside the line");
+}
+
 /// A pattern or symbol whose gradient mixes two spot inks, or an ink and a process color, is defined
 /// twice in a CMYK document when it is used inside and outside an opacity mask, and once in an RGB
 /// document, where both look alike.

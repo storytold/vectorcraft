@@ -561,6 +561,70 @@ fn slices_cover_an_arrowhead_on_a_long_straight_leg() {
     }
 }
 
+/// 1200 copies of `path` on top of each other, more overlaps than one union takes.
+fn dense(path: &BezPath) -> BezPath {
+    (0..1200).flat_map(|_| path.iter()).collect()
+}
+
+/// The clip of the slices holds what every outline paints, also of outlines that can't be united: too
+/// complex, too thin to clean up or wound the other way round.
+#[test]
+fn the_clip_of_the_slices_holds_every_outline() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| poly(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true);
+    let (line, head) = (rect(0.0, -2.0, 100.0, 2.0), poly(&[(90.0, -20.0), (130.0, 0.0), (90.0, 20.0)], true));
+    let (back, head_back) = (line.reverse_subpaths(), head.reverse_subpaths());
+    let sliver = rect(0.0, 0.0, 200.0, 0.005);
+    let mut frame = rect(90.0, -20.0, 130.0, 20.0);
+    frame.extend(rect(110.0, -5.0, 120.0, 5.0).reverse_subpaths());
+    let mut broken = BezPath::new();
+    broken.move_to((0.0, 50.0));
+    broken.line_to((f64::NAN, 50.0));
+    broken.line_to((0.0, 60.0));
+    broken.close_path();
+    // The end of the line winds against the rest of it.
+    let mut mixed = dense(&rect(0.0, -2.0, 80.0, 2.0));
+    mixed.extend(rect(80.0, -2.0, 100.0, 2.0).reverse_subpaths());
+    // A head at each end, with a part on the line that winds against the rest of the head.
+    let mut end = dense(&rect(120.0, -20.0, 130.0, 20.0));
+    end.extend(rect(90.0, -2.0, 95.0, 2.0).reverse_subpaths());
+    let mut start = dense(&rect(-30.0, -20.0, -20.0, 20.0));
+    start.extend(rect(10.0, -2.0, 15.0, 2.0).reverse_subpaths());
+    let on_heads = vec![(-25.0, 0.0), (12.0, 0.0), (50.0, 0.0), (92.0, 0.0), (125.0, 0.0)];
+    // Bars that lie apart, which cross those of the other direction too often for one union.
+    let upright: BezPath = (0..1100).map(|i| 2.0 * f64::from(i)).flat_map(|x| rect(x, 0.0, x + 1.0, 2200.0)).collect();
+    let level: BezPath = (0..1100).map(|i| 2.0 * f64::from(i)).flat_map(|y| rect(0.0, y, 2200.0, y + 1.0)).collect();
+    // On the line alone, where both overlap, and on the head alone.
+    let both = [(50.0, 0.0), (95.0, 0.0), (115.0, 0.0)];
+    let rows = [
+        ("both clean", vec![line.clone(), head_back.clone()], false, both.to_vec(), (50.0, 10.0)),
+        ("dense line", vec![dense(&line), head.clone()], true, both.to_vec(), (50.0, 10.0)),
+        ("dense line the other way", vec![dense(&back), head.clone()], true, both.to_vec(), (50.0, 10.0)),
+        ("dense head", vec![line.clone(), dense(&head)], true, both.to_vec(), (50.0, 10.0)),
+        ("dense head the other way", vec![line.clone(), dense(&head_back)], true, both.to_vec(), (50.0, 10.0)),
+        ("both dense, opposite ways", vec![dense(&line), dense(&head_back)], true, both.to_vec(), (50.0, 10.0)),
+        ("dense line, head with a hole", vec![dense(&back), frame], true, vec![(50.0, 0.0), (95.0, 0.0), (105.0, 10.0)], (115.0, 0.0)),
+        ("dense line that winds both ways", vec![mixed, head.clone()], true, both.to_vec(), (50.0, 10.0)),
+        ("dense heads that wind both ways", vec![line.clone(), start, end], true, on_heads, (50.0, 10.0)),
+        ("clean alone, refused together", vec![upright, level], true, vec![(0.5, 1.5), (0.5, 0.5), (1.5, 0.5)], (1.5, 1.5)),
+        ("line too thin to clean up", vec![sliver, head.clone()], false, vec![(50.0, 0.0025), (115.0, 0.0)], (50.0, 10.0)),
+        ("one that is not finite", vec![line.clone(), broken, head_back], true, both.to_vec(), (50.0, 10.0)),
+        ("one that is empty", vec![BezPath::new(), dense(&line)], true, vec![(50.0, 0.0)], (50.0, 10.0)),
+        ("one alone", vec![back], false, vec![(50.0, 0.0)], (50.0, 10.0)),
+    ];
+    let (path, st) = (poly(&[(0.0, 0.0), (100.0, 0.0)], false), stroke(4.0, StrokeGradientMode::Along));
+    let clip_of = |outlines: &[BezPath]| written_slices(&path, FillRule::NonZero, &st, outlines).expect("the gradient runs along the stroke").clip;
+    for (name, outlines, refused, painted, open) in rows {
+        assert_eq!(craft_pathops::try_stroke_region(&outlines).is_err(), refused, "{name}: whether the outlines can be united");
+        let clip = clip_of(&outlines);
+        assert!(clip.is_finite(), "{name}");
+        for p in painted {
+            assert!(clip.contains(p.into()), "{name}: {p:?} is painted");
+        }
+        assert!(!clip.contains(open.into()), "{name}: {open:?} stays open");
+    }
+    assert!(clip_of(&[]).elements().is_empty(), "no outline paints nothing");
+}
+
 /// The slices cover an end arrowhead on the subpath its stroke names instead of the last one.
 #[test]
 fn slices_cover_an_end_arrowhead_on_a_named_subpath() {
