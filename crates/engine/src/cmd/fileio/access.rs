@@ -1036,7 +1036,8 @@ pub(crate) fn write_export_file(
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
 /// created: a file there by now is kept, and the write after that refusal replaces it, unless the
-/// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
+/// caller asks about the file first ([`super::asking_if_taken`]). A read-only file there is refused as
+/// read-only, and the name stays noted. `replaceable` is asked just before
 /// the writer replaces the file, for `path` and for the file's path in the opened folder, which can
 /// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
 /// are not checked `replaceable` is asked for `path` only. `own` says that `path` leads or led to the
@@ -1053,6 +1054,10 @@ fn write_checked(
         return create_checked(path, |f| fill(f).and_then(|()| replaceable(path).map_err(std::io::Error::other))).map_err(|e| {
             if !vectorcraft_format::name_taken(&e) {
                 return e;
+            }
+            // No answer lets a write replace a read-only file, so nobody is asked about it.
+            if let Err(read_only) = refuse_read_only_file(path, std::path::Path::new(path)) {
+                return std::io::Error::other(read_only);
             }
             super::new_names::refuse_taken(path);
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
@@ -1520,6 +1525,19 @@ pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
     None
+}
+
+/// [`source_stamp`] with what tells the file from another one of the same size and time, which that one leaves
+/// out on Windows, where the file has to be opened for it.
+pub(crate) fn identified_stamp(path: &str) -> Option<crate::SourceStamp> {
+    let stamp = source_stamp(path)?;
+    #[cfg(windows)]
+    let stamp = {
+        // A file system that keeps no index gives 0 or all ones.
+        let id = super::load::file_identity(path.as_ref()).map(|(id, _)| id).filter(|(_, index)| !matches!(*index, 0 | u64::MAX));
+        crate::SourceStamp { id: id.map(|(volume, index)| [volume, index, 0, 0]), ..stamp }
+    };
+    Some(stamp)
 }
 
 /// When the file at `path` was created (ms since the Unix epoch), when the file system keeps it

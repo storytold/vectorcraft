@@ -8,7 +8,9 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::access::{file_sha256, source_stamp};
+#[cfg(test)]
+use super::access::source_stamp;
+use super::access::{file_sha256, identified_stamp};
 use super::load::{entry_identity, links_in};
 use super::reader::Source;
 use super::save::Hashed;
@@ -35,7 +37,13 @@ pub struct OwnFile {
 
 /// The stamp of the file at `path` now, also where automation may not read. `None` when no file is there.
 fn current(path: &str) -> Option<SourceStamp> {
-    crate::file_access::unconfined(|| source_stamp(path))
+    crate::file_access::unconfined(|| identified_stamp(path))
+}
+
+/// Whether the ids of two stamps of one path are known to differ. On Unix every stamp of a file on disk has an id,
+/// so one without it is another version.
+fn other_id(now: &SourceStamp, was: &SourceStamp) -> bool {
+    if cfg!(unix) { now.id != was.id } else { now.id.zip(was.id).is_some_and(|(now, was)| now != was) }
 }
 
 /// The SHA-256 of what `bytes` gives; `None` when it fails. The open reports its own reads, so these report none.
@@ -97,7 +105,7 @@ impl OwnFile {
 
     /// [`Self::read`] of contents with the SHA-256 `digest`.
     fn read_as(path: &str, stamp: SourceStamp, digest: Option<[u8; 32]>) -> Self {
-        if current(path).is_none_or(|now| now != stamp || now.id != stamp.id) {
+        if current(path).is_none_or(|now| now != stamp || other_id(&now, &stamp)) {
             return Self::changed_during_read(path);
         }
         Self::version(path, Some(stamp), digest)
@@ -212,7 +220,8 @@ impl OwnFile {
         }
         let Some(now) = current(&self.path) else { return false };
         let Some(stamp) = self.stamp else { return true };
-        if !self.unverified && now == stamp && now.id.is_some() && now.id == stamp.id {
+        // The id has the change time on Unix alone: elsewhere an edit in place can keep the whole stamp.
+        if cfg!(unix) && !self.unverified && now == stamp && now.id.is_some() && now.id == stamp.id {
             return false;
         }
         if now.size != stamp.size {
@@ -223,13 +232,13 @@ impl OwnFile {
                 return digest != contents;
             }
             // Another program can have written the file while it was read.
-            if current(&self.path).is_none_or(|later| later != now || later.id != now.id) {
+            if current(&self.path).is_none_or(|later| later != now || other_id(&later, &now)) {
                 return true;
             }
         }
-        // The contents are not known: another file has another device or inode, the first two numbers of its id.
-        let other_id = |(now, was): ([u64; 4], [u64; 4])| if self.by_change_time { now != was } else { now[..2] != was[..2] };
-        now != stamp || now.id.zip(stamp.id).is_some_and(other_id)
+        // The contents are not known: the first two numbers of its id tell another file.
+        let other_file = |(now, was): ([u64; 4], [u64; 4])| if self.by_change_time { now != was } else { now[..2] != was[..2] };
+        now != stamp || now.id.zip(stamp.id).is_some_and(other_file)
     }
 }
 
@@ -670,6 +679,27 @@ mod tests {
         assert_eq!(changed(), [false, true, false], "only the metadata changed");
         assert!(until_change_time_moves(&|| edit_in_place(&path, b"newer").unwrap()), "the file system gives a changed file another change time");
         assert_eq!(changed(), [false, true, true], "the contents changed");
+    }
+
+    /// Another program puts a file with the same size and time in the place of one whose contents are not known: it is
+    /// another version, for a save that compared the file and for a document that was read from it.
+    #[test]
+    fn a_file_put_in_the_place_of_one_of_unknown_contents_is_another_version() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-swapped");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"older").unwrap();
+        let now = OwnFile::now(&path).unwrap();
+        let read = OwnFile::read_as(&path, crate::SourceFile::stamp_of(&path).unwrap(), None);
+        let versions = [now.clone(), now.by_change_time(), read];
+        let changed = || versions.each_ref().map(OwnFile::changed);
+        assert_eq!(changed(), [false; 3]);
+        let newer = folder.join("newer.svg");
+        std::fs::write(&newer, b"newer").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&newer, &path).unwrap();
+        assert_eq!(current(&path), versions[0].stamp, "the size and the time are the same");
+        assert_eq!(changed(), [true; 3]);
     }
 
     /// Another program edits a file in place while it is decoded, past the first bytes that the open holds, and

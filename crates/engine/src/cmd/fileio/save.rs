@@ -2343,7 +2343,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = st.path.clone().ok_or_else(|| bad("file.revert", "the document has never been saved"))?;
     let svg_open_sizing = st.svg_open_sizing;
     let text_as = st.opened_text_as;
-    let stamp = super::source_stamp(&path);
+    let stamp = crate::SourceFile::stamp_of(&path);
     let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
     let (loaded, own_file) = input.read(|input| {

@@ -34,6 +34,40 @@ fn readonly_export_file_leaves_every_export_destination_unchanged() {
     }
 }
 
+/// A read-only file comes to a name noted as free while the writer fills its own file. The write is refused as
+/// read-only, and the caller does not learn of a file that it could ask about.
+#[test]
+fn a_read_only_file_that_comes_to_a_free_name_during_the_write_is_not_asked_about() {
+    type Fill<'a> = &'a mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>;
+    let writers: [fn(&str, Fill<'_>) -> crate::Result<()>; 2] =
+        [access::write_file_with, |path, fill| access::write_save_file_noted(path, fill, &mut None)];
+    let dir = vectorcraft_testkit::TempDir::new("readonly-at-free-name");
+    for (at, write) in writers.into_iter().enumerate() {
+        for read_only in [false, true] {
+            let path = dir.join(format!("Poster-{at}-{read_only}.svg")).to_string_lossy().into_owned();
+            super::expect_new(&path);
+            let mut original = None;
+            let (result, taken) = super::asking_if_taken(|| {
+                write(&path, &mut |w| {
+                    std::fs::write(&path, b"old")?;
+                    let permissions = std::fs::metadata(&path)?.permissions();
+                    let mut now = permissions.clone();
+                    now.set_readonly(read_only);
+                    original = Some(permissions);
+                    std::fs::set_permissions(&path, now)?;
+                    w.write_all(b"new")
+                })
+            });
+            super::settle_new(&path);
+            std::fs::set_permissions(&path, original.unwrap()).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(matches!(error, EngineError::ReadOnlyLocation(_)), read_only, "writer {at}: {error}");
+            assert_eq!(taken, !read_only, "writer {at}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"old", "writer {at}");
+        }
+    }
+}
+
 /// The writer of an export asks once more just before it replaces the file, which can have become read-only
 /// while the export was written.
 #[test]
