@@ -375,13 +375,7 @@ impl Tool for TypeTool {
             }
             ToolKey::Left => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl)
-                        && vectorcraft_text::caret_position(&lay, a).0.x > vectorcraft_text::caret_position(&lay, b).0.x
-                    {
-                        b
-                    } else {
-                        a
-                    }
+                    if lay.glyphs.iter().any(|g| g.rtl) && vectorcraft_text::caret_right_of(&lay, a, b) { b } else { a }
                 } else if word {
                     edit::prev_word(&text, self.caret)
                 } else {
@@ -395,13 +389,7 @@ impl Tool for TypeTool {
             }
             ToolKey::Right => {
                 let to = if a != b && !mods.shift {
-                    if lay.glyphs.iter().any(|g| g.rtl)
-                        && vectorcraft_text::caret_position(&lay, a).0.x > vectorcraft_text::caret_position(&lay, b).0.x
-                    {
-                        a
-                    } else {
-                        b
-                    }
+                    if lay.glyphs.iter().any(|g| g.rtl) && vectorcraft_text::caret_right_of(&lay, a, b) { a } else { b }
                 } else if word {
                     edit::next_word(&text, self.caret)
                 } else {

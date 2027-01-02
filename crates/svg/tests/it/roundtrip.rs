@@ -722,6 +722,67 @@ fn text_of_two_paragraphs_once_round_a_closed_path_is_outlined() {
     }
 }
 
+/// On an open path too, type of two paragraphs is outlined, with one warning, and a break that ends
+/// the text keeps a left-aligned line live.
+#[test]
+fn text_of_two_paragraphs_on_an_open_path_is_outlined() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::Justify;
+    let path = craft_geom::Line::new((20.0, 100.0), (180.0, 100.0)).to_path(0.1);
+    for (text, justify, live) in [
+        ("To Go", Justify::Left, true),
+        ("To\n", Justify::Left, true),
+        ("To\n\n", Justify::Auto, true),
+        ("To\nGo", Justify::Left, false),
+        ("\nGo", Justify::Auto, false),
+        ("To\nGo", Justify::Right, false),
+        ("To Go", Justify::Center, true),
+        ("To\n", Justify::Center, false),
+        ("To\n", Justify::Right, false),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
+        t.para.justify = justify;
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.25, end: None };
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let doc = doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&doc, &ExportOptions::default());
+        assert_eq!(svg.contains("<textPath"), live, "{text:?} {justify:?}: {svg}");
+        assert!(live || svg.contains("<path"), "the glyphs are drawn, {text:?} {justify:?}: {svg}");
+        let expected: &[&str] = if live { &[] } else { &["type on an open path with a paragraph break is outlined to keep its look"] };
+        assert_eq!(warnings, expected, "{text:?} {justify:?}");
+    }
+}
+
+/// Type that overflows an open path starts at its start bracket however it is aligned, so each
+/// alignment is written as left-aligned type is. Type that fits is anchored as it is aligned.
+#[test]
+fn aligned_text_that_overflows_an_open_path_starts_at_its_start_bracket() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::Justify;
+    let path = craft_geom::Line::new((20.0, 100.0), (180.0, 100.0)).to_path(0.1);
+    let written = |text: &str, justify: Justify| {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
+        t.para.justify = justify;
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.25, end: None };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let first = lay.glyphs.first().map(|g| g.origin).expect("a glyph on the path");
+        let id = Document::new(200.0, 200.0).alloc_id();
+        (lay.overflow, first, export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default()))
+    };
+    let long = "Type that is much longer than its path";
+    let (overflow, first, left) = written(long, Justify::Left);
+    assert!(overflow && left.contains("startOffset=\"25%\"") && !left.contains("text-anchor"), "{left}");
+    for (justify, anchor) in
+        [(Justify::Center, "middle"), (Justify::JustifyCenter, "middle"), (Justify::Right, "end"), (Justify::JustifyRight, "end")]
+    {
+        let (overflow, start, svg) = written(long, justify);
+        assert!(overflow && (start - first).hypot() < 1e-6, "{justify:?}: the layout starts it at the start bracket: {start:?} {first:?}");
+        assert_eq!(svg, left, "{justify:?}");
+        let (overflow, _, svg) = written("Short", justify);
+        assert!(!overflow && svg.contains(&format!("text-anchor=\"{anchor}\"")), "{justify:?}: {svg}");
+    }
+}
+
 /// Type once round a closed path with Character Rotation, or a Horizontal Scale unlike its Vertical
 /// Scale, is outlined with an end bracket as without one; Baseline Shift is the `<textPath>`'s `dy`.
 #[test]

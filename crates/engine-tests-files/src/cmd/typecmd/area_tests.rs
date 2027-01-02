@@ -1212,6 +1212,161 @@ fn point_and_vertical_type_convert(s: &mut Session) {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
+/// Convert to Text in area type aligned Right writes no-break spaces as wide as the marker's tab in
+/// place of a tab, which would take the marker to the left edge, so every glyph stays. A line with a
+/// tab of its own, and point type, keep the tab.
+#[test]
+fn convert_to_text_keeps_the_markers_of_right_aligned_area_type() {
+    let long = "The quick brown fox jumps over the lazy dog and runs far away";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let area = || json!({"area": {"width": 250, "height": 250}});
+    for (case, text, kind, list, format, converted, stops) in [
+        ("numbers", "One\nTwo", area(), "number", json!({}), "1.\u{a0}One\n2.\u{a0}Two".to_string(), 0),
+        ("bullets", "One", area(), "bullet", json!({}), "\u{2022}\u{a0}One".to_string(), 0),
+        ("a paragraph of several lines", long, area(), "number", json!({"composer": "singleLine"}), format!("1.\u{a0}{long}"), 0),
+        (
+            "a tab wider than one space can be kerned",
+            "One",
+            area(),
+            "number",
+            json!({"leftIndent": 150, "firstLineIndent": -150}),
+            "1.\u{a0}\u{a0}One".to_string(),
+            0,
+        ),
+        ("Desired Glyph Scaling", "One", area(), "number", json!({"glyphScaling": [80, 110, 120]}), "1.\u{a0}One".to_string(), 0),
+        ("Desired Letter Spacing", "One", area(), "bullet", json!({"letterSpacing": [0, 20, 50]}), "\u{2022}\u{a0}One".to_string(), 0),
+        (
+            "Desired Letter Spacing before a format control",
+            "\u{200e}One",
+            area(),
+            "bullet",
+            json!({"letterSpacing": [0, 20, 50]}),
+            "\u{2022}\u{a0}\u{200e}One".to_string(),
+            0,
+        ),
+        ("vertical type", "One", json!({"vertical": true, "area": {"width": 250, "height": 250}}), "number", json!({}), "1.\u{a0}One".to_string(), 0),
+        ("a tab of its own", "One\tTwo", area(), "number", json!({}), "1.\tOne\tTwo".to_string(), 1),
+        ("point type", "One", json!({}), "number", json!({}), "1.\tOne".to_string(), 1),
+    ] {
+        let mut create = json!({"x": 10, "y": 10, "size": 12, "text": text, "justify": "right"});
+        create.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "list": list})).unwrap();
+        let mut set = json!({"ids": [id]});
+        set.as_object_mut().unwrap().extend(format.as_object().unwrap().clone());
+        if set != json!({"ids": [id]}) {
+            s.execute("text.setFormat", &set).unwrap();
+        }
+        assert_eq!(text_at(&s, id).para_at(0).justify, vectorcraft_doc::Justify::Right, "{case}");
+        assert!(marker_count(&s, id) > 0, "{case}: a list");
+        let before = drawn_glyphs(&s, id);
+        let reply = s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), converted, "{case}");
+        assert_eq!(drawn_glyphs(&s, id), before, "{case}: every glyph is drawn where it was");
+        assert_eq!(tab_stops(&s, id, 0).len(), stops, "{case}: tab stops");
+        let first_paragraph = |text: &str| text.lines().next().unwrap().len();
+        let marker = first_paragraph(&converted) - first_paragraph(text);
+        assert_eq!(reply["inserted"][0], json!({"id": id, "at": 0, "length": marker}), "{case}");
+        assert_eq!(marker_count(&s, id), 0, "{case}: the list is off");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), text, "{case}: one undo step");
+        assert_eq!(drawn_glyphs(&s, id), before, "{case}: undone");
+    }
+}
+
+#[test]
+fn convert_to_text_measures_letter_spacing_past_leading_format_controls() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let text = format!("{}One", "\u{200e}".repeat(16));
+    let create = json!({"x": 10, "y": 10, "size": 12, "text": text, "justify": "right", "area": {"width": 250, "height": 250}});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "letterSpacing": [0, 20, 50]})).unwrap();
+    let before = drawn_glyphs(&s, id);
+    s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+    assert_eq!(text_at(&s, id).plain_text(), format!("\u{2022}\u{a0}{text}"));
+    assert_eq!(drawn_glyphs(&s, id), before);
+}
+
+/// Right-to-left paragraphs of area type aligned Right keep the tab after their markers, in vertical
+/// type and past the end of the frame too: a tab there takes no text to the left edge.
+#[test]
+fn convert_to_text_keeps_the_tab_of_right_to_left_area_type_aligned_right() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    for (vertical, width, height, lines) in [(false, 200, 200, 2), (false, 200, 20, 1), (true, 200, 200, 2)] {
+        let create = json!({"x": 10, "y": 10, "size": 12, "text": "שלום\nעולם", "justify": "right", "vertical": vertical, "area": {"width": width, "height": height}});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "list": "number"})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text_at(&s, id));
+        assert_eq!(lay.lines.len(), lines, "vertical {vertical}, {height} pt high");
+        s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), "1.\tשלום\n2.\tעולם", "vertical {vertical}, {height} pt high");
+    }
+}
+
+/// With Fractional Widths off, no-break spaces can't be as wide as a marker's tab of a fraction of a
+/// point: the text stays and the marker moves right by less than a point.
+#[test]
+fn convert_to_text_with_whole_point_widths_fits_the_marker_in_its_tab() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    // One space takes at most 10 em: the last two take two spaces, which together are an odd and an
+    // even number of points wide.
+    for (indent, spaces) in [(80.4, 1), (151.4, 2), (152.4, 2)] {
+        let create = json!({"x": 10, "y": 10, "size": 10.5, "text": "One", "justify": "right", "area": {"width": 250, "height": 250}});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": indent, "firstLineIndent": -indent})).unwrap();
+        s.execute("type.fractionalWidths", &json!({"ids": [id], "on": false})).unwrap();
+        assert!(!text_at(&s, id).fractional_widths);
+        let before = drawn_glyphs(&s, id);
+        s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), format!("\u{2022}{}One", "\u{a0}".repeat(spaces)));
+        let after = drawn_glyphs(&s, id);
+        assert_eq!((after.len(), &after[1..]), (4, &before[1..]), "{indent}: the text stays");
+        let moved = after[0].1 - before[0].1;
+        assert!((1..1000).contains(&moved), "{indent}: the marker moves by {moved} thousandths of a point");
+    }
+}
+
+#[test]
+fn convert_to_text_searches_for_the_last_spaces_rounded_width() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let family = "List Separator Test";
+    let info = FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: "ListSeparatorTest-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(0.0, 0.0, 400.0, 500.0), 0.1);
+    let mut glyphs = ['\u{2022}', 'O', 'n', 'e'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).to_vec();
+    glyphs.extend([' ', '\u{a0}'].map(|ch| FileGlyph { ch, outline: Default::default(), advance: 250.0 }));
+    assert_eq!(FontDb::global().add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    // The 105.4 pt tab takes a 52 pt and a 53 pt space. A lone space can also round past its
+    // target: the 3.4 pt tab needs a 3 pt space.
+    for (size, indent, spaces) in [(10.096, 110.4, 2), (1.001, 4.4, 1)] {
+        let create =
+            json!({"x": 10, "y": 10, "font": family, "size": size, "text": "One", "justify": "right", "area": {"width": 250, "height": 250}});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": indent, "firstLineIndent": -indent})).unwrap();
+        s.execute("type.fractionalWidths", &json!({"ids": [id], "on": false})).unwrap();
+        let before = drawn_glyphs(&s, id);
+        s.execute("text.convertListToText", &json!({"ids": [id]})).unwrap();
+        assert_eq!(text_at(&s, id).plain_text(), format!("\u{2022}{}One", "\u{a0}".repeat(spaces)));
+        let after = drawn_glyphs(&s, id);
+        assert_eq!(&after[1..], &before[1..]);
+        let moved = after[0].1 - before[0].1;
+        assert!((0..1000).contains(&moved), "{size} pt: the marker moved {moved} thousandths of a point");
+    }
+}
+
 /// Convert to Text of a list whose markers are aligned right writes the same characters as for
 /// a list aligned left, the marker and then a tab, and gives the paragraphs the same tab stops:
 /// the text after the tab stays where it was, and the marker moves to the first line's start,

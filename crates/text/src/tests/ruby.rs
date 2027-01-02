@@ -253,6 +253,38 @@ fn ruby_moves_the_lines_after_it_down() {
     assert!(lay.lines[0].baseline > plain.lines[0].baseline + 2.0, "{} vs {}", lay.lines[0].baseline, plain.lines[0].baseline);
 }
 
+/// Ruby makes room in its own row or column: the lines of the cells after it stay where they are
+/// without ruby, and ruby there moves them by its own growth alone.
+#[test]
+fn ruby_moves_only_the_lines_of_its_own_cell() {
+    for (rows, columns, width, height) in [(1, 2, 200.0, 60.0), (2, 1, 90.0, 140.0)] {
+        let baselines = |ruby: &[usize]| {
+            let mut t = TextObject::point(Point::ZERO, "漢字\n漢字\n漢字\n漢字", style(20.0));
+            t.set_new_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, width, height).to_path(0.1)));
+            (t.area.rows, t.area.columns, t.area.gutter) = (rows, columns, 20.0);
+            // Each paragraph takes 7 bytes with its break.
+            t.ruby = ruby.iter().map(|line| RubySpan::new(line * 7, line * 7 + 6, "かんじ")).collect();
+            let lay = layout(db(), &t);
+            assert_eq!(lay.lines.iter().map(|l| l.region).collect::<Vec<_>>(), [0, 0, 1, 1], "{rows} × {columns}: two lines in each cell");
+            lay.lines.iter().map(|l| l.baseline).collect::<Vec<_>>()
+        };
+        let plain = baselines(&[]);
+        let moved = |ruby: &[usize]| baselines(ruby).iter().zip(&plain).map(|(with, without)| with - without).collect::<Vec<_>>();
+        let growth = moved(&[0])[0];
+        assert!(growth > 2.0, "{rows} × {columns}: the ruby needs room: {growth}");
+        let cases: [(&[usize], [f64; 4]); 4] =
+            [(&[0], [1.0, 1.0, 0.0, 0.0]), (&[1], [0.0, 1.0, 0.0, 0.0]), (&[2], [0.0, 0.0, 1.0, 1.0]), (&[0, 1, 2], [1.0, 2.0, 1.0, 1.0])];
+        for (ruby, expected) in cases {
+            for (line, (by, times)) in moved(ruby).iter().zip(expected).enumerate() {
+                assert!(
+                    (by - times * growth).abs() < 1e-6,
+                    "{rows} × {columns}, ruby over {ruby:?}: line {line} moved by {by}, not {times} × {growth}"
+                );
+            }
+        }
+    }
+}
+
 fn plain_text_with(frame: TextKind) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "漢字", style(20.0));
     t.kind = frame;

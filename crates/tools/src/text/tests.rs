@@ -1906,6 +1906,36 @@ fn hebrew_typing_and_visual_arrows_keep_logical_text() {
     assert_eq!(t.plain_text(), "שלום");
 }
 
+/// On a path that runs to the left, the Left and Right arrows follow the path, in vertical type and
+/// with right-to-left text too, and an arrow that ends a selection goes to its end on that side.
+#[test]
+fn arrows_follow_a_path_that_runs_to_the_left() {
+    let latin = [
+        (ToolKey::Right, (1, 1), 2),
+        (ToolKey::Left, (2, 2), 1),
+        (ToolKey::Right, (1, 3), 3),
+        (ToolKey::Left, (1, 3), 1),
+        (ToolKey::Right, (3, 1), 3),
+    ];
+    // The Hebrew takes bytes 5 to 13, two for each letter, and runs back along the path.
+    let hebrew = [(ToolKey::Right, (7, 7), 5), (ToolKey::Left, (5, 5), 7), (ToolKey::Right, (5, 9), 5), (ToolKey::Left, (5, 9), 9)];
+    let mixed = [&latin[..], &hebrew[..]].concat();
+    for (s, vertical, cases) in [("abcd", false, latin.to_vec()), ("abcd", true, latin.to_vec()), ("abcd שלום", false, mixed)] {
+        let (mut d, id) = doc_with_text(s);
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+        t.vertical = vertical;
+        let path = craft_geom::Line::new((400.0, 0.0), (0.0, 0.0)).to_path(0.1);
+        t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        for (arrow, from, to) in cases {
+            (tool.anchor, tool.caret) = from;
+            key(&mut tool, &d, arrow, Mods::default());
+            assert_eq!((tool.anchor, tool.caret), (to, to), "{s:?}, vertical {vertical}: {arrow:?} from {from:?}");
+        }
+    }
+}
+
 /// View › Snap to Glyph: new point type placed near live text snaps to its baseline.
 #[test]
 fn snap_to_glyph_lines_up_new_point_type_with_a_baseline() {
