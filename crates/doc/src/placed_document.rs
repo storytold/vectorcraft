@@ -6355,14 +6355,14 @@ pub(crate) mod tests {
                 });
                 assert_eq!(origins, [(columns[0], 25.0), (columns[1], 25.0), (columns[0], 42.0), (columns[1], 42.0)]);
 
-                // Art to measure asks for the room of the copies, and keeps a grid that gets none.
+                // Art to measure asks for the room of the copies, and keeps a grid that gets none for them.
                 let n = Node::new(NodeId(60), NodeKind::PlacedDocument(Box::new(placed.clone())));
                 let asked = Cell::new(0);
                 for room in [true, false] {
                     asked.set(0);
                     let copies = |count: usize| {
                         asked.set(asked.get() + count);
-                        room
+                        room || count == 0
                     };
                     let art = placed.art_placed_by(&n, Some(&host), hook, &copies);
                     let kept = matches!(art[0].children().unwrap()[1].kind, NodeKind::Repeat(_));
