@@ -300,13 +300,14 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
 }
 
 /// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
-/// it whose name starts as `path` does. A hard or symbolic link to `file` with such a name counts too.
+/// it whose name starts as `path` does. A hard or symbolic link to `file` with such a name counts too. Names in other
+/// letter cases are equal here, since they can name one file.
 fn export_writes(path: &str, several: bool, file: &str) -> bool {
     if file == path || fileio::same_file(file, path) {
         return true;
     }
-    let stem = std::path::Path::new(path).with_extension("");
-    let named = |file: &str| file.starts_with(&*stem.to_string_lossy());
+    let stem = std::path::Path::new(path).with_extension("").to_string_lossy().to_lowercase();
+    let named = |file: &str| file.to_lowercase().starts_with(&stem);
     several && (named(file) || OwnFile::now(file).is_some_and(|own| own.links_beside([path]).iter().any(|link| named(link))))
 }
 
@@ -441,7 +442,8 @@ mod tests {
     }
 
     /// An export of several files can write the document's file through a hard link that has the name of one of them.
-    /// A link with another name and an export of one file leave it alone.
+    /// The letter case of the link's name does not matter. A link with another name and an export of one file leave it
+    /// alone.
     #[test]
     fn an_export_of_several_files_can_write_the_document_through_a_link_beside_it() {
         let folder = vectorcraft_testkit::TempDir::new("own-target-companion");
@@ -454,7 +456,7 @@ mod tests {
         assert!(!replaces(&app, true), "no link");
         std::fs::hard_link(at("own.svg"), at("other.png")).unwrap();
         assert!(!replaces(&app, true), "a link that no file of the export is named as");
-        std::fs::hard_link(at("own.svg"), at("sheet-2.png")).unwrap();
+        std::fs::hard_link(at("own.svg"), at("Sheet-2.png")).unwrap();
         assert!(replaces(&app, true), "a link named as a file of the export");
         assert!(!replaces(&app, false), "an export of one file");
     }

@@ -373,7 +373,9 @@ fn shape_number_edits(
                 held.take().filter(|snapshot| restores && holds_gesture(app, snapshot))
             }
             EditEvent::Update { id, value: None, .. } | EditEvent::Commit { id, after: None, .. } => {
-                held.clone().filter(|snapshot| snapshot.id == *id && holds_gesture(app, snapshot))
+                // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
+                let settled = app.settled_previews.contains(id);
+                held.clone().filter(|snapshot| !settled && snapshot.id == *id && holds_gesture(app, snapshot))
             }
             _ => None,
         };
@@ -678,9 +680,48 @@ fn icon_for_shape(id: &str, tools: ToolIcons) -> &'static str {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
+    use craft::ui::contract::Role;
     use craft::ui::primitives::has_icon;
+    use egui::{Key, Modifiers, vec2};
+    use serde_json::json;
 
     use super::{ToolIcons, icon_for_shape};
+    use crate::VectorcraftApp;
+    use crate::tests::panel_harness::Panel;
+
+    /// Another edit keeps a count typed for the Star tool's selected star as an undo step. Clearing the field after that
+    /// changes neither the star nor the tool's options.
+    #[test]
+    fn a_blank_shape_field_keeps_what_another_edit_settled() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        app.run("tool.select", json!({"tool": "star"})).unwrap();
+        let star = json!({"cx": 100, "cy": 100, "radius1": 50, "radius2": 25, "points": 5});
+        let id = app.run("shape.star", star).unwrap()["id"].clone();
+        app.run("select.set", json!({ "ids": [id] })).unwrap();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            (app.session.tool_options_of("star"), st.doc.node(st.selection.objects[0]).unwrap().clone(), st.history.undo.len())
+        };
+
+        let mut panel = Panel::new(app, crate::toolbar::control_bar_options);
+        panel.room(vec2(2200.0, 200.0));
+        panel.frame();
+        let before = state(&panel);
+        panel.click_role("Points", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        crate::edits::settle_other_preview(&mut panel.app(), None);
+        let settled = state(&panel);
+        assert_eq!(settled.2, before.2 + 1, "the typed count is a step");
+        assert!(settled.0 != before.0, "the tool has the typed count");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(state(&panel) == settled, "the cleared field changes nothing more");
+    }
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
     /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show
