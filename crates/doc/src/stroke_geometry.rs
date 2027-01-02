@@ -53,7 +53,7 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_in_inks, written_slices_placed};
-pub use kept_region::{kept_region, regions_made};
+pub use kept_region::{RegionAdder, RegionsAhead, kept_region, regions_made};
 pub(crate) use outline::{
     Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, ends_at_side, fill_edges, flattened_starts, flattens_to_a_line, paints_near,
     probe_on_side, segment_meets_outline,

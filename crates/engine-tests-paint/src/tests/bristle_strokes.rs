@@ -7,6 +7,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::shaper::SOURCES;
 use vectorcraft_doc::{Appearance, Document, GraphDesign, Node, NodeId, NodeKind, OpacityMask, PatternDef, PatternEdit, Symbol};
+use vectorcraft_engine_test_support::document_copy as document;
 
 use crate::cmd::bristle_strokes::{LIMIT, WARNING, warning};
 use crate::*;
@@ -33,11 +34,6 @@ fn at_limit() -> (Document, Vec<NodeId>) {
     let doc = document(&s);
     assert_eq!(warning(&doc), None);
     (doc, ids)
-}
-
-/// A copy of the open document, to change.
-fn document(s: &Session) -> Document {
-    Document::clone(&s.doc().unwrap().doc)
 }
 
 /// A copy of the object `id` with a new id.

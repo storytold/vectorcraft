@@ -5015,6 +5015,7 @@ fn expand_appearance_of(
 mod graphics;
 mod offsets;
 
+pub(crate) use offsets::Around;
 pub use offsets::OffsetRun;
 
 #[cfg(test)]

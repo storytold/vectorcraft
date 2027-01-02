@@ -101,6 +101,7 @@ pub mod plugin_data;
 pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
+pub mod processors;
 pub mod profiles;
 pub mod pucker_bloat;
 pub mod puppet;

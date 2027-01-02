@@ -42,9 +42,11 @@ use super::{
     number_in, switch_or, text_param,
 };
 
+mod ahead;
 mod operands;
 mod trap;
 
+use ahead::Ahead;
 #[cfg(test)]
 pub(crate) use operands::shape_count;
 use operands::{Graphics, Operands};
@@ -3016,7 +3018,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // The offsets are worked out together; the nodes are made here, in selection order, so
         // the ids, the stacking and the first error are those of one path after another.
-        let (offsets, _) = ordered_map(&sources, offset_threads(), offset, std::result::Result::is_err);
+        let (offsets, _) = ordered_map(&sources, vectorcraft_render::usable_threads(), offset, std::result::Result::is_err);
         let mut offsets = offsets.into_iter();
         let (mut out, mut above) = (vec![], vec![]);
         for (target, plan) in plans {
@@ -3040,18 +3042,6 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out)
     })?;
     Ok(ids_json(&ids))
-}
-
-/// The threads [`offset_path`] works on: the logical CPUs, or one on the web.
-fn offset_threads() -> usize {
-    #[cfg(target_arch = "wasm32")]
-    {
-        1
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    }
 }
 
 /// `f` of each of `items`, in their order. The items are split into runs whose sizes differ by
@@ -3342,13 +3332,8 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &
         let (keeps, stroked) = paint_before_outlining(d, roots, stays)?;
         *left = stroked;
         let brushes = vectorcraft_brush::library(d);
-        let mut new_sel = vec![];
-        let mut changed = 0;
-        for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root, &mut |d, l| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l)))?;
-            new_sel.push(id);
-            changed += n;
-        }
+        let mut stays = |d: &Document, l: &Node| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l));
+        let (new_sel, changed) = Ahead::new(d, &brushes, roots, &keeps).outline(d, roots, &mut stays)?;
         super::dimension::put_back(d, lifted);
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);

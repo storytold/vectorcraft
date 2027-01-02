@@ -9,6 +9,10 @@
 //!   exceeds the union limit retries with its lobes.
 
 use std::cell::{LazyCell, RefCell};
+#[cfg(not(target_arch = "wasm32"))]
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::image_quad::max_stretch;
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
@@ -19,6 +23,8 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_
 use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape, Vec2};
 
 use super::expand::expand_lobes;
+#[cfg(not(target_arch = "wasm32"))]
+use super::kept_region::RegionLookup;
 use super::kept_region::kept_region;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
@@ -1146,29 +1152,58 @@ pub(super) fn bounds(subpaths: &[SubPath]) -> Option<Rect> {
 fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U, TooComplex> + Sync) -> Result<Vec<U>, TooComplex> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        if threads > 1 && items.len() > 1 {
-            let f = &f;
-            let per = items.len().div_ceil(threads);
-            return std::thread::scope(|s| {
-                // A run whose thread does not start is done on this thread.
-                let runs: Vec<_> = items
-                    .chunks(per)
-                    .map(|run| (run, std::thread::Builder::new().spawn_scoped(s, move || run.iter().map(f).collect::<Result<Vec<U>, _>>()).ok()))
-                    .collect();
-                // Join every started thread even when an earlier run failed.
-                let results: Vec<_> = runs
-                    .into_iter()
-                    .map(|(run, thread)| match thread {
-                        Some(t) => t.join().map_err(|_| TooComplex)?,
-                        None => run.iter().map(f).collect(),
-                    })
-                    .collect();
-                Ok(results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
-            });
-        }
+        let lookup = RegionLookup::capture();
+        let available = crate::processors::usable_threads();
+        let results = each_shared(items, &f, &lookup, || lookup.threads(available));
+        lookup.count_made();
+        results
     }
-    items.iter().map(f).collect()
+    #[cfg(target_arch = "wasm32")]
+    {
+        items.iter().map(f).collect()
+    }
+}
+
+/// `f` of each of `items`, in order, on this thread and on others that `lookup` prepares. `threads` gives how
+/// many threads may work now. It is asked again after each item that this thread has done, so more threads
+/// join when the number grows. A panic in `f` fails the whole list like an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn each_shared<T: Sync, U: Send>(
+    items: &[T],
+    f: &(impl Fn(&T) -> Result<U, TooComplex> + Sync),
+    lookup: &RegionLookup,
+    threads: impl Fn() -> usize,
+) -> Result<Vec<U>, TooComplex> {
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    // What `f` makes of the next item, with the index of the item. None are left after a failure.
+    let take = || {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let item = items.get(i).filter(|_| !failed.load(Ordering::Relaxed))?;
+        let result = catch_unwind(AssertUnwindSafe(|| f(item))).unwrap_or(Err(TooComplex));
+        if result.is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        Some(result.map(|result| (i, result)))
+    };
+    let mut results = std::thread::scope(|scope| -> Result<Vec<(usize, U)>, TooComplex> {
+        let (mut helpers, mut done) = (vec![], vec![]);
+        loop {
+            while helpers.len() + 1 < threads().min(items.len()) && next.load(Ordering::Relaxed) + 1 < items.len() {
+                let work = || lookup.run(|| std::iter::from_fn(take).collect::<Result<Vec<_>, _>>());
+                // Where no more threads start, the ones that did do the rest.
+                let Ok(helper) = std::thread::Builder::new().spawn_scoped(scope, work) else { break };
+                helpers.push(helper);
+            }
+            let Some(result) = take() else { break };
+            done.push(result?);
+        }
+        for helper in helpers {
+            done.extend(helper.join().map_err(|_| TooComplex)??);
+        }
+        Ok(done)
+    })?;
+    results.sort_unstable_by_key(|(i, _)| *i);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 #[cfg(test)]
