@@ -85,12 +85,15 @@ fn inked_and_hatched(s: &mut Session, vary_strokes: bool) {
     }
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art).flat_map(|n| &mut Arc::make_mut(n).appearance.items);
-    for item in d.graphic_styles.iter_mut().flat_map(|g| &mut g.appearance.items).chain(tiles) {
-        if let AppearanceItem::Stroke(stroke) = item
-            && stroke.brush.is_some()
-        {
-            stroke.brush_options.insert("variation".into(), json!([0.0, 0.0, 14.0]));
-        }
+    d.graphic_styles.iter_mut().flat_map(|g| &mut g.appearance.items).chain(tiles).for_each(vary_size);
+}
+
+/// Give a stroke with a brush own brush settings that vary the size at random.
+fn vary_size(item: &mut AppearanceItem) {
+    if let AppearanceItem::Stroke(stroke) = item
+        && stroke.brush.is_some()
+    {
+        stroke.brush_options.insert("variation".into(), json!([0.0, 0.0, 14.0]));
     }
 }
 
@@ -243,7 +246,7 @@ fn a_renamed_library_brush_keeps_its_random_variation() {
 
 /// Where several brushes of the document match a library brush, a style uses one with the same random variation, also
 /// when the brush of the same name varies from another name. Strokes whose values are fixed use the brush of the same
-/// name, or else the first match.
+/// name, or else the first match, also when a style of the library that is not added draws with the brush at random.
 #[test]
 fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     let names = |s: &Session| vectorcraft_brush::library(doc(s)).into_iter().map(|b| b.name).collect::<Vec<_>>();
@@ -252,7 +255,10 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
         let mut source = session();
         new_nib(&mut source, "Nib", 28.0);
         inked_and_hatched(&mut source, random == "strokes");
-        let data = saved(&mut source, &["Inked", "Hatched"]);
+        brushed_style(&mut source, "Rough", "Nib");
+        let d = Arc::make_mut(&mut source.doc_mut().unwrap().doc);
+        d.graphic_styles.iter_mut().filter(|g| g.name == "Rough").flat_map(|g| &mut g.appearance.items).for_each(vary_size);
+        let data = saved(&mut source, &["Inked", "Hatched", "Rough"]);
 
         let mut target = session();
         for name in [first, "Quill", "Marker"] {
@@ -263,7 +269,7 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
         vectorcraft_brush::set_seed_name(target_doc, "Quill", "Nib");
         let had = names(&target);
         let library = loaded(&mut target, &data);
-        run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+        run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Inked", "Hatched"]}));
         let used = if random == "nothing" { first } else { "Quill" };
         assert_eq!(style_brush(&target, "Inked").as_deref(), Some(used), "random: {random}, beside {first}");
         assert_eq!(tile_brush(&target, "Hatched").1.as_deref(), Some(used), "random: {random}, beside {first}");

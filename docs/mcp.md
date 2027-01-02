@@ -14741,7 +14741,7 @@ document already has under any name is used as it is, with the random placement 
 has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the
 same name when none has it. A style or pattern of the document that uses another of these brushes is then a different
 one, so the library's comes in beside it. Strokes whose brush values are all fixed have no random placement to compare. A
-brush that the library draws only such strokes with is the document's one of the same name, or its first when none has that
+brush that the added styles draw only such strokes with is the document's one of the same name, or its first when none has that
 name. An incoming brush gets a number when its name belongs to a different brush or is referenced
 by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even

@@ -383,7 +383,7 @@ type PlacedStyles = Vec<(String, bool)>;
 /// style or a brush was added, and the warning when type in the patterns added keeps its wrap shapes.
 fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, bool, Option<&'static str>)> {
     let d = &s.doc()?.doc;
-    let mut brushes = Brushes::new(d, lib);
+    let mut brushes = Brushes::new(d, lib, picked);
     let (existing, renamed) = loop {
         let previous = brushes.count();
         let existing: Vec<_> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
@@ -670,12 +670,12 @@ mod tests {
         let wanted = style("Letters");
         let have = style("Measured");
         let mut lib = StyleLibrary { patterns: vec![pattern], ..Default::default() };
-        let brushes = Brushes::new(&d, &lib);
+        let brushes = Brushes::new(&d, &lib, &[]);
         assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Measured"));
         assert!(matches_plain_style(&d, &lib, &brushes, &have, &wanted));
 
         lib.patterns[0].art = vec![text(30, "Bye", false)];
-        let brushes = Brushes::new(&d, &lib);
+        let brushes = Brushes::new(&d, &lib, &[]);
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none());
         assert!(!matches_plain_style(&d, &lib, &brushes, &have, &wanted));
     }
@@ -760,7 +760,7 @@ mod tests {
         let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
         let lib = style_libs::read(&style_libs::write(&lib), "Mine").unwrap();
         assert_eq!(lib.patterns[0].art[0].clipping_path_index(), Some(0), "first in the file");
-        let brushes = Brushes::new(&d, &lib);
+        let brushes = Brushes::new(&d, &lib, &[]);
         assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
         d.patterns[0].art = vec![clip(0)];
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
@@ -792,7 +792,7 @@ mod tests {
         let different = d.reid(&clip);
         for (copy, matches) in [(different, false), (same, true)] {
             d.patterns = vec![PatternDef { art: vec![Arc::new(copy)], ..wanted.clone() }];
-            let brushes = Brushes::new(&d, &lib);
+            let brushes = Brushes::new(&d, &lib, &[]);
             assert_eq!(matching_pattern(&d, wanted, &brushes).is_some(), matches);
             assert_eq!(super::same_tile(&d, &d.patterns[0], wanted, &brushes), matches);
         }
@@ -844,7 +844,7 @@ mod tests {
             // The same ids, and other ids with the clipping path in another place.
             for (base, clip_first) in [(0, false), (100, true)] {
                 let lib = StyleLibrary { patterns: vec![tile(base, clip_first, apart, opacity)], ..Default::default() };
-                let brushes = Brushes::new(&d, &lib);
+                let brushes = Brushes::new(&d, &lib, &[]);
                 let found = matching_pattern(&d, &lib.patterns[0], &brushes).is_some();
                 let kept = super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes);
                 assert_eq!((found, kept), (same, same), "apart: {apart}, opacity: {opacity}, base: {base}");
@@ -871,7 +871,7 @@ mod tests {
         let mut d = Document::new(100.0, 100.0);
         d.patterns = vec![tile(1.0)];
         let lib = StyleLibrary { patterns: vec![tile(1.0), tile(0.5)], ..Default::default() };
-        let brushes = Brushes::new(&d, &lib);
+        let brushes = Brushes::new(&d, &lib, &[]);
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_some());
         assert!(super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes));
         assert!(!super::same_tile(&d, &d.patterns[0], &lib.patterns[1], &brushes));

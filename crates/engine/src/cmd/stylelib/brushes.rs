@@ -78,9 +78,9 @@ fn used(lib: &StyleLibrary) -> HashSet<&str> {
     lib.styles.iter().flat_map(|g| g.brushes_with_tiles(&lib.patterns)).collect()
 }
 
-/// The names of those of `brushes` that a stroke of `lib`'s styles or pattern tiles draws with a random variation
-/// ([`Brush::varies_on`]).
-fn varying(lib: &StyleLibrary, brushes: &[Brush]) -> HashSet<String> {
+/// The names of those of `brushes` that a stroke of `lib`'s styles `picked`, or of the tiles of the patterns they paint
+/// with, draws with a random variation ([`Brush::varies_on`]).
+fn varying(lib: &StyleLibrary, picked: &[&GraphicStyle], brushes: &[Brush]) -> HashSet<String> {
     let mut names = HashSet::new();
     if brushes.is_empty() {
         return names;
@@ -90,7 +90,7 @@ fn varying(lib: &StyleLibrary, brushes: &[Brush]) -> HashSet<String> {
             names.insert(name.to_string());
         }
     };
-    for item in lib.styles.iter().flat_map(|g| &g.appearance.items) {
+    for item in picked.iter().flat_map(|g| &g.appearance.items) {
         if let AppearanceItem::Stroke(stroke) = item
             && stroke.brush_placement.is_none()
             && let Some(name) = stroke.brush.as_deref()
@@ -98,7 +98,8 @@ fn varying(lib: &StyleLibrary, brushes: &[Brush]) -> HashSet<String> {
             add(stroke, name);
         }
     }
-    for art in lib.patterns.iter().flat_map(|p| &p.art) {
+    let painted: HashSet<&str> = picked.iter().flat_map(|g| g.patterns()).collect();
+    for art in lib.patterns.iter().filter(|p| painted.contains(p.name.as_str())).flat_map(|p| &p.art) {
         art_brush_strokes(art, false, &mut add);
     }
     names
@@ -167,7 +168,7 @@ pub(super) struct Brushes {
     seeds: Vec<String>,
     /// The library's [`StyleLibrary::brush_seed_names`].
     lib_seeds: BTreeMap<String, String>,
-    /// The library's brushes that its strokes draw with a random variation ([`varying`]).
+    /// The library's brushes that the styles to add draw with a random variation ([`varying`]).
     varying: HashSet<String>,
     /// The names of the document's stored brushes, those that can't be read included
     /// ([`brush::stored_names`]).
@@ -184,8 +185,8 @@ pub(super) struct Brushes {
 }
 
 impl Brushes {
-    /// The brushes of `lib` and `d` (none are read when the library holds none).
-    pub(super) fn new(d: &Document, lib: &StyleLibrary) -> Self {
+    /// The brushes of `lib` and `d` (none are read when the library holds none), to add `lib`'s styles `picked`.
+    pub(super) fn new(d: &Document, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Self {
         let theirs = if lib.brushes.is_empty() { vec![] } else { read(lib) };
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
         let seeds = ours.iter().map(|b| brush::seed_name(d, &b.name).to_string()).collect();
@@ -195,7 +196,7 @@ impl Brushes {
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
         let lib_seeds = lib.brush_seed_names.clone();
-        let varying = varying(lib, &theirs);
+        let varying = varying(lib, picked, &theirs);
         Self { theirs, ours, had, seeds, lib_seeds, varying, stored, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
@@ -277,7 +278,7 @@ impl Brushes {
     }
 
     /// The name of the document's brush that library brush `def` matches: the one of the same name
-    /// when that matches, else the first that does. For a brush that the library's strokes draw with a random
+    /// when that matches, else the first that does. For a brush that the styles to add draw with a random
     /// variation, those whose variation starts from the same name as that of `def` come before the others.
     fn ours_for(&self, def: &Brush) -> Option<String> {
         let varies = self.varying.contains(&def.name);
