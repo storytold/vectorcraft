@@ -1305,8 +1305,8 @@ mod tests {
         app().run("plugin.remove", json!({"id": id})).unwrap();
     }
 
-    /// OK applies a plug-in effect without a changed value of a parameter that the plug-in no longer declares, when it
-    /// was replaced while the dialog was open.
+    /// When a plug-in is replaced while its effect dialog is open, OK applies the effect without a changed value of a
+    /// parameter that the new plug-in does not declare.
     #[test]
     fn ok_leaves_out_a_changed_value_that_a_replaced_plugin_no_longer_takes() {
         use vectorcraft_plugins::wat as tpl;
