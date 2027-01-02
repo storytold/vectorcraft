@@ -1286,6 +1286,12 @@ Pushes to `main`, the scheduled runs, the release branches and the runs started 
 for a label. A new workflow that builds or tests pull requests calls `.github/workflows/start-ci.yml` in a job named
 `start`, and its other jobs need that job. `packaging/check-app-specific.sh` fails when one does not.
 
+The first build job of `windows-tests.yml` starts from the newest build of an earlier run on `main`, or on the same
+branch outside pull requests, and compiles this repository's crates again (`.github/scripts/earlier_build.py`). GitHub
+keeps a build of `main` for two days and one of another branch for one day. The daily run always builds everything. So
+does a run that finds no build, or one made with another compiler or Windows SDK; the step `Start from the earlier
+build` shows a warning with the reason when it refuses a build.
+
 ### Light tests
 
 The light tests are the tests of the crates that a pull request changes, on its head merged with the newest base. A
