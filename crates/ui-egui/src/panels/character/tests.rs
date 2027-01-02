@@ -3426,8 +3426,7 @@ fn an_unfinished_font_size_stays_when_typing_is_kept() {
 
 /// How many undo and redo steps the document has.
 fn history_depth(app: &VectorcraftApp) -> (usize, usize) {
-    let history = &app.session.active().unwrap().history;
-    (history.undo.len(), history.redo.len())
+    (undo_steps(app), app.session.active().unwrap().history.redo.len())
 }
 
 /// Replaces what the focused number field holds with `text`, or with nothing.
