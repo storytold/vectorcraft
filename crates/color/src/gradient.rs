@@ -1352,20 +1352,25 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 impl GradientGeom {
     /// The aspect ratios an edit of a gradient or a plug-in may set, by size (a conic's may be negative).
     /// A transform can take a placement's aspect past them, and a gradient that is given whole keeps the
-    /// one it has, within [`Self::DRAWN_ASPECT_RANGE`].
+    /// one it has, within [`Self::clamp_drawn_aspect`].
     pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
 
     /// The aspect ratios, by size, whose extent is drawn from finite numbers and is not flat.
     pub const DRAWN_ASPECT_RANGE: std::ops::RangeInclusive<f64> = 1e-12..=1e12;
+
+    /// The aspect ratios with which the circle of a radial gradient is squashed ([`Self::radial_squash`]). The
+    /// single-precision numbers of a PDF file and of the canvas still hold such a squash at any angle.
+    pub const SQUASH_RANGE: std::ops::RangeInclusive<f64> = 1e-3..=1e4;
 
     /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.
     pub fn clamp_aspect(a: f64) -> f64 {
         Self::hold_aspect(a, &Self::ASPECT_RANGE)
     }
 
-    /// Aspect `a` with its size held to [`Self::DRAWN_ASPECT_RANGE`] and its sign kept.
-    pub fn clamp_drawn_aspect(a: f64) -> f64 {
-        Self::hold_aspect(a, &Self::DRAWN_ASPECT_RANGE)
+    /// Aspect `a` with its size held to the ratios that a gradient of `kind` is drawn with and its sign kept: to
+    /// [`Self::SQUASH_RANGE`] for a radial one and to [`Self::DRAWN_ASPECT_RANGE`] for the others.
+    pub fn clamp_drawn_aspect(kind: GradientKind, a: f64) -> f64 {
+        Self::hold_aspect(a, if kind == GradientKind::Radial { &Self::SQUASH_RANGE } else { &Self::DRAWN_ASPECT_RANGE })
     }
 
     /// Aspect `a` with its size held to `range` and its sign kept.
@@ -1778,18 +1783,13 @@ impl GradientGeom {
     }
 
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
-    /// length) into its extent ellipse: by `aspect` across the vector, about the centre. An aspect above
-    /// [`Self::DRAWN_ASPECT_RANGE`], for which the gradient doesn't change across the vector on any canvas,
-    /// counts as the end of that range, so the numbers of the map stay finite.
+    /// length) into its extent ellipse: by `aspect` across the vector, about the centre. An aspect outside
+    /// [`Self::SQUASH_RANGE`] counts as the nearest end of that range.
     pub fn radial_squash(&self) -> Affine {
         let angle = (self.end - self.start).atan2();
         let c = self.start.to_vec2();
-        let across = self.aspect.max(1e-3);
-        Affine::translate(c)
-            * Affine::rotate(angle)
-            * Affine::scale_non_uniform(1.0, across.min(*Self::DRAWN_ASPECT_RANGE.end()))
-            * Affine::rotate(-angle)
-            * Affine::translate(-c)
+        let across = self.aspect.max(*Self::SQUASH_RANGE.start()).min(*Self::SQUASH_RANGE.end());
+        Affine::translate(c) * Affine::rotate(angle) * Affine::scale_non_uniform(1.0, across) * Affine::rotate(-angle) * Affine::translate(-c)
     }
 
     /// Where a radial gradient's first stop sits: its focal point, else its centre.

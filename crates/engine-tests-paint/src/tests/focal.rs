@@ -111,8 +111,11 @@ fn an_aspect_past_the_limits_of_an_edit_round_trips_through_params() {
             assert!(near(got.aspect, aspect), "{kind:?} at {aspect}, placed: {placed}: {got:?}");
         }
     }
-    // A ratio whose extent would be flat or not finite is held to the nearest one that is drawn.
-    for (kind, percent, held) in [("radial", 1e300, 1e12), ("diamond", 1e300, 1e12), ("diamond", 0.0, 1e-12), ("conic", -1e300, -1e12)] {
+    // A ratio whose extent would be flat or not finite is held to the nearest one that is drawn. The canvas squashes the
+    // circle of a radial gradient with fewer digits, so its ratios end earlier.
+    for (kind, percent, held) in
+        [("radial", 1e300, 1e4), ("radial", 1e-4, 1e-3), ("diamond", 1e300, 1e12), ("diamond", 0.0, 1e-12), ("conic", -1e300, -1e12)]
+    {
         let params = json!({"kind": kind, "aspect": percent, "start": [150, 150], "end": [250, 150]});
         s.execute("paint.setFill", &json!({"gradient": params})).unwrap();
         let got = geom(&s, id);

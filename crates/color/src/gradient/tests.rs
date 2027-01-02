@@ -1477,7 +1477,7 @@ fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
 #[test]
 fn a_radial_is_squashed_by_finite_numbers_at_any_aspect() {
     let mut geom = GradientGeom { start: Point::new(1000.0, 1000.0), end: Point::new(1100.0, 1000.0), aspect: 1.0, focal: None };
-    for (aspect, across) in [(0.0, 0.001), (0.5, 0.5), (1e9, 1e9), (1e306, 1e12), (f64::MAX, 1e12)] {
+    for (aspect, across) in [(0.0, 0.001), (0.5, 0.5), (1e3, 1e3), (1e9, 1e4), (f64::MAX, 1e4)] {
         geom.aspect = aspect;
         let squash = geom.radial_squash();
         assert!(squash.is_finite() && squash.inverse().is_finite(), "{aspect}: {squash:?}");
@@ -1485,6 +1485,26 @@ fn a_radial_is_squashed_by_finite_numbers_at_any_aspect() {
             let off = squash * (geom.start + from) - (geom.start + to);
             assert!(off.hypot() <= 1e-9 * to.hypot().max(1.0), "{aspect}: {from:?} is off by {off:?}");
         }
+    }
+}
+
+/// A radial gradient with an aspect ratio held to those it is drawn with has the same levels by its squashed circle and
+/// point by point. In single precision, as in a PDF file, the squash at an angle still has the area of its ellipse.
+#[test]
+fn a_radial_with_a_held_aspect_has_the_same_levels_by_its_squash_and_by_point() {
+    for (asked, held) in [(1e-12, 1e-3), (1e-4, 1e-3), (0.5, 0.5), (1e3, 1e3), (1e12, 1e4)] {
+        let aspect = GradientGeom::clamp_drawn_aspect(GradientKind::Radial, asked);
+        assert_eq!(aspect, held, "{asked}");
+        let geom = GradientGeom { start: Point::new(1000.0, 1000.0), end: Point::new(1070.0, 1040.0), aspect, focal: None };
+        let squash = geom.radial_squash();
+        for (turn, level) in [(0.0, 1.0), (0.8, 0.5), (2.0, 1.0), (4.0, 0.25)] {
+            let on_circle = Affine::rotate_about(turn, geom.start) * (geom.start + (geom.end - geom.start) * level);
+            let got = geom.param_at(GradientKind::Radial, squash * on_circle);
+            assert!((got - level).abs() < 1e-6, "{asked} at {turn}: {got} instead of {level}");
+        }
+        let [a, b, c, d, ..] = squash.as_coeffs().map(|n| f64::from(n as f32));
+        let area = a * d - b * c;
+        assert!((area / held - 1.0).abs() < 0.01, "{asked}: {area} in single precision instead of {held}");
     }
 }
 

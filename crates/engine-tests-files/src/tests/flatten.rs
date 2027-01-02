@@ -3202,8 +3202,13 @@ fn flattened_clip_groups_keep_the_knockout_around_them() {
             for (at, knocks_out) in [(0, group.resolve(beside)), (3, beside)] {
                 assert_eq!(color_distance(before[at + 1], before[at + 2]) <= 2, knocks_out, "{case}: {before:?}");
             }
+            let groups = |s: &Session| ids.iter().map(|&id| s.doc().unwrap().doc.node(NodeId(id)).cloned()).collect::<Vec<_>>();
+            let whole = groups(&s);
             _ = flatten(&mut s, json!({"ids": ids, "preserveAlpha": true}));
+            let flattened = whole.iter().zip(&groups(&s)).filter(|(old, new)| old.is_some() && old != new).count();
+            assert_eq!(flattened, 1 + usize::from(both), "{case}: each selected clip group is flattened");
             let after = colors_at(&s, &points);
+            assert_eq!((before.len(), after.len()), (6, 6), "{case}");
             assert!(before.iter().zip(&after).all(|(a, b)| color_distance(*a, *b) <= 8), "{case}: {before:?} became {after:?}");
         }
     }

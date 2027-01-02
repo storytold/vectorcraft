@@ -1080,7 +1080,7 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     let geom = GeomEdit::parse(g)?;
     // The aspect ratio of a whole gradient is the one it has, also past the limits of an edit, as long as
     // it can be drawn.
-    let aspect = aspect_ratio(g)?.map(|a| aspect_for(kind, GradientGeom::clamp_drawn_aspect(a))).transpose()?;
+    let aspect = aspect_ratio(g)?.map(|a| aspect_for(kind, GradientGeom::clamp_drawn_aspect(kind, a))).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
         no_focal(&geom)?;
     }
