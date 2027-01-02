@@ -534,7 +534,9 @@ mod tests {
             ("అక్షరం", "Noto Sans Telugu", true),
             ("ಅಕ್ಷರ", "Noto Sans Kannada", true),
             ("അക്ഷരം", "Noto Sans Malayalam", true),
-            ("⚕", "Noto Sans Symbols", false),
+            // The symbol face has Latin letters too, so it draws a letter with an enclosing mark whole. No face above has
+            // this mark.
+            ("a\u{20E0}", "Noto Sans Symbols", false),
             ("♞", "Noto Sans Symbols 2", false),
         ];
         let face = |family: &str| crate::CRAFT_FONTS.iter().find(|face| face.family == family && face.style == "Regular");
