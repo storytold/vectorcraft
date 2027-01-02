@@ -775,6 +775,11 @@ impl Found {
                     return Ok(bytes);
                 }
                 ProbeReads::before_read();
+                #[cfg(test)]
+                if FAILED_BUFFER_READS.get().is_some() {
+                    FAILED_BUFFER_READS.set(FAILED_BUFFER_READS.get().map(|n| n + 1));
+                    return Err(SourceError::Memory.into());
+                }
                 let bytes = read_file(&self.path).map(fileio::share_file)?;
                 if key == ProbeReads::key(self) && bytes.len() as u64 == self.size {
                     ProbeReads::keep_bytes(key, &bytes);
@@ -895,6 +900,8 @@ thread_local! {
 thread_local! {
     // Counts actual full-file reads, including the streamed hash that status checks use.
     static PROBE_READS: Cell<usize> = const { Cell::new(0) };
+    // Simulate a failed full-buffer allocation without affecting the streamed comparison.
+    static FAILED_BUFFER_READS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Within each check, update or resolve, reuse a file's fingerprint and any already-held bytes.
@@ -1397,7 +1404,21 @@ fn compare_contents(g: &Group, mut f: Found, prefer_bytes: bool) -> (Status, Opt
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    let Ok(bytes) = f.read() else { return (Status::Missing, None) };
+    let bytes = match f.read() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The early full-buffer read is only an optimization for placed documents. If it
+            // fails (e.g. an allocation), retain the streamed comparison and let the actual
+            // update report its own read error if the file is modified.
+            if g.document.is_some()
+                && keep
+                && let Some(same) = f.has_contents_of(l)
+            {
+                return (if same { Status::Ok } else { Status::Modified }, Some(f));
+            }
+            return (Status::Missing, None);
+        }
+    };
     let same = match &l.hash {
         Some(h) => *h == f.bytes_hash(&bytes),
         // Linked before links kept a hash: the image the file decodes to.
@@ -9091,6 +9112,51 @@ mod tests {
         assert_eq!(updated["updated"], json!([id.0]), "{updated}");
         let (link, _, _) = linked(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
         assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+    }
+
+    /// Failing the speculative full-buffer read must preserve the streamed comparison and
+    /// the actual update's read error rather than marking an unchanged link as missing.
+    #[test]
+    fn a_failed_early_buffer_read_still_compares_the_placed_file_on_disk() {
+        let dir = Folder::new("link-buffer-failure");
+        let path = dir.file("page.pdf");
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        assert_eq!(old.len(), new.len());
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = placed["ids"][0].as_u64().unwrap();
+        set_time(&path, 1_000_000_010, 0);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAILED_BUFFER_READS.set(None);
+            }
+        }
+        FAILED_BUFFER_READS.set(Some(0));
+        let _restore = Restore;
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let resolved = resolve(&mut doc, LinkBase::default(), true, false);
+        assert_eq!((resolved.missing.len(), resolved.modified.len(), resolved.updated.len()), (0, 0, 0));
+        let unchanged = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(unchanged, json!({"updated": [], "missing": []}));
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(2), "both routes tried the early full-buffer read");
+
+        // A changed file still reaches the actual update read, whose error must be available to
+        // the caller. Merely returning Missing from the early comparison would lose this reason.
+        write(&path, &new);
+        set_time(&path, 1_000_000_020, 0);
+        let mut unreadable = vec![];
+        let changed = update_where(&mut s, None, None, None, None, &mut unreadable).unwrap();
+        assert_eq!(changed["missing"], json!([id]));
+        assert_eq!(changed["updated"], json!([]));
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].contains(&SourceError::Memory.to_string()), "{unreadable:?}");
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(4), "comparison and actual read each failed");
     }
 
     /// Each placed page keeps its preview, but shared file bytes must not exhaust the read room.
