@@ -5429,11 +5429,26 @@ fn a_refused_filter_on_the_kept_document_restores_typing() {
     let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
     let before = labels(&s);
     let tool = s.tool_options();
-    let result = crate::cmd::plugin::settle_filter_typing(&mut s, |_| Err(EngineError::Cancelled));
+    // The next journal entry would normally drive out a quarter of the old ones.
+    // Their retention must not change if the provisional typing commit is refused.
+    use crate::journal::Journal;
+    while s.journal.len() < Journal::MAX_ENTRIES + Journal::MAX_ENTRIES / 4 {
+        s.journal.push(("select.all".into(), json!({})));
+    }
+    let journal = s.journal.clone();
+    let result = crate::cmd::plugin::settle_filter_typing(&mut s, |kept| {
+        assert!(kept.journal.len() > journal.len(), "the provisional commit appended an entry");
+        assert_eq!(kept.journal.first_kept(), journal.first_kept(), "no eviction during the provisional commit");
+        Err(EngineError::Cancelled)
+    });
     assert!(matches!(result, Err(EngineError::Cancelled)));
     assert!(s.in_interaction());
     let NodeKind::Text(text) = &node(&s, t).kind else { panic!("type") };
     assert_eq!(text.plain_text(), "AB");
     assert_eq!(labels(&s), before);
     assert_eq!(s.tool_options(), tool);
+    assert_eq!(s.journal, journal);
+    // Normal journal trimming resumes after the refused operation.
+    s.journal.push(("select.all".into(), json!({})));
+    assert!(s.journal.first_kept() > journal.first_kept());
 }

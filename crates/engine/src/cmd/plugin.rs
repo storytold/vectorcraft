@@ -797,14 +797,25 @@ impl FilterRun {
 /// journal and history if it does, before the Type tool ends typing.
 pub(crate) fn settle_filter_typing(s: &mut Session, check: impl FnOnce(&Session) -> Result<()>) -> Result<()> {
     let saved = crate::script::Savepoint::take(s, "plugin.run");
-    match super::edit::settle_interaction_checked(s, check) {
-        Ok(()) => {
+    // Settlement can append a journal entry. A refused build must not evict older
+    // entries or their take-back info before the savepoint truncates the new tail.
+    let previous = s.journal.defer_trim(true);
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::edit::settle_interaction_checked(s, check)));
+    match checked {
+        Ok(Ok(())) => {
             saved.keep(s);
+            s.journal.defer_trim(previous);
             Ok(())
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             saved.restore(s);
+            s.journal.defer_trim(previous);
             Err(error)
+        }
+        Err(panic) => {
+            saved.restore(s);
+            s.journal.defer_trim(previous);
+            std::panic::resume_unwind(panic)
         }
     }
 }
