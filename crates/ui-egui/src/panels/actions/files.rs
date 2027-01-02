@@ -499,11 +499,12 @@ pub(super) fn set_file_stem(name: &str) -> String {
 /// `ui.actionSet.save {name?, set?: index, path?}`: writes the action set named `name`, else the one
 /// at `set` (an index into the panel's sets; default: the current set), with its actions to an
 /// action set file at `path`, else a picked file named after the set (the web downloads it) →
-/// `{path}`. The panel menu passes `name`: the set is addressed by its name, which survives the
-/// wait for the file dialog. A set that [`read_set`] would refuse (larger than 8 MiB as a
-/// file, more than 1,000 actions, an action with more than 10,000 steps) is not written, nor is a set
-/// with a step that sets a folder preference to a folder ([`folder_pref_in`]), which names a folder
-/// on this computer: the error names the action and the preference.
+/// `{path}`. The panel menu passes `name`, which addresses the set wherever it is in the panel. The
+/// file holds the set as it is when the command runs, before the file dialog opens. A set that
+/// [`read_set`] would refuse (larger than 8 MiB as a file, more than 1,000 actions, an action with
+/// more than 10,000 steps) is not written, nor is a set with a step that sets a folder preference to a
+/// folder ([`folder_pref_in`]), which names a folder on this computer: the error names the action and
+/// the preference.
 pub fn save_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let sets = app.ui.actions.sets();
     let set: String = match (p.get("name"), p.get("set")) {
@@ -886,24 +887,14 @@ pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// limits and errors, and replaces every set in the panel with the file's set, which keeps its
 /// name. The set becomes current and selected, and the panel clears what named the old sets as
 /// [`super::reset`] does. When the panel already holds only a set that saves alike, shown that
-/// way, nothing changes. Omitted params (`null`) count as `{}`. Params
-/// of another type, another key or a `path` or `data` that is not a string is an error, and so is a replace
-/// while an action records or plays (also while it waits at a stop). On any error, a canceled
+/// way, nothing changes. Omitted params (`null`) count as `{}`. A `path` or `data` that is not a
+/// string is an error, and so is a replace while an action records or plays (also while it waits at
+/// a stop). On any error, a canceled
 /// pick included, nothing changes. No undo step is recorded → `{changed, set: 0, name, actions}`,
 /// with what [`load_set`] reports of left-out steps, unknown commands, and unknown function keys and colors.
 pub fn replace_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    match p {
-        Value::Null => {}
-        Value::Object(m) => {
-            if let Some(key) = m.keys().find(|k| !matches!(k.as_str(), "path" | "data")) {
-                let keys = "path, data";
-                return Err(format!("unknown parameter `{key}`; the command takes: {keys}"));
-            }
-            if let Some(key) = ["path", "data"].into_iter().find(|k| m.get(*k).is_some_and(|v| !v.is_string())) {
-                return Err(format!("`{key}` must be a string"));
-            }
-        }
-        got => return Err(format!("the params must be an object, not {got}")),
+    if let Some(key) = ["path", "data"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_string())) {
+        return Err(format!("`{key}` must be a string"));
     }
     if app.ui.recording.is_some() {
         return Err("an action is already recording".into());

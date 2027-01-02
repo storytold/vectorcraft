@@ -66,7 +66,7 @@ impl Session {
 
     /// Whether an undo group is open, the session's or a document's, which a run cannot start in.
     pub(crate) fn undo_group_open(&self) -> bool {
-        self.explicit_undo_group.is_some() || self.docs.iter().any(|d| d.undo_group.is_some())
+        self.begun_undo_group().is_some() || self.docs.iter().any(|d| d.undo_group.is_some())
     }
 
     /// Puts `event` for the shown palette `id` in line, to run in its engine once no run is going

@@ -86,6 +86,7 @@ impl ThumbSource<egui::Color32> for Request {
         Revision::of(&(self.sample.serial, self.size, self.density.to_bits(), self.ink.to_array(), crate::panels::color_key()))
     }
 
+    // test-lint: allow ignored-key a `Request` holds the one sample that the well asks it for
     fn render(&self, _: &egui::Color32, _: &ThumbRequest) -> ThumbRender {
         let (art, size, density, ink) = (self.sample.art.clone(), self.size, self.density, self.ink);
         let colors = vectorcraft_color::cms::active();

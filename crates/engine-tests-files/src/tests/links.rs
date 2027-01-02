@@ -4845,8 +4845,61 @@ fn a_file_read_ahead_of_an_update_is_not_read_again() {
     }
 }
 
+/// Given objects with `changedOnly`, `links.update` reads the files that a call without `ids` reads: the changed ones and
+/// those of images that show their preview. It makes no undo step when none of them is read.
+#[test]
+fn an_update_of_changed_files_leaves_the_unchanged_ones_given_to_it() {
+    let dir = Folder::new("update-changed-only");
+    let [changed, kept, gone] = [("changed.png", 40), ("kept.png", 50), ("gone.png", 60)].map(|(name, width)| {
+        let path = dir.file(name);
+        write(&path, &png(width, 20, RED));
+        path
+    });
+    let mut s = session();
+    let [a, b, c] = [&changed, &kept, &gone].map(|path| place(&mut s, path).0);
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    let r = s.execute("links.update", &json!({"ids": [a, b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [], "missing": []}), before));
+
+    write(&changed, &png(30, 30, BLUE));
+    std::fs::remove_file(&gone).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [], "missing": [c]}), before), "only the objects given");
+    let r = s.execute("links.update", &json!({"ids": [a, b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [a], "missing": [c]}), before + 1));
+    assert_eq!(image(&s, NodeId(a)).width, 30);
+
+    // With false, each file given is read, as in a call without it.
+    for params in [json!({"ids": [b]}), json!({"ids": [b], "changedOnly": false})] {
+        assert_eq!(s.execute("links.update", &params).unwrap()["updated"], json!([b]), "{params}");
+    }
+    for wrong in [json!(null), json!("yes")] {
+        let refused = s.execute("links.update", &json!({"ids": [b], "changedOnly": wrong})).unwrap_err().to_string();
+        assert!(refused.contains("`changedOnly` must be true or false"), "{refused}");
+    }
+
+    // In a document that was opened without the file, the image shows the preview that the document saved.
+    let poster = dir.file("poster.vectorcraft");
+    write(&kept, &png(600, 300, RED));
+    s.execute("links.update", &json!({"ids": [b]})).unwrap();
+    save(&mut s, &poster);
+    std::fs::remove_file(&kept).unwrap();
+    open(&mut s, &poster);
+    assert!(shows_preview(&s, b));
+    write(&kept, &png(600, 300, RED));
+    let r = s.execute("links.update", &json!({"ids": [b], "changedOnly": true})).unwrap();
+    assert_eq!((&r["updated"], shows_preview(&s, b)), (&json!([b]), false));
+}
+
+/// Whether image `id` shows the preview that the document saved, in place of its file.
+fn shows_preview(s: &Session, id: u64) -> bool {
+    s.doc().unwrap().doc.images[&image(s, NodeId(id)).key].is_proxy()
+}
+
 /// A file that was missing when it was read ahead is reported missing, although it is there again by
-/// then, and an unchanged one is updated only when its image is given.
+/// then, and an unchanged one is updated only when its image is given without `changedOnly`. What was read ahead for
+/// one of these calls is not used for the other.
 #[test]
 fn an_update_reports_what_the_read_ahead_found() {
     let dir = Folder::new("update-ahead-missing");
@@ -4855,15 +4908,23 @@ fn an_update_reports_what_the_read_ahead_found() {
     write(&kept, &png(40, 20, BLUE));
     let mut s = session();
     let [a, b] = [place(&mut s, &gone).0, place(&mut s, &kept).0];
-    for (call, updated) in [(json!({}), json!([])), (json!({"ids": [a, b]}), json!([b]))] {
+    let (given, changed_only) = (json!({"ids": [a, b]}), json!({"ids": [a, b], "changedOnly": true}));
+    for (call, updated) in [(&json!({}), json!([])), (&given, json!([b])), (&changed_only, json!([]))] {
         std::fs::remove_file(&gone).unwrap();
-        let job = s.prepare_update(&call).unwrap();
+        let job = s.prepare_update(call).unwrap();
         assert_eq!(job.name(), "2 files");
         let read = job.read().unwrap();
         write(&gone, &png(40, 20, RED));
         s.hand_in_update(Some(read));
-        let r = s.execute("links.update", &call).unwrap();
+        let r = s.execute("links.update", call).unwrap();
         assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([a])), "{call}");
+    }
+    // Both files are there now and unchanged.
+    for (ahead, call, updated) in [(&changed_only, &given, json!([a, b])), (&given, &changed_only, json!([]))] {
+        let read = s.prepare_update(ahead).unwrap().read().unwrap();
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([])), "{call}, read ahead for {ahead}");
     }
 }
 

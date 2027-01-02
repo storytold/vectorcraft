@@ -8,7 +8,7 @@ use serde_json::Value;
 use vectorcraft_color::cms;
 use vectorcraft_doc::{ColorMode, Document, NodeId};
 
-use super::super::{EngineError, Result, Session, fileio, ids_param};
+use super::super::{EngineError, Result, Session, fileio, ids_param, switch_or};
 use super::{
     EmbedLinks, FileOf, Found, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, Read, ShownInks, Status, groups, groups_apart,
     groups_to_read, link_place, places_of, probe, read_image, read_page, split_images, stale, with_brush_art, with_other_relatives,
@@ -146,6 +146,8 @@ pub(super) enum Updated {
 /// command ([`Session::prepare_update`]).
 pub struct UpdateJob {
     ids: Option<Vec<NodeId>>,
+    /// Whether unchanged files are read again too ([`targets`]).
+    asked: bool,
     /// The links of all the objects the first job was given. `None` until that job is read, and when it
     /// was given none.
     links: Option<EmbedLinks>,
@@ -154,9 +156,18 @@ pub struct UpdateJob {
     policies: fileio::ImagePolicies,
 }
 
+/// The objects `links.update` with `p` names, and whether their files are read again although they are
+/// unchanged: those of named objects are, except with `changedOnly`.
+pub(super) fn targets(p: &Value) -> Result<(Option<Vec<NodeId>>, bool)> {
+    let ids = ids_param(p, "ids", CMD)?;
+    let changed_only = switch_or(p, "changedOnly", false, CMD)?;
+    let asked = ids.is_some() && !changed_only;
+    Ok((ids, asked))
+}
+
 impl UpdateJob {
-    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, links: Option<EmbedLinks>) -> Self {
-        Self { ids, links, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
+    fn new(st: &crate::DocState, ids: Option<Vec<NodeId>>, asked: bool, links: Option<EmbedLinks>) -> Self {
+        Self { ids, asked, links, doc: Arc::clone(&st.doc), paths: LinkPaths::of(st), policies: fileio::ImagePolicies::of(&st.doc) }
     }
 
     /// The names of the files, by their stored paths.
@@ -184,7 +195,7 @@ impl UpdateJob {
 
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
-        let Self { ids, links, doc, paths, policies } = self;
+        let Self { ids, asked, links, doc, paths, policies } = self;
         let links = links.or_else(|| ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied())));
         let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {
             let include = |_: &Group| true;
@@ -194,18 +205,20 @@ impl UpdateJob {
             drop(doc);
             let mut reads = ImageReads::new();
             let read = |file: FileToUpdate| -> Result<_> {
-                let updated = file.read(paths.base(), ids.is_some(), &mut reads)?;
+                let updated = file.read(paths.base(), asked, &mut reads)?;
                 Ok((file.of(), (file, updated)))
             };
             let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
             Ok::<_, EngineError>((places, files))
         })?;
-        Ok(UpdateRead { links, places, files, paths, policies, left_out: Arc::default() })
+        Ok(UpdateRead { asked, links, places, files, paths, policies, left_out: Arc::default() })
     }
 }
 
 /// What an [`UpdateJob`] read, for the `links.update` that follows ([`Session::hand_in_update`]).
 pub struct UpdateRead {
+    /// See [`UpdateJob::asked`].
+    asked: bool,
     links: Option<EmbedLinks>,
     places: FilePlaces,
     files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
@@ -239,9 +252,13 @@ impl UpdateRead {
     }
 
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
-    /// does now, whose policies are `policies`.
-    pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
-        self.links.is_some() == ids.is_some() && self.paths == LinkPaths::of(st) && self.policies.same_as(policies) && self.places.cover(&st.doc, ids)
+    /// does now, whose policies are `policies`. `asked` is the one of that call ([`targets`]).
+    pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>, asked: bool) -> bool {
+        self.asked == asked
+            && self.links.is_some() == ids.is_some()
+            && self.paths == LinkPaths::of(st)
+            && self.policies.same_as(policies)
+            && self.places.cover(&st.doc, ids)
     }
 
     /// The places the links lead to, for the one call that uses what was read.
@@ -274,9 +291,9 @@ impl UpdateRead {
         if ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }
-        let now = UpdateJob::new(st, ids, self.links.clone());
+        let now = UpdateJob::new(st, ids, self.asked, self.links.clone());
         let ids = now.ids.as_deref();
-        let read = self.follows(st, &now.policies, ids)
+        let read = self.follows(st, &now.policies, ids, now.asked)
             && FileToUpdate::all(&st.doc, ids, &self.places, &now.policies, &|_: &Group| true).iter().all(|file| self.holds(file));
         (!read).then_some(now)
     }
@@ -287,8 +304,8 @@ impl Session {
     /// document, ahead of the command and on any thread. `None` when it names no linked object, and when
     /// the command would refuse `p`: it then runs at once.
     pub fn prepare_update(&self, p: &Value) -> Option<UpdateJob> {
-        let ids = ids_param(p, "ids", CMD).ok()?;
-        let job = UpdateJob::new(self.active()?, ids, None);
+        let (ids, asked) = targets(p).ok()?;
+        let job = UpdateJob::new(self.active()?, ids, asked, None);
         (!job.names().is_empty()).then_some(job)
     }
 

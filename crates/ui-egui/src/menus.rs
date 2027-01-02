@@ -57,6 +57,7 @@ mod labels;
 pub(crate) mod model;
 pub mod native;
 pub(crate) mod new_type_options;
+mod panel_commands;
 pub(crate) mod point_options;
 mod recorded;
 pub(crate) mod run;
@@ -88,8 +89,9 @@ pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, i
 pub(crate) use labels::{action_state, actions, all_item_shortcuts, flip_state, shows_a_name};
 pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut_in, lists_plugin};
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
-pub(crate) use run::{check_call, check_request_path, normalize_panel, only_params, opt_bool, opt_index, opt_number, opt_text};
+pub(crate) use run::{assert_described, check_call, check_request_params, check_request_path, normalize_panel, ui_params};
 pub use run::{check_params, run_ui_command};
+pub(crate) use run::{opt_bool, opt_index, opt_number, opt_point, opt_text, slot_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]

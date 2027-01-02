@@ -1,3 +1,4 @@
+use super::batch_group::BatchGroup;
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
     Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
@@ -343,12 +344,11 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         None => false,
         Some(v) => v.as_bool().ok_or("`atomic` must be a boolean")?,
     };
-    if atomic {
-        let label = a.get("label").cloned().unwrap_or(Value::Null);
-        b.call("engine.execute", json!({"command":"edit.undoGroup.begin","params":{"label":label}}))?;
-    } else if a.get("label").is_some() {
+    let label = a.get("label");
+    if label.is_some() && !atomic {
         return Err("`label` names the undo step of an atomic batch: give atomic:true too".into());
     }
+    let mut group = atomic.then(|| BatchGroup::begin(b, label.unwrap_or(&Value::Null))).transpose()?;
     let (mut completed, mut failed, mut results) = (0, 0, Vec::new());
     // Each step's result (null for a failed one), for later steps' `"$N.path"` references.
     let mut values: Vec<Value> = vec![];
@@ -357,6 +357,8 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut kept_bytes = 0usize;
     // The objects the drawing steps made (#2113).
     let mut created: Vec<Value> = vec![];
+    // The steps whose work goes on after their reply: it can edit after the group ended.
+    let mut background: Vec<usize> = vec![];
     for step in steps {
         let result = vectorcraft_engine::guard::catch_panic(|| {
             let args = step.as_object().ok_or("each step must be an object")?;
@@ -380,7 +382,16 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                     }
                     Ok(made)
                 }
-                _ => b.call("engine.execute", json!({"command":id,"params":params})),
+                _ => {
+                    let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
+                    if let Some(group) = &mut group {
+                        group.note_ended(Some(id), &params, &result);
+                        if goes_on(id, &params, &result) {
+                            background.push(results.len());
+                        }
+                    }
+                    Ok(result)
+                }
             }
         })
         .unwrap_or_else(|e| Err(format!("internal error: {e}")));
@@ -413,12 +424,33 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         }
     }
     // The steps that ran stay, as one undo step.
-    if atomic {
-        b.call("engine.execute", json!({"command":"edit.undoGroup.end","params":{}}))?;
+    let group_error = group.and_then(|group| group.end(b).err());
+    let mut reply = json!({"completed":completed,"failed":failed,"results":results,"created":created});
+    if !background.is_empty() {
+        reply["background"] = json!(background);
     }
-    let mut r = ToolResult::json(&json!({"completed":completed,"failed":failed,"results":results,"created":created}));
-    r.is_error = failed > 0;
+    if let Some(error) = &group_error {
+        reply["undoGroupError"] = json!(error);
+    }
+    let mut r = ToolResult::json(&reply);
+    r.is_error = failed > 0 || group_error.is_some();
     Ok(r)
+}
+
+/// Whether the work of `command`, run with `params`, goes on after its `reply`: in the background, or as the handler of a
+/// script palette's event, which the app runs once no undo group is open. A `command.batch` goes on when one of its steps
+/// does.
+fn goes_on(command: &str, params: &Value, reply: &Value) -> bool {
+    let waits = match command {
+        "script.palette.event" => reply["waiting"] == true,
+        "command.batch" => {
+            let steps = params["commands"].as_array().into_iter().flatten();
+            let replies = reply["results"].as_array().into_iter().flatten();
+            steps.zip(replies).any(|(step, reply)| goes_on(step["command"].as_str().unwrap_or_default(), &step["params"], reply))
+        }
+        _ => false,
+    };
+    waits || reply["background"] == true
 }
 
 fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
@@ -436,9 +468,9 @@ fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return Err("invalid artboard dimensions".into());
     }
-    // The headless renderer clamps scale at 0.01. Bound its allocation even for
+    // The headless renderer takes no smaller scale than the range's start. Bound its allocation even for
     // a huge artboard, then downsize to the requested dimensions.
-    let scale = (f64::from(max) / width.max(height)).clamp(0.01, 1.0);
+    let scale = (f64::from(max) / width.max(height)).clamp(*crate::headless::SCALES.start(), 1.0);
     if width.max(height) * scale > 4096.0 {
         return Err("artboard is too large for a bounded preview".into());
     }

@@ -41,8 +41,21 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
 }
 
 /// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
-const NOTE_WINS: [&str; 10] =
-    ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story", crate::cmd::KEY_OBJECT_EACH];
+const NOTE_WINS: [&str; 13] = [
+    "defaultsOnly",
+    "editing",
+    "commands",
+    "with",
+    "follow",
+    "meshPoints",
+    "kerning",
+    "kerningBefore",
+    "story",
+    "owner",
+    "label",
+    "documents",
+    crate::cmd::KEY_OBJECT_EACH,
+];
 
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,
@@ -735,6 +748,7 @@ impl Session {
         if journaled
             && !unchanged_settings
             && !crate::command_sets::svg_source_unchanged(id, &r)
+            && !crate::command_sets::undo_group_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
@@ -769,6 +783,9 @@ impl Session {
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
+            if !self.previewing {
+                self.journal_begin_beside_step();
+            }
             self.trim_histories();
             self.after_command(Some(id));
         } else if matches!(id, "edit.undo" | "edit.redo") {
@@ -1143,8 +1160,12 @@ impl Session {
     /// preview dropped (a `command.batch` with `discard: true`) are left out, as the preview is. So are
     /// the preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]):
     /// an action plays a batch's steps as steps of its own, so a preview a replay takes back again would stay.
+    /// An `edit.undoGroup.begin` with `documents` is left out too, because other documents can be open when the
+    /// action plays.
     pub fn action_records(id: &str, params: &Value) -> bool {
-        !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
+        let names_documents = id == "edit.undoGroup.begin" && params.get("documents").is_some_and(|v| !v.is_null());
+        !names_documents
+            && !(id == "command.batch" && (params["discard"] == true || params.get(cmd::fileio::DISCARDED_PREVIEW) == Some(&Value::Bool(true))))
     }
 
     /// Journals command `id` with `params` for a file the frontend wrote itself rather than through
@@ -1230,7 +1251,8 @@ impl Session {
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
             // or `follow` (the paths a drag took along, without those locked or hidden during it),
             // `kerning` and `kerningBefore` (the one that the caret's place takes), and `story`
-            // (the Type tool selected the whole story).
+            // (the Type tool selected the whole story). An `edit.undoGroup.begin` that puts the first
+            // document in another owner's group notes that group's `owner`, `label` and `documents`.
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged

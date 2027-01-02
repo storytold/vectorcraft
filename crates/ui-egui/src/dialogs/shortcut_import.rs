@@ -68,9 +68,10 @@ fn open_read(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
 /// `ui.shortcutImportDialog`: the review of the file at `path`, or in `dataBase64` (called `name`),
 /// else of a picked one.
 pub fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let name = crate::menus::opt_text(p, "name")?.unwrap_or_default();
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     if let Some(b64) = s("dataBase64") {
-        return open_read(app, json!({ "name": s("name").unwrap_or_default(), "dataBase64": b64 }));
+        return open_read(app, json!({ "name": name, "dataBase64": b64 }));
     }
     match s("path") {
         Some(path) => open_read(app, json!({ "path": path })),

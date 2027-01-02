@@ -5,12 +5,19 @@
 //!
 //! `cargo xtask ui-commands` writes the mirror.
 //! `cargo xtask ui-commands --check` fails when the committed file drifts.
+//! Both fail on a command whose params text cannot be read, and on a text, also one of [`PANELS`], that names a key the
+//! code of its command never reads ([`described_keys`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::test_lint::command_params::unread;
+use crate::test_lint::described_keys;
+
 pub const SOURCE: &str = "crates/ui-egui/src/menus/ui_commands.rs";
 pub const MIRROR: &str = "crates/mcp/src/ui_catalog.rs";
+/// The params texts of the commands that `UI_COMMANDS` and the mirror leave out.
+pub const PANELS: &str = "crates/ui-egui/src/menus/panel_commands.rs";
 const UI_EGUI_SRC: &str = "crates/ui-egui/src";
 /// The crate whose modules `crates/ui-egui` re-exports, and its name in a path.
 const UI_DIALOGS: (&str, &str) = ("vectorcraft_ui_dialogs", "crates/ui-dialogs/src");
@@ -39,7 +46,20 @@ pub fn generate(root: &Path) -> Result<String, String> {
     let source = std::fs::read_to_string(root.join(SOURCE)).map_err(|e| format!("{SOURCE}: {e}"))?;
     let entries = parse_ui_commands(&source)?;
     let resolved = resolve_entries(root, &entries)?;
+    let texts = || resolved.iter().map(|(id, _, _, params)| (id.as_str(), params.as_str()));
+    check_params_texts(texts())?;
+    described_keys::check(root, texts())?;
     rustfmt_source(root, &render_mirror(&resolved))
+}
+
+/// Reads the params text of each command in `(id, text)` as the app does to check the keys of the params that the command
+/// gets. The error lists the texts that cannot be read: the app checks no key for those commands.
+fn check_params_texts<'a>(commands: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+    let unread: Vec<String> = commands.filter_map(|(id, text)| Some(format!("\n  {id}: {}", unread(text)?))).collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{SOURCE}: the params texts of these commands cannot be read, so the app would take any key:{}", unread.concat()))
 }
 
 /// Format `src` with the workspace `rustfmt` (edition 2024, same as `cargo fmt -p vectorcraft-mcp`).
@@ -452,6 +472,15 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         assert!(matches!(entries[0].id, IdExpr::Path(_)));
         assert_eq!(entries[0].params, "{importer: \"plugin.<id>\"}");
         assert_eq!(entries[1].id, IdExpr::Lit("app.language".into()));
+    }
+
+    #[test]
+    fn a_params_text_that_cannot_be_read_is_an_error() {
+        let read = [("view.a", "{}"), ("view.b", "{mode?: 0..2} (no param cycles)")];
+        assert_eq!(check_params_texts(read.into_iter()), Ok(()));
+        let error = check_params_texts(read.into_iter().chain([("view.c", "{ids?: two objects, in any order} align them")])).unwrap_err();
+        assert!(error.ends_with("\n  view.c: `in any order` doesn't start with a parameter name"), "{error}");
+        assert!(!error.contains("view.a") && !error.contains("view.b"), "{error}");
     }
 
     #[test]

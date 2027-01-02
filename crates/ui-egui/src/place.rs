@@ -314,7 +314,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     let mut p = p.clone();
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
+        // The engine's command takes neither.
         o.remove("showImportOptions");
+        o.remove("paths");
         set_aside = o.remove(SET_ASIDE);
     }
     // A file placed with an importer plug-in `importer` names goes to that importer, without the
@@ -1578,7 +1580,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             // While the Home screen covers the document, its selection and view are not shown.
             let shown = !crate::menus::home_covers_document(app);
             if MenuItem::new(tl!("Go To Link").to_string()).enabled(shown).show(ui).ran {
-                crate::panels::links::go_to(app, id);
+                crate::panels::links::go_to(app, id).ok();
             }
             if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(shown && can_edit_original(app, id)).show(ui).ran {
                 LinkAction::EditOriginal.run(app, id, &name);

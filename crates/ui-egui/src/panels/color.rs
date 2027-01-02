@@ -748,23 +748,9 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     }))
 }
 
-/// `ui.colorRgbPercent {}`: [`switch_rgb_units`]. A parameter is an error and changes nothing.
-pub(crate) fn rgb_percent_command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    match p {
-        Value::Null => {}
-        Value::Object(o) => {
-            if let Some(key) = o.keys().next() {
-                return Err(format!("unknown parameter `{key}`; the command takes no parameters"));
-            }
-        }
-        got => return Err(format!("the params must be an object, not {got}")),
-    }
-    Ok(json!(switch_rgb_units(app)))
-}
-
 /// Switch the RGB mode's R, G and B between percent and 0 to 255, as a double-click right of an
 /// RGB field does. → whether they now show in percent.
-fn switch_rgb_units(app: &mut VectorcraftApp) -> bool {
+pub(crate) fn switch_rgb_units(app: &mut VectorcraftApp) -> bool {
     app.ui.color_panel.rgb_percent = !app.ui.color_panel.rgb_percent;
     app.ui.color_panel.rgb_percent
 }

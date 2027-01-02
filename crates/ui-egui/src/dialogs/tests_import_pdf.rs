@@ -680,6 +680,76 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     assert_eq!(placed(&app).1.width(), 80.0);
 }
 
+/// The dialog of a place starts with the crop box given as `crop` or as `cropTo`, which wins over `crop`, and OK places with
+/// it. Without one, or with null, it starts with the crop box of the page.
+#[test]
+fn the_place_dialog_starts_with_the_crop_box_given() {
+    for (given, shown, size) in [
+        (json!({"crop": "art"}), "art", (true, 50.0, 60.0)),
+        (json!({"cropTo": "bounding"}), "bounding", (false, 40.0, 40.0)),
+        (json!({"cropTo": "art", "crop": "bounding"}), "art", (true, 50.0, 60.0)),
+        (json!({"cropTo": null, "crop": "bounding"}), "bounding", (false, 40.0, 40.0)),
+        (json!({"cropTo": null}), "crop", (true, 200.0, 200.0)),
+        (json!({}), "crop", (true, 200.0, 200.0)),
+    ] {
+        let mut app = app();
+        let mut params = given.clone();
+        params["link"] = json!(false);
+        place(&mut app, &three_pages(), params).unwrap();
+        assert_eq!(field(&app, "cropTo"), json!(shown), "{given}");
+        set(&mut app, "page", json!(2));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), size, "{given}");
+    }
+}
+
+/// A crop box or an `editingData` that `file.place` does not take is an error that names the parameter, and no dialog opens
+/// for the file, also when the dialog would ask only for the password.
+#[test]
+fn a_place_with_a_wrong_crop_box_or_editing_data_opens_no_dialog() {
+    let locked = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+    for (bytes, ask) in [(three_pages(), true), (locked, false)] {
+        for (given, named) in [
+            (json!({"crop": "box"}), "cropTo"),
+            (json!({"cropTo": "box"}), "cropTo"),
+            (json!({"cropTo": 5}), "cropTo"),
+            (json!({"editingData": "never"}), "editingData"),
+            (json!({"embeddedFonts": "no"}), "embeddedFonts"),
+        ] {
+            let mut app = app();
+            let mut params = given.clone();
+            params["showImportOptions"] = json!(ask);
+            let error = place(&mut app, &bytes, params).unwrap_err();
+            assert!(error.contains(named), "{given}, ask: {ask}: {error}");
+            assert!(!is_open(&app), "{given}, ask: {ask}");
+        }
+    }
+}
+
+/// A crop box given as `crop` or as `cropTo` stands when the dialog asks only for the password. The full dialog places with
+/// the box that the user chooses in it.
+#[test]
+fn a_place_keeps_a_given_crop_box_only_when_the_dialog_does_not_ask_for_one() {
+    for key in ["crop", "cropTo"] {
+        let mut app = app();
+        let locked = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+        place(&mut app, &locked, json!({key: "bounding", "showImportOptions": false})).unwrap();
+        assert_eq!(field(&app, "__passwordOnly"), json!(true), "{key}");
+        set(&mut app, "password", json!("pw"));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), (false, 20.0, 20.0), "{key}: the art's bounds");
+
+        place(&mut app, &three_pages(), json!({key: "bounding", "link": false})).unwrap();
+        set(&mut app, "page", json!(2));
+        set(&mut app, "cropTo", json!("art"));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), (true, 50.0, 60.0), "{key}: the art box that was chosen");
+    }
+}
+
 /// Two pages, the second `width` pt wide.
 fn pages_to_width(width: f64) -> Vec<u8> {
     pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(width, 100.0, "0 g 0 0 10 10 re f")], None)
@@ -1570,6 +1640,37 @@ fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
     set(&mut app, "password", json!("first"));
     confirm(&mut app).unwrap();
     assert_eq!((field(&app, "__locked"), field(&app, "pageCount")), (json!(false), json!(2)));
+}
+
+/// A locked place with `editingData: false` whose `path` was set to a `.ai` saved without PDF compatibility places the file
+/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked.
+#[test]
+fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_only_linked() {
+    for link in [true, false] {
+        let dir = vectorcraft_testkit::TempDir::new("import-pdf-place-path-editing-data");
+        let [read, other] = ["read.pdf", "other.ai"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+        let mut app = app_with_files();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        let saved = app.run("document.save", json!({"format": "ai", "pdfCompatible": false})).unwrap();
+        std::fs::write(&other, vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+        crate::place::run_for_user(&mut app, &json!({"path": read, "link": link, "editingData": false})).unwrap();
+        assert_eq!(field(&app, "__locked"), json!(true), "link: {link}");
+        set(&mut app, "path", json!(other));
+        set(&mut app, "password", json!("first"));
+        let answer = confirm(&mut app);
+        if link {
+            answer.unwrap();
+            assert!(!is_open(&app));
+            let st = app.session.active().unwrap();
+            let placed = st.doc.node(st.selection.objects[0]).unwrap();
+            assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)), "linked: {:?}", placed.kind);
+        } else {
+            let refusal = answer.unwrap_err();
+            assert!(refusal.contains("only a placeholder page"), "{refusal}");
+            assert_eq!(field(&app, "__locked"), json!(true));
+        }
+    }
 }
 
 /// One page with art is enough for a `.ai` a locked place's `path` was set to: the page beside a notice can be

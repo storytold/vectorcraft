@@ -96,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. An unchanged placed document that the document still has the content of is read again only when ids names it, which also reads the files it links to that were left unread when it was read. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified), changedOnly?: false (true: of the objects in ids, only those that a call without ids reads again)} read their linked files again; each keeps its bounds. An unchanged placed document that the document still has the content of is read again only when ids names it without changedOnly, which also reads the files it links to that were left unread when it was read. On the first read, black-and-white or gray pixels take the image's color and see-through white. Gray pixels with an alpha channel take a spot color, black, or white, with a warning when another color is left off. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with a color or see-through white left off, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -5436,9 +5436,9 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<Str
             }
             if found.found_elsewhere {
                 let matched = Some(Arc::new(found.links));
-                update_where(s, Some(found.ids), None, matched, None, &mut reasons)
+                update_where(s, Some(found.ids), true, None, matched, None, &mut reasons)
             } else {
-                update_where(s, None, Some(&path), None, None, &mut reasons)
+                update_where(s, None, true, Some(&path), None, None, &mut reasons)
             }
             .map(drop)
         });
@@ -5756,7 +5756,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = s.update_hand_off.take();
-    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead, &mut vec![])
+    let (ids, asked) = update_files::targets(p)?;
+    update_where(s, ids, asked, None, None, ahead, &mut vec![])
 }
 
 /// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
@@ -5790,15 +5791,17 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
     }
 }
 
-/// Update Links in the active document of `s` for objects `ids` (default: the linked files that
-/// changed or show their preview), or with `path`, for the placed documents of the file at `path`
-/// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
-/// show the same content are read again too, of the placed documents there only those with a link in
-/// `matched` when it is given. The files that `ahead` holds are not read again. `unreadable` gets why
-/// each file that is there could not be read ([`Updated::Unreadable`]).
+/// Update Links in the active document of `s` for objects `ids` (default: every linked one), or with
+/// `path`, for the placed documents of the file at `path`. Files that changed are read again, and those
+/// of images that show their preview; with `asked`, unchanged files are too. The objects in symbols,
+/// graph designs, patterns and opacity masks that show the same content are read again too, of the
+/// placed documents there only those with a link in `matched` when it is given. The files that `ahead`
+/// holds are not read again. `unreadable` gets why each file that is there could not be read
+/// ([`Updated::Unreadable`]).
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
+    asked: bool,
     path: Option<&str>,
     matched: Option<Arc<StoredLinks>>,
     ahead: Option<UpdateRead>,
@@ -5809,10 +5812,9 @@ fn update_where(
     let mut warnings = vec![];
     let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
-    let asked = ids.is_some() || path.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
     let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
-    let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
+    let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref(), asked));
     let included = |g: &Group| path.is_none_or(|p| g.document.is_some() && g.link.path == p);
     let places = match &mut ahead {
         Some(ahead) => ahead.take_places(),

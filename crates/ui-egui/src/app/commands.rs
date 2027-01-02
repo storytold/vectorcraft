@@ -668,6 +668,7 @@ impl VectorcraftApp {
             let dismiss = match id {
                 "edit.cut" if self.session.tool_wants_text() => false,
                 "document.find" | "art.find" => vectorcraft_engine::find_selects(id, &params),
+                _ if vectorcraft_engine::only_finds(id, &params) => false,
                 // The font menu can resize its own sample rows while a preview is active.
                 "prefs.set" if params.get("key").and_then(Value::as_str) == Some("fontPreviewSize") => false,
                 _ => {
@@ -836,6 +837,7 @@ impl VectorcraftApp {
         panels::swatches::remember_selection(self);
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            menus::assert_described(id, &r);
             self.ui.recording_base = None;
             self.follow_artboard_tool(artboards);
             return r;

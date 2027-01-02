@@ -3,13 +3,16 @@ use craft::ui::canvas::{ViewCommands, ViewRequest};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
-use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
+use vectorcraft_engine::cmd::params::{check_file_values, check_keys, check_object, check_passed_options, check_saved_file_values};
 use vectorcraft_ui_dialogs::menus::run::opt_texts;
-pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text};
+pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text, slot_number};
 
 use super::invoke::open_menu_dialog;
 use super::model::home_key;
-use super::slots::{recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::panel_commands::panel_params;
+use super::slots::{
+    first_slot, recent_font_slot, recent_readable, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot,
+};
 use super::state::{checked, covered_document, selected_image};
 use super::ui_commands::UI_COMMANDS;
 use super::{Brightness, Face, SaveMode, Value, VectorcraftApp, io, json, next_zoom};
@@ -69,20 +72,6 @@ pub(super) fn toolbar_double(ui: &UiState, panel: &str) -> bool {
     crate::panel_docking::column_of(crate::panel_docking::layout_of(ui), panel).is_some_and(|(_, column)| column.steps == Some(2))
 }
 
-/// Refuses params with a key that is not in `keys`, naming the key, and params that are not an object. Null counts as no
-/// params.
-pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
-    match p {
-        Value::Null => Ok(()),
-        Value::Object(o) => match o.keys().find(|k| !keys.contains(&k.as_str())) {
-            Some(key) if keys.is_empty() => Err(format!("unknown parameter `{key}`; the command takes no parameters")),
-            Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {}", keys.join(", "))),
-            None => Ok(()),
-        },
-        got => Err(format!("the params must be an object, not {got}")),
-    }
-}
-
 /// An optional `{key?: number}` param: none when it is omitted or null.
 pub(crate) fn opt_number(p: &Value, key: &str) -> Result<Option<f64>, String> {
     match p.get(key) {
@@ -100,7 +89,7 @@ pub(crate) fn opt_index(p: &Value, key: &str) -> Result<Option<usize>, String> {
 }
 
 /// An optional `{key?: [x, y]}` param: none when it is omitted or null.
-fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> {
+pub(crate) fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_array().map(Vec::as_slice) {
@@ -111,17 +100,122 @@ fn opt_point(p: &Value, key: &str) -> Result<Option<craft_geom::Point>, String> 
     }
 }
 
-/// `params` has only keys the params description of engine command `id` names, or the parameter
-/// error naming the one it doesn't (#1442). The keys of the UI's own commands aren't checked yet: their
-/// descriptions haven't been audited against what they read. A `path` or another file value of theirs
-/// that is of the wrong type is an error ([`check_file_values`]).
-/// `file.save` and `file.exportForScreens` take the params of the engine command they run.
+/// Returns the params description of the app's command `id` from [`UI_COMMANDS`] or [`panel_params`].
+/// An unlisted perspective preset or user library slot uses the description of its [`first_slot`].
+pub(crate) fn ui_params(id: &str) -> Option<&'static str> {
+    let listed = |id: &str| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3);
+    listed(id).or_else(|| panel_params(id)).or_else(|| listed(&first_slot(id)?))
+}
+
+/// Panics in a debug build when command `id` succeeds without a parameter description.
+pub(crate) fn assert_described(id: &str, result: &Result<Value, String>) {
+    debug_assert!(result.is_err() || is_described(id), "no params text describes `{id}`: add a row to PANEL_COMMANDS in menus/panel_commands.rs");
+}
+
+/// Whether the params of command `id` have a description, as one of the app's own commands ([`ui_params`]), of the engine's
+/// or of a plug-in's.
+pub(super) fn is_described(id: &str) -> bool {
+    ui_params(id).is_some() || vectorcraft_engine::find_command(id).is_some() || vectorcraft_engine::cmd::plugin::is_command_id(id)
+}
+
+/// `params` are an object or null and have only keys that the params description of command `id` names, or the
+/// parameter error naming the one it doesn't (#1442). One of the app's own commands is checked against its description
+/// ([`ui_params`], [`check_keys`]), the options that it passes on to an export command against those that the export
+/// takes ([`check_passed_options`]), and a `path` or another file value of its that is of the wrong type is an error too
+/// ([`check_file_values`]). `file.save` and `file.exportForScreens` take the params of the engine command they run. A
+/// `file.exportAs` without a `path` takes only what Export As opens with ([`check_export_as`]), and `ui.savePdfDialog` only
+/// the options that its dialog uses ([`check_save_pdf`]). A command that neither the UI nor the engine lists is not checked.
 pub fn check_params(session: &vectorcraft_engine::Session, id: &str, params: &Value) -> Result<(), String> {
     let id = engine_command(id);
-    if UI_COMMANDS.iter().any(|c| c.0 == id) {
-        return check_files(id, params, false);
+    let Some(doc) = ui_params(id) else {
+        return session.check_params(id, params).map_err(|e| e.to_string());
+    };
+    check_keys(id, doc, params).and_then(|()| check_passed_options(doc, params)).map_err(bare_message)?;
+    check_files(id, params, false)?;
+    match id {
+        "file.exportAs" => check_export_as(params),
+        "ui.savePdfDialog" => check_save_pdf(params),
+        _ => Ok(()),
     }
-    session.check_params(id, params).map_err(|e| e.to_string())
+}
+
+/// What `ui.savePdfDialog` takes beside the PDF settings that are its dialog's fields.
+const SAVE_PDF_CHOICES: [&str; 6] = ["path", "preset", "range", "useArtboards", "flattener", "tagged"];
+
+/// The `params` of `ui.savePdfDialog` are PDF settings and [`SAVE_PDF_CHOICES`]. A null value counts as left out.
+fn check_save_pdf(params: &Value) -> Result<(), String> {
+    let takes = |key: &str| SAVE_PDF_CHOICES.contains(&key) || vectorcraft_engine::cmd::fileio::pdf::is_setting(key);
+    let given = params.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null());
+    match given.map(|(key, _)| key.as_str()).find(|key| !takes(key)) {
+        Some(key @ ("artboard" | "artboards")) => Err(format!("the Save PDF dialog has no field for `{key}`: give `range`")),
+        Some(key) => Err(format!("the Save PDF dialog has no field for `{key}`")),
+        None => Ok(()),
+    }
+}
+
+/// What `file.exportAs` takes without a `path`, when it opens Export As.
+const EXPORT_AS_CHOICES: [&str; 3] = ["format", "useArtboards", "range"];
+
+/// The `params` of `file.exportAs` have a `path`, or nothing but the [`EXPORT_AS_CHOICES`]. A null value counts as left out.
+fn check_export_as(params: &Value) -> Result<(), String> {
+    let given = |key: &str| params.get(key).is_some_and(|value| !value.is_null());
+    let mut keys = params.as_object().into_iter().flat_map(|params| params.keys());
+    match keys.find(|key| given(key) && !EXPORT_AS_CHOICES.contains(&key.as_str())) {
+        Some(key) if !given("path") => {
+            Err(format!("`{key}` needs a `path`. Without one, Export As opens, which takes only: {}", EXPORT_AS_CHOICES.join(", ")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`check_params`] for a control request, with the parameters that `ui.paramDialog` opens the dialog of another command on
+/// ([`check_form_params`]).
+pub(crate) fn check_request_params(session: &vectorcraft_engine::Session, id: &str, params: &Value) -> Result<(), String> {
+    check_params(session, id, params)?;
+    match (id, params["command"].as_str(), params["params"].as_object()) {
+        ("ui.paramDialog", Some(command), Some(form)) => check_form_params(session, command, form),
+        _ => Ok(()),
+    }
+}
+
+/// The parameters `form` that the dialog of `command` opens on are parameters of that command, and the dialog has a field
+/// for each of them. Keys that start with `__` are the dialog's own ([`check_form_metadata`]), and `__params` holds
+/// parameters that it does not show. A list or an object has a field only when it is a color given by its components
+/// ([`crate::dialogs::command::color_of_components`]). A plug-in's dialog takes the objects to change as `ids` alone. Find and
+/// Replace has fields of its own.
+fn check_form_params(session: &vectorcraft_engine::Session, command: &str, form: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if command == crate::dialogs::find_replace::COMMAND {
+        return check_keys(command, crate::dialogs::find_replace::FIELDS, &Value::Object(form.clone())).map_err(bare_message);
+    }
+    check_form_metadata(command, form)?;
+    let fields: Vec<_> = form.iter().filter(|(key, _)| !key.starts_with("__")).collect();
+    let fixed = form.get("__params").and_then(Value::as_object).into_iter().flatten();
+    let given: Value = fields.iter().copied().chain(fixed).map(|(key, value)| (key.clone(), value.clone())).collect();
+    check_params(session, command, &given)?;
+    if vectorcraft_engine::cmd::plugin::is_command_id(command) && form.keys().all(|key| key == "ids") {
+        return Ok(());
+    }
+    let has_field = |key: &str, value: &Value| {
+        !(value.is_array() || value.is_object()) || crate::dialogs::command::color_of_components(command, key, value).is_some()
+    };
+    match fields.iter().find(|(key, value)| !has_field(key, value)) {
+        Some((key, _)) => Err(format!("the dialog has no field for `{key}`: give it in `__params`")),
+        None => Ok(()),
+    }
+}
+
+/// Checks that the dialog for `command` reads each key in `form` that starts with `__`.
+fn check_form_metadata(command: &str, form: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let metadata = form.keys().filter(|key| key.starts_with("__")).map(|key| (key.clone(), Value::Null)).collect();
+    check_keys("ui.paramDialog", crate::dialogs::command::metadata(command), &Value::Object(metadata)).map_err(bare_message)
+}
+
+/// What `error` says, without the command's id in front for a wrong parameter, as the UI's own commands word their errors.
+fn bare_message(error: EngineError) -> String {
+    match error {
+        EngineError::BadParams { msg, .. } => msg,
+        error => error.to_string(),
+    }
 }
 
 /// The engine command whose params `file.save` and `file.exportForScreens` take, else `id` itself.
@@ -133,25 +227,25 @@ fn engine_command(id: &str) -> &str {
     }
 }
 
-/// [`check_params`] for a command the app runs, in full when `full`, and only its file values ([`check_files`]) otherwise and
-/// for a saved step that is played.
+/// [`check_params`] for a command the app runs, in full when `full`. Otherwise, and for a saved step that is played, only
+/// what [`check_files`] checks.
 pub(crate) fn check_call(session: &vectorcraft_engine::Session, id: &str, params: &Value, full: bool) -> Result<(), String> {
     let saved = session.replaying();
     if full && !saved { check_params(session, id, params) } else { check_files(engine_command(id), params, saved) }
 }
 
 /// The files and folders `params` of command `id` name are of the type the command reads ([`check_file_values`], and
-/// [`check_saved_file_values`] when they are those of a `saved` step).
+/// [`check_saved_file_values`] when they are those of a `saved` step). `params` of one of the UI's own commands are an
+/// object or null ([`check_object`]).
 fn check_files(id: &str, params: &Value, saved: bool) -> Result<(), String> {
     // `file.place` passes its params on to the engine command of that id, whose description names them all.
     let engine = vectorcraft_engine::find_command(id).map(|spec| spec.params);
-    let Some(doc) = engine.or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3)) else { return Ok(()) };
+    let Some(doc) = engine.or_else(|| ui_params(id)) else { return Ok(()) };
+    if engine.is_none() {
+        check_object(id, params).map_err(bare_message)?;
+    }
     let checked = if saved { check_saved_file_values(id, doc, params) } else { check_file_values(id, doc, params) };
-    checked.map_err(|e| match e {
-        // As the UI's own commands word their errors.
-        EngineError::BadParams { msg, .. } => msg,
-        e => e.to_string(),
-    })
+    checked.map_err(bare_message)
 }
 
 /// The control-channel requests that read their `path` themselves.
@@ -364,16 +458,10 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         },
         id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::run(app, id, p),
         "type.createFont" => {
-            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
-                return Some(Err("Create Font takes no parameters.".into()));
-            }
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
         }
         crate::font_studio::add_art::CMD => {
-            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
-                return Some(Err("Add Selection as Characters… takes no parameters. See document.addSelectionAsCharacters.".into()));
-            }
             crate::font_studio::add_art::open(app, None).inspect(|_| app.ui.font_studio.get_or_insert_with(Default::default).open = true)
         }
         "type.findFont" => {
@@ -424,37 +512,10 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "file.exportForScreens" => io::export_for_screens(app, p.clone()),
-        "file.export.png" if s("path").is_none() => {
-            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
-                return Some(Err(e));
-            }
-            let mut params = if p.is_object() { p.clone() } else { json!({}) };
-            io::target_path(app, None, "png", move |app, path| {
-                let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
-                params["format"] = json!("png");
-                params["path"] = json!(path);
-                // No artboard named: the artboard in use rather than the first (#5502), or each one the
-                // Artboard tool has selected, one file each.
-                let named =
-                    ["useArtboards", "rect"].iter().chain(vectorcraft_engine::cmd::fileio::ARTBOARD_PARAMS.iter()).any(|k| !params[*k].is_null());
-                let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
-                if !named && n > 0 {
-                    match crate::panels::artboards::picked(app, n).as_slice() {
-                        [i] => params["artboard"] = json!(i),
-                        several => {
-                            params["artboards"] = json!(several);
-                            params["useArtboards"] = json!(true);
-                        }
-                    }
-                }
-                crate::dialogs::open_raster_options(app, f, params);
-                Ok(Value::Null)
-            })
-        }
+        "file.export.png" if s("path").is_none() => pick_png_export(app, p),
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => only_params(p, &["category", "setting"])
-            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
+        "edit.preferences" => crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref()),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]
@@ -539,16 +600,16 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "usePreciseCursors", on)).map(|()| json!(on))
+            crate::prefs_dialog::save_switch(app, "usePreciseCursors", on).map(|()| json!(on))
         }
-        id if let Some(option) = super::grid_options::option(id) => super::grid_options::run(app, option, p),
+        id if let Some(option) = super::grid_options::option(id) => super::grid_options::run(app, option),
         // The preference itself (General › Keep Bounding Box Square to the Page), as view.preciseCursors does.
         crate::panels::transform::SQUARE_BOX => {
             let on = !app.session.prefs.bounding_box_stays_square;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on)).map(|()| json!(on))
+            crate::prefs_dialog::save_switch(app, "boundingBoxStaysSquare", on).map(|()| json!(on))
         }
-        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option, p),
-        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option, p),
+        id if let Some(option) = super::selection_options::option(id) => super::selection_options::run(app, option),
+        id if let Some(option) = super::new_type_options::option(id) => super::new_type_options::run(app, option),
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
         "file.saveToFileAutomatically" => {
@@ -556,10 +617,10 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on)).map(|()| json!(on))
+            crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on).map(|()| json!(on))
         }
-        id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch, p),
-        id if let Some(option) = super::point_options::option(id) => super::point_options::run(app, option, p),
+        id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch),
+        id if let Some(option) = super::point_options::option(id) => super::point_options::run(app, option),
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),
@@ -598,24 +659,17 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::run_align_to(app, v),
         "view.gradientAnnotator" => flag(&mut app.ui.view.gradient_annotator),
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
-        "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
         "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
-        "view.fontMetricGuides" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
-            Err("view.fontMetricGuides takes no parameters".into())
-        }
         "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
-        "view.objectCenters" => super::selection_options::takes_no_parameters(id, p).and_then(|()| flag(&mut app.ui.view.object_centers)),
+        "view.objectCenters" => flag(&mut app.ui.view.object_centers),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
         },
-        id if id.starts_with("type.recentFont") => {
-            let n: usize = id["type.recentFont".len()..].parse().unwrap_or(0);
-            match n.checked_sub(1).and_then(|i| app.recent_fonts().get(i)).cloned() {
-                Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
-                None => Err("no such recent font".into()),
-            }
-        }
+        id if id.starts_with("type.recentFont") => match recent_font_slot(app, id).cloned() {
+            Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
+            None => Err("no such recent font".into()),
+        },
         "view.edges" => flag(&mut app.ui.view.edges),
         "view.artboards" => flag(&mut app.ui.view.artboards),
         "view.template" => flag(&mut app.ui.view.templates),
@@ -640,9 +694,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
-        super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
+        super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app),
         super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
-        id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
+        id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option),
         id if let Some(step) = super::smart_guides::step(id) => super::smart_guides::run_step(app, step, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
@@ -761,9 +815,6 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
             Ok(Value::Null)
         }
-        "view.printSize" | "view.resetConstrainAngle" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
-            Err(format!("{id} takes no parameters"))
-        }
         // The preferences themselves (Display Print Size at 100% Zoom and Constrain Angle, both on the General page), so the
         // status bar, the dialog and the saved preferences share one value.
         "view.printSize" => {
@@ -793,7 +844,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // The preference itself (User Interface › Menus › Show All Panels in One List), as view.preciseCursors does.
         super::window_menu::ONE_LIST => {
             let on = !app.session.prefs.window_panels_in_one_list;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "windowPanelsInOneList", on)).map(|()| json!(on))
+            crate::prefs_dialog::save_switch(app, "windowPanelsInOneList", on).map(|()| json!(on))
         }
         // The Control bar's panel menu and gripper: the edge of the window the bar docks to, or
         // floating over the window at the position it last floated at.
@@ -1033,7 +1084,9 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "window.arrange.tile" => crate::canvas::tile(app, p),
         "window.arrange.floatInWindow" => crate::doc_windows::float_in_window(app, p),
         "window.arrange.floatAllInWindows" => crate::doc_windows::float_all(app),
-        "window.arrange.consolidateAllWindows" if p.get("index").is_some_and(|i| !i.is_null()) => crate::doc_windows::dock(app, p),
+        "window.arrange.consolidateAllWindows" if ["index", "view"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) => {
+            crate::doc_windows::dock(app, p)
+        }
         "window.arrange.consolidateAllWindows" => crate::canvas::consolidate(app),
         "window.nextDocument" => crate::chrome::step_document(app, true),
         "window.previousDocument" => crate::chrome::step_document(app, false),
@@ -1144,7 +1197,6 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "help.checkForUpdates" => crate::updates_ui::check(app),
-        "help.whatsNew" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("help.whatsNew takes no parameters".into()),
         "help.whatsNew" => crate::whats_new::open(app),
         "help.safeMode" => crate::dialogs::safe_mode::open(app),
         "help.copyTroubleshootingInfo" => crate::troubleshooting::copy(app),
@@ -1380,7 +1432,7 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.warichuSettings" => crate::dialogs::warichu::open(app),
         "ui.colorGuideLimit" => crate::panels::color_guide::set_limit(app, p),
         "ui.colorPanel" => crate::panels::color::command(app, p),
-        "ui.colorRgbPercent" => crate::panels::color::rgb_percent_command(app, p),
+        "ui.colorRgbPercent" => Ok(json!(crate::panels::color::switch_rgb_units(app))),
         "ui.colorWheel" => crate::panels::color_wheel::command(app, p),
         "ui.savePdfDialog" => crate::dialogs::open_save_pdf(app, p),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
@@ -1404,8 +1456,55 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
     Some(r)
 }
 
+/// Export As PNG without a `path`: asks for the file, then opens PNG Options with the options `p`. A wrong value of
+/// `exportSelection`, `ppi` or `scale` is an error, and no file is asked for. In a saved step that plays, PNG Options opens
+/// with a wrong `ppi` or `scale` too: the `scale` counts as left out, and the export refuses the `ppi` once it is confirmed.
+fn pick_png_export(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let selection = opt_bool(p, io::EXPORT_SELECTION)? == Some(true);
+    if !app.session.replaying() {
+        check_png_resolution(p)?;
+    }
+    io::export::check_loss_answer(app, p, "file.export.png", true)?;
+    let mut params = if p.is_object() { p.clone() } else { json!({}) };
+    io::target_path(app, None, "png", move |app, path| {
+        let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
+        params["format"] = json!("png");
+        params["path"] = json!(path);
+        // No artboard named: the artboard in use rather than the first (#5502), or each one the
+        // Artboard tool has selected, one file each.
+        let named = ["useArtboards", "rect"].iter().chain(vectorcraft_engine::cmd::fileio::ARTBOARD_PARAMS.iter()).any(|k| !params[*k].is_null());
+        let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
+        if !selection && !named && n > 0 {
+            match crate::panels::artboards::picked(app, n).as_slice() {
+                [i] => params["artboard"] = json!(i),
+                several => {
+                    params["artboards"] = json!(several);
+                    params["useArtboards"] = json!(true);
+                }
+            }
+        }
+        crate::dialogs::open_raster_options_with_selection(app, f, params, selection);
+        Ok(Value::Null)
+    })
+}
+
+/// The `ppi` and the `scale` of `p` are numbers above 0 when they are given, and a `scale` without a `ppi` sets a resolution
+/// ([`scale_ppi`](crate::dialogs::scale_ppi)).
+fn check_png_resolution(p: &Value) -> Result<(), String> {
+    for key in ["ppi", "scale"] {
+        if let Some(value) = opt_number(p, key)?.filter(|value| *value <= 0.0) {
+            return Err(format!("{key} must be a positive number, not {value}"));
+        }
+    }
+    match (opt_number(p, "ppi")?, opt_number(p, "scale")?) {
+        (None, Some(scale)) if crate::dialogs::scale_ppi(scale).is_none() => Err(format!("scale is too large for a resolution: {scale:e}")),
+        _ => Ok(()),
+    }
+}
+
 /// Opens the options dialog `open` of the export formats `ids` on the active document with the params `p`. A `format` in
-/// `p` (an id or extension) that is none of `ids`, or that this build can't write, is an error, and nothing opens.
+/// `p` (an id or extension) that is none of `ids`, or that this build can't write, is an error, as is an
+/// `exportSelection` that is not true or false, and nothing opens.
 fn open_export_options(app: &mut VectorcraftApp, p: &Value, ids: &[&str], open: fn(&mut VectorcraftApp, &Value)) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
@@ -1416,6 +1515,7 @@ fn open_export_options(app: &mut VectorcraftApp, p: &Value, ids: &[&str], open: 
             return Err(format!("`format` must be {} here, not `{asked}`", ids.join(" or ")));
         }
     }
+    opt_bool(p, io::EXPORT_SELECTION)?;
     open(app, p);
     Ok(Value::Null)
 }
@@ -1515,9 +1615,6 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
             export_selection_as_assets(app, multiple)
         }
         // File → Export Selection as Multiple Assets…: one asset per object, whatever the preference says.
-        "file.exportSelectionMultiple" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
-            Err("file.exportSelectionMultiple takes no parameters".into())
-        }
         "file.exportSelectionMultiple" => export_selection_as_assets(app, true),
         // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
         "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),

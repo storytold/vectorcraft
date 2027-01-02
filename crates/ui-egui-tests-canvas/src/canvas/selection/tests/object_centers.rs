@@ -191,7 +191,8 @@ fn the_view_option_marks_the_centers_of_deselected_objects() {
     let (mut app, first) = mixed_art();
     let ctx = crate::testing::ui_context();
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "off at first");
-    assert_eq!(app.run("view.objectCenters", json!({"on": true})), Err("view.objectCenters takes no parameters".to_string()));
+    let refused = app.run_as_request("view.objectCenters", json!({"on": true}));
+    assert_eq!(refused, Err("unknown parameter `on`; the command takes no parameters".to_string()));
     assert!(!app.ui.view.object_centers, "a refused call leaves it off");
     let steps = app.session.active().unwrap().history.undo.len();
     assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
