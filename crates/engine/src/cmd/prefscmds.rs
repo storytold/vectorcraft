@@ -1281,8 +1281,8 @@ impl Session {
         // Not only when the installed fonts changed: the same folder can be confined now, or no longer be, and then
         // other fonts of it are listed.
         if cfg!(not(target_arch = "wasm32")) && vectorcraft_text::FontDb::global().installed_fonts_ready() {
-            // Its result only counts the faces cataloged.
-            let _ = super::fonts::rescan(self, &serde_json::Value::Null);
+            let (_, warnings) = super::fonts::scan_again(self);
+            self.keep_reflow_warnings(&warnings);
         }
     }
 

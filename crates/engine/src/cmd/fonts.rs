@@ -4694,6 +4694,15 @@ pub(crate) fn include_reflow_warnings(reply: &mut Value, warnings: &[&str]) {
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    let (mut report, warnings) = scan_again(s);
+    include_reflow_warnings(&mut report, &warnings);
+    Ok(report)
+}
+
+/// Scan the installed fonts again and lay the type of every open document out in them → how many families
+/// and faces there are, and the warnings of [`measure_again`]. A caller without a reply to give them in
+/// hands them back to the session ([`Session::keep_reflow_warnings`]).
+pub(crate) fn scan_again(s: &mut Session) -> (Value, Vec<&'static str>) {
     let before = super::font_reflow_selection(s);
     let db = vectorcraft_text::FontDb::global();
     #[cfg(not(target_arch = "wasm32"))]
@@ -4709,9 +4718,7 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // Lent once the type is measured: each document is measured in its own composite fonts, whose
     // parts can be fonts next to the document, and the families counted are the active document's.
     let _fonts = super::compositefonts::lend_active(s, db);
-    let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
-    include_reflow_warnings(&mut report, &warnings);
-    Ok(report)
+    (json!({ "families": db.menu_family_list().len(), "faces": faces }), warnings)
 }
 
 #[cfg(test)]
