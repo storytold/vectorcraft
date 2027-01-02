@@ -1263,6 +1263,16 @@ pub(crate) struct ImportCache {
 }
 
 impl ImportCache {
+    /// Note that the art that `imported` added has been laid out ([`Imported::lay_out_added`]). Where that drew the
+    /// graphs in a symbol again, the changes of its instances followed in the stored brushes and the variants, so the
+    /// next import reads both again.
+    pub(in crate::cmd) fn laid_out(&mut self, imported: &Imported) {
+        if !imported.redrawn_symbols.is_empty() {
+            (self.held.brushes, self.held.library) = (None, None);
+            self.variants = VariantLookup::default();
+        }
+    }
+
     /// Swatch `name` of `d` as [`Document::swatch`] finds it.
     pub(in crate::cmd) fn swatch<'d>(&mut self, d: &'d Document, name: &str) -> Option<&'d Swatch> {
         self.swatches.get_or_insert_with(|| SwatchIndex::of(d)).get(d, name)
@@ -4826,6 +4836,32 @@ mod tests {
         assert_eq!(library.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Photo Nib"]);
         let strokes: Vec<_> = d.patterns.iter().map(|p| p.art[0].appearance.stroke().unwrap().brush.as_deref()).collect();
         assert_eq!(strokes, [Some("Photo Nib"), Some("Photo Nib")]);
+    }
+
+    /// Laying out an import that drew a symbol's graphs again can change the stored brushes. The next import compares
+    /// its brush with the one that the document stores then, and adds its own where they differ.
+    #[test]
+    fn the_next_import_compares_the_brushes_as_laying_out_left_them() {
+        for (redrawn, strokes) in [(false, ["Nib", "Nib"]), (true, ["Nib", "Nib 2"])] {
+            let (mut src, mut d) = (Document::new(100.0, 100.0), Document::new(100.0, 100.0));
+            vectorcraft_brush::store(&mut src, &[square_brush("Nib", Paint::solid(Color::gray(0.2)))]);
+            src.patterns = vec![brushed_pattern("One", 20.0, "Nib"), brushed_pattern("Two", 30.0, "Nib")];
+            let library = OnceCell::new();
+            let gatherer = Gatherer::of(&src, &library);
+            let mut cache = ImportCache::default();
+            for p in &src.patterns {
+                let clip = gatherer.gather(vec![square(Appearance::basic(pattern_paint(&p.name), Paint::None, 0.0))]);
+                let mut imported = clip.try_import_with(&mut d, &SwatchChoices::add_all(), false, &mut cache).unwrap();
+                if redrawn && p.name == "One" {
+                    vectorcraft_brush::store(&mut d, &[square_brush("Nib", Paint::solid(Color::gray(0.5)))]);
+                    let old = square(Appearance::basic(Paint::None, Paint::None, 0.0));
+                    imported.redrawn_symbols.insert("Chart".into(), Arc::new(old));
+                }
+                cache.laid_out(&imported);
+            }
+            let drawn: Vec<_> = d.patterns.iter().map(|p| p.art[0].appearance.stroke().unwrap().brush.as_deref()).collect();
+            assert_eq!(drawn, strokes.map(Some), "redrawn: {redrawn}");
+        }
     }
 
     /// The names of a loop are tried in the paste's own renames, which are as they were afterwards,

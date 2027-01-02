@@ -342,13 +342,15 @@ pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
     // document does not have is under none, also when it is stored as a variant.
     let variants = VariantLookup::default();
     let mut instances: HashMap<&str, usize> = HashMap::new();
-    d.walk(|n| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && variants.place(d, symbol).is_some()
-        {
-            *instances.entry(variants.base_symbol(d, symbol)).or_default() += 1;
-        }
-    });
+    if !d.symbols.is_empty() {
+        d.walk(|n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && variants.place(d, symbol).is_some()
+            {
+                *instances.entry(variants.base_symbol(d, symbol)).or_default() += 1;
+            }
+        });
+    }
     let list: Vec<Value> = d
         .listed_symbols()
         .map(|sym| {

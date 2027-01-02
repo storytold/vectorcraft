@@ -159,6 +159,7 @@ pub(crate) fn import(
 ) -> Result<(String, SwatchNames, SwatchNames)> {
     let (mut imported, added, reused) = try_import(d, lib, name, reserved, known)?;
     imported.lay_out_added(d, wrap);
+    known.laid_out(&imported);
     for warning in std::mem::take(&mut imported.warnings) {
         if !warnings.contains(&warning) {
             warnings.push(warning);
