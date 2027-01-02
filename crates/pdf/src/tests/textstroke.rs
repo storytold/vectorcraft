@@ -1866,7 +1866,7 @@ fn an_invisible_type3_glyph_leaves_its_line_to_the_text_object_of_the_painted_ty
 }
 
 /// A ToUnicode map of these one-byte codes to the characters each stands for.
-fn to_unicode_map(codes: &[(u8, &str)]) -> String {
+pub(super) fn to_unicode_map(codes: &[(u8, &str)]) -> String {
     let rows: String = codes
         .iter()
         .map(|(code, text)| {

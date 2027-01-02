@@ -480,12 +480,15 @@ impl ActualText {
         let mut shown = self.waiting.shown;
         let until = if glyphs.iter().any(|g| g.letter.is_some()) { last_repeats(glyphs) } else { vec![] };
         for ((i, g), until) in (from..).zip(glyphs).zip(until) {
+            if g.space() && g.drawn().is_some() {
+                looks.pass = i;
+            }
             let Some(letter) = g.letter.as_deref().filter(|_| g.look.fill.is_some()) else { continue };
             let Some((_, reach)) = g.drawing() else { continue };
             let place = g.place();
             let last = looks.drawn.get(&place).copied();
             let alike = |last: usize| self.waiting.glyphs.get(last).is_some_and(|last| last.stretch == g.stretch && repeats_letter(last, g));
-            let repeats = last.filter(|(last, _)| alike(*last)).is_some_and(|(_, index)| {
+            let repeats = last.filter(|(last, _)| *last >= looks.pass && alike(*last)).is_some_and(|(_, index)| {
                 let since = looks.reaches.get(index.saturating_add(1)..).unwrap_or_default();
                 looks.pairs = looks.pairs.saturating_add(since.len());
                 looks.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < i && overlap(a, &reach))
@@ -789,6 +792,9 @@ struct LetterLooks {
     drawn: HashMap<Place, (usize, usize)>,
     /// A box round all that each of those paints, and the index of the last glyph that repeats it.
     reaches: Vec<(Rect, usize)>,
+    /// The index of the last space of an outline font with ink, after which no glyph repeats one before it
+    /// ([`ActualText::end_pass`]).
+    pass: usize,
     /// How many of [`Self::reaches`] were compared with glyphs drawn again ([`MAX_SPAN_PAIRS`]).
     pairs: usize,
 }

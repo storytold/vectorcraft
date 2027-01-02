@@ -574,9 +574,13 @@ fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept()
         );
         assert_eq!(lines(&open_artboard_clip_span(&content)), want, "the second space after {color}");
     }
-    // A space between two alike hides what the first painted, unless it is drawn again itself after them.
-    let between = "( ) Tj 10 0 Td ( ) Tj -10 0 Td ( ) Tj";
-    for (spaces, want) in [(between.to_string(), &["A", "BC"][..]), (format!("{between} 10 0 Td ( ) Tj"), &["A", "B", "C"][..])] {
+    // A space between two alike hides what the first painted, unless it is drawn again itself after them. Spaces
+    // drawn again after one of another font that shows a letter are over it.
+    for (spaces, want) in [
+        ("( ) Tj 10 0 Td ( ) Tj -10 0 Td ( ) Tj", &["A", "BC"][..]),
+        ("( ) Tj 10 0 Td ( ) Tj -10 0 Td ( ) Tj 10 0 Td ( ) Tj", &["A", "B", "C"][..]),
+        ("( ) Tj 10 0 Td ( ) Tj /F2 20 Tf (A) Tj /T3 20 Tf -10 0 Td ( ) Tj 10 0 Td ( ) Tj", &["A", "BC"][..]),
+    ] {
         let content = format!(
             "0 g /Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
              q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td {spaces} ET Q \
@@ -617,20 +621,23 @@ const OPEN_PAGE_CLIP: &str = "0 0 m 100 0 l 100 100 l 0 100 l W n";
 /// opens. A blend mode set between them doesn't: it is in effect only when something is drawn in it.
 const ROUND_UPPER: &str = "0 70 m 100 70 l 100 98 l 0 99 l h W n";
 
-/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1`, a Type 3 font `/T3` whose space
-/// paints a box, another, `/T4`, whose letter x paints nothing, and a blend mode `/M`. The page states its trim
-/// box, as one written from an artboard does: only text on a page without one is the notice of a file saved
-/// without its PDF part.
+/// Opens a 100 pt `.ai` page that draws `content`, with Helvetica as `/F1` and as `/F2`, where the letter A stands
+/// for a space, a Type 3 font `/T3` whose space paints a box, another, `/T4`, whose letter x paints nothing, and a
+/// blend mode `/M`. The page states its trim box, as one written from an artboard does: only text on a page
+/// without one is the notice of a file saved without its PDF part.
 fn open_artboard_clip_span(content: &str) -> ImportReport {
     use vectorcraft_testkit::pdf::{first_extra, pdf_with};
     let t3 = first_extra(1);
     let box_font = super::textstroke::type3_font(t3, ' ', 600.0, "0 0 600 700 re f");
     let t4 = t3 + box_font.len();
     let bare_font = super::textstroke::type3_font(t4, 'x', 600.0, "");
-    let extras: Vec<&str> = box_font.iter().chain(&bare_font).map(String::as_str).collect();
+    let map = t4 + bare_font.len();
+    let inked_space = super::textstroke::to_unicode_map(&[(b'A', " ")]);
+    let extras: Vec<&str> = box_font.iter().chain(&bare_font).chain([&inked_space]).map(String::as_str).collect();
     let page = PdfPage {
         resources: format!(
-            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R /T4 {t4} 0 R >> \
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+             /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {map} 0 R >> /T3 {t3} 0 R /T4 {t4} 0 R >> \
              /ExtGState << /M << /BM /Multiply >> >>"
         ),
         entries: "/TrimBox [0 0 100 100] /PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
