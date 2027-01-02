@@ -682,7 +682,7 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Rearrange waiting for its click takes the press whole: the grid's top-left goes where it was pressed, and the
         // tool gets no press, drag or release.
-        if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.any_dialog_open() {
+        if crate::dialogs::rearrange_artboards::refresh_placement(&mut app) && !app.dialog_has_keys() {
             let at = pointer_event(&self.ctx, PointerKind::Down, pointer, cx, self.rotate_ctrl(pointer.mods)).pos;
             app.session.tool_press_elsewhere();
             crate::dialogs::rearrange_artboards::place(&mut app, Some(at));
@@ -991,12 +991,12 @@ impl CanvasTool for SessionTool<'_> {
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
             ToolKey::Submit => {
-                // In Presentation Mode Enter opens no dialog: the tool takes none.
-                let presenting = self.app().ui.screen_mode == 3;
-                if !presenting && self.place_rearrange() {
-                    return true;
+                // In Presentation Mode Enter opens no dialog, and under a dialog or a popup in which nothing has the focus
+                // it opens none either: the tool takes none.
+                if self.app().ui.screen_mode == 3 || self.app().dialog_has_keys() {
+                    return false;
                 }
-                !presenting && (self.send_key(EngineKey::Enter, held) || self.enter(held))
+                self.place_rearrange() || self.send_key(EngineKey::Enter, held) || self.enter(held)
             }
             ToolKey::Cancel => {
                 // In Presentation Mode Escape leaves the mode, and an open popup whose field gave up the focus closes: the
@@ -1691,9 +1691,12 @@ fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: Vie
 }
 
 /// Whether the tool in use isn't told that the pointer hovers over the canvas: a plug-in's tool, whose code each hover
-/// runs, while a button is held or while a menu, list or other popup is open in the canvas's window.
+/// runs, while a button is held or while a menu, list or other popup is open in the canvas's window. An icon column's
+/// flyout is not counted: the panel it shows leaves the canvas to the tool, as a docked panel does.
 fn hover_withheld(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
-    plugin_tool(app) && (ctx.input(|i| i.pointer.any_down()) || !craft::ui::runtime::overlay::open_popups(ctx).is_empty())
+    let flyouts = crate::panel_docking::panel_layers(app);
+    let popup_open = || craft::ui::runtime::overlay::open_popups(ctx).iter().any(|(id, _, _)| !flyouts.contains(id));
+    plugin_tool(app) && (ctx.input(|i| i.pointer.any_down()) || popup_open())
 }
 
 /// Whether the tool in use is a plug-in's.

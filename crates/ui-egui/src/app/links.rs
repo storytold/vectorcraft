@@ -129,9 +129,15 @@ impl VectorcraftApp {
     }
 
     /// Shows what a look at the linked files found or updated: the counts and the warnings in the status bar,
-    /// and the question about the files to ask about.
+    /// after the start's notices while they stand ([`crate::start_notices::beside`]), and the question about
+    /// the files to ask about.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn report_link_look(&mut self, r: &serde_json::Value) {
+        crate::start_notices::beside(self, |app| app.show_link_look(r));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_link_look(&mut self, r: &serde_json::Value) {
         let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
         if n("updated") > 0 {
             self.status(crate::i18n::msg_n(
@@ -214,6 +220,35 @@ mod tests {
 
         assert_eq!(app.ui.status, "one.tif: The plate names changed (+1)");
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), warnings.map(str::to_owned).to_vec())));
+    }
+
+    /// What a look at the linked files found goes after the notices of the start, and the next message replaces both. A
+    /// later look that finds nothing leaves them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_look_at_the_linked_files_keeps_the_notices_of_the_start() {
+        use crate::chrome::status_message;
+        use crate::start_notices::{files_asked, keep, poll};
+
+        let notice = "Start notice";
+        for found in [
+            serde_json::json!({"updated": [1]}),
+            serde_json::json!({"modified": [1, 2]}),
+            serde_json::json!({"updated": [1], "warnings": ["one.tif: changed"]}),
+        ] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.status_first(notice);
+            keep(&mut app);
+            files_asked(&mut app);
+            poll(&mut app);
+            for look in [&found, &serde_json::json!({})] {
+                app.report_link_look(look);
+                assert_ne!(app.ui.status, notice, "{found}");
+                assert_eq!(status_message(&app), format!("{notice}; {}", app.ui.status), "{found}");
+            }
+            app.status("Later");
+            assert_eq!(status_message(&app), "Later", "{found}");
+        }
     }
 
     /// A scan must not consume failures reported after a pending batch was submitted.

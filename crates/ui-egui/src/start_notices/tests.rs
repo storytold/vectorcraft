@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::recovery::RecoveryStore;
+use vectorcraft_engine::plugin_events::Notice;
 
 use super::*;
 use crate::Services;
@@ -13,7 +17,12 @@ const NOTICES: [&str; 2] = ["fonts not copied: Example Sans", "Sent to Office"];
 
 /// An app that shows and keeps the start's [`NOTICES`], whose files read as `file`.
 fn started(file: Result<Vec<u8>, String>) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    started_with(file, Services::default())
+}
+
+/// [`started`] with the host's other `services`.
+fn started_with(file: Result<Vec<u8>, String>, services: Services) -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(Session::new(), services);
     app.services.read = Some(Box::new(move |_: &str| file.clone()));
     for notice in NOTICES.iter().rev() {
         app.status_first(*notice);
@@ -55,16 +64,123 @@ fn the_notices_stay_while_a_file_opens() {
     });
 }
 
-/// The app's frame ends the start's work.
+/// The app's frame ends the start's work, and the notices that no message followed are the status text until the next
+/// one.
 #[test]
-fn a_frame_drops_notices_that_no_message_followed() {
+fn a_frame_ends_the_start_that_set_no_message() {
     let mut app = started(Ok(document()));
     let ctx = crate::testing::ui_context();
-    app.tick(&ctx);
-    assert!(app.ui.start_notices.is_some(), "files are still held back");
     files_asked(&mut app);
     app.tick(&ctx);
+    assert_eq!(status_message(&app), NOTICES.join("; "));
+    app.status("Later");
+    assert_eq!(status_message(&app), "Later");
+    app.tick(&ctx);
     assert!(app.ui.start_notices.is_none());
+}
+
+/// A warning that the app gives by itself goes after the notices that still show, during the start's work and after it,
+/// with and without a message between. The next such warning replaces it. Notices that another message replaced do not
+/// come back.
+#[test]
+fn a_warning_the_app_gives_by_itself_goes_after_the_notices() {
+    let warn = |app: &mut VectorcraftApp, warning: &str| beside(app, |app| app.status(warning));
+    for (message, ended) in [(None, false), (Some("Opened"), false), (None, true), (Some("Opened"), true)] {
+        let mut app = started(Ok(document()));
+        if let Some(message) = message {
+            app.status(message);
+        }
+        if ended {
+            files_asked(&mut app);
+            poll(&mut app);
+        }
+        for warning in ["A warning", "Another warning"] {
+            warn(&mut app, warning);
+            assert_eq!(status_message(&app), before(warning), "{message:?}, ended {ended}");
+            poll(&mut app);
+            assert_eq!(status_message(&app), before(warning), "{message:?}, ended {ended}, a frame later");
+        }
+
+        files_asked(&mut app);
+        poll(&mut app);
+        app.status("Later");
+        assert_eq!(status_message(&app), "Later", "{message:?}, ended {ended}");
+        warn(&mut app, "A warning");
+        assert_eq!(status_message(&app), "A warning", "{message:?}, ended {ended}");
+    }
+}
+
+/// A store of recovery copies that can't be listed, so no round of copies can start.
+struct Unlistable;
+
+impl RecoveryStore for Unlistable {
+    fn list(&self) -> Result<Vec<String>, String> {
+        Err("the store can't be listed".into())
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        Err(format!("no entry {name}"))
+    }
+    fn write(&self, _name: &str, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn location(&self) -> String {
+        "a store".into()
+    }
+}
+
+/// A warning of Data Recovery's or the automatic saves' timer, or of a plug-in that reacts to a change, goes after the
+/// notices once the start has ended, with a changed document open. The next message replaces them.
+#[test]
+fn warnings_of_timers_and_plugin_handlers_go_after_the_notices() {
+    fn recovery_round(app: &mut VectorcraftApp) {
+        for now in [0.0, 120.0] {
+            crate::recovery::tick(app, now);
+        }
+    }
+    fn automatic_save(app: &mut VectorcraftApp) {
+        app.session.prefs.save_to_file_automatically = true;
+        app.session.prefs.save_to_file_interval = 1;
+        app.ui.answering_control = true;
+        for now in [0.0, 60.0] {
+            crate::autosave::frame(app, now);
+        }
+        app.ui.answering_control = false;
+    }
+    fn plugin_handler(app: &mut VectorcraftApp) {
+        let notice = Notice {
+            plugin: "test.example".into(),
+            name: "Example".into(),
+            event: "document.changed",
+            level: vectorcraft_plugins::LogLevel::Warn,
+            text: "nothing to measure".into(),
+            failure: None,
+        };
+        assert!(app.show_event_notices(vec![notice]));
+    }
+    type Give = fn(&mut VectorcraftApp);
+    let cases: [(&str, Give); 3] = [
+        ("Couldn't save recovery data: the store can't be listed", recovery_round),
+        ("Saving changes to the file automatically waits until the agent's request ends.", automatic_save),
+        ("Example: nothing to measure", plugin_handler),
+    ];
+    for (warning, give) in cases {
+        let mut app = started_with(Ok(document()), Services { recovery_store: Some(Arc::new(Unlistable)), ..Services::default() });
+        crate::io::open_reporting(&mut app, "/art/first.vectorcraft").unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        files_asked(&mut app);
+        poll(&mut app);
+        assert!(app.ui.start_notices.as_ref().is_some_and(|kept| kept.settled.is_some()), "{warning}: the start has ended");
+
+        give(&mut app);
+        assert_eq!(status_message(&app), before(warning));
+        poll(&mut app);
+        assert_eq!(status_message(&app), before(warning), "a frame later");
+        app.status("Later");
+        assert_eq!(status_message(&app), "Later", "{warning}");
+    }
 }
 
 /// A file that can't be opened leaves its error after the notices, each translated as it is alone.
@@ -124,8 +240,8 @@ fn the_hover_keeps_an_open_message_and_its_notes() {
     assert_eq!(lines[lines.len() - 4..], ["… (+27)", &message, "• a note", "• another note"]);
 }
 
-/// The notices stay until the start's files have been asked for and its work has ended, and go when no message was
-/// set over them.
+/// The notices stay until the start's files have been asked for and its work has ended, and the next message replaces
+/// them, also when none was set over them before.
 #[test]
 fn the_notices_stay_until_the_start_has_ended() {
     let mut app = started(Ok(document()));
@@ -142,9 +258,13 @@ fn the_notices_stay_until_the_start_has_ended() {
 
     let mut app = started(Ok(document()));
     files_asked(&mut app);
-    poll(&mut app);
-    assert!(app.ui.start_notices.is_none(), "the status text is the notices themselves");
-    assert_eq!(status_message(&app), NOTICES.join("; "));
+    for _ in 0..2 {
+        poll(&mut app);
+        assert_eq!(status_message(&app), NOTICES.join("; "), "the status text is the notices themselves");
+    }
+    assert!(beside_progress(&app.ui).is_empty(), "later progress hides them as it hides any status text");
+    app.status("Later");
+    assert_eq!(status_message(&app), "Later");
 
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
     keep(&mut app);
@@ -244,6 +364,24 @@ fn a_repeated_command_error_replaces_the_notices() {
     assert_eq!(status_message(&app), before(&crate::i18n::msg(&error)));
     assert_eq!(app.run("document.node", json!({"id": 999_999})).unwrap_err(), error);
     assert_eq!(status_message(&app), crate::i18n::msg(&error));
+}
+
+/// The error of a command that the app runs by itself goes after the notices, also when it repeats the one before it.
+#[test]
+fn an_error_of_a_command_the_app_runs_by_itself_goes_after_the_notices() {
+    let mut app = started(Ok(document()));
+    files_asked(&mut app);
+    poll(&mut app);
+    for times in [1, 2] {
+        let mut error = String::new();
+        beside(&mut app, |app| error = app.run("document.node", json!({"id": 999_999})).unwrap_err());
+        for _ in 0..2 {
+            assert_eq!(status_message(&app), before(&crate::i18n::msg(&error)), "failed {times} times");
+            poll(&mut app);
+        }
+    }
+    app.status("Later");
+    assert_eq!(status_message(&app), "Later");
 }
 
 /// A message written to the status text without a new write count follows the notices while the start works and
