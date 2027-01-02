@@ -1,0 +1,5 @@
+# Unsaved work at the end of a Linux session
+
+- When Linux or a BSD signs the user out, restarts or shuts down, VectorCraft writes recovery copies of the unsaved changes and closes without asking, and the next start offers them. Without unsaved changes it leaves no copies. The same happens when the terminal it was started from closes, with Ctrl+C in that terminal, and when the display server goes away.
+- Ctrl+C a second time ends the app at once. An app started with `nohup` goes on when its terminal closes.
+- An update that is ready to install is not started at the end of the session.
