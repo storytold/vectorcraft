@@ -300,10 +300,18 @@ fn write_checked_in(
     allowed(&target)?;
     // Only whether a file is there: its permissions are read again once it is about to be replaced.
     let replacing = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
-    let tmp_name = temp_path(&target)?.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
     // Replacing a file: owner-only while it is written, as in `write_atomic_with`.
     let mode = if replacing { Mode::RUSR | Mode::WUSR } else { Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH };
     let new_file = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // Through the open folder, which may have moved.
+    let in_use = |file: &Path| rustix::fs::statat(&dir, file.file_name().unwrap_or_default(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+    let create = |tmp: &Path| Ok(File::from(rustix::fs::openat(&dir, tmp.file_name().unwrap_or_default(), new_file, mode)?));
+    let (tmp, made) = match at_free_temp_path(&target, in_use, create) {
+        Ok((tmp, file)) => (tmp, Ok(file)),
+        // `copy_to_new` moves an incomplete new file to this name.
+        Err(e) => (temp_path(&target)?, Err(e)),
+    };
+    let tmp_name = tmp.file_name().unwrap_or_default().to_os_string();
     let remove_tmp = || {
         // Best effort: the temporary file is all there is to clean up.
         let _ = rustix::fs::unlinkat(&dir, &tmp_name, AtFlags::empty());
@@ -386,7 +394,7 @@ fn write_checked_in(
     let rename_refused = || RENAME_REFUSED.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let rename_refused = || false;
-    match rustix::fs::openat(&dir, &tmp_name, new_file, mode).map(File::from) {
+    match made {
         Ok(mut f) => {
             let marked =
                 mark_unfinished(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, Mode::RUSR | Mode::WUSR)?)));
@@ -492,13 +500,11 @@ fn write_checked_in(
             write_over_in(&over, refused.into(), &before_replace)
         }
         // A folder that isn't there, a full volume: nothing can be saved there.
-        Err(e) if matches!(io::Error::from(e).kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
-            Err(e.into())
-        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => Err(e),
         Err(refused) => {
             // The folder takes no temporary file: it is written in the system's folder and copied in.
-            let elsewhere = std::env::temp_dir().join(&tmp_name);
-            let mut f = create_private(&elsewhere).map_err(|_| io::Error::from(refused))?;
+            let elsewhere = at_free_temp_path(&std::env::temp_dir().join(&name), name_in_use, create_private);
+            let Ok((elsewhere, mut f)) = elsewhere else { return Err(refused) };
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
             drop(f);
             let remove = || {
@@ -513,7 +519,7 @@ fn write_checked_in(
                 let placed = File::open(&elsewhere).and_then(|from| match create_target() {
                     Ok(to) => copy_to_new(from, to),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
-                    Err(_) => Err(refused.into()),
+                    Err(_) => Err(refused),
                 });
                 remove();
                 return placed.and_then(|()| synced());
@@ -533,7 +539,7 @@ fn write_checked_in(
                 synced: &synced,
                 still_allowed: &still_allowed,
             };
-            write_over_in(&over, refused.into(), &before_replace)
+            write_over_in(&over, refused, &before_replace)
         }
     }
 }
@@ -741,7 +747,7 @@ fn keep_acl_at(_: &std::os::fd::OwnedFd, _: &std::ffi::OsStr, _: &rustix::fs::St
 fn write_atomic_stepping(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    create: impl FnOnce(&Path) -> io::Result<File>,
+    create: impl FnMut(&Path) -> io::Result<File>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     write_atomic_staged(path, &resolve_link(path)?, fill, create, || Ok(()), || Ok(()), |tmp, target, _| rename(tmp, target))
@@ -757,7 +763,7 @@ fn write_atomic_staged(
     path: &Path,
     resolved: &Resolved,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    create: impl FnOnce(&Path) -> io::Result<File>,
+    create: impl FnMut(&Path) -> io::Result<File>,
     check: impl Fn() -> io::Result<()>,
     before_replace: impl Replacing,
     rename: impl FnOnce(&Path, &Path, &dyn Fn() -> io::Result<()>) -> io::Result<()>,
@@ -768,18 +774,7 @@ fn write_atomic_staged(
     }
     let target = &resolved.target;
     let check = || still_leads_to(path, resolved).and_then(|()| check());
-    let beside = temp_path(target)?;
-    // `refused`: why the folder takes no temporary file (it is in the system's folder then).
-    let (tmp, mut f, refused) = match create(&beside) {
-        Ok(f) => (beside, f, None),
-        // A folder that isn't there, a full volume: nothing can be saved there.
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => return Err(e),
-        Err(e) => {
-            let Some(tmp) = beside.file_name().map(|n| std::env::temp_dir().join(n)) else { return Err(e) };
-            let Ok(f) = create_private(&tmp) else { return Err(e) };
-            (tmp, f, Some(e))
-        }
-    };
+    let (tmp, mut f, refused) = staging_file(target, create)?;
     // Cleanup looks only beside the target.
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
@@ -1133,21 +1128,10 @@ fn write_new_linking(
 fn write_new_staged(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
-    create: impl FnOnce(&Path) -> io::Result<File>,
+    create: impl FnMut(&Path) -> io::Result<File>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let beside = temp_path(path)?;
-    // `refused`: why the folder takes no temporary file (it is in the system's folder then).
-    let (tmp, mut f, refused) = match create(&beside) {
-        Ok(f) => (beside, f, None),
-        // A folder that isn't there, a full volume: nothing can be created there.
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => return Err(e),
-        Err(e) => {
-            let Some(tmp) = beside.file_name().map(|n| std::env::temp_dir().join(n)) else { return Err(e) };
-            let Ok(f) = create_private(&tmp) else { return Err(e) };
-            (tmp, f, Some(e))
-        }
-    };
+    let (tmp, mut f, refused) = staging_file(path, create)?;
     // Cleanup looks only beside `path`.
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
@@ -1552,6 +1536,8 @@ thread_local! {
     /// Tests: the folder refuses [`write_atomic_checked`]'s rename, and the volume has no rename that
     /// replaces nothing ([`rename_no_replace`]).
     static RENAME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the number of this thread's next temporary name, once [`leave_files`] has set it.
+    static OWN_NUMBER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Tests: run once after the caller of [`write_atomic_staged`] has looked at the file it replaces.
     static BEFORE_STAGING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: run once right before a new file is renamed to its name.
@@ -1634,8 +1620,70 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())));
     }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    let n = OWN_NUMBER.with(|own| own.take().inspect(|n| own.set(Some(n + 1)))).unwrap_or(n);
     let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
     Ok(target.with_file_name(format!(".{name}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
+}
+
+/// The temporary file for `target`, which `create` makes beside it, and its path. In a folder that takes no
+/// temporary file it is in the system's folder, and the third value says why. An error when nothing can be
+/// saved at `target`: its folder is not there, or the volume is full.
+fn staging_file(target: &Path, create: impl FnMut(&Path) -> io::Result<File>) -> io::Result<(PathBuf, File, Option<io::Error>)> {
+    let refused = match at_free_temp_path(target, name_in_use, create) {
+        Ok((beside, file)) => return Ok((beside, file, None)),
+        Err(e) => e,
+    };
+    if matches!(refused.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+        return Err(refused);
+    }
+    let Some(name) = target.file_name() else { return Err(refused) };
+    match at_free_temp_path(&std::env::temp_dir().join(name), name_in_use, create_private) {
+        Ok((tmp, file)) => Ok((tmp, file, Some(refused))),
+        Err(_) => Err(refused),
+    }
+}
+
+/// What `make` gives for the first free one of [`temp_path`]'s names beside `target`, with that name. A
+/// process that ended in a save can have left files at the names that a later process with the same ID comes
+/// to. The copy of the old content goes to the same name with the extension `old`, so a name that has such a
+/// file is not free either. `in_use` says whether a file has a name. Fails with the error of `make`, and with
+/// `AlreadyExists` when a hundred names are taken.
+pub(crate) fn at_free_temp_path<T>(
+    target: &Path,
+    in_use: impl Fn(&Path) -> bool,
+    mut make: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    // Ended processes leave far fewer files for one document. A volume can report every name as taken.
+    for _ in 0..100 {
+        let path = temp_path(target)?;
+        if in_use(&path.with_extension("old")) {
+            continue;
+        }
+        match make(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|made| (path, made)),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+/// Whether a file has the name `path`, or a link that leads nowhere has it.
+pub(crate) fn name_in_use(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Tests: files at the next names that [`temp_path`] gives this thread for `target`, with the extension
+/// `extension`, as a process with the same ID leaves them when it ends in a write. Each has the content `left`.
+#[cfg(test)]
+pub(crate) fn leave_files(target: &Path, extension: &str) -> Vec<PathBuf> {
+    // Past the numbers that the other tests of the process take.
+    let first = OWN_NUMBER.with(std::cell::Cell::get).unwrap_or(1 << 40);
+    OWN_NUMBER.with(|own| own.set(Some(first)));
+    let files = (0..20).map(|_| temp_path(target).unwrap().with_extension(extension));
+    let files = files.inspect(|file| std::fs::write(file, b"left").unwrap()).collect();
+    OWN_NUMBER.with(|own| own.set(Some(first)));
+    files
 }
 
 /// What [`temp_path`] writes for the name of a file whose own name is too long.
@@ -3434,6 +3482,87 @@ mod tests {
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An ended process with the same ID left files at the next temporary names. A write takes a free name
+    /// beside its file: it replaces the file and does not write into it, and a new file appears whole. The
+    /// files that were left stay.
+    #[test]
+    fn a_write_passes_over_files_left_at_its_temporary_names() {
+        let d = vectorcraft_testkit::TempDir::new("atomic-names-left");
+        let [path, second, new] = ["doc.vectorcraft", "second name", "new.otf"].map(|name| d.join(name));
+        std::fs::write(&path, b"original").unwrap();
+        // This name of the file shows the new content too when the file is written into.
+        std::fs::hard_link(&path, &second).unwrap();
+        let mut left = leave_files(&path, "tmp");
+        write_atomic(&path, b"saved").unwrap();
+        left.extend(leave_files(&new, "tmp"));
+        let linked = std::cell::Cell::new(false);
+        let link = |tmp: &Path, to: &Path| {
+            linked.set(true);
+            std::fs::hard_link(tmp, to)
+        };
+        write_new_linking(&new, |f| f.write_all(b"created"), link).unwrap();
+        assert!(linked.get(), "the new file is linked in from a file beside it");
+        let read = |file: &PathBuf| std::fs::read_to_string(file).unwrap();
+        assert_eq!([&path, &second, &new].map(read), ["saved", "original", "created"]);
+        assert_eq!(left.iter().map(read).collect::<Vec<_>>(), vec!["left"; left.len()]);
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 3 + left.len(), "no other file stays");
+    }
+
+    /// The same for content that is copied into the file: through the system's folder, with files left there,
+    /// and after a refused rename, with copies of an older content left. A volume that reports every name as
+    /// taken counts as one that takes no temporary file.
+    #[test]
+    fn a_copy_into_the_file_passes_over_files_left_at_its_temporary_names() {
+        let d = vectorcraft_testkit::TempDir::new("atomic-copy-names-left");
+        let path = d.join("copy-names-left.vectorcraft");
+        std::fs::write(&path, b"original").unwrap();
+        let save = |content: &str, create: &dyn Fn(&Path) -> io::Result<File>| {
+            write_atomic_stepping(&path, |f| f.write_all(content.as_bytes()), create, |_, _| denied())
+                .map(|()| std::fs::read_to_string(&path).unwrap())
+        };
+        let elsewhere = leave_files(&std::env::temp_dir().join("copy-names-left.vectorcraft"), "tmp");
+        let through_the_system = save("through the system's folder", &|_| denied());
+        elsewhere.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        let left = leave_files(&path, "old");
+        let beside = save("beside", &create_new);
+        let all_taken = save("every name is taken", &|_| Err(io::ErrorKind::AlreadyExists.into()));
+        let saved = [through_the_system, beside, all_taken].map(Result::unwrap);
+        assert_eq!(saved, ["through the system's folder", "beside", "every name is taken"]);
+        assert!(!left.is_empty() && left.iter().all(|file| std::fs::read(file).unwrap() == b"left"));
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1 + left.len(), "no other file stays");
+    }
+
+    /// [`a_write_passes_over_files_left_at_its_temporary_names`] through the open folder, then in a folder that
+    /// takes no new file, with files left in the system's folder. (Root writes beside the file there too.)
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_checked_write_passes_over_files_left_at_its_temporary_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let name = "checked-names-left.txt";
+        let (d, root, _) = checked_folders("checked-names-left");
+        let folder = root.join("inside");
+        let (path, second) = (folder.join(name), root.join("second name"));
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::hard_link(&path, &second).unwrap();
+        let left = leave_files(&path, "tmp");
+        write_atomic_checked(&path, |f| f.write_all(b"saved"), under(&root)).unwrap();
+        assert_eq!([&path, &second].map(|file| std::fs::read_to_string(file).unwrap()), ["saved", "original"]);
+        let elsewhere = leave_files(&std::env::temp_dir().join(name), "tmp");
+        refuse_new_files(&folder);
+        let saved = write_atomic_checked(&path, |f| f.write_all(b"through the system's folder"), under(&root));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        elsewhere.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        saved.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"through the system's folder");
+        let mut stayed = leftovers(&folder, name);
+        stayed.sort();
+        let mut names = left.iter().map(|file| file.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(stayed, names, "only the files of the ended process stay");
+        assert!(system_temp_files(name).is_empty(), "{:?}", system_temp_files(name));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// A check that refuses after the file is filled keeps the old file, removes the temporary file
