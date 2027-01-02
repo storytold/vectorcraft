@@ -503,9 +503,13 @@ mod tests {
 
     #[test]
     fn a_document_to_place_keeps_far_art_that_can_fit() {
+        /// What is placed, the tops of its objects, whether the artboard goes with them, the scale, the artboard, and how
+        /// many objects and artboards are removed.
+        type Row = (&'static str, Vec<f64>, bool, (f64, f64), Option<Rect>, (usize, usize));
+
         let (same, small) = ((1.0, 1.0), (1e-7, 1e-7));
         let wide = Some(Rect::new(0.0, 3e9, 3e9, 3e9 + 100.0));
-        let rows: [(&str, Vec<f64>, bool, (f64, f64), Option<Rect>, (usize, usize)); _] = [
+        let rows: [Row; _] = [
             ("far art", vec![3e9], false, same, None, (0, 0)),
             ("far art with the artboard", vec![3e9], true, same, None, (1, 0)),
             ("art too far apart", vec![0.0, 3e9], false, same, None, (1, 0)),
