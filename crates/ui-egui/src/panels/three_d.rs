@@ -428,7 +428,8 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
 pub(crate) enum ColorRow {
     /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
     /// `opened` is the display color that a custom shading color had, which another RGB profile of the document changes.
-    /// `steps_undone` is the document's count, after a change of which the ids can name other objects.
+    /// `steps_undone` is the document's count, which tells whether the ids still name the same objects
+    /// ([`names_same_object`](vectorcraft_engine::DocState::names_same_object)).
     Setting { targets: Vec<(u64, Target)>, steps_undone: u64, key: String, opened: Option<Srgba> },
     /// Light `index` of the light lists of the selected objects' 3D effects that [`share_light_color`] with the first.
     /// `steps_undone` is as in [`ColorRow::Setting`].
@@ -440,8 +441,8 @@ pub(crate) enum ColorRow {
 }
 
 impl ColorRow {
-    /// Reports an active edit, a change to the opening effect or material surface, an undo or redo since an effect's picker
-    /// opened, or a light that cannot take a color.
+    /// Reports an active edit, a change to the opening effect or material surface, an undone step that had removed an
+    /// effect's object since the picker opened, or a light that cannot take a color.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
             return Some(tl!("Finish the active edit first."));
@@ -456,8 +457,10 @@ impl ColorRow {
             }
             Self::Effect(opened) => return opened.problem(app),
         };
-        let kept = st.steps_undone() == steps_undone
-            && targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
+        let kept = targets.iter().all(|(id, opened)| {
+            let id = NodeId(*id);
+            st.names_same_object(id, steps_undone) && doc.node(id).and_then(find).is_some_and(|now| now == *opened)
+        });
         if !kept {
             return Some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."));
         }

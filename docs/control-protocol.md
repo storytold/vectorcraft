@@ -397,10 +397,10 @@ object's effects, their fills and strokes with their effects for an edit of a fi
 `ui.dialog.confirm` compares that with the confirmed drawing, which is the drawing without a preview in progress. When
 they differ, or an object is gone, it fails with "The effects of the artwork changed while this dialog was open. Reopen
 this dialog to continue.": the dialog stays open, changes nothing and records no undo step, and it previews nothing
-while they differ. Both also apply once a step was undone or redone while the dialog was open, and once
-`symbol.exitEditing` or `text.discardEmpty` took back a step, as an id can name another object then. The same goes for a
-dialog that opened on an object that only a preview had drawn. Otherwise only the
-state at OK counts: an edit that another edit put back before OK refuses nothing, and neither
+while they differ. Both also apply once `undo`, `symbol.exitEditing` or `text.discardEmpty` took back the step that made
+one of the objects while the dialog was open, also after a `redo`, as the object's id can name another object then. The
+same goes for a dialog that opened on an object that only a preview had drawn. Otherwise only the
+state at OK counts: an edit that `undo` or another edit put back before OK refuses nothing, and neither
 does a change to what the edit does not read. A command that runs inside the dialog's preview leaves the confirmed
 drawing as it was, so it does not refuse OK, and OK drops what that command did; `undo` and `redo` cancel the preview
 and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and

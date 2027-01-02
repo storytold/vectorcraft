@@ -1550,6 +1550,44 @@ fn discard_empty_type_advances_rollbacks_only_when_taking_back_the_step_that_mad
     assert_eq!(s.doc().unwrap().steps_undone(), undone, "removing the text as a new step undoes none");
 }
 
+/// An ID names the same object until an undone step has freed it, also when a later Undo restores a higher next ID, when
+/// Redo gives the object back, and when Discard Empty Type or Exit Symbol Editing Mode takes the step back.
+#[test]
+fn an_id_names_the_same_object_until_an_undone_step_frees_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let made = |s: &mut Session| NodeId(s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap()["id"].as_u64().unwrap());
+    let same = |s: &Session, ids: [NodeId; 2], since: u64| ids.map(|id| s.doc().unwrap().names_same_object(id, since));
+    let ids = [made(&mut s), made(&mut s)];
+    let opened = s.doc().unwrap().steps_undone();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(same(&s, ids, opened), [true, true], "the undone move freed no ID");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(same(&s, ids, opened), [true, false], "the undo removed the second rectangle");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(same(&s, ids, opened), [true, false], "the ID was free before the redo");
+    let redone = s.doc().unwrap().steps_undone();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0, "ids": [ids[1].0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(same(&s, ids, redone), [true, true], "the ID was read after the redo");
+    assert_eq!(same(&s, ids, opened), [true, false], "a later undo of another step does not clear it");
+
+    let text = NodeId(s.execute("text.create", &json!({"x": 10, "y": 40, "text": ""})).unwrap()["id"].as_u64().unwrap());
+    let opened = s.doc().unwrap().steps_undone();
+    s.execute("text.discardEmpty", &json!({"id": text.0})).unwrap();
+    assert_eq!(same(&s, [ids[0], text], opened), [true, false], "Discard Empty Type");
+
+    s.execute("select.set", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    let before = NodeId(s.doc().unwrap().doc.peek_next_id());
+    s.execute("symbol.edit", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.peek_next_id() > before.0, "editing the symbol made objects");
+    let opened = s.doc().unwrap().steps_undone();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    assert_eq!(same(&s, [ids[1], before], opened), [true, false], "Exit Symbol Editing Mode");
+}
+
 /// Canceling an interaction whose preview changed the document advances `rollbacks`; canceling one that changed
 /// nothing leaves it as it is.
 #[test]
