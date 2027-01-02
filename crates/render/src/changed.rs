@@ -152,7 +152,9 @@ impl crate::Renderer {
         self.measured_bytes = 0;
         self.pass_bounds.clear();
         self.pass_pieces.clear();
-        self.pass_layers.clear();
+        if let Some(layers) = &mut self.pass_layers {
+            layers.clear();
+        }
         self.pass_brushes.clear();
         self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);

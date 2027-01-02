@@ -1945,9 +1945,16 @@ fn the_objects_of_a_layer_are_measured_once_for_several_artboards() {
     let empty: Vec<usize> = (0..12).filter(|i| alone[*i].is_none()).collect();
     assert_eq!(empty, [5, 7], "hidden art, and art that only touches the edge");
     OBJECTS_LOOKED_AT.set(0);
-    assert_eq!(Renderer::new().art_bounds_on_each(&d, &boards), alone);
+    let mut renderer = Renderer::new();
+    // The bounds kept with another stroke trimming are let go when the pass begins.
+    renderer.trim_key = crate::effects::stroke::trim_key() ^ 1;
+    assert_eq!(renderer.art_bounds_on_each(&d, &boards), alone);
     let looked = OBJECTS_LOOKED_AT.get();
     assert!(looked <= objects + boards.len(), "{looked} measures of {objects} objects on {} artboards", boards.len());
+    assert!(renderer.pass_layers.is_none(), "the boxes of the objects go with the pass");
+    assert!(!has_art_on_any(&d, [boards[5], boards[7]]));
+    let in_sublayer = Rect::new(942.0, 0.0, 958.0, 100.0);
+    assert!(has_art_on_any(&d, [boards[5], boards[7], in_sublayer]), "the sublayer's square, between two others");
     for (b, art) in boards.iter().zip(&alone) {
         assert_eq!(has_art_on_any(&d, [*b]), art.is_some(), "{b:?}");
     }

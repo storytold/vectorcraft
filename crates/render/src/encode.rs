@@ -664,10 +664,13 @@ pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
 /// Is there art on one of the artboard rectangles `rects` ([`art_bounds_on`])? Brush art is no longer
 /// made once an object on a rectangle is found.
 pub fn has_art_on_any(doc: &Document, rects: impl IntoIterator<Item = Rect>) -> bool {
+    let mut rects = rects.into_iter();
+    let first_two = [rects.next(), rects.next()];
     let mut renderer = Renderer::new();
+    renderer.pass_layers = first_two[1].map(|_| crate::PtrMap::default());
     let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let drawn = doc.with_open_fills_hidden();
-    rects.into_iter().any(|rect| {
+    first_two.into_iter().flatten().chain(rects).any(|rect| {
         renderer.check_outside(doc);
         crate::brush_fx::without_points(|| art_on(&drawn, rect, Some(&mut renderer), true)).is_some()
     })
@@ -876,13 +879,16 @@ impl crate::Renderer {
 
     /// [`Self::art_bounds_on`] of each of `rects`. The objects in a layer are measured once for all of them.
     pub fn art_bounds_on_each(&mut self, doc: &Document, rects: &[Rect]) -> Vec<Option<Rect>> {
+        self.pass_layers = (rects.len() > 1).then(crate::PtrMap::default);
         let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
         let drawn = doc.with_open_fills_hidden();
         let on = |rect: &Rect| {
             self.check_outside(doc);
             crate::brush_fx::without_points(|| art_on(&drawn, *rect, Some(&mut *self), false))
         };
-        rects.iter().map(on).collect()
+        let found = rects.iter().map(on).collect();
+        self.pass_layers = None;
+        found
     }
 
     /// Drops the kept bounds that a change outside `doc` makes stale.
@@ -1297,16 +1303,17 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
             _ => m.drawn_on_board(n, renderer).and_then(keep),
         }
     }
-    /// [`on`] of everything in `n`, a layer that draws its objects as they are. A renderer keeps the objects'
-    /// bounds for the next artboards ([`LayerBoxes`]).
+    /// [`on`] of everything in `n`, a layer that draws its objects as they are. In a pass over several artboards
+    /// the renderer keeps the objects' bounds for the next ones ([`LayerBoxes`]).
     fn on_layer(m: Measures, n: &Arc<Node>, keep: &mut dyn FnMut(Rect) -> Option<Rect>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
         let children = || n.children().into_iter().flatten();
-        let Some((board, r)) = m.board.zip(renderer.as_deref_mut()) else {
+        let board = m.board.filter(|_| renderer.as_deref().is_some_and(|r| r.pass_layers.is_some()));
+        let Some((board, r)) = board.zip(renderer.as_deref_mut()) else {
             return children().fold(None, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, renderer.as_deref_mut())));
         };
         let key = Arc::as_ptr(n) as usize;
         let stands = |k: &&Arc<LayerBoxes>| Arc::ptr_eq(&k.layer, n) && k.brushes == m.brushes.is_some() && k.frames == m.frames;
-        if let Some(kept) = r.pass_layers.get(&key).filter(stands).cloned() {
+        if let Some(kept) = r.pass_layers.as_ref().and_then(|layers| layers.get(&key)).filter(stands).cloned() {
             let near = kept.boxes.meeting(board).filter_map(|(b, ())| keep(*b)).reduce(|a, b| a.union(b));
             let others = kept.others.iter().filter_map(|i| n.children()?.get(*i));
             return others.fold(near, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, Some(&mut *r))));
@@ -1328,7 +1335,9 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
             found = craft_geom::union_opt(found, b);
         }
         let entry = LayerBoxes { layer: n.clone(), brushes: m.brushes.is_some(), frames: m.frames, boxes: Boxes::new(boxes), others };
-        r.pass_layers.insert(key, Arc::new(entry));
+        if let Some(layers) = &mut r.pass_layers {
+            layers.insert(key, Arc::new(entry));
+        }
         found
     }
     let symbols = doc.symbol_boxes();

@@ -3238,8 +3238,6 @@ fn a_group_holding_3d_art_is_measured_once_a_pass() {
     let planted = Rect::new(100.0, 0.0, 300.0, 100.0);
     r.geom.get_mut(&key).unwrap().bounds = Some(planted);
     for i in 1..3 {
-        // The layer has the bounds too: without them, the object's own are read.
-        r.pass_layers.clear();
         let rect = Rect::new(f64::from(i) * 100.0, 0.0, f64::from(i) * 100.0 + 100.0, 100.0);
         assert_eq!(r.art_bounds_on(&d, rect), Some(planted), "artboard {i}");
     }
@@ -3458,8 +3456,6 @@ fn a_group_with_a_hidden_member_is_measured_once_a_pass() {
     let planted = Rect::new(100.0, 0.0, 300.0, 100.0);
     r.pass_bounds.get_mut(&key).unwrap().1 = Some(planted);
     for i in 1..3 {
-        // The layer has the bounds too: without them, the object's own are read.
-        r.pass_layers.clear();
         let rect = Rect::new(f64::from(i) * 100.0, 0.0, f64::from(i) * 100.0 + 100.0, 100.0);
         assert_eq!(r.art_bounds_on(&d, rect), Some(planted), "artboard {i}");
     }

@@ -610,7 +610,9 @@ impl Renderer {
     /// document, type or a plug-in effect. The bounds of the objects in each layer go too.
     fn let_go_of_pass_brush_art(&mut self) {
         self.pass_pieces.clear();
-        self.pass_layers.clear();
+        if let Some(layers) = &mut self.pass_layers {
+            layers.clear();
+        }
         self.pass_brushes.clear();
     }
 
