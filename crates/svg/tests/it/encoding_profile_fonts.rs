@@ -333,6 +333,49 @@ fn an_embedded_font_has_the_composed_letters_it_draws() {
     assert_eq!(mapped, "eéêẹệ\u{301}\u{302}", "the typed characters, their parts, and the composed letters");
 }
 
+/// A letter with a variation selector keeps the glyph that the canvas draws, which differs from the letter's
+/// own, in the one font that all the type of the file shares.
+#[test]
+fn an_embedded_font_has_the_glyphs_of_variation_sequences() {
+    use skrifa::charmap::MapVariant;
+    use skrifa::{GlyphId, MetadataProvider};
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    const FAMILY: &str = "Variation Embedding Test";
+    let font = limited_font(FAMILY, "VariationEmbeddingTest-Regular", "HIx").unwrap();
+    let sequences = [('H', '\u{e0100}', source_sans_gid('n')), ('I', '\u{e0100}', source_sans_gid('m')), ('I', '\u{e0101}', None)];
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(with_variation_sequences(&font, &sequences).unwrap()), 1);
+    let face = db.face(FAMILY, "Regular").unwrap();
+    let mut d = Document::new(300.0, 200.0);
+    // The second is drawn in capitals.
+    let capitals = CharStyle { all_caps: true, ..style(FAMILY, "Regular") };
+    let types = [("xI", style(FAMILY, "Regular"), 'I'), ("i\u{e0100}", capitals, 'm'), ("xH\u{e0100}", style(FAMILY, "Regular"), 'n')];
+    for (i, (written, st, drawn)) in types.into_iter().enumerate() {
+        let node = text(Point::new(20.0, 60.0 + 30.0 * i as f64), &[(written, st)]);
+        let NodeKind::Text(t) = &node.kind else { panic!("{written:?} is type") };
+        let laid = vectorcraft_text::laid_out(t);
+        let last = laid.glyphs.last().unwrap();
+        assert_eq!((last.font_id, Some(last.gid)), (face.id(), source_sans_gid(drawn).map(u32::from)), "{written:?} on the canvas");
+        add(&mut d, node);
+    }
+    let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let fonts = embedded(&o.svg);
+    assert_eq!(fonts.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [format!("\"{FAMILY}\"")], "{:?}", o.warnings);
+    let copy = skrifa::FontRef::new(&fonts[0].2).unwrap();
+    let (map, metrics) = (copy.charmap(), copy.glyph_metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default()));
+    let width = |g: GlyphId| f64::from(metrics.advance_width(g).unwrap());
+    let listed: Vec<(u32, u32, f64)> = map
+        .variant_mappings()
+        .map(|(c, selector, glyph)| match glyph {
+            MapVariant::UseDefault => panic!("U+{c:X} has no glyph of its own"),
+            MapVariant::Variant(g) => (c, selector, width(g)),
+        })
+        .collect();
+    let canvas = |letter| face.advance(u32::from(source_sans_gid(letter).unwrap()));
+    assert_eq!(listed, [('H', 'n'), ('I', 'm')].map(|(c, drawn)| (u32::from(c), 0xe0100, canvas(drawn))));
+    assert_eq!(width(map.map('I').unwrap()), canvas('I'), "the letter alone");
+}
+
 /// The fallback face for e with two accents composes é on the way. Its rule leaves é to the face that
 /// the typed é is written in.
 #[test]
@@ -655,6 +698,25 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
         assert!(warnings.len() == 1 && warnings[0].contains(why), "{why}: {:?}", o.warnings);
         // A warning about a license names the font it is about.
         assert_eq!(warnings[0].contains(&format!("{CARRIED} Regular")), why == "license", "{:?}", o.warnings);
+    }
+}
+
+/// Type with a variation selector in a carried font stays text: the embedded subset has the glyph that the
+/// font lists for the character and its selector, also in All Caps.
+#[test]
+fn a_carried_font_keeps_type_with_a_variation_selector_live() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    let font = limited_font(CARRIED, "CarriedSequences-Regular", "HIhx").unwrap();
+    let font = with_variation_sequences(&font, &[('H', '\u{e0100}', source_sans_gid('n'))]).unwrap();
+    for (written, all_caps) in [("xH\u{e0100}", false), ("xh\u{e0100}", true)] {
+        let st = CharStyle { all_caps, ..style(CARRIED, "Regular") };
+        let o = export_full(&carried_doc(font.clone(), &[(written, st)], |_| {}), &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && carried_warnings(&o).is_empty(), "{written:?}: {:?}", o.warnings);
+        let fonts = embedded(&o.svg);
+        assert_eq!(fonts.len(), 1, "{written:?}");
+        let copy = skrifa::FontRef::new(&fonts[0].2).unwrap();
+        assert!(copy.charmap().map_variant('H', '\u{e0100}').is_some(), "{written:?}");
     }
 }
 

@@ -39,7 +39,7 @@ pub fn cut(font: &[u8], index: u32, chars: &str) -> Result<Vec<u8>, String> {
         .filter(|record| ![cmap_tag, os2_tag].contains(&record.tag.to_bytes()))
         .filter_map(|record| Some((record.tag.to_bytes(), Cow::Borrowed(cut.table(record.tag)?))))
         .collect();
-    tables.push((cmap_tag, Cow::Owned(sfnt::cmap(&map).ok_or("no characters to keep")?)));
+    tables.push((cmap_tag, Cow::Owned(sfnt::cmap(&map, None).ok_or("no characters to keep")?)));
     if let Some(os2) = face.raw_face().table(Tag::from_bytes(&os2_tag)) {
         tables.push((os2_tag, Cow::Owned(sfnt::os2_for(os2, &map))));
     }

@@ -88,7 +88,7 @@ fn source_sans_with(family: &str, keep: impl Fn(u32) -> bool) -> Vec<u8> {
     let font = skrifa::FontRef::new(SOURCE_SANS).unwrap();
     let map: Vec<(u32, u16)> = font.charmap().mappings().filter(|(c, _)| keep(*c)).map(|(c, g)| (c, u16::try_from(g.to_u32()).unwrap())).collect();
     let mut builder = FontBuilder::new();
-    builder.add_raw(Tag::new(b"cmap"), crate::embed::cmap(&map).unwrap());
+    builder.add_raw(Tag::new(b"cmap"), crate::embed::cmap(&map, None).unwrap());
     builder.add_raw(Tag::new(b"name"), name_table(&[(1, family), (2, "Regular"), (4, family), (6, "Viettest-Regular")]).unwrap());
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());

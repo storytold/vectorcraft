@@ -20,6 +20,12 @@ fn is_drawable(c: char) -> bool {
     craft::font_catalog::drawable_characters(c.encode_utf8(&mut [0; 4]), |c| c).next().is_some()
 }
 
+/// Is `c` a variation selector that the shaper looks up in the font's character table together with the
+/// character before it? It leaves the Mongolian ones to the font's layout features.
+pub(crate) fn selects_glyph(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
 /// Does the shaper hide `c` in a font without a glyph for it, as it hides a Mongolian free variation
 /// selector or a direction mark? It shows U+180F and the shorthand format controls. The tags of an
 /// emoji flag are hidden too, but they tell which flag it is, so they need a font that has them.
@@ -93,7 +99,7 @@ fn ordered_parts(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> bool, 
     let mut parts: Vec<char> = vec![];
     // A letter and its marks. The shaper takes none of them apart when a variation selector is among them.
     for letter in characters.chunk_by(|_, &next| is_combining_mark(next)) {
-        let has_selector = letter.iter().any(|c| matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'));
+        let has_selector = letter.iter().any(|&c| selects_glyph(c));
         for &c in letter {
             let start = parts.len();
             if has_selector || !decompose_in_font(c, rules, &has, &mut parts) {

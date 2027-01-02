@@ -3,7 +3,7 @@
 
 use super::{Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs};
 use vectorcraft_doc::Document;
-use vectorcraft_text::embed::Embedding;
+use vectorcraft_text::embed::{Embedding, variation_sequences};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 /// The characters type uses from one font.
@@ -13,7 +13,11 @@ pub(super) struct FontChars {
     pub(super) written: BTreeSet<char>,
     /// The characters the font composes those from ([`FontFace::composed_in_cluster`]).
     pub(super) composed: BTreeSet<char>,
-    /// Both, in the type that may use the font's layout features: all but `unshaped`.
+    /// The characters written with a variation selector after them, and the selector
+    /// ([`vectorcraft_text::embed::variation_sequences`]).
+    pub(super) sequences: BTreeSet<(char, char)>,
+    /// The characters of `written` and `composed` in the type that may use the font's layout features: all
+    /// but `unshaped`.
     shaped: BTreeSet<char>,
     /// Those of complex scripts ([`own_paint::is_complex`]) in paragraphs that a Standard composer
     /// sets, without the font's layout features.
@@ -35,16 +39,19 @@ impl FontChars {
             set.insert(c);
         }
         self.parts_apart |= !rtl && !self.parts_apart && !shown.chars().any(unshaped) && face.needs_layout_for_cluster(shown);
+        self.sequences.extend(variation_sequences(shown));
         self.written.extend(shown.chars());
         self.composed.extend(parts);
     }
 
     /// Adds the characters of `more`, which are from the same font.
-    pub(super) fn append(&mut self, mut more: Self) {
-        self.written.append(&mut more.written);
-        self.composed.append(&mut more.composed);
-        self.shaped.append(&mut more.shaped);
-        self.unshaped.append(&mut more.unshaped);
+    pub(super) fn append(&mut self, more: Self) {
+        // `BTreeSet::append` builds the whole set again, once for each type object of the document.
+        self.written.extend(more.written);
+        self.composed.extend(more.composed);
+        self.sequences.extend(more.sequences);
+        self.shaped.extend(more.shaped);
+        self.unshaped.extend(more.unshaped);
         self.parts_apart |= more.parts_apart;
     }
 
@@ -53,6 +60,13 @@ impl FontChars {
     pub(super) fn need_layout(&self, face: &FontFace) -> bool {
         self.parts_apart || face.needs_layout_for(&self.shaped.iter().copied().collect::<Vec<_>>())
     }
+}
+
+/// The glyph that an embedded copy of `face` has for `shown` when that is one character and a variation
+/// selector after it. `None` for other text and when the font lists no glyph for the two.
+pub(super) fn sequence_glyph(face: &FontFace, shown: &str) -> Option<u32> {
+    let (c, selector) = variation_sequences(shown).next().filter(|_| shown.chars().nth(2).is_none())?;
+    face.glyph_for_sequence(c, selector)
 }
 
 /// A font that draws some of a type object's characters.

@@ -32,17 +32,25 @@ fn runs(map: &[(u32, u16)]) -> Vec<(u32, u32, u16)> {
 
 /// A `cmap` table mapping `map`'s characters (sorted, unique) to their glyphs: a format 4
 /// subtable for the Basic Multilingual Plane and, when characters lie beyond it (or it would be
-/// too long), a format 12 one for all of them. `None` when there is nothing to map.
-pub(crate) fn cmap(map: &[(u32, u16)]) -> Option<Vec<u8>> {
+/// too long), a format 12 one for all of them. `variations` is a format 14 subtable of variation sequences
+/// to add. `None` when there is neither a character to map nor such a subtable.
+pub(crate) fn cmap(map: &[(u32, u16)], variations: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if map.is_empty() && variations.is_none() {
+        return None;
+    }
     let all = runs(map);
-    let last = all.last()?.1;
+    let last = all.last().map_or(0, |run| run.1);
     let mut bmp: Vec<(u32, u32, u16)> = runs(&map.iter().copied().filter(|(c, _)| *c < 0xffff).collect::<Vec<_>>());
     // The closing segment every format 4 subtable ends with.
     bmp.push((0xffff, 0xffff, 0));
     let f4_len = 16 + 8 * bmp.len();
     let f4 = f4_len <= usize::from(u16::MAX);
     let f12 = !f4 || last >= 0xffff;
-    let mut subtables: Vec<(u16, Vec<u8>)> = Vec::new();
+    // Each with its platform and encoding, in the order of those.
+    let mut subtables: Vec<([u16; 2], Vec<u8>)> = Vec::new();
+    if let Some(variations) = variations {
+        subtables.push(([0, 5], variations));
+    }
     if f4 {
         let seg_x2 = u16::try_from(bmp.len() * 2).ok()?;
         let sel = bmp.len().ilog2() as u16;
@@ -58,7 +66,7 @@ pub(crate) fn cmap(map: &[(u32, u16)]) -> Option<Vec<u8>> {
         // The closing segment maps to glyph 0: 0xffff + 1.
         s.extend(bmp.iter().flat_map(|(start, end, g)| if *end == 0xffff { 1u16 } else { g.wrapping_sub(u(*start)) }.to_be_bytes()));
         s.extend(bmp.iter().flat_map(|_| 0u16.to_be_bytes()));
-        subtables.push((1, s));
+        subtables.push(([3, 1], s));
     }
     if f12 {
         let n = u32::try_from(all.len()).ok()?;
@@ -73,15 +81,16 @@ pub(crate) fn cmap(map: &[(u32, u16)]) -> Option<Vec<u8>> {
                 s.extend(v.to_be_bytes());
             }
         }
-        subtables.push((10, s));
+        subtables.push(([3, 10], s));
     }
-    // Header and encoding records (Windows platform: 1 = BMP, 10 = full repertoire).
+    // Header and encoding records (Unicode platform: 5 = variation sequences; Windows platform:
+    // 1 = BMP, 10 = full repertoire).
     let mut out = Vec::new();
     out.extend(0u16.to_be_bytes());
     out.extend(u16::try_from(subtables.len()).ok()?.to_be_bytes());
     let mut offset = 4 + 8 * subtables.len();
-    for (encoding, s) in &subtables {
-        out.extend(3u16.to_be_bytes());
+    for ([platform, encoding], s) in &subtables {
+        out.extend(platform.to_be_bytes());
         out.extend(encoding.to_be_bytes());
         out.extend(u32::try_from(offset).ok()?.to_be_bytes());
         offset += s.len();

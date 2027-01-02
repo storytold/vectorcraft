@@ -428,8 +428,8 @@ impl Writer<'_> {
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
     /// it with every one of those glyphs: the font's license allows embedding it as a subset (such a
     /// font is one: [`FontFace::embedding`]), no glyph has color art, and none stands for several
-    /// characters (subsets hold no ligatures or other layout features). A warning about the license
-    /// names the font.
+    /// characters (subsets hold no ligatures or other layout features) other than one and its variation
+    /// selector ([`embedded_fonts::sequence_glyph`]). A warning about the license names the font.
     fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Cow<'static, str>> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
@@ -459,7 +459,12 @@ impl Writer<'_> {
             if g.image.is_some() || g.colour.is_some() {
                 return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded".into());
             }
-            if plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
+            let several = plain.get(g.byte..g.byte + g.len).filter(|s| s.chars().nth(1).is_some());
+            let sequence = |s: &str| {
+                let (st, face) = (&t.runs.get(g.run)?.style, db.face_by_id(g.font_id)?);
+                embedded_fonts::sequence_glyph(&face, &shown_text(s, st))
+            };
+            if several.is_some_and(|s| sequence(s) != Some(g.gid)) {
                 return Some(
                     "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded".into(),
                 );
@@ -1092,7 +1097,8 @@ impl Writer<'_> {
         let name = format!("{} {}", face.family, face.style);
         let refused = self.whole_font_refused(face);
         let by_layout = used.chars.need_layout(face);
-        let embedded = if refused || !by_layout { face.embed_subset(chars) } else { face.embed_with_layout(chars) };
+        let sequences: Vec<(char, char)> = used.chars.sequences.iter().copied().collect();
+        let embedded = if refused || !by_layout { face.embed_subset(chars, &sequences) } else { face.embed_with_layout(chars, &sequences) };
         let Some(font) = embedded else {
             let why = if face.embedding() == vectorcraft_text::embed::Embedding::Forbidden {
                 format!("the license of the font {name} doesn't allow embedding")
@@ -2481,11 +2487,18 @@ fn embedded_fonts_draw_lines(
         let before = line.iter().take(i).rev().take_while(|o| o.byte == g.byte).count();
         let after = line.iter().skip(i + 1).take_while(|o| o.byte == g.byte).count();
         let count = shown.chars().count();
-        let Some(c) = shown.chars().nth(before).filter(|_| before + 1 + after == count) else { return false };
+        let alone = before + after == 0;
+        // The glyph that the file's font has for the character, or for it and its variation selector.
+        let own = if before + 1 + after == count {
+            shown.chars().nth(before).map(|c| face.glyph_for(c))
+        } else {
+            embedded_fonts::sequence_glyph(face, &shown).filter(|_| alone)
+        };
+        let Some(own) = own else { return false };
         // The tracking and manual kerning written as `letter-spacing`, which a reader adds after
         // each character, and the layout once after all that one character is shown as.
         let spacing = (st.tracking + st.kerning.unwrap_or(0.0)) / 1000.0 * st.size * lay.fit_scale * vectorcraft_text::spacing_scale(st, false);
-        if count > 1 && (g.rtl || spacing != 0.0) {
+        if !alone && (g.rtl || spacing != 0.0) {
             return false;
         }
         // The font's kerning is in the advance after the glyph's own width, or moves the glyph along
@@ -2493,7 +2506,7 @@ fn embedded_fonts_draw_lines(
         let unkerned = (g.advance - g.width - spacing).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
         let at_pen = (g.xf * g.pivot - g.xf.translation().to_point()).hypot() <= PLACE_TOLERANCE;
         // A subset leaves out a character the font has no glyph for, and a viewer draws it in another font.
-        unkerned && at_pen && g.gid != 0 && face.glyph_for(c) == g.gid
+        unkerned && at_pen && g.gid != 0 && own == g.gid
     };
     let written = |line: &vectorcraft_text::LineInfo| {
         let end = line.start + written_text(&plain, line).unwrap_or("").len();
