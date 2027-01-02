@@ -80,26 +80,29 @@ const KEPT: &[&[u8]] = &[
     b"with_file_name",
 ];
 
-/// Methods whose result holds the items of the list they are called on, or one of them.
+/// Methods whose result holds the items of the list they are called on.
 const LISTED: &[&[u8]] = &[
     b"as_slice",
     b"collect",
     b"copied",
     b"filter",
-    b"first",
     b"inspect",
     b"into_iter",
     b"into_keys",
     b"iter",
     b"keys",
-    b"last",
-    b"next",
     b"peekable",
     b"rev",
     b"skip",
     b"take",
     b"to_vec",
 ];
+
+/// Methods that give one item of the list they are called on.
+const ONE_ITEM: &[&[u8]] = &[b"first", b"last", b"next"];
+
+/// Methods whose result has the same items in the same places.
+const SAME_ITEMS: &[&[u8]] = &[b"as_ref", b"as_slice", b"borrow", b"clone", b"to_owned", b"to_vec"];
 
 /// Methods that give each item of a list, or the value of an `Option`, to a closure.
 const PER_ITEM: &[&[u8]] = &[
@@ -159,6 +162,9 @@ struct Value {
     list: bool,
     /// Such a list without items so far.
     empty: bool,
+    /// What is known about each item of a tuple or a list that the code writes out, in their order. There are none
+    /// when no item is a text of a path or of a reply, and when the places of the items are not known.
+    items: Vec<Value>,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
 }
@@ -185,6 +191,8 @@ impl Value {
         self.raw |= other.raw;
         self.text |= other.text;
         self.name &= other.name;
+        let paired = self.items.len() == other.items.len();
+        self.items = if paired { self.items.into_iter().zip(other.items).map(|(one, other)| one.either(other)).collect() } else { vec![] };
         self.comes_from(other.bound);
         self
     }
@@ -198,7 +206,7 @@ impl Value {
 
     /// What is known about an item of the list.
     fn item(self) -> Self {
-        Self { list: false, empty: false, ..self }
+        Self { list: false, empty: false, items: vec![], ..self }
     }
 
     /// Whether it is the text of a path or of a reply without [`SHARED`].
@@ -219,7 +227,7 @@ impl Value {
     /// Whether anything is known.
     fn known(&self) -> bool {
         let of_path = self.path || self.slash || self.raw || self.text || self.mixed;
-        of_path || self.name || self.plain || self.several || self.given || self.shared || self.list
+        of_path || self.name || self.plain || self.several || self.given || self.shared || self.list || !self.items.is_empty()
     }
 }
 
@@ -289,6 +297,15 @@ struct Chain {
     value: Value,
     /// Where a path of it turns into text, and the path that does.
     text_at: Option<(usize, Value)>,
+}
+
+/// What an assertion compares with something else.
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    /// An operand, or an item that is written out in it.
+    Code((usize, usize)),
+    /// An item of the list or the tuple in a local, and the value of that local.
+    Item { value: &'a Value, local: &'a Value },
 }
 
 struct Source<'a> {
@@ -384,11 +401,26 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     merged.into_values().collect()
 }
 
-/// The bodies of the branches that a `cfg!` keeps from running in a test build for `target`, each from its `{` to
-/// its `}`, and the `{` of those that it makes sure to run.
-pub(super) fn cfg_branches(file: &File, target: &Target) -> (Vec<(usize, usize)>, Vec<usize>) {
+/// What a test build for one target runs of the branches of a file.
+pub(super) struct Branches {
+    /// The bodies that a `cfg!` keeps from running, each from its `{` to its `}`.
+    pub(super) excluded: Vec<(usize, usize)>,
+    /// The `{` of the branches that a `cfg!` makes sure to run.
+    pub(super) taken: Vec<usize>,
+    /// The `{` of the branches of each `if` that has an `else` at its end, without the excluded ones: one of them
+    /// runs.
+    pub(super) complete: Vec<Vec<usize>>,
+}
+
+/// The [`Branches`] of `file` in a test build for `target`.
+pub(super) fn cfg_branches(file: &File, target: &Target) -> Branches {
     let (excluded, branches) = windows_branches(file, true, target);
-    (excluded, branches.into_iter().filter(|branch| branch.taken).map(|branch| branch.body).collect())
+    let taken = branches.iter().filter(|branch| branch.taken).map(|branch| branch.body).collect();
+    let is_else = |branch: &Branch| file.m[..branch.body].trim_ascii_end().ends_with(b"else");
+    let whole = branches.chunk_by(|one, next| one.chain == next.chain).filter(|chain| chain.last().is_some_and(is_else));
+    let runs = |body: &usize| !excluded.iter().any(|(open, _)| open == body);
+    let complete = whole.map(|chain| chain.iter().map(|branch| branch.body).filter(runs).collect()).collect();
+    Branches { excluded, taken, complete }
 }
 
 /// The items of the tuple or the array that is the whole of `from..to`, else none.
@@ -690,10 +722,11 @@ impl Source<'_> {
         let has = |is: &dyn Fn(&Value) -> bool| values.iter().any(is);
         let mixed = list && has(&|value| value.shared) && has(&Value::is_not_shared);
         let partly = has(&|value| value.partly) || mixed && (has(&|value| value.text && !value.shared) || !self.in_json(open));
+        let items = if has(&|value| value.shared || value.is_not_shared()) { values.clone() } else { vec![] };
         let (texts, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|value| value.text || value.shared);
         let all = texts.into_iter().reduce(Value::either).or_else(|| others.into_iter().filter(|_| list).reduce(Value::either));
         let all = all.unwrap_or_default();
-        Value { plain, name: false, raw: false, list, empty, partly, ..all }
+        Value { plain, name: false, raw: false, list, empty, partly, items, ..all }
     }
 
     /// Whether the bracket at `open` is in a `json!`, or is its own.
@@ -862,6 +895,9 @@ impl Source<'_> {
                         i = end;
                         continue;
                     }
+                    if !SAME_ITEMS.contains(&name) {
+                        value.items.clear();
+                    }
                     match name {
                         b"canonicalize" => value = Value { raw: true, ..Value::default() },
                         b"join" => value = self.joined(value, open, locals),
@@ -897,6 +933,7 @@ impl Source<'_> {
                                 value = value.either(fallback);
                             }
                         }
+                        _ if ONE_ITEM.contains(&name) => value = value.item(),
                         _ if KEPT.contains(&name) || LISTED.contains(&name) => {}
                         _ => value = Value::default(),
                     }
@@ -1360,6 +1397,7 @@ impl Source<'_> {
             }
             (value.plain, value.name, value.several) = (false, false, false);
         }
+        value.items.clear();
         value.bound.push(push.span);
         value.bound.extend(self.branch_gates(push.span.0));
         value.bound.extend(&push.calls);
@@ -1440,7 +1478,8 @@ impl Source<'_> {
             }
             let Some((at, open, close)) = self.function(i).filter(|(_, open, _)| read[open]) else { continue };
             let chain = self.chain(i, close, locals.entry(open).or_insert_with(|| self.locals(at, open, close)));
-            if chain.value.text || chain.value.shared || chain.value.given || chain.text_at.is_some() {
+            let value = &chain.value;
+            if value.text || value.shared || value.given || !value.items.is_empty() || chain.text_at.is_some() {
                 out.push(chain);
             }
         }
@@ -1522,26 +1561,54 @@ impl Source<'_> {
     }
 
     /// The texts of an `assert_eq!` or `assert_ne!` with the operands `args` that one operand has from [`SHARED`]
-    /// while the other has, or can have, the text of a path or of a reply without it. Two tuples or arrays that are
-    /// written out are compared item by item.
+    /// while the other has, or can have, the text of a path or of a reply without it. Two tuples or arrays are
+    /// compared item by item, also through a local that has one which is written out.
     fn one_side<'a>(&self, chains: &'a [Chain], args: &[(usize, usize)]) -> Vec<&'a Value> {
         let &[left, right] = args else { return vec![] };
-        let items = |(from, to): (usize, usize)| {
-            let start = from + self.m[from..to].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
-            listed_items(&self.m, (if self.m[start..to].starts_with(b"vec!") { start + 4 } else { start }, to))
-        };
-        let (of_left, of_right) = (items(left), items(right));
+        self.one_side_of(chains, Side::Code(left), Side::Code(right))
+    }
+
+    fn one_side_of<'a>(&self, chains: &'a [Chain], left: Side<'a>, right: Side<'a>) -> Vec<&'a Value> {
+        let (of_left, of_right) = (self.items(chains, left), self.items(chains, right));
         if !of_left.is_empty() && of_left.len() == of_right.len() {
-            return of_left.into_iter().zip(of_right).flat_map(|(left, right)| self.one_side(chains, &[left, right])).collect();
+            return of_left.into_iter().zip(of_right).flat_map(|(left, right)| self.one_side_of(chains, left, right)).collect();
         }
-        let compared =
-            |(from, to): (usize, usize)| chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).collect::<Vec<_>>();
-        let (in_left, in_right) = (compared(left), compared(right));
-        let shared = |texts: &[&Chain]| texts.iter().any(|c| c.value.shared);
-        let other =
-            |texts: &[&Chain], from: usize| self.partly_shared(texts, from) || !shared(texts) && texts.iter().any(|c| c.value.is_not_shared());
-        let one = shared(&in_left) && other(&in_right, right.0) || shared(&in_right) && other(&in_left, left.0);
-        if one { in_left.into_iter().chain(in_right).map(|c| &c.value).collect() } else { vec![] }
+        let compared = |side: Side<'a>| match side {
+            Side::Code((from, to)) => {
+                let texts: Vec<_> = chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).collect();
+                let partly = self.partly_shared(&texts, from);
+                (texts.into_iter().map(|c| (&c.value, &c.value)).collect::<Vec<_>>(), partly)
+            }
+            Side::Item { value, local } => (vec![(value, local)], value.partly),
+        };
+        let ((in_left, left_partly), (in_right, right_partly)) = (compared(left), compared(right));
+        let shared = |texts: &[(&Value, &Value)]| texts.iter().any(|(value, _)| value.shared);
+        let other = |texts: &[(&Value, &Value)], partly: bool| partly || !shared(texts) && texts.iter().any(|(value, _)| value.is_not_shared());
+        let one = shared(&in_left) && other(&in_right, right_partly) || shared(&in_right) && other(&in_left, left_partly);
+        if one { in_left.into_iter().chain(in_right).map(|(_, local)| local).collect() } else { vec![] }
+    }
+
+    /// The items of the tuple or the array that is the whole of `side`, or that the local there has, else none.
+    fn items<'a>(&self, chains: &'a [Chain], side: Side<'a>) -> Vec<Side<'a>> {
+        let (value, local) = match side {
+            Side::Item { value, local } => (value, local),
+            Side::Code((from, to)) => {
+                let m = &self.m;
+                let start = from + m[from..to].iter().take_while(|&&c| matches!(c, b'&' | b'*') || c.is_ascii_whitespace()).count();
+                let written = match m[start..to].iter().position(|&c| c == b'!').map(|len| &m[start..start + len]) {
+                    Some(b"vec") => listed_items(m, (start + "vec!".len(), to)),
+                    Some(b"json") => return self.items(chains, Side::Code(block_tail(m, start + "json!".len(), to))),
+                    _ => listed_items(m, (start, to)),
+                };
+                if !written.is_empty() {
+                    return written.into_iter().map(Side::Code).collect();
+                }
+                let is_whole = |c: &&Chain| c.at == start && skip_ws(&m[..to], c.end) >= to && !m[c.at..c.end].contains(&b'!');
+                let Some(own) = chains.iter().find(is_whole) else { return vec![] };
+                (&own.value, &own.value)
+            }
+        };
+        value.items.iter().map(|value| Side::Item { value, local }).collect()
     }
 
     /// Whether one of `texts`, those of the operand at `from`, is only in part from [`SHARED`], or the operand is an
@@ -2388,6 +2455,63 @@ use nested::STEM;
             assert_eq!(filled("reply[\"files\"]"), [(5, "path-text")], "{list}, {add}");
             assert_eq!(filled("json!([portable_path(&q)])"), [], "{list}, {add}");
         }
+    }
+
+    /// A path that a method takes out of a list changes as a path, and the list that a method gives back does not.
+    #[test]
+    fn path_text_follows_one_item_of_a_list() {
+        let pushed = |item: &str| {
+            in_test(&format!("let mut p = [PathBuf::from(\"out\")]{item};\n    p.push(\"sub/a.png\");\n    assert_eq!(shown, p.to_string_lossy());"))
+        };
+        for item in ["[0]", ".first().unwrap().clone()", ".last().cloned().unwrap()", ".into_iter().next().unwrap()"] {
+            assert_eq!(pushed(item), [(5, "path-text")], "{item}");
+        }
+        let text =
+            |item: &str| in_test(&format!("let text = vec![root.join(\"sub/a.png\").display().to_string()]{item};\n    assert_eq!(shown, text);"));
+        for item in ["", ".first().unwrap()", ".iter().rev().next().unwrap()"] {
+            assert_eq!(text(item), [(4, "path-text")], "{item}");
+        }
+        let names = |from: &str| {
+            in_test(&format!(
+                "let mut names = [\"a.svg\"]{from};\n    names.push(\"sub/b.svg\");\n    for n in names {{\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }}"
+            ))
+        };
+        assert_eq!(names(".to_vec()"), [(6, "path-text")]);
+    }
+
+    /// Two lists are compared by the places of their items, also when a local has one of them.
+    #[test]
+    fn path_text_compares_the_items_of_a_list_in_a_local() {
+        let (same, mixed) = ("[portable_path(&p), q.to_string_lossy().into_owned()]", "[portable_path(&p), portable_path(&q)]");
+        let other = "[portable_path(&r), s.to_string_lossy().into_owned()]";
+        let hit = [(4, "path-text")];
+        for (list, compared) in [
+            (same.to_owned(), "actual"),
+            (same.to_owned(), "&actual"),
+            (same.to_owned(), "actual.clone()"),
+            (format!("vec!{same}"), "actual"),
+            (format!("json!({same})"), "actual"),
+            (format!("json!({same})"), "json!(actual)"),
+            (format!("if web {{ {same} }} else {{ {other} }}"), "actual"),
+        ] {
+            let against = |want: &str| in_test(&format!("let actual = {list};\n    assert_eq!({compared}, {want});"));
+            assert_eq!(against(other), [], "{list}, {compared}");
+            assert_eq!(against(&format!("vec!{other}")), [], "{list}, {compared}");
+            assert_eq!(against(mixed), hit, "{list}, {compared}");
+        }
+        let both = |want: &str| in_test(&format!("let (actual, want) = ({same}, {want});\n    assert_eq!(actual, want);"));
+        assert_eq!(both(other), []);
+        assert_eq!(both(mixed), hit);
+        let pair = |want: &str| in_test(&format!("let actual = (reply[\"path\"].as_str().unwrap(), 3);\n    assert_eq!(actual, {want});"));
+        assert_eq!(pair("(portable_path(&q), 3)"), hit);
+        assert_eq!(pair("(name, size(&portable_path(&q)))"), []);
+        // The places are not known after another item comes in, or in another order.
+        for change in ["actual.insert(0, portable_path(&s));", "actual.push(portable_path(&s));"] {
+            let changed = format!("let mut actual = vec!{same}; {change}\n    assert_eq!(actual, [portable_path(&q), portable_path(&r)]);");
+            assert_eq!(in_test(&changed), hit, "{change}");
+        }
+        let turned = format!("let actual: Vec<_> = {same}.into_iter().rev().collect();\n    assert_eq!(actual, {other});");
+        assert_eq!(in_test(&turned), hit);
     }
 
     /// A side that is from `portable_path` in one case only is not the same on every system.

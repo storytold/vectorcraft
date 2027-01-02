@@ -7,20 +7,22 @@
 //!
 //! The rule reads the functions of the test's file that read an access list with one of [`READS`] and return
 //! it, which is anything but nothing or a `bool`. It reports an assertion that compares what one of them
-//! returns, also through locals, when the test has not protected a file before it read the list: with one of
-//! [`PROTECTS`], or with a function of the file that has one. Code that a `cfg` or an `if cfg!(…)` leaves out on
-//! Windows does not count, and neither does a comparison of a part of the list ([`PARTS`]). The rule does not
-//! check that the protected file is the one that is compared, and does not find a list that the test reads
-//! without a function of its own.
+//! returns, also through locals, when neither the test nor that function has protected a file before it read the
+//! list: with one of [`PROTECTS`], or with a function of the file that has one. A protection counts when it runs:
+//! one under a condition counts when each branch that goes on has one, and one in a named closure counts where the
+//! closure is called. Code that a `cfg` or an `if cfg!(…)` leaves out on Windows does not count, and neither does
+//! a comparison of a part of the list ([`PARTS`]). The rule does not check that the protected file is the one that
+//! is compared, and does not find a list that the test reads without a function of its own.
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, callables};
-use super::os_paths::{cfg_branches, grouping_paren, listed_items};
+use super::flow::{Callable, Span, bare, callables, is_declared, plain_let};
+use super::os_paths::{Branches, cfg_branches, grouping_paren, listed_items};
+use super::short_limit::arms;
 use super::{
-    File, Hit, Rule, Target, WINDOWS_TARGET, annotation_start, assignment_reaches, blank, block_close, calls_at, cfg_spans_of, cfg_value_in_build,
-    conditional_body, contains, enclosing_open, guard_arg_count, in_regions, is_assert_macro, is_assignment, is_ident, let_binding, macro_calls,
-    matching, skip_turbofish, skip_ws, statement_end, statement_start, words,
+    File, Hit, Rule, Target, WINDOWS_TARGET, annotation_start, assignment_reaches, blank, block_close, block_tail, block_tail_start, calls_at,
+    cfg_spans_of, cfg_value_in_build, conditional_body, contains, enclosing_open, guard_arg_count, in_regions, in_sibling_arm, is_assert_macro,
+    is_assignment, is_ident, let_binding, macro_calls, matching, skip_turbofish, skip_ws, statement_end, statement_start, words,
 };
 
 /// What reads the access list of a file.
@@ -32,6 +34,9 @@ const PROTECTS: &[&str] = &["/inheritance:r", "/inheritance:d", "D:P", "D:AIP", 
 
 /// Methods that choose entries of a list, or look for one.
 const PARTS: &[&[u8]] = &[b"all", b"any", b"contains", b"ends_with", b"filter", b"filter_map", b"find", b"matches", b"starts_with"];
+
+/// What ends a branch without the code after it.
+const LEAVES: &[&[u8]] = &[b"break", b"continue", b"panic", b"return", b"todo", b"unimplemented", b"unreachable"];
 
 /// A local that holds a list, or a closure that returns one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,25 +74,23 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let span = if file.m.get(from) == Some(&b'{') { (from + 1, to) } else { (from, to + 1) };
         blank(&mut src, span.0, span.1);
     }
-    let (excluded, known) = cfg_branches(file, target);
-    for (open, close) in excluded {
+    let branches = cfg_branches(file, target);
+    for &(open, close) in &branches.excluded {
         blank(&mut src, open + 1, close);
     }
     let src = String::from_utf8_lossy(&src);
     let file = &File::new(file.path, &src);
     let m = &file.m;
-    let has = |(from, to): (usize, usize), names: &[&str]| {
-        let code = file.src_norm((from, to));
-        names.iter().any(|name| code.contains(name))
-    };
-    let all = callables(m);
+    let code = Code { file, all: callables(m), branches };
+    let known = &code.branches.taken;
     let is_helper =
         |own: &&Callable| own.scope.is_none() && in_regions(&file.regions, own.body.0) && !file.tests.iter().any(|test| test.open == own.body.0);
-    let helpers: Vec<&Callable> = all.iter().filter(is_helper).collect();
+    let helpers: Vec<&Callable> = code.all.iter().filter(is_helper).collect();
     let named = |is: &dyn Fn(&Callable) -> bool| helpers.iter().filter(|own| is(own)).map(|own| own.name.as_str()).collect::<BTreeSet<_>>();
-    // A function that protects the file and reads its list gives a protected one.
-    let readers = named(&|own| gives_text(m, own) && has(own.body, READS) && !has(own.body, PROTECTS));
-    let protecting = named(&|own| has(own.body, PROTECTS));
+    let protecting = named(&|own| code.is_protected(&code.marks(own.body, PROTECTS), own.body.0, own.body.1));
+    let protections = |span: Span| [code.marks(span, PROTECTS), calls_of(m, span, &protecting)].concat();
+    // A function that protects the file before it reads the list that it returns gives a protected one.
+    let readers = named(&|own| gives_text(m, own) && code.returns_open_list(own.body, &protections(own.body)));
     let mut hits = vec![];
     for test in &file.tests {
         let mut reads = calls_of(m, (test.open, test.close), &readers);
@@ -95,9 +98,9 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         if reads.is_empty() {
             continue;
         }
-        let lists = lists(m, (test.open, test.close), &reads, &known);
-        let protects = |part: &(usize, usize)| has(*part, PROTECTS) || !calls_of(m, *part, &protecting).is_empty();
-        let is_open = |read: usize| !parts_that_run(m, &all, (test.open, read)).iter().any(protects);
+        let lists = lists(m, (test.open, test.close), &reads, known);
+        let protections = protections((test.open, test.close));
+        let is_open = |read: &usize| !code.is_protected(&protections, test.open, *read);
         for call in macro_calls(m, test.open, test.close).into_iter().filter(|call| is_assert_macro(&call.name)) {
             let operands = call.args.get(..guard_arg_count(&call.name)).unwrap_or_default();
             let (Some(&(from, _)), Some(&(_, to))) = (operands.first(), operands.last()) else { continue };
@@ -107,14 +110,134 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             }
             // Where the test reads the lists that the assertion compares.
             let direct = reads.iter().copied().filter(|&at| from <= at && at < to);
-            let through = lists.iter().flat_map(|&list| list_uses(m, list, (from, to), &known).map(move |at| read_at(m, list, at)));
-            if direct.chain(through).any(|at| is_open(last_run(m, &all, at, to))) {
+            let through = lists.iter().flat_map(|&list| list_uses(m, list, (from, to), known).map(move |at| read_at(m, list, at)));
+            if direct.chain(through).any(|at| code.last_runs(test.open, at, to).iter().any(is_open)) {
                 let note = format!("{}! compares an access list that can hold entries of the folder", call.name);
                 hits.push(file.hit(call.at, Rule::InheritedAccess, &test.name, note));
             }
         }
     }
     hits
+}
+
+/// The source of the tests as one target builds it, and what is known about the way it runs.
+struct Code<'a> {
+    file: &'a File<'a>,
+    all: Vec<Callable>,
+    branches: Branches,
+}
+
+impl Code<'_> {
+    /// Where the code or a literal in the span has one of `names`, in their order.
+    fn marks(&self, (from, to): Span, names: &[&str]) -> Vec<usize> {
+        let is_name = |at: usize, name: &str| self.file.src[at..to].starts_with(name.as_bytes());
+        // The text of a comment is not in the normalized source.
+        let is_code = |at: usize, name: &str| self.file.src_norm((from, at + name.len())).ends_with(name);
+        (from..to).filter(|&at| names.iter().any(|name| is_name(at, name) && is_code(at, name))).collect()
+    }
+
+    /// Whether one of the protections at `marks` runs for sure after `from` and before `until`.
+    fn is_protected(&self, marks: &[usize], from: usize, until: usize) -> bool {
+        let before = marks.iter().filter(|&&at| from < at && at < until);
+        let run: Vec<usize> = before.flat_map(|&at| self.runs((from, at), until, true)).collect();
+        run.iter().any(|&at| self.runs_before(&run, at, until))
+    }
+
+    /// Whether the function with the body returns a list that it reads with one of [`READS`] before one of
+    /// `protections` runs.
+    fn returns_open_list(&self, body: Span, protections: &[usize]) -> bool {
+        let m = &self.file.m;
+        let (reads, known) = (self.marks(body, READS), &self.branches.taken);
+        // The value of a command ends with its statement: what it does first is in its arguments.
+        let end = |at: usize| statement_end(m, at).min(block_close(m, at));
+        let returned = words(m, b"return", body.0, body.1).into_iter().map(|at| (at, end(at)));
+        let results: Vec<Span> = returned.chain([block_tail(m, body.0, body.1 + 1)]).collect();
+        let lists = lists(m, body, &reads, known);
+        let used = |&span: &Span| {
+            let through = lists.iter().flat_map(move |&list| list_uses(m, list, span, known).map(move |at| read_at(m, list, at)));
+            reads.iter().copied().filter(move |&at| span.0 <= at && at < span.1).chain(through).collect::<Vec<_>>()
+        };
+        let mut given: Vec<usize> = results.iter().flat_map(used).collect();
+        if given.is_empty() {
+            // The result comes from the list in a way that is not followed.
+            given.extend(reads.last());
+        }
+        let runs = given.into_iter().flat_map(|at| self.last_runs(body.0, at, body.1));
+        runs.into_iter().any(|at| !self.is_protected(protections, body.0, end(at)))
+    }
+
+    /// Where the code at `at` runs before `until`, in their order: there, or where the function or the named closure
+    /// in the block at `from` runs that it is in. With `surely`, code under a condition in such a body does not count.
+    fn runs(&self, (from, at): Span, until: usize, surely: bool) -> Vec<usize> {
+        let (mut found, mut left, mut seen) = (BTreeSet::new(), vec![at], BTreeSet::new());
+        while let Some(at) = left.pop() {
+            let around = self.all.iter().filter(|own| from < own.body.0 && own.body.0 <= at && at < own.body.1 && own.body.1 < until);
+            let Some(own) = around.max_by_key(|own| own.body.0) else {
+                found.insert(at);
+                continue;
+            };
+            if surely && !self.runs_before(&[at], at, own.body.1) {
+                continue;
+            }
+            let binding = own.scope.map(|_| own.span.0);
+            let span = own.scope.map_or((from, until), |scope| (scope.0, until.min(scope.1)));
+            let uses = runs_of(&self.file.m, &own.name, binding, span).into_iter();
+            left.extend(uses.filter(|&at| !(own.body.0..own.body.1).contains(&at) && seen.insert(at)));
+        }
+        found.into_iter().collect()
+    }
+
+    /// Where the code at `at` can run for the last time before `until`: the last place that runs for sure and those
+    /// after it, or `at` itself when nothing runs it.
+    fn last_runs(&self, from: usize, at: usize, until: usize) -> Vec<usize> {
+        let mut runs = self.runs((from, at), until, false);
+        if runs.is_empty() {
+            return vec![at];
+        }
+        let sure = runs.iter().rposition(|&at| self.runs_before(&[at], at, until)).unwrap_or(0);
+        runs.split_off(sure)
+    }
+
+    /// Whether the code at `at` runs before the code at `until` under no condition. Under one, each of the other
+    /// branches has to have one of `marks` or to leave the code.
+    fn runs_before(&self, marks: &[usize], mut at: usize, until: usize) -> bool {
+        let m = &self.file.m;
+        if in_sibling_arm(m, 0, at, until, false) {
+            return false;
+        }
+        let is_sure = |&(from, to): &Span| {
+            LEAVES.iter().any(|word| !words(m, word, from, to).is_empty())
+                || marks.iter().any(|&mark| from <= mark && mark < to && self.runs_before(marks, mark, to - 1))
+        };
+        while let Some(open) = enclosing_open(m, at) {
+            if matching(m, open).is_none_or(|close| until <= close) {
+                return true;
+            }
+            if self.alternatives(open).is_some_and(|parts| parts.is_empty() || !parts.iter().all(is_sure)) {
+                return false;
+            }
+            at = open;
+        }
+        true
+    }
+
+    /// The branches of an `if` or the arms of a `match` when the block at `open` is one of them or holds them. There
+    /// are none when it is possible that no branch runs. `None` for a block that is under no condition of its own.
+    fn alternatives(&self, open: usize) -> Option<Vec<Span>> {
+        let m = &self.file.m;
+        let head = statement_start(m, 0, open);
+        // The block of an arm is looked at with its `match`.
+        if m[open] != b'{' || self.branches.taken.contains(&open) || m[head..open].trim_ascii_end().ends_with(b"=>") {
+            return None;
+        }
+        let has = |word: &[u8]| !words(m, word, head, open).is_empty();
+        if has(b"match") {
+            return Some(arms(m, open).into_iter().map(|(_, body)| body).collect());
+        }
+        let chain = || self.branches.complete.iter().find(|chain| chain.contains(&open));
+        let bodies = |chain: &Vec<usize>| chain.iter().filter_map(|&body| Some((body, matching(m, body)?))).collect();
+        (has(b"if") || has(b"else")).then(|| chain().map(bodies).unwrap_or_default())
+    }
 }
 
 /// Whether the function returns something else than nothing or a `bool`.
@@ -129,35 +252,49 @@ fn calls_of(m: &[u8], (from, to): (usize, usize), names: &BTreeSet<&str>) -> Vec
     calls_at(m, from, to).into_iter().filter(|(_, name, method)| !method && names.contains(name.as_str())).map(|(at, ..)| at).collect()
 }
 
-/// Where the code at `at` runs for the last time before `until`: at the last use of the named closure of `all` that
-/// it is in, or at `at` itself.
-fn last_run(m: &[u8], all: &[Callable], at: usize, until: usize) -> usize {
-    let closures = all.iter().filter_map(|own| Some((own, own.scope?)));
-    let around = closures.filter(|(own, scope)| own.body.0 <= at && at < own.body.1 && scope.0 < until).min_by_key(|(own, _)| own.body.0);
-    let used = around.and_then(|(own, scope)| words(m, own.name.as_bytes(), scope.0, until.min(scope.1)).last().copied());
-    used.map_or(at, |used| last_run(m, all, used, until))
+/// Where the function or the closure `name` runs in `from..to`: where it is called, or given to code that can call
+/// it. `binding` is the `let` of a closure. A local that takes the closure runs it where that local does, and
+/// `drop(name)` does not run it.
+fn runs_of(m: &[u8], name: &str, binding: Option<usize>, (from, to): Span) -> Vec<usize> {
+    let mut runs = vec![];
+    for at in words(m, name.as_bytes(), from, to) {
+        let head = m[..at].trim_ascii_end();
+        let is_method = head.ends_with(b".") && !head.ends_with(b"..");
+        if is_method || is_declared(m, at) || let_binding(m, name.as_bytes(), at) != binding {
+            continue;
+        }
+        let end = at + name.len();
+        if m.get(skip_ws(m, end)) == Some(&b'(') {
+            runs.push(at);
+            continue;
+        }
+        let start = skip_ws(m, statement_start(m, from, at));
+        let given = words(m, b"let", start, at).first().filter(|&&own| own == start).and_then(|_| plain_let(m, start));
+        match given {
+            Some((_, value)) if at < value.0 => {}
+            Some((other, value)) if bare(m, value) == (at, end) => {
+                if other != "_" {
+                    runs.extend(runs_of(m, &other, Some(start), (value.1.min(to), to)));
+                }
+            }
+            _ if is_dropped(m, at) => {}
+            _ => runs.push(at),
+        }
+    }
+    runs
 }
 
-/// The parts of `from..to` without the bodies of those functions and named closures of `all` that nothing else
-/// there names, so that they do not run before `to`.
-fn parts_that_run(m: &[u8], all: &[Callable], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
-    // Its declaration is the one use of the name.
-    let is_idle = |own: &&Callable| {
-        let uses = words(m, own.name.as_bytes(), from, to);
-        from < own.body.0 && own.body.1 < to && uses.into_iter().filter(|at| !(own.body.0..own.body.1).contains(at)).count() < 2
-    };
-    let mut idle: Vec<(usize, usize)> = all.iter().filter(is_idle).map(|own| own.body).collect();
-    idle.sort_unstable();
-    let mut parts = vec![];
-    let mut start = from;
-    for (open, close) in idle {
-        if start < open {
-            parts.push((start, open));
+/// Whether the value at `at` is given to `drop` or `forget`.
+fn is_dropped(m: &[u8], mut at: usize) -> bool {
+    while let Some(open) = enclosing_open(m, at).filter(|&open| m[open] == b'(') {
+        let head = m[..open].trim_ascii_end();
+        let callee = &head[head.iter().rposition(|&c| !is_ident(c)).map_or(0, |last| last + 1)..];
+        if !callee.is_empty() {
+            return matches!(callee, b"drop" | b"forget");
         }
-        start = start.max(close);
+        at = open;
     }
-    parts.push((start.min(to), to));
-    parts
+    false
 }
 
 /// Whether the name or the call at `at` gives the whole list: no method of [`PARTS`] is called on it.
@@ -226,9 +363,65 @@ fn read_at(m: &[u8], list: List, at: usize) -> usize {
     if m.get(skip_ws(m, at + list.name.len())) == Some(&b'(') { at } else { list.read }
 }
 
+/// Where the statement around `at` starts in the block at `open`. An `else` is part of the statement of its `if`.
+fn whole_statement(m: &[u8], open: usize, at: usize) -> usize {
+    let mut from = skip_ws(m, statement_start(m, open, at));
+    while !words(m, b"else", from, from + "else".len()).is_empty() {
+        let before = m[..from].trim_ascii_end();
+        let Some(start) = before.strip_suffix(b"}").and_then(|head| enclosing_open(m, head.len())).filter(|&start| open < start) else { break };
+        from = skip_ws(m, statement_start(m, open, start));
+    }
+    from
+}
+
+/// Whether the block at `open`, in the statement that starts at `from`, has code, and not the fields of a struct.
+fn holds_code(m: &[u8], from: usize, open: usize) -> bool {
+    let has = |word: &&[u8]| !words(m, word, from, open).is_empty();
+    let is_named = m[from..open].trim_ascii_end().last().is_some_and(|&c| is_ident(c));
+    let keywords = [&b"if"[..], b"else", b"match", b"loop", b"while", b"for", b"unsafe", b"move", b"const"];
+    !is_named || contains(&m[from..open], b"->") || keywords.iter().any(has)
+}
+
+/// The start and the `=` of the statement in the block at `open` that gives a local the value at `at`, also when that
+/// is the value of a block in the statement, as in `own = { access(&path) };`.
+fn giving_statement(m: &[u8], open: usize, mut at: usize) -> Option<(usize, usize)> {
+    loop {
+        let from = whole_statement(m, open, at);
+        // The `=` of an `if let` or a `while let` gives the value of the condition, and not that of the body.
+        let is_over = |eq: usize| {
+            let in_condition = [&b"if"[..], b"while"].iter().any(|word| !words(m, word, from, eq).is_empty());
+            in_condition && conditional_body(m, eq + 1).is_some_and(|body| body <= at)
+        };
+        let mut next = from;
+        while next < at {
+            if is_assignment(m, next) && !is_over(next) {
+                return Some((from, next));
+            }
+            // A bracket that closes before the value does not have it.
+            let inner = matches!(m[next], b'(' | b'[' | b'{').then(|| matching(m, next)).flatten();
+            next = inner.filter(|&close| close < at).unwrap_or(next) + 1;
+        }
+        let around = std::iter::successors(enclosing_open(m, at), |&outer| enclosing_open(m, outer));
+        let block = around.take_while(|&outer| open < outer).find(|&outer| m[outer] == b'{')?;
+        let is_value = matching(m, block).is_some_and(|close| block_tail_start(m, block + 1, close) <= at);
+        if !is_value || !holds_code(m, skip_ws(m, statement_start(m, open, block)), block) {
+            return None;
+        }
+        at = block;
+    }
+}
+
+/// The block in the value `from..to`, outside its other brackets, that has the code at `at`.
+fn block_around(m: &[u8], from: usize, at: usize) -> Option<Span> {
+    let around = std::iter::successors(enclosing_open(m, at), |&outer| enclosing_open(m, outer));
+    let open = around.take_while(|&outer| from <= outer).last().filter(|&open| m[open] == b'{')?;
+    Some((open, matching(m, open)? + 1))
+}
+
 /// The part of the pattern in `from..eq` that gets the value at `at` after the `=` at `eq`, and where the value of
-/// that part starts: `own` and `access(&path)` in `let (own, size) = (access(&path), 3)`. It is the whole pattern
-/// when its parts do not match those of the value, and `None` when a `..` leaves the value out.
+/// that part starts: `own` and `access(&path)` in `let (own, size) = (access(&path), 3)`, also when a block gives the
+/// values. It is the whole pattern when its parts do not match those of the value, and `None` when a `..` leaves the
+/// value out.
 fn target_of(m: &[u8], (from, eq): (usize, usize), at: usize) -> Option<((usize, usize), usize)> {
     let of_let = words(m, b"let", from, eq).first().copied();
     let start = of_let.map_or(from, |at| at + "let".len());
@@ -237,8 +430,16 @@ fn target_of(m: &[u8], (from, eq): (usize, usize), at: usize) -> Option<((usize,
     let body = of_let.filter(|&at| from < at).and_then(|_| conditional_body(m, eq + 1));
     let mut value = (eq + 1, body.unwrap_or_else(|| statement_end(m, eq + 1).min(block_close(m, from))));
     loop {
+        value = block_tail(m, value.0, value.1);
+        if !(value.0..value.1).contains(&at) {
+            return None;
+        }
         let (targets, values) = (listed_items(m, names), listed_items(m, value));
-        let Some(own) = values.iter().position(|&(from, to)| from <= at && at < to) else { break };
+        let Some(own) = values.iter().position(|&(from, to)| from <= at && at < to) else {
+            let Some(block) = block_around(m, value.0, at) else { break };
+            value = block;
+            continue;
+        };
         let after = values.len() - own;
         names = match targets.iter().position(|&(from, to)| m[from..to].trim_ascii() == b"..") {
             None if targets.len() == values.len() => targets[own],
@@ -259,9 +460,7 @@ fn lists<'a>(m: &'a [u8], (open, close): (usize, usize), reads: &[usize], known:
     // Each place that gives a list, and where the test reads that list.
     let mut uses: Vec<(usize, usize)> = reads.iter().map(|&at| (at, at)).collect();
     while let Some((at, read)) = uses.pop() {
-        let from = skip_ws(m, statement_start(m, open, at));
-        let assigns = |i: &usize| m[*i] == b'=' && !matches!(m[i + 1], b'=' | b'>') && !matches!(m[i - 1], b'=' | b'!' | b'<' | b'>');
-        let Some(end) = (from + 1..at).find(assigns) else { continue };
+        let Some((from, end)) = giving_statement(m, open, at) else { continue };
         let Some((target, value)) = target_of(m, (from, end), at) else { continue };
         // Another local only gets the value itself. What a function makes of a list is not followed.
         if !reads.contains(&at) && !m[value..at].iter().all(|&c| c.is_ascii_whitespace() || matches!(c, b'&' | b'(')) {
@@ -345,6 +544,18 @@ mod tests {
             // The folder adds to the number of entries too.
             "        assert_eq!(access(&path).lines().count(), 1);",
             "        #[cfg(all(windows, target_arch = \"aarch64\"))]\n        assert_eq!(access(&path), before);",
+            // The protection runs in one case only.
+            "        if web {\n            make_private(&path);\n        }\n        assert_eq!(access(&path), before);",
+            "        match kind {\n            Kind::Web => make_private(&path),\n            _ => keep(&path),\n        }\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        if web {\n            protect();\n        }\n        assert_eq!(access(&path), before);",
+            "        let protect = |on: bool| {\n            if on {\n                make_private(&path);\n            }\n        };\n        protect(false);\n        assert_eq!(access(&path), before);",
+            // A closure that the test drops does not run there.
+            "        let protect = || make_private(&path);\n        drop(protect);\n        assert_eq!(access(&path), before);",
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        read();\n        make_private(&path);\n        drop(read);\n        assert_eq!(own, before);",
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        read();\n        make_private(&path);\n        std::mem::drop((read, 3));\n        assert_eq!(own, before);",
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        read();\n        make_private(&path);\n        let _ = read;\n        assert_eq!(own, before);",
+            // The list of the first call stays when the second one does not run.
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        read();\n        make_private(&path);\n        if web {\n            read();\n        }\n        assert_eq!(own, before);",
         ] {
             let hits = hits_in(body);
             assert_eq!(hits.len(), 1, "{body}: {hits:?}");
@@ -380,9 +591,49 @@ mod tests {
             "        assert_eq!(protected(&path), true);",
             "        #[cfg(not(windows))]\n        assert_eq!(access(&path), before);",
             "        let own = access(&path);\n        assert_eq!(size(&path), 3, \"{own}\");",
+            // Each branch that goes on protects the file.
+            "        if web {\n            make_private(&path);\n        } else {\n            set_list(&path, \"D:P(A;;FA;;;OW)\");\n        }\n        assert_eq!(access(&path), before);",
+            "        match kind {\n            Kind::Web => make_private(&path),\n            Kind::Print => { make_private(&path); }\n            _ => panic!(\"no such kind\"),\n        }\n        assert_eq!(access(&path), before);",
+            "        for path in [&path, &other] {\n            make_private(path);\n        }\n        assert_eq!(access(&path), before);",
+            // The closure reads the list through another name, and where the test gives it to a function.
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        make_private(&path);\n        let mut again = &mut read;\n        again();\n        assert_eq!(own, before);",
+            "        let mut own = String::new();\n        let read = || { own = access(&path); };\n        make_private(&path);\n        run(read);\n        assert_eq!(own, before);",
         ] {
             assert_eq!(hits_in(body), [], "{body}");
         }
+    }
+
+    /// A function that reads the list and protects the file gives a protected list only when the protection runs
+    /// before the read that the result comes from.
+    #[test]
+    fn a_function_gives_a_protected_list_when_it_protects_the_file_first() {
+        let read = "Command::new(\"icacls\").arg(file).output().unwrap()";
+        let protect = "change(file, &[\"/inheritance:r\"]);";
+        for (body, count) in [
+            (format!("{protect} text({read})"), 0),
+            (format!("make_private(file); text({read})"), 0),
+            (format!("let old = {read}; keep(old); {protect} text({read})"), 0),
+            (format!("{protect} let out = {read}; text(out)"), 0),
+            (format!("if on {{ {protect} }} text({read})"), 1),
+            (format!("if on {{ {protect} }} else {{ make_private(file); }} text({read})"), 0),
+            (format!("if on {{ {protect} return text({read}); }} text({read})"), 1),
+            (format!("if !on {{ return text({read}); }} {protect} text({read})"), 1),
+            (format!("let _later = || {{ {protect} }}; text({read})"), 1),
+            (format!("let now = || {{ {protect} }}; now(); text({read})"), 0),
+            (format!("let out = {read}; {protect} text(out)"), 1),
+            (format!("let out = {read}; {protect} out.stdout"), 1),
+        ] {
+            let helper = format!("    fn shown(file: &Path, on: bool) -> String {{ {body} }}\n");
+            let src = with_test("        assert_eq!(shown(&path, false), before);").replace("\n    #[test]", &format!("\n{helper}    #[test]"));
+            assert!(src.contains(&helper), "{src}");
+            let hits = hits_under(&src, &[]);
+            assert_eq!(hits.len(), count, "{body}: {hits:?}");
+        }
+        // A function that protects the file in one case only does not protect it for the test.
+        let helper = format!("    fn lock(file: &Path, on: bool) {{ if on {{ {protect} }} }}\n");
+        let src = with_test("        lock(&path, false);\n        assert_eq!(access(&path), before);");
+        let hits = hits_under(&src.replace("\n    #[test]", &format!("\n{helper}    #[test]")), &[]);
+        assert_eq!(hits.len(), 1, "{hits:?}");
     }
 
     #[test]
@@ -416,6 +667,20 @@ mod tests {
             ("let [own, want] = [access(&path), expected()]; assert_eq!(want, before);", 0),
             ("let own = access(&path); let (size, now) = (3, own); assert_eq!(now, before);", 1),
             ("if let (own, size) = (access(&path), 3) { assert_eq!(size, 3); }", 0),
+            // A block gives the value of its last expression.
+            ("let mut own = access(&path); own = { access(&path) }; assert_eq!(own, before);", 1),
+            ("let own = { keep(3); access(&path) }; assert_eq!(own, before);", 1),
+            ("let own = { let now = access(&path); now }; assert_eq!(own, before);", 1),
+            ("let own = { keep(access(&path)); 3 }; assert_eq!(own, 3);", 0),
+            ("let own = if web { String::new() } else { access(&path) }; assert_eq!(own, before);", 1),
+            ("let own = if let Some(size) = of(3) { access(&path) } else { String::new() }; assert_eq!(own, before);", 1),
+            ("let own = match size { 3 => { access(&path) } _ => String::new() }; assert_eq!(own, before);", 1),
+            ("let (own, size) = { (access(&path), 3) }; assert_eq!(size, 3);", 0),
+            ("let (own, size) = if web { (access(&path), 3) } else { (String::new(), 4) }; assert_eq!(own, before);", 1),
+            ("let read = || { access(&path) }; assert_eq!(read(), before);", 1),
+            ("let file = File { size: 3, own: access(&path) }; assert_eq!(file.size, 3);", 0),
+            ("if let Some(size) = of(3) { access(&path) } else { String::new() }; assert_eq!(size, 3);", 0),
+            ("make_private(&path); let mut own = String::new(); own = { access(&path) }; assert_eq!(own, before);", 0),
         ] {
             let hits = hits_in(body);
             assert_eq!(hits.len(), count, "{body}: {hits:?}");

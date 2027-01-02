@@ -13,7 +13,8 @@
 //! - The comment is `// Not carried: <reason>`, directly above the `static`, or directly above the
 //!   `thread_local!` for all of its statics. A comment that no static needs is reported too.
 //!
-//! The check follows the whole path of a call to functions in files that have a `thread_local!`. It does not look
+//! The check follows the whole path of a call to functions in files that have a `thread_local!`, through at most
+//! [`STEPS`] calls in a row from the carrier. It does not look
 //! up imports: where the module that the path leads to has no function with that name, every function of the file
 //! or the crate with the name counts, and after a path those in modules with its last name come first. It does
 //! not follow methods, so a carrier whose setter is a method has a row with that method. It does not know whether
@@ -27,8 +28,8 @@ use super::counted_rows::{file_modules, impl_head, leads_to};
 use super::flow::{Callable, Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
-    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules, is_ident,
-    is_test_file, matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
+    File, MAX_FILE, Overrides, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules,
+    is_ident, is_test_file, matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
 };
 
 /// The file with [`CARRIERS`].
@@ -109,12 +110,18 @@ pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
             texts.push((path.clone(), text));
         }
     }
-    let paths: Vec<String> = texts.iter().map(|(path, _)| path.clone()).collect();
-    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
-    texts.retain(|(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| for_tests(pred))));
-    let mut found = unlisted(files, &read);
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read)?, files);
+    drop_test_files(&mut texts, &read, &overrides);
+    let mut found = unlisted(files, &read, &overrides);
     found.extend(problems(&texts, CARRIERS));
     if found.is_empty() { Ok(()) } else { Err(found.join("\n")) }
+}
+
+/// Takes the files out of `texts` that only test builds have, as the `cfg` on a `mod` above each of them says.
+fn drop_test_files(texts: &mut Vec<(String, String)>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) {
+    let paths: Vec<String> = texts.iter().map(|(path, _)| path.clone()).collect();
+    let cfgs = module_cfgs(&paths, read, overrides);
+    texts.retain(|(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| for_tests(pred))));
 }
 
 /// The name of the crate in `crates` that has the file, when it is Rust source and no test file.
@@ -129,15 +136,15 @@ fn is_read(path: &str) -> bool {
 }
 
 /// A line for each crate that has a static in a `thread_local!` that ships and is in neither list.
-fn unlisted(files: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+fn unlisted(files: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> Vec<String> {
+    let is_unlisted = |path: &&String| crate_name(path).is_some_and(|name| !CRATES.contains(&name) && !WITHOUT_EXPORTS.contains(&name));
+    let with_text = |path: &String| Some((path.clone(), read(path).filter(|text| text.contains("thread_local"))?));
+    let mut texts: Vec<(String, String)> = files.iter().filter(is_unlisted).filter_map(with_text).collect();
+    drop_test_files(&mut texts, read, overrides);
     let mut found = BTreeMap::new();
-    for path in files {
-        let Some(name) = crate_name(path) else { continue };
-        if CRATES.contains(&name) || WITHOUT_EXPORTS.contains(&name) || found.contains_key(name) {
-            continue;
-        }
-        let text = read(path).unwrap_or_default();
-        if text.contains("thread_local") && !Source::of(path, &text).statics.is_empty() {
+    for (path, text) in &texts {
+        let Some(name) = crate_name(path).filter(|name| !found.contains_key(name)) else { continue };
+        if !Source::of(path, text).statics.is_empty() {
             found.insert(name, path);
         }
     }
@@ -480,7 +487,7 @@ fn problems(texts: &[(String, String)], carriers: &[Carrier]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CARRIERS, CRATES, Carrier, WITHOUT_EXPORTS, check, for_tests, is_read, problems, unlisted};
+    use super::{CARRIERS, CRATES, Carrier, Overrides, WITHOUT_EXPORTS, check, for_tests, is_read, problems, unlisted};
 
     const HANDS: &[Carrier] = &[Carrier { file: "crates/doc/src/depth.rs", reads: "Carried::here", sets: "Carried::set" }];
 
@@ -744,12 +751,23 @@ mod tests {
             ("crates/checked/src/tests.rs", LOST),
             ("crates/counted/src/lib.rs", "#[cfg(test)]\nthread_local!(static CALLS: Cell<u8> = const { Cell::new(0) });\n"),
             ("apps/vectorcraft/src/main.rs", LOST),
+            // Only test builds have the files of the first module, and only Windows has the second one.
+            ("crates/gated/src/lib.rs", "#[cfg(test)]\nmod fixture;\n"),
+            ("crates/gated/src/fixture.rs", LOST),
+            ("crates/gated/src/fixture/deep.rs", LOST),
+            ("crates/partly/src/lib.rs", "#[cfg(test)]\nmod fixture;\n#[cfg(windows)]\nmod lost;\n"),
+            ("crates/partly/src/fixture.rs", LOST),
+            ("crates/partly/src/lost.rs", LOST),
         ];
-        let read = |path: &str| files.iter().find(|(own, _)| *own == path).map(|(_, text)| (*text).to_owned());
+        let read = |path: &str| {
+            let text = files.iter().find(|(own, _)| *own == path).map(|(_, text)| (*text).to_owned())?;
+            Some(if path == "crates/gated/src/fixture.rs" { format!("mod deep;\n{text}") } else { text })
+        };
         let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
-        let found = unlisted(&paths, &read);
-        let [line] = found.as_slice() else { panic!("{found:?}") };
-        assert!(line.starts_with("crates/fresh/src/lost.rs: [carried-state] crates/fresh has state of a thread"), "{line}");
+        let found = unlisted(&paths, &read, &Overrides::new());
+        let [fresh, partly] = found.as_slice() else { panic!("{found:?}") };
+        assert!(fresh.starts_with("crates/fresh/src/lost.rs: [carried-state] crates/fresh has state of a thread"), "{fresh}");
+        assert!(partly.starts_with("crates/partly/src/lost.rs: [carried-state] crates/partly has state of a thread"), "{partly}");
         assert!(WITHOUT_EXPORTS.iter().all(|name| !CRATES.contains(name)), "a crate is in both lists");
     }
 
