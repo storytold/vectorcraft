@@ -2161,6 +2161,10 @@ impl<'a> Printed<'a> {
     /// The art that the fills, strokes and effects of `n` draw, whose characters `runs` draw, and that of
     /// its frame or path of type.
     fn paint_arts<'n>(&self, n: &'n Node, runs: &[&'n TextRun], (unbrushed, brushes_only): (bool, bool)) -> (PaintArt<'n>, PaintArt<'n>) {
+        if self.tile_depth.is_some() && n.is_guide() {
+            // Raster exports omit guides, even when they have a fill.
+            return (PaintArt::default(), PaintArt::default());
+        }
         let mut paint = PaintArt { brushed: !unbrushed && vectorcraft_brush::has_brush(n), ..Default::default() };
         let mut frame = PaintArt { brushed: !unbrushed && type_path_has_brush(n), ..Default::default() };
         if !brushes_only {

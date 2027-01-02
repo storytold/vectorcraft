@@ -143,6 +143,16 @@ mod tests {
                 true,
             ),
             ("a hidden object", FAR, &|d, id| d.node_mut(id).unwrap().visible = false, false),
+            (
+                "a guide",
+                FAR,
+                &|d, id| {
+                    if let NodeKind::Path { guide, .. } = &mut d.node_mut(id).unwrap().kind {
+                        *guide = true;
+                    }
+                },
+                false,
+            ),
             ("a hidden layer", FAR, &|d, _| layer(d, |l| l.visible = false), false),
             ("an object at 0% opacity", FAR, &|d, id| d.node_mut(id).unwrap().opacity = 0.0, false),
             (

@@ -1577,16 +1577,16 @@ fn written_art_warnings(
         return vec![];
     }
     let found: Vec<_> = contour_warnings(contours).chain(cut_brush_warning(cut_before)).collect();
-    // Measuring the tiles can cut brush strokes too, so it follows the last look at their count.
-    let repeats = || super::fileio::repeats_left_out_warning(doc, Some(written));
     let (region, scale) = drawn;
+    // A slice ends on a whole pixel.
+    let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
+    // Measuring the tiles can cut brush strokes too, so it follows the last look at their count.
+    let repeats = || super::fileio::repeats_left_out_warning(doc, Some(&areas));
     // Slices do not overlap: together they can show all of the image.
     let covered: f64 = written.iter().map(|r| r.intersect(region).area()).sum();
     if found.is_empty() || covered >= region.area() * (1.0 - 1e-9) {
         return found.into_iter().chain(repeats()).collect();
     }
-    // A slice ends on a whole pixel.
-    let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
     let doc = &*doc.without_template_sublayers();
     let mut warnings = vec![];
@@ -1627,6 +1627,9 @@ fn web_slices_report_the_pattern_fills_they_show_without_some_repeats() {
     for written in [&[region][..], &[over], &[beside, over]] {
         assert_eq!(warnings(written), [PATTERN_REPEATS_LEFT_OUT], "{written:?}");
     }
+    // At scale 0.28, the slice ends at pixel 3, or about y = 10.7.
+    let rounded = Rect::new(0.0, 0.0, 50.0, 9.6);
+    assert_eq!(written_art_warnings(&doc, &settings, false, (region, 0.28), &[rounded], art_counts()), [PATTERN_REPEATS_LEFT_OUT]);
 }
 
 /// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not
