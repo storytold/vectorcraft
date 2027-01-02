@@ -55,7 +55,7 @@ pub use context_alternates::{
     ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
     shaped_features,
 };
-pub use coverage::composed_letters;
+pub use coverage::letters_to_leave_out;
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::SERVED_FONTS;
 pub use craft_fonts::{

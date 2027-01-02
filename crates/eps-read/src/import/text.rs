@@ -1381,7 +1381,7 @@ impl Interp<'_> {
         let font = self.out.file_glyphs.font(&family, &style, info);
         let mut left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
         // The font would draw a composed letter that it has in place of the letter and marks of a cluster left out.
-        let composed = composed_left_out(glyphs, &left_out);
+        let composed = composed_left_out(glyphs, &left_out, &file, |c| self.out.file_glyphs.has(font, c));
         let mixed = composed.is_none();
         left_out.extend(composed.into_iter().flatten());
         let both = file.iter().any(|g| left_out.contains(&g.ch));
@@ -3784,13 +3784,15 @@ impl Plain {
 /// Layout puts a whole grapheme cluster in the fallback font if the file's font lacks part of it.
 /// When a character has both kinds of glyph, the caller already chooses outlines.
 ///
-/// Returns the composed letters of the clusters whose characters are all `left_out`
-/// ([`vectorcraft_text::composed_letters`]), and `None` when a cluster has only some characters left out.
-fn composed_left_out(glyphs: &[Plain], left_out: &HashSet<char>) -> Option<HashSet<char>> {
+/// Returns the letters to leave out of the font as well, so that it never draws a cluster whose characters are all
+/// `left_out` with composed letters ([`vectorcraft_text::letters_to_leave_out`]). `None` when a cluster has only some
+/// characters left out, or when the font, which has the characters of `file` and those that `kept` tells, draws one.
+fn composed_left_out(glyphs: &[Plain], left_out: &HashSet<char>, file: &[FileGlyph], kept: impl Fn(char) -> bool) -> Option<HashSet<char>> {
     let mut composed = HashSet::new();
     if left_out.is_empty() {
         return Some(composed);
     }
+    let drawn: HashSet<char> = file.iter().map(|g| g.ch).collect();
     let text: String = glyphs.iter().filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
     let mut start = 0;
     for end in vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]) {
@@ -3802,7 +3804,7 @@ fn composed_left_out(glyphs: &[Plain], left_out: &HashSet<char>) -> Option<HashS
         if cluster.chars().any(|c| !left_out.contains(&c)) {
             return None;
         }
-        composed.extend(vectorcraft_text::composed_letters(cluster));
+        composed.extend(vectorcraft_text::letters_to_leave_out(cluster, left_out, |c| drawn.contains(&c) || kept(c))?);
     }
     Some(composed)
 }

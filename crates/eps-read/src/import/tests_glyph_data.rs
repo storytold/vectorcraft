@@ -392,6 +392,28 @@ fn a_composed_letter_does_not_replace_a_letter_and_mark_in_the_fallback_font() {
     }
 }
 
+/// A letter with two marks stays in the fallback font beside the file's glyph of their composed letter when the file's
+/// font lacks the letter with one mark, without which it can't draw them composed. A string that draws that one later is
+/// outlines.
+#[test]
+fn a_composed_letter_out_of_reach_leaves_a_letter_and_its_marks_in_the_fallback_font() {
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3, 3, 1, 1]).replace("/g1", "/B").replace("/g2", "/e").replace("/g3", "/uni0323");
+    let font = font.replace("/g4", "/uni0302").replace("/g5", "/uni1EC7").replace("/g6", "/uni1EB9");
+    let db = vectorcraft_text::FontDb::global();
+    for (shown, paths) in [("<0102030405> show", 0), ("<0102030405> show 10 90 moveto <06> show", 1)] {
+        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto {shown}"));
+        let nodes = super::tests::all(&r.document);
+        let outlined = nodes.iter().filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })).count();
+        assert_eq!(outlined, paths, "{shown}: {:?}", r.warnings);
+        let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+        let [text] = texts.as_slice() else { panic!("{shown}: one text object: {texts:?}") };
+        assert_eq!(text.plain_text(), "Be\u{323}\u{302}\u{1EC7}", "{shown}");
+        let in_file_font: Vec<_> = vectorcraft_text::layout(db, text).glyphs.iter().map(|g| db.is_file_font(g.font_id)).collect();
+        let [true, cluster @ .., true] = in_file_font.as_slice() else { panic!("{shown}: {in_file_font:?}") };
+        assert!(!cluster.is_empty() && !cluster.contains(&true), "{shown}: {in_file_font:?}");
+    }
+}
+
 #[test]
 fn a_string_with_only_drawable_spaces_leaves_the_files_font_free_to_keep_later_glyphs() {
     let font = font_of(&strings(&with_varc(3)), &[2, 3, 1]).replace("/g1", "/space").replace("/g2", "/B").replace("/g3", "/uni0042");
