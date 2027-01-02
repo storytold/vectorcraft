@@ -217,12 +217,12 @@ impl FontComparison {
     }
 }
 
-/// Returns the reason the canvas cannot show a comparison.
+/// Returns the reason the canvas cannot show a comparison, in English.
 pub(crate) fn unavailable(app: &VectorcraftApp) -> Option<&'static str> {
     if app.ui.presenting() {
-        Some(tl!("Compare Fonts is unavailable in Presentation Mode"))
+        Some(tl_later!("Compare Fonts is unavailable in Presentation Mode"))
     } else if crate::menus::home_covers_document(app) {
-        Some(tl!("Open the document canvas to compare fonts"))
+        Some(tl_later!("Open the document canvas to compare fonts"))
     } else {
         None
     }

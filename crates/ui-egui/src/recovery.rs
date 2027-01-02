@@ -123,7 +123,7 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
         Ok(r) => r,
         Err(e) => {
             log::warn!("Could not check for recovered documents: {e}");
-            app.status(crate::i18n::msg("Could not check for recovered documents. Check the Data Recovery folder in Preferences."));
+            app.status("Could not check for recovered documents. Check the Data Recovery folder in Preferences.");
             return false;
         }
     };

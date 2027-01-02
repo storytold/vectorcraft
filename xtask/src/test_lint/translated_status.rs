@@ -4,27 +4,79 @@
 //! text to agents and scripts. `app.status(tl!("No document"))` stores the translation instead, so an agent reads
 //! another text in each language, and the message stays in the old language after the language is changed.
 //!
-//! In the code of the interface and the apps that ships, the rule reports a `tl!` in the argument of `.status(…)`
-//! and `.status_first(…)` of the app, or in the value of `ui.status`. It follows the argument into the `let` of a
-//! local when the local is the whole argument. The rule does not report:
+//! In the code of the interface and the apps that ships, the rule reports a `tl!`, an `i18n::msg(…)` and the other
+//! functions of [`TRANSLATORS`] in the argument of `.status(…)` and `.status_first(…)` of the app, or in the value of
+//! `ui.status`. It follows a local that is the whole argument into its `let` or its `let Some(…)`, a parameter that is
+//! the whole argument into the calls of its function in the same file, and a call of a function of the same file into
+//! the texts that the function returns. The rule does not report:
 //!
-//! - a `tl_later!`, which keeps the English text;
+//! - a `tl_later!` or an `i18n::msg_n(…)`, which keep the English text;
 //! - a `.status(…)` of another value than `app`, such as a badge that draws its text itself;
-//! - a field with another path than `ui.status`, because the code that draws it can expect the translation.
+//! - a field with another path than `ui.status`, because the code that draws it can expect the translation;
+//! - the text of a method, of a function in another file, or of a function that returns a `Result`.
 
-use super::flow::{Source, Span, arguments, callables, receiver, source, unborrowed};
+use super::flow::{
+    Callable, Source, Span, arguments, binding, callables, called, calls_of, code_of, holder, in_async_block, path_start, receiver, unborrowed,
+    unnamed,
+};
 use super::loops::shipped;
 use super::{
-    File, Hit, Rule, block_tail_start, calls_at, contains, enclosing_open, is_assignment, is_ident, let_body, loop_body, matching, norm, plain_local,
-    skip_ws, statement_end, words,
+    File, Hit, Rule, block_tail_start, calls_at, contains, enclosing_open, is_assignment, is_ident, let_body, let_pattern_end, loop_body, matching,
+    norm, plain_local, skip_ws, statement_end, top_level_at, words,
 };
 
 /// The methods of the app that store a status message.
 const SETTERS: &[&str] = &["status", "status_first"];
 
+/// The functions of `i18n` that translate, into the language of the interface or into the one that they are given.
+const TRANSLATORS: &[&str] = &[
+    "colon",
+    "effect_menu_label",
+    "effect_name",
+    "label_or_name",
+    "message",
+    "message_keeping",
+    "message_keeping_script_name",
+    "msg",
+    "msg_font_error",
+    "msg_job",
+    "msg_keeping",
+    "msg_keeping_script_name",
+    "msg_list",
+    "msg_print_parts",
+    "msg_with_reveal_error",
+    "note",
+    "numbered_label",
+    "page_box_name",
+    "status_tool_name",
+    "t",
+    "t_id",
+    "t_name",
+    "tn",
+    "toast_text",
+    "tool_name",
+    "tr",
+    "tr_ctx",
+    "tr_ctx_row",
+    "tr_id",
+    "trn",
+];
+
+/// What is followed on the way to a text, for the function or the closure at the index: the texts that it returns, or
+/// what its callers give the parameter at the second index. A step is taken once on a way, so each way ends.
+type Step = (usize, Option<usize>);
+
+/// The code of a file that ships, and its functions.
+struct Code<'a> {
+    file: &'a File<'a>,
+    m: &'a [u8],
+    all: Vec<Callable>,
+}
+
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let interface = file.path.starts_with("crates/ui-") || file.path.starts_with("apps/");
-    if !interface || !contains(&file.m, b"tl!") || !contains(&file.m, b"status") {
+    let translates = contains(&file.m, b"tl!") || contains(&file.m, b"i18n::");
+    if !interface || !translates || !contains(&file.m, b"status") {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -38,24 +90,146 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if messages.is_empty() {
         return vec![];
     }
-    let all = callables(&m);
-    let hit = |(at, message): (usize, Span)| {
-        let (from, to) = unborrowed(&m, message);
-        let text = norm(&m[from..to]);
-        let name = [".clone()", ".into()", ".to_owned()", ".to_string()"].iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
-        let value = match plain_local(name).then(|| source(&m, &all, name, at)) {
-            Some(Some(Source::Let(value))) => value,
-            _ => (from, to),
+    let code = Code { file, all: callables(&m), m: &m };
+    messages.into_iter().flat_map(|(at, message)| code.hits(at, message)).collect()
+}
+
+impl Code<'_> {
+    /// A hit for each translated text that the message stored at `at` can be.
+    fn hits(&self, at: usize, message: Span) -> Vec<Hit> {
+        let set = self.file.lines.of(at);
+        let hit = |places: Vec<usize>| {
+            let lines: Vec<usize> = places.iter().map(|&place| self.file.lines.of(place)).collect();
+            let note = if lines[0] == set { String::new() } else { format!(", set on line {set},") };
+            let note = format!("the status bar's message{note} is stored in the language of the interface");
+            let hit = self.file.hit(places[0], Rule::TranslatedStatus, "", note);
+            // A change of any of the places counts.
+            Hit { gates: lines.into_iter().chain([set]).collect(), ..hit }
         };
-        let translated: Vec<usize> =
-            calls_at(&m, value.0, value.1).into_iter().filter(|(tl, name, _)| name == "tl!" && in_value(&m, value, *tl)).map(|(tl, ..)| tl).collect();
-        let (&first, set) = (translated.first()?, file.lines.of(at));
-        let note = if file.lines.of(first) == set { String::new() } else { format!(", set on line {set},") };
-        let hit = file.hit(first, Rule::TranslatedStatus, "", format!("the status bar's message{note} is stored in the language of the interface"));
-        // A change of any of the texts counts.
-        Some(Hit { gates: translated.iter().map(|&tl| file.lines.of(tl)).chain([set]).collect(), ..hit })
-    };
-    messages.into_iter().filter_map(hit).collect()
+        self.translated(message, at, &[]).into_iter().map(hit).collect()
+    }
+
+    /// The translated texts that `span`, used at `at`, can be, each as its places: where it is translated, and then
+    /// where it is passed on. `span` is read as the value of the local that it names, as that argument of each call of
+    /// the function whose parameter it names, or as an expression. `way` is what has been followed up to here.
+    fn translated(&self, span: Span, at: usize, way: &[Step]) -> Vec<Vec<usize>> {
+        let (from, to) = unborrowed(self.m, span);
+        let text = norm(&self.m[from..to]);
+        let copies = [".clone()", ".into()", ".to_owned()", ".to_string()", ".as_ref()", ".as_deref()"];
+        let name = copies.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
+        let bound = plain_local(name).then(|| binding(self.m, &self.all, name, at)).flatten();
+        let value = match bound {
+            Some((_, Some(Source::Let(value)))) => Some(value),
+            Some((place, None)) => some_value(self.m, place, name),
+            _ => None,
+        };
+        if let Some(value) = value.filter(|value| value.0 < at) {
+            return passed_on(self.translated(value, value.0, way), value.0);
+        }
+        match bound {
+            Some((_, Some(Source::Param(callee, index)))) if !way.contains(&(callee, Some(index))) => {
+                let way = [way, [(callee, Some(index))].as_slice()].concat();
+                let calls = calls_of(self.file, &self.all, callee).into_iter();
+                let given = calls.filter_map(|(call, arguments)| Some((call, *arguments.get(index)?)));
+                given.flat_map(|(call, text)| passed_on(self.translated(text, call, &way), call)).collect()
+            }
+            _ => Some(self.in_expression((from, to), way)).filter(|places| !places.is_empty()).into_iter().collect(),
+        }
+    }
+
+    /// Where the expression `span` is translated, by itself or in the functions of the file that it calls.
+    fn in_expression(&self, span: Span, way: &[Step]) -> Vec<usize> {
+        let of_call = |(at, name, method): (usize, String, bool)| {
+            let translates = translates(self.m, at, &name);
+            if !translates && (method || name.ends_with('!')) || !in_value(self.m, span, at) {
+                return vec![];
+            }
+            if translates {
+                return vec![at];
+            }
+            let mut places: Vec<usize> = called(self.file, &self.all, &name, at).into_iter().flat_map(|callee| self.returned(callee, way)).collect();
+            if !places.is_empty() {
+                places.push(at);
+            }
+            places
+        };
+        calls_at(self.m, span.0, span.1).into_iter().flat_map(of_call).collect()
+    }
+
+    /// Where the texts that the function or the closure `callee` returns are translated.
+    fn returned(&self, callee: usize, way: &[Step]) -> Vec<usize> {
+        if way.contains(&(callee, None)) || !self.gives_text(callee) {
+            return vec![];
+        }
+        let own = &self.all[callee];
+        // What the callers give a parameter of `callee` is not the text of this call.
+        let steps: Vec<Step> = (0..own.params.len()).map(Some).chain([None]).map(|step| (callee, step)).collect();
+        let way = [way, steps.as_slice()].concat();
+        let (from, to) = code_of(self.m, own);
+        let leaves =
+            |&at: &usize| holder(&self.all, at) == Some(callee) && unnamed(self.m, &self.all, at).is_none() && !in_async_block(self.m, from, at);
+        let early = words(self.m, b"return", from, to).into_iter().filter(leaves).map(|at| return_value(self.m, at, to));
+        early.chain([(block_tail_start(self.m, from, to), to)]).flat_map(|value| self.translated(value, value.0, &way).concat()).collect()
+    }
+
+    /// Whether the function or the closure returns a text. A closure that does not name its return type can return one.
+    fn gives_text(&self, callee: usize) -> bool {
+        let own = &self.all[callee];
+        let closure = own.scope.is_some();
+        // The return type of a closure is between its parameters and its code.
+        let (from, to) = if closure { (own.body.0 + 1, code_of(self.m, own).0) } else { (own.span.0, own.body.0) };
+        let to = words(self.m, b"where", from, to).first().copied().unwrap_or(to);
+        let signature = norm(&self.m[from..to]);
+        top_level_at(&signature, "->").last().map_or(closure, |&arrow| {
+            let given = &signature[arrow..];
+            ["str", "String"].iter().any(|text| given.contains(text)) && !given.contains("Result")
+        })
+    }
+}
+
+/// `texts` with `place`, which passes each of them on.
+fn passed_on(mut texts: Vec<Vec<usize>>, place: usize) -> Vec<Vec<usize>> {
+    for places in &mut texts {
+        places.push(place);
+    }
+    texts
+}
+
+/// The value that the `let Some(name)` at `at` reads, up to the `&&`, the block or the `else` after it. A value that holds
+/// a block itself, as a `match` does, is not read.
+fn some_value(m: &[u8], at: usize, name: &str) -> Option<Span> {
+    let pattern = at + "let".len();
+    let equals = m[at..].starts_with(b"let").then(|| let_pattern_end(m, pattern))?;
+    if norm(&m[pattern..equals]) != format!("Some({name})") || !is_assignment(m, equals) {
+        return None;
+    }
+    let mut end = equals + 1;
+    while end < m.len() && !matches!(m[end], b'{' | b';') && !m[end..].starts_with(b"&&") {
+        end = if matches!(m[end], b'(' | b'[') { matching(m, end)? + 1 } else { end + 1 };
+    }
+    let value = m[..end].trim_ascii_end();
+    let before_else = value.strip_suffix(b"else").filter(|value| !value.last().is_some_and(|&c| is_ident(c)));
+    Some((equals + 1, before_else.unwrap_or(value).len()))
+}
+
+/// Whether the call of `name` at `at` gives a text in the language of the interface.
+fn translates(m: &[u8], at: usize, name: &str) -> bool {
+    let of_i18n = || m[path_start(m, at)..at].strip_suffix(b"i18n::").is_some_and(|path| path.is_empty() || path.ends_with(b"::"));
+    name == "tl!" || TRANSLATORS.contains(&name) && of_i18n()
+}
+
+/// The value of the `return` at `at` in the code up to `to`: it ends at the `;`, at the `,` of a `match` arm or with the
+/// block.
+fn return_value(m: &[u8], at: usize, to: usize) -> Span {
+    let from = at + "return".len();
+    let mut end = from;
+    while end < to && !b";,)]}".contains(&m[end]) {
+        end = match m[end] {
+            b'(' | b'[' | b'{' => matching(m, end).map_or(to, |close| close + 1),
+            _ => end + 1,
+        };
+    }
+    (from, end.min(to))
 }
 
 /// Whether `at` contributes to the message rather than choosing a branch or running before a block's tail.
@@ -140,8 +314,100 @@ mod tests {
             ("app.ui.status = tl!(\"No document\").into();", 2),
             ("let reason = tl!(\"No document\");\nlog(reason);\napp.status(reason);", 2),
             ("let reason = crate::i18n::fmt(tl!(\"{name} is open\"), &[]);\napp.status(reason.clone());", 2),
+            ("let reason = tl!(\"No document\");\nlet shown = reason;\napp.status(shown);", 2),
+            ("app.status(crate::i18n::msg(&error));", 2),
+            ("app.status(crate::i18n::tr_id(lang, id, name));", 2),
+            ("app.status(crate::i18n::effect_name(lang, id).unwrap_or_default());", 2),
+            ("app.status(crate::i18n::message(crate::i18n::current(), &error));", 2),
+            ("app.ui.status = i18n::tn(n, \"1 file\", \"{n} files\");", 2),
+            ("if let Some(reason) = first.then(|| tl!(\"No document\")) {\n    app.status(reason);\n}", 2),
+            (
+                "let refusal = match r {\n    Ok(_) => None,\n    Err(_) => Some(tl!(\"No document\")),\n};\nif first && let Some(reason) = refusal.as_deref() {\n    app.status(reason);\n}",
+                4,
+            ),
+            ("let Some(reason) = first.then(|| tl!(\"No document\")) else { return };\napp.status(reason);", 2),
+            ("let refusal = first.then(|| tl!(\"No document\"));\nlet Some(reason) = refusal else { return };\napp.status(reason);", 2),
+            (
+                "let label = |name: &str| {\n    log(name);\n    crate::i18n::fmt(tl!(\"{name} is open\"), &[(\"name\", name)])\n};\napp.status(label(\"a\"));",
+                4,
+            ),
         ] {
             assert_eq!(found(body), [line], "{body}");
+        }
+    }
+
+    /// The lines with a hit in a file of the interface.
+    fn lines_in(src: &str) -> Vec<usize> {
+        hits_in("crates/ui-egui/src/closed.rs", src).into_iter().map(|h| h.line).collect()
+    }
+
+    #[test]
+    fn a_translation_that_a_function_of_the_file_returns_is_reported() {
+        let stored = "fn close(app: &mut App) {\n    app.status(format!(\"{}…\", label(app)));\n}\n";
+        for (function, line) in [
+            ("fn label(app: &App) -> &'static str {\n    tl!(\"Tracing the image\")\n}\n", 5),
+            (
+                "fn label(app: &App) -> String {\n    let n = app.rows();\n    if n == 0 {\n        return tl!(\"No rows\").into();\n    }\n    format!(\"{n}\")\n}\n",
+                7,
+            ),
+            ("fn label(app: &App) -> Cow<'static, str> {\n    let text = crate::i18n::msg(app.reason());\n    text.into()\n}\n", 5),
+            (
+                "fn label(app: &App) -> String {\n    match app.kind() {\n        None => return tl!(\"No document\").into(),\n        Some(kind) => kind.name(),\n    }\n}\n",
+                6,
+            ),
+            (
+                "fn label(app: &App) -> Option<String> {\n    name(app)\n}\nfn name(app: &App) -> Option<String> {\n    Some(tl!(\"Layer\").into())\n}\n",
+                8,
+            ),
+            ("fn label<F>(app: F) -> String\nwhere\n    F: Fn() -> bool,\n{\n    tl!(\"Layer\").into()\n}\n", 8),
+        ] {
+            assert_eq!(lines_in(&format!("{stored}{function}")), [line], "{function}");
+        }
+        let optional = "fn close(app: &mut App) {\n    if let Some(reason) = refusal(app) {\n        app.status(reason);\n    }\n}\nfn refusal(app: &App) -> Option<&'static str> {\n    (!app.open()).then_some(tl!(\"No document\"))\n}\n";
+        assert_eq!(lines_in(optional), [7]);
+        for function in [
+            "fn label(app: &App) -> &'static str {\n    tl_later!(\"Tracing the image\")\n}\n",
+            "fn label(app: &App) -> String {\n    log(tl!(\"Opening\"));\n    app.name()\n}\n",
+            "fn label(app: &App) -> String {\n    label(app)\n}\n",
+            "fn label(app: &App) -> Result<String, String> {\n    if app.busy() {\n        return Err(tl!(\"Busy\").into());\n    }\n    Ok(app.name())\n}\n",
+            "fn label(app: &App) -> usize {\n    tl!(\"Layer\").len()\n}\n",
+            "fn label(app: &App) -> String {\n    let shown = || { return tl!(\"Layer\"); };\n    app.name(shown)\n}\n",
+            "fn label(app: &App) -> String {\n    app.each(|row| {\n        if row.first() {\n            return tl!(\"Layer\");\n        }\n        row.name()\n    });\n    app.name()\n}\n",
+            "fn label(app: &App) -> &'static str {\n    let future = async { return tl!(\"Busy\"); };\n    let other = async move { if app.busy() { return tl!(\"Busy\"); } \"Ready\" };\n    \"Ready\"\n}\n",
+            // The text of another call.
+            "fn label(name: &str) -> String {\n    name.to_string()\n}\nfn show(ui: &mut Ui) {\n    ui.label(label(tl!(\"Layer\")));\n}\n",
+            // The function is in another file.
+            "use super::label;\nfn show(ui: &mut Ui) {\n    ui.label(tl!(\"Layer\"));\n}\n",
+        ] {
+            assert_eq!(lines_in(&format!("{stored}{function}")), [0; 0], "{function}");
+        }
+    }
+
+    #[test]
+    fn a_translation_given_to_a_function_that_stores_it_is_reported() {
+        let stores = "fn announce(app: &mut App, text: &str) {\n    app.announce(text);\n    app.status(text);\n}\n";
+        for (calls, lines) in [
+            (
+                "fn close(app: &mut App) {\n    announce(app, tl!(\"No document\"));\n    announce(app, \"Ready\");\n    announce(app, tl!(\"No variable\"));\n}\n",
+                vec![6, 8],
+            ),
+            ("fn close(app: &mut App) {\n    let text = tl!(\"No document\");\n    announce(app, &text);\n}\n", vec![6]),
+            (
+                "fn close(app: &mut App) {\n    tell(app, tl!(\"No document\"));\n}\nfn tell(app: &mut App, reason: &str) {\n    announce(app, reason);\n}\n",
+                vec![6],
+            ),
+            (
+                "fn tell(app: &mut App, first: &str, then: &str) {\n    announce(app, first);\n    announce(app, then);\n}\nfn close(app: &mut App) {\n    tell(app, \"Ready\", tl!(\"No document\"));\n}\n",
+                vec![10],
+            ),
+            ("fn close(app: &mut App) {\n    announce(app, tl_later!(\"No document\"));\n    log(app, tl!(\"No document\"));\n}\n", vec![]),
+            // The translation is in the tests of the file.
+            (
+                "fn close(app: &mut App) {\n    announce(app, \"Ready\");\n}\n#[cfg(test)]\nmod tests {\n    fn tell(app: &mut App) {\n        super::announce(app, tl!(\"No document\"));\n    }\n}\n",
+                vec![],
+            ),
+        ] {
+            assert_eq!(lines_in(&format!("{stores}{calls}")), lines, "{calls}");
         }
     }
 
@@ -151,10 +417,17 @@ mod tests {
             "app.status(\"No document\");",
             "app.status(crate::i18n::fmt(\"{name} is open\", &[(\"name\", name)]));",
             "app.status(tl_later!(\"No document\"));",
+            "app.status(crate::i18n::msg_n(n, \"1 file\", \"{n} files\", &[]));",
+            "ui.label(crate::i18n::msg(&error)); app.status(error);",
+            "app.status(queue.t(\"Ready\")); app.status(far::msg(&error)); ui.label(i18n::t(\"Ready\"));",
             "app.status(error);",
+            "let read = || -> Result<String, String> { Err(tl!(\"Busy\").into()) };\napp.status(read().unwrap_or_else(|_| \"Ready\".into()));",
             "app.status(match label { s if s == tl!(\"Open\") => \"Ready\", _ => \"Waiting\" });",
             "ui.label(tl!(\"No document\")); app.status(\"No document\");",
             "let label = tl!(\"No document\"); let label = message(r); app.status(label); ui.label(label);",
+            "if let Some(reason) = refusal(app) && shown == tl!(\"Open\") { app.status(reason); }",
+            "let Some(reason) = refusal(app) else { return ui.label(tl!(\"Ready\")) }; app.status(reason);",
+            "if let Some(row) = first.then(|| tl!(\"Open\")) { app.status(reason); }",
             // Another `status`.
             "Badge::new().status(tl!(\"Ready\")).show(ui);",
             "row.status(tl!(\"Ready\"));",
@@ -180,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_the_call_or_of_the_local_counts() {
+    fn a_change_of_any_place_between_the_translation_and_the_status_counts() {
         let src = "fn close(app: &mut App) {\n    let reason = tl!(\"No document\");\n    log(reason);\n    app.status(reason);\n}\n";
         let branches = "fn close(app: &mut App) {\n    app.status(if first {\n        tl!(\"No variable\")\n    } else {\n        tl!(\"No data set\")\n    });\n}\n";
         let block = concat!(
@@ -212,7 +485,25 @@ mod tests {
             "    });\n",
             "}\n",
         );
-        for (src, lines) in [(src, vec![2, 4]), (branches, vec![2, 3, 5]), (block, vec![2, 6, 9, 10]), (choices, vec![2, 4, 7])] {
+        let functions = concat!(
+            "fn close(app: &mut App) {\n",
+            "    let text = label();\n",
+            "    log(app);\n",
+            "    tell(app, &text);\n",
+            "}\n",
+            "fn tell(app: &mut App, text: &str) {\n",
+            "    app.status(text);\n",
+            "}\n",
+            "fn label() -> String {\n",
+            "    named(\"a\")\n",
+            "}\n",
+            "fn named(name: &str) -> String {\n",
+            "    crate::i18n::fmt(tl!(\"{name} is open\"), &[(\"name\", name)])\n",
+            "}\n",
+        );
+        for (src, lines) in
+            [(src, vec![2, 4]), (branches, vec![2, 3, 5]), (block, vec![2, 6, 9, 10]), (choices, vec![2, 4, 7]), (functions, vec![2, 4, 7, 10, 13])]
+        {
             let hits = hits_in("crates/ui-egui/src/closed.rs", src);
             assert_eq!(hits.len(), 1, "{src}");
             let counting: Vec<usize> = (1..=src.lines().count()).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();

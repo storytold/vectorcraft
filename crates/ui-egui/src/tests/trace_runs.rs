@@ -41,6 +41,20 @@ fn a_replaced_trace_leaves_the_message_of_the_one_that_runs() {
     assert_eq!((app.trace_runs.running.len(), app.ui.status.as_str()), (1, ""));
 }
 
+/// The line of a trace is in English in the status bar and in the reply, whatever language the interface has. The trace
+/// that ends takes its line off.
+#[test]
+fn the_line_of_a_trace_is_kept_in_english() {
+    let mut app = app();
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
+        let reply = trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), false).unwrap();
+        let line = "Tracing the image…";
+        assert_eq!((reply["status"].as_str(), app.ui.status.as_str()), (Some(line), line));
+        assert!(trace_runs::finish_first(&mut app));
+    });
+    assert_eq!(app.ui.status, "");
+}
+
 /// The hover notes of a message that the trace's own message replaced go once the trace ends, but not those that a
 /// script's failed print still counts in.
 #[test]

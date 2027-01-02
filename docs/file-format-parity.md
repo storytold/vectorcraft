@@ -61,7 +61,7 @@ from the public specifications, and users' own `.ai` files are used locally only
 
 ## Summary
 
-Ordinary File > Save offers Save As when its own location refuses writes with a terminal permission/read-only error, or its file is read-only (#6146). The picker suggests the original filename and format, keeps the original options when the format is unchanged, and opens the chosen format’s Save options when it changes. It starts in Documents (home or host default if unavailable). Cancel leaves the document modified at its original path. Explicit Save As/Copy/export, recovery failures and Close/Quit keep their existing error dialog. Non-UI saves return `READ_ONLY_LOCATION: <reason>` without opening a panel. Focused UI and engine regressions passed (#6671); native panel acceptance pending; format scores unchanged.
+Ordinary File > Save offers Save As when its own location refuses writes with a terminal permission/read-only error, or its file is read-only (#6146). The picker suggests the original filename and format, keeps the original options when the format is unchanged, and opens the chosen format’s Save options when it changes. It starts in Documents (home or host default if unavailable). A PDF whose save asked for View PDF after Saving opens once it is written to the picked place. Cancel leaves the document modified at its original path. Explicit Save As/Copy/export, recovery failures and Close/Quit keep their existing error dialog. Non-UI saves return `READ_ONLY_LOCATION: <reason>` without opening a panel. Focused UI and engine regressions passed (#6671); native panel acceptance pending; format scores unchanged.
 
 | | Illustrator | VectorCraft | Notes |
 |---|---:|---:|---|

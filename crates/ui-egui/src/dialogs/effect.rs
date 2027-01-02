@@ -822,7 +822,7 @@ impl AppliedEffect {
         self.read.effect(&self.edit_target, self.index)
     }
 
-    /// Why an edit would no longer change the effect that was read.
+    /// Why an edit would no longer change the effect that was read, in English.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         (!self.read.unchanged(app, &self.edit_target)).then(changed)
     }
@@ -836,9 +836,9 @@ impl AppliedEffect {
     }
 }
 
-/// What a dialog says when the effects it read have changed.
+/// What a dialog says when the effects it read have changed, in English.
 fn changed() -> &'static str {
-    tl!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
+    tl_later!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
 }
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's

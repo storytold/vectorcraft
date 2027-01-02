@@ -45,7 +45,7 @@ mod slice_sizes;
 pub const KIND: &str = "saveForWeb";
 /// The warning of a browser preview, whose page is in a temporary folder.
 const BACKGROUND_BESIDE_PAGE: &str = "the preview does not show the background image: its path starts at the saved page's folder";
-const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened the dialog.";
+const WRONG_DOCUMENT: &str = tl_later!("Save for Web belongs to the document that opened the dialog.");
 
 /// What the open dialog's pump keeps between frames: data keyed by its inputs, never UI state.
 #[derive(Default)]
@@ -688,12 +688,13 @@ fn visible_panes(host: &craft::ui::shell::WindowDialogs) -> usize {
     .unwrap_or_default()
 }
 
+/// Why the dialog's answer can't be used in the active document, in English. `None` in the document that opened the dialog.
 fn document_problem(app: &VectorcraftApp) -> Option<&'static str> {
     match (app.web_export.document, app.session.active()) {
         (Some((uid, reverts)), Some(active)) if uid == active.uid => {
-            (reverts != active.reverts).then(|| tl!("The document was reverted. Reopen this dialog to continue."))
+            (reverts != active.reverts).then_some(tl_later!("The document was reverted. Reopen this dialog to continue."))
         }
-        _ => Some(tl!(WRONG_DOCUMENT)),
+        _ => Some(WRONG_DOCUMENT),
     }
 }
 

@@ -615,6 +615,13 @@ fn a_font_still_missing_after_its_download_says_so() {
     assert!(app.ui.status.contains(STYLE_NOT_FOUND), "{}", app.ui.status);
 }
 
+/// The status bar's line for a style that the Retype panel did not get is in English, whatever language the interface has.
+#[test]
+fn a_style_that_a_download_did_not_bring_is_named_in_english() {
+    let said = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || status(1, &[], false, None, true));
+    assert_eq!(said.as_deref(), Some(STYLE_NOT_FOUND));
+}
+
 /// Use for This Document closes the dialog, so it waits until the download ended.
 #[test]
 fn using_the_fonts_next_to_the_document_does_not_stop_a_download() {

@@ -1429,9 +1429,9 @@ fn telling(
 ) -> impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String> {
     move |app, path| {
         if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
-            // The panel gets the English text and translates it where it draws it.
+            // The panel translates the English text where it draws it, as the status bar does.
             show_in_panel(app, command, export, &why);
-            return Err(tl!(&why).into());
+            return Err(why);
         }
         let written = write(app, path);
         if let Err(error) = &written

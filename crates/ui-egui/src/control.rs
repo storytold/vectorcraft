@@ -1287,6 +1287,8 @@ pub(crate) struct HeldConfirm {
     dialog: Option<Value>,
     /// The libraries hidden before the request ran ([`handle`]): the reply hides them too.
     before: Hiding,
+    /// Why the app refused the OK: as the dialog shows it, and in English.
+    refused: Option<(String, String)>,
 }
 
 impl HeldConfirm {
@@ -1295,23 +1297,35 @@ impl HeldConfirm {
     pub(crate) fn hold(req: &mut ControlRequest, target: (DialogId, u64), dialog: Option<Value>, before: Hiding) -> Self {
         let (to_confirm, answer) = std::sync::mpsc::channel();
         let reply = std::mem::replace(&mut req.reply, to_confirm);
-        Self { target, answer, reply, params: req.params.clone(), dialog, before }
+        Self { target, answer, reply, params: req.params.clone(), dialog, before, refused: None }
     }
 
     pub(crate) fn confirms(&self, target: (DialogId, u64)) -> bool {
         self.target == target
     }
 
-    /// Sends the control channel's answer on as the request's reply: inside `{dialog, result}` for a set with an
-    /// `action`, and under a read root with the libraries hidden before the request ran and what `hiding` returns
-    /// hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an answer sent under a read
-    /// root that may hold a path ([`may_hold_a_path`]). True while the answer has not come.
+    /// The app refused the OK: the dialog shows `shown`, and the reply gives `english`. A later refusal answers a later
+    /// confirm.
+    pub(crate) fn refused(&mut self, shown: &str, english: &str) {
+        self.refused.get_or_insert_with(|| (shown.to_owned(), english.to_owned()));
+    }
+
+    /// Sends the control channel's answer on as the request's reply: with the reason of a refusal in English, inside
+    /// `{dialog, result}` for a set with an `action`, and under a read root with the libraries hidden before the request
+    /// ran and what `hiding` returns hidden, as [`handle`] hides a reply it sends at once. `hiding` is called only for an
+    /// answer sent under a read root that may hold a path ([`may_hold_a_path`]). True while the answer has not come.
     pub(crate) fn forward<'a>(&self, hiding: impl FnOnce() -> &'a Hiding) -> bool {
-        let answer = match self.answer.try_recv() {
+        let mut answer = match self.answer.try_recv() {
             Ok(answer) => answer,
             Err(std::sync::mpsc::TryRecvError::Empty) => return true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
         };
+        // The control channel reads the reason from the dialog.
+        if let Some((shown, english)) = &self.refused
+            && answer["error"] == *shown
+        {
+            answer["error"] = json!(english);
+        }
         let mut reply = match &self.dialog {
             Some(dialog) => answered_set(dialog.clone(), answer),
             None => answer,

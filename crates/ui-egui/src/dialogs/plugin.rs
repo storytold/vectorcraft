@@ -1291,8 +1291,8 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
 /// since is not exported, and the status bar says why.
 fn export_with(app: &mut VectorcraftApp, export: Value, document: Option<(u64, u64)>, values: Map<String, Value>) -> Result<Value, String> {
     if let Some((uid, reverts)) = document {
-        let closed = tl!("The drawing was closed while its export options were open");
-        let reverted = tl!("The drawing was reverted while its export options were open");
+        let closed = tl_later!("The drawing was closed while its export options were open");
+        let reverted = tl_later!("The drawing was reverted while its export options were open");
         if !crate::file_asks::back_to(app, uid, Some(reverts), closed, reverted) {
             return Ok(Value::Null);
         }
@@ -1486,7 +1486,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             } else {
                 confirm_with_files(app, &mut open.kind, values)
             };
-            let verdict = result.map(|_| ()).map_err(Into::into);
+            let verdict = result.map(|_| ()).map_err(|why| app.refusal(id, why).into());
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     dialog.answer_ok(verdict);

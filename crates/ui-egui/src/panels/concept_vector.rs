@@ -49,8 +49,8 @@ pub const GENERATE: &str = "ui.conceptVector.generate";
 /// The UI command of the panel's Cancel: it stops the styles being made.
 pub const CANCEL: &str = "ui.conceptVector.cancel";
 
-/// What the status bar says while styles are made.
-const LABEL: &str = "Making the Concept to Vector styles";
+/// What the status bar says while styles are made, in English and without the ellipsis.
+const LABEL: &str = tl_later!("Making the Concept to Vector styles");
 
 /// The most points a preview draws; the points past them are left out of it.
 const PREVIEW_POINTS: usize = 40_000;
@@ -203,8 +203,20 @@ pub fn generate(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-    app.status(format!("{}…", crate::i18n::msg(LABEL)));
+    app.status(running_status());
     Ok(())
+}
+
+/// The status bar's line while styles are made, in English.
+fn running_status() -> String {
+    format!("{LABEL}…")
+}
+
+/// Takes the line of a Generate off the status bar.
+fn clear_running_status(app: &mut VectorcraftApp) {
+    if app.ui.status == running_status() {
+        app.ui.status.clear();
+    }
 }
 
 /// Starts `run` on a thread of its own, which stops once `token` is canceled and counts the styles
@@ -249,9 +261,7 @@ pub fn cancel(app: &mut VectorcraftApp) {
         if let Work::Thread(rx) = r.work {
             app.concept_runs.stopping = Some(rx);
         }
-        if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-            app.ui.status.clear();
-        }
+        clear_running_status(app);
     }
 }
 
@@ -330,9 +340,7 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// Keeps a run's results `done` as a job and shows it; else why there are none, in the status bar.
 /// Nothing when `token` was canceled.
 fn finish(app: &mut VectorcraftApp, token: &CancelToken, done: Option<Done>) {
-    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-        app.ui.status.clear();
-    }
+    clear_running_status(app);
     if token.is_cancelled() {
         return;
     }

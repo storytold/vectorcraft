@@ -320,7 +320,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         });
         if closed {
             app.status(reason);
-            announce(ctx, reason, Politeness::Polite);
+            announce(ctx, tl!(reason), Politeness::Polite);
         }
         return;
     }

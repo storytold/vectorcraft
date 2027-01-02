@@ -182,6 +182,53 @@ fn a_status_message_shows_by_its_plain_row() {
     assert_eq!(shown(&status), "Type: Type, nicht Type");
 }
 
+/// The line of a Cut that closed while it sent the job shows each of its two sentences by its own row. An error that
+/// has a row without the period shows by it, and one without a row stays in English.
+#[test]
+fn the_line_of_a_cut_that_closed_shows_each_sentence_by_its_row() {
+    use crate::dialogs::cut::MAY_STILL_CUT;
+
+    let rows = format!(
+        "\tSending stopped with {{sent}} of {{total}} bytes confirmed.\t{{sent}} von {{total}} Byte gesendet.\n\t{MAY_STILL_CUT}\tEr schneidet weiter.\n\
+         @msg\tthe port closed\tder Port ist zu"
+    );
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), with_status_rows(rows))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for (ended, german) in [
+        ("Sending stopped with 512 of 2048 bytes confirmed.", "512 von 2048 Byte gesendet."),
+        ("the port closed.", "der Port ist zu."),
+        ("the cable is loose.", "the cable is loose."),
+    ] {
+        let status = format!("{ended} {MAY_STILL_CUT}");
+        assert_eq!(message_in(&catalog, de, &status), format!("{german} Er schneidet weiter."));
+        assert_eq!(message_in(&catalog, Lang::EN, &status), status);
+    }
+}
+
+/// A message about a Language pack names the language by its plain row. The pack's own name after it stays as it is and
+/// shows once when the row says the same. A name that the documents' languages don't have stays too.
+#[test]
+fn a_language_packs_message_names_the_language_in_the_interface_language() {
+    let rows = "\tThe {language} Language pack is installed.\tSprachpaket {language} installiert.\n\tGerman\tDeutsch\n\tHindi\tHindisprache\n\
+                \tPortuguese: Brazilian\tPortugiesisch: Brasilien\n@msg\tType\tSchrift";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), with_status_rows(rows.to_string()))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for (english, german) in [
+        ("German", "Deutsch"),
+        ("German (Deutsch)", "Deutsch"),
+        ("Hindi (हिन्दी)", "Hindisprache (हिन्दी)"),
+        ("Portuguese: Brazilian (Português (Brasil))", "Portugiesisch: Brasilien (Português (Brasil))"),
+        ("Hindi (Type)", "Hindisprache (Type)"),
+        ("Type", "Type"),
+    ] {
+        let status = format!("The {english} Language pack is installed.");
+        assert_eq!(message_in(&catalog, de, &status), format!("Sprachpaket {german} installiert."));
+        assert_eq!(message_in(&catalog, Lang::EN, &status), status);
+    }
+}
+
 /// Each text of [`STATUS_ROWS`] is one the interface shows, some catalog translates it, and it has a message row in each
 /// catalog that has its plain row.
 #[test]

@@ -1226,7 +1226,8 @@ In the desktop app a Paste from the menus or the keys (`ui.key`) decodes a bitma
 File menu details: `file.openRecent1`…`file.openRecent30` open the recent files the `recentFilesCount` preference
 lists (0 hides them all; `file.recentFiles` returns the listed paths; under a read root, `ui.menu.list` and
 `file.recentFiles` leave out the files outside it and `file.openRecentN` answers `no such recent file` for one), `file.reveal` shows the document's file in the
-system file manager (desktop only; answers `{path}`, and a control request with an error), and `file.newFromTemplate` without params opens a file picker
+system file manager (desktop only; answers `{path}`, and a control request with an error; a failure that the system reports within
+10 seconds shows in the status bar on macOS and Linux), and `file.newFromTemplate` without params opens a file picker
 in the Templates folder (preference `templatesFolder`). In the desktop app the picked file is decoded off the UI
 thread as File › Open does it: `file.cancelOpen` drops it and `file.openInBackground` closes its progress window. With
 `path` the document opens before the reply. Older native files open as "<name> [Converted]" (preference
@@ -1307,6 +1308,8 @@ The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the fir
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to
 the system and return `{path}`, the place where the file was found. Edit Original opens only a regular file whose extension is a format `document.open`
 reads. Both answer a control request with an error, except Edit Original of a placed document (which opens in a tab).
+When the system reports within 10 seconds that it could not open or show the file, the status bar shows the reason (macOS
+and Linux). This leaves out an image that Edit Original opens in the chosen editor or in PhotoCraft.
 The preference `editOriginalSystemDefaults` (Preferences › File Handling › Use System Defaults for Edit Original, on
 by default, #5236) opens the file in the system's default app for it; off, in the app that made it: a raster image in
 PhotoCraft, looked for only where it installs (the Applications folders on macOS; on Windows the path its installer

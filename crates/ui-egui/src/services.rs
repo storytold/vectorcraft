@@ -1,9 +1,11 @@
+use std::sync::atomic::AtomicU64;
+
 use craft::platform::clipboard::ClipboardBackend;
 use craft::platform::drag_out::{DragError, DragOut};
 use craft::ui::runtime::pen::PenSource;
 use vectorcraft_doc::source::{OpenFile, SourceError};
 
-use super::{Arc, Mutex, background, place, print};
+use super::{Arc, Mutex, Receiver, background, place, print};
 
 pub type CheckApplicationFn = Box<dyn Fn(&str) -> Result<(), String>>;
 pub type OpenApplicationFn = Box<dyn FnMut(&str, &str) -> Result<bool, String>>;
@@ -72,8 +74,30 @@ pub(crate) fn browsable_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Shows a file in the system file manager, or opens it in its app.
+/// Shows a file in the system file manager, or opens it in its app. `Ok` means that the system took the file: it can
+/// still report an error later ([`Services::launches`]).
 pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
+
+/// The files and links that the host hands to the system.
+pub struct Launches {
+    /// How many there were. The host counts each one before it starts its opener, so this is the number of the last one.
+    pub count: Arc<AtomicU64>,
+    /// The end of each one that the system took, and of each link that it refused. The host wakes the window for an end
+    /// with an error.
+    pub ended: Receiver<LaunchEnd>,
+}
+
+/// The opener of a file or a link has ended, or it can't report an error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchEnd {
+    /// The number of the file or the link ([`Launches::count`]).
+    pub launch: u64,
+    /// The message for the status bar when the system could not open or show it, in English, with the path and the reason.
+    pub error: Option<String>,
+}
+
+/// What the app does with the error of a [`LaunchEnd`]. It returns the error that the status bar is to show.
+pub(crate) type LaunchFailed = Box<dyn FnOnce(&mut crate::VectorcraftApp, String) -> Option<String>>;
 
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
@@ -167,8 +191,11 @@ pub struct Services {
     /// Open a `file:` URL of a file the app wrote (Save for Web's and SVG
     /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
     /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
-    /// any other link.
+    /// any other link. It also opens a PDF whose viewer reports an error after it took the file.
     pub open_file_url: Option<RevealFn>,
+    /// The files and links that the host hands to the system (desktop). The status bar shows the
+    /// errors that the system reports for them later. Without it only an error at once is shown.
+    pub launches: Option<Launches>,
     /// Open a file in PhotoCraft where it is installed (desktop: Edit Original of a raster image
     /// with Preferences › File Handling › Use System Defaults for Edit Original off); `Ok(false)`
     /// when it isn't. Without it Edit Original uses `open_file`.

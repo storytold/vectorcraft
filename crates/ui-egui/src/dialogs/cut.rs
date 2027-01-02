@@ -1091,29 +1091,26 @@ fn show_sending(app: &mut VectorcraftApp) {
     set_field(app, SENT, Some(FieldValue::Json(sent)));
 }
 
-/// The status line when Cut closes while `sending` runs: how it ended, when it has, else how many
-/// bytes had gone out when Cut closed. A send still running may finish the piece or status query
-/// it is in, so its outcome is not known.
+/// The sentence at the end of the status line of a Cut that closed after the cutter was sent a part of the job.
+/// [`crate::i18n::message`] translates it and the sentence before it on their own.
+pub(crate) const MAY_STILL_CUT: &str = tl_later!("The cutter may still cut what it received.");
+
+/// The status line, in English, when Cut closes while `sending` runs: how it ended, when it has, else how many
+/// bytes had gone out when Cut closed, and then [`MAY_STILL_CUT`] when it applies. A send still running may finish
+/// the piece or status query it is in, so its outcome is not known.
 fn closed_while_sending(sending: &Sending) -> String {
     let (sent, total) = sending.control.progress();
-    let sent = sent.to_string();
-    let total = total.to_string();
-    let mut status = match sending.done.try_recv() {
-        Ok(Ok(bytes)) => return crate::i18n::fmt(tl!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())]),
-        Ok(Err(message)) => crate::i18n::message(crate::i18n::current(), &message),
-        Err(mpsc::TryRecvError::Empty) => crate::i18n::fmt(
-            tl!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."),
-            &[("sent", &sent), ("total", &total)],
-        ),
-        Err(mpsc::TryRecvError::Disconnected) => {
-            crate::i18n::fmt(tl!("Sending stopped with {sent} of {total} bytes confirmed."), &[("sent", &sent), ("total", &total)])
+    let (sent, total) = (sent.to_string(), total.to_string());
+    let counts = [("sent", sent.as_str()), ("total", total.as_str())];
+    let ended = match sending.done.try_recv() {
+        Ok(Ok(bytes)) => return crate::i18n::fmt(tl_later!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())]),
+        Ok(Err(message)) => message,
+        Err(mpsc::TryRecvError::Empty) => {
+            crate::i18n::fmt(tl_later!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."), &counts)
         }
+        Err(mpsc::TryRecvError::Disconnected) => crate::i18n::fmt(tl_later!("Sending stopped with {sent} of {total} bytes confirmed."), &counts),
     };
-    if sending.control.program_write_attempted() {
-        status.push(' ');
-        status.push_str(tl!("The cutter may still cut what it received."));
-    }
-    status
+    if sending.control.program_write_attempted() { format!("{}. {MAY_STILL_CUT}", ended.trim_end_matches('.')) } else { ended }
 }
 
 /// Waits for the running send to end, for tests: the send's own thread is the handshake.
