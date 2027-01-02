@@ -1902,13 +1902,24 @@ mod tests {
             assert_eq!(end > 250.0, right < 0.0, "the envelope draws to {end}");
             n
         };
-        // The clip begins at 200.5, and the image under each of the clipping paths lies in it.
-        let under = |area: Node| {
+        // A clip group of an image at `x` under the clipping path `area`.
+        let under_at = |area: Node, x: f64| {
             let mut image = picture(44);
-            image.transform(Affine::translate((201.5, 0.0)), true);
+            image.transform(Affine::translate((x, 0.0)), true);
             Node::new(NodeId(45), NodeKind::Group { children: vec![Arc::new(area), Arc::new(image)], clip: true })
         };
+        // The clip begins at 200.5, and the image lies in it.
+        let under = |area: Node| under_at(area, 201.5);
         let shape = Node::path(NodeId(40), PathData::new(vec![triangle(0.0, true)]), filled());
+        // The envelope draws to x = 300. Without a document it has no box past its surface.
+        for (x, shows) in [(250.0, true), (320.0, false)] {
+            let direct = clipped(50, x, envelope(picture(40), -0.5));
+            let as_path = clipped(50, x, under_at(envelope(shape.clone(), -0.5), x + 1.0));
+            for (what, art) in [("an envelope", direct), ("a clipping path of an envelope", as_path)] {
+                assert_eq!(art.shows_image_in(Some(&d)).shows, shows, "{what} at {x}");
+                assert!(art.shows_image_in(None).shows, "{what} at {x} without a document");
+            }
+        }
         for visible in [true, false] {
             let beside = Node { visible, ..blend(&picture(40), true) };
             let art = repeat(Node::group(NodeId(46), vec![Arc::new(picture(44)), Arc::new(beside)]));
