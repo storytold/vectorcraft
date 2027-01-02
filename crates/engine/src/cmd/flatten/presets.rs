@@ -85,11 +85,11 @@ fn unknown_option_warnings(presets: &[(String, BTreeMap<String, IgnoredAny>)]) -
             continue;
         }
         let names = unknown.keys().take(MAX_NAMED_UNKNOWN).map(|k| shown_name(k)).collect::<Vec<_>>().join(", ");
-        let rest = match unknown.len().saturating_sub(MAX_NAMED_UNKNOWN) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        warnings.push(format!("Flattener preset {} was imported without its unknown options: {names}{rest}", shown_name(preset)));
+        let preset = shown_name(preset);
+        warnings.push(match unknown.len().saturating_sub(MAX_NAMED_UNKNOWN) {
+            0 => format!("Flattener preset {preset} was imported without its unknown options: {names}"),
+            more => format!("Flattener preset {preset} was imported without its unknown options: {names} and {more} more"),
+        });
     }
     if others > 0 {
         warnings.push(format!("More flattener presets with unknown options: {others}"));

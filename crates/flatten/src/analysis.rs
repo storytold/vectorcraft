@@ -1486,9 +1486,13 @@ impl Scratch {
             if let Some(previous) = previous_failed_bakes {
                 self.failed_bakes = previous;
             }
-            if let Some(ch) = Arc::make_mut(&mut m).children_mut() {
+            let made = Arc::make_mut(&mut m);
+            // An envelope maps from the box of its content, and the members as art can have another one.
+            let source = vectorcraft_doc::live::envelope_source(made);
+            if let Some(ch) = made.children_mut() {
                 *ch = children;
             }
+            vectorcraft_doc::live::keep_envelope_source(made, source);
         }
         self.preserve_strokes = previous;
         self.faces = outer_faces;

@@ -540,14 +540,71 @@ mod tests {
 
         let (resources, opened) = with_placed_art(&d, &art).unwrap();
         assert_eq!(left_in(&opened), 0);
+        let (covered, changed) = covered_pixels((&d, art), (&resources, opened));
+        assert!(covered > 1000, "the blend draws: {covered} pixels");
+        assert_eq!(changed, 0, "pixels that the opened art draws in another way");
+    }
+
+    /// How many pixels of a 40 × 20 pt page, at 4 pixels per point, `art` covers in its document, and how many of
+    /// all of them `opened` covers in another way.
+    fn covered_pixels((d, art): (&Document, Node), (resources, opened): (&Document, Node)) -> (usize, usize) {
         let mut renderer = vectorcraft_render::Renderer::new();
-        let mut draw = |d: &Document, n: Node| renderer.render_region(&crate::isolated_doc(d, vec![n]), Rect::new(0.0, 0.0, 40.0, 20.0), 4.0, false);
-        let (live, opened) = (draw(&d, art), draw(&resources, opened));
-        let alphas = |p: &[u8]| -> Vec<u8> { p.iter().skip(3).step_by(4).copied().collect() };
-        let (live, opened) = (alphas(&live.pixels), alphas(&opened.pixels));
-        assert!(live.iter().filter(|a| **a == 255).count() > 1000, "the blend draws");
+        let mut alphas = |d: &Document, n: Node| -> Vec<u8> {
+            let page = renderer.render_region(&crate::isolated_doc(d, vec![n]), Rect::new(0.0, 0.0, 40.0, 20.0), 4.0, false);
+            page.pixels.iter().skip(3).step_by(4).copied().collect()
+        };
+        let (live, opened) = (alphas(d, art), alphas(resources, opened));
+        assert_eq!(live.len(), opened.len());
         let changed = live.iter().zip(&opened).filter(|(a, b)| a.abs_diff(**b) > 32).count();
-        assert_eq!((opened.len(), changed), (live.len(), 0), "pixels that the opened art draws in another way");
+        (live.iter().filter(|a| **a == 255).count(), changed)
+    }
+
+    /// An envelope in a placed document stays live when its blend becomes the steps that it draws. It maps from the
+    /// same box: a blend measures as its keys and its spine, and the step at the bend of the spine reaches past them.
+    #[test]
+    fn an_envelope_around_a_placed_bent_blend_keeps_its_box() {
+        use craft_geom::{PathData, Point, SubPath};
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind};
+
+        let badge = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::translate((27.0, 10.0)) });
+        let keys = vec![square(1, Rect::new(7.0, 10.0, 13.0, 16.0)), Arc::new(badge)];
+        let bent = [Point::new(10.0, 13.0), Point::new(20.0, 5.0), Point::new(30.0, 13.0)];
+        let spine = Some(PathData::single(SubPath::polyline(&bent, false)));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), spine, key_anchors: vec![0, 2], ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: spec.into() });
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(blend)],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::default(),
+        };
+        let envelope = Node::new(NodeId(4), envelope);
+        let before = live::envelope_source(&envelope).unwrap().bounds;
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(Symbol { name: "Badge".into(), art: square(10, Rect::new(0.0, 0.0, 6.0, 6.0)), dynamic: false });
+        let mut d = Document::new(200.0, 200.0);
+        let p = placed_file(&mut d, "opened-envelope", file, envelope);
+        let art = Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, art.clone()).unwrap();
+        let d = d.with_placed_art().into_owned();
+
+        let (resources, opened) = with_placed_art(&d, &art).unwrap();
+        assert_eq!(left_in(&opened), 0);
+        let (mut after, mut blends) = (vec![], 0);
+        walk_with_masks(&opened, &mut |n| {
+            after.extend(live::envelope_source(n).map(|source| source.bounds));
+            blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
+        });
+        assert_eq!((after.len(), blends), (1, 0), "the envelope is live, and its blend is art");
+        for (got, had) in [(after[0].x0, before.x0), (after[0].y0, before.y0), (after[0].x1, before.x1), (after[0].y1, before.y1)] {
+            assert!((got - had).abs() < 1e-6, "{before:?} became {:?}", after[0]);
+        }
+        let (covered, changed) = covered_pixels((&d, art), (&resources, opened));
+        assert!(covered > 500, "the envelope draws: {covered} pixels");
+        assert_eq!(changed, 0, "pixels that the opened art draws in another way");
     }
 
     /// Art past the drawing depth limit prevents opening the whole group.
