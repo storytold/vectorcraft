@@ -688,8 +688,9 @@ fn crossings_within(edges: &[PathSeg], mut most: usize, mut comparisons: usize) 
 
 /// Do `a` and `b` pass through each other, or lie on each other along a part of their length? Edges that only
 /// touch, as at a corner of a path, do not. While the lines between the ends of two curves leave that open,
-/// the curves are divided, until they lie within [`FINE`] of those lines and at most `divisions` times. `None`
-/// when `comparisons`, those of the parts included, runs out.
+/// the curves are divided, until they lie within [`FINE`] of those lines and at most `divisions` times. So a pass
+/// through that is less deep than [`FINE`] can be missed. `None` when `comparisons`, those of the parts included,
+/// runs out.
 fn cross(a: PathSeg, b: PathSeg, divisions: u32, comparisons: &mut usize) -> Option<bool> {
     *comparisons = comparisons.checked_sub(1)?;
     if !hull(a).overlaps(hull(b)) {
