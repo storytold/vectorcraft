@@ -6,7 +6,7 @@ use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::*;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_opacity_slides};
 use crate::tests::synthetic::key_frame;
 
 include!("../../../../ui-egui/src/tests/support/panels/properties/tests.rs");
@@ -892,8 +892,7 @@ fn a_drag_on_the_opacity_slider_is_one_undo_step() {
     let depth = steps(&panel);
     panel.click_role("Opacity", Role::SPIN_BUTTON);
     panel.key(Key::ArrowDown, Modifiers::ALT);
-    let track = panel.rect_role("Opacity", Role::SLIDER);
-    panel.drag_hold_between(track.center(), egui::pos2(track.right() + 40.0, track.center().y));
+    assert_opacity_slides(&mut panel, "Opacity", opacity);
     assert_eq!(opacity(&panel), 1.0, "the art follows the drag");
     panel.release();
     assert_eq!((opacity(&panel), steps(&panel)), (1.0, depth + 1), "the drag is one undo step");

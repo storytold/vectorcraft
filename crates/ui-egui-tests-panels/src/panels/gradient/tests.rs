@@ -1022,8 +1022,7 @@ fn a_drag_on_the_opacity_slider_of_a_stop_or_point_is_one_undo_step() {
         assert_eq!(start, 0.5, "point: {point}");
         panel.click_role("Opacity", Role::SPIN_BUTTON);
         panel.key(Key::ArrowDown, Modifiers::ALT);
-        let track = panel.rect_role("Opacity", Role::SLIDER);
-        panel.drag_hold_between(track.center(), pos2(track.right() + 40.0, track.center().y));
+        crate::tests::panel_harness::assert_opacity_slides(&mut panel, "Opacity", |panel| state(panel).0);
         assert_eq!(state(&panel), (1.0, depth), "point: {point}: the gradient follows the drag");
         panel.release();
         assert_eq!(state(&panel), (1.0, depth + 1), "point: {point}: the drag is one undo step");

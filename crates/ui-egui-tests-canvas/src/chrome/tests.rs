@@ -4067,9 +4067,10 @@ fn a_drag_on_the_control_bar_opacity_slider_is_one_undo_step_for_every_selected_
         bar.click_role("Opacity:", Role::SPIN_BUTTON);
         assert!(!bar.shows_role("Opacity:", Role::SLIDER), "{case}: the slider starts closed");
         bar.key(Key::ArrowDown, Modifiers::ALT);
-        let track = bar.rect_role("Opacity:", Role::SLIDER);
         assert_eq!(opacities(&bar, ids), ([50, 80], depth), "{case}: opening the slider changes nothing");
-        bar.drag_hold_between(track.center(), egui::pos2(track.right() + 40.0, track.center().y));
+        crate::tests::panel_harness::assert_opacity_slides(&mut bar, "Opacity:", |bar| {
+            bar.app().session.active().unwrap().doc.node(ids[1]).unwrap().opacity
+        });
         assert_eq!(opacities(&bar, ids), ([100, 100], depth), "{case}: the art follows the drag");
         if escape {
             bar.key(Key::Escape, Modifiers::NONE);
@@ -4082,6 +4083,34 @@ fn a_drag_on_the_control_bar_opacity_slider_is_one_undo_step_for_every_selected_
             assert_eq!(opacities(&bar, ids), ([50, 80], depth), "{case}: one Undo takes it back");
         }
         assert!(!bar.app().session.in_interaction(), "{case}: no preview is open");
+    }
+}
+
+/// A drag from the arrow of the Control bar's Opacity runs to its end while a mask is edited and while an object of a
+/// symbol's art is selected, and is one undo step. Both show their opacity with two decimals of a percent.
+#[test]
+fn a_drag_from_the_control_bar_opacity_arrow_runs_on_for_a_mask_and_for_a_symbol_part() {
+    use crate::tests::panel_harness::Panel;
+    for mask in [true, false] {
+        let (mut bar, ids) = opacity_bar();
+        let both = ids.map(|id| id.0);
+        bar.app().run("transparency.set", json!({"ids": both, "opacity": 30})).unwrap();
+        bar.app().run("select.set", json!({"ids": both})).unwrap();
+        if mask {
+            bar.app().run("transparency.makeOpacityMask", json!({})).unwrap();
+            bar.app().run("transparency.editOpacityMask", json!({})).unwrap();
+        } else {
+            let instance = bar.app().run("symbol.new", json!({"name": "Pair", "ids": both, "type": "dynamic"})).unwrap()["id"].clone();
+            bar.app().run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+        }
+        bar.room(egui::vec2(3000.0, 300.0)).frame();
+        let steps = |bar: &Panel| bar.app().session.active().unwrap().history.undo.len();
+        let depth = steps(&bar);
+        crate::tests::panel_harness::assert_opacity_follows_its_arrow(&mut bar, "Opacity:", |bar| {
+            bar.app().session.transparency_info().opacity.expect("one opacity") as f32 / 100.0
+        });
+        bar.release();
+        assert_eq!(steps(&bar), depth + 1, "mask {mask}: the drag is one undo step");
     }
 }
 

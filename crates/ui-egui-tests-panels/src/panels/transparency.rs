@@ -7,7 +7,7 @@ pub(crate) use vectorcraft_ui_egui::panels::transparency::*;
 mod tests {
     use super::*;
     use crate::panel_docking::PANEL_MIN_WIDTH;
-    use crate::tests::panel_harness::Panel;
+    use crate::tests::panel_harness::{Panel, assert_opacity_follows_its_arrow, assert_opacity_slides};
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
@@ -57,6 +57,31 @@ mod tests {
         panel.app().run("select.set", json!({"ids": [image]})).unwrap();
         panel.frame();
         assert!(!panel.shows("Gradient Mask"), "an existing mask suppresses the action");
+    }
+
+    /// The Opacity field's slider changes the selected object in whole percents, and its drag is one undo step. So is a
+    /// drag that starts on the field's arrow, which the object follows to its end.
+    #[test]
+    fn a_drag_on_the_opacity_slider_is_one_undo_step() {
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+        run_cmd(&mut app, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let opacity = |panel: &Panel| panel.app().session.active().unwrap().doc.node(NodeId(id)).unwrap().opacity;
+        let mut panel = Panel::new(app, show);
+        let depth = steps(&panel);
+        assert_opacity_follows_its_arrow(&mut panel, "Opacity", opacity);
+        panel.release();
+        assert_eq!(steps(&panel), depth + 1, "the drag from the arrow is one undo step");
+
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        assert_opacity_slides(&mut panel, "Opacity", opacity);
+        panel.release();
+        assert_eq!(steps(&panel), depth + 1, "the drag of the slider is one undo step");
     }
 
     #[test]

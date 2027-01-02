@@ -71,6 +71,13 @@ pub fn size_field(ui: &Ui, label: impl Into<Label>, value: Option<f64>, lengths:
     NumberField::length(label, Bind::given(value), lengths).codec(size_codec(&Env::of(ui).units(), lengths))
 }
 
+/// `field`, an opacity in percent, with an arrow that opens its slider. The slider moves by whole percents: a fraction
+/// can come back from the document's `f32` with another last decimal, which would end the drag. A drag from the arrow or
+/// the label keeps two decimals, as many as `transparency.info` gives back.
+pub fn opacity_slider(field: NumberField<'_>) -> NumberField<'_> {
+    field.range(0.0..=100.0).step(1.0).scrub_decimals(2).popup_slider(0.0..=100.0)
+}
+
 /// `v` moved `n` steps of `size` (down when negative): the first step goes to the next multiple of
 /// `size` in its direction, each further one adds or takes one `size`. By 1, 5.1 goes up to 6 and
 /// down to 5, and 5 goes up to 6 and down to 4. A value within a millionth of a step of a multiple

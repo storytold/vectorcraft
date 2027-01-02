@@ -47,6 +47,7 @@ use vectorcraft_engine::cmd::color_is_finite;
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
+use crate::fields::opacity_slider;
 use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, picked_color, working_rgb};
 use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
@@ -819,7 +820,7 @@ fn gradient_number(ui: &mut egui::Ui, label: &str, value: f64, range: std::ops::
 /// The edits of the opacity of a color point of the local gradient draft, in percent, in a field whose arrow opens a
 /// slider.
 fn point_opacity(ui: &mut egui::Ui, percent: f64) -> EditEvents<Option<f64>> {
-    let number = |label: String| NumberField::new(label, Bind::given(Some(percent))).range(0.0..=100.0).unit("%").popup_slider(0.0..=100.0);
+    let number = |label: String| opacity_slider(NumberField::new(label, Bind::given(Some(percent))).unit("%"));
     draft_number(ui, tl!("Opacity"), number).unwrap_or_default()
 }
 
@@ -1707,6 +1708,10 @@ mod tests {
             Some(draft.freeform?.points.iter().map(|point| point.opacity).collect::<Vec<f32>>())
         };
         let by = egui::vec2(-track.width(), 0.0);
+        fixture.drag_hold_at(track.center(), by * 0.1873);
+        let percent = opacities().expect("the draft follows the drag")[0] * 100.0;
+        assert!(percent < 50.0 && (percent - percent.round()).abs() < 1e-3, "the slider moves by whole percents: {percent}%");
+        fixture.key(egui::Key::Escape, egui::Modifiers::NONE).release_at(track.center() + by * 0.1873).settle();
         fixture.drag_hold_at(track.center(), by);
         assert_eq!(opacities(), Some(vec![0.0, 1.0]), "the draft follows a drag past the start of the track, on the selected point alone");
         fixture.key(egui::Key::Escape, egui::Modifiers::NONE);

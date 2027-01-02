@@ -56,6 +56,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::edits::apply_number;
+use crate::fields::opacity_slider;
 use crate::panels::color::indicator_color;
 use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_proxy_points, try_edit_point};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
@@ -716,7 +717,7 @@ fn percent_number<'a>(label: String, value: f64) -> NumberField<'a> {
 /// are filed as they come, the cancel of such a drag included, so that `pump` previews the drag and makes it one undo
 /// step or takes it back.
 fn opacity_field(ui: &mut Ui, label: String, value: f64, filed: &mut Filed) {
-    let field = Field::new(label.clone()).show(ui, |ui, _| percent_number(label.clone(), value).popup_slider(0.0..=100.0).show(ui));
+    let field = Field::new(label.clone()).show(ui, |ui, _| opacity_slider(percent_number(label.clone(), value)).show(ui));
     let Some(number) = field.inner else { return };
     let events = &number.edit.events;
     // The pass that cancels a drag on the arrow does not report `arrow_dragged`.
@@ -2228,7 +2229,7 @@ mod tests {
     fn a_drag_on_the_opacity_slider_is_one_undo_step() {
         use craft::ui::contract::Role;
 
-        use crate::tests::panel_harness::Panel;
+        use crate::tests::panel_harness::{Panel, assert_opacity_slides};
 
         for point in [false, true] {
             let mut app = app();
@@ -2252,9 +2253,7 @@ mod tests {
             assert_eq!(start, 0.5, "point: {point}");
             panel.click_role("Opacity", Role::SPIN_BUTTON);
             panel.key(Key::ArrowDown, Modifiers::ALT);
-            let track = panel.rect_role("Opacity", Role::SLIDER);
-            panel.drag_hold_between(track.center(), egui::pos2(track.right() + 40.0, track.center().y));
-            panel.frame();
+            assert_opacity_slides(&mut panel, "Opacity", |panel| state(panel).0);
             assert_eq!(state(&panel), (1.0, depth), "point: {point}: the gradient follows the drag");
             panel.release();
             panel.frame();

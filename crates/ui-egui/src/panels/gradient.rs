@@ -72,6 +72,7 @@ use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
 use crate::edits::{EditPath, apply_edits, apply_event, apply_number};
+use crate::fields::opacity_slider;
 // PLAN: assumed widgets-w13's `paint_preview::{paint_face(&GradientPaint) -> FacePaint, paint_rect(&ContentPainterCx, Rect, &Paint)}` (wg.S6).
 use crate::paint_preview::{paint_face, printable_rect_face};
 // PLAN: assumed widgets-w13's `panel_drag::PanelDrag` with `Paint { params, .. }` and `color(&self) -> Option<Color>` (wg.S7).
@@ -1964,7 +1965,7 @@ fn point_fields(app: &mut VectorcraftApp, ui: &mut Ui, f: &Freeform, sel: Option
             // that a drag or typing proposed, which ends the edit.
             let shown = value.map(|v| f64::from(v) * 100.0);
             let field = NumberField::new(name, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target);
-            let field = if key == "opacity" { field.popup_slider(0.0..=100.0) } else { field }.show(ui);
+            let field = if key == "opacity" { opacity_slider(field) } else { field }.show(ui);
             // An edit that clearing the point canceled still ends its preview.
             apply_number(app, &field.edit, |app, v, phase| {
                 let Some(i) = sel else { return };
@@ -2090,13 +2091,8 @@ fn stop_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
         let name = named(tl!("Opacity:"));
         Field::new(name).sizing(Sizing::Content).enabled(shown_at.is_some()).show(ui, |ui, _| {
             let shown = stop.map_or(100.0, |s| f64::from(s.opacity) * 100.0);
-            let opacity = NumberField::new(name, Bind::given(Some(shown)))
-                .range(0.0..=100.0)
-                .unit("%")
-                .popup_slider(0.0..=100.0)
-                .enabled(shown_at.is_some())
-                .edit_target((target, selected))
-                .show(ui);
+            let opacity = NumberField::new(name, Bind::given(Some(shown)));
+            let opacity = opacity_slider(opacity.unit("%").enabled(shown_at.is_some()).edit_target((target, selected))).show(ui);
             apply_number(app, &opacity.edit, |app, v, phase| {
                 let Some(i) = shown_at else { return };
                 if let Err(error) = set_stop_opacity(app, i, (v / 100.0) as f32, phase) {
