@@ -4,14 +4,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{Line, ParamCurve, ParamCurveDeriv, Shape};
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
 use craft_pathops::BoolOp;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask, cancel};
 use vectorcraft_three_d::{
-    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid, PlanarFace,
-    SolidFaces, SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
+    Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, FacetCut, Inflate, MAX_OBJECT_FACES, Mesh, MeshPart, MeshedSolid,
+    PlanarFace, SolidFaces, SolidSurface, View, spend_boolean_work, spend_face_work, spend_geometry_work,
 };
 
 #[cfg(test)]
@@ -1574,6 +1575,20 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
+/// The most cuts of one face that the art on it goes around.
+const MAX_FACE_CUTS: usize = 16;
+
+/// How near a piece of a face a cut is for the piece to keep it, in points: farther than art goes past
+/// the edges of a face.
+const CUT_REACH: f64 = 2.0;
+
+/// Does the line from `a` to `b` pass through `area`?
+fn passes(a: Point, b: Point, area: Rect) -> bool {
+    let d = b - a;
+    let sides = rect_corners(area).map(|c| d.cross(c - a));
+    Rect::from_points(a, b).overlaps(area) && !sides.iter().all(|s| *s > 0.0) && !sides.iter().all(|s| *s < 0.0)
+}
+
 /// How many faces [`cut_stroke_faces`] may add to solids painted by `items` that hold `faces` faces
 /// and whose paint copies take `paint_bytes` so far: as many as keep the faces within
 /// [`object_face_limit`] and the copies within the allowance, each added face counted as
@@ -1711,18 +1726,123 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
         }
         _ => c.iter().map(|p| ahead(*p)).collect::<Option<_>>()?,
     };
+    let latest = facet_cut(c, s.outline.as_ref(), &values, (outline, turn), wall.outline.as_ref());
     let piece = |sign: f64| {
         let points = half(c, &values, sign);
         let mid = centroid(&points)?;
         let mut f = s.clone();
         f.depth = s.depth_at(mid).unwrap_or(s.depth);
-        f.contours = vec![points];
         f.outline = s.outline.as_ref().and_then(|o| clip_to_side(o, c, &values, sign));
+        // One more than the art goes around shows that the list may not hold them all. The pieces of such
+        // a piece keep its list: a cut that it lacks may be near them.
+        if s.cuts.len() <= MAX_FACE_CUTS {
+            let bounds = f.outline.as_ref().and_then(PathData::bounds).unwrap_or_else(|| polygon_bounds(&points));
+            let near = bounds.inflate(CUT_REACH, CUT_REACH);
+            f.cuts = s.cuts.iter().copied().chain(latest).filter(|cut| passes(cut.line[0], cut.line[1], near)).take(MAX_FACE_CUTS + 1).collect();
+        }
+        f.contours = vec![points];
         // A piece keeps where the whole face lies on the side: the parts of the side's graphics
         // drawn on it are cut to its own outline ([`graphics::SurfaceFace::curved`]).
         Some(f)
     };
     Some((piece(1.0)?, piece(-1.0)?))
+}
+
+/// The points where the line on which `values` (one per point of polygon `c`, varying linearly along
+/// each edge) is 0 crosses the edges of `c`, each with the edge it lies on.
+fn crossings(c: &[Point], values: &[f64]) -> Vec<(Point, [Point; 2])> {
+    let mut out = vec![];
+    for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
+        let k = (j + 1) % c.len();
+        let (Some(&b), Some(&vb)) = (c.get(k), values.get(k)) else { continue };
+        if (va >= 0.0) != (vb >= 0.0) {
+            out.push((a.lerp(b, va / (va - vb)), [a, b]));
+        }
+    }
+    out
+}
+
+/// The cut along the line across polygon `c` on which `values` ([`crossings`]) is 0, where the face
+/// passes through the one with the convex polygon `wall`, which turns with sign `turn`, or with the
+/// curved outline `wall_outline`. `None` when the line does not meet the wall. For a face with the
+/// curved outline `curved`, which may go on past its polygon, the line goes on to the ends of its bounds.
+fn facet_cut(
+    c: &[Point],
+    curved: Option<&PathData>,
+    values: &[f64],
+    (wall, turn): (&[Point], f64),
+    wall_outline: Option<&PathData>,
+) -> Option<FacetCut> {
+    let crossings = crossings(c, values);
+    let &[(from, first), (to, last)] = crossings.as_slice() else { return None };
+    let length = from.distance(to);
+    if length.is_nan() || length <= 1e-9 {
+        return None;
+    }
+    let (mut line, mut ends) = ([from, to], [first, last]);
+    if let Some(bounds) = curved.and_then(PathData::bounds) {
+        let along = (to - from) / length;
+        let reach = rect_corners(bounds).map(|p| along.dot(p - from));
+        line = [reach.into_iter().fold(0.0, f64::min), reach.into_iter().fold(length, f64::max)].map(|t| from + along * t);
+        ends = line.map(|p| [p, p + Vec2::new(-along.y, along.x)]);
+    }
+    if let Some(outline) = wall_outline {
+        return curved_wall_cut(line, ends, outline);
+    }
+    // How far along the line the wall starts and ends.
+    let ([from, to], [mut start, mut end]) = (line, [0.0, 1.0]);
+    for (&a, &b) in wall.iter().zip(wall.iter().cycle().skip(1)) {
+        let inside = |p: Point| (b - a).cross(p - a) * turn;
+        let (at_from, at_to) = (inside(from), inside(to));
+        if at_from < 0.0 && at_to < 0.0 {
+            return None;
+        }
+        if (at_from < 0.0) == (at_to < 0.0) {
+            continue;
+        }
+        let t = at_from / (at_from - at_to);
+        if at_from < 0.0 && t > start {
+            (start, ends[0]) = (t, [a, b]);
+        } else if at_to < 0.0 && t < end {
+            (end, ends[1]) = (t, [a, b]);
+        }
+    }
+    (start < end).then(|| FacetCut { line, wall: [start, end].map(|t| from.lerp(to, t)), ends })
+}
+
+/// The cut along `line`, whose ends have the lines `ends` across them, at a wall with the curved outline
+/// `outline`. The wall covers the line from the first point where it crosses the outline to the last, and
+/// from or to an end that lies inside. On a line that misses the outline, the part that it covers is a
+/// point at the middle. `None` when the outline takes more steps than are left for 3D geometry
+/// ([`spend_geometry_work`]).
+fn curved_wall_cut(line: [Point; 2], ends: [[Point; 2]; 2], outline: &PathData) -> Option<FacetCut> {
+    if !spend_geometry_work(outline.subpaths.iter().map(|sp| sp.segment_count()).sum()) {
+        return None;
+    }
+    let path = outline.to_bezpath();
+    let [from, to] = line;
+    let across = Line::new(from, to);
+    // The crossings by how far along the line they are, each with the outline's tangent there.
+    let mut hits: Vec<(f64, [Point; 2])> = vec![];
+    for seg in path.segments() {
+        let first = seg.to_cubic().deriv();
+        let (second, third) = (first.deriv(), first.deriv().deriv());
+        hits.extend(seg.intersect_line(across).into_iter().filter_map(|hit| {
+            let (t, p) = (hit.segment_t.clamp(0.0, 1.0), across.eval(hit.line_t));
+            let tangents = [first.eval(t), second.eval(t), third.eval(t)].map(Point::to_vec2);
+            let tangent = tangents.into_iter().find(|v| v.hypot() > 1e-9)?;
+            Some((hit.line_t, [p, p + tangent / tangent.hypot()]))
+        }));
+    }
+    let first = hits.iter().min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+    let last = hits.iter().max_by(|a, b| a.0.total_cmp(&b.0)).copied();
+    let goes_on = |end: Point, hit: Option<(f64, [Point; 2])>, t: f64| hit.is_none_or(|(at, _)| (at - t).abs() > 1e-9) && path.winding(end) != 0;
+    let first = if goes_on(from, first, 0.0) { Some((0.0, ends[0])) } else { first };
+    let last = if goes_on(to, last, 1.0) { Some((1.0, ends[1])) } else { last };
+    let middle = from.midpoint(to);
+    let nowhere = (0.5, [middle, middle + Vec2::new(from.y - to.y, to.x - from.x)]);
+    let (first, last) = first.zip(last).filter(|(first, last)| first.0 < last.0).unwrap_or((nowhere, nowhere));
+    Some(FacetCut { line, wall: [first, last].map(|(t, _)| across.eval(t)), ends: [first.1, last.1] })
 }
 
 /// Curved outline `outline` of a face with polygon `c`, cut along the line where `values` (one per
@@ -1731,15 +1851,8 @@ fn cut(s: &Facet, c: &[Point], wall: &Facet, outline: &[Point], turn: f64) -> Op
 /// too complex to cut, or the cut takes more steps than are left for 3D geometry
 /// ([`spend_boolean_work`]).
 fn clip_to_side(outline: &PathData, c: &[Point], values: &[f64], sign: f64) -> Option<PathData> {
-    let mut crossings = vec![];
-    for (j, (&a, &va)) in c.iter().zip(values).enumerate() {
-        let k = (j + 1) % c.len();
-        let (Some(&b), Some(&vb)) = (c.get(k), values.get(k)) else { continue };
-        if (va >= 0.0) != (vb >= 0.0) {
-            crossings.push(a.lerp(b, va / (va - vb)));
-        }
-    }
-    let &[q0, q1] = crossings.as_slice() else { return None };
+    let crossings = crossings(c, values);
+    let &[(q0, _), (q1, _)] = crossings.as_slice() else { return None };
     let along = q1 - q0;
     let length = along.hypot();
     if length.is_nan() || length <= 1e-9 {
