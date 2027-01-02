@@ -241,6 +241,14 @@ pub fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
     values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 
+/// `row` with its number field limited to `range`, or open on both sides when there is no range.
+fn with_number_bounds(row: Param, range: Option<RangeInclusive<f64>>) -> Param {
+    match range {
+        Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
+        None => row,
+    }
+}
+
 /// The row of parameter `key` whose default is `default`, in the dialog of an effect with parameters `values`; none for
 /// a value no control edits.
 fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values: &Value) -> Option<Param> {
@@ -275,18 +283,18 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values
                     .numeric_range(levels)
             } else if vectorcraft_effects::is_length(id, key, relative) {
                 let row = Param::number(key, label, n, 1.0, 2).length(cx.lengths);
-                match vectorcraft_effects::drawn_length_range(id, key, values) {
-                    Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
-                    None => row,
-                }
+                let range = vectorcraft_effects::taken_range(id, key, values).or_else(|| vectorcraft_effects::drawn_length_range(id, key, values));
+                with_number_bounds(row, range)
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
             } else if let Some(track) = vectorcraft_effects::texture_surface_range(id, key) {
                 texture_surface_row(key, label, n, &track)
             } else if default.is_i64() || default.is_u64() {
-                Param::new(key, label, ParamKind::int(None, None, n as i64))
+                let (min, max) = vectorcraft_effects::taken_range(id, key, values)
+                    .map_or((None, None), |range| (Some(range.start().ceil() as i64), Some(range.end().floor() as i64)));
+                Param::new(key, label, ParamKind::int(min, max, n as i64))
             } else {
-                Param::number(key, label, n, 1.0, 2)
+                with_number_bounds(Param::number(key, label, n, 1.0, 2), vectorcraft_effects::taken_range(id, key, values))
             }
         }
         // The blend mode the effect draws in: the mode it draws a name in, Normal for one it doesn't know.

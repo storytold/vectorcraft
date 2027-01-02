@@ -454,6 +454,30 @@ fn a_run_is_checked_against_the_version_that_is_still_loading() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// Serialization checks the installed exporter's parameters while another plug-in loads.
+#[test]
+fn serialization_checks_the_installed_exporter_during_plugin_loads() {
+    let loading = "test.engine.loading.serialize";
+    let exporter = "test.engine.serialize.params";
+    let (folder, _) = store_with("plugin-loading-serialize", loading);
+    let mut s = session();
+    let declared = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    install_wat(&mut s, &tpl::echo_exporter(&tpl::exporter(exporter, r#"["tlsp"]"#, declared), tpl::Echo::Params));
+    s.load_plugins_in_background(true);
+    s.attach_plugin_store(folder.0.clone());
+    assert!(s.plugins_loading(), "the stored plug-in loads in the background");
+
+    let params = json!({"format": format!("plugin.{exporter}"), "params": {"densty": 2}});
+    let checked = s.check_params("document.serialize", &params).unwrap_err().to_string();
+    let executed = s.execute("document.serialize", &params).unwrap_err().to_string();
+    let expected = "unknown parameter `params.densty`; did you mean `params.density`?";
+    assert!(checked.contains(expected), "{checked}");
+    assert!(executed.contains(expected), "{executed}");
+
+    run(&mut s, "plugin.remove", json!({"id": exporter}));
+    run(&mut s, "plugin.remove", json!({"id": loading}));
+}
+
 #[test]
 fn live_effect_plugins_reshape_editable_art_and_expand() {
     let mut s = session();

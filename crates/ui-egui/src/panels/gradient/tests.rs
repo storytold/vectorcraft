@@ -2898,6 +2898,45 @@ fn repeated_stop_edits_on_selected_type_paths_replace_one_another() {
     }
 }
 
+/// A stop edit of the active row of selected type paths keeps the edit of their topmost row that came before that row was
+/// the active one.
+#[test]
+fn a_stop_edit_of_the_active_row_keeps_the_one_of_the_topmost_row() {
+    let (mut app, ids) = two_type_path_ramps(2, false);
+    app.session
+        .edit("Add a fill above", |doc, _| {
+            for id in ids {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a type frame") };
+                let items = &mut text.type_path_paint.as_deref_mut().unwrap().items;
+                let ramp = items[0].clone();
+                items.push(ramp);
+            }
+            Ok(())
+        })
+        .unwrap();
+    // The opacity of stop 1 in each row of each type path, the topmost row last.
+    let opacities = |app: &VectorcraftApp| {
+        let doc = &app.session.doc().unwrap().doc;
+        ids.map(|id| {
+            let vectorcraft_doc::NodeKind::Text(text) = &doc.node(id).unwrap().kind else { panic!("expected a type frame") };
+            let stop = |item: &vectorcraft_doc::AppearanceItem| match item.paint() {
+                Paint::Gradient(g) => g.gradient.stops[1].opacity,
+                other => panic!("expected a gradient, got {other:?}"),
+            };
+            text.type_path_paint.as_ref().unwrap().items.iter().map(stop).collect::<Vec<_>>()
+        })
+    };
+    let [first, second] = opacities(&app).map(|rows| rows[0]);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    edit_stop(&mut app, 1, json!({"opacity": 0.5}), true, None, Live::Dragging).unwrap();
+    // The next edit joins the preview because it shows a stop.
+    assert!(app.session.preview_stop(Some(1)));
+    assert_eq!(opacities(&app), [vec![first, 0.5], vec![second, 0.5]]);
+    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    edit_stop(&mut app, 1, json!({"opacity": 0.25}), true, None, Live::Dragging).unwrap();
+    assert_eq!(opacities(&app), [vec![0.25, 0.5], vec![0.25, 0.5]]);
+}
+
 /// A stop dragged along the slider past its neighbor moves in each selected ramp, which keeps its other stops.
 #[test]
 fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {

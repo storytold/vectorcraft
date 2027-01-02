@@ -251,10 +251,19 @@ pub(crate) fn check_keys(c: &str, p: &Value) -> Result<()> {
     command_of(c).map_or(Ok(()), |(_, command)| check_run_keys(c, &command.params, p))
 }
 
-/// Whether command `id` can install, replace or remove a plug-in: the commands that do, and those that can change the
-/// Additional Plug-ins Folder preference. A script can run none of them.
-pub(crate) fn changes_installed(id: &str) -> bool {
-    matches!(id, "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" | "prefs.set" | "prefs.reset")
+/// Whether command `id` with the params `p` can install, replace or remove a plug-in: the commands that do, and a
+/// change of the Additional Plug-ins Folder preference. A script can run none of them.
+pub(crate) fn changes_installed(id: &str, p: &Value) -> bool {
+    const FOLDER: &str = "pluginsFolder";
+    match id {
+        "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" => true,
+        // test-lint: allow ignored-type `prefs.set` refuses a `key` of another type
+        "prefs.set" => str_param(p, "key") == Some(FOLDER) || p.get("values").is_some_and(|values| values.get(FOLDER).is_some()),
+        // test-lint: allow ignored-type `prefs.reset` refuses a `category` of another type
+        "prefs.reset" => str_param(p, "category")
+            .is_none_or(|category| super::prefscmds::spec(FOLDER).is_some_and(|pref| pref.category.eq_ignore_ascii_case(category))),
+        _ => false,
+    }
 }
 
 /// The params `p` of run command `c` have only its own keys, the parameters `declared` lists and the keys a recorded
@@ -264,9 +273,8 @@ fn check_run_keys(c: &str, declared: &[(String, Param)], p: &Value) -> Result<()
     let Value::Object(given) = p else { return Ok(()) };
     let own: &[&str] = if c == RUN { &["id", "ids", "params", "useSelection"] } else { &["ids", "params"] };
     let names: Vec<&str> = declared.iter().map(|(name, _)| name.as_str()).collect();
-    if let Some(Value::Object(params)) = given.get("params") {
-        let why = if names.is_empty() { "the plug-in takes no parameters".to_string() } else { format!("`params` takes: {}", names.join(", ")) };
-        super::params::check_option_keys(c, "params.", params, &names, &why, &Value::Null)?;
+    if let Some(params) = given.get("params") {
+        super::params::check_plugin_params(c, "params.", declared, params, &[])?;
     }
     let recorded = [RESOLVED_SELECTION_IDS, RECORDED_DECLARED_SCOPE, RECORDED_PICKED_FILES];
     let beside: Vec<&str> = given.keys().map(String::as_str).filter(|key| !own.contains(key) && !recorded.contains(key)).collect();
@@ -412,7 +420,7 @@ impl FilterRun {
         let m = plugin.manifest();
         let own = command.as_ref().map(|cmd| m.for_command(cmd));
         let own = own.as_ref().unwrap_or(m);
-        // A saved step may hold a parameter the plug-in no longer declares.
+        // A saved step may hold a parameter of another version of the plug-in.
         if !s.replaying() {
             check_run_keys(c, &own.params, p)?;
         }
@@ -1585,12 +1593,9 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
         }
         let refuse = |why: String| format!("[{j}] `{}`: {why}", e.id);
         let params = if e.params.is_null() { json!({}) } else { e.params.clone() };
-        match effect::installed(&e.id) {
-            Some(plugin) => {
-                plugin.manifest().resolve_params(&params).map_err(|why| refuse(why.to_string()))?;
-            }
-            None => super::params::check_effect_params(cmd, &e.id, &params).map_err(|why| refuse(why.to_string()))?,
-        }
+        // The object's effects of that kind may hold what an edit of them gives back.
+        let stored: Vec<&Value> = n.appearance.effects.iter().filter(|had| had.id == e.id).map(|had| &had.params).collect();
+        super::params::check_edited_effect_params(cmd, &e.id, &params, &stored).map_err(|why| refuse(why.to_string()))?;
         if super::effectcmd::texture_load_effect(&e.id)
             && let Some(t) = params.get(effects::pixel::TEXTURE_IMAGE)
             && t.as_str().is_none_or(|t| effects::pixel::texture(t).is_none())

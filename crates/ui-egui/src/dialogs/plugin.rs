@@ -496,9 +496,11 @@ pub(crate) enum Opened {
     /// generated art object `edit` names again. `serial` is the installation ([`Plugin::serial`])
     /// whose parameters the rows are.
     Generate { plugin: String, serial: u64, edit: Option<EditTarget>, params: Arc<[Param]> },
-    /// An exporter's parameters, with Export As's own parameters (`format`, `path`, …) kept for Export.
+    /// An exporter's parameters, with Export As's own parameters (`format`, `path`, …) kept for Export. `serial` is
+    /// the installation ([`Plugin::serial`]) whose parameters the rows are.
     Export {
         plugin: String,
+        serial: u64,
         export: Value,
         export_as_scope: Option<super::export_as::Scope>,
         /// The drawing the dialog opened on and its revert count then: Export writes that drawing.
@@ -506,8 +508,9 @@ pub(crate) enum Opened {
         params: Arc<[Param]>,
     },
     /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open;
-    /// `bytes` holds the file the web's picker answered (`open` then names it with `name`).
-    Import { plugin: String, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
+    /// `bytes` holds the file the web's picker answered (`open` then names it with `name`). `serial` is the
+    /// installation ([`Plugin::serial`]) whose parameters the rows are.
+    Import { plugin: String, serial: u64, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
     /// The parameters of the plug-in's tool, whose id is `tool`; `serial` is the installation
     /// ([`Plugin::serial`]) whose parameters the rows are.
     Tool { plugin: String, serial: u64, tool: String, params: Arc<[Param]> },
@@ -1246,7 +1249,14 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
         Ok((id, params, presets)) => {
             app.plugin_dialog = Some(PluginDialog {
                 id,
-                kind: Opened::Export { plugin: plugin.id().to_string(), export, export_as_scope: app.export_as_scope, document, params },
+                kind: Opened::Export {
+                    plugin: plugin.id().to_string(),
+                    serial: plugin.serial(),
+                    export,
+                    export_as_scope: app.export_as_scope,
+                    document,
+                    params,
+                },
                 presets,
             })
         }
@@ -1280,7 +1290,8 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
     };
     match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
         Ok((id, params, presets)) => {
-            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params }, presets })
+            let kind = Opened::Import { plugin: plugin.id().to_string(), serial: plugin.serial(), open, bytes, params };
+            app.plugin_dialog = Some(PluginDialog { id, kind, presets })
         }
         Err(e) => app.status(e),
     }
@@ -1373,9 +1384,9 @@ fn confirm_with_files(app: &mut VectorcraftApp, kind: &mut Opened, mut values: M
     r
 }
 
-/// The answers `values` of a generator's or tool's dialog, opened for the installation `serial` of
-/// plug-in `id`, as it takes them now. When it was installed again since, they are the parameters
-/// its manifest still declares, brought into range, and the default for a value it no longer takes.
+/// The answers `values` of a generator's, exporter's, importer's or tool's dialog, opened for the
+/// installation `serial` of plug-in `id`, as the installed plug-in takes them. When that is another installation,
+/// they are the parameters its manifest declares, brought into range, and the default for a value it does not take.
 /// The `saved` parameters of the generated art object being edited are answers too, for those the
 /// dialog has no row for.
 fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<String, Value>) -> Map<String, Value> {
@@ -1392,6 +1403,15 @@ fn filter_answers(id: &str, serial: u64, own: Option<&str>, values: Map<String, 
     match own.and_then(vectorcraft_engine::cmd::plugin::command_of) {
         Some((_, c)) => taken_by(&plugin.manifest().for_command(&c), values),
         None => taken_by(plugin.manifest(), values),
+    }
+}
+
+/// The parameters `values` that effect `effect` was last applied with, as the installed effect plug-in takes them
+/// ([`taken_by`]). Those of any other effect stay as they are.
+pub(crate) fn effect_values(effect: &str, values: Value) -> Value {
+    match (vectorcraft_plugins::effect::installed(effect), values) {
+        (Some(plugin), Value::Object(values)) => Value::Object(taken_by(plugin.manifest(), values)),
+        (_, values) => values,
     }
 }
 
@@ -1526,10 +1546,11 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let values = still_taken(&plugin, serial, saved, values);
             generate_with(app, plugin, edit, values)
         }
-        Opened::Export { export, export_as_scope, document, .. } => {
+        Opened::Export { plugin, serial, export, export_as_scope, document, .. } => {
+            let values = still_taken(&plugin, serial, Map::new(), values);
             super::export_as::scoped(app, export_as_scope, |app| export_with(app, export, document, values))
         }
-        Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
+        Opened::Import { plugin, serial, open, bytes, .. } => import_with(app, open, bytes, still_taken(&plugin, serial, Map::new(), values)),
         Opened::Tool { plugin, serial, tool, .. } => {
             let values = Value::Object(still_taken(&plugin, serial, Map::new(), values));
             let values = Map::from_iter([(vectorcraft_tools::plugin_tool::PARAMS.to_string(), values)]);

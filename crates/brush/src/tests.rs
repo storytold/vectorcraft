@@ -45,6 +45,23 @@ fn all_points(n: &Node, out: &mut Vec<Point>) {
     });
 }
 
+/// `definition_keys` lists each field that a definition of the type is written with, and only fields that it is read
+/// from: a list in a list is no value of any of them.
+#[test]
+fn definition_keys_are_the_fields_a_definition_has() {
+    for ty in ["calligraphic", "scatter", "art", "pattern", "bristle"] {
+        let keys = definition_keys(ty);
+        let brush = Brush::from_value(json!({"name": "b", "type": ty})).unwrap();
+        let written = serde_json::to_value(&brush).unwrap();
+        let unlisted: Vec<&str> =
+            written.as_object().unwrap().keys().map(String::as_str).filter(|k| !["name", "type"].contains(k) && !keys.contains(k)).collect();
+        assert_eq!(unlisted, Vec::<&str>::new(), "{ty}");
+        let unread: Vec<&str> = keys.iter().copied().filter(|key| Brush::from_value(json!({"name": "b", "type": ty, *key: [[]]})).is_ok()).collect();
+        assert_eq!(unread, Vec::<&str>::new(), "{ty}");
+    }
+    assert_eq!(definition_keys("blob").len(), 0);
+}
+
 #[test]
 fn mounted_brush_gradients_follow_the_output_origin_once() {
     use vectorcraft_color::{Gradient, GradientKind, GradientPaint};

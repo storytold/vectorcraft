@@ -81,6 +81,32 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An importer replaced while its parameters are asked for, by a version without one of them, opens the file with the
+/// parameters it still takes.
+#[test]
+fn open_with_gives_a_replaced_importer_the_parameters_it_takes() {
+    let dir = tmp_dir("replaced");
+    let mut app = app();
+    let density = r#""density":{"type":"number","min":0,"max":10,"default":4}"#;
+    let importer = |params: &str| {
+        let manifest = tpl::importer("test.ui.importreplaced", r#"["tuq"]"#, params);
+        tpl::when_given(&manifest, Given::Params, r#""density":7.0"#, RECT)
+    };
+    install(&mut app, &importer(&format!(r#"{{{density},"old":{{"type":"bool"}}}}"#)));
+    let file = dir.join("a.tuq");
+    std::fs::write(&file, "not json").unwrap();
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.importreplaced", "path": file.to_string_lossy()})).unwrap();
+    frame(&mut app);
+    set(&mut app, "density", json!(7));
+    let wasm = wat::parse_str(importer(&format!("{{{density}}}"))).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+    try_confirm(&mut app).unwrap();
+    assert_eq!(app.session.documents().len(), 1, "{}", app.ui.status);
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+    app.run("plugin.remove", json!({"id": "test.ui.importreplaced"})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// File › Open's dialog lists an importer's files; the open dialogs whose files only the built-in
 /// readers read (New from Template, Load Styles, the library panels' Other Library…) don't.
 #[test]

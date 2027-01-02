@@ -1077,7 +1077,10 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.cropImage" => app.try_select_tool(vectorcraft_tools::cropimage::ID).map(|()| json!({"tool": app.session.tool_id()})),
         "ui.paramDialog" => param_dialog(app, p),
         "effect.applyLast" => match app.last_effect.clone() {
-            Some((e, params)) => app.run("effect.apply", json!({"effect": e, "params": params})),
+            Some((e, params)) => {
+                let params = crate::dialogs::plugin::effect_values(&e, params);
+                app.run("effect.apply", json!({"effect": e, "params": params}))
+            }
             None => Err("no effect applied yet".into()),
         },
         "pathfinder.repeat" => crate::panels::pathfinder::repeat(app),

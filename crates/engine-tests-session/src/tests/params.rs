@@ -6,6 +6,7 @@ use crate::cmd::params::{check_effect_params, check_keys, check_params, doc_keys
 use crate::{EngineError, Session, command_specs, find_command};
 
 mod limits;
+mod nested;
 
 include!("../../../engine/src/tests/support/params.rs");
 
@@ -951,10 +952,10 @@ fn effect_params_are_the_effects_own() {
     assert_eq!(refusal("effect.apply", apply("blur.gaussian", json!({"radius": "big"}))), "`radius` must be a number");
     assert_eq!(refusal("effect.apply", apply("threeD.revolve", json!({"shade": 1}))), "`shade` must be true or false");
     assert_eq!(refusal("effect.apply", apply("threeD.revolve", json!({"edge": 1}))), "`edge` must be a string");
-    // Out of range is the effect's to clamp; a key only its description names is one it takes;
-    // a plug-in's are its manifest's; an unknown effect is the command's to report.
+    // A key only its description names is one the effect takes; the parameters of a plug-in that is not installed
+    // pass; an unknown effect is the command's to report.
     for (effect, params) in [
-        ("stylize.dropShadow", json!({"opacity": 500, "x": -3, "color": "#ff0000"})),
+        ("stylize.dropShadow", json!({"opacity": 50, "x": -3, "color": "#ff0000"})),
         ("stylize.dropShadow", json!({"color": [1, 0, 0]})),
         ("threeD.revolve", json!({"segments": 100000})),
         ("path.outlineStroke", json!({"width": 2})),
@@ -972,7 +973,7 @@ fn effect_params_are_the_effects_own() {
         let e = s.execute("effect.setParams", &json!({"index": 0, "params": params})).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
     }
-    s.execute("effect.setParams", &json!({"index": 0, "params": {"radius": 1e9}, "visible": false})).unwrap();
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"radius": 1000}, "visible": false})).unwrap();
     // No effect at the index: the command says so, not the check.
     assert!(s.check_params("effect.setParams", &json!({"index": 7, "params": {"blurr": 3}})).is_ok());
 }

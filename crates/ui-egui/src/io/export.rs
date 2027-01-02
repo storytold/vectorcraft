@@ -7,6 +7,7 @@ use vectorcraft_engine::cmd::MeshExport;
 use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
 use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_engine::cmd::links::LinkPaths;
+use vectorcraft_engine::cmd::params::{check_exporter_params, drop_undeclared_params};
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -94,6 +95,21 @@ pub(crate) fn check_loss_answer(app: &VectorcraftApp, params: &Value, cmd: &str,
     fileio::check_acknowledge_loss(params, cmd, lists).map_err(|e| e.to_string())
 }
 
+/// Refuses a name in the exporter plug-in's `params` of an export to `format` that its manifest does not declare. The
+/// export that runs again after the user confirmed it (`confirmed`) leaves out the names that the installed version
+/// does not declare. A saved step that plays takes any name.
+fn check_exporter_values(app: &VectorcraftApp, format: &str, params: &mut Value, confirmed: bool) -> Result<(), String> {
+    let Some(given) = params.as_object_mut() else { return Ok(()) };
+    if confirmed
+        && let Some(values) = given.get_mut("params")
+        && let Some(plugin) = vectorcraft_plugins::export::by_format(format)
+    {
+        drop_undeclared_params(&plugin, values);
+    }
+    let check = || check_exporter_params("file.exportAs", "", given, Some(format));
+    vectorcraft_engine::cmd::reading_saved_step(app.session.replaying(), check).map_err(|e| e.to_string())
+}
+
 /// Prepare and write an export using `crop` to measure and isolate the selection.
 fn export_with_crop(
     app: &mut VectorcraftApp,
@@ -106,13 +122,14 @@ fn export_with_crop(
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
-    let (selection, params) = take_selection(params)?;
+    let (selection, mut params) = take_selection(params)?;
     check_loss_answer(app, &params, "file.exportAs", true)?;
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
     app.session.finish_fonts().map_err(|e| e.to_string())?;
     let f = fileio::writable_format(format, path.as_deref())?;
+    check_exporter_values(app, f.id, &mut params, retry.is_some())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
     }

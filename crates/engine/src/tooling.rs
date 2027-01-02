@@ -3866,6 +3866,7 @@ impl Session {
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
                     self.leave_dialog_preview_for_direct_edit(&cmd)?;
+                    crate::cmd::place::drop_undeclared_cursor_params(&mut p);
                     crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
                         for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {

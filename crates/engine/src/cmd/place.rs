@@ -325,6 +325,19 @@ fn hpgl_placed(p: &Value, board: Option<Rect>, cmd: &str) -> Result<Option<Affin
     Ok(Some(Affine::translate(c.to_vec2())))
 }
 
+/// Removes the names from `params` of a place cursor's click `p` that the importer placing the file does not
+/// declare: the one `importer` names, else the first installed one that places files of its extension.
+pub fn drop_undeclared_cursor_params(p: &mut Value) {
+    let Some(name) = str_param(p, "path").or_else(|| str_param(p, "name")) else { return };
+    // Placing the file reports what is wrong with a named importer.
+    let Ok(named) = fileio::importer::named_for_place(name, p, PLACE) else { return };
+    if let Some(importer) = named.or_else(|| fileio::importer::for_place(name))
+        && let Some(params) = p.get_mut("params")
+    {
+        super::params::drop_undeclared_params(&importer, params);
+    }
+}
+
 /// Convert an HP-GL cursor click's native-size rectangle to placement at its center.
 /// Drags, other formats and malformed rectangles keep their parameters.
 pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {

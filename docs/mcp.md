@@ -5676,8 +5676,8 @@ left out, and a plug-in parameter given at the top level of `plugin.run` or one 
 plug-in's manifest defines the types of its parameters. The same types are read in the file an effect's params name
 (`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
 
-Only the top level is checked, except for the export and save commands below: the keys of an object inside a value
-(`artboardLayout: {…}`) are the command's to read. Another exception is an effect's `params`: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
+Only the top level is checked, except for the export and save commands and the objects listed below: the keys of another
+object inside a value (`artboardLayout: {…}`) are the command's to read. An effect's `params` are checked too: `effect.apply` (and `appearance.addEffect`), `addon.color.filter` and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
 the effect doesn't take, or a value of another type than the effect reads (a string for a number, a number for a
 switch), is refused the same way:
@@ -5785,10 +5785,26 @@ value themselves in the same way, and a document saved with one draws it at the 
 → invalid parameters for `effect.setParams`: `centerX` must be a number from 0 to 1
 ```
 
-A number outside the range the effect documents is still stored as given and clamped when the effect draws. A
-plug-in effect's parameters are resolved against its manifest instead. `effect.setParams` as a step of
-`command.batch` is checked when the step runs, against the effects the steps before it added, and the batch then
-fails with no change. A description with a `…` entry takes more keys than it lists: those of the commands it names after
+A number outside the range that the effect's `params` text gives is refused too, and the error names both ends:
+
+```json
+{"id": "effect.apply", "params": {"effect": "path.offsetPath", "params": {"miterLimit": 0.5}}}
+→ invalid parameters for `effect.apply`: `miterLimit` must be from 1 to 500
+```
+
+`effect.setParams` takes a number outside the range when each effect it edits has that number already, so all the values
+that `effect.list` gives for an object can be given back to it. Mosaic Tiles and Patchwork take the sizes that scaling
+the object gave them. The `scaling` and `relief` of a texture surface have no such check, and the 3D effects check their
+values themselves. A saved step or a document with a number outside the range keeps it, and the effect draws the nearer
+end of the range.
+
+A plug-in effect takes the parameters that its manifest declares. Another name is an error that gives the nearest one
+(`` unknown parameter `params.amout`; did you mean `params.amount`? ``), except in `effect.setParams` when each plug-in
+effect it edits has that parameter already. In a `command.batch` that installs or removes a plug-in, the names are
+checked when the step runs. A number outside the range of the manifest becomes the nearer end.
+
+`effect.setParams` as a step of `command.batch` is checked when the step runs, against the effects the steps before it
+added, and the batch then fails with no change. A description with a `…` entry takes more keys than it lists: those of the commands it names after
 `as` or `of` (`…settings as file.new`), less the ones after `without` (`…the settings of document.exportForWeb without
 path and acknowledgeLoss`). A `…` entry that names no command stands for the options of the file formats in the export
 and save commands below, and for the parameters of the plug-in in `plugin.run`.
@@ -5802,8 +5818,34 @@ and save commands below, and for the parameters of the plug-in in `plugin.run`.
 
 The parameters stand in `params`, or at the top level in its place: one at the top level beside `params` is an error too.
 A batch checks them before its first step runs. A step after `plugin.install`, `plugin.remove`, `plugin.reload`,
-`plugin.retry`, `prefs.set` or `prefs.reset` is checked when it runs, against the plug-in that is installed then.
+`plugin.retry`, or a `prefs.set` or `prefs.reset` that can change `pluginsFolder`, is checked when it runs, against the
+plug-in that is installed then.
 A replayed journal or action plays with a parameter that the plug-in no longer declares, and leaves it out.
+
+The `params` for an exporter plug-in (`file.exportAs` with a path, `document.export`, `document.exportSelection`,
+`document.serialize`, and the rows and `settings` of `document.exportForScreens` and the Asset Export commands) and
+for an importer plug-in (`document.open`, `file.place`, `file.place.info` and `file.place.queue`) are checked against the plug-in that writes or
+reads the file in the same way. `file.place.queue` leaves that file out and gives the error in `skipped`; with no other
+file to place, the command fails with it. When the cursor places a queued file, it drops the parameters that
+the importer used then does not declare. Saved presets, saved steps and the settings that a document keeps still work with a name
+that the plug-in does not declare, and leave it out.
+
+The objects inside the `params` of these commands are checked too:
+
+- `settings` of `print.setup`, `print.preview`, `file.print`, `print.presets.save` and `print.tiling`, with `marks`,
+  `output`, each entry of `output.inks` and the other objects in it. The options in `printerOptions` are named by the
+  printer's driver and are not checked.
+- `colorTable` of `document.exportForWeb`, `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` and
+  `webExport.loadColorTable`, and the one in
+  the `settings` of `webExport.presets.save`.
+- `params` of `brush.new` and `brush.options`, against the fields of the brush's type, with `colorization` and the `scale`
+  of an Art brush. The `name` and `type` that `brush.get` gives may stay in them. `brush.objectOptions` checks the keys in
+  `colorization` as well.
+
+```json
+{"id": "print.setup", "params": {"settings": {"marks": {"trimm": true}}}}
+→ invalid parameters for `print.setup`: unknown parameter `settings.marks.trimm`; did you mean `settings.marks.trim`?
+```
 
 The app's own commands are not checked against their descriptions, but those listed here refuse a value of the wrong
 type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`mode`), `window.panel` (`toggle`,
@@ -35552,6 +35594,8 @@ the other colour adjustments (Effect › Color Adjustments); each colour keeps i
 adjustment, the add-on's or one of Effect › Color Adjustments', to the colours themselves instead of as a live effect:
 fills, strokes, type, gradient meshes, embedded images and pattern tiles, as `edit.colors.invert` reaches them, as one
 undo step (none when nothing changes). Missing `params` take the effect's dialog defaults; the objects' own effects stay as they are.
+The `params` are checked as those of `effect.apply` are: a key that the effect does not take, or a number outside the
+range that its `params` text gives, is an error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"addon.color.exposure","params":{"exposure":1.5}}}}

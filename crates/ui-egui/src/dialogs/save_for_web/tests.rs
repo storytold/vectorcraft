@@ -58,7 +58,7 @@ fn the_commands_take_every_key_the_dialog_gives() {
     let mut export = export_of(&app, &options, &table);
     export["path"] = json!(dir.join("page.gif"));
     for (id, params) in [
-        ("webExport.settings", settings_of(&options, &table, None)),
+        ("webExport.settings", settings_of(None, &options, &table, None)),
         ("webExport.presets.save", preset),
         ("webExport.optimizeToFileSize", optimize_params(&app, &options, 20.0, Some("auto"), "allSlices")),
         ("document.exportForWeb", export),
