@@ -624,9 +624,9 @@ pub struct UndoGroup {
     pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
-    /// The name of the first edit that a batch step made in the group: it names the group's undo step when the group has
-    /// no `label` and began in that batch.
-    pub(crate) first_edit: Option<String>,
+    /// The first edit that a batch step made in the group: it names the group's undo step when the group has no `label`
+    /// and began in that batch.
+    pub(crate) first_edit: Option<FirstEdit>,
     /// The isolated object when the group began: a canceled group isolates it again when the
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
@@ -637,6 +637,16 @@ pub struct UndoGroup {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The character settings for new type when the group began, which a cancel puts back.
     pub(crate) new_type: NewTypeStart,
+}
+
+/// What names an undo step after an edit ([`UndoGroup::first_edit`]).
+#[derive(Clone, Debug)]
+pub(crate) struct FirstEdit {
+    pub(crate) label: String,
+    /// The template and the name in `label` ([`crate::HistoryEntry::named`]).
+    pub(crate) named: Option<crate::NamedStep>,
+    /// The effect that the edit applied or changed ([`crate::HistoryEntry::effect`]).
+    pub(crate) effect: Option<&'static str>,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -715,6 +725,11 @@ pub(crate) struct BatchStash {
     /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
     /// Otherwise only the last paint of the batch does, as it ends.
     pub(crate) remembers_each_paint: bool,
+    /// The current step applied a paint that waits for the recent colors ([`Session::pending_paint`]).
+    pub(crate) painted: bool,
+    /// The last paint that waited for the recent colors and was applied outside the open undo groups. A canceled group
+    /// puts it back.
+    pub(crate) paint_outside_groups: Option<vectorcraft_color::Paint>,
 }
 
 impl BatchStash {
@@ -748,6 +763,7 @@ impl BatchStash {
             self.journal = step.journal;
         }
         self.canceled_groups.extend(step.canceled_groups);
+        self.paint_outside_groups = step.paint_outside_groups;
     }
 
     /// Whether canceling the undo group `id` put back the selection from before it. `None` when no step canceled the

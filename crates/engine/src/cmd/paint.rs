@@ -207,6 +207,9 @@ impl Session {
     pub(crate) fn remember_paint(&mut self, p: &Paint) {
         if self.in_interaction() {
             self.pending_paint = Some(p.clone());
+            if let Some(stash) = &mut self.batch_stash {
+                stash.painted = true;
+            }
         } else {
             self.remember_paint_now(p);
         }

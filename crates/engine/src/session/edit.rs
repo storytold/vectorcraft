@@ -1329,7 +1329,8 @@ impl Session {
     /// (a style's name). The undo step it records keeps the template and the name
     /// ([`HistoryEntry::named`]), and a frontend shows the template's translation with the name in
     /// it. An edit that records no step of its own (inside an interaction, or a later edit of an
-    /// undo group) keeps neither, and neither does a step an undo group names.
+    /// undo group) keeps neither, and neither does a step an undo group names. In a batch, the first
+    /// edit of an undo group that has no name keeps both for the group's step.
     pub fn edit_named<T>(
         &mut self,
         template: &'static str,
@@ -1342,8 +1343,11 @@ impl Session {
         // The step this edit records keeps the document as it is now.
         let now = Arc::as_ptr(&self.doc()?.doc);
         let v = self.edit(&step, f)?;
-        if let Ok(st) = self.doc_mut()
-            && let Some(e) = st.history.undo.last_mut()
+        let Ok(st) = self.doc_mut() else { return Ok(v) };
+        if let Some(first) = st.undo_group.as_mut().and_then(|group| group.first_edit.as_mut()).filter(|first| first.label == step) {
+            first.named = Some(named.clone());
+        }
+        if let Some(e) = st.history.undo.last_mut()
             && Arc::as_ptr(&e.doc) == now
             && e.label == step
         {

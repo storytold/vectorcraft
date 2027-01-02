@@ -1,7 +1,7 @@
 use craft_geom::Rect;
 
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
-use super::interaction::{Interaction, LastTransform, UndoGroup};
+use super::interaction::{FirstEdit, Interaction, LastTransform, UndoGroup};
 use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 use super::{EngineError, Result};
@@ -1446,7 +1446,7 @@ impl DocState {
             group.first_edit = None;
         }
         if group.first_edit.is_none() && !self.doc.unchanged_since(before) {
-            group.first_edit = Some(label.to_string());
+            group.first_edit = Some(FirstEdit { label: label.to_string(), named: None, effect: self.effect_step });
         }
     }
 
@@ -1459,12 +1459,14 @@ impl DocState {
             return false;
         }
         if group.label.is_none()
-            && let Some(name) = &group.first_edit
+            && let Some(first) = &group.first_edit
             && let Some(step) = at.and_then(|at| self.history.undo.get_mut(at))
-            && step.label != *name
         {
-            step.label.clone_from(name);
-            (step.named, step.effect, step.subject) = (None, None, None);
+            if step.label != first.label {
+                step.label.clone_from(&first.label);
+                step.subject = None;
+            }
+            (step.named, step.effect) = (first.named.clone(), first.effect);
         }
         true
     }

@@ -301,6 +301,7 @@ impl Session {
                     steps.extend(g.steps);
                     if let Some(stash) = &mut self.batch_stash {
                         stash.canceled_groups.push((g.id.clone(), group_step));
+                        self.pending_paint.clone_from(&stash.paint_outside_groups);
                     }
                 }
                 st.history.redo.retain(|e| !e.group_redo);
@@ -363,7 +364,8 @@ impl Session {
                 }
                 if let Some(it) = st.discard_interaction() {
                     self.caps_lock = it.caps_lock.unwrap_or(self.caps_lock);
-                    self.pending_paint = None;
+                    // In a batch, it is already the one from before the group.
+                    self.pending_paint = self.pending_paint.take().filter(|_| self.batch_stash.is_some());
                     st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);

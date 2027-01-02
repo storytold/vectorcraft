@@ -306,6 +306,62 @@ fn a_group_left_open_by_a_batch_is_an_undo_step_of_its_own() {
     assert_eq!(labels(&played(&[batch(&[r30, named, r50])])), ["Steps", "Art"], "named by its label");
 }
 
+/// The undo step of a group that a batch leaves open is named like the step of its first edit alone: a frontend can
+/// translate the name of the command or the effect in it.
+#[test]
+fn a_group_left_open_by_a_batch_keeps_the_parts_of_its_name() {
+    let redefine = step("graphicStyle.redefine", json!({"name": "S"}));
+    let feather = step("effect.apply", json!({"effect": "stylize.feather"}));
+    let parts = |s: &Session| {
+        let e = s.doc().unwrap().history.undo.last().unwrap();
+        (e.label.clone(), e.named().cloned(), e.effect())
+    };
+    let setup = [rect_step(10), step("graphicStyle.new", json!({"name": "S"})), fill("#ff0000")];
+    for (edit, named, effect) in [(redefine, true, None), (feather, false, Some("stylize.feather"))] {
+        let alone = parts(&played(&[&setup[..], &[move_by(5), edit.clone()]].concat()));
+        assert_eq!((alone.1.is_some(), alone.2), (named, effect), "{edit}: the step of the edit alone");
+        for label in ["Steps", alone.0.as_str()] {
+            let steps = step("command.batch", json!({"label": label, "commands": [move_by(5), begin(), edit.clone()]}));
+            let in_group = played(&[&setup[..], &[steps]].concat());
+            assert_eq!(parts(&in_group), alone, "{edit}: the step of the group in the batch {label}");
+        }
+    }
+}
+
+/// The last color and the newest recent color are those from before a canceled group, and the group's color is not among
+/// the recent ones. A playback of the journal gives the same ones.
+#[test]
+fn a_cancel_keeps_the_color_applied_before_the_group() {
+    let [red, blue, green] = ["#ff0000", "#0000ff", "#00ff00"];
+    let activate = |index: usize| step("document.activate", json!({"index": index}));
+    let new = step("file.new", json!({"width": 200, "height": 100}));
+    let two = [rect_step(10), new, rect_step(20), activate(0)];
+    let moved = batch(&[fill(red), begin(), fill(blue), activate(1), move_by(5), cancel()]);
+    let colored = batch(&[begin(), fill(blue), activate(1), fill(red), cancel()]);
+    let rows = [
+        ("an object in the group", vec![rect_step(10), batch(&[fill(red), begin(), rect_step(50), cancel()])], red, blue),
+        ("a color in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), cancel()])], red, blue),
+        ("a color undone in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), undo(), cancel()])], red, blue),
+        ("a group begun before the batch", vec![rect_step(10), fill(red), begin(), batch(&[fill(blue), cancel()])], red, blue),
+        (
+            "the second of two groups",
+            vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), end(), begin(), fill(green), cancel()])],
+            blue,
+            green,
+        ),
+        ("a move in another document after the begin", [&two[..], &[moved]].concat(), red, blue),
+        ("a color in another document after the begin", [&two[..], &[colored]].concat(), red, blue),
+    ];
+    for (name, commands, newest, absent) in rows {
+        let s = played(&commands);
+        for (s, when) in [(&s, "run"), (&replayed(&s), "played back")] {
+            let recent: Vec<String> = s.recent_colors.iter().map(|color| color.to_hex()).collect();
+            assert_eq!((s.last_solid.to_hex().as_str(), recent[0].as_str()), (newest, newest), "{name}, {when}");
+            assert!(!recent.iter().any(|color| color == absent), "{name}, {when}: {recent:?}");
+        }
+    }
+}
+
 /// The active Appearance row, the selected gradient stop, isolation and what Transform Again repeats are those from when
 /// the group began, and a playback of the journal gives the same ones.
 #[test]
@@ -329,8 +385,11 @@ fn a_cancel_restores_the_state_from_the_begin() {
     let made = played(&group).doc().unwrap().selection.objects[0];
     let isolate = step("object.isolate", json!({"id": made.0}));
     let s = played(&[&group[..], &[isolate, batch(&[leave, begin(), rect_step(90)]), cancel()]].concat());
-    assert_eq!(s.doc().unwrap().isolation, None, "isolation ended before the group");
-    assert_eq!(replayed(&s).doc().unwrap().isolation, None, "isolation after playback");
+    for (s, when) in [(&s, "run"), (&replayed(&s), "played back")] {
+        let st = s.doc().unwrap();
+        assert_eq!(st.isolation, None, "{when}: isolation ended before the group");
+        assert_eq!(st.selection.objects, [made], "{when}: the group selected as isolation ended");
+    }
 
     let again = step("object.transformAgain", json!({}));
     check(vec![Case {
