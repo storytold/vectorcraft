@@ -1,0 +1,1 @@
+PDF, SVG and EPS export keep the whole stroke when its gradient runs along or across it and its line or an arrowhead is too complex or too thin to unite with the rest. The clipping path of the gradient slices holds the line and every arrowhead, and they stay filled where they overlap.
