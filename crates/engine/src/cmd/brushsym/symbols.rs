@@ -169,8 +169,11 @@ fn nine_slice_json(d: &Document, name: &str) -> Value {
 }
 
 /// Normalise art for a symbol definition: returns (art, natural size, centre in the document).
-pub(crate) fn normalize(mut art: Node) -> Result<(Node, (f64, f64), Point)> {
+/// The gradients that effects fit to the shapes they make keep their look in the symbol
+/// ([`vectorcraft_render::effects::pinned_as_drawn`]). `d` is the document of the art.
+pub(crate) fn normalize(d: &Document, art: Node) -> Result<(Node, (f64, f64), Point)> {
     let b = art.geometric_bounds().ok_or_else(|| EngineError::Other("the art has no bounds".into()))?;
+    let mut art = vectorcraft_render::effects::pinned_as_drawn(d, &art).unwrap_or(art);
     let (w, h) = (b.width().max(1.0), b.height().max(1.0));
     let c = b.center();
     let n = Affine::scale_non_uniform(2.0 * HALF / w, 2.0 * HALF / h) * Affine::translate(-c.to_vec2());
@@ -428,7 +431,7 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (mut art, flows_between_layers) = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
-    let (art, size, c) = normalize(art)?;
+    let (art, size, c) = normalize(&s.doc()?.doc, art)?;
     let name = s.doc()?.doc.unique_symbol_name(crate::cmd::trimmed_param(p, "name", C)?.unwrap_or("New Symbol"));
     let reg = registration_param(p, C)?.unwrap_or(SymbolRegistration::CENTER);
     let export = export_type_param(p, C)?.unwrap_or_default();
@@ -510,7 +513,7 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
             refuse_clipping_path(&st.doc, &ids, C, "a linked symbol")?;
             let (mut art, flows_between_layers) = symbol_art(&st.doc, &ids, false)?;
             crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
-            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?), flows_between_layers)
+            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(&st.doc, art)?), flows_between_layers)
         }
     };
     let (original, id) = s.edit("Duplicate Linked", |d, sel| {
@@ -857,7 +860,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         if !keep_art && (crate::cmd::given(p, "ids").is_some() || crate::cmd::given(p, "id").is_some()) {
             symbol_art_roots(s, p, keep_art, C)?;
         }
-        crate::cmd::settle_interaction(s)?;
+        crate::cmd::symboledit::settle(s, true)?;
         s.end_text_edit();
     }
     let ids = symbol_art_roots(s, p, keep_art, C)?;
@@ -877,7 +880,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
-    let (art, size, c) = normalize(art)?;
+    let (art, size, c) = normalize(&s.doc()?.doc, art)?;
     let old = natural_size(&s.doc()?.doc, &name);
     let editing = session.is_some();
     // The isolation the kept art is selected in: the one from before symbol editing mode when
@@ -1665,7 +1668,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let session = s.doc()?.doc.symbol_edit.clone().filter(|e| names.contains(&e.symbol));
     let editing = session.is_some();
     if editing {
-        crate::cmd::settle_interaction(s)?;
+        crate::cmd::symboledit::settle(s, true)?;
         s.end_text_edit();
     }
     let label = if several { "Delete Symbols" } else { "Delete Symbol" };

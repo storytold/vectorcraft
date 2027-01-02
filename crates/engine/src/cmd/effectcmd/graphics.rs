@@ -57,8 +57,8 @@ fn add_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut art = selection_art(s, p, C)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
-    let (art, size, _) = normalize(art)?;
     let d = &s.doc()?.doc;
+    let (art, size, _) = normalize(d, art)?;
     let name = match str_param(p, "name").map(str::trim) {
         Some(name) => d.unique_symbol_name(name),
         None => unreferenced_symbol_name(d, "Graphic"),

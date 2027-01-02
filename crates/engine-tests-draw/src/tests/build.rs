@@ -7752,6 +7752,33 @@ fn live_paint_isolation_adds_drawn_paths_when_isolating_a_level_outside() {
     assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(sources(&n).unwrap().id));
 }
 
+/// A path that a batch draws in an isolated Live Paint group joins the group when the batch leaves isolation mode or
+/// isolates the layer. The drawing and the joining are one undo step, whose Undo gives the document from before the batch.
+#[test]
+fn live_paint_isolation_adds_a_path_drawn_in_a_batch_in_the_batchs_undo_step() {
+    use vectorcraft_tools::builder::faces;
+    for to_layer in [false, true] {
+        let mut s = session();
+        let g = live(&mut s);
+        let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+        s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        let leave =
+            if to_layer { json!({"command": "object.isolate", "params": {"id": layer.0}}) } else { json!({"command": "object.exitIsolation"}) };
+        let line = json!({"command": "path.create", "params": {"anchors": [{"x": -10, "y": 50}, {"x": 160, "y": 50}]}});
+        s.execute("command.batch", &json!({"commands": [line, leave]})).unwrap();
+        let st = s.doc().unwrap();
+        let after = st.doc.clone();
+        assert_eq!(st.history.undo.len(), steps + 1, "to the layer: {to_layer}");
+        assert_eq!(faces(&node(&s, g)).len(), 6, "the line cuts each of the three faces (to the layer: {to_layer})");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "Undo (to the layer: {to_layer})");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, after, "Redo (to the layer: {to_layer})");
+    }
+}
+
 /// A group of paths drawn in an isolated Live Paint group and then isolated itself joins the Live
 /// Paint group when isolation mode ends, or when a level outside the Live Paint group is isolated.
 #[test]

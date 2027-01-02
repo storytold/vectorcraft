@@ -271,7 +271,7 @@ fn symbols_from_layers(s: &mut Session, p: &Value) -> Result<Value> {
         let reason = if replace && layer.locked { Some("locked") } else { None };
         let ready = art.and_then(|mut art| {
             crate::cmd::threads::keep_shown_text(d, &mut art);
-            normalize(art).ok()
+            normalize(d, art).ok()
         });
         match (reason, ready) {
             (None, Some(ready)) => made.push((name, roots, ready)),

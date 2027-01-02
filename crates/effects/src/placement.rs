@@ -225,7 +225,7 @@ pub fn pinned_gradient_item(item: &AppearanceItem, bounds: Rect, carries: &[&Car
     (finite_placement(replayed.items.first()?) && replayed.approx_eq(&resolved)).then_some(candidate)
 }
 
-fn gradient(item: &AppearanceItem) -> Option<&GradientPaint> {
+pub(crate) fn gradient(item: &AppearanceItem) -> Option<&GradientPaint> {
     match item.paint() {
         Paint::Gradient(g) => Some(g),
         _ => None,
@@ -241,7 +241,8 @@ fn resolve(item: &AppearanceItem, bounds: Rect, carries: &[&Carry]) -> Appearanc
     ap
 }
 
-fn missing_placement(item: &AppearanceItem, placed: &AppearanceItem) -> Option<AppearanceItem> {
+/// `item` with the placement that its gradient lacks taken from `placed`.
+pub(crate) fn missing_placement(item: &AppearanceItem, placed: &AppearanceItem) -> Option<AppearanceItem> {
     let original = gradient(item)?;
     let placed = gradient(placed)?;
     let mut out = item.clone();
@@ -258,7 +259,7 @@ fn missing_placement(item: &AppearanceItem, placed: &AppearanceItem) -> Option<A
     Some(out)
 }
 
-fn finite_placement(item: &AppearanceItem) -> bool {
+pub(crate) fn finite_placement(item: &AppearanceItem) -> bool {
     let Some(g) = gradient(item) else { return false };
     g.geom.is_none_or(|v| v.start.is_finite() && v.end.is_finite() && v.aspect.is_finite() && v.focal.is_none_or(|p| p.is_finite()))
         && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite()))

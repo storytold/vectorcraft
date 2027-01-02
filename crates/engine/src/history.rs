@@ -695,6 +695,14 @@ impl HistoryEntry {
         self.origin
     }
 
+    /// Whether the step, which led to `now`, holds an edit made in the symbol editing `now` is in: it
+    /// started there, or it entered symbol editing and the symbol's art has changed since.
+    pub(crate) fn edited_symbol(&self, now: &Document) -> bool {
+        let Some(editing) = &now.symbol_edit else { return false };
+        let started_there = || self.doc.symbol_edit.as_ref().is_some_and(|e| e.layer == editing.layer);
+        self.next_symbol_editing && (editing.changed || started_there())
+    }
+
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
     /// document before the undo, whose next state is now `now` (that step's document). Its figures
     /// are that step's the other way round when `doc` is still the document they were taken
@@ -826,11 +834,19 @@ pub(crate) struct Holds<'a> {
     baseline: Option<&'a Arc<Document>>,
     /// The open undo group, which can give back the redo steps it set aside.
     group: Option<&'a crate::UndoGroup>,
+    /// The symbol editing return that a canceled preview puts back.
+    preview_return: Option<&'a crate::cmd::symboledit::Return>,
 }
 
 impl<'a> Holds<'a> {
     pub(crate) fn new(now: &'a Arc<Document>, interaction: Option<&'a crate::Interaction>, group: Option<&'a crate::UndoGroup>) -> Self {
-        Holds { now, baseline: interaction.map(|it| &it.doc), group }
+        let preview_return = interaction.and_then(|it| it.symbol_return.as_ref());
+        Holds { now, baseline: interaction.map(|it| &it.doc), group, preview_return }
+    }
+
+    /// The symbol editing returns that canceling the undo group or the preview puts back.
+    fn returns(self) -> impl Iterator<Item = &'a crate::cmd::symboledit::Return> {
+        self.group.map(|g| &g.symbol_edit_return).into_iter().chain(self.preview_return)
     }
 }
 
@@ -1162,6 +1178,20 @@ impl History {
         self.seen_now = None;
     }
 
+    /// Makes the newest undo step part of the one before it, which then leads to `now`, the current
+    /// document, and keeps its name. A bookmark on the state between the two moves to `now`.
+    pub(crate) fn join_newest(&mut self, now: &Arc<Document>) {
+        let Some(newest) = self.undo.pop() else { return };
+        self.rebind_bookmarks(Arc::as_ptr(&newest.doc), now);
+        // Undo still tells what changed after the earlier step without a step of its own.
+        let unrecorded = self.undo.last().map(|e| e.unrecorded.clone());
+        self.recost_last(now);
+        if let (Some(e), Some(unrecorded)) = (self.undo.last_mut(), unrecorded) {
+            e.unrecorded = unrecorded;
+        }
+        self.join_swatch_edits(newest.swatch_edits);
+    }
+
     /// The state that the undo step that entered symbol editing for the return now led to: the one the
     /// next step starts from, or `now`, the document after the newest step. `None` without such a step,
     /// or when that step also holds an edit made after entering ([`HistoryEntry::edited_after_entry`]).
@@ -1277,7 +1307,7 @@ impl History {
             self.steps().filter(other).chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
         };
         let returns = std::iter::once(&self.symbol_edit_return)
-            .chain(group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(|top| reachable_returns(top, |back| steps().any(|e| back.entered_by(e))))
             .collect::<Vec<_>>();
         let seen = self
@@ -1455,7 +1485,7 @@ impl History {
     fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, holds: Holds<'_>) -> usize {
         let own = if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes };
         let entered = std::iter::once(&self.symbol_edit_return)
-            .chain(holds.group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(crate::cmd::symboledit::Return::chain)
             .any(|back| !back.redo.is_empty() && back.entered_by(e));
         if !self.bookmarks.iter().any(|b| entered || b.marks(&e.doc)) {

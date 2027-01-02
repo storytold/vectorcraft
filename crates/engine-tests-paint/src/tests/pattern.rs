@@ -76,6 +76,34 @@ fn exit_isolation_while_editing_a_pattern_saves_it_and_leaves_the_mode() {
     assert_eq!(st.history.undo.last().unwrap().label, "Done Editing Pattern");
 }
 
+/// A batch that draws in the tile and then leaves pattern editing is one undo step, with Done and with Exit Isolation
+/// Mode. Its Undo gives the document from before the batch, with the pattern still edited.
+#[test]
+fn a_batch_that_edits_a_pattern_and_leaves_is_one_undo_step() {
+    for cmd in ["object.pattern.done", "object.exitIsolation"] {
+        let mut s = session();
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        s.execute("object.pattern.make", &json!({"name": "P"})).unwrap();
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        let commands = json!([
+            {"command": "shape.rectangle", "params": {"x": 2, "y": 2, "width": 3, "height": 3}},
+            {"command": cmd},
+        ]);
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        let st = s.doc().unwrap();
+        let after = st.doc.clone();
+        assert!(after.pattern_edit.is_none(), "{cmd}");
+        assert_eq!(after.pattern("P").unwrap().art.len(), 2, "{cmd}: the pattern holds the new square");
+        assert_eq!(st.history.undo.len(), steps + 1, "{cmd}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}: Undo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, after, "{cmd}: Redo");
+    }
+}
+
 /// Point type that a Type tool click placed in the tile and left empty is discarded when Done or
 /// Exit Isolation Mode leaves pattern editing, so the pattern does not keep it.
 #[test]

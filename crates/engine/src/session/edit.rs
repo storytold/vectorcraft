@@ -2391,6 +2391,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            symbol_return: None,
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2602,6 +2603,7 @@ impl Session {
             // Restore scope with the previous preview, including an edit-driven exit whose root
             // survived as a cut piece or a Shaper source.
             st.restore_isolation(isolation, &undone, isolation_changes);
+            st.restore_symbol_return();
             cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, reorders_stops, inherited, last_preview_paint, st.uid, freed_ids, discarded)

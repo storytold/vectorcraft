@@ -57,6 +57,7 @@ mod offset;
 pub mod open_operands;
 mod passes;
 mod piece_boxes;
+mod pinned_art;
 pub mod pixel;
 mod placed;
 mod placed_image;
@@ -175,6 +176,7 @@ pub fn offsets_made() -> usize {
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use piece_boxes::PieceBoxes;
+pub use pinned_art::pinned_as_drawn;
 pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
     SymbolLook, TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, inline_art_moves, place_as_objects,
