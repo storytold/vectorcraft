@@ -26812,7 +26812,7 @@ progress follows the plotter closely. After the last byte it ends its side of th
 the plotter sends until the plotter closes its side. This wait has no time limit. Stop Waiting ends it, and so does a
 plotter that sends 1 MB without closing its side. The connection is then closed, and what the plotter has not taken by then can be lost. The result then says that the plotter has not confirmed that it
 took all the bytes and that the blade may still be down, as it does when the plotter closed its side before the end of the job. Write Panel Settings over
-`network` reports in the same way when the cutter has not confirmed the settings.
+`network` says when the cutter has not confirmed the settings.
 `address` takes a name, an IPv4 address of four numbers, or an IPv6 address, which stands in brackets when a port
 follows; `tcp://` before it is left out. Any other address is refused before anything is opened. When a name was given,
 the dialog also shows the address it is connected to. An error names the address, and says what to check when the
