@@ -8290,14 +8290,38 @@ fn blends_of_several_spot_colors_are_kept_live() {
     let hole = Node::path(NodeId(842), shapes::rectangle(Rect::new(5.0, 105.0, 15.0, 115.0)), Appearance::default());
     let outer = Node::path(NodeId(841), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default());
     let mut last = Node::new(NodeId(840), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd });
-    last.appearance = look.into();
-    let mut n = blend(first.clone());
-    *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
-    d.insert(Some(layer), 0, n).unwrap();
-    d.fix_next_id();
-    let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
-    assert!(!is_live(&out, 810));
-    assert_eq!(out.layers, bake_document(&d).unwrap().layers, "a path and a compound path: the steps of composite output");
+    last.appearance = look.clone().into();
+    // So do a path and the path in a group of one, also in another group.
+    let mut alone = square(851, look.clone());
+    alone.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+    let one = Node::group(NodeId(850), vec![Arc::new(alone)]);
+    let two = Node::group(NodeId(860), vec![Arc::new(one.clone())]);
+    let mut mixed = square(871, Appearance::basic(Paint::solid(Color::BLACK), look.stroke_paint(), 1.0));
+    mixed.appearance.set_stroke(look.fill_paint());
+    let mixed = Node::group(NodeId(870), vec![Arc::new(mixed)]);
+    for (what, last, live) in [
+        ("a compound path", last, false),
+        ("a group of one path", one, false),
+        ("a group in a group", two, false),
+        ("the inks the other way round", mixed, true),
+    ] {
+        for turned in [false, true] {
+            let mut keys = vec![Arc::new(first.clone()), Arc::new(last.clone())];
+            if turned {
+                keys.reverse();
+            }
+            let mut n = blend(first.clone());
+            *n.children_mut().unwrap() = keys;
+            let mut d = d.clone();
+            d.insert(Some(layer), 0, n).unwrap();
+            d.fix_next_id();
+            let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+            assert_eq!(is_live(&out, 810), live, "a path and {what}");
+            if !live {
+                assert_eq!(out.layers, bake_document(&d).unwrap().layers, "a path and {what}: the steps of composite output");
+            }
+        }
+    }
 }
 
 /// The objects in the keys of a blend that its steps copy whole: those that pair with nothing at their place.

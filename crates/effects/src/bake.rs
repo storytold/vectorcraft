@@ -1493,6 +1493,14 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
         });
         links.windows(2).all(|pair| pair[0] == pair[1])
     };
+    // A blend pairs the members of groups, and a path with the members of a group. A member without a
+    // counterpart, and the fills and strokes of a group beside a path, stay as they are.
+    let group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
+    if (group(a) || group(b)) && !a.is_compound_shape() && !b.is_compound_shape() {
+        let pairs = vectorcraft_doc::blend::member_pairs_of(a, b);
+        return (!(group(a) && group(b)) || rows(&a.appearance, &b.appearance))
+            && pairs.is_some_and(|pairs| pairs.into_iter().all(|(a, b)| a.zip(b).is_none_or(|(a, b)| same_places(a, b, spots))));
+    }
     // A blend morphs a path and a compound path through their outlines.
     let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let same_kind = std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) || (path(a) && path(b));
