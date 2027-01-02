@@ -866,6 +866,23 @@ fn a_hidden_end_of_an_edge_shown_in_part_stays() {
     }
 }
 
+/// Of an edge beside a moved clip group, only the ends move that lie where the group's mask shows its edge.
+#[test]
+fn a_clip_group_takes_the_ends_of_an_edge_where_its_mask_shows_it() {
+    for (top, still) in [(180, vec![0, 1, 2, 3]), (140, vec![1, 2, 3])] {
+        let (mut s, ids) = tall_and_small();
+        let mask = shape(&mut s, json!([{"x": 90, "y": top}, {"x": 210, "y": top}, {"x": 210, "y": 220}, {"x": 90, "y": 220}]));
+        run(&mut s, "select.set", json!({"ids": [ids[0], mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let group = s.doc().unwrap().selection.objects.clone();
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": group}));
+        nudge(&mut s, 5.0);
+        near(anchor(&s, ids[0], 1).p, (205.0, 100.0));
+        assert_eq!(stayed(&s, &tall_and_small().0, &ids[1..]), [still], "a mask from {top}");
+    }
+}
+
 /// Outline view shows the points that a clipping mask hides, so a move there takes them along, and Transform Again of
 /// it does too: after a move on a shape without neighbors in between, and when the journal is replayed.
 #[test]

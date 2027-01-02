@@ -2375,6 +2375,7 @@ fn scissors_pref_on_nearest_search_counts_validations() {
 /// candidates: only the hover itself gathers the art, once.
 #[test]
 fn scissors_nearest_search_on_whole_pixels_gathers_no_guides() {
+    let _held = hold_outside_inputs();
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     let on = ToolContext { highlight_nearest_scissors_cut: true, snap_to_pixel: true, ..cx(&d, &s, &p) };

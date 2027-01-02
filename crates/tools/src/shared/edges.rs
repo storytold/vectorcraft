@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, SegmentRef};
 
 use super::{Boxes, PointIndex, SharedAnchors, anchors_with, applies, backward, held_ends, is_source, place_along, walk_sharing};
-use crate::direct::{Masks, in_selection_all};
+use crate::direct::{Masks, anchor_picked, in_selection_all};
 use crate::{ToolContext, drawn};
 
 /// The largest distance from an edge at which a point counts as on it, in points of the document.
@@ -444,15 +444,20 @@ fn add_split(splits: &mut Vec<Split>, split: Split) {
     }
 }
 
+/// The objects selected whole, with what is in them.
+fn selected_whole(cx: &ToolContext) -> HashSet<NodeId> {
+    if cx.selection.objects.iter().all(|id| cx.selection.partial(*id).is_some()) {
+        return HashSet::new();
+    }
+    let mut whole = in_selection_all(cx.doc, cx.selection);
+    whole.retain(|id| cx.selection.partial(*id).is_none());
+    whole
+}
+
 /// What a move ties together: `moving` are the anchors that move on their own, `bent` the curves that bend, and `picked`
 /// the places of the anchors selected themselves. The shapes selected whole move too.
 pub(super) fn beside_move(cx: &ToolContext, moving: &SharedAnchors, bent: &BTreeMap<NodeId, BTreeSet<SegmentRef>>, picked: &PointIndex<()>) -> Ties {
-    let mut whole = HashSet::new();
-    if cx.selection.objects.iter().any(|id| cx.selection.partial(*id).is_none()) {
-        whole = in_selection_all(cx.doc, cx.selection);
-        whole.retain(|id| cx.selection.partial(*id).is_none());
-    }
-    let search = Search { cx, masks: Masks::new(cx), taken: moving, bent, whole };
+    let search = Search { cx, masks: Masks::new(cx), taken: moving, bent, whole: selected_whole(cx) };
     let (tips, mut hosts) = search.moved(picked);
     let splits = search.splits(tips);
     let corners = split_hosts(cx, &splits, &mut hosts);
@@ -508,13 +513,19 @@ pub(super) fn beside_edit(cx: &ToolContext, edited: &SharedAnchors) -> Resting {
     search.resting(hosts)
 }
 
-/// The edges that a drag of anchor `anchor` of path `id`, and of those at its place, adds an anchor to.
+/// The edges that a drag of anchor `anchor` of path `id`, and of those at its place, adds an anchor to. A press on a
+/// selected anchor keeps the selection, and what is selected moves with it: that gets no anchor.
 pub(super) fn under_anchor(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> Vec<(NodeId, SegmentRef)> {
     let Some(at) = drawn::anchor(cx.doc, id, anchor.0, anchor.1).filter(|_| applies(cx, id)).map(|a| a.p) else { return vec![] };
     let mut moving = anchors_with(cx, id, anchor);
     moving.entry(id).or_default().insert(anchor);
     let tips = moving.iter().flat_map(|(id, set)| set.iter().map(|anchor| (at, Tip { id: *id, anchor: *anchor, select: false }))).collect();
-    let search = Search { cx, masks: Masks::new(cx), taken: &moving, bent: &BTreeMap::new(), whole: HashSet::new() };
+    let mut whole = HashSet::new();
+    if anchor_picked(cx, id, anchor) {
+        whole = selected_whole(cx);
+        super::join(&mut moving, &cx.selection.anchors);
+    }
+    let search = Search { cx, masks: Masks::new(cx), taken: &moving, bent: &BTreeMap::new(), whole };
     Ties { splits: search.splits(tips), ..Ties::default() }.split_edges().collect()
 }
 

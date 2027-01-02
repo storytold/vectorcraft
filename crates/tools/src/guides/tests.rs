@@ -839,6 +839,14 @@ fn drawn_points_land_on_anchors_paths_alignments_and_construction_guides() {
     let (q, ov) = t.snap_from(Point::new(203.0, 222.5), Some(&from), 4.0);
     assert!((q - Point::new(200.0, 220.0)).hypot() < 1e-9, "{q:?}");
     assert_eq!((lines(&ov).len(), labels(&ov)), (2, vec!["align"]));
+    // A level guide from (50, 150) onto the center: one line from there across the rect, and the upright one.
+    let level = Leave::segment(&c, Point::new(50.0, 150.0), false);
+    let (q, ov) = t.snap_from(Point::new(156.0, 151.0), Some(&level), 4.0);
+    assert!(q.distance(Point::new(150.0, 150.0)) < 1e-9, "{q:?}");
+    assert_eq!(labels(&ov), ["center"]);
+    let near = |a: (Point, Point), b: [(f64, f64); 2]| a.0.distance(b[0].into()) < 1e-6 && a.1.distance(b[1].into()) < 1e-6;
+    let ends = lines(&ov);
+    assert!(matches!(ends[..], [a, b] if near(a, [(50.0, 150.0), (200.0, 150.0)]) && near(b, [(150.0, 100.0), (150.0, 200.0)])), "{ends:?}");
     // Construction Guides off (or Smart Guides off): in line, not on a guide.
     let off = ToolContext { construction_angles: &[], ..cx(&d, &s, &p) };
     let (q, _) = t.snap_from(Point::new(352.0, 373.0), Some(&Leave::segment(&off, Point::new(300.0, 320.0), false)), 4.0);
@@ -1229,6 +1237,7 @@ fn a_side_on_a_whole_pixel_shows_the_guide_of_the_edge_it_lines_up_with() {
 /// state, and gathers them again when it changes.
 #[test]
 fn draw_snap_gathers_once_per_document_state() {
+    let _held = hold_outside_inputs();
     let (d, _) = doc_with_rect();
     let empty = vectorcraft_doc::Document::new(500.0, 500.0);
     let (s, p) = (Selection::default(), paint());

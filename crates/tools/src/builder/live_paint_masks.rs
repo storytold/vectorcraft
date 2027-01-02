@@ -75,14 +75,13 @@ pub(super) fn closed_part_holds(path: &PathData, rule: FillRule, p: Point) -> bo
 }
 
 /// What the faces at a point count of a path that a Live Paint group is made from.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Counted {
     /// All of it: the masks around its object show the point.
     Whole,
-    /// The parts of its outline that the masks show, which hide the point.
-    ShownParts,
-    /// None of it: it encloses the point, where the masks hide it.
-    Nothing,
+    /// The parts of its outline that the masks show, which hide the point. The closed subpaths with these
+    /// indices, in ascending order, are left out: each encloses the point by itself, where it is hidden.
+    ShownParts(Vec<usize>),
 }
 
 /// A path that a Live Paint group is made from.
@@ -152,7 +151,7 @@ impl MadeFaces {
 
     /// Whether the face at `p`, a point that the paths enclose, shows. The masks around the place where
     /// the group goes must show `p`, and what the masks show of the paths must enclose it: the paths of
-    /// the objects whose masks show `p`, with the parts that show of the other paths, except a path that
+    /// the objects whose masks show `p`, with the parts that show of the other paths, except a subpath that
     /// encloses `p` by itself where it is hidden. True when a path could not be cut to a mask in its
     /// object, which the command reports.
     pub(super) fn shows_face(&mut self, p: Point) -> Result<bool, po::TooManyPieces> {
@@ -169,13 +168,14 @@ impl MadeFaces {
         for s in &self.sources {
             let whole = shown.get(s.root) != Some(&false);
             // A hole of the path is a face as well.
-            let holds = s.path.subpaths.iter().any(|sp| closed_part_holds(&PathData::single(sp.clone()), FillRule::NonZero, p));
-            enclosed |= whole && holds;
-            counted.push(match (whole, holds) {
-                (true, _) => Counted::Whole,
-                (false, false) => Counted::ShownParts,
-                (false, true) => Counted::Nothing,
-            });
+            let holds = |sp: &SubPath| closed_part_holds(&PathData::single(sp.clone()), FillRule::NonZero, p);
+            if whole {
+                enclosed |= s.path.subpaths.iter().any(holds);
+                counted.push(Counted::Whole);
+            } else {
+                let holding = s.path.subpaths.iter().enumerate().filter(|(_, sp)| holds(sp)).map(|(i, _)| i);
+                counted.push(Counted::ShownParts(holding.collect()));
+            }
         }
         if enclosed { Ok(true) } else { self.encloses(counted, p) }
     }
@@ -202,11 +202,11 @@ impl MadeFaces {
         for (s, c) in self.sources.iter().zip(counted) {
             let path = match c {
                 Counted::Whole => s.path.clone(),
-                Counted::ShownParts => {
+                Counted::ShownParts(hidden) => {
                     let Some(masks) = self.masks.get(s.root) else { continue };
-                    take_shown_outline(masks, &s.path, &mut left)?
+                    let kept = s.path.subpaths.iter().enumerate().filter(|(i, _)| hidden.binary_search(i).is_err());
+                    take_shown_outline(masks, &PathData::new(kept.map(|(_, sp)| sp.clone()).collect()), &mut left)?
                 }
-                Counted::Nothing => continue,
             };
             if !path.is_empty() {
                 shapes.push(po::Shape::new(path, s.rule, shapes.len() as u64));
@@ -610,6 +610,27 @@ mod tests {
         assert_eq!(faces.shows(Point::new(50.0, 30.0)), Ok(true), "asked again");
         faces.uncut = true;
         assert_eq!(faces.shows(Point::new(150.0, 30.0)), Ok(true), "the command reports a path that was not cut");
+    }
+
+    /// An open subpath that shows still encloses a face with other lines when a closed subpath of the same path
+    /// encloses the point where it is hidden.
+    #[test]
+    fn a_shown_line_counts_beside_a_hidden_outline_of_its_path() {
+        let [left, right, [x0, y0, x1, y1]] = TRIANGLE;
+        for (with_line, shows) in [(true, true), (false, false)] {
+            let mut d = Document::new(500.0, 500.0);
+            let mut path = shapes::rectangle(Rect::new(-50.0, -50.0, 200.0, 150.0));
+            if with_line {
+                path.subpaths.extend(shapes::line(Point::new(x0, y0), Point::new(x1, y1)).subpaths);
+            }
+            let node = Node::path(d.alloc_id(), path, Appearance::default());
+            let mut roots = vec![node.id];
+            clipped(&mut d, node, shapes::rectangle(Rect::new(-20.0, 0.0, 120.0, 20.0)));
+            roots.extend(lines(&mut d, &[left, right], None));
+            let mut faces = MadeFaces::new(&d, &roots, HitOptions::default());
+            assert_eq!(faces.shows_face(Point::new(50.0, 30.0)), Ok(shows), "with the line: {with_line}");
+            assert_eq!(faces.shows_face(Point::new(150.0, 30.0)), Ok(false), "only the hidden outline encloses it");
+        }
     }
 
     /// The hole of a ring does not show where a mask hides it, also when the mask shows the ring around it.

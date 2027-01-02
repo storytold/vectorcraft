@@ -398,6 +398,33 @@ fn walk_but_topmost_first<F: FnMut(&Visited)>(
     }
 }
 
+/// The construction line `line`, which runs along `dir`, followed by `guides`. Those of their lines that lie on it
+/// become a part of it, so that no stretch is drawn twice.
+fn with_lines_along(mut line: Overlay, dir: Vec2, mut guides: Vec<Overlay>) -> Vec<Overlay> {
+    if let Overlay::Line { a, b, .. } = &mut line {
+        let (at, unit) = (*a, dir / dir.hypot());
+        let way = if (*b - at).dot(unit) < 0.0 { -unit } else { unit };
+        let on = |p: Point| (p - at).cross(way).abs() <= PIXEL_ALIGNED;
+        let along = |p: Point| (p - at).dot(way);
+        guides.retain(|guide| {
+            let Overlay::Line { a: from, b: to, .. } = guide else { return true };
+            if !(on(*from) && on(*to)) {
+                return true;
+            }
+            for end in [*from, *to] {
+                if along(end) < along(*a) {
+                    *a = end;
+                } else if along(end) > along(*b) {
+                    *b = end;
+                }
+            }
+            false
+        });
+    }
+    guides.insert(0, line);
+    guides
+}
+
 /// The lines of `lines` (sorted by where they run) within `tol` of `v`.
 pub(super) fn lines_near(lines: &[(f64, Point, Kind)], v: f64, tol: f64) -> &[(f64, Point, Kind)] {
     within(lines, |l| l.0, v, tol)
@@ -2011,8 +2038,8 @@ impl Targets {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
                 Some((q, target)) => {
-                    let guides = std::iter::once(construction(q)).chain(self.lined_up(q, target, None)).collect();
-                    (q, guides, [true; 2], self.owner_on(q))
+                    let guides = self.lined_up(q, target, None);
+                    (q, with_lines_along(construction(q), dir, guides), [true; 2], self.owner_on(q))
                 }
                 None => (q, vec![construction(q)], [construction_target || !own_construction; 2], None),
             };
