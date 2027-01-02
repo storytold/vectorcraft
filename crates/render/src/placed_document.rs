@@ -141,6 +141,12 @@ pub(crate) fn measured_placement_replays() -> u64 {
     MEASURED_REPLAYS.get()
 }
 
+/// Mark before measuring or sampling an object's drawing. Both actual
+/// placement visits and reuse of already sampled art can depend on its scope.
+pub(crate) fn placement_sampling_mark() -> (u64, u64) {
+    (placement_expansion_visits(), measured_placement_replays())
+}
+
 pub(crate) fn note_measured_placement_replay() {
     MEASURED_REPLAYS.set(MEASURED_REPLAYS.get().wrapping_add(1));
 }

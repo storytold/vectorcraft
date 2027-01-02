@@ -846,6 +846,7 @@ impl Renderer {
             }
             return region.clone();
         }
+        let sampling = crate::placed_document::placement_sampling_mark();
         let inlines = InlineSizes::of(f.doc, a);
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| {
             let mut placements = effects::OutlinePlacements::default();
@@ -856,6 +857,9 @@ impl Renderer {
             }
             fx::united(&stage, &outlines).map(Arc::new)
         });
+        if crate::placed_document::placement_sampling_mark() != sampling {
+            return region;
+        }
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;
@@ -941,6 +945,7 @@ impl Renderer {
             }
             return region.clone();
         }
+        let sampling = crate::placed_document::placement_sampling_mark();
         let inlines = InlineSizes::of(doc, a);
         let art = resolved_art(doc, a, &inlines);
         let art = art.as_deref().unwrap_or(a);
@@ -953,6 +958,9 @@ impl Renderer {
             Some(snapped) => effects::clip_outline_for_output(snapped).map(Arc::new),
             None => self.clip_of(doc, a),
         });
+        if crate::placed_document::placement_sampling_mark() != sampling {
+            return region;
+        }
         let path = region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
         let members = grids.capacity() * size_of::<(ArtInTypeGrid, (Affine, AntiAlias))>();
         let bytes = size_of_val(&key) + size_of::<(SnappedClipEntry, Node)>() + path + inlines.bytes() + members;

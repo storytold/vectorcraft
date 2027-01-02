@@ -6106,3 +6106,47 @@ fn halftone_sampling_spends_the_same_placement_work_on_each_draw() {
         "the placement-dependent sample is not promoted to the persistent effect cache"
     );
 }
+
+/// The outline of a feathered group evaluates its child's Vector Halftone.
+/// The picture samples that live art again, but the same placements should
+/// consume one allowance rather than one for each pass.
+#[test]
+fn feathered_halftone_group_shares_its_outline_placement_work() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-feathered-halftone", b"wide 3");
+    let d = remade(d, |d, placed| {
+        let square = Arc::new(Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(8.0, 8.0, 18.0, 18.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        ));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: square });
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY }));
+        let mut halftone = Node::group(d.alloc_id(), vec![instance, placed]);
+        halftone.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        let mut feather = Node::group(d.alloc_id(), vec![Arc::new(halftone)]);
+        feather.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.feather".into(),
+            params: serde_json::json!({"radius": 3}),
+            visible: true,
+        });
+        feather
+    });
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let before = placed_document::refused_placed_expansions();
+    let sampled = crate::addons::halftone::SAMPLED.get();
+    let mut r = Renderer::new();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(crate::addons::halftone::SAMPLED.get() - sampled >= 2, "both the outline and content sampled the halftone");
+    assert_eq!(placed_document::refused_placed_expansions(), before, "three placements fit in the frame allowance of four");
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert_eq!(placed_document::refused_placed_expansions(), before, "a warm frame does not refuse any placement either");
+    assert_eq!(warm.pixels, cold.pixels);
+}

@@ -6,6 +6,7 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::{FxArtWarnings, PlacedGrids, art_in_type_grid};
 use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
+use crate::placed_document::{Expansions, placement_sampling_mark};
 use crate::thin::Outline;
 use crate::view_items::ViewItems;
 
@@ -1138,7 +1139,11 @@ impl Renderer {
         }
         #[cfg(test)]
         PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
+        let sampling = placement_sampling_mark();
         let (outline, fallback) = with_lobe_fallback(|| group_outline(f.symbols, group, Rows::drawn(solid_dashes)).map(Arc::new));
+        if placement_sampling_mark() != sampling {
+            return outline;
+        }
         if let Some(places) = &places {
             let _ = places.outline.set((outline.clone(), fallback));
         }
@@ -1549,6 +1554,8 @@ impl Renderer {
         // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);
+        let region_start = self.placed_expanded.snapshot();
+        let region_sampling = placement_sampling_mark();
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
         // The pixel filters go by the art without its members that paint nothing.
         let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
@@ -1574,7 +1581,7 @@ impl Renderer {
                 } else if bounded && holds_view_items(f.symbols, a, undrawn) {
                     let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
                         // The frame draws none of the art: there is no image to make over it.
-                        self.draw_snapped_fx_art(ctx, (made_in, f), a, art);
+                        self.draw_after_region_measurement(region_start, region_sampling, |r| r.draw_snapped_fx_art(ctx, (made_in, f), a, art));
                         self.made_again = outer;
                         return;
                     };
@@ -1620,19 +1627,37 @@ impl Renderer {
                     part: StackPart::default(),
                 };
                 let outer_casting = std::mem::replace(&mut self.fx_casting, false);
-                self.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| {
-                    r.fx_placed = inside.clone();
-                    r.draw_snapped_fx_art(c, (made_in, fr), a, art);
-                    r.fx_placed = None;
+                self.draw_after_region_measurement(region_start, region_sampling, |r| {
+                    r.raster_fx_repeating(ctx, f, &content, &rfx, &mut |r, c, fr| {
+                        r.fx_placed = inside.clone();
+                        r.draw_snapped_fx_art(c, (made_in, fr), a, art);
+                        r.fx_placed = None;
+                    });
                 });
                 self.fx_casting = outer_casting;
                 self.keep_letters_grid(a, (f.view, f.opts.anti_alias), seen.get());
                 self.keep_member_grids(a, seen.get().map_or(f.view, |(view, _)| view));
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
+            _ => self.draw_after_region_measurement(region_start, region_sampling, |r| r.draw_snapped_fx_art(ctx, (made_in, f), a, art)),
         }
         self.made_again = outer;
+    }
+
+    /// Outlining live art, e.g. a group's child Vector Halftone, may actually
+    /// sample its placed documents. The subsequent picture repeats that same
+    /// work; preserve siblings' visits and charge the union of both draws.
+    fn draw_after_region_measurement<T>(&mut self, start: Expansions, sampling: (u64, u64), draw: impl FnOnce(&mut Self) -> T) -> T {
+        if placement_sampling_mark() == sampling {
+            drop(start);
+            return draw(self);
+        }
+        let measured = self.placed_expanded.snapshot();
+        self.placed_expanded.replay_from(&start);
+        drop(start);
+        let result = draw(self);
+        self.placed_expanded.finish_repeat(&measured);
+        result
     }
 
     /// [`Self::draw_fx_art`] in the frame `f`, the page or an image that an effect of `a` makes. For
@@ -2774,7 +2799,16 @@ impl Renderer {
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths, and that of what earlier effects painted.
         let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
-        let snapped = glows.then(|| self.letters_outline(f, content, (f.view, f.opts.anti_alias))).flatten();
+        let snapped = glows
+            .then(|| {
+                // The outline can sample live art again after its content was painted.
+                let painted = self.placed_expanded.snapshot();
+                self.placed_expanded.replay_from(&placement_start);
+                let outline = self.letters_outline(f, content, (f.view, f.opts.anti_alias));
+                self.placed_expanded.finish_repeat(&painted);
+                outline
+            })
+            .flatten();
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;
