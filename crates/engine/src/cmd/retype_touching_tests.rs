@@ -286,6 +286,7 @@ fn n_match(face: Arc<FontFace>) -> GlyphMatch {
         alts: vec![],
         alt_residuals: vec![],
         pose_residual: 0.0,
+        spread: 10.0,
     }
 }
 

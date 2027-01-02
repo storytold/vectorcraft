@@ -258,6 +258,7 @@ fn disconnected_ink_can_use_other_cuts_to_share_a_font() {
                 alts: vec![],
                 alt_residuals: vec![],
                 pose_residual: 0.0,
+                spread: 10.0,
             },
         )
     };
@@ -336,6 +337,7 @@ fn ink_of_an_outline_that_reads_as_no_lettering_is_unread() {
                 alts: vec![],
                 alt_residuals: vec![],
                 pose_residual: 0.0,
+                spread: 10.0,
             };
             (from, to, glyph)
         });

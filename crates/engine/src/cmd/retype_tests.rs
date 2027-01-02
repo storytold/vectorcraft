@@ -367,6 +367,71 @@ fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line
     lines
 }
 
+/// The texts and the tracking of the lines that Retype makes of `text`, outlined in Inter Regular at 40 points with
+/// `tracking`.
+fn retyped_in_inter(text: &str, tracking: f64) -> Vec<(String, f64)> {
+    let mut s = session();
+    let p = json!({"x": 40, "y": 100, "text": text, "size": 40, "font": "Inter", "style": "Regular"});
+    let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id, "tracking": tracking})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!(r["unmatched"], json!([]), "{text:?}: {r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    let texts = r["texts"].as_array().unwrap();
+    assert_eq!(fonts.len(), texts.len(), "{r}");
+    texts.iter().zip(fonts).map(|(t, f)| (t.as_str().unwrap().to_string(), f["tracking"].as_f64().unwrap())).collect()
+}
+
+#[test]
+fn a_hyphen_drawn_like_the_hyphen_minus_keeps_its_line_whole() {
+    // Inter draws the hyphen (U+2010) like the hyphen-minus, 0.051 em closer to the glyph before it and to the one after
+    // it, and the low quotation mark (U+201A) like the comma.
+    let rows = [
+        ("a\u{2010}b", 0.0),
+        ("a\u{2010}bc", 0.0),
+        ("\u{2010}bc", 0.0),
+        ("well\u{2010}known, and so\u{2010}so", 0.0),
+        ("end\u{2010}", 0.0),
+        ("a \u{2010} b", 0.0),
+        ("one\u{2010}two", 100.0),
+        ("no \u{201A}x\u{201A}y", 0.0),
+        // The common signs, and letter spacing of about as much as the signs differ by.
+        ("a-b", 0.0),
+        ("a-b", -50.0),
+        ("well-known, yes", -50.0),
+    ];
+    for (text, tracking) in rows {
+        assert_eq!(retyped_in_inter(text, tracking), [(text.to_string(), tracking)]);
+    }
+}
+
+#[test]
+fn letters_drawn_alike_take_the_script_of_the_letters_beside_them() {
+    for text in [
+        "\u{41C}\u{43E}\u{441}\u{43A}\u{432}\u{430}",
+        // The second word has only letters that Latin has too.
+        "\u{41C}\u{43E}\u{440}\u{435} \u{438} \u{421}\u{421}\u{421}\u{420}",
+        "\u{39A}\u{3CC}\u{3C3}\u{3BC}\u{3BF}\u{3C2}",
+        // Latin words beside a Cyrillic one, and a Greek letter that is a sign.
+        "\u{416}\u{443}\u{43A} Wolf",
+        "\u{394}T = 5",
+        "Toxic",
+    ] {
+        assert_eq!(retyped_in_inter(text, 0.0), [(text.to_string(), 0.0)]);
+    }
+}
+
+#[test]
+fn a_cyrillic_word_in_an_image_is_read_in_cyrillic() {
+    let text = "\u{41C}\u{43E}\u{441}\u{43A}\u{432}\u{430}";
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 36, "font": "Source Sans 3", "style": "Regular"}), 6.0);
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!(r["texts"], json!([text]), "{r}");
+}
+
 #[test]
 fn the_glyphs_after_one_type_cannot_draw_keep_their_tracking() {
     // Glyph `bad` of a tracked line read as another glyph of its font, as when the line's type
@@ -1218,6 +1283,7 @@ fn retry_match(face: std::sync::Arc<vectorcraft_text::FontFace>) -> vectorcraft_
         alts: vec![],
         alt_residuals: vec![],
         pose_residual: 0.0,
+        spread: 1.0,
     }
 }
 
@@ -1411,6 +1477,7 @@ fn a_closer_glyph_from_the_retry_comes_first() {
         alts: vec![],
         alt_residuals: vec![],
         pose_residual: residual,
+        spread: 1.0,
     };
     let mut parts = vec![vec![glyph('I', 0.02, 0.0)]];
     let exact = GlyphMatch { exact: true, ..glyph('d', 0.0, 2.0) };
