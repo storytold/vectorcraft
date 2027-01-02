@@ -13,7 +13,7 @@ fn png(alpha: u8) -> Vec<u8> {
 }
 
 /// A square PNG of `side` pixels of color `rgba`.
-fn png_of(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+pub(super) fn png_of(side: u32, rgba: [u8; 4]) -> Vec<u8> {
     let img = image::RgbaImage::from_pixel(side, side, image::Rgba(rgba));
     let mut out = vec![];
     {
@@ -573,10 +573,11 @@ fn outline_mode_paints_a_distorted_images_pixels_once_where_its_pieces_overlap()
 }
 
 /// A distorted image has the same pixels with each piece's layers over the piece alone as with layers over
-/// the whole picture, also in a clip group where art that blends makes the clip a clip path of each drawing.
+/// the whole picture, also in a clip group where art that blends makes the clip a clip path of each drawing,
+/// whether the edge of the clip runs through the image or around it.
 #[test]
 fn the_size_of_a_pieces_layers_changes_no_pixel_of_a_distorted_image() {
-    let drawn = |clipped: bool, outline: bool, whole: bool| {
+    let drawn = |clip: Option<Rect>, outline: bool, whole: bool| {
         let mut d = Document::new(100.0, 100.0);
         d.images.insert("pic".into(), ImageBlob::png(png_of(32, [255, 0, 0, 160])));
         d.setup.outline_images = true;
@@ -585,8 +586,8 @@ fn the_size_of_a_pieces_layers_changes_no_pixel_of_a_distorted_image() {
         let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
         // The image reaches past the picture on the left.
         art.set_image_corners([(-20.0, 3.3), (97.0, 0.0), (90.0, 95.0), (10.0, 99.5)].map(|(x, y)| Point::new(x, y))).unwrap();
-        if clipped {
-            let clip = Node::path(d.alloc_id(), craft_geom::shapes::ellipse(Rect::new(25.0, 25.0, 75.0, 75.0)), Appearance::default());
+        if let Some(area) = clip {
+            let clip = Node::path(d.alloc_id(), craft_geom::shapes::ellipse(area), Appearance::default());
             let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
             let mut blends = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(48.0, 48.0, 52.0, 52.0)), white);
             blends.blend = vectorcraft_color::BlendMode::Multiply;
@@ -598,14 +599,16 @@ fn the_size_of_a_pieces_layers_changes_no_pixel_of_a_distorted_image() {
         let options = RenderOptions { outline, background: None, ..Default::default() };
         let image = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &options);
         crate::group::WHOLE_LAYERS.set(false);
-        assert!(image.pixel(40, 40)[3] > 100, "clipped {clipped}, outline {outline}: the image is drawn");
+        assert!(image.pixel(40, 40)[3] > 100, "clip {clip:?}, outline {outline}: the image is drawn");
         image
     };
-    for (clipped, outline) in [(false, false), (false, true), (true, false), (true, true)] {
-        let (bounded, whole) = (drawn(clipped, outline, false), drawn(clipped, outline, true));
-        let differs = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).find(|&(x, y)| bounded.pixel(x, y) != whole.pixel(x, y));
-        let shown = differs.map(|(x, y)| (x, y, bounded.pixel(x, y), whole.pixel(x, y)));
-        assert_eq!(shown, None, "clipped {clipped}, outline {outline}: the first pixel that differs");
+    for clip in [None, Some(Rect::new(25.0, 25.0, 75.0, 75.0)), Some(Rect::new(-200.0, -200.0, 300.0, 300.0))] {
+        for outline in [false, true] {
+            let (bounded, whole) = (drawn(clip, outline, false), drawn(clip, outline, true));
+            let differs = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).find(|&(x, y)| bounded.pixel(x, y) != whole.pixel(x, y));
+            let shown = differs.map(|(x, y)| (x, y, bounded.pixel(x, y), whole.pixel(x, y)));
+            assert_eq!(shown, None, "clip {clip:?}, outline {outline}: the first pixel that differs");
+        }
     }
 }
 

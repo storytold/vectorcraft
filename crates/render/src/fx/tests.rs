@@ -347,6 +347,26 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     assert_eq!(small(Rect::new(0.0, 0.0, 100.0, 100.0), f64::NAN).map(|r| r.4), Some(1.0));
 }
 
+/// A filter scales a blur by the mean of the largest and the smallest stretch of its view, also in a turned or mirrored
+/// view.
+#[test]
+fn a_blur_in_pixels_follows_the_mean_stretch_of_the_view() {
+    let (turned, uneven) = (craft_geom::rotate_deg(30.0), Affine::scale_non_uniform(9.0, 1.0));
+    for (view, pixels) in [
+        (Affine::IDENTITY, 4.0),
+        (Affine::scale(3.0), 12.0),
+        (turned * Affine::scale(0.5), 2.0),
+        (Affine::scale_non_uniform(-2.0, 2.0), 8.0),
+        (uneven, 20.0),
+        (turned * uneven * craft_geom::rotate_deg(-70.0), 20.0),
+        // The view flattens the art to a line.
+        (Affine::scale_non_uniform(2.0, 0.0), 4.0),
+    ] {
+        let blur = super::raster::filter_blur(4.0, view);
+        assert!((blur - pixels).abs() < 1e-9, "{view:?}: {blur} pixels");
+    }
+}
+
 /// The tiles of a picture draw an effect at one scale, also those that hold only an edge of it and
 /// so fewer of its pixels, and on one grid: else the art would change sharpness or step where the
 /// tiles meet.
