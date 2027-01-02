@@ -8,7 +8,7 @@
 //! The rule reads the functions of the test's file that read an access list with one of [`READS`] and return
 //! it, which is anything but nothing or a `bool`. It reports an assertion that compares what one of them
 //! returns, also through locals, when neither the test nor that function has protected a file before it read the
-//! list: with one of [`PROTECTS`], or with a function of the file that has one. A protection counts when it runs:
+//! list: with one of [`PROTECTS`], or with a function of the file that does so. A protection counts when it runs:
 //! one under a condition counts when each branch that goes on has one, one in a loop counts when the loop goes over
 //! at least one item that is written out, and one in a named closure counts where the closure is called. One that a
 //! `break`, a `continue` or an early `return` of its function can pass by does not count. Code that a `cfg` or an
@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use super::flow::{Callable, Span, bare, callables, is_declared, plain_let};
-use super::loops::{Loop, is_word, label, loops};
+use super::loops::{Loop, is_word, label, label_before, labeled_blocks, loops};
 use super::os_paths::{Branches, cfg_branches, closure_bodies, grouping_paren, listed_items, return_operand_end};
 use super::short_limit::arms;
 use super::{
@@ -90,16 +90,16 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let all = callables(m);
     let functions = all.iter().filter(|own| own.scope.is_none()).map(|own| own.body);
     let bodies = functions.chain(closure_bodies(m, 0)).collect();
-    let code = Code { file, all, bodies, loops: loops(m), branches };
+    let code = Code { file, all, bodies, loops: loops(m), blocks: labeled_blocks(m), branches };
     let known = &code.branches.taken;
     let is_helper =
         |own: &&Callable| own.scope.is_none() && in_regions(&file.regions, own.body.0) && !file.tests.iter().any(|test| test.open == own.body.0);
     let helpers: Vec<&Callable> = code.all.iter().filter(is_helper).collect();
-    let named = |is: &dyn Fn(&Callable) -> bool| helpers.iter().filter(|own| is(own)).map(|own| own.name.as_str()).collect::<BTreeSet<_>>();
-    let protecting = named(&|own| code.protects(own.body, &code.marks(own.body, PROTECTS)));
-    let protections = |span: Span| [code.marks(span, PROTECTS), calls_of(m, span, &protecting)].concat();
+    let protecting = code.protecting(&helpers);
+    let protections = |span: Span| code.protections(span, &protecting);
     // A function that protects the file before it reads the list that it returns gives a protected one.
-    let readers = named(&|own| gives_text(m, own) && code.returns_open_list(own.body, &protections(own.body)));
+    let gives_open_list = |own: &&&Callable| gives_text(m, own) && code.returns_open_list(own.body, &protections(own.body));
+    let readers: BTreeSet<&str> = helpers.iter().filter(gives_open_list).map(|own| own.name.as_str()).collect();
     let mut hits = vec![];
     for test in &file.tests {
         let mut reads = calls_of(m, (test.open, test.close), &readers);
@@ -136,6 +136,8 @@ struct Code<'a> {
     /// The bodies of the functions and of the closures, also of those without a name.
     bodies: Vec<Span>,
     loops: Vec<Loop>,
+    /// The blocks with a label, which a `break` with that label leaves.
+    blocks: Vec<Span>,
     branches: Branches,
 }
 
@@ -146,6 +148,25 @@ impl Code<'_> {
         // The text of a comment is not in the normalized source.
         let is_code = |at: usize, name: &str| self.file.src_norm((from, at + name.len())).ends_with(name);
         (from..to).filter(|&at| names.iter().any(|name| is_name(at, name) && is_code(at, name))).collect()
+    }
+
+    /// Where the code in the span has one of [`PROTECTS`] or calls one of the functions `protecting`.
+    fn protections(&self, span: Span, protecting: &BTreeSet<&str>) -> Vec<usize> {
+        [self.marks(span, PROTECTS), calls_of(&self.file.m, span, protecting)].concat()
+    }
+
+    /// The names of those of `helpers` that protect the file on each way through them, also by a call of another one
+    /// of them.
+    fn protecting<'h>(&self, helpers: &[&'h Callable]) -> BTreeSet<&'h str> {
+        let mut found: BTreeSet<&'h str> = BTreeSet::new();
+        loop {
+            let is_new = |own: &&&Callable| !found.contains(own.name.as_str()) && self.protects(own.body, &self.protections(own.body, &found));
+            let more: Vec<&'h str> = helpers.iter().filter(is_new).map(|own| own.name.as_str()).collect();
+            if more.is_empty() {
+                return found;
+            }
+            found.extend(more);
+        }
     }
 
     /// Whether one of the protections at `marks` runs for sure after `from` and before `until`.
@@ -165,22 +186,26 @@ impl Code<'_> {
         self.exits(body).into_iter().map(|(_, end)| end).chain([end]).all(|end| self.is_protected(marks, body.0, end))
     }
 
-    /// The body of the loop, of the closure or of the function that the word of [`LEAVES`] at `at` leaves.
+    /// The body of the loop, of the block with a label, of the closure or of the function that the word of [`LEAVES`]
+    /// at `at` leaves.
     fn left_by(&self, at: usize) -> Span {
         let m = &self.file.m;
         if let Some(word) = LOOP_EXITS.iter().find(|word| is_word(m, at, word)) {
             let name = label(m, skip_ws(m, at + word.len()));
-            let mut around = self.loops.iter().filter(|own| own.open < at && at < own.close);
-            if let Some(own) = around.rfind(|own| name.is_none_or(|name| own.label(m) == Some(name))) {
-                return (own.open, own.close);
+            let loops = self.loops.iter().filter(|own| name.is_none_or(|name| own.label(m) == Some(name))).map(|own| (own.open, own.close));
+            // A `break` without a label leaves the loop around such a block.
+            let blocks = self.blocks.iter().copied().filter(|&(open, _)| label_before(m, open) == name);
+            let around = loops.chain(blocks).filter(|&(open, close)| open < at && at < close);
+            if let Some(left) = around.max_by_key(|&(open, _)| open) {
+                return left;
             }
         }
         let around = self.bodies.iter().copied().filter(|&(from, to)| from <= at && at <= to);
         around.max_by_key(|&(from, _)| from).unwrap_or((0, m.len()))
     }
 
-    /// Each `break`, `continue` and `return` that leaves the loop, the closure or the function with the body, with
-    /// its value. A `continue` does not leave a `loop`, which only starts its next pass.
+    /// Each `break`, `continue` and `return` that leaves the loop, the block with a label, the closure or the function
+    /// with the body, with its value. A `continue` does not leave a `loop`, which only starts its next pass.
     fn exits(&self, body: Span) -> Vec<Span> {
         let m = &self.file.m;
         let goes_on = self.loops.iter().any(|own| own.open == body.0 && is_word(m, own.start, b"loop"));
@@ -190,10 +215,10 @@ impl Code<'_> {
         leaves.map(|at| (at, return_operand_end(m, at).min(body.1))).collect()
     }
 
-    /// Whether a loop or a closure around `at` that ends before `until` can be left before the code at `at` and
-    /// each of `marks` runs.
+    /// Whether a loop, a block with a label or a closure around `at` that ends before `until` can be left before the
+    /// code at `at` and each of `marks` runs.
     fn is_skipped(&self, marks: &[usize], at: usize, until: usize) -> bool {
-        let bodies = self.loops.iter().map(|own| (own.open, own.close)).chain(self.bodies.iter().copied());
+        let bodies = self.loops.iter().map(|own| (own.open, own.close)).chain(self.blocks.iter().chain(&self.bodies).copied());
         let ended = bodies.filter(|&(from, to)| from <= at && at <= to && to < until);
         let is_run = |end: usize| marks.iter().chain([&at]).any(|&mark| mark < end && self.runs_before(marks, mark, end));
         ended.flat_map(|body| self.exits(body)).any(|(_, end)| !is_run(end))
@@ -204,7 +229,10 @@ impl Code<'_> {
     fn returns_open_list(&self, body: Span, protections: &[usize]) -> bool {
         let m = &self.file.m;
         let (reads, known) = (self.marks(body, READS), &self.branches.taken);
-        let results: Vec<Span> = self.exits(body).into_iter().chain([block_tail(m, body.0, body.1 + 1)]).collect();
+        // The value of a `break` out of a block with a label can be the result too.
+        let blocks = self.blocks.iter().filter(|&&(open, close)| body.0 < open && close < body.1);
+        let values = blocks.flat_map(|&block| self.exits(block));
+        let results: Vec<Span> = self.exits(body).into_iter().chain(values).chain([block_tail(m, body.0, body.1 + 1)]).collect();
         let lists = lists(m, body, &reads, known);
         let used = |&span: &Span| {
             let through = lists.iter().flat_map(move |&list| list_uses(m, list, span, known).map(move |at| read_at(m, list, at)));
@@ -254,7 +282,7 @@ impl Code<'_> {
 
     /// Whether the code at `at` runs before the code at `until` under no condition. Under one, each of the other
     /// branches has to have one of `marks` or to leave the code. The same holds for the code before each exit of a
-    /// loop or a closure that ends between the two.
+    /// loop, a block with a label or a closure that ends between the two.
     fn runs_before(&self, marks: &[usize], mut at: usize, until: usize) -> bool {
         let m = &self.file.m;
         if in_sibling_arm(m, 0, at, until, false) || self.is_skipped(marks, at, until) {
@@ -729,6 +757,9 @@ mod tests {
             (format!("(make_private(file), text({read})).1"), 0),
             // The `return` of a closure gives nothing back from the function.
             (format!("let old = || {{ return text({read}); }}; keep(old()); {protect} text({read})"), 0),
+            // A `break` gives the value of a block with a label.
+            (format!("let out = 'shown: {{ if on {{ break 'shown text({read}); }} {protect} text({read}) }}; out"), 1),
+            (format!("{protect} let out = 'shown: {{ if on {{ break 'shown text({read}); }} text({read}) }}; out"), 0),
             ("text(Command::new(\"icacls\").arg(file).args([\"/inheritance:r\"]).output().unwrap())".to_owned(), 0),
             ("text(Command::new(\"powershell\").args([\"(Get-Acl .).Sddl\", \"D:P\"]).output().unwrap())".to_owned(), 0),
         ] {
@@ -751,8 +782,13 @@ mod tests {
             ("make_private(file); if on { return; }", 0),
             ("if on { make_private(file); return; } make_private(file);", 0),
             ("let size = |on: bool| { if on { return 3; } 4 }; keep(size(on)); make_private(file);", 0),
+            // `shut` calls a function that protects the file, and a function that only calls itself protects nothing.
+            ("shut(file);", 0),
+            ("if on { shut(file); } else { make_private(file); }", 0),
+            ("if on { shut(file); }", 1),
+            ("lock(file, on);", 1),
         ] {
-            let helper = format!("    fn lock(file: &Path, on: bool) {{ {body} }}\n");
+            let helper = format!("    fn lock(file: &Path, on: bool) {{ {body} }}\n    fn shut(file: &Path) {{ make_private(file); }}\n");
             let src = with_test("        lock(&path, false);\n        assert_eq!(access(&path), before);");
             let hits = hits_under(&src.replace("\n    #[test]", &format!("\n{helper}    #[test]")), &[]);
             assert_eq!(hits.len(), count, "{body}: {hits:?}");
@@ -778,6 +814,15 @@ mod tests {
             ("let protect = |on: bool| if on { return } else { make_private(&path) }; protect(true);", 1),
             ("for _ in [0; 0] { make_private(&path); }", 1),
             ("for _ in [0; 2] { make_private(&path); }", 0),
+            ("for _ in &mut [()] { make_private(&path); }", 0),
+            // A `break` with the label of a block leaves that block, and one without a label leaves the loop.
+            ("'setup: { if skip { break 'setup; } make_private(&path); }", 1),
+            ("'setup: { for name in names { if skip { break 'setup; } } make_private(&path); }", 1),
+            ("'setup: { for name in names { if skip { break; } } make_private(&path); }", 0),
+            ("'setup: { 'name: { if skip { break 'name; } } make_private(&path); }", 0),
+            ("'setup: { make_private(&path); if skip { break 'setup; } }", 0),
+            ("'setup: { if skip { make_private(&path); break 'setup; } make_private(&path); }", 0),
+            ("if on { make_private(&path); } else { 'name: { break 'name; } }", 1),
             // A `return` or a `panic!` in a closure does not leave the branch that the closure is in.
             ("if on { make_private(&path); } else { let done = || { return; }; done(); }", 1),
             ("if on { make_private(&path); } else { let size = of(3).unwrap_or_else(|| panic!(\"no size\")); keep(size); }", 1),

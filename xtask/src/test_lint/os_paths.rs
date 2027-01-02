@@ -661,11 +661,12 @@ impl Source<'_> {
             };
             is_changed || m[..at].trim_ascii_end().ends_with(b"&mut")
         };
-        // Not a field of the name, nor a local of a function in the body.
+        // Not a field of the name, nor a local of a function in the body. The body can be that of a closure.
+        let around = self.function(local.body.0 + 1);
         let is_own = |&at: &usize| {
             let head = m[..at].trim_ascii_end();
             let is_field = head.ends_with(b".") && !head.ends_with(b"..");
-            !is_field && self.function(at).is_some_and(|(_, open, _)| open == local.body.0) && !self.is_shadowed(local, at)
+            !is_field && self.function(at) == around && !self.is_shadowed(local, at)
         };
         let changes = words(m, name, local.from, until).into_iter().filter(is_change).filter(is_own);
         changes.flat_map(|at| self.runs_until(at, until, local.decl, &mut BTreeSet::new())).collect()
@@ -722,7 +723,9 @@ impl Source<'_> {
         let items = declarations.filter_map(|(start, after)| {
             let (from, to) = name_at(m, after);
             let colon = skip_ws(m, to);
-            if !is_constant(&m[from..to]) || m.get(colon) != Some(&b':') || !self.active(start) {
+            // The `const N: usize` of a generic parameter has no value of its own.
+            let is_parameter = matches!(m[..start].trim_ascii_end().last(), Some(b'<' | b','));
+            if is_parameter || !is_constant(&m[from..to]) || m.get(colon) != Some(&b':') || !self.active(start) {
                 return None;
             }
             let eq = let_pattern_end(m, colon + 1);
@@ -2002,9 +2005,9 @@ fn format_argument(m: &[u8], from: usize, to: usize) -> (&[u8], usize, usize) {
     if start < end && is_assignment(&m[..to], eq) { (&m[start..end], eq + 1, to) } else { (b"", from, to) }
 }
 
-/// Whether `name` is written as the name of a constant.
+/// Whether `name` is written as the name of a constant, as `STEM` or `N`.
 fn is_constant(name: &[u8]) -> bool {
-    name.len() > 1 && name[0].is_ascii_uppercase() && !name.iter().any(u8::is_ascii_lowercase)
+    name.first().is_some_and(u8::is_ascii_uppercase) && !name.iter().any(u8::is_ascii_lowercase)
 }
 
 /// What `locals[own]` is at `at`. After the branches of an `if` or a `match`, that includes what a `push` in
@@ -2236,14 +2239,18 @@ mod tests {
         ] {
             assert_eq!(in_test(&format!("let p = root.join({name});\n    {compared}")), [], "{name}");
         }
-        let constant = |text: &str| {
-            hits_in(
-                "crates/x/src/tests.rs",
-                &format!("const PLACE: &str = \"{text}\";\n#[test]\nfn t() {{\n    assert_eq!(shown, root.join(PLACE).to_string_lossy());\n}}\n"),
-            )
-        };
-        assert_eq!(constant("sub/a.png"), [(4, "path-text")]);
-        assert_eq!(constant("a.png"), []);
+        for (name, value) in [("PLACE", "PLACE"), ("N", "N"), ("N", "format!(\"{N}.bak\")")] {
+            let constant = |text: &str| {
+                let test = format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({value}).to_string_lossy());\n}}\n");
+                hits_in("crates/x/src/tests.rs", &format!("const {name}: &str = \"{text}\";\n{test}"))
+            };
+            assert_eq!(constant("sub/a.png"), [(4, "path-text")], "{value}");
+            assert_eq!(constant("a.png"), [], "{value}");
+        }
+        // A generic parameter of the name does not take the value of the item after its function.
+        let generic = "const N: &str = \"a.svg\";\nfn of<const N: usize>(row: [u8; N]) {}\nstatic OTHER: &str = \"sub/a.svg\";\n";
+        let test = "#[test]\nfn t() {\n    assert_eq!(shown, root.join(N).to_string_lossy());\n}\n";
+        assert_eq!(hits_in("crates/x/src/tests.rs", &format!("{generic}{test}")), []);
         for (value, hits) in [
             ("if cfg!(windows) { \"a\" } else { \"sub/a\" }", vec![]),
             ("if cfg!(windows) { \"sub/a\" } else { \"a\" }", vec![(4, "path-text")]),
@@ -2605,6 +2612,19 @@ use nested::STEM;
             ("reply.actual.reverse();", vec![]),
         ] {
             let changed = format!("let mut actual = {same};\n    {change}\n    assert_eq!(actual, {other});");
+            assert_eq!(in_test(&changed), hits, "{change}");
+        }
+        // The list is a local of a closure, which returns it.
+        for (change, hits) in [
+            ("actual.reverse();", vec![(8, "path-text")]),
+            ("actual[1] = portable_path(&s);", vec![(8, "path-text")]),
+            ("keep(&actual);", vec![]),
+            ("if cfg!(unix) { actual.reverse(); }", vec![]),
+            ("{ let mut actual = names(); actual.reverse(); }", vec![]),
+            ("fn turn(actual: &mut [String]) { actual.reverse(); }", vec![]),
+        ] {
+            let list = format!("let mut actual = {same};\n        {change}\n        actual");
+            let changed = format!("let got = Some(p).map(|p| {{\n        {list}\n    }});\n    assert_eq!(got, Some({other}));");
             assert_eq!(in_test(&changed), hits, "{change}");
         }
         let turned = format!("let actual: Vec<_> = {same}.into_iter().rev().collect();\n    assert_eq!(actual, {other});");
