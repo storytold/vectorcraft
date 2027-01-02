@@ -48,10 +48,9 @@ jobs:
       # on the runner's swap file.
       host-build: true
       # Cargo runs four compiles at a time (the shared workflow's build-jobs). The wrapper runs
-      # each compile of vectorcraft-engine, the vectorcraft-engine-tests crates,
-      # vectorcraft-ui-egui and the vectorcraft-ui-egui-tests crates alone: one of their unit-test
-      # compiles takes up to 14 GB of the runner's 16 GB. Such a compile builds its codegen units on
-      # all four job slots.
+      # each compile only while the memory it reserves is free: 14 GiB of the runner's 16 GB are shared,
+      # most compiles reserve 3 GiB, and the unit tests of vectorcraft-ui-egui reserve all 14. A
+      # compile that waits returns its job slot, so the running ones can build on more threads.
       # The test step passes the same --config, so it reuses the build. With --no-fail-fast, the
       # nightly, release and manual runs go on after a failed test and list every failure; a pull
       # request's run stops at the first one.

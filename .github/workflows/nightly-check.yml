@@ -7,9 +7,9 @@ name: Nightly check
 on:
   push:
     branches: [main, release]
-    paths: [".github/workflows/nightly*.yml", "packaging/**", "apps/vectorcraft/**", "crates/ui-egui/src/os_window.rs"]
+    paths: [".github/workflows/nightly*.yml", "packaging/**", "apps/vectorcraft/**", "crates/ui-egui/src/os_window.rs", "xtask/src/rustc_lock.rs"]
   pull_request:
-    paths: [".github/workflows/nightly*.yml", "packaging/**", "apps/vectorcraft/**", "crates/ui-egui/src/os_window.rs"]
+    paths: [".github/workflows/nightly*.yml", "packaging/**", "apps/vectorcraft/**", "crates/ui-egui/src/os_window.rs", "xtask/src/rustc_lock.rs"]
   workflow_dispatch:
 
 permissions:

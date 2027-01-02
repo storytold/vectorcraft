@@ -104,11 +104,11 @@ class ArchivePolicy(unittest.TestCase):
         first, second = self.stage / "OFL-Font.txt", self.stage / "OFL-font.txt"
         if first.samefile(second):
             # This volume ignores case, so the two names are one notice: there is no collision to
-            # refuse, and the archive carries that one.
+            # refuse, and the archive carries that one. It keeps the name of the first write.
             ARCHIVE.linux_archive(self.stage, self.output)
             with tarfile.open(self.output) as archive:
                 names = [member.name for member in archive]
-            self.assertEqual([name for name in names if name.lower() == "ofl-font.txt"], ["OFL-font.txt"])
+            self.assertEqual([name for name in names if name.lower() == "ofl-font.txt"], ["OFL-Font.txt"])
             return
         with self.assertRaisesRegex(ValueError, "case-colliding"):
             ARCHIVE.linux_archive(self.stage, self.output)

@@ -322,7 +322,9 @@ mod tests {
     }
 
     /// What the command prints after the SIGTERM still counts. The limit of `timeout` is a SIGALRM to
-    /// itself, which the command sends once it is ready.
+    /// itself, which the command sends once both are ready: a `timeout` that gets it before its fork has
+    /// returned exits without ending the command. It sleeps (state S) only after that. A command that
+    /// cannot read the state ends with an error.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_command_is_ended_at_the_limit_and_its_last_lines_are_read() {
@@ -333,7 +335,8 @@ mod tests {
             c
         };
         let summary = "echo 'Summary [ 1.0s] 2/9 tests run: 2 passed, 0 skipped' >&2";
-        let script = format!("trap \"{summary}; exit 100\" TERM; kill -ALRM $PPID; while :; do :; done");
+        let sleeps = "until read _ _ state _ < /proc/$PPID/stat || exit 3; [ \"$state\" = S ]; do :; done";
+        let script = format!("trap \"{summary}; exit 100\" TERM; {sleeps}; kill -ALRM $PPID; while :; do :; done");
         let ended = run(sh(&script), "waits", limit, Stop::Command).unwrap();
         let expected = Summary { passed: 2, ran: 2, of: 9, ..Summary::default() };
         assert_eq!(ended, Some(Seen { summary: Some(expected), ..Seen::default() }));

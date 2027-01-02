@@ -18,6 +18,10 @@
 //! Cargo gives each compile it starts one job token, and rustc builds codegen units on several
 //! threads only with further tokens. A compile that waits here returns its token until it starts
 //! ([`JobServer`]): Cargo can start another compile with it, or a running rustc another thread.
+//!
+//! `packaging/freebsd/rustc-wrapper.py` does the same for the FreeBSD build, with a copy of [`LIMIT`],
+//! [`DEFAULT`], [`TEST_CRATE`] and [`LARGE`]. `packaging/freebsd/rustc-wrapper-tests.py` fails when the
+//! numbers of the two files differ.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
