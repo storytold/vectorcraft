@@ -180,11 +180,14 @@ impl Code<'_> {
     }
 
     /// Each `break`, `continue` and `return` that leaves the loop, the closure or the function with the body, with
-    /// its value.
+    /// its value. A `continue` does not leave a `loop`, which only starts its next pass.
     fn exits(&self, body: Span) -> Vec<Span> {
         let m = &self.file.m;
+        let goes_on = self.loops.iter().any(|own| own.open == body.0 && is_word(m, own.start, b"loop"));
         let found = LOOP_EXITS.iter().copied().chain([&b"return"[..]]).flat_map(|word| words(m, word, body.0, body.1));
-        found.filter(|&at| self.left_by(at).1 == body.1).map(|at| (at, return_operand_end(m, at))).collect()
+        let leaves = found.filter(|&at| self.left_by(at).1 == body.1 && !(goes_on && is_word(m, at, b"continue")));
+        // The value in a closure without braces ends with the body, also when a `;` comes only after it.
+        leaves.map(|at| (at, return_operand_end(m, at).min(body.1))).collect()
     }
 
     /// Whether a loop or a closure around `at` that ends before `until` can be left before the code at `at` and
@@ -770,6 +773,9 @@ mod tests {
             ("'files: for file in [&path] { for name in [1] { if skip { continue 'files; } } make_private(file); }", 1),
             ("loop { if ready() { break; } make_private(&path); }", 1),
             ("loop { make_private(&path); if ready() { break; } }", 0),
+            ("loop { if !ready() { continue; } make_private(&path); break; }", 0),
+            ("let protect = || return make_private(&path); protect();", 0),
+            ("let protect = |on: bool| if on { return } else { make_private(&path) }; protect(true);", 1),
             ("for _ in [0; 0] { make_private(&path); }", 1),
             ("for _ in [0; 2] { make_private(&path); }", 0),
             // A `return` or a `panic!` in a closure does not leave the branch that the closure is in.
