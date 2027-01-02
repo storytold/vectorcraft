@@ -40,12 +40,15 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
-/// In the document that PostScript separations flatten, the group for a placed document inside a placed
-/// file has its Pathfinder effect only with a 3D effect, whose faces it combines.
+/// The document that PostScript separations flatten holds the art of a placed file with its effects applied:
+/// the Pathfinder effect of a placed document in that file combines the faces of its 3D effect. When the
+/// file's art with its effects has more objects than an export makes, the effects stay live, and the group
+/// for the placed document has its Pathfinder effect only with a 3D effect.
 #[test]
 fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     use crate::cmd::printadvanced::{PreparedNotes, separation_source};
     use crate::tests_links::{Folder, place, save, session};
+    use vectorcraft_doc::live::{MAX_GENERATED, with_max_generated};
 
     const EXTRUDE: &str = "threeD.extrude";
     const ADD: &str = "pathfinder.add";
@@ -54,8 +57,9 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
     save(&mut s, &inner);
-    let cases: [(&[&str], &[&str]); _] = [(&[EXTRUDE, ADD], &[EXTRUDE, ADD]), (&[ADD], &[])];
-    for (i, (effects, kept)) in cases.into_iter().enumerate() {
+    // The effects, those that stay live past the limit, and the paths of the art with its effects applied.
+    let cases: [(&[&str], &[&str], usize); _] = [(&[EXTRUDE], &[EXTRUDE], 3), (&[EXTRUDE, ADD], &[EXTRUDE, ADD], 1), (&[ADD], &[], 1)];
+    for (i, (effects, kept, paths)) in cases.into_iter().enumerate() {
         let mut s = session();
         let id = place(&mut s, &inner);
         s.edit("test", |d, _| {
@@ -69,16 +73,23 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
         let mut s = session();
         place(&mut s, &outer);
         let set = settings(json!({"output": {"mode": "separations"}}));
-        let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
-        assert!(!source.has_placed(), "{effects:?}");
-        let mut found: Vec<Vec<String>> = vec![];
-        source.walk(|n| {
-            if !n.appearance.effects.is_empty() {
-                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
-            }
-        });
+        // The live effects and the number of paths of the document with at most `limit` generated objects.
+        let separated = |limit| {
+            let options = crate::cmd::flatten::FlattenOptions::default();
+            let source = with_max_generated(limit, || separation_source(doc(&s), &set, &options, &mut PreparedNotes::default())).unwrap();
+            assert!(!source.has_placed(), "{effects:?}");
+            let (mut live, mut paths): (Vec<Vec<String>>, usize) = (vec![], 0);
+            source.walk(|n| {
+                if !n.appearance.effects.is_empty() {
+                    live.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
+                }
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            });
+            (live, paths)
+        };
+        assert_eq!(separated(MAX_GENERATED), (vec![], paths), "{effects:?}");
         let want: Vec<&[&str]> = if kept.is_empty() { vec![] } else { vec![kept] };
-        assert_eq!(found, want, "{effects:?}");
+        assert_eq!(separated(2).0, want, "{effects:?} past the limit");
     }
 }
 

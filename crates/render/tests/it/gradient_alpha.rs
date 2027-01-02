@@ -8,13 +8,23 @@ use vectorcraft_doc::{Appearance, Document};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_view};
 
-/// A 100 pt square filled with `gradient` on `geom`.
-fn filled(gradient: &Gradient, geom: GradientGeom) -> Document {
+/// `gradient` on `geom`.
+fn placed(gradient: &Gradient, geom: GradientGeom) -> Paint {
     let mut gp = GradientPaint::new(gradient.clone());
     gp.geom = Some(geom);
+    Paint::Gradient(Box::new(gp))
+}
+
+/// A 100 pt square with the look `appearance`.
+fn square(appearance: Appearance) -> Document {
     let mut b = DocBuilder::new(100.0, 100.0);
-    b.path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 0.0), |_| {});
+    b.path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), appearance, |_| {});
     b.build()
+}
+
+/// A 100 pt square filled with `gradient` on `geom`.
+fn filled(gradient: &Gradient, geom: GradientGeom) -> Document {
+    square(Appearance::basic(placed(gradient, geom), Paint::None, 0.0))
 }
 
 fn stop(offset: f32, color: Color, opacity: f32, midpoint: f32) -> GradientStop {
@@ -53,6 +63,29 @@ fn transparent_stops_blend_colour_and_opacity_apart() {
         ] {
             let gradient = Gradient::new(kind, stops.clone());
             assert_follows_model(&render_view(&filled(&gradient, geom), 100, 100), &gradient, &geom);
+        }
+    }
+}
+
+/// Fills and strokes follow the model too when a stop lies before the one that comes first in the list, or past
+/// the end of the gradient.
+#[test]
+fn stops_out_of_order_or_past_the_end_follow_the_model() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let lists = [
+        vec![stop(0.0, Color::WHITE, 1.0, 0.5), stop(1.0, blue, 1.0, 0.5), stop(0.5, Color::BLACK, 1.0, 0.5)],
+        vec![stop(0.25, Color::WHITE, 1.0, 0.5), stop(1.25, red, 1.0, 0.5)],
+    ];
+    let (center, end) = (Point::new(50.0, 50.0), Point::new(100.0, 50.0));
+    for stops in lists {
+        for (kind, start) in [(GradientKind::Linear, Point::new(0.0, 50.0)), (GradientKind::Radial, center)] {
+            let gradient = Gradient::new(kind, stops.clone());
+            let geom = GradientGeom { start, end, aspect: 1.0, focal: None };
+            // The stroke covers the square from its edges to its center.
+            let stroked = square(Appearance::basic(Paint::None, placed(&gradient, geom), 100.0));
+            for d in [filled(&gradient, geom), stroked] {
+                assert_follows_model(&render_view(&d, 100, 100), &gradient, &geom);
+            }
         }
     }
 }
