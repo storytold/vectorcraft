@@ -11166,18 +11166,7 @@ swatch	Bright Violet	밝은 청보라
 @msg	Pasted with {n} notes: {first}	붙여넣었습니다(참고 {n}건): {first}
 	2up	2개 나란히
 	4up	4개 나란히
-	[1P-High View]	[1점 투시-높은 시점]
-	[1P-Low View]	[1점 투시-낮은 시점]
-	[1P-Normal View]	[1점 투시-일반 시점]
-	[2P-High View]	[2점 투시-높은 시점]
-	[2P-Low View]	[2점 투시-낮은 시점]
-	[2P-Normal View]	[2점 투시-일반 시점]
-	[3P-Low View]	[3점 투시-낮은 시점]
-	[3P-Normal View]	[3점 투시-일반 시점]
-	Automation	자동화
 	Distance:	거리:
-	Essentials	필수
-	Essentials Classic	필수(클래식)
 	First Baseline	첫 번째 기준선
 @msg	give corners of the path: anchors between two straight sides	패스의 모퉁이를 지정하세요: 두 직선 변 사이의 앵커 포인트여야 합니다
 	Grey	회색
@@ -11189,13 +11178,10 @@ swatch	Bright Violet	밝은 청보라
 	Opacity: 50% Multiply	불투명도: 50% 곱하기
 	Opacity: Default	불투명도: 기본값
 	Points:	꼭짓점 수:
-	Printing and Proofing	인쇄 및 교정
 	Rectangle: Sunshine	사각형: 햇살
 effect	Regular	보통
 	Saving Poster.vectorcraft	Poster.vectorcraft 저장 중
 @msg	this kind of brush has no options dialog yet	이 종류의 브러시에는 아직 옵션 대화 상자가 없습니다
-	Tracing	추적
-	Typography	타이포그래피
 	Variation	변화
 @msg	`method` must be classic or perceptual	`method`는 classic 또는 perceptual이어야 합니다
 @msg	its editing data is for a different page	편집 데이터가 다른 페이지용입니다
@@ -11699,7 +11685,6 @@ font-script	Japanese	일본어
 @msg	through must be an array of at most 4096 edge ids	through는 가장자리 id를 최대 4096개까지 담은 배열이어야 합니다
 @msg	through: {id} is not an edge of {g}, or is given twice	through: {id}은(는) {g}의 가장자리가 아니거나 두 번 지정되었습니다
 	Tool Icons	도구 아이콘
-	Touch	터치
 	Trailing Zeros	뒷자리 0
 	Transparency Grid Preview	투명도 격자 미리 보기
 	Trim Inner Stroke Lobes on Tight Curves	급한 곡선에서 선 안쪽 돌출부 다듬기
@@ -11755,9 +11740,6 @@ font-script	Japanese	일본어
 @msg	{var_key} must be at most {most}	{var_key}은(는) {most} 이하여야 합니다
 @msg	{why} (the {_1} role's swatch; addon.packaging.setRoleSwatch picks another)	{why}({_1} 역할의 견본입니다. 다른 견본은 addon.packaging.setRoleSwatch로 고르세요)
 @msg	{w} × {h} pixels take {rgba} bytes as RGBA	{w} × {h}픽셀은 RGBA로 {rgba}바이트를 차지합니다
-	Layout	레이아웃
-	Painting	페인팅
-	Web	웹
 	Pixel	픽셀
 	Length:	길이:
 @msg	Printing {title}	{title} 인쇄 중
