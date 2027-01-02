@@ -431,9 +431,9 @@ fn a_frame_does_not_wait_for_the_heartbeat() {
     assert_eq!(copies(&store.memory), 1, "{}", app.ui.status);
 }
 
-/// The copies made when the app closes without a question, or an installer asks it to close, hold the SVG Source draft, also
-/// of a document without other changes that is not in front. A draft that is not valid leaves the copy of the document's
-/// other changes.
+/// The copies made when the app closes without a question, an installer asks it to close, or a printer's settings are about
+/// to hold it, have the SVG Source draft in them, also of a document without other changes that is not in front. A draft that
+/// is not valid leaves the copy of the document's other changes.
 #[test]
 fn copies_made_without_a_question_hold_the_svg_source_draft() {
     for (how, valid, edited) in [
@@ -444,6 +444,9 @@ fn copies_made_without_a_question_hold_the_svg_source_draft() {
         ("an installer asks", true, true),
         ("an installer asks", true, false),
         ("an installer asks", false, true),
+        ("a printer's settings open", true, true),
+        ("a printer's settings open", true, false),
+        ("a printer's settings open", false, true),
     ] {
         let case = format!("{how}, valid: {valid}, edited: {edited}");
         let gate = Gate::default();
@@ -464,13 +467,14 @@ fn copies_made_without_a_question_hold_the_svg_source_draft() {
         match how {
             "the session ends" => app.session_ends(true),
             "an installer asks" => app.session_ends(false),
+            "a printer's settings open" => crate::unsaved::keep_and_go_on(&mut app),
             _ => app.close_without_questions(),
         }
         let names = store.list().unwrap();
         let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
         let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
         assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
-        assert_eq!(app.quits(), how != "an installer asks", "{case}");
+        assert_eq!(app.quits(), !["an installer asks", "a printer's settings open"].contains(&how), "{case}");
         assert_eq!(app.session.active().unwrap().uid, front, "{case}: the document in front stays there");
     }
 }

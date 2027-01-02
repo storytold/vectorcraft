@@ -308,11 +308,12 @@ pub enum PrinterLookup<T> {
 }
 
 /// `print.printerSetup`: opens the settings of `printer` → [`sheet_json`]. No frame can write recovery copies while a dialog
-/// holds the app, and the system can end the session then, so the documents that changed get their copies before it opens.
+/// holds the app, and the system can end the session then, so the documents that changed, or have an SVG Source draft, get
+/// their copies before it opens.
 pub(crate) fn printer_setup(app: &mut VectorcraftApp, printer: Option<&str>) -> Result<Value, String> {
     let waits = app.services.print.as_ref().is_some_and(|service| service.setup_waits());
     if waits {
-        crate::unsaved::keep_before_a_wait(app);
+        crate::unsaved::keep_and_go_on(app);
     }
     let service = app.services.print.as_mut().ok_or("printing isn't available here")?;
     service.setup(printer).map(|sheet| sheet_json(&sheet))

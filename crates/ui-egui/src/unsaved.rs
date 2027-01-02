@@ -627,8 +627,7 @@ fn apply_drafts(app: &mut VectorcraftApp) -> bool {
 }
 
 /// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
-/// ones, until the window is closed. Its documents then have their SVG Source drafts, as after a save, unless a drag or a
-/// dialog's preview is in progress, which applying a draft can end.
+/// ones, until the window is closed ([`keep_and_go_on`]).
 pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
     if closes {
         #[cfg(not(target_arch = "wasm32"))]
@@ -639,12 +638,8 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
         keep_changes(app, true, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, font_wait()));
         app.close_waits.quit_now = true;
         app.status("quit");
-    } else if any_dirty(app) {
-        let mut left = crate::recovery::store_wait(app);
-        copy_changes(app, &mut left);
-        if !app.session.in_interaction() && apply_drafts(app) {
-            copy_changes(app, &mut left);
-        }
+    } else {
+        keep_and_go_on(app);
     }
 }
 
@@ -658,12 +653,17 @@ fn copy_changes(app: &mut VectorcraftApp, left: &mut std::time::Duration) {
     }
 }
 
-/// Writes recovery copies of the changes made since the last ones before a dialog of the system holds the app until the
-/// user closes it, also with Data Recovery turned off. The session can end meanwhile, and the app can't write copies then.
-pub(crate) fn keep_before_a_wait(app: &mut VectorcraftApp) {
+/// Writes recovery copies of the changes made since the last ones for an app that goes on, also with Data Recovery turned
+/// off: when an installer asks it to close, and before a dialog of the system holds it until the user closes the dialog. The
+/// session can end meanwhile, and the app can't write copies then. Its documents have their SVG Source drafts afterward, as
+/// after a save, unless a drag or a dialog's preview is in progress, which applying a draft can end.
+pub(crate) fn keep_and_go_on(app: &mut VectorcraftApp) {
     if any_dirty(app) {
         let mut left = crate::recovery::store_wait(app);
         copy_changes(app, &mut left);
+        if !app.session.in_interaction() && apply_drafts(app) {
+            copy_changes(app, &mut left);
+        }
     }
 }
 
