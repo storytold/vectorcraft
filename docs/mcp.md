@@ -29131,8 +29131,11 @@ letter takes the script of the other letters of its word, or else of its line, w
 scripts has are all of one script. Within a word, the letters between two signs or digits are looked at first, so both
 sides of a slash can have a script of their own. One Greek letter alone does not decide it, so ΔT keeps its Latin T. A rare letter
 counts as the common one drawn like it: a shape that fits both a small capital B (U+0299) and the Cyrillic ve shows a
-Cyrillic word. A micro sign becomes a mu in a Greek word. These rules hold for exact matches too. Of several characters that fit a shape equally well, Retype takes the one with the lowest code point,
-and a Han character before the radical or the compatibility ideograph that is drawn like it.
+Cyrillic word. A micro sign becomes a mu in a Greek word. These rules hold for exact matches too. When several
+characters fit a shape equally well and none of the rules above prefers one of them, Retype takes the one with the
+lowest code point, and a Han character before the radical or the compatibility ideograph that is drawn like it. A bar
+that fits an exclamation mark and a lowercase L of one font equally well therefore starts a line as the L, because the
+rule for bars and dots prefers a letter to a sign.
 
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
 budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
