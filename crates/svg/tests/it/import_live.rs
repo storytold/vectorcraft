@@ -1605,6 +1605,30 @@ fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
             1,
             false,
         ),
+        (
+            "far art in the alpha of a clear result",
+            wide,
+            r#"<feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 0" result="clear"/>
+            <feOffset in="SourceGraphic" dx="12000" dy="0"/><feComposite in2="clear" operator="in"/>"#,
+            1,
+            false,
+        ),
+        (
+            "far art under a clear result",
+            wide,
+            r#"<feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 0" result="clear"/>
+            <feOffset in="SourceGraphic" dx="12000" dy="0" result="moved"/><feComposite in="clear" in2="moved" operator="xor"/>"#,
+            1,
+            true,
+        ),
+        // The cell is narrow beside the numbers that place it, so that rounding matters more.
+        (
+            "a narrow tile in a very wide region",
+            r#"filterUnits="userSpaceOnUse" x="0" y="0" width="2000000" height="120""#,
+            r#"<feOffset x="12020" y="30" width="2" height="40" dx="11960" dy="0"/><feTile/>"#,
+            1,
+            true,
+        ),
         ("a tile repeated across a large region", wide, format!("{cell}<feTile/>").as_str(), 1, true),
         ("a tile repeated across a small area", wide, format!(r#"{cell}<feTile x="0" y="0" width="500" height="120"/>"#).as_str(), 1, false),
         ("a tile as large as the region", wide, r#"<feOffset dx="120" dy="0"/><feTile/>"#, 1, false),

@@ -159,8 +159,8 @@ fn moves_past_reach(g: &usvg::Group, ts: Affine) -> bool {
     false
 }
 
-/// Is the result of a primitive of kind `kind` clear whatever it reads, as its alpha is never above 0?
-fn clears(kind: &usvg::filter::Kind) -> bool {
+/// Is the result of a primitive of kind `kind` clear, as its alpha is never above 0? `clear` tells it of an input.
+fn clears(kind: &usvg::filter::Kind, clear: impl Fn(&usvg::filter::Input) -> bool) -> bool {
     use usvg::filter::{ColorMatrixKind, CompositeOperator, Kind, TransferFunction};
     // The most that values from 0 to 1 add up to, each times its factor, with `added`.
     let most = |factors: &[f32], added: f32| factors.iter().map(|f| f.max(0.0)).sum::<f32>() + added;
@@ -170,7 +170,7 @@ fn clears(kind: &usvg::filter::Kind) -> bool {
             matches!(m.get(15..20), Some([factors @ .., added]) if most(factors, *added) <= 0.0)
         }
         Kind::ComponentTransfer(c) => match c.func_a() {
-            TransferFunction::Identity => false,
+            TransferFunction::Identity => clear(c.input()),
             TransferFunction::Table(values) | TransferFunction::Discrete(values) => !values.is_empty() && values.iter().all(|v| *v <= 0.0),
             TransferFunction::Linear { slope, intercept } => most(&[*slope], *intercept) <= 0.0,
             // An alpha of 1 gives `amplitude + offset`. One of 0 gives `offset`, or no bound with an exponent below 0.
@@ -178,7 +178,21 @@ fn clears(kind: &usvg::filter::Kind) -> bool {
                 amplitude + offset <= 0.0 && if *exponent > 0.0 { *offset <= 0.0 } else { *amplitude <= 0.0 }
             }
         },
-        Kind::Composite(c) => matches!(c.operator(), CompositeOperator::Arithmetic { k1, k2, k3, k4 } if most(&[k1, k2, k3], k4) <= 0.0),
+        Kind::Composite(c) => match c.operator() {
+            CompositeOperator::In => clear(c.input1()) || clear(c.input2()),
+            CompositeOperator::Out => clear(c.input1()),
+            CompositeOperator::Atop => clear(c.input2()),
+            CompositeOperator::Over | CompositeOperator::Xor => clear(c.input1()) && clear(c.input2()),
+            CompositeOperator::Arithmetic { k1, k2, k3, k4 } => most(&[k1, k2, k3], k4) <= 0.0,
+        },
+        Kind::Blend(b) => clear(b.input1()) && clear(b.input2()),
+        Kind::Merge(m) => m.inputs().iter().all(clear),
+        Kind::Flood(f) => f.opacity().get() == 0.0,
+        Kind::Offset(o) => clear(o.input()),
+        Kind::DropShadow(d) => clear(d.input()),
+        Kind::GaussianBlur(b) => clear(b.input()),
+        Kind::Morphology(m) => clear(m.input()),
+        Kind::Tile(t) => clear(t.input()),
         _ => false,
     }
 }
@@ -193,8 +207,8 @@ fn tiled(art: Rect, cell: Rect, area: Rect) -> Option<Rect> {
     // From where to where the copies go along one axis, `step` apart.
     let span = |from: f64, to: f64, step: f64, start: f64, end: f64| {
         // usvg holds the sides in single precision. A copy that only touches the area isn't in it.
-        let slack = 1e-6 * (1.0 + step + start.abs() + end.abs());
-        if step <= slack {
+        let slack = (1e-6 * (1.0 + step + start.abs() + end.abs())).min(step / 4.0);
+        if step <= 0.0 {
             return None;
         }
         let first = ((start + slack - to) / step).floor() + 1.0;
@@ -213,23 +227,24 @@ fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
     use usvg::filter::{CompositeOperator, Input, Kind};
     let region = region_rect(f.rect());
     let both = |a: Option<Rect>, b: Option<Rect>| a.zip(b).map(|(a, b)| a.union(b)).or(a).or(b);
-    // The copies in each result, and the area it is cut to.
-    let mut results: HashMap<&str, (Option<Rect>, Rect)> = HashMap::new();
+    // The copies in each result, the area it is cut to and whether it is known to be clear.
+    let mut results: HashMap<&str, (Option<Rect>, Rect, bool)> = HashMap::new();
     let mut last = Some(object);
     for p in f.primitives() {
         let side = region.intersect(region_rect(p.rect()));
         let cut = |b: Rect| b.overlaps(side).then(|| b.intersect(side));
         let read = |input: &Input| match input {
-            Input::Reference(name) => results.get(name.as_str()).and_then(|(copies, _)| *copies),
+            Input::Reference(name) => results.get(name.as_str()).and_then(|(copies, ..)| *copies),
             _ => Some(object),
         };
         let area = |input: &Input| match input {
-            Input::Reference(name) => results.get(name.as_str()).map_or(region, |(_, area)| *area),
+            Input::Reference(name) => results.get(name.as_str()).map_or(region, |(_, area, _)| *area),
             _ => region,
         };
+        let clear = clears(p.kind(), |input| matches!(input, Input::Reference(name) if results.get(name.as_str()).is_some_and(|(.., clear)| *clear)));
         let moved = |input: &Input, dx: f32, dy: f32| read(input).and_then(|b| cut(b + Vec2::new(dx.into(), dy.into())));
         let made = match p.kind() {
-            kind if clears(kind) => None,
+            _ if clear => None,
             Kind::Offset(o) => moved(o.input(), o.dx(), o.dy()),
             Kind::DropShadow(d) if d.opacity().get() == 0.0 => read(d.input()),
             Kind::DropShadow(d) => both(read(d.input()), moved(d.input(), d.dx(), d.dy())),
@@ -251,7 +266,7 @@ fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
             Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => None,
         };
         last = made.and_then(cut);
-        results.insert(p.result(), (last, side));
+        results.insert(p.result(), (last, side, clear));
     }
     last
 }

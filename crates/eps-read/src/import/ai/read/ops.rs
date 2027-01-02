@@ -5046,7 +5046,7 @@ fn shown_member(n: &Node, painted: bool) -> Node {
     if !n.appearance.items.iter().all(is_shown) {
         n.appearance.items.retain(is_shown);
     }
-    let painted = painted || n.appearance.items.iter().any(|item| !item.paint().is_none());
+    let painted = painted || n.appearance.paints_members();
     if let NodeKind::Group { children, clip } = &mut n.kind {
         let clipping = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
         let shown = |(i, c): (usize, &Arc<Node>)| {
@@ -7414,11 +7414,17 @@ mod tests {
         // The paint of a group doesn't cover an instance, here one below the line.
         let placed = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((50.0, 300.0)) };
         let instance = Node { opacity: 0.0, ..Node::new(NodeId(5), placed) };
+        // Art that shows, with a member at 0% far below it that the group's stroke doesn't paint.
+        let shows = Node::path(NodeId(6), shapes::rectangle(drawn), Appearance::basic(black(), Paint::None, 0.0));
+        let far = Node { opacity: 0.0, ..Node::path(NodeId(7), shapes::rectangle(drawn + Vec2::new(0.0, 300.0)), Appearance::default()) };
+        let mut weightless = painted(vec![shows, far], black());
+        weightless.appearance = Appearance::basic(Paint::None, black(), 0.0);
         for (what, look, fits) in [
             ("a member at 0%", painted(vec![member(0.0)], black()), true),
             ("a member of a group at 0%", painted(vec![nested(0.0, 1.0)], black()), true),
             ("a member at 0% of a group that shows", painted(vec![nested(1.0, 0.0)], black()), true),
             ("a symbol instance at 0% beside it", painted(vec![member(0.0), instance], black()), true),
+            ("a stroke of no weight", weightless, true),
             ("a group without paint", painted(vec![member(0.0)], Paint::None), false),
             ("a hidden member", painted(vec![Node { visible: false, ..member(0.0) }], black()), false),
         ] {
