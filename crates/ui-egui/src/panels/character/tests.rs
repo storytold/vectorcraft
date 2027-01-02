@@ -3684,6 +3684,27 @@ fn a_cleared_font_size_leaves_another_edits_preview_open() {
     }
 }
 
+/// Another edit can show its own preview in the interaction of a typed size. Deleting the number and leaving the field
+/// blank keep that preview, and the interaction stays open for it.
+#[test]
+fn a_cleared_font_size_leaves_a_later_preview_of_its_interaction() {
+    let (mut app, a, b, c) = three_frame_story(60);
+    app.run("text.setRangeStyle", json!({"id": a, "start": 0, "end": 3, "size": 24})).unwrap();
+    edit_range(&mut app, a, 0, 9);
+    let steps = undo_steps(&app);
+    feed_size(&mut app, EditEvent::begin(scrub(), Mixed::Same(None), "Font Size".into(), None));
+    feed_size(&mut app, EditEvent::update(scrub(), Some(20.0)));
+    app.session.preview("text.setRangeStyle", &json!({"id": a, "start": 0, "end": 9, "size": 30})).unwrap();
+    for event in [EditEvent::update(scrub(), None), EditEvent::commit(scrub(), Mixed::Same(None), None)] {
+        feed_size(&mut app, event);
+        let sizes = story_bytes(&app, &[a, b, c], |s| s.size);
+        assert_eq!(off(&sizes, 0..9, 30.0, 12.0), [], "the later preview stays on show");
+        assert!(app.session.active().unwrap().interaction.is_some(), "its interaction stays open");
+        assert_eq!(undo_steps(&app), steps, "nothing is recorded");
+    }
+    assert!(app.edit_previews.is_empty(), "the edit leaves no record");
+}
+
 #[test]
 fn successive_range_style_previews_style_the_same_characters_after_reflow() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
